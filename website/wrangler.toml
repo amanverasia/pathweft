@@ -1,0 +1,14 @@
+name = "pathweft-web"
+compatibility_date = "2026-06-01"
+workers_dev = false
+preview_urls = false
+routes = [
+  { pattern = "pathweft.com", custom_domain = true },
+  { pattern = "www.pathweft.com", custom_domain = true },
+]
+
+[build]
+command = "python3 build.py"
+
+[assets]
+directory = "../target/pathweft-web"

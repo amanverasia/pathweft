@@ -1,0 +1,120 @@
+/* Golden Hour is the original scene and the first-visit default. */
+:root {
+  --sky:#b9d7e6;
+  --ink:#0b3038;
+  --lake:#072932;
+  --paper:#faf8f0;
+  --accent:#0b6863;
+  --signal:#ed5927;
+  --device:#103e45;
+  --light:#ffd59e;
+  --label:var(--ink);
+  --bubble:#fffdf5;
+  --line:#123c3d30;
+  --landscape:url(assets/lake.webp);
+  --portrait:url(assets/lake-tall.webp);
+}
+[data-palette="golden"] {
+  --headline:#0c605f;
+  --tagline:#ffd598;
+}
+
+[data-palette="aurora"] {
+  color-scheme:dark;
+  --sky:#07132d;
+  --ink:#f3fbff;
+  --lake:#040e25;
+  --paper:#0c1c37;
+  --accent:#73f1d4;
+  --signal:#50f4cf;
+  --device:#102c55;
+  --light:#81f6ef;
+  --bubble:#edffff;
+  --online:#006d73;
+  --landscape:url(assets/lake-aurora.webp);
+  --portrait:url(assets/lake-aurora-tall.webp);
+  --body:color-mix(in srgb,var(--ink) 81%,var(--paper));
+  --line:color-mix(in srgb,var(--ink) 21%,transparent);
+  --terminal:color-mix(in srgb,var(--lake) 68%,black);
+  --aura:color-mix(in srgb,var(--accent) 17%,var(--paper));
+  --hover:color-mix(in srgb,var(--device) 80%,white);
+  --signal-hover:var(--light);
+  --on-signal:var(--lake);
+  --label:var(--lake);
+  --stamp:var(--device);
+  --label-plate:var(--device);
+  --envelope:var(--light);
+  --path:color-mix(in srgb,var(--light) 37%,white);
+  --glow:var(--light);
+  --tint:color-mix(in srgb,var(--signal) 20%,white);
+  --shadow:color-mix(in srgb,var(--device) 40%,transparent);
+  --halo:color-mix(in srgb,var(--tint) 38%,transparent);
+}
+[data-palette="aurora"] .question {
+  text-shadow:0 1px 8px #0c143477,0 2px 27px #08112e66;
+}
+[data-palette="aurora"] .lake::after {
+  background:radial-gradient(circle closest-side,#f0fffe 58%,#dbffff55 59%,#a5fffd11 75%,transparent);
+  mask-image:none;
+}
+@media (max-width:900px) {
+  [data-palette="aurora"] .lake::before {
+    background-image:linear-gradient(transparent 7%,#07123244 24%,#07123269 38%,transparent 46%),var(--landscape);
+  }
+}
+@media (max-width:700px) {
+  [data-palette="aurora"] .lake::before {
+    background-image:linear-gradient(transparent 7%,#07123252 24%,#07123282 40%,transparent 47%),var(--portrait);
+  }
+}
+
+/* Tint the glass diagram without changing its depth or active layer. */
+[data-palette="aurora"] .stack {
+  & #face stop:last-child { stop-color:var(--tint) }
+  & #rim stop:nth-child(even) { stop-color:color-mix(in srgb,var(--device) 35%,white) }
+  & #rim stop:last-child { stop-color:white }
+  & #amber stop:first-child { stop-color:var(--bubble) }
+  & #amber stop:last-child { stop-color:color-mix(in srgb,var(--signal) 64%,white) }
+  & #edge stop { stop-color:var(--tint) }
+  & #edge stop:nth-child(even) { stop-color:var(--signal) }
+  & #edge stop:last-child { stop-color:var(--bubble) }
+  & svg>g[stroke] { stroke:var(--accent) }
+  & svg>g[fill] { fill:var(--accent); stroke:var(--paper) }
+}
+
+/* One 44px-tall hit area. The highlighted disc shows the current theme. */
+#theme {
+  position:relative; display:grid; grid-template-columns:1fr 1fr; place-items:center;
+  width:72px; height:44px; margin-left:auto; margin-right:clamp(14px,1.5vw,28px);
+  border-radius:24px; isolation:isolate;
+}
+#theme::before,#theme::after { content:""; position:absolute; z-index:-1; border-radius:24px }
+#theme::before {
+  inset:3px 0; border:1px solid color-mix(in srgb,currentColor 36%,transparent);
+  background:color-mix(in srgb,var(--paper) 28%,transparent);
+}
+#theme:hover::before { border-color:currentColor }
+#theme::after {
+  width:30px; height:30px; left:4px; top:7px;
+  background:#fff5d8; box-shadow:0 1px 4px #051e2933; transition:transform .24s;
+}
+#theme .icon { width:19px; height:19px; stroke-width:1.9 }
+#theme[aria-checked="false"] .sun { color:#b74111 }
+#theme[aria-checked="true"]::after { transform:translateX(34px); background:var(--signal) }
+#theme[aria-checked="true"] .moon { color:var(--lake) }
+
+@media (min-width:901px) and (max-width:1090px) {
+  .github { padding-inline:.8em }
+  .github .icon:last-child { display:none }
+  nav { left:47% }
+}
+@media (max-width:440px) {
+  .github { width:36px; height:44px; justify-content:center }
+  .github span { display:none }
+  .github .icon { width:20px; height:20px }
+  .hamburger { margin-left:0 }
+  #theme { margin-right:6px }
+}
+@media (forced-colors:active) {
+  #theme::after { outline:2px solid ButtonText }
+}

@@ -1,4 +1,12 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#d97706"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">P</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img">
+  <title>Pathweft — Interlace</title>
+  <style>
+    @media (prefers-color-scheme: dark) { g { stroke: #FFC38F } }
+  </style>
+  <g fill="none" stroke="#88471C" stroke-width="14" transform="rotate(45 64 64)">
+    <path d="M42 27C42 2.5 86 2.5 86 27V71"/>
+    <path d="M42 27C42 2.5 86 2.5 86 27V71" transform="rotate(90 64 64)"/>
+    <path d="M42 27C42 2.5 86 2.5 86 27V71" transform="rotate(180 64 64)"/>
+    <path d="M42 27C42 2.5 86 2.5 86 27V71" transform="rotate(270 64 64)"/>
+  </g>
 </svg>

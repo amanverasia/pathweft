@@ -1,0 +1,322 @@
+<!doctype html>
+<html lang="en" data-palette="golden">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <link rel="canonical" href="https://pathweft.com/">
+  <meta name="theme-color" content="#b9d7e6">
+  <script>
+    // Restore night before the browser requests the lake artwork.
+    try {
+      if (localStorage.getItem('pathweft.palette') === 'aurora') document.documentElement.dataset.palette = 'aurora';
+    } catch { /* Storage is optional. */ }
+  </script>
+  <title>Pathweft — Every path. One network.</title>
+  <meta name="description" content="Build a tiny network across a lake. Explore how Pathweft lets apps exchange encrypted messages through nearby devices, even without the internet.">
+  <link rel="icon" sizes="16x16" href="assets/interlace-light-16.png">
+  <link rel="icon" sizes="32x32" href="assets/interlace-light-32.png">
+  <link rel="icon" sizes="16x16" href="assets/interlace-dark-16.png" media="(prefers-color-scheme: dark)">
+  <link rel="icon" sizes="32x32" href="assets/interlace-dark-32.png" media="(prefers-color-scheme: dark)">
+  <link rel="stylesheet" href="fonts.css">
+  <link rel="stylesheet" href="home.css">
+  <link rel="stylesheet" href="palettes.css">
+  <script src="home.js" defer></script>
+</head>
+<body id="top">
+  <a class="skip" href="#explore">Skip the simulation</a>
+  <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
+    <symbol id="git" viewBox="0 0 24 24">
+      <path stroke="none" fill="currentColor" d="M12 .65a11.65 11.65 0 0 0-3.68 22.7c.58.11.79-.25.79-.56v-2.17c-3.25.71-3.94-1.38-3.94-1.38-.53-1.34-1.29-1.7-1.29-1.7-1.06-.72.08-.71.08-.71 1.17.09 1.79 1.21 1.79 1.21 1.04 1.79 2.73 1.27 3.4.97.11-.76.41-1.27.74-1.56-2.6-.29-5.33-1.29-5.33-5.75 0-1.27.45-2.31 1.21-3.13-.12-.3-.52-1.49.12-3.09 0 0 .98-.32 3.2 1.19a11.2 11.2 0 0 1 5.84 0c2.22-1.51 3.2-1.19 3.2-1.19.64 1.6.24 2.79.12 3.09a4.53 4.53 0 0 1 1.2 3.13c0 4.47-2.73 5.45-5.33 5.74.42.37.79 1.08.79 2.18v3.17c0 .31.21.67.8.56A11.65 11.65 0 0 0 12 .65Z"/>
+    </symbol>
+    <symbol id="phone" viewBox="0 0 24 24"><rect x="5.5" y="1.8" width="13" height="20.4" rx="2.7"/><path d="M10.5 19.1h3"/></symbol>
+    <symbol id="laptop" viewBox="0 0 24 24"><path d="M3.2 16.5V6q0-1.6 1.6-1.6h14.4q1.6 0 1.6 1.6v10.5m-17.6 0h17.6l2 2.2q0 1.3-1.5 1.3H2.7q-1.5 0-1.5-1.3z"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M4 12h16M12 4v16"/></symbol>
+    <symbol id="info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.6"/><path d="M12 11v5m0-9v.2"/></symbol>
+    <symbol id="check" viewBox="0 0 24 24"><path d="m4 13 5 5L20 6"/></symbol>
+    <symbol id="receipt" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m7 12 4 4 6-8"/></symbol>
+    <symbol id="diagonal" viewBox="0 0 24 24"><path d="M5 19 19 5M7 5h12v12"/></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M3 12h17m-7-7 7 7-7 7"/></symbol>
+    <symbol id="down" viewBox="0 0 24 24"><path d="M12 3v18m-7-7 7 7 7-7"/></symbol>
+    <symbol id="copy-icon" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15q-2 0-2-2V5q0-2 2-2h8q2 0 2 2"/></symbol>
+    <symbol id="reset" viewBox="0 0 24 24"><path d="M3 5v6h6m-6 0a9 9 0 1 1 1.7 6"/></symbol>
+    <symbol id="power" viewBox="0 0 24 24"><path d="M12 2v9M7 5a9 9 0 1 0 10 0"/></symbol>
+    <symbol id="mail" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="m3 6 9 7 9-7"/></symbol>
+    <symbol id="lock" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3m-5 5v2"/></symbol>
+    <symbol id="radio" viewBox="0 0 24 24"><path d="M10 12a2 2 0 1 0 4 0 2 2 0 1 0-4 0ZM7.7 7.7a6 6 0 0 0 0 8.6m8.6-8.6a6 6 0 0 1 0 8.6M5 5a10 10 0 0 0 0 14M19 5a10 10 0 0 1 0 14"/></symbol>
+  </svg>
+  <div class="lake">
+    <header class="mast wide">
+      <a class="brand" href="#top" aria-label="Pathweft">
+        <img class="golden" src="assets/pathweft-light.svg" alt="">
+        <img class="aurora" src="assets/pathweft-dark.svg" alt="">
+      </a>
+      <button class="hamburger" aria-expanded="false" aria-controls="navigation" aria-label="Toggle navigation">
+        <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M2 8h20M2 16h20"/></svg>
+      </button>
+      <nav id="navigation" aria-label="Main">
+        <a href="#explore">Explore</a>
+        <a href="#experiment">Experiment</a>
+        <a href="#build">Build</a>
+        <a href="#field-notes">Field Notes</a>
+      </nav>
+      <button type="button" id="theme" role="switch" aria-label="Aurora dark theme" aria-checked="false" hidden>
+        <svg class="icon sun" aria-hidden="true" viewBox="0 0 24 24">
+          <circle cx="12" cy="12" r="4.5"/>
+          <path d="M12 1.5v2.4m0 16.2v2.4M1.5 12h2.4m16.2 0h2.4M4.6 4.6l1.7 1.7m11.4 11.4 1.7 1.7m0-14.8-1.7 1.7M6.3 17.7l-1.7 1.7"/>
+        </svg>
+        <svg class="icon moon" aria-hidden="true" viewBox="0 0 24 24">
+          <path d="M20.8 14.1A9.2 9.2 0 0 1 9.9 3.2a9 9 0 1 0 10.9 10.9Z"/>
+          <path fill="currentColor" stroke="none" d="m17 1.5 1.3 4.2L22.5 7l-4.2 1.3-1.3 4.2-1.3-4.2L11.5 7l4.2-1.3Z"/>
+        </svg>
+      </button>
+      <a class="github" href="https://github.com/amanverasia/pathweft" target="_blank" rel="noopener" aria-label="GitHub">
+        <svg class="icon" aria-hidden="true"><use href="#git"/></svg><span>GitHub</span>
+        <svg class="icon" aria-hidden="true"><use href="#diagonal"/></svg>
+      </a>
+    </header>
+    <section aria-labelledby="intro">
+      <div class="question">
+        <h1 id="intro">What if the devices around you<br> could become <em>the network?</em></h1>
+        <p>Pathweft lets apps send encrypted messages through nearby devices, even without the internet.</p>
+      </div>
+      <div class="simulation" role="group" aria-label="Interactive network simulation" aria-describedby="directions">
+        <div class="network">
+          <svg class="paths" viewBox="0 0 1000 400" preserveAspectRatio="none" aria-hidden="true">
+            <defs>
+              <path id="ridge" d="M0 200Q214 18 500 78Q786 18 1000 200"/>
+              <path id="shore" d="M0 200Q255 384 500 318Q745 384 1000 200"/>
+            </defs>
+            <g id="ridge-line"><use href="#ridge"/><use href="#ridge"/></g>
+            <g id="shore-line" hidden><use href="#shore"/><use href="#shore"/></g>
+          </svg>
+          <button type="button" id="sender" class="station" aria-label="Your phone: send “Meet at the dock?” again">
+            <span class="bubble"><svg class="icon" aria-hidden="true"><use href="#mail"/></svg>Meet at the dock?</span>
+            <span class="device"><svg class="icon" aria-hidden="true"><use href="#phone"/></svg></span>
+            <span class="name">Your phone</span>
+          </button>
+          <button type="button" id="relay" class="station add" aria-label="Add a device">
+            <span class="device"><svg class="icon" aria-hidden="true"><use href="#plus"/></svg></span>
+            <span class="switch"><svg class="icon" aria-hidden="true"><use href="#power"/></svg></span>
+            <span class="name">Add a device</span>
+          </button>
+          <button type="button" id="friend" class="station" aria-label="Maya’s laptop" aria-pressed="true">
+            <span class="bubble" hidden>Meet at the dock?</span>
+            <span class="device"><svg class="icon" aria-hidden="true"><use href="#laptop"/></svg></span>
+            <span class="name">Maya’s laptop</span>
+          </button>
+          <button type="button" id="second" class="station add" aria-label="Add another route" hidden>
+            <span class="device"><svg class="icon" aria-hidden="true"><use href="#plus"/></svg></span>
+            <span class="switch"><svg class="icon" aria-hidden="true"><use href="#power"/></svg></span>
+            <span class="name">Add another route</span>
+          </button>
+          <span class="packet" hidden aria-hidden="true"><svg class="icon"><use href="#mail"/></svg></span>
+        </div>
+        <div class="console wide">
+          <div class="tools">
+            <button class="help" data-popup="instructions">Simulation <svg class="icon" aria-hidden="true"><use href="#info"/></svg></button>
+            <button id="restart" title="Reset simulation" aria-label="Reset simulation" hidden><svg class="icon" aria-hidden="true"><use href="#reset"/></svg></button>
+          </div>
+          <p role="status" aria-atomic="true" id="status">You and Maya are too far apart. <strong>Add a device in between.</strong></p>
+          <a href="#explore">How it works <svg class="icon" aria-hidden="true"><use href="#down"/></svg></a>
+        </div>
+      </div>
+      <noscript>Enable JavaScript to try the lake simulation, or <a href="#explore">explore how the relay works</a>.</noscript>
+    </section>
+  </div>
+
+  <main>
+    <section id="explore" class="chapter wrap pair" aria-labelledby="across">
+      <div>
+        <div class="kicker">Explore</div>
+        <h2 id="across">Across the lake,<br><em>one hop at a time.</em></h2>
+        <p>Pathweft uses Bluetooth Low Energy or a local network. When your phone can’t reach Maya directly, a device in between can pass your note along. That’s a <strong>relay</strong>.</p>
+        <div class="explanations">
+          <details name="journey" open>
+            <summary><span>01</span> Your phone seals the note</summary>
+            <p>Your phone encrypts “Meet at the dock?” using Maya’s public key. Only Maya’s device has the private key it needs to open the note.</p>
+          </details>
+          <details name="journey">
+            <summary><span>02</span> A neighbour passes it on</summary>
+            <p>A device in reach of both of you forwards the sealed note. Each handoff is one hop. The relay can see things like timing and size, but can’t read the text. Its owner can turn relaying off.</p>
+          </details>
+          <details name="journey">
+            <summary><span>03</span> Maya’s laptop sends a receipt</summary>
+            <p>After opening the message, her laptop sends an encrypted receipt back. That’s when your phone can show “Delivered.” If the return path breaks, confirmation has to wait.</p>
+          </details>
+        </div>
+      </div>
+      <figure class="stack" data-stage="0">
+        <svg viewBox="0 0 600 560" fill="none" aria-hidden="true">
+          <defs>
+            <linearGradient id="rim"><stop stop-color="#e0fcf6"/><stop offset=".34" stop-color="#a4d2c8"/><stop offset=".49" stop-color="#daeff4"/><stop offset=".54" stop-color="#63acb0"/><stop offset=".9" stop-color="#91c4c9"/><stop offset="1" stop-color="#f9fef9"/></linearGradient>
+            <linearGradient id="face" x2=".1" y2="1"><stop stop-color="#fffdf6"/><stop offset=".74" stop-color="#eef9f5"/><stop offset="1" stop-color="#d1edf1"/></linearGradient>
+            <linearGradient id="amber" x2=".32" y2="1"><stop stop-color="#ffeed6"/><stop offset="1" stop-color="#ffb466"/></linearGradient>
+            <linearGradient id="edge"><stop stop-color="#ffedc4"/><stop offset=".22" stop-color="#f4a24e"/><stop offset=".49" stop-color="#ffce82"/><stop offset=".54" stop-color="#df632b"/><stop offset=".88" stop-color="#f88f48"/><stop offset="1" stop-color="#fff0d5"/></linearGradient>
+            <path id="diamond" d="M-181-19-34-91Q0-108 34-91L181-19Q220 0 181 19L34 91Q0 108-34 91L-181 19Q-220 0-181-19Z"/>
+            <path id="edge-shape" d="M-200 0V25Q-200 38-181 47L-34 119Q0 136 34 119L181 47Q200 38 200 25V0"/>
+            <g id="lights" fill="white"><circle cx="116" cy="66" r="3"/><circle cx="127" cy="60.5" r="3"/><circle cx="138" cy="55" r="3"/></g>
+          </defs>
+          <g stroke="#5a8e88" stroke-width="1.2" stroke-dasharray="4 7" opacity=".65">
+            <path d="M37 145 300 13 563 145V413L300 545 37 413ZM37 279 300 147 563 279 300 411Z"/>
+            <path d="M37 145 300 277 563 145M37 413 300 281 563 413M300 13V545"/>
+          </g>
+          <g fill="#598f8b" stroke="#fcf9ed" stroke-width="3">
+            <circle cx="37" cy="145" r="6"/><circle cx="563" cy="145" r="6"/><circle cx="37" cy="413" r="6"/><circle cx="563" cy="413" r="6"/>
+            <circle cx="300" cy="13" r="6"/><circle cx="300" cy="545" r="6"/>
+          </g>
+          <g transform="translate(300 398)">
+            <g class="plate" data-plate="2">
+              <use href="#edge-shape"/><use href="#diamond"/><use href="#lights"/>
+              <use class="icon" href="#receipt" width="24" height="24" transform="matrix(4 2 -4 2 0 -27) rotate(-16 12 12)"/>
+            </g>
+          </g>
+          <g transform="translate(300 270)">
+            <g class="plate" data-plate="1">
+              <use href="#edge-shape"/><use href="#diamond"/><use href="#lights"/>
+              <use class="icon" href="#radio" width="24" height="24" transform="matrix(4 2 -4 2 0 -27)"/>
+            </g>
+          </g>
+          <g transform="translate(300 142)">
+            <g class="plate" data-plate="0">
+              <use href="#edge-shape"/><use href="#diamond"/><use href="#lights"/>
+              <use class="icon" href="#lock" width="24" height="24" transform="matrix(4 2 -4 2 0 -47)"/>
+            </g>
+          </g>
+        </svg>
+        <figcaption>01 &nbsp; / &nbsp; Encrypted on your phone</figcaption>
+      </figure>
+    </section>
+
+    <section id="experiment" aria-labelledby="run">
+      <div class="chapter wrap pair">
+        <div>
+          <div class="kicker">Experiment</div>
+          <h2 id="run">Make it work<br><em>on your desk.</em></h2>
+          <p>Try the open-source prototype on one Mac or Linux computer. Each device in the experiment is a separate process with a temporary identity.</p>
+          <p class="small">You’ll need Git, Rustup, Python 3, a C compiler and Make. The first build downloads dependencies. Use test messages only.</p>
+          <a class="link" href="https://github.com/amanverasia/pathweft#run-the-local-demos" target="_blank" rel="noopener">Read the setup guide <svg class="icon" aria-hidden="true"><use href="#diagonal"/></svg></a>
+        </div>
+        <div class="lab">
+          <div class="choices" role="group" aria-label="Choose an experiment">
+            <button aria-pressed="true" data-demo="relay">Relay</button>
+            <button aria-pressed="false" data-demo="discovery">Discovery</button>
+            <button aria-pressed="false" data-demo="mailbox">Mailbox</button>
+          </div>
+          <div class="terminal">
+            <div class="toolbar">
+              <span>v0.1.0 <span> / </span> Terminal</span>
+              <button id="copy"><svg class="icon" aria-hidden="true"><use href="#copy-icon"/></svg><span aria-live="polite">Copy</span></button>
+            </div>
+            <pre><code><span id="setup">git clone -b v0.1.0 https://github.com/amanverasia/pathweft.git
+cd pathweft
+</span><span id="command">python3 scripts/demo.py</span></code></pre>
+            <label><input type="checkbox" id="cloned"> I’m already in the v0.1.0 folder</label>
+          </div>
+          <p class="small" id="look-for" aria-live="polite">Watch for the receipt coming back through the relay. The script then stops the relay and checks that the next message fails.</p>
+        </div>
+      </div>
+    </section>
+    <section id="build" class="chapter wrap pair" aria-labelledby="make">
+      <div>
+        <div class="kicker">Build</div>
+        <h2 id="make">What would<br><em>you build?</em></h2>
+        <p>Imagine a shared trail map that passes on a detour, or a game that works between train seats. Pathweft is an open-source project to give apps a way to communicate over the connections already around them.</p>
+        <p class="small">The source prerelease includes the Rust core, desktop tools, Bluetooth LE adapters and an Android development app. The protocol is experimental and hasn’t had an independent security review.</p>
+      </div>
+      <div class="resources">
+        <a href="https://github.com/amanverasia/pathweft/blob/main/docs/reading-list.md" target="_blank" rel="noopener">
+          <span><b>Start with the reading list</b><small>A first week in peer-to-peer networking</small></span>
+          <svg class="icon" aria-hidden="true"><use href="#diagonal"/></svg>
+        </a>
+        <a href="https://github.com/amanverasia/pathweft/tree/v0.1.0/crates" target="_blank" rel="noopener">
+          <span><b>Explore the Rust code</b><small>From encrypting a message to finding a route</small></span>
+          <svg class="icon" aria-hidden="true"><use href="#diagonal"/></svg>
+        </a>
+        <a href="https://github.com/amanverasia/pathweft/blob/main/docs/relay-mailbox.md" target="_blank" rel="noopener">
+          <span><b>Set up a mailbox</b><small>Hold sealed messages for later pickup on desktop</small></span>
+          <svg class="icon" aria-hidden="true"><use href="#diagonal"/></svg>
+        </a>
+        <a href="https://github.com/amanverasia/pathweft/releases/tag/v0.1.0" target="_blank" rel="noopener">
+          <span><b>Get the source</b><small>Version 0.1.0 · Experimental prerelease</small></span>
+          <svg class="icon" aria-hidden="true"><use href="#diagonal"/></svg>
+        </a>
+      </div>
+    </section>
+
+    <section class="wrap chapter" id="field-notes" aria-labelledby="findings">
+      <div class="kicker">Field Notes</div>
+      <h2 id="findings">From the <em>workbench.</em></h2>
+      <div class="entries">
+        <button data-popup="relay-note">
+          <span class="print hills" aria-hidden="true"></span>
+          <small>01 &nbsp; / &nbsp; Relaying</small>
+          <span class="title">The message we wanted to lose <svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></span>
+        </button>
+        <button data-popup="discovery-note">
+          <span class="print water" aria-hidden="true"></span>
+          <small>02 &nbsp; / &nbsp; Discovery</small>
+          <span class="title">Can two contacts find a path? <svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></span>
+        </button>
+        <button data-popup="mailbox-note">
+          <span class="print fires" aria-hidden="true"></span>
+          <small>03 &nbsp; / &nbsp; Mailboxes</small>
+          <span class="title">A letter for an empty cabin <svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></span>
+        </button>
+      </div>
+    </section>
+  </main>
+  <footer>
+    <div class="wrap">
+      <a class="brand" href="#top"><img src="assets/pathweft-dark.svg" alt="Pathweft"></a>
+      <p>Every path. One network.</p>
+      <a href="https://github.com/amanverasia/pathweft/blob/main/LICENSE" target="_blank" rel="noopener">Apache 2.0</a>
+      <span>An Estudely project</span>
+      <a href="#top" class="link">Back to top ↑</a>
+    </div>
+  </footer>
+
+  <dialog id="instructions" aria-labelledby="directions">
+    <form method="dialog"><button aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#plus"/></svg></button></form>
+    <div class="kicker">Lake simulation</div>
+    <h2 id="directions">Try the <em>network.</em></h2>
+    <p>This is an illustration. It doesn’t connect to your devices. The distances on the lake aren’t a measure of wireless range.</p>
+    <ul>
+      <li>Select <strong>Add a device</strong> to bridge the gap. Follow the letter to Maya and the check mark back.</li>
+      <li>Select <strong>your phone</strong> to resend. Switch <strong>Maya’s laptop</strong> off and on to see the message wait.</li>
+      <li>Choose <strong>Add another route</strong>, then switch the first relay off to see the other one take over.</li>
+    </ul>
+    <p>Every time the path changes, the simulation tries a fresh delivery. A real message can expire before a path opens up.</p>
+    <form method="dialog"><button class="pill">Try it <svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></button></form>
+  </dialog>
+  <dialog id="relay-note" aria-labelledby="relay-title">
+    <form method="dialog"><button aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#plus"/></svg></button></form>
+    <div class="kicker">Field Notes &nbsp; / &nbsp; 01</div>
+    <h2 id="relay-title">The message we <em>wanted to lose.</em></h2>
+    <p>We set up three copies of Pathweft on one computer. A could reach B, and B could reach C. The first message reached C, and an encrypted receipt made the return trip. B’s log showed forwarding activity without the private text.</p>
+    <p>But all three were on the same machine. How could we tell that B mattered? We stopped it and sent another message.</p>
+    <p>A reported failure. C still had exactly one message. That second, missing message was evidence that the first one had really needed the relay.</p>
+    <p class="small">Desktop test · v0.1.0 · 15 December 2026</p>
+    <a class="link" href="#experiment" data-try="relay">Repeat this experiment <svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
+  </dialog>
+  <dialog id="discovery-note" aria-labelledby="discovery-title">
+    <form method="dialog"><button aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#plus"/></svg></button></form>
+    <div class="kicker">Field Notes &nbsp; / &nbsp; 02</div>
+    <h2 id="discovery-title">Can two contacts <em>find a path?</em></h2>
+    <p>In our first desktop experiment, we told the sender exactly where to send the note next. This time, we took the map away.</p>
+    <p>The two contacts already knew each other’s keys, but we gave each of the three processes only its immediate neighbours. The relay had no saved contacts at all.</p>
+    <p>Both contacts got a message and a receipt. The relay forwarded four frames, and its log contained neither message. Turning it off broke the connection. Discovery can find an existing path, but it can’t make one out of thin air.</p>
+    <p class="small">Desktop test · v0.1.0 · 15 December 2026</p>
+    <a class="link" href="#experiment" data-try="discovery">Repeat this experiment <svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
+  </dialog>
+  <dialog id="mailbox-note" aria-labelledby="mailbox-title">
+    <form method="dialog"><button aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#plus"/></svg></button></form>
+    <div class="kicker">Field Notes &nbsp; / &nbsp; 03</div>
+    <h2 id="mailbox-title">A letter for an <em>empty cabin.</em></h2>
+    <p>Imagine leaving a sealed letter in a mailbox Maya has chosen. You’d know where you left it, but that wouldn’t tell you whether she had picked it up.</p>
+    <p>We tried that distinction on one computer. The sender handed a sealed copy across two links to a specially configured relay. The recipient wasn’t running. The sender still showed the delivery as unconfirmed.</p>
+    <p>We restarted the mailbox, then brought the recipient online. It picked up the copy over two more links. Only the receipt back from the recipient changed the sender’s status to delivered.</p>
+    <p class="small">Desktop test · v0.1.0 · 15 December 2026</p>
+    <a class="link" href="#experiment" data-try="mailbox">Repeat this experiment <svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
+  </dialog>
+</body>
+</html>

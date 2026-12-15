@@ -2,6 +2,8 @@
 
 # Pathweft
 
+[Try the lake simulation](https://pathweft.com/) · [Website source](website/) · [Logos and branding](branding/)
+
 Pathweft is an experimental networking platform for apps to exchange encrypted messages through participating devices. It can use local connections when internet access is unavailable. An explicitly configured relay can store sealed messages while a recipient is offline.
 
 The project includes a Rust core, a desktop command-line node, Bluetooth LE adapters for macOS and Linux, and an Android development app using the same Rust node. The mailbox configuration is available through the desktop prototype.

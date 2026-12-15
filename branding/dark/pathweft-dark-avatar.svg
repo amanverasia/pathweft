@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img"><title>Pathweft — Interlace / Profile</title><rect width="1024" height="1024" fill="#0B1013"/><circle cx="512" cy="512" r="233.73" fill="none" stroke="#614A3B" stroke-width="7.134615384615385"/><path d="M388.352 189.887 A345.03000000000003 345.03000000000003 0 0 1 854.458 554.049" fill="none" stroke="#FFC38F" stroke-width="16.410" stroke-linecap="round"/><path d="M641.251 831.906 A345.03000000000003 345.03000000000003 0 0 1 168.860 475.935" fill="none" stroke="#FFC38F" stroke-width="16.410" stroke-linecap="round"/><path d="M786.604 590.741 A285.67 285.67 0 0 1 472.242 794.890" fill="none" stroke="#AA7B5B" stroke-width="12.486" stroke-linecap="round"/><path d="M237.396 433.259 A285.67 285.67 0 0 1 551.758 229.110" fill="none" stroke="#AA7B5B" stroke-width="12.486" stroke-linecap="round"/><g transform="translate(512 512) scale(3.306) translate(-64 -64)"><g fill="none" stroke="#FFC38F" stroke-width="14" transform="rotate(45 64 64)">
+    <path d="M42 27C42 2.5 86 2.5 86 27V71"/>
+    <path d="M42 27C42 2.5 86 2.5 86 27V71" transform="rotate(90 64 64)"/>
+    <path d="M42 27C42 2.5 86 2.5 86 27V71" transform="rotate(180 64 64)"/>
+    <path d="M42 27C42 2.5 86 2.5 86 27V71" transform="rotate(270 64 64)"/>
+  </g></g></svg>
