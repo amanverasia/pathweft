@@ -1,0 +1,35 @@
+/* Privacy policy and terms of use: the colours and type of the homepage, set for reading. */
+.page { background:linear-gradient(var(--sky),var(--paper) 26rem) no-repeat var(--paper) }
+.page .mast { height:auto; min-height:88px }
+.page .mast nav { display:flex; position:static; transform:none; width:auto; padding:0; margin-left:auto; gap:26px; background:none; box-shadow:none }
+.page .mast nav a { padding:10px 0; border:0; font-size:17px }
+.page #theme { margin-left:22px; margin-right:0 }
+.page #theme[hidden] { display:none }
+.page main { width:88%; max-width:41rem; margin:clamp(34px,6vw,76px) auto clamp(64px,9vw,120px); overflow-wrap:break-word }
+.page h1 { font-size:clamp(42px,6.4vw,68px); line-height:1.05 }
+.page h1 em { white-space:normal; padding-left:0 }
+.page h2 { font-size:clamp(25px,3vw,31px); line-height:1.2; letter-spacing:-.045em; margin-top:2.1em }
+.page p,.page li,.page dd { color:var(--body,#38565b); letter-spacing:-.008em; text-wrap:pretty }
+.page p,.page ul,.page dl { margin:1em 0 0 }
+.page ul { padding-left:1.25em }
+.page li { margin-top:.5em }
+.page li::marker { color:var(--accent) }
+.page b,.page strong,.page dt { color:var(--ink); font-weight:640 }
+.page main a { color:var(--accent); text-decoration:underline; text-underline-offset:3px }
+.page .when { font:14px/1.6 var(--mono); margin-top:1.6em }
+.page .short { margin-top:2.4em; padding:clamp(22px,4vw,34px); border:1px solid var(--line); border-radius:18px; background:color-mix(in srgb,var(--paper) 72%,transparent) }
+.page .short h2 { margin:0 }
+.page dt { margin-top:1.15em }
+.page dd { margin:.15em 0 0 }
+.page main>section:last-child { margin-bottom:0 }
+
+@media (max-width:480px) {
+  .page .mast { min-height:72px }
+  .page .mast nav { gap:16px }
+  .page .mast nav a { font-size:16px }
+  .page #theme { margin-left:14px }
+}
+@media print {
+  .page { background:none }
+  .page .mast nav,.page #theme,.page footer { display:none }
+}

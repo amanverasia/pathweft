@@ -7,6 +7,7 @@ Open [index.html](index.html) in a browser with JavaScript enabled. The homepage
 - [index.html](index.html) contains the page, the experiment instructions and the field notes. [home.js](home.js) handles the simulation, theme switch and controls.
 - [home.css](home.css) sets the layout. [palettes.css](palettes.css) pairs Golden Hour and Aurora with the wide and tall lake illustrations. [fonts.css](fonts.css) loads the local fonts.
 - [assets/](assets/) includes the web copies of the [Interlace logos and favicons](../branding/). Keep these in sync with the kit when changing the artwork.
+- [privacy.html](privacy.html) and [terms.html](terms.html) are the privacy policy and the terms of use of the Android app, which also carries a copy of both. [page.css](page.css) and [page.js](page.js) style them and remember the theme.
 
 ## Build and deploy
 

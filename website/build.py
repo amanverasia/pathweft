@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage only the public homepage for Cloudflare Workers Static Assets."""
+"""Stage only the public pages for Cloudflare Workers Static Assets."""
 from pathlib import Path
 import shutil
 
@@ -7,6 +7,7 @@ SITE = Path(__file__).resolve().parent
 OUTPUT = SITE.parent / "target" / "pathweft-web"
 FILES = (
     "index.html", "home.css", "palettes.css", "fonts.css", "home.js",
+    "privacy.html", "terms.html", "page.css", "page.js",
     "assets/pathweft-light.svg", "assets/pathweft-dark.svg",
     "assets/interlace-light-16.png", "assets/interlace-light-32.png",
     "assets/interlace-dark-16.png", "assets/interlace-dark-32.png",
