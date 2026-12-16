@@ -25,6 +25,10 @@ internal class BleFrameBridge(
         require(node.address?.isLoopbackAddress == true && node.port != 0)
         require(bindPort in 0..65535)
     }
+    companion object {
+        /** Whole-frame limit for one loopback connection, from when a reader starts on it. */
+        const val FRAME_DEADLINE_MS = 2_000L
+    }
     private val stopping = AtomicBoolean(false)
     private val listener = ServerSocket().apply {
         try {
@@ -47,13 +51,19 @@ internal class BleFrameBridge(
                     sockets.add(socket)
                     try {
                         readers.execute {
+                            // Any local app can connect here, so each connection gets FRAME_DEADLINE_MS in total
+                            // for its whole frame, not per read: a trickling sender cannot hold a reader for long
+                            // (security review A-2, PENDING S-8).
+                            val deadline = try {
+                                watchdog.schedule({ runCatching { socket.close() } }, FRAME_DEADLINE_MS, TimeUnit.MILLISECONDS)
+                            } catch (_: RejectedExecutionException) { null }
                             try {
                                 socket.use {
                                     val frame = BleFrames.read(it.getInputStream()) ?: return@execute
                                     if (!queue.offer(frame)) event("outbound_queue_full")
                                 }
                             } catch (_: Exception) { if (!stopping.get()) event("outbound_rejected") }
-                            finally { sockets.remove(socket) }
+                            finally { deadline?.cancel(false); sockets.remove(socket) }
                         }
                     } catch (_: RejectedExecutionException) { sockets.remove(socket); socket.close() }
                 }

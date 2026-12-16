@@ -1,0 +1,39 @@
+<resources>
+    <string name="app_access_title">App access</string>
+    <string name="app_access_empty">No apps have requested access.</string>
+    <string name="app_access_notification">New Pathweft app request</string>
+    <string name="app_access_pending">Pending approval</string>
+    <plurals name="app_access_approved_contacts">
+        <item quantity="one">Approved · %1$d contact</item>
+        <item quantity="other">Approved · %1$d contacts</item>
+    </plurals>
+    <plurals name="app_access_count_pending">
+        <item quantity="one">%1$d pending</item>
+        <item quantity="other">%1$d pending</item>
+    </plurals>
+    <plurals name="app_access_count_approved">
+        <item quantity="one">%1$d approved</item>
+        <item quantity="other">%1$d approved</item>
+    </plurals>
+    <string name="app_access_button_summary">App access · %1$s</string>
+    <string name="app_access_row">%1$s\n%2$s</string>
+    <string name="app_access_review_message">This app is requesting access to its own channel. Choose the contacts it can send to and receive from.</string>
+    <string name="app_access_manage_message">Change which contacts this app can message, or revoke its access.</string>
+    <string name="app_access_choose">Choose contacts</string>
+    <string name="app_access_selected">Choose contacts · %1$d/%2$d</string>
+    <string name="app_access_limit">Choose up to %1$d contacts. Deselect one to choose another.</string>
+    <string name="app_access_edit">Edit contacts</string>
+    <string name="app_access_approve">Approve</string>
+    <string name="app_access_save">Save</string>
+    <string name="app_access_revoke">Revoke</string>
+    <string name="app_access_deny">Deny</string>
+    <string name="app_access_contact">Contact %1$s</string>
+    <string name="app_access_named_contact">%1$s (%2$s)</string>
+    <string name="app_inbox_title">App inbox space</string>
+    <string name="app_inbox_intro">Each app may keep up to 16 messages and 512 KiB here, and 16 places are always kept for your own messages. App messages are deleted 7 days after they arrive. Tap a name to delete its messages.</string>
+    <string name="app_inbox_stopped">Start the network to see how much inbox space apps use.</string>
+    <string name="app_inbox_none">No app messages are saved.</string>
+    <string name="app_inbox_clear_title">Delete messages for %1$s?</string>
+    <string name="app_inbox_clear_message">Delete all %1$d saved messages for this name. An app that is still installed cannot get them back.</string>
+    <string name="app_inbox_clear">Delete</string>
+</resources>

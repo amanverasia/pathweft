@@ -5,3 +5,9 @@ dependencyResolutionManagement {
 }
 rootProject.name = "Pathweft"
 include(":app")
+if (providers.gradleProperty("pathweftApprovalProbe").isPresent) {
+    include(":approval-probe")
+}
+if (providers.gradleProperty("pathweftPocChat").isPresent) {
+    include(":poc-chat")
+}

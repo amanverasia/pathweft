@@ -1,0 +1,72 @@
+<!-- Written by scripts/app_texts.py from website/privacy.html. -->
+<h2>Privacy policy</h2>
+<p>For the Android app Pathweft (com.pathweft.app) and the website pathweft.com.<br>Last changed on 16 December 2026.</p>
+<h4>In short</h4>
+<ul>
+<li>Your messages go from phone to phone. They do not pass through any server of ours. We never get them.</li>
+<li>Pathweft has no account, no ads and no analytics, and it does not use your location.</li>
+<li>Your contacts, your messages and your keys are on your phone and in no backup.</li>
+<li>People nearby can notice that a phone with Pathweft is there. They cannot read what you write.</li>
+</ul>
+<h4>Who we are</h4>
+<p>Pathweft is a small open-source project by Estudely, run by one person. Google Play shows the developer as “estudely”. On this page, “we” means this project. For anything about privacy, write to <a href="mailto:support@pathweft.com">support@pathweft.com</a>.</p>
+<h4>What stays on your phone</h4>
+<p>Pathweft keeps these things in its own private storage on your phone:</p>
+<ul>
+<li><b>Your identity.</b> Secret keys, which the app makes on your phone when you open it for the first time, and the name for your contact card, if you enter one.</li>
+<li><b>Your people.</b> Their public keys, the names you give them, and when their phone was last in reach. These names are never sent to anyone.</li>
+<li><b>Your messages.</b> In each chat, the newest 256 that you sent and the newest 256 that you got. In each group, the newest 256, for up to 30 days. Messages that still have to go out wait for up to 7 days.</li>
+<li><b>The rest.</b> Your groups and their members, the people you blocked, the apps you allowed, your settings, and records that the encryption needs.</li>
+</ul>
+<p>Saved messages are encrypted, but the key is on the same phone. Whoever can unlock your phone and open Pathweft can read them. Pathweft does not take part in Android’s backup, nor in the copy to a new phone.</p>
+<h4>What leaves your phone, and who gets it</h4>
+<p><b>The people you write to</b><br>They get your message. Your phone also tells the sender of each message that it has arrived, but not whether you read it. The other person can keep, copy and pass on what you write.</p>
+<p><b>Whoever gets your contact card</b><br>The card holds your public keys and the name you chose for it. Whoever has it can write to you only after you have added them too.</p>
+<p><b>Your contacts</b><br>When a contact’s phone looks for you, your phone answers. So people you added can tell whether your phone is in reach. People you blocked get no answer.</p>
+<p><b>The members of your groups</b><br>Every member sees the name of the group, the public keys of all members and the messages. Members also hand on messages to others who missed them, and some of them may be people you have not added yourself. If you take a message back, it disappears on the phones that hear about it.</p>
+<p><b>Phones in between</b><br>If someone is too far away, the phones of other people who use Pathweft can pass your message on, and yours does the same for them. They pass on sealed packets. They see how big a packet is, when it comes, and a random label for the path. They do not see who writes to whom or what is written, and they do not store the packets. There is one exception: if you enter fixed routes by hand in the raw settings, the devices on such a route also see the public IDs of the sender and the recipient.</p>
+<p><b>Other apps on your phone</b><br>They get nothing until you allow it. Then an app gets the IDs of the people you picked for it, and it can exchange its own messages with them. It never sees your chats. What the app does with its messages is up to its maker.</p>
+<p><b>The makers of Pathweft</b><br>Nothing. The app does not send us anything.</p>
+<h4>What someone nearby can notice</h4>
+<p>While Pathweft is on, your phone sends a short Bluetooth signal so that other phones can find it. The signal says that it comes from Pathweft and contains no name. It also carries a number that other phones use to connect, and that stays the same while Pathweft runs. Anyone with a Bluetooth scanner can tell from it that a device with Pathweft is near, and can recognise the same phone while it is in range, also after Android has changed its Bluetooth address.</p>
+<p>They can also see that data is being sent, when, and how much. They cannot see what it says or whom it is for. If you do not want to be noticed, switch Pathweft off.</p>
+<h4>Wi-Fi and the internet</h4>
+<p>Pathweft works without both. While it is on, it also accepts connections from the local network that your phone is in. It uses the internet only in these two cases:</p>
+<ul>
+<li>You join a mailbox, or you enter the address of a relay or of another device yourself. A mailbox is a device that keeps sealed messages for someone who is away.</li>
+<li>Someone you added uses a mailbox. If your message cannot reach this person directly, your phone leaves a sealed copy there. Pathweft’s mailbox software deletes it once it has been collected, or after 7 days at the latest.</li>
+</ul>
+<p>The device at that address then sees the network address (IP address) of your phone, the time, the size of the message and a random label. It cannot read the message. Such devices are run by other people and not by us.</p>
+<h4>What the app may do, and why</h4>
+<p><b>Nearby devices (Bluetooth and, since Android 17, the local network)</b><br>To find other phones with Pathweft and to connect to them. The app declares to Android that it does not work out your location from this.</p>
+<p><b>Camera</b><br>Only while you scan a QR code. The app reads the code from the picture at once. No picture is saved or sent. You can also paste the text of a card and never allow the camera.</p>
+<p><b>Notifications</b><br>To show that Pathweft is running, and to tell you about a new message, a group invitation or an app that asks for access. The notice about a message contains neither its text nor a name.</p>
+<p><b>Running in the background</b><br>To keep the connections open while you use other apps, until you switch Pathweft off. Android calls this a foreground service.</p>
+<p><b>Starting with the phone</b><br>If you left Pathweft on, it starts again after you have restarted and unlocked your phone.</p>
+<p><b>Network access</b><br>For the connections in the section above.</p>
+<p>Pathweft does not ask for your location, your address book, your phone number, your files or your microphone.</p>
+<h4>Google Play</h4>
+<p>If you get Pathweft from Google Play, Google knows that you installed it. If you allow your phone to share usage and diagnostics data with Google, Google also gets a report when the app crashes or hangs. We can see these reports, with technical details such as the phone model and the Android version, but without your name. If you send us feedback through Google Play, we see it together with the name that Google shows us. For all of this, <a href="https://policies.google.com/privacy">Google’s own privacy policy</a> applies.</p>
+<h4>If you are a tester</h4>
+<p>To let you into a test on Google Play we need the e-mail address of your Google account. We enter it in Google’s developer console, so Google gets it too. We use it only for the test: to let you in and to write to you about it. We delete it when the test is over, or earlier if you ask us.</p>
+<h4>If you write to us</h4>
+<p>We get your e-mail address and what you write. We use this to answer you and to look into what you report. We delete it when we no longer need it, at the latest after 12 months, unless the law requires us to keep it longer. Our mailbox is with Fastmail.</p>
+<h4>This website</h4>
+<p>The company Cloudflare delivers pathweft.com for us. Like every web server, it sees your IP address, the page you open and some details about your browser. It uses them to send you the page and to stop attacks. Cloudflare can also add a small script that measures how fast the pages load, and shows us the totals. <a href="https://developers.cloudflare.com/speed/observatory/rum-beacon/">Cloudflare says</a> that this script stores nothing in your browser and that your IP address is not kept for it.</p>
+<p>We set no cookies. If you switch between the light and the dark theme, your browser remembers your choice on your own device. Links to other sites, such as GitHub, lead to places with their own rules.</p>
+<h4>Children</h4>
+<p>Pathweft is not made for children. During the test it is for people of 18 and over. Because the app sends us nothing, we cannot see how old someone is. If you think that a child has written to us or is on our list of testers, tell us, and we will delete the data.</p>
+<h4>How to delete your data</h4>
+<p><b>One chat</b><br>Open it and tap “Delete chat”. Messages in it that still wait to go out are deleted too.</p>
+<p><b>One group</b><br>Open its details and tap “Forget this group”. The others still see you in the list of members.</p>
+<p><b>One person</b><br>You can block a person. There is no button yet that removes one person from your phone.</p>
+<p><b>Everything</b><br>Uninstall Pathweft. Or open Android’s settings, then Apps, Pathweft, Storage, and clear the storage. This also deletes your identity. Nobody can bring it back, and your friends have to add you again.</p>
+<p><b>What other people have</b><br>We cannot delete messages on other people’s phones. Only they can.</p>
+<p><b>What we have</b><br>Write to us, and we will delete your e-mails and take you off the list of testers.</p>
+<h4>Your rights</h4>
+<p>From the app we have nothing about you that we could show you, correct or delete. For your e-mails and the list of testers you can ask us at any time what we have, and have it corrected or deleted. You can also complain to the data protection authority where you live.</p>
+<p>European law asks us to name the reasons why we may use this data. For the list of testers it is your consent, which you can take back at any time. For your e-mails and for the website it is our interest in answering you and in keeping the site running and safe. Google and Cloudflare are companies in the USA and Fastmail is one in Australia, so the data can be handled there.</p>
+<h4>How safe it is</h4>
+<p>Pathweft encrypts your messages with published methods that experts know well. But no outside expert has checked Pathweft itself yet. Do not use it for anything that would hurt you if someone read it.</p>
+<h4>Changes</h4>
+<p>When the app changes, we change this page and the date at the top. You can find earlier versions in the <a href="https://github.com/amanverasia/pathweft/tree/main/website">public source code of this website</a>.</p>

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="PathweftTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <!-- Dark clock and battery icons: the app draws its light background behind them. -->
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>

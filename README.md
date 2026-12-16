@@ -4,24 +4,31 @@
 
 [Try the lake simulation](https://pathweft.com/) · [Website source](website/) · [Logos and branding](branding/)
 
-Pathweft is an experimental networking platform for apps to exchange encrypted messages through participating devices. It can use local connections when internet access is unavailable. An explicitly configured relay can store sealed messages while a recipient is offline.
+Pathweft lets devices send each other encrypted messages directly, over Bluetooth LE or a local network, and pass messages on for each other. It needs no server, no account and no internet connection. Relaying is on by default and can be turned off. Other apps can use the network through an app interface.
 
-The project includes a Rust core, a desktop command-line node, Bluetooth LE adapters for macOS and Linux, and an Android development app using the same Rust node. The mailbox configuration is available through the desktop prototype.
+This is the source of Pathweft 0.2.0: the Android app (`com.pathweft.app`), the desktop node and command-line tool `pathweft` for macOS and Linux, their Bluetooth LE adapters, and the Rust libraries they share.
+
+## Status
+
+Pathweft is an early version.
+
+- Messages are encrypted from device to device with standard methods from libsodium. Links between neighbours are encrypted too (Protected Links), and forward secrecy is on by default but experimental. The [documents](#documents) describe how.
+- **No outside security review has taken place yet.** Do not use Pathweft for anything that would hurt you if someone read it or if it got lost.
+- Android phones find each other and exchange one-to-one and group messages over Bluetooth, with no computer in between. This passed the automated checks on two and three virtual Android phones. It has not been run on real phones yet.
+- No LoRa, iOS, range or battery results yet.
 
 ## Run the local demos
 
-Install Rustup, Python 3, a C compiler and Make. The repository selects Rust 1.100.0. The first build fetches dependencies and builds libsodium. The demos use local processes and temporary identities.
+Install Rustup, Python 3, a C compiler and Make. The repository pins Rust 1.100.0 in `rust-toolchain.toml`. The first build downloads the dependencies and builds libsodium. The demos build `pathweft` and start real node processes on this computer, with temporary identities.
 
 ```sh
-python3 scripts/demo.py
-python3 scripts/discovery_demo.py
-python3 scripts/mailbox_demo.py
-python3 scripts/mailbox_demo.py --discovered
+python3 scripts/demo.py                       # three nodes relay encrypted text
+python3 scripts/discovery_demo.py             # the same, with routes found by discovery
+python3 scripts/mailbox_demo.py               # a relay keeps a message while the recipient is offline
+python3 scripts/mailbox_demo.py --discovered  # the same over discovered paths, with five nodes
 ```
 
-The discovered mailbox demo sends an encrypted message across two links to storage while the recipient is offline. The recipient later fetches it over two more links and sends a delivery receipt. The guide explains how to configure your own local test. [Mailbox setup and protocol](docs/relay-mailbox.md)
-
-## Build and verify
+## Build and test
 
 ```sh
 cargo build --locked -p pathweft
@@ -30,15 +37,37 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo fmt --all -- --check
 ```
 
-For the Android development APK, install JDK 17, Android SDK platform 37 and NDK 28.2.13676358. Install the Rust Android target for your intended ABI using Rustup. Run the following with your SDK location.
+[Desktop node](docs/desktop.md) explains how to run a node by hand and what each setting does. Fuzzing is in [fuzz/](fuzz/README.md). The `scripts/*_reference.py` files are independent Python implementations of parts of the protocol, written from the documents, for cross-checks.
+
+For the Android app, install JDK 17, the Android SDK with platform 37 and NDK 28.2.13676358, and the Rust targets:
 
 ```sh
 rustup target add aarch64-linux-android x86_64-linux-android
 python3 scripts/build_android.py --sdk /path/to/android-sdk --abi arm64-v8a --abi x86_64
 ```
 
-The app builds without Google Play Services. Use only test identities and test traffic. The experimental protocol has not undergone an independent security review.
+This builds the debug app `com.pathweft.app.debug` ("Pathweft test"), which can be installed next to the version from Google Play. The app does not need Google Play services. `--release` also builds the unsigned release APK and the bundle for Google Play; it needs Python 3.11 and `rustup component add rust-src`.
+
+## Documents
+
+How Pathweft works on the wire and on disk, and what it protects:
+
+- [Protocol](docs/protocol.md): how messages are built, encrypted, framed and forwarded, with the size and resource limits.
+- [Identities](docs/identity-v2-spec.md) and [contacts](docs/contacts.md): two-key identities, contact cards and the 30-digit verification code.
+- [Protected Links](docs/protected-links-spec.md): encrypted links between neighbours.
+- [Sessions](docs/sessions.md) and the [forward secrecy specification](docs/forward-secrecy-spec.md): the Double Ratchet inside Pathweft's envelope.
+- [Discovery](docs/discovery.md) and its [specification](docs/discovery-spec.md): how devices find routes.
+- [Outbox](docs/outbox.md) and [inbox](docs/inbox.md): saved messages, receipts and their recovery.
+- [Relays and storage](docs/relays-and-storage.md), the [relay mailbox](docs/relay-mailbox-spec.md), [mailbox invites](docs/mailbox-invites-spec.md) and [contact mailbox updates](docs/contact-mailbox-spec.md): messages for someone who is away.
+- [Groups](docs/groups.md): the [membership log](docs/groups-membership-spec.md), [group messages](docs/group-messages-spec.md), [group-only members and invitations](docs/groups-2c-design.md) and [membership in the desktop node](docs/groups-node.md).
+- [Feeds](docs/feeds-spec.md): signed one-way announcement channels.
+- [App interface](docs/app-interface.md) and [app protocol](docs/app-protocol.md): how other apps use Pathweft.
+- [Compact binary encoding](docs/binary-encoding-spec.md): a decided design, not built yet.
+
+Also: [Getting started on Android](docs/getting-started.md) and a [reading list for contributors](docs/reading-list.md).
 
 ## License
 
-Pathweft's original code uses the [Apache License 2.0](LICENSE).
+Pathweft's original code is under the [Apache License 2.0](LICENSE). The Android app also contains software and a font by others; their notices are in [licenses.txt](android/app/src/main/assets/licenses.txt), and the app shows them under **Open-source licences**. The licence of the Inter font used for the logo is in [branding/](branding/Inter-OFL.txt).
+
+Questions and reports: support@pathweft.com.

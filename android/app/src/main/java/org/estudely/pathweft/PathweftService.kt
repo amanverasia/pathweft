@@ -5,15 +5,46 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.util.Log
+import org.json.JSONObject
 
 class PathweftService : Service() {
-    companion object { @Volatile var active = false; private set }
+    companion object {
+        @Volatile var active = false; private set
+        /** Sent by the boot receiver: start the network again if the owner wants it (E-54). */
+        const val RESTORE = "org.estudely.pathweft.RESTORE"
+        /** Set by the Network screen's switch: listen over Bluetooth as soon as the network runs; [WITH_CENTRAL] says whether to look for others too. */
+        const val WITH_BLUETOOTH = "bluetooth"
+        const val WITH_CENTRAL = "central"
+        private const val OFF = 2
+
+        /** The owner stops Pathweft for good: nothing starts by itself afterwards. */
+        fun stopForGood(context: Context) {
+            NodeController.initialize(context)
+            NodeController.stopWanted()
+            context.stopService(Intent(context, PathweftService::class.java))
+            context.getSystemService(NotificationManager::class.java).cancel(OFF)
+        }
+
+        /** Pathweft is wanted but could not start. One quiet notice, no loop: a tap opens the app, which tries again. */
+        fun notifyOff(context: Context) {
+            val manager = context.getSystemService(NotificationManager::class.java)
+            manager.createNotificationChannel(NotificationChannel("off", "Pathweft is off", NotificationManager.IMPORTANCE_LOW))
+            val open = PendingIntent.getActivity(context, 0, Intent(context, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+            manager.notify(OFF, Notification.Builder(context, "off").setSmallIcon(R.drawable.ic_pathweft)
+                .setContentTitle("Pathweft is off").setContentText("Messages do not arrive. Tap to open Pathweft and start it again.")
+                .setContentIntent(open).setAutoCancel(true).build())
+        }
+    }
+    /** Android refused to run this service in the foreground (it was started from the background). */
+    private var refused = false
     private val handler = Handler(Looper.getMainLooper())
     private val poll = object : Runnable {
         override fun run() { NodeController.poll(); handler.postDelayed(this, 500) }
@@ -26,20 +57,54 @@ class PathweftService : Service() {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         val stop = PendingIntent.getService(this, 1, Intent(this, PathweftService::class.java).setAction("STOP"), PendingIntent.FLAG_IMMUTABLE)
         val notification = Notification.Builder(this, "network").setSmallIcon(R.drawable.ic_pathweft)
-            .setContentTitle("Pathweft network is running").setContentText("Local connections and relay service")
+            .setContentTitle("Pathweft is on").setContentText("Messages can arrive.")
             .setContentIntent(open).setOngoing(true).addAction(Notification.Action.Builder(null, "Stop", stop).build()).build()
-        if (Build.VERSION.SDK_INT >= 29) startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
-        else startForeground(1, notification)
+        try {
+            if (Build.VERSION.SDK_INT >= 29) startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+            else startForeground(1, notification)
+        } catch (failure: Exception) { // Since Android 12 it may refuse after a start from the background.
+            refused = true
+            Log.w("Pathweft", "Android did not allow the foreground service: $failure")
+            return
+        }
+        manager.cancel(OFF)
         active = true
         handler.post(poll)
     }
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == "STOP") stopSelf()
-        else NodeController.submit("start") { response -> if (!response.optBoolean("ok")) stopSelf() }
-        return START_NOT_STICKY
+        // No intent: Android brought the service back after it ended the process.
+        val restoring = intent == null || intent.action == RESTORE
+        Log.i("Pathweft", "service started: ${if (intent == null) "brought back by Android" else intent.action ?: "started by the app"}")
+        when {
+            intent?.action == "STOP" -> { NodeController.stopWanted(); stopSelf() }
+            // Every start comes here, also after a reboot, an update or when Android brings the service back. Without
+            // agreement to the current terms nothing runs; the wish stays, and agreeing starts it again (Terms.kt).
+            !Terms.agreed(this) -> stopSelf()
+            refused || (restoring && !NodeController.networkWanted(this)) -> {
+                if (refused) notifyOff(this)
+                stopSelf()
+            }
+            else -> {
+                val bluetooth = intent?.getBooleanExtra(WITH_BLUETOOTH, false) == true
+                val central = intent?.getBooleanExtra(WITH_CENTRAL, false) == true
+                NodeController.submit("start") { response ->
+                    if (!response.optBoolean("ok")) {
+                        // Not when the owner stopped it while this start was still waiting.
+                        if (restoring && NodeController.networkWanted(this)) notifyOff(this)
+                        stopSelf()
+                    } else if (bluetooth) {
+                        // A refusal shows on the screen, as the state of Bluetooth.
+                        try { NodeController.submit("ble_start", JSONObject().put("central", central).put("wait", true)) }
+                        catch (_: java.util.concurrent.RejectedExecutionException) { }
+                    }
+                }
+            }
+        }
+        return START_STICKY
     }
     override fun onDestroy() {
         handler.removeCallbacks(poll)
+        // The wish stays: onDestroy also runs when the node could not start, and the owner's stops clear it before.
         NodeController.submit("stop")
         active = false
         stopForeground(STOP_FOREGROUND_REMOVE)

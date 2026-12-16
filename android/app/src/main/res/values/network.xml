@@ -1,0 +1,112 @@
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- The Network screen. The name of each text is "network_" and the name of its entry in NetworkText.kt, in lower case. -->
+    <string name="network_app_name">Pathweft</string>
+    <string name="network_status_off">Off. Messages wait on this phone.</string>
+    <string name="network_starting">Starting…</string>
+    <string name="network_status_on">On.</string>
+    <string name="network_status_on_since">On since %1$s.</string>
+    <string name="network_status_nobody">On, but nobody is in reach</string>
+    <string name="network_status_looking">Looking for people…</string>
+    <plurals name="network_people_in_reach">
+        <item quantity="one">%1$d of %2$d person in reach.</item>
+        <item quantity="other">%1$d of %2$d people in reach.</item>
+    </plurals>
+    <string name="network_switch_description">Pathweft network and Bluetooth</string>
+
+    <string name="network_bluetooth">Bluetooth</string>
+    <string name="network_bluetooth_off_title">Bluetooth is off</string>
+    <string name="network_bluetooth_off_text">Pathweft needs it to find devices nearby.</string>
+    <string name="network_bluetooth_turn_on">Turn on Bluetooth</string>
+    <string name="network_allow">Allow</string>
+    <string name="network_bluetooth_needs_permission">Pathweft needs permission for Nearby devices to find devices nearby.</string>
+    <string name="network_bluetooth_links" tools:ignore="PluralsCandidate">%1$d of %2$d links in use</string>
+    <string name="network_bluetooth_looking">Looking for devices nearby</string>
+    <string name="network_bluetooth_found_only">Can be found, can’t look for others</string>
+    <string name="network_bluetooth_no_scan">Can’t look for others without permission for Nearby devices.</string>
+    <string name="network_bluetooth_idle">Not in use</string>
+    <string name="network_bluetooth_start">Start Bluetooth</string>
+    <string name="network_bluetooth_too_old">Bluetooth links need Android 10 or later.</string>
+    <string name="network_bluetooth_missing">This phone has no Bluetooth.</string>
+    <string name="network_connection_off">Off</string>
+    <string name="network_wifi">Wi-Fi</string>
+    <string name="network_wifi_connected">Connected</string>
+    <string name="network_wifi_not_connected">Not connected</string>
+    <string name="network_fixed_route">Fixed route</string>
+    <string name="network_other_title">Other connections</string>
+    <string name="network_other_text">In use</string>
+
+    <string name="network_path_direct">Direct</string>
+    <string name="network_path_hops_one_device" tools:ignore="PluralsCandidate">%1$d hops, through another device</string>
+    <string name="network_path_hops_other_devices" tools:ignore="PluralsCandidate">%1$d hops, through other devices</string>
+    <string name="network_path_through_others">Through other devices</string>
+    <string name="network_path_in_reach">In reach</string>
+
+    <string name="network_no_path_title">No path right now</string>
+    <string name="network_last_reached">Last reached %1$s</string>
+    <string name="network_not_reached_yet">Not reached yet</string>
+    <string name="network_yesterday">yesterday</string>
+    <string name="network_looking">Looking…</string>
+    <plurals name="network_messages_waiting">
+        <item quantity="one">%1$d message waiting</item>
+        <item quantity="other">%1$d messages waiting</item>
+    </plurals>
+    <string name="network_waiting_go_out">Waiting messages go out by themselves as soon as there is a path.</string>
+    <string name="network_finding_off">Finding paths is switched off, so people out of direct reach are not looked for.</string>
+    <string name="network_settings">Settings</string>
+
+    <string name="network_nobody_added">Nobody added yet. Meet in person and scan each other’s card.</string>
+    <string name="network_add_person">Add a person</string>
+    <string name="network_my_card">My card</string>
+
+    <string name="network_relay_title">Pass messages on for others</string>
+    <plurals name="network_relay_count">
+        <item quantity="one">%1$d packet since %2$s, all sealed</item>
+        <item quantity="other">%1$d packets since %2$s, all sealed</item>
+    </plurals>
+    <plurals name="network_relay_count_unknown">
+        <item quantity="one">%1$d packet, all sealed</item>
+        <item quantity="other">%1$d packets, all sealed</item>
+    </plurals>
+    <string name="network_relay_off">Off. Messages for others are not passed on.</string>
+    <string name="network_relay_waiting">Passes messages on while Pathweft is on.</string>
+
+    <string name="network_lately_title">Lately</string>
+    <string name="network_lately_confirmed">%1$s’s device confirmed a message</string>
+    <string name="network_lately_found">Found a path to %1$s</string>
+    <string name="network_lately_found_hops" tools:ignore="PluralsCandidate">Found a path to %1$s, %2$d hops</string>
+    <string name="network_lately_found_direct">Found a path to %1$s, direct</string>
+    <string name="network_lately_lost">Lost the path to %1$s</string>
+    <plurals name="network_lately_passed_on">
+        <item quantity="one">Passed on %1$d packet</item>
+        <item quantity="other">Passed on %1$d packets</item>
+    </plurals>
+
+    <string name="network_need_older_identity">An older identity must be set aside before Pathweft can start.</string>
+    <string name="network_need_review">Review</string>
+    <plurals name="network_need_restart">
+        <item quantity="one">A contact asks to start a new secure session.</item>
+        <item quantity="other">%1$d contacts ask to start a new secure session.</item>
+    </plurals>
+    <string name="network_need_answer">Answer</string>
+    <plurals name="network_need_invitations">
+        <item quantity="one">%1$d group invitation waits for you.</item>
+        <item quantity="other">%1$d group invitations wait for you.</item>
+    </plurals>
+    <string name="network_need_local_network">Pathweft needs local network access (“Nearby devices”) to connect to other devices.</string>
+
+    <string name="network_person_in_reach">%1$s, in reach, %2$s</string>
+    <string name="network_person_away">%1$s, no path right now</string>
+    <string name="network_write_to">Write to %1$s</string>
+    <string name="network_nav_network">Network</string>
+    <string name="network_nav_chats">Chats</string>
+    <string name="network_nav_apps">Apps</string>
+    <string name="network_nav_settings">Settings</string>
+    <plurals name="network_nav_chats_unread">
+        <item quantity="one">Chats, %1$d unread</item>
+        <item quantity="other">Chats, %1$d unread</item>
+    </plurals>
+    <plurals name="network_nav_apps_asking">
+        <item quantity="one">Apps, %1$d app asks for access</item>
+        <item quantity="other">Apps, %1$d apps ask for access</item>
+    </plurals>
+</resources>

@@ -43,7 +43,8 @@ def main():
             name = unit["binary"]
             if Path(name).name != name: raise RuntimeError("Invalid test filename")
             started = time.monotonic()
-            result = subprocess.run([str(root / "unit-tests" / name), "--test-threads=1"], capture_output=True, text=True, timeout=60)
+            # The node suite (332 tests) takes about 4.5 minutes on the Pi Zero W (21 Nov 2026).
+            result = subprocess.run([str(root / "unit-tests" / name), "--test-threads=1"], capture_output=True, text=True, timeout=900)
             row = {"crate": unit["crate"], "code": result.returncode, "seconds": round(time.monotonic()-started, 2),
                    "stdout": result.stdout, "stderr": result.stderr}
             report["units"].append(row)

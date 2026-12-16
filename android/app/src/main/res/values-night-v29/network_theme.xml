@@ -1,0 +1,11 @@
+<resources>
+    <style name="PathweftNetworkTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/pw_ground</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:textColorPrimary">@color/pw_ink</item>
+        <!-- The screen has its own bar down to the edge; Android must not put a pale strip over its buttons. -->
+        <item name="android:enforceNavigationBarContrast">false</item>
+        <item name="android:enforceStatusBarContrast">false</item>
+    </style>
+</resources>

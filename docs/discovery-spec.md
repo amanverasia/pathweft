@@ -1,0 +1,181 @@
+# Discovery step 1 — technical specification
+
+**What this is.** The technical spec of local, on-demand route discovery over existing links, private by default; plain-language decisions are in [discovery](discovery.md). Implemented; sealed `hop` frames hide sender and recipient from relays.
+
+**Status, 22 Nov 2026.** Step 1 (implemented 18 Nov) is tested on desktop loopback, between Android 17 and desktop nodes on emulator links, and through both phone Bluetooth relays (zero-route discovery through a phone passed 22 Nov). Not built: LAN broadcast neighbour discovery, public-infrastructure announcements, the private directory, relay credit (PENDING E-18). Link codes do not rotate on a timer (owner decision D-8, 1 Dec 2026; [discovery decision 8](discovery.md)). See [Tests and evidence](#tests-and-evidence) and PENDING.
+
+## Goal and scope
+
+A node can send to a pinned contact **without any configured route**, as long as some chain of Pathweft links connects them. Relays on a discovered path learn no node IDs, keys or message IDs; they see only a label, sizes and timing.
+
+In scope:
+- Neighbour learning over **explicitly listed discovery links** (see below).
+- On-demand route requests and replies, path labels, route caching, failure handling.
+- A crude link cost.
+- Backwards compatibility with existing builds, frames and manually configured routes.
+
+Deferred (later steps):
+- **LAN broadcast neighbour discovery.** No two reachable machines currently share a LAN to prove it; macOS gates local-network access by launcher context (see LAN test) and Android may need a multicast lock.
+- Public-infrastructure announcements and the backbone; the private directory (DHT).
+- Relay credit (the accounting layer is noted below but not built).
+
+All three are PENDING E-18 (owner decisions D-8, 1 Dec 2026: public relays are dedicated devices trusted only by a saved key; the directory needs an answer for devices without a clock, such as the Pi Zero).
+
+## Design rules (from review)
+
+1. **No stable identifiers in flooded frames.** A route request reaches strangers off the path, so it carries neither the requester's nor the target's node ID or public key.
+2. **No clocks.** Devices may be offline with drifting clocks (a Pi Zero has no battery-backed clock). On-demand discovery uses a fresh random nonce per request, not time rotation. Time rotation is kept for later beacons and the directory.
+3. **Answer only pinned contacts; silence otherwise.** A target replies only if the requester proves it is one of the target's pinned contacts. Anyone else, including someone who once saw the target's card but is not pinned, gets no reply, which is indistinguishable from the target being absent.
+4. **Pure core, I/O at the edge.** The protocol is a state machine in `pathweft-core` (no sockets, explicit time input). The node feeds it frames and timer ticks and performs the sends it asks for.
+
+## Opt-in discovery links
+
+Discovery is **off unless configured**. A node's configuration (desktop `Config` and Android settings) gains an optional `links` list, empty by default, so existing saved settings on the phones and the Pi load unchanged and no new frame is ever sent unless a link is listed:
+
+```json
+"links": [ {"address": "127.0.0.1:47101", "kind": "ble"}, {"address": "192.168.1.20:39000", "kind": "lan"} ]
+```
+
+`kind` (`lan`, `ble`, or `other`) sets the link cost. A node only sends `hello` and discovery frames over listed links, so existing tests, demo scripts and peers running older builds see exactly today's traffic. Neighbours are learned only through listed links: a node that receives a `hello` but has no listed link back to the sender cannot answer it and ignores it.
+
+## Frames
+
+Today a network frame is a bare `Envelope` JSON object (with `version`, `id`, …). New frames are JSON objects with a top-level `"frame"` field, which no envelope has. A receiver that sees `"frame"` parses a new frame; otherwise it parses a legacy envelope exactly as today. Old builds reject new frames as invalid (counted, no other effect), so mixed networks keep their manual routes.
+
+All new frames are small: at most 2 KiB except `hop`, which carries a sealed envelope within the existing 32 KiB frame bound. With identity v2 the sealed part of `route_request` is 206 bytes (64-byte identity + 8-byte counter + 86-byte auth box + 48 bytes of sealed-box overhead; the bound is 512) and a whole `route_request` frame is about 616 bytes, so the 2 KiB bound is unchanged (a test asserts both).
+
+| Frame | Fields | Purpose |
+|---|---|---|
+| `hello` | `link` (16 random bytes, per outgoing link), `heard` (≤ 16 values of 16 bytes: echoes and, on protected Bluetooth links, same-neighbour entries, see below), `powered` (bool) | Neighbour and link binding |
+| `route_request` | `req` (16 random bytes), `link`, `tag` (16 bytes), `sealed` (anonymous sealed box), `hops_left`, `cost`, `powered_path` | Find a contact |
+| `route_reply` | `req`, `link`, `label` (16 random bytes), `cost`, `proof` | Path found |
+| `route_error` | `link`, `label` | Path broken |
+| `hop` | `link`, `label`, `dir` (`toward_target` / `toward_requester`), `sealed` (base64) | Carry a sealed envelope along a path; relays cannot read it |
+
+## Neighbour and link binding
+
+Each node sends `hello` over every listed link when it starts and then every 30 s, with a fresh random `link` code per link (rotated on reconnect; never the node ID). For each code `x` received in the last 90 s, `heard` contains the echo `SHA-256("pathweft/heard/v1" ‖ x ‖ own_code)[0..16]`, bound to the sender's own code so one neighbour cannot copy another's hello to impersonate it. The heard list keeps 16 codes; when it is full, the oldest code that is **not** a bound neighbour is dropped first, so a flood of hellos from strangers (who can never bind) cannot push real neighbours out (decided 23 Nov 2026, discovery review D-2).
+
+When node A receives a `hello` with code `b` whose `heard` list contains `SHA-256(prefix ‖ a ‖ b)[0..16]`, where `a` is A's code on listed link P, A binds **incoming code `b` → outgoing link P**. Every later frame from B carries B's current `link` code, so A knows which port leads back. This works with the existing frame-agnostic Bluetooth adapters, including Android's two arrival-ordered slots, because binding uses codes, not port order. Bindings expire after 90 s without a `hello`.
+
+### One Bluetooth link per neighbour (E-40, 16 December 2026)
+
+Two phones that dial each other have two links, and a phone that changed its Bluetooth address is dialled once more. Each link takes one of the four seats on both phones, so a third phone might find no seat. Neither the radio nor the anonymous handshake shows that both links lead to the same neighbour. The greetings do.
+
+On a protected Bluetooth link L, a node adds to `heard` one entry for each of its other protected Bluetooth links M (at most 4): `SHA-256("pathweft/same-neighbour/v1" ‖ code ‖ binding(L) ‖ binding(M))[0..16]`. `code` is the neighbour's link code on M, and `binding` is the hash of a link's handshake ([protected links](protected-links-spec.md), section 11). It says: "I am the other end of M, too." The neighbour on L computes the same value from its own code on M. If it finds it, both links lead to the same node.
+
+- **Nobody else can make the entry.** Only the two ends of M know the code, because it is sent only inside M. And nobody can pass it on: the two handshakes make it useless on any other link. So a neighbour cannot get a link to somebody else closed. (A device that carries all the bytes of a link between two nodes, like a longer cable, is not noticed. Then the link really does lead to that node.)
+- **Both sides keep the same link:** the one that opened first. Two links that opened within 5 seconds count as opened together, because the two sides may not agree on the order. Then the one with the smaller `binding` stays.
+- **Nothing gets lost.** A side that finds out greets the neighbour on all these links at once, and from then on uses only the one that stays: bindings, labels and running searches move there. Its greeting gets there first, so the neighbour has done the same before anything else arrives. Nobody searches again. A second link to a neighbour does not count as a new neighbour.
+- **One side closes the others.** It is the side that dialled the link with the smallest `binding`; both know that. It decides when the link that stays has just carried such a greeting, so it surely works, and closes the others one second later. If the link that stays ends first, nothing is closed and the paths move again.
+- **At most four closings in five minutes for one link that stays.** An adapter that dials again at once, as the one for computers does today, then keeps its second link, because a new link each second would cost more.
+- **Older versions** ignore the entries and send none. Both links then stay, as before.
+
+The entries use room in `heard`. If it gets too small, codes of strangers are left out first.
+
+## Finding a contact
+
+Requester R wants a path to pinned contact T (public identity `T_pk`: 64 bytes, X25519 half then Ed25519 half; identity v2):
+
+1. R picks a random `req`, computes `tag = SHA-256("pathweft/route-request/v1" ‖ T_pk ‖ req)[0..16]` over all 64 bytes of `T_pk`.
+2. `sealed` = libsodium `crypto_box_seal` (anonymous sealed box) to the X25519 half of `T_pk`, containing R's whole 64-byte public identity (validated like any parsed key), a **counter**, and `auth = crypto_box(R → T, "pathweft/route-auth/v1" ‖ req ‖ counter)`. The counter is per contact, persisted by R and strictly increasing; T persists the highest counter seen from each contact and treats anything not higher as a replay (silence). This gives replay protection without clocks.
+3. R sends `route_request` to all bound neighbours with `hops_left` chosen at random from 6–8 and `cost` at random from 0–2, so a first-hop neighbour cannot be sure its neighbour is the requester.
+
+Each relay:
+- **Drops** if relaying is off (it still answers requests aimed at itself), if `hops_left = 0`, if the neighbour exceeds its request rate (10 per second, burst 20), or if the frame is malformed.
+- **Checks whether it is the target:** `tag == SHA-256(prefix ‖ own_pk ‖ req)[0..16]` (`own_pk` is the full 64 bytes).
+- **Otherwise forwards** to every other bound neighbour, adding the incoming link's cost and decrementing `hops_left`. It remembers `req → incoming link` in a dedicated request cache (1024 entries, 60 s, separate from the message-ID cache). When the cache is full, a new request makes room by dropping the oldest entry of the neighbour holding the most places; that neighbour cannot push out its own entries, and the node's own requests are never dropped (decided 23 Nov 2026, discovery review D-4). It forwards a later copy of the same `req` only if its cost is lower than every copy it already forwarded, at most 3 copies per `req`.
+
+Target T:
+- With relaying on, **forwards the request exactly as a relay would** (first copy, then better-cost copies up to 3), so its neighbours cannot tell from its silence that it is the one sought (decided 23 Nov 2026, discovery review D-1). With relaying off it forwards nothing, like any node.
+- Opens `sealed`; checks the enclosed public key is a **pinned contact**, that `auth` authenticates under that pair, and that the counter is fresh. If not, **silence**.
+- Waits 300 ms for other copies, then replies once along the cheapest copy's reverse link: a random path `label` and `proof = crypto_box(T → R, "pathweft/route-proof/v1" ‖ req ‖ label ‖ cost)`. The purpose strings keep these boxes distinct from each other and from message envelopes (`pathweft/box/v1`), even though they use the same key pair.
+
+Each relay installs a label **only for a `req` it has pending, only once per `req`, and at most 32 labels per neighbour**, so one neighbour cannot fill the table. Passing the reply back, it installs: **toward target** = the link the reply came from, **toward requester** = the link the request came from (labels: at most 256, 10 min idle lifetime, refreshed by traffic). R verifies `proof` with T's pinned key, so a relay cannot forge a path or redirect R to itself. R maps **destination T → label**; T maps **requester R → label**.
+
+**One label to send on, one spare (E-51, 16 December 2026).** An endpoint sends to a contact on the label it got last. The label before it stays open for what that contact sends. This matters when two contacts look for each other at the same moment, as they do when a new link comes up between them. Each one answers the other and maps its own new label. Then the answer to its own request arrives, and it maps that label instead. Both answers cross, so each of them now sends on the label that the other one had mapped before. Until this change the old label was closed at once: both got `route_error`, both started over at the same time, and the answers could cross again, for minutes. There is at most one spare per contact. A spare closes when the next label arrives, when its link ends or after 10 minutes without traffic, and it gives way when a new path needs its place in the label limits. Nothing changes on the wire.
+
+## Sending along a path
+
+Endpoints send `hop {label, dir, sealed}`. `sealed` is libsodium `crypto_box_seal` to the X25519 half of the **destination endpoint's public identity** (the requester knows the target's pinned key; the target learned the requester's key from the request). Its plaintext is the purpose string `pathweft/hop/v1` followed by the unchanged, end-to-end-authenticated envelope's JSON bytes. On the wire `sealed` is base64: hex would double it, and a maximum-size redelivery (an envelope nested in an envelope) would then exceed the 32 KiB frame bound. The codec is a small strict base64 in `discovery.rs`; no dependency was added.
+
+Relays forward by label and direction only. They never open, parse or log the sealed bytes; only the frame length is checked (at most 24,000 bytes, `MAX_SEALED_HOP_BYTES`, before anything else). The receiving endpoint checks the label, direction and arrival link as before, then opens the box, checks the purpose string, parses and validates the envelope, and checks `envelope.destination` is its own ID before delivering it. A box sealed to another key, with another purpose string, with an inner destination that is not this node, or that is too long, is dropped silently. Duplicate rejection, hop budget, opt-out and decryption of the message then work as today. Receipts, receipt requests and redeliveries go back with `dir = toward_requester`.
+
+**Hop limits (24 Nov 2026, E-5).** Each label keeps a token bucket per direction: 100 `hop` frames a second, burst 200. A frame is charged after the arrival checks (the expected neighbour and direction) and before it is forwarded or its box is opened; a frame over the limit is dropped and does not keep the label alive. The bucket is per label, not per neighbour, so a flood on one path cannot starve other paths that share the same link. A `hop` frame on an unknown label is answered with `route_error` at most 10 times a second per neighbour (burst 20), separately from the request budget. Node `status` counts the dropped frames in `discovery.hops_rate_limited`. The highest honest rate measured on one label was about 40 frames a second (a loopback mailbox backlog), in bursts of at most 3. The wire format is unchanged.
+
+Measured sizes (a maximum 512-byte text of 4-byte characters; JSON frame): the text envelope is about 3.2 KB and its hop frame about 4.5 KB; the redelivery wrapping it is about 12.9 KB and its hop frame about 17.4 KB. The worst valid envelope (4,112-byte ciphertext, all three-digit values) is about 17 KB, about 23 KB as a frame, inside 32 KiB. A test builds the largest text and redelivery envelopes and asserts the hop frames fit.
+
+If a relay cannot pass a `hop` on (connect or write failure, label unknown), it drops the label and sends `route_error` back toward the sender. Endpoints invalidate the label and rediscover. A relay that silently drops is detected end to end by the existing receipt timeout and recovery.
+
+## Integration with sending
+
+- **Manual routes win.** If a configured or `route`-command next hop exists for the destination, it is used exactly as today. Discovery is only tried when there is none and the destination is a pinned contact.
+- **One discovery per destination at a time,** with backoff 1, 2, 4, 8, 16, 30 s after failures, so 64 queued outbox entries cannot become 64 floods.
+- **A new neighbour ends these pauses (E-56, 16 December 2026).** It may be the way to a contact, or the contact itself. Searches that failed may start again at once, and running ones start again, because the neighbour has not seen them. The node then searches for the contacts that something waits for, at most 8, those who have waited longest first. This happens at most 3 times in 15 seconds, so a link that comes and goes cannot make a node flood. The regular greeting of a neighbour that stays does not count.
+- **Frames leave in the order in which they were decided (E-58, 16 December 2026).** On a protected link that is open, a frame gets its place in the link's queue before the node does anything else with the decision. Until then the first message on a new path could overtake the `route_reply` that tells the neighbour about it. The neighbour did not know the label, dropped the message and answered `route_error`, and the message waited for its next try.
+- `send` waits for discovery within its existing timeout. The outbox worker, receipt queries and redelivery treat "discovering" like a temporarily unreachable next hop and use their existing schedules. When a path to a contact is found, what waits for that contact goes out at once instead (E-56), at most every 5 seconds per contact.
+
+## For a screen about the network (D-56, 16 December 2026)
+
+One control request tells a screen everything about the network: `{"command":"network","watching":true}`. A list of more than 100 people goes on with `"start"`, if the reply has `next_start`.
+
+- **`people`**: every contact that is not blocked. `path` says over which kind of link it starts, how many links it has (`hops`, the fewest and the most that are possible) and since when there is one without a gap. A route that was set by hand is `{"over":"fixed"}`. `looking` is there while the first search since the screen opened runs, `waiting` counts the person's own messages that wait, and `reached_ms` is when the contact last proved to be there: they answered a search, looked for us, or anything else came from them (not what was fetched from a mailbox).
+- **`lately`**: the last 50 events, newest first, only in memory: a path found or lost, a text of the person confirmed (not keys and other things that nobody wrote), packets passed on, a link opened or closed. No text, no message ID, and for packets that were passed on not even for whom. A path that was dropped because nobody used it is not "lost".
+- **`since_ms`**, **`passed_on`**, **`relay`**, **`finds_paths`**.
+
+**Whom the node looks for.** Normally only for those that something waits for. So a friend in the same room would have no path on the screen. While requests with `watching` come in (the last one at most 15 seconds ago), the node also looks for every contact without a path: one search every 250 ms at most, each contact once a minute, and all of them again when a new neighbour appears. The pauses after failed searches stay. When the screen closes, this stops, and when it opens again, everything begins anew.
+
+**A path counts on the screen only with a sign of life in the last 10 minutes,** by the clock on the wall. The devices on the way drop an unused path after that time. A phone's other timers stand still while it sleeps, so it may still have the path, and nobody told it when the contact left. Somebody who was quiet for longer is shown without a path and looked for, and after 8 minutes already, so that the row need not change. `State::whom_to_look_for` is the only place that decides it, because the owner wants to change it later ([D-57](discovery.md#a-path-to-everyone-always-d-57)).
+
+**How long a path is.** Who asked for a path knows what its request started with (0 to 2, at random) and takes it off the cost in the answer. The rest is the sum of its links and relays (see Cost), and the shortest path that costs as much is shown. A longer path over cheaper links could cost the same, and a relay could lie, so this is an estimate. The other end of the path does not know the start, so it knows the length only roughly. While its own screen is open it searches once itself, also when there is a path already (`Input::Look`). Then both know it. Phones say that they run on a battery (`powered` is off by default on Android), otherwise a path through four phones would cost as much as one through three.
+
+**A late answer counts.** A search waits 3 seconds for an answer, but the contact sends on the new label from the moment of its answer. So the node remembers its requests for 60 seconds, as the devices on the way do, and takes a path from an answer that comes after the search has ended or begun anew. Otherwise a question about a path that works could break it. An answer to an older request than the last one that was answered does not count: the contact has left that label.
+
+**When a contact was last reached** is saved in `<control>.reached.json`, at most once a minute and when the node stops. It is only a hint for the person. A file that cannot be read is deleted and does not keep the node from starting.
+
+## Cost (crude, unauthenticated)
+
+Link cost: LAN/TCP 1, Bluetooth 4, unknown 4; +2 for each relay not on mains power (`powered` false). Path cost is the sum. Relays could lie about cost; this is accepted for step 1 and stated in the docs. The best-path policy (reliable first, plugged-in preferred) is approximated by this metric; per-message preferences come later.
+
+## Who learns what
+
+| Observer | Learns | Does not learn |
+|---|---|---|
+| Off-path listener or stranger relay that only sees a route request | That some request with a random tag passed by, its rough hop count and cost | Who is asking, who is sought; cannot link two requests for the same person (fresh nonce each time) |
+| The requester's direct neighbour | That its neighbour **may** be the requester (randomised starting hop count and cost blur this, but do not hide it reliably). Since D-56 also roughly how many contacts are looked for in a row while the requester's Network screen is open. Devices further away see the same series | Who is sought |
+| The target's direct neighbour | From the reply's low cost, that its neighbour may be the target | Who is asking |
+| Someone holding T's public key (e.g. saw T's card) but **not** pinned by T | Can compute whether a passing request targets T; if on the path, can see T answer a real contact's request | Gets **no reply** to its own or replayed requests, and a target forwards requests like any relay (fixed 23 Nov, review D-1), so it cannot actively probe whether T is present; cannot learn who is asking |
+| An ex-contact still pinned by T | Can locate T by asking (the reply proves presence) | — remove them from contacts to stop this |
+| A contact | That we are there, whenever we look for them. Since D-56 that is also when our Network screen opens, not only when we write to them. From the counter in our request also how often we looked for them since they last heard from us | Whom else we look for |
+| A direct neighbour on a protected Bluetooth link | How many codes we have heard lately (the length of `heard`), and since E-40 also how many other protected Bluetooth links we have, up to 4 | To whom they lead, or whether two of its own contacts are among them |
+| On-path relay carrying `hop` frames | A label, frame sizes and timing, and which side started the exchange (from `dir`). It can link all of one pair's messages that use the same label during the label's lifetime. Relays cannot spot repeats; they pass at most 100 hop frames a second per label and direction (burst 200) | Sender and recipient node IDs, public keys, message IDs, receipts versus texts, contents (all inside the sealed box) |
+| On-path relay on a **manually configured** route | Both node IDs and message IDs: manual routes still send plain envelopes | Message contents |
+| Radio observer | Pathweft-level codes rotate per link and per request, but **Mac and Linux advertise from fixed Bluetooth addresses**, so anonymity holds at the Pathweft level only on those | — |
+
+Sizes and timing can still hint at what a message is (a receipt is small, a text may be larger), and a relay seeing the same label from both neighbours knows a conversation exists between two unknown parties.
+
+## Known limits
+
+- A node that loses its counter file but keeps its identity is ignored by its contacts until its counter passes the value they stored. Its contacts asking first does restore reachability (checked in code and covered by a test): a contact that has lost nothing sends a request with its own counter, the node, which no longer remembers any counter for that contact, accepts it and installs a path, and both sides can then send over that path. This lasts only while the path label lives (10 minutes idle). Afterwards the node's own requests are ignored again, and requests it forgot the history of could be replayed once, until its counter file is rebuilt.
+- Hop frames are limited per label (above), so a neighbour with several labels through a relay can send that many times the per-label rate. Cost values are unauthenticated, and manual routes expose both IDs (above).
+- Frames are matched to neighbours by their code, not the connection they arrived on (discovery review D-3). Whoever sniffs a neighbour's code on unprotected (legacy) LAN or Bluetooth traffic can act as that neighbour. Protected Links encrypt the codes; the owner decided on 23 Nov 2026 to leave this as a known limit until legacy mode is removed in Phase 5 (PENDING S-13).
+- Two links are noticed only if both are protected Bluetooth links. Links over LAN, and links of adapters of another kind, all stay.
+- During a sustained hello flood, a brand-new neighbour may need several hello rounds to bind (bound neighbours are kept; see above).
+
+## Bounds summary
+
+Discovery only over listed links; request cache 1024 entries / 60 s; labels 256 / 10 min idle, 32 per neighbour, at most one spare per contact; request rate 10/s per neighbour (burst 20); `hop` frames 100/s per label and direction (burst 200); `route_error` answers to unknown labels 10/s per neighbour (burst 20); `hops_left` ≤ 8; ≤ 3 forwarded copies per request; hello every 30 s, bindings 90 s; ≤ 4 same-neighbour entries per hello, ≤ 4 closed second links in 5 minutes for one link that stays; discovery backoff up to 30 s; one discovery per destination.
+
+## Tests and evidence
+
+- **Core state machine** (`pathweft-core/src/discovery.rs`): 17 simulation tests with virtual time cover a line of four nodes, cheaper-of-two paths, partition and heal, relay off, a relay dropping `hop` frames, request flooding and the rate limit, unpinned requester (silence), replayed request, forged reply, hello copying, a fake reply racing the genuine one, binding expiry and backoff. Four more (24 Nov 2026, E-5) cover the hop limits: a flood on one path is bounded while another path through the same relay still delivers, an honest burst of 64 messages each way passes with no drops, an endpoint opens at most the burst at once, and unknown-label errors are bounded and separate from the request budget. A rate-limited reply hello is now owed and sent as soon as the 1 s limit allows; `scripts/discovery_demo.py` (three processes started back to back, zero routes) passed 5/5 with the fix and failed 3/3 without it.
+- **Node** (`pathweft-node`): opt-in `links` and `powered` config (Android settings too; old saved settings still load); legacy and discovery frames share a listener; counters in a private `<control>.discovery.json`; discovered paths are used only without a manual route, for send, outbox, receipts and recovery; `status` shows a `discovery` summary.
+- **Hardware and emulator:** between Android 17 and desktop nodes on emulator links, and over both phone BLE relays (zero-route discovery through a phone passed 22 Nov). Details in Android BLE and the device checklist.
+- **Deviations from the original plan:** discovered paths do not use the envelope hop budget (labels are bounded paths of at most 8 hops); a queued message's first discovery counts toward its retry backoff.
+
+## Enabling discovery and live links (switch step)
+
+- `Config` and Android `Settings` gain `discovery: bool` (serde default `false`, so old saved settings still load). The discovery runtime starts when `discovery` is true **or** `links` is non-empty. With both off nothing changes: no runtime, no timers, no state file, no new traffic.
+- Two control requests change the link set on a running node: `{"command":"link_up","address":"127.0.0.1:47101","kind":"ble"}` and `{"command":"link_down","address":"127.0.0.1:47101"}`. `link_up` reuses the link id when the address is already listed (and updates its kind), otherwise allocates a new id, then feeds `Input::LinkUp`, so the first hello is sent immediately. `link_down` removes the entry and feeds `Input::LinkDown`; an unknown address is a harmless no-op. Both are refused with "discovery is not enabled on this node" when the runtime is absent. `link_up` also refuses port 0 and more than 16 live plus static links. Live links are in memory only and are not written to the config.
+- CLI: `pathweft link up --socket S --address A --kind lan|ble|other` and `pathweft link down --socket S --address A`.
+- Tested (loopback, automated): two nodes with `discovery: true` and no links, `link_up` live on each side, a `send` delivered over the discovered path, then `link_down`; validation limits; refusal when discovery is off.

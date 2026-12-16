@@ -35,7 +35,7 @@ def write_frame(stream, value):
 class Network:
     def __init__(self, binary, relay=True):
         self.binary = binary
-        self.temp = tempfile.TemporaryDirectory(prefix="pw-")
+        self.temp = tempfile.TemporaryDirectory(prefix="pw-", dir="/tmp")
         self.root = Path(self.temp.name)
         self.processes, self.logs, self.identities, self.addresses = {}, {}, {}, {}
         try:
@@ -43,7 +43,7 @@ class Network:
                 self.identities[name] = self.cli("identity", "new", "--out", self.root / f"{name}.key")
             for name in "ABC":
                 config = {"name": name, "identity": f"{name}.key", "control_socket": f"{name}.sock",
-                          "listen": "127.0.0.1:0", "contacts": [self.identities[n]["public_key"] for n in "ABC" if n != name]}
+                          "listen": "127.0.0.1:0", "protected_links": False, "forward_secrecy": False, "contacts": [self.identities[n]["public_key"] for n in "ABC" if n != name]}
                 if name == "B":
                     config["relay"] = relay
                 path = self.root / f"{name}.json"
@@ -84,8 +84,8 @@ class Network:
             assert reply["ok"], reply
             return reply["result"]
 
-    def wait_for(self, name, predicate):
-        deadline = time.monotonic() + 5
+    def wait_for(self, name, predicate, timeout=5):
+        deadline = time.monotonic() + timeout
         last = None
         while time.monotonic() < deadline:
             if self.processes[name].poll() is not None:

@@ -1,5 +1,7 @@
 [workspace]
 members = ["crates/pathweft-core", "crates/pathweft-node", "crates/pathweft-cli", "crates/pathweft-android", "crates/pathweft-ble"]
+# Fuzzing (cargo-fuzz, nightly) is its own workspace: see fuzz/README.md.
+exclude = ["fuzz"]
 resolver = "3"
 
 [workspace.package]

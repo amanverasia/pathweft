@@ -7,7 +7,6 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import org.json.JSONArray
 import org.json.JSONObject
 
 /** On-demand saved-message UI; no durable-message polling is added to the main screen. */
@@ -24,13 +23,19 @@ class SavedMessageDialogs(private val activity: Activity) {
         return false
     }
 
-    private fun request(operation: String, messageId: String? = null, action: (JSONObject) -> Unit) {
+    private fun request(
+        operation: String,
+        messageId: String? = null,
+        source: String? = null,
+        action: (JSONObject) -> Unit,
+    ) {
         if (!running()) return
         val payload = JSONObject()
         messageId?.let { payload.put("message_id", it) }
+        source?.let { payload.put("source", it) }
         NodeController.submit(operation, payload) { response ->
-            activity.runOnUiThread {
-                if (response.optBoolean("ok")) action(response.getJSONObject("result"))
+            activity.ifOpen {
+                if (response.optBoolean("ok")) action(response.optJSONObject("result") ?: JSONObject())
                 else Toast.makeText(activity, response.optString("error", "Operation failed"), Toast.LENGTH_LONG).show()
             }
         }
@@ -60,30 +65,14 @@ class SavedMessageDialogs(private val activity: Activity) {
             .setNegativeButton("Close", null).show()
     }
 
-    private fun JSONObject.recoveryError(): String? = listOf(
-        "last_error", "last_query_error", "last_redelivery_error",
-    ).map { optString(it, "") }
-        .filter { it.isNotBlank() && it != "null" }
-        .joinToString(", ")
-        .takeIf { it.isNotEmpty() }
-
     private fun showOutgoing(result: JSONObject) {
         val column = column()
         val mutable = !result.optBoolean("storage_error")
         if (!mutable) text(column, "Storage error. Restart Pathweft before changing saved messages.")
-        val entries = result.optJSONArray("entries") ?: JSONArray()
-        if (entries.length() == 0) text(column, "No saved outgoing messages.")
-        for (index in 0 until entries.length()) {
-            val json = entries.getJSONObject(index)
-            val entry = OutgoingEntry(
-                id = json.getString("message_id"),
-                recipient = json.getString("recipient"),
-                state = json.getString("state"),
-                attempts = json.optInt("attempts"),
-                receiptQueries = json.optInt("receipt_queries"),
-                redeliveries = json.optInt("redeliveries"),
-                lastError = json.recoveryError(),
-            )
+        // Key offers and other entries the node queues for itself are not saved messages: never list them.
+        val outgoing = SavedMessages.parseOutgoing(result.optJSONArray("entries"))
+        if (outgoing.entries.isEmpty()) text(column, "No saved outgoing messages.")
+        for (entry in outgoing.entries) {
             text(column, "${entry.headline()}\n${entry.details()}")
             if (mutable && entry.canCancel) {
                 button(column, "Cancel queued message") {
@@ -105,23 +94,20 @@ class SavedMessageDialogs(private val activity: Activity) {
         val column = column()
         val mutable = !result.optBoolean("storage_error")
         if (!mutable) text(column, "Storage error. Restart Pathweft before reading or changing saved messages.")
-        val entries = result.optJSONArray("entries") ?: JSONArray()
-        if (entries.length() == 0) text(column, "No saved incoming messages.")
-        for (index in 0 until entries.length()) {
-            val json = entries.getJSONObject(index)
-            val entry = IncomingEntry(
-                id = json.getString("message_id"),
-                source = json.getString("source"),
-            )
+        val entries = SavedMessages.parseIncoming(result.optJSONArray("entries"))
+        if (entries.isEmpty()) text(column, "No saved incoming messages.")
+        val shared = SavedMessages.sharedIds(entries)
+        for (entry in entries) {
             text(column, entry.headline())
             if (mutable) {
+                val source = entry.source.takeIf { entry.id in shared }
                 button(column, "Read message") {
-                    request("inbox_read", entry.id) { showIncomingText(it) }
+                    request("inbox_read", entry.id, source) { showIncomingText(it) }
                 }
                 button(column, "Forget message") {
                     confirmForget(
                         "Forget this incoming message? Its local text is removed and Pathweft stops sending receipts for it.",
-                    ) { request("inbox_forget", entry.id) { showInbox() } }
+                    ) { request("inbox_forget", entry.id, source) { showInbox() } }
                 }
             }
         }
@@ -131,7 +117,11 @@ class SavedMessageDialogs(private val activity: Activity) {
     private fun showIncomingText(result: JSONObject) {
         val content = ScrollView(activity).apply {
             addView(TextView(activity).apply {
-                text = result.getString("text")
+                text = SavedMessages.formatIncomingBody(
+                    result.getString("text"),
+                    result.opt("plain_after_secure") == true,
+                    result.opt("unconfirmed") == true,
+                )
                 setPadding(32, 16, 32, 16)
                 setTextIsSelectable(true)
             })
@@ -139,6 +129,7 @@ class SavedMessageDialogs(private val activity: Activity) {
         AlertDialog.Builder(activity)
             .setTitle("From ${SavedMessages.shortId(result.optString("source"))}")
             .setView(content).setNegativeButton("Close", null).show()
+        NodeController.markRead(ChatKey(result.getString("source"), false), setOf(result.getString("message_id")))
     }
 
     private fun confirmForget(message: String, action: () -> Unit) {

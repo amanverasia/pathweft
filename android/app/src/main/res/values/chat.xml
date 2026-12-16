@@ -1,0 +1,31 @@
+<resources>
+    <string name="inbox_title">Inbox</string>
+    <string name="inbox_open">Open Inbox</string>
+    <string name="inbox_messages">Chat messages</string>
+    <string name="inbox_invites">Group invitations</string>
+    <string name="inbox_new_invite">New group invitation</string>
+    <string name="inbox_new_message">New message</string>
+    <string name="inbox_review_invite">Review in Groups</string>
+    <string name="inbox_new_chat">New chat</string>
+    <string name="inbox_empty">No conversations yet. Start a chat or create a group.</string>
+    <string name="inbox_no_contacts">Add a contact on the main screen to start a personal chat.</string>
+    <string name="inbox_loading">Loading conversations…</string>
+    <string name="inbox_partial">Some conversations could not be loaded. Trying again…</string>
+    <string name="inbox_stopped">Start the network to see your conversations.</string>
+    <string name="inbox_main">Back to Pathweft</string>
+    <string name="inbox_alerts_off">Notifications are off. Open settings</string>
+    <string name="inbox_unread">%1$d unread</string>
+    <string name="inbox_all_read">All caught up</string>
+    <string name="inbox_group">Group · %1$s</string>
+    <string name="inbox_personal">Personal · %1$s</string>
+    <string name="chat_delivery">Delivery details</string>
+    <string name="chat_receipts">Delivered means the device confirmed receipt. It does not tell you whether anyone read the message.</string>
+    <string name="chat_details">Details</string>
+    <string name="chat_delete">Delete chat</string>
+    <string name="chat_delete_confirm">Delete this chat?</string>
+    <string name="chat_delete_note">This deletes your chat with %1$s from this phone, also messages that still wait to be sent. The other person keeps their copy. You cannot undo this.</string>
+    <plurals name="inbox_review_count">
+        <item quantity="one">Review %1$d group invitation</item>
+        <item quantity="other">Review %1$d group invitations</item>
+    </plurals>
+</resources>

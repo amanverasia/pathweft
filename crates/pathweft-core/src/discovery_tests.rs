@@ -28,15 +28,25 @@ struct SimNode {
     failed: Vec<NodeId>,
     invalidated: Vec<NodeId>,
     no_route: Vec<NodeId>,
+    /// Links that turned out to lead to one neighbour, and those that the node wants to close.
+    same: Vec<Vec<LinkId>>,
+    closes: Vec<LinkId>,
     sent: Vec<(LinkId, Frame)>,
 }
 
 struct Net {
     nodes: Vec<SimNode>,
     peers: HashMap<(usize, LinkId), (usize, LinkId)>,
+    /// The handshakes of the Bluetooth links, and the number of the next one.
+    handshakes: HashMap<(usize, LinkId), Handshake>,
+    next_handshake: u8,
     cut: HashSet<(usize, usize)>,
     drop_hops_at: HashSet<usize>,
-    queue: VecDeque<(usize, LinkId, Vec<u8>)>,
+    /// What is on its way, and when it arrives: a frame, or the end of the link.
+    queue: VecDeque<(u64, usize, LinkId, Option<Vec<u8>>)>,
+    delay_ms: u64,
+    /// Frames that arrived before this side knew the link. They wait for it, as in a socket.
+    early: Vec<(usize, LinkId, Vec<u8>)>,
     now: u64,
 }
 
@@ -70,6 +80,8 @@ impl Net {
                     failed: vec![],
                     invalidated: vec![],
                     no_route: vec![],
+                    same: vec![],
+                    closes: vec![],
                     sent: vec![],
                 }
             })
@@ -77,9 +89,13 @@ impl Net {
         Self {
             nodes,
             peers: HashMap::new(),
+            handshakes: HashMap::new(),
+            next_handshake: 100,
             cut: HashSet::new(),
             drop_hops_at: HashSet::new(),
             queue: VecDeque::new(),
+            delay_ms: 0,
+            early: Vec::new(),
             now: 1_000,
         }
     }
@@ -101,10 +117,53 @@ impl Net {
         self.nodes[b].links.push((lb, kind));
         self.peers.insert((a, la), (b, lb));
         self.peers.insert((b, lb), (a, la));
-        self.input(a, Input::LinkUp { link: la, kind });
-        self.input(b, Input::LinkUp { link: lb, kind });
+        if kind == LinkKind::Ble {
+            let binding = LinkBinding::for_test(self.next_handshake);
+            for (end, dialled) in [((a, la), true), ((b, lb), false)] {
+                self.handshakes.insert(end, Handshake { binding, dialled });
+            }
+            self.next_handshake += 1;
+        }
+        self.link_up(a, la, kind);
+        self.link_up(b, lb, kind);
         self.drain();
         (la, lb)
+    }
+    fn link_up(&mut self, n: usize, link: LinkId, kind: LinkKind) {
+        let handshake = self.handshakes.get(&(n, link)).copied();
+        let up = Input::LinkUp {
+            link,
+            kind,
+            handshake,
+        };
+        self.input(n, up);
+        let here = |(to, l, _): &mut (usize, LinkId, Vec<u8>)| (*to, *l) == (n, link);
+        let early: Vec<_> = self.early.extract_if(.., here).collect();
+        for (to, link, bytes) in early.into_iter().rev() {
+            self.queue.push_front((self.now, to, link, Some(bytes)));
+        }
+    }
+    /// Carry out what the nodes ask for: close links, at both ends. Returns how many.
+    fn close_links(&mut self) -> usize {
+        let mut closed = 0;
+        for n in 0..self.nodes.len() {
+            for link in std::mem::take(&mut self.nodes[n].closes) {
+                self.disconnect(n, link);
+                closed += 1;
+            }
+        }
+        closed
+    }
+    /// Node `n` closes a link. It gets nothing from there any more, not even what is on its way.
+    /// The other side still gets what came before the end.
+    fn disconnect(&mut self, n: usize, link: LinkId) {
+        if let Some((peer, peer_link)) = self.peers.remove(&(n, link)) {
+            self.queue.retain(|(_, to, l, _)| (*to, *l) != (n, link));
+            self.input(n, Input::LinkDown { link });
+            self.queue
+                .push_back((self.now + self.delay_ms, peer, peer_link, None));
+            self.drain();
+        }
     }
     fn cut(&mut self, a: usize, b: usize) {
         self.cut.insert((a, b));
@@ -133,8 +192,9 @@ impl Net {
                         }
                         continue;
                     }
+                    let bytes = frame.to_bytes().unwrap();
                     self.queue
-                        .push_back((peer, plink, frame.to_bytes().unwrap()));
+                        .push_back((self.now + self.delay_ms, peer, plink, Some(bytes)));
                 }
                 Output::RouteFound { destination } => self.nodes[n].found.push(destination),
                 Output::RouteFailed { destination } => self.nodes[n].failed.push(destination),
@@ -142,6 +202,8 @@ impl Net {
                     self.nodes[n].invalidated.push(destination)
                 }
                 Output::NoRoute { destination } => self.nodes[n].no_route.push(destination),
+                Output::SameNeighbour { links } => self.nodes[n].same.push(links),
+                Output::CloseLink { link } => self.nodes[n].closes.push(link),
                 Output::Deliver { envelope } => self.nodes[n].delivered.push(envelope),
                 Output::DeliverDatagram {
                     source,
@@ -153,9 +215,24 @@ impl Net {
         }
     }
     fn drain(&mut self) {
-        while let Some((n, _l, bytes)) = self.queue.pop_front() {
+        while self.queue.front().is_some_and(|(at, ..)| *at <= self.now) {
+            let Some((_, n, link, bytes)) = self.queue.pop_front() else {
+                return;
+            };
+            let Some(bytes) = bytes else {
+                self.peers.remove(&(n, link));
+                self.input(n, Input::LinkDown { link });
+                continue;
+            };
+            // As in the node: only a Bluetooth link tells on which link a frame came in.
+            let bluetooth = self.handshakes.contains_key(&(n, link));
+            if bluetooth && !self.nodes[n].d.links.contains_key(&link) {
+                self.early.push((n, link, bytes));
+                continue;
+            }
+            let link = bluetooth.then_some(link);
             match parse_network_frame(&bytes).unwrap() {
-                NetworkFrame::Discovery(frame) => self.input(n, Input::Frame { link: None, frame }),
+                NetworkFrame::Discovery(frame) => self.input(n, Input::Frame { link, frame }),
                 NetworkFrame::Legacy(_) => panic!("unexpected legacy frame"),
             }
         }
@@ -174,6 +251,14 @@ impl Net {
         let destination = self.nodes[dest].id;
         self.input(n, Input::Want { destination });
         self.drain();
+    }
+    fn look(&mut self, n: usize, dest: usize) {
+        let destination = self.nodes[dest].id;
+        self.input(n, Input::Look { destination });
+        self.drain();
+    }
+    fn path(&self, n: usize, dest: usize) -> Path {
+        self.nodes[n].d.path(self.nodes[dest].id).unwrap()
     }
     fn send(&mut self, from: usize, to: usize) -> Envelope {
         let env = self.nodes[from]
@@ -219,7 +304,7 @@ impl Net {
         )
         .unwrap();
         for (link, kind) in node.links.clone() {
-            self.input(n, Input::LinkUp { link, kind });
+            self.link_up(n, link, kind);
         }
         self.drain();
     }
@@ -253,6 +338,696 @@ fn line_finds_route_and_carries_envelopes_both_ways() {
     // Relays hold one label each and nothing was delivered to them.
     assert_eq!(net.nodes[1].d.label_count(), 1);
     assert!(net.nodes[1].delivered.is_empty() && net.nodes[2].delivered.is_empty());
+}
+
+/// E-51: both sides look for each other at the same moment, as they do when a new link comes up.
+/// Each then answers the other one before it gets the answer to its own question.
+#[test]
+fn two_contacts_that_look_for_each_other_at_once_can_both_send() {
+    for relays in 0..3 {
+        let (a, b) = (0, relays + 1);
+        let mut net = Net::simple(b + 1);
+        net.pin(a, b);
+        for n in a..b {
+            net.connect(n, n + 1, LinkKind::Ble);
+        }
+        let ids = [net.nodes[a].id, net.nodes[b].id];
+        for (n, destination) in [(a, ids[1]), (b, ids[0])] {
+            net.input(n, Input::Want { destination });
+        }
+        net.drain();
+        net.advance(1_000);
+        assert_eq!(net.nodes[a].found, [ids[1]]);
+        assert_eq!(net.nodes[b].found, [ids[0]]);
+        for round in 1..=3 {
+            let to_b = net.send(a, b);
+            let to_a = net.send(b, a);
+            assert_eq!(net.nodes[b].delivered.len(), round, "{relays} relays");
+            assert_eq!(net.nodes[a].delivered.len(), round, "{relays} relays");
+            assert_eq!(net.nodes[b].delivered.last(), Some(&to_b));
+            assert_eq!(net.nodes[a].delivered.last(), Some(&to_a));
+            net.advance(1_000);
+        }
+        for n in [a, b] {
+            assert!(net.nodes[n].invalidated.is_empty());
+            assert_eq!(net.count_sent(n, is_request), 1, "no second search");
+        }
+    }
+}
+
+/// E-51: an older version closes the label before the current one. It still gets through to us at
+/// once, and one new search gets us through to it.
+#[test]
+fn one_updated_side_is_enough_to_recover_from_a_crossed_search() {
+    let mut net = Net::simple(2);
+    net.pin(0, 1);
+    net.connect(0, 1, LinkKind::Ble);
+    let ids = [net.nodes[0].id, net.nodes[1].id];
+    for n in [0, 1] {
+        let destination = ids[1 - n];
+        net.input(n, Input::Want { destination });
+    }
+    net.drain();
+    net.advance(1_000);
+    let older = &mut net.nodes[1].d;
+    for spare in older.spares.values() {
+        older.labels.remove(spare).expect("it is still open");
+    }
+    net.send(1, 0);
+    assert_eq!(net.nodes[0].delivered.len(), 1);
+    net.send(0, 1);
+    assert_eq!(net.nodes[1].delivered.len(), 0);
+    assert_eq!(net.nodes[0].invalidated, [ids[1]]);
+    net.discover(0, 1);
+    for (from, to) in [(0, 1), (1, 0)] {
+        let envelope = net.send(from, to);
+        assert_eq!(net.nodes[to].delivered.last(), Some(&envelope));
+    }
+}
+
+/// E-51: a contact never holds more than the label in use and the one before it.
+#[test]
+fn repeated_searches_keep_one_spare_label_per_contact() {
+    let mut net = Net::simple(2);
+    net.pin(0, 1);
+    net.connect(0, 1, LinkKind::Ble);
+    for round in 0..6 {
+        let (from, to) = (round % 2, (round + 1) % 2);
+        let destination = net.nodes[to].id;
+        net.input(from, Input::Invalidate { destination });
+        net.discover(from, to);
+        for n in [0, 1] {
+            assert!(net.nodes[n].d.label_count() <= 2);
+        }
+        for (from, to) in [(0, 1), (1, 0)] {
+            let envelope = net.send(from, to);
+            assert_eq!(net.nodes[to].delivered.last(), Some(&envelope));
+        }
+    }
+}
+
+/// E-51: spare labels do not use up the labels a neighbour may have.
+#[test]
+fn spare_labels_give_way_to_new_paths_through_the_same_neighbour() {
+    // Node 0 reaches all its contacts through node 1. Nodes 2 to 5 share them out, because a node
+    // greets at most 16 neighbours. One more contact would leave no label for any new path.
+    let routes = MAX_LABELS_PER_NEIGHBOUR - 1;
+    let contacts = 6..6 + routes;
+    let mut net = Net::simple(contacts.end);
+    net.connect(0, 1, LinkKind::Ble);
+    for relay in 2..6 {
+        net.connect(1, relay, LinkKind::Ble);
+    }
+    for contact in contacts.clone() {
+        net.pin(0, contact);
+        net.connect(2 + contact % 4, contact, LinkKind::Ble);
+    }
+    net.advance(HELLO_INTERVAL_MS);
+    // First node 0 looks for everybody, then everybody looks for node 0.
+    for contact in contacts.clone() {
+        net.discover(0, contact);
+    }
+    assert_eq!(net.nodes[0].d.label_count(), routes);
+    for contact in contacts.clone() {
+        let destination = net.nodes[0].id;
+        net.input(contact, Input::Invalidate { destination });
+        net.discover(contact, 0);
+        assert!(net.nodes[0].d.label_count() <= MAX_LABELS_PER_NEIGHBOUR);
+    }
+    assert_eq!(net.nodes[0].d.route_count(), routes);
+    for contact in contacts {
+        for (from, to) in [(0, contact), (contact, 0)] {
+            let envelope = net.send(from, to);
+            assert_eq!(net.nodes[to].delivered.last(), Some(&envelope));
+        }
+    }
+}
+
+/// E-51: when the whole table is full, a spare label gives way, also one of another neighbour.
+#[test]
+fn a_spare_label_gives_way_when_the_whole_table_is_full() {
+    let mut net = Net::simple(3);
+    for contact in [1, 2] {
+        net.pin(0, contact);
+        net.connect(0, contact, LinkKind::Ble);
+    }
+    // Both sides have looked for each other, so node 0 has a spare label for contact 1.
+    net.discover(0, 1);
+    let destination = net.nodes[0].id;
+    net.input(1, Input::Invalidate { destination });
+    net.discover(1, 0);
+    assert_eq!(net.nodes[0].d.label_count(), 2);
+    // Paths of others through node 0 take all the other labels, few for each neighbour.
+    let labels = &mut net.nodes[0].d.labels;
+    for n in 0..MAX_LABELS - 2 {
+        let link = LinkId(1_000 + n as u32 / 16);
+        let role = Role::Relay {
+            toward_requester: link,
+            toward_target: link,
+        };
+        let code = Code((n as u128).to_be_bytes());
+        labels.insert(code, LabelEntry::new(role, net.now));
+    }
+    net.discover(0, 2);
+    assert_eq!(net.nodes[0].d.label_count(), MAX_LABELS);
+    for (from, to) in [(0, 1), (1, 0), (0, 2), (2, 0)] {
+        let envelope = net.send(from, to);
+        assert_eq!(net.nodes[to].delivered.last(), Some(&envelope));
+    }
+}
+
+/// E-56: after many failed searches the next one waits up to 30 s. A neighbour that appears may be
+/// the way, or the contact itself, so the search can start again at once.
+#[test]
+fn a_new_neighbour_ends_the_pause_after_failed_searches() {
+    for relays in 0..2 {
+        let contact = relays + 1;
+        let mut net = Net::simple(contact + 1);
+        net.pin(0, contact);
+        if relays == 1 {
+            net.connect(1, contact, LinkKind::Ble);
+        }
+        for _ in 0..40 {
+            net.want(0, contact);
+            net.advance(1_000);
+        }
+        let failed = net.nodes[0].failed.len();
+        net.want(0, contact);
+        assert_eq!(net.nodes[0].failed.len(), failed + 1, "still pausing");
+        net.connect(0, 1, LinkKind::Ble);
+        net.discover(0, contact);
+    }
+}
+
+/// E-56: a search that is already running does not know the new neighbour. It starts again by
+/// itself, because somebody may be waiting for its result.
+#[test]
+fn a_running_search_also_asks_a_neighbour_that_appears() {
+    let mut net = Net::simple(4);
+    net.pin(0, 3);
+    net.connect(0, 1, LinkKind::Ble); // Node 1 leads nowhere.
+    net.connect(2, 3, LinkKind::Ble);
+    net.want(0, 3);
+    net.advance(1_000);
+    assert!(net.nodes[0].found.is_empty() && net.nodes[0].failed.is_empty());
+    net.connect(0, 2, LinkKind::Ble);
+    net.advance(1_000);
+    assert_eq!(net.nodes[0].found, [net.nodes[3].id]);
+    let envelope = net.send(0, 3);
+    assert_eq!(net.nodes[3].delivered, [envelope]);
+}
+
+/// E-56: a neighbour that stays greets us every 30 s. That is no reason to search again.
+#[test]
+fn a_neighbour_that_stays_does_not_end_the_pauses() {
+    let mut net = Net::simple(3);
+    net.pin(0, 2); // Nobody can reach node 2.
+    net.connect(0, 1, LinkKind::Ble);
+    for _ in 0..180 {
+        net.want(0, 2);
+        net.advance(1_000);
+    }
+    let searches = net.count_sent(0, is_request);
+    assert!((8..=10).contains(&searches), "{searches} searches");
+}
+
+/// E-56: a link that comes and goes does not turn the pauses between searches off.
+#[test]
+fn a_neighbour_that_comes_and_goes_cannot_make_us_flood() {
+    let mut net = Net::simple(3);
+    net.pin(0, 2); // Nobody can reach node 2.
+    let (link, _) = net.connect(0, 1, LinkKind::Ble);
+    let searches = |net: &Net| net.count_sent(0, is_request);
+    let before = searches(&net);
+    for _ in 0..100 {
+        net.input(0, Input::LinkDown { link });
+        net.link_up(0, link, LinkKind::Ble);
+        net.drain();
+        net.want(0, 2);
+        net.advance(1_000);
+    }
+    let searches = searches(&net) - before;
+    assert!((10..=45).contains(&searches), "{searches} searches");
+}
+
+/// Two Bluetooth links between nodes 0 and 1, in every way that this can happen: either side
+/// dialled either link, either handshake is the smaller one, and the two sides number the links in
+/// the same order or not (`crossed`).
+fn doubled(mut check: impl FnMut(&mut Net, &str)) {
+    for case in 0..16 {
+        let bit = |n: u32| case & (1 << n) != 0;
+        let (crossed, swapped) = (bit(0), bit(1));
+        let name = format!(
+            "crossed {crossed}, swapped {swapped}, dialled by {}{}",
+            bit(2),
+            bit(3)
+        );
+        let mut net = Net::simple(4);
+        for (n, other_dials) in [(0, bit(2)), (1, bit(3))] {
+            let binding = LinkBinding::for_test(if (n == 0) == swapped { 8 } else { 9 });
+            let (here, there) = (LinkId(n), LinkId(if crossed { 1 - n } else { n }));
+            net.peers.insert((0, here), (1, there));
+            net.peers.insert((1, there), (0, here));
+            for (end, dialled) in [((0, here), !other_dials), ((1, there), other_dials)] {
+                net.handshakes.insert(end, Handshake { binding, dialled });
+            }
+        }
+        for n in [0, 1] {
+            net.nodes[n].links = vec![(LinkId(0), LinkKind::Ble), (LinkId(1), LinkKind::Ble)];
+        }
+        check(&mut net, &name);
+    }
+}
+
+/// Open one link of [`doubled`] at both ends, as node 0 numbers it. If the two are crossed, node 1
+/// gives them the other numbers.
+fn open(net: &mut Net, link: LinkId) {
+    let (_, there) = net.peers[&(0, link)];
+    net.link_up(0, link, LinkKind::Ble);
+    net.link_up(1, there, LinkKind::Ble);
+    net.drain();
+}
+
+fn open_both(net: &mut Net, apart_ms: u64) {
+    open(net, LinkId(0));
+    net.advance(apart_ms);
+    open(net, LinkId(1));
+}
+
+/// E-40: two phones that dial each other have two links, and each link takes a seat on both. The
+/// greetings show that both lead to the same neighbour, and one side closes one of them.
+#[test]
+fn two_bluetooth_links_to_one_neighbour_become_one() {
+    for apart_ms in [0, 400, 5_000] {
+        doubled(|net, name| {
+            net.pin(0, 1);
+            open_both(net, apart_ms);
+            net.advance(500);
+            for n in [0, 1] {
+                let mut same = net.nodes[n].same.clone();
+                same.iter_mut().for_each(|links| links.sort());
+                assert_eq!(
+                    same,
+                    [[LinkId(0), LinkId(1)]],
+                    "{name}: both must know, and be told once"
+                );
+                assert!(net.nodes[n].closes.is_empty(), "{name}: not at once");
+            }
+            net.advance(CLOSE_TWIN_MS + 1_000);
+            assert_eq!(net.close_links(), 1, "{name}");
+            net.advance(60_000);
+            assert_eq!(net.close_links(), 0, "{name}: one link is left alone");
+            for (from, to) in [(0, 1), (1, 0)] {
+                assert_eq!(net.nodes[from].d.bound_links(net.now).len(), 1, "{name}");
+                net.discover(from, to);
+                let envelope = net.send(from, to);
+                assert_eq!(net.nodes[to].delivered.last(), Some(&envelope), "{name}");
+            }
+        });
+    }
+}
+
+/// E-40: a handshake ends a moment earlier on one side than on the other. So two links can have
+/// opened together for one side and not for the other, and each side wants to keep another one.
+/// The side that closes links goes by its own view, and the other one follows when the link ends.
+#[test]
+fn one_link_is_left_when_the_two_sides_disagree_about_which_one() {
+    let mut disagreed = 0;
+    for sees_it_late in [0, 1] {
+        doubled(|net, name| {
+            net.pin(0, 1);
+            open(net, LinkId(0));
+            let (_, there) = net.peers[&(0, LinkId(1))];
+            let ends = [LinkId(1), there];
+            net.advance(TOGETHER_MS - 100);
+            net.link_up(1 - sees_it_late, ends[1 - sees_it_late], LinkKind::Ble);
+            net.drain();
+            net.advance(200);
+            net.link_up(sees_it_late, ends[sees_it_late], LinkKind::Ble);
+            net.drain();
+            net.advance(500);
+            let kept = [0, 1].map(|n| net.nodes[n].d.stays(LinkId(0)));
+            disagreed += usize::from(net.peers[&(0, kept[0])].1 != kept[1]);
+            net.advance(CLOSE_TWIN_MS + 1_000);
+            assert_eq!(net.close_links(), 1, "{name}");
+            net.advance(60_000);
+            assert_eq!(net.close_links(), 0, "{name}");
+            for (from, to) in [(0, 1), (1, 0)] {
+                assert_eq!(net.nodes[from].d.links.len(), 1, "{name}");
+                net.discover(from, to);
+                let envelope = net.send(from, to);
+                assert_eq!(net.nodes[to].delivered.last(), Some(&envelope), "{name}");
+            }
+        });
+    }
+    assert_eq!(
+        disagreed, 16,
+        "in every case where the newer handshake is the smaller one"
+    );
+}
+
+/// E-40: everything arrives that two contacts send while a second link opens and one of the two
+/// closes, and nobody has to search again. Either they already have a path, or both links open at
+/// the same time and the search starts then. Node 1 also relays between nodes 0 and 2. A frame is
+/// under way for up to 200 ms, which is slow for Bluetooth.
+#[test]
+fn nothing_is_lost_when_a_second_link_opens_and_closes() {
+    for (delay_ms, paths_first) in [(50, false), (200, false), (50, true), (200, true)] {
+        doubled(|net, name| {
+            let name = format!("{name}, {delay_ms} ms under way, paths first {paths_first}");
+            let crossed = name.starts_with("crossed true");
+            let ends = [LinkId(0), LinkId(1)].map(|link| (link, net.peers[&(0, link)].1));
+            net.delay_ms = delay_ms;
+            net.pin(0, 1);
+            net.pin(0, 2);
+            net.connect(1, 2, LinkKind::Ble);
+            net.advance(1_000);
+            // The steps of 50 ms at which nodes 0 and 1 see the two links open: node 1 a little
+            // later than node 0, or the second one a little earlier.
+            let opens = match (paths_first, crossed) {
+                (false, false) => [(0, 4), (0, 4)],
+                (false, true) => [(0, 4), (4, 0)],
+                (true, false) => [(0, 4), (40, 44)],
+                (true, true) => [(0, 4), (40, 36)],
+            };
+            let pairs = [(0, 1), (1, 0), (0, 2), (2, 0)];
+            let (mut sent, mut closed) = ([0; 4], 0);
+            for step in 0..90 {
+                for ((at_0, at_1), (here, there)) in opens.into_iter().zip(ends) {
+                    for (n, at, link) in [(0, at_0, here), (1, at_1, there)] {
+                        if step == at {
+                            net.link_up(n, link, LinkKind::Ble);
+                        }
+                    }
+                }
+                for (pair, (from, to)) in pairs.into_iter().enumerate() {
+                    let destination = net.nodes[to].id;
+                    if !net.nodes[from].d.has_route(destination) {
+                        net.input(from, Input::Want { destination });
+                    } else if !paths_first || step > 35 {
+                        net.send(from, to);
+                        sent[pair] += 1;
+                    }
+                }
+                net.advance(50);
+                closed += net.close_links();
+            }
+            net.advance(1_000);
+            assert_eq!(closed, 1, "{name}");
+            for (pair, (from, to)) in pairs.into_iter().enumerate() {
+                let (source, got) = (net.nodes[from].id, &net.nodes[to].delivered);
+                let got = got.iter().filter(|e| e.source == source).count();
+                assert!(sent[pair] > 30, "{name}: from {from} to {to} found no path");
+                assert_eq!(got, sent[pair], "{name}: from {from} to {to}");
+            }
+            let lost_paths = net.nodes.iter().map(|n| n.invalidated.len()).sum::<usize>();
+            assert_eq!(lost_paths, 0, "{name}");
+        });
+    }
+}
+
+/// E-40: a side that finds out tells the other one at once, because it uses only one of the links
+/// from then on. Here node 1 has just answered somebody else, so its next answer to a greeting is a
+/// second away.
+#[test]
+fn the_neighbour_learns_at_once_that_two_links_are_the_same() {
+    doubled(|net, name| {
+        net.delay_ms = 50;
+        for (n, peer) in [
+            ((1, LinkId(2)), (3, LinkId(0))),
+            ((3, LinkId(0)), (1, LinkId(2))),
+        ] {
+            net.peers.insert(n, peer);
+            let (binding, dialled) = (LinkBinding::for_test(50), n.0 == 3);
+            net.handshakes.insert(n, Handshake { binding, dialled });
+        }
+        net.link_up(3, LinkId(0), LinkKind::Ble);
+        net.link_up(1, LinkId(2), LinkKind::Ble);
+        open_both(net, 0);
+        net.advance(250);
+        for n in [0, 1] {
+            assert_eq!(net.nodes[n].same.len(), 1, "{name}: node {n}");
+        }
+    });
+}
+
+/// E-40: a link may also close between a question and its answer.
+#[test]
+fn a_running_search_survives_when_a_second_link_closes() {
+    for (target, closing) in [(1, 0), (1, 1), (2, 0), (2, 1)] {
+        doubled(|net, name| {
+            net.pin(0, target);
+            net.connect(1, 2, LinkKind::Ble);
+            open_both(net, 0);
+            net.advance(300);
+            net.want(0, target);
+            assert_eq!(
+                net.nodes[0].found,
+                [],
+                "the target still waits for a better path"
+            );
+            net.disconnect(0, LinkId(closing));
+            net.advance(1_000);
+            let found = net.nodes[target].id;
+            assert_eq!(net.nodes[0].found, [found], "{name}: to {target}");
+            let envelope = net.send(0, target);
+            assert_eq!(net.nodes[target].delivered, [envelope], "{name}");
+        });
+    }
+}
+
+/// E-40: a phone that changes its Bluetooth address is dialled again. The link that was there
+/// first stays.
+#[test]
+fn the_older_link_stays() {
+    for dialler in [0, 1] {
+        for later_is_smaller in [false, true] {
+            let mut net = Net::simple(2);
+            let (first, _) = net.connect(dialler, 1 - dialler, LinkKind::Ble);
+            net.advance(60_000);
+            net.next_handshake = if later_is_smaller { 1 } else { 200 };
+            let (second, _) = net.connect(0, 1, LinkKind::Ble);
+            net.advance(CLOSE_TWIN_MS + 50);
+            let closes: Vec<_> = net.nodes.iter().flat_map(|n| n.closes.clone()).collect();
+            assert_eq!(closes, [second], "{dialler} {later_is_smaller}");
+            assert_eq!(net.nodes[0].same, [vec![first, second]]);
+        }
+    }
+}
+
+/// E-40: if the link that was to stay ends first, the other one is needed. It is then an ordinary
+/// link, also when there is a second one again.
+#[test]
+fn the_last_link_to_a_neighbour_is_never_closed() {
+    doubled(|net, name| {
+        let wanted = |net: &Net| net.nodes.iter().map(|n| n.closes.len()).sum::<usize>();
+        open_both(net, 0);
+        net.advance(300);
+        net.disconnect(0, LinkId(0));
+        net.advance(CLOSE_TWIN_MS * 3);
+        assert_eq!(wanted(net), 0, "{name}");
+        assert_eq!(net.nodes[0].d.bound_links(net.now).len(), 1, "{name}");
+        net.connect(0, 1, LinkKind::Ble);
+        net.advance(CLOSE_TWIN_MS * 3);
+        assert_eq!(wanted(net), 1, "{name}");
+    });
+}
+
+/// E-40: a phone that comes back is dialled again, perhaps before the old link is known to be
+/// dead. Nobody may close the new link because of it.
+#[test]
+fn a_dead_link_does_not_replace_a_working_one() {
+    for dialler in [0, 1] {
+        for later_is_smaller in [false, true] {
+            let mut net = Net::simple(2);
+            let (dead, there) = net.connect(dialler, 1 - dialler, LinkKind::Ble);
+            net.advance(60_000);
+            // Nothing arrives over it any more, but neither side has noticed.
+            net.peers.remove(&(0, dead));
+            net.peers.remove(&(1, there));
+            net.next_handshake = if later_is_smaller { 1 } else { 200 };
+            net.connect(0, 1, LinkKind::Ble);
+            net.advance(100_000);
+            for node in &net.nodes {
+                assert_eq!(node.same.len(), 1);
+                assert!(node.closes.is_empty(), "{dialler} {later_is_smaller}");
+            }
+        }
+    }
+}
+
+/// E-40 and E-56: a new neighbour ends the pause between searches. The same one on a second link
+/// is not new.
+#[test]
+fn a_second_link_to_a_neighbour_starts_no_search() {
+    let mut net = Net::simple(4);
+    net.connect(0, 1, LinkKind::Ble);
+    net.pin(0, 3);
+    for _ in 0..3 {
+        net.want(0, 3);
+        net.advance(5_000);
+    }
+    let searches = |net: &Net| net.count_sent(0, is_request);
+    let want_for_a_while = |net: &mut Net| {
+        for _ in 0..4 {
+            net.want(0, 3);
+            net.advance(50);
+        }
+    };
+    let before = searches(&net);
+    want_for_a_while(&mut net);
+    assert_eq!(searches(&net), before, "the pause is running");
+    net.connect(0, 1, LinkKind::Ble);
+    want_for_a_while(&mut net);
+    assert_eq!(searches(&net), before);
+    net.connect(0, 2, LinkKind::Ble);
+    want_for_a_while(&mut net);
+    assert!(searches(&net) > before, "a new neighbour does end it");
+}
+
+/// E-40: the Bluetooth helper of a computer dials again at once. Its second link may stay after a
+/// few tries, because a new link each second costs both sides more.
+#[test]
+fn an_adapter_that_keeps_dialling_keeps_its_link() {
+    let mut net = Net::simple(2);
+    net.connect(0, 1, LinkKind::Ble);
+    net.advance(60_000);
+    let mut closed = 0;
+    for _ in 0..6 {
+        net.connect(1, 0, LinkKind::Ble);
+        net.advance(CLOSE_TWIN_MS + 500);
+        closed += net.close_links();
+    }
+    assert_eq!(closed, MAX_CLOSED_TWINS);
+    // Later it is tried again, for the links that are left as well.
+    net.advance(CLOSED_TWINS_MS + 2 * HELLO_INTERVAL_MS);
+    assert_eq!(net.close_links(), 2);
+    assert_eq!(net.nodes[0].d.links.len(), 1);
+}
+
+/// E-40: links to different neighbours stay, and so do two ways to reach the same one.
+#[test]
+fn only_bluetooth_links_to_the_same_neighbour_are_closed() {
+    let mut net = Net::simple(3);
+    net.connect(0, 1, LinkKind::Ble);
+    net.connect(0, 2, LinkKind::Ble);
+    net.connect(1, 2, LinkKind::Ble);
+    net.connect(0, 1, LinkKind::Lan);
+    net.connect(1, 0, LinkKind::Lan);
+    net.advance(60_000);
+    for node in &net.nodes {
+        assert!(node.same.is_empty() && node.closes.is_empty());
+    }
+}
+
+/// E-40: node 1 is linked to nodes 0 and 2 and wants node 0 to close its own link to node 2. It
+/// passes on everything that it gets from node 2 and from node 0 itself, and adds what it can
+/// work out. That must not look like a second link to node 2.
+#[test]
+fn a_neighbour_cannot_get_a_link_to_somebody_else_closed() {
+    for copier_first in [false, true] {
+        let mut net = Net::simple(3);
+        let connect_copier = |net: &mut Net| net.connect(0, 1, LinkKind::Ble);
+        let early = copier_first.then(|| connect_copier(&mut net));
+        net.connect(0, 2, LinkKind::Ble);
+        net.connect(1, 2, LinkKind::Ble);
+        let (to_copier, _) = early.unwrap_or_else(|| connect_copier(&mut net));
+        net.advance(31_000);
+        let hellos = |n: usize, to: usize| -> Vec<(Code, Vec<Code>)> {
+            let sent = net.nodes[n].sent.iter();
+            sent.filter(|(link, _)| net.peers[&(n, *link)].0 == to)
+                .filter_map(|(_, frame)| match frame {
+                    Frame::Hello { link, heard, .. } => Some((*link, heard.clone())),
+                    _ => None,
+                })
+                .collect()
+        };
+        let (from_victim, from_other) = (hellos(0, 1), hellos(2, 1));
+        assert!(from_victim.iter().any(|(_, heard)| heard.len() > 2));
+        // Node 0's code on this link, which node 1 rightly knows.
+        let known = net.nodes[0].d.links[&to_copier].code;
+        let copied: Vec<Code> = [&from_victim, &from_other]
+            .into_iter()
+            .flatten()
+            .flat_map(|(_, heard)| heard.clone())
+            .collect();
+        for (code, _) in from_other.iter().chain(&from_victim) {
+            for entries in copied.chunks(MAX_HEARD - 1) {
+                let mut heard = entries.to_vec();
+                heard.push(echo(&known, code));
+                let frame = Frame::Hello {
+                    link: *code,
+                    heard,
+                    powered: true,
+                };
+                let link = Some(to_copier);
+                net.input(0, Input::Frame { link, frame });
+            }
+        }
+        net.advance(CLOSE_TWIN_MS * 2);
+        assert!(net.nodes[0].same.is_empty() && net.nodes[0].closes.is_empty());
+    }
+}
+
+/// E-40: a version that knows nothing about this sends no such entries. Both links stay.
+#[test]
+fn an_older_neighbour_keeps_both_links() {
+    let mut net = Net::simple(2);
+    net.pin(0, 1);
+    for n in 0..2 {
+        let (here, there) = net.connect(0, 1, LinkKind::Ble);
+        assert_eq!((here, there), (LinkId(n), LinkId(n)));
+        // Without the handshake the other side neither proves nor finds anything.
+        let up = Input::LinkUp {
+            link: there,
+            kind: LinkKind::Ble,
+            handshake: None,
+        };
+        net.input(1, up);
+        net.drain();
+    }
+    net.advance(60_000);
+    for node in &net.nodes {
+        assert!(node.same.is_empty() && node.closes.is_empty());
+    }
+    net.discover(0, 1);
+    let envelope = net.send(0, 1);
+    assert_eq!(net.nodes[1].delivered, [envelope]);
+}
+
+/// E-40 and discovery review D-2: the new entries leave room for the codes of real neighbours,
+/// also while strangers flood us with codes.
+#[test]
+fn a_full_greeting_keeps_real_neighbours() {
+    let mut net = Net::simple(8);
+    for n in 0..20 {
+        let frame = Frame::Hello {
+            link: Code([n; 16]),
+            heard: vec![],
+            powered: true,
+        };
+        net.input(0, Input::Frame { link: None, frame });
+    }
+    let links: Vec<LinkId> = (1..8).map(|n| net.connect(0, n, LinkKind::Ble).0).collect();
+    net.advance(2_000);
+    let sent = net.nodes[0].sent.len();
+    net.advance(HELLO_INTERVAL_MS);
+    for (n, link) in links.into_iter().enumerate() {
+        let hello = |(to, frame): &(LinkId, Frame)| match frame {
+            Frame::Hello { heard, .. } if *to == link => Some(heard.clone()),
+            _ => None,
+        };
+        let heard = net.nodes[0].sent[sent..].iter().find_map(hello).unwrap();
+        let (code, own) = (
+            net.nodes[n + 1].d.links[&LinkId(0)].code,
+            net.nodes[0].d.links[&link].code,
+        );
+        assert!(
+            heard.contains(&echo(&code, &own)),
+            "neighbour {n} is left out"
+        );
+        assert_eq!(heard.len(), MAX_HEARD);
+    }
 }
 
 #[test]
@@ -1078,4 +1853,543 @@ fn datagrams_count_each_handoff_and_return_to_the_separate_route_key() {
     );
     net.drain();
     assert_eq!(net.nodes[2].datagrams.len(), 1);
+}
+
+#[test]
+fn route_request_carries_both_requester_keys_within_the_frame_bounds() {
+    let mut net = Net::simple(2);
+    net.connect(0, 1, LinkKind::Lan);
+    net.pin_one(0, 1);
+    net.want(0, 1);
+    let frame = net.nodes[0]
+        .sent
+        .iter()
+        .find(|(_, f)| is_request(f))
+        .expect("the request was sent")
+        .1
+        .clone();
+    let Frame::RouteRequest { sealed, .. } = &frame else {
+        unreachable!()
+    };
+    // Sealed plaintext: 64-byte public identity + 8-byte counter + auth box (24 nonce + 16 MAC
+    // + 46 text) = 158 bytes, plus 48 bytes of anonymous sealed-box overhead.
+    assert_eq!(sealed.len(), 64 + 8 + 86 + 48);
+    assert!(sealed.len() <= MAX_SEALED_BYTES);
+    let bytes = frame.to_bytes().unwrap();
+    assert!(
+        bytes.len() <= MAX_CONTROL_FRAME_BYTES,
+        "{} bytes",
+        bytes.len()
+    );
+    assert_eq!(
+        parse_network_frame(&bytes).unwrap(),
+        NetworkFrame::Discovery(frame)
+    );
+}
+
+// ----- Discovery review, 23 Nov 2026 (work/security-review-discovery-2026-11-23.md) -----------
+// These state the wanted behaviour and fail today, so they are ignored until a fix is approved.
+
+/// D-1 regression (S-11). 0 = A and 2 = B are X's two neighbours; 1 = X. Someone who holds X's public
+/// key (for example from its contact card) but is not pinned by X sends a request tagged for X from
+/// one neighbour position and watches the other. Before the fix X forwarded nothing when the tag
+/// was its own (this test failed 1 of 1), which told the observer that X was that person. A target
+/// now forwards like any relay.
+#[test]
+fn a_request_tagged_for_a_node_is_forwarded_like_any_other() {
+    let mut net = Net::simple(3);
+    let (a_x, _) = net.connect(0, 1, LinkKind::Lan);
+    let (x_b, _) = net.connect(1, 2, LinkKind::Lan);
+    let a_code = net.nodes[0].d.link_code(a_x).unwrap();
+    let x_pk = net.nodes[1].ident.public_key();
+    let mut forwarded = Vec::new();
+    for (i, tagged_for_x) in [(1_u8, false), (2, true)] {
+        let req = Code([i; 16]);
+        let tag = if tagged_for_x {
+            request_tag(&x_pk, &req)
+        } else {
+            Code([0xAB; 16])
+        };
+        let before = net.nodes[1]
+            .sent
+            .iter()
+            .filter(|(l, f)| *l == x_b && is_request(f))
+            .count();
+        let frame = Frame::RouteRequest {
+            req,
+            link: a_code,
+            tag,
+            sealed: vec![7; 100],
+            hops_left: 6,
+            cost: 0,
+            powered_path: true,
+        };
+        net.input(1, Input::Frame { link: None, frame });
+        let after = net.nodes[1]
+            .sent
+            .iter()
+            .filter(|(l, f)| *l == x_b && is_request(f))
+            .count();
+        forwarded.push(after - before);
+    }
+    assert_eq!(forwarded[0], 1, "control: an ordinary request is forwarded");
+    assert_eq!(
+        forwarded[1], forwarded[0],
+        "a request tagged for X must look the same from outside"
+    );
+}
+
+/// D-2 regression (S-12; before the fix this failed, now real neighbours' codes are kept). Anyone who can deliver frames to X's listener can send `hello` frames with fresh codes;
+/// no binding is needed. X keeps only the 16 most recent codes it heard and echoes those, so a
+/// steady flood of 40 small frames a second pushes the real neighbour A out before X's next
+/// (rate-limited) hello. A then cannot refresh its binding of X, which expires after 90 s, and X
+/// drops out of A's discovery. Run unignored on 23 Nov: fails at 40 and 400 a second; passes at
+/// 20 a second, and when the flood is exactly in step with A's hellos (a simulation artefact).
+#[test]
+fn a_hello_flood_from_strangers_does_not_unbind_real_neighbours() {
+    const PHASE_MS: u64 = 500;
+    let mut net = Net::simple(2);
+    let (_, x_a) = net.connect(0, 1, LinkKind::Lan);
+    net.pin(0, 1);
+    net.discover(0, 1);
+    let x_code = net.nodes[1].d.link_code(x_a).unwrap();
+    const FLOOD_PER_TICK: usize = 2;
+    // The simulation moves in 50 ms steps and X answers new hellos at most once a second. Start
+    // the flood half a second out of step with A's 30 s hellos, as on a real network, rather than
+    // on the same beat (where the first flood hello after X's 1 s limit would carry A's echo).
+    net.advance(PHASE_MS);
+    let mut n: u32 = 0;
+    let end = net.now + 200_000;
+    while net.now < end {
+        for _ in 0..FLOOD_PER_TICK {
+            n += 1;
+            let mut code = [0xEE_u8; 16];
+            code[..4].copy_from_slice(&n.to_be_bytes());
+            let frame = Frame::Hello {
+                link: Code(code),
+                heard: vec![],
+                powered: true,
+            };
+            net.input(1, Input::Frame { link: None, frame });
+        }
+        net.advance(50);
+    }
+    assert_eq!(
+        net.nodes[0].d.resolve(net.now, &x_code),
+        Some(net.nodes[0].links[0].0),
+        "A must still recognise X's frames"
+    );
+}
+
+/// D-4 regression (S-12; before the fix this failed; now a full cache makes room by dropping the oldest
+/// entry of the neighbour holding the most places). Each neighbour may send 10 requests a second, and every request a relay forwards takes
+/// one of 1,024 places in its request cache for 60 s. Two neighbours sending fresh requests at
+/// that rate fill the cache within a minute, and the relay then refuses everyone else's requests.
+#[test]
+fn two_flooding_neighbours_cannot_fill_the_request_cache_for_everyone() {
+    const FLOODERS: usize = 2;
+    // 0 = Q (requester), 1 = R (relay), 2 = T (target), 3 and 4 = flooders.
+    let mut net = Net::simple(5);
+    net.connect(0, 1, LinkKind::Lan);
+    net.connect(1, 2, LinkKind::Lan);
+    let (f1, _) = net.connect(3, 1, LinkKind::Lan);
+    let (f2, _) = net.connect(4, 1, LinkKind::Lan);
+    net.pin(0, 2);
+    let codes = [
+        net.nodes[3].d.link_code(f1).unwrap(),
+        net.nodes[4].d.link_code(f2).unwrap(),
+    ];
+    let mut n: u32 = 0;
+    let end = net.now + 58_000;
+    while net.now < end {
+        // One request per flooder every 100 ms: exactly the 10 a second each is allowed.
+        if net.now.is_multiple_of(100) {
+            for code in codes.iter().take(FLOODERS) {
+                n += 1;
+                let mut req = [0x5A_u8; 16];
+                req[..4].copy_from_slice(&n.to_be_bytes());
+                let frame = Frame::RouteRequest {
+                    req: Code(req),
+                    link: *code,
+                    tag: Code([9; 16]),
+                    sealed: vec![7; 100],
+                    hops_left: 6,
+                    cost: 0,
+                    powered_path: true,
+                };
+                net.input(1, Input::Frame { link: None, frame });
+            }
+        }
+        net.advance(50);
+    }
+    // Stop, and let every rate-limit bucket refill (the cache entries live for 60 s).
+    net.advance(1_500);
+    net.discover(0, 2);
+}
+
+/// S-23: route identities are boxed in the map (this does not compile otherwise), so growing the
+/// map never leaves their secrets in a freed table.
+#[allow(dead_code)]
+fn route_identities_are_boxed(discovery: &Discovery) -> &HashMap<NodeId, Box<Identity>> {
+    &discovery.route_identities
+}
+
+// ---------- E-5: hop frame limits ----------
+
+/// Queue `count` envelopes from `from` to `to` at the current instant, then deliver them all.
+fn burst(net: &mut Net, from: usize, to: usize, count: usize) {
+    let destination = net.nodes[to].id;
+    for i in 0..count {
+        let envelope = net.nodes[from]
+            .ident
+            .seal(
+                net.nodes[to].ident.public_key(),
+                Payload::Text {
+                    text: format!("burst {i}"),
+                },
+            )
+            .unwrap();
+        net.input(
+            from,
+            Input::SendEnvelope {
+                destination,
+                envelope,
+            },
+        );
+    }
+    net.drain();
+}
+
+/// The neighbour's request bucket at node `n`, as (tokens in thousandths, last refill).
+fn request_budget(net: &Net, n: usize, link: LinkId) -> Option<(u64, u64)> {
+    net.nodes[n].d.limiters.get(&link).map(|b| (b.milli, b.at))
+}
+
+fn hops_on(net: &Net, n: usize, link: LinkId, label: Code) -> usize {
+    net.nodes[n]
+        .sent
+        .iter()
+        .filter(|(l, f)| *l == link && matches!(f, Frame::Hop { label: x, .. } if *x == label))
+        .count()
+}
+
+#[test]
+fn a_hop_flood_on_one_path_is_bounded_and_other_paths_through_the_relay_still_deliver() {
+    // 0 = Q (honest), 1 = R (relay), 2 = T (pins both), 3 = X (floods its own valid path).
+    let mut net = Net::simple(4);
+    net.connect(0, 1, LinkKind::Lan);
+    let (r_to_t, _) = net.connect(1, 2, LinkKind::Lan);
+    let (_, r_from_x) = net.connect(3, 1, LinkKind::Lan);
+    net.pin(0, 2);
+    net.pin(3, 2);
+    net.discover(0, 2);
+    net.discover(3, 2);
+    let t_id = net.nodes[2].id;
+    let x_label = net.nodes[3].d.routes[&t_id];
+    let q_label = net.nodes[0].d.routes[&t_id];
+    assert_ne!(x_label, q_label);
+
+    // At one instant X sends five times the burst on its own path.
+    let requests_before = request_budget(&net, 1, r_from_x);
+    burst(&mut net, 3, 2, 5 * HOP_BURST as usize);
+    assert_eq!(hops_on(&net, 1, r_to_t, x_label), HOP_BURST as usize);
+    assert_eq!(net.nodes[1].d.hops_rate_limited(), 4 * HOP_BURST);
+    assert_eq!(net.nodes[2].delivered.len(), HOP_BURST as usize);
+    // The flood spent nothing from X's request budget at R.
+    assert_eq!(request_budget(&net, 1, r_from_x), requests_before);
+
+    // A dropped frame does not keep the label alive.
+    let last_used = net.nodes[1].d.labels[&x_label].last_used;
+    net.now += 1;
+    burst(&mut net, 3, 2, 1);
+    assert_eq!(net.nodes[1].d.labels[&x_label].last_used, last_used);
+
+    // Q's path through the same relay and the same R-T link is untouched, at the same instant.
+    let before = net.nodes[2].delivered.len();
+    burst(&mut net, 0, 2, 64);
+    assert_eq!(hops_on(&net, 1, r_to_t, q_label), 64);
+    assert_eq!(net.nodes[2].delivered.len(), before + 64);
+    assert_eq!(net.nodes[2].d.hops_rate_limited(), 0);
+
+    // After a second the flooder gets the steady rate again, and no more.
+    net.advance(1_000);
+    let forwarded = hops_on(&net, 1, r_to_t, x_label);
+    burst(&mut net, 3, 2, 5 * HOP_BURST as usize);
+    let more = hops_on(&net, 1, r_to_t, x_label) - forwarded;
+    assert!(
+        (HOP_RATE_PER_SEC as usize..=HOP_RATE_PER_SEC as usize + 1).contains(&more),
+        "{more} forwarded after one second"
+    );
+}
+
+#[test]
+fn an_honest_burst_of_a_full_outbox_and_its_receipts_passes_without_drops() {
+    let mut net = Net::simple(4);
+    for i in 0..3 {
+        net.connect(i, i + 1, LinkKind::Lan);
+    }
+    net.pin(0, 3);
+    net.discover(0, 3);
+    net.discover(3, 0);
+    // 64 messages (the outbox capacity) one way and 64 answers back, all at one instant.
+    burst(&mut net, 0, 3, 64);
+    burst(&mut net, 3, 0, 64);
+    assert_eq!(net.nodes[3].delivered.len(), 64);
+    assert_eq!(net.nodes[0].delivered.len(), 64);
+    for (n, node) in net.nodes.iter().enumerate() {
+        assert_eq!(node.d.hops_rate_limited(), 0, "node {n} dropped frames");
+    }
+}
+
+#[test]
+fn an_endpoint_opens_at_most_the_burst_of_hop_frames_on_one_label_at_once() {
+    // Node 2 relays for this path, so it could inject frames on the label: node 3 opens (and
+    // delivers) at most the burst of them before the box is even opened.
+    let (mut net, genuine) = hop_fixture();
+    let before = net.nodes[3].delivered.len();
+    for _ in 0..3 * HOP_BURST {
+        net.input(
+            3,
+            Input::Frame {
+                link: None,
+                frame: genuine.clone(),
+            },
+        );
+    }
+    let opened = net.nodes[3].delivered.len() - before;
+    assert_eq!(opened, HOP_BURST as usize - 1, "the genuine frame used one");
+    assert_eq!(
+        net.nodes[3].d.hops_rate_limited(),
+        3 * HOP_BURST - opened as u64
+    );
+}
+
+#[test]
+fn hop_frames_on_unknown_labels_get_a_bounded_number_of_errors() {
+    let mut net = Net::simple(2);
+    let (x_link, r_from_x) = net.connect(0, 1, LinkKind::Lan);
+    let xcode = net.nodes[0].d.link_code(x_link).unwrap();
+    let errors_before = net.count_sent(1, |f| matches!(f, Frame::RouteError { .. }));
+    let requests_before = request_budget(&net, 1, r_from_x);
+    for i in 0..200_u32 {
+        let mut label = [0xE5_u8; 16];
+        label[..4].copy_from_slice(&i.to_be_bytes());
+        let frame = Frame::Hop {
+            link: xcode,
+            label: Code(label),
+            dir: Direction::TowardTarget,
+            hops_left: None,
+            sealed: vec![1; 64],
+        };
+        net.input(1, Input::Frame { link: None, frame });
+    }
+    let errors = net.count_sent(1, |f| matches!(f, Frame::RouteError { .. })) - errors_before;
+    assert_eq!(errors, UNKNOWN_LABEL_ERROR_BURST as usize);
+    // Separate from the request budget.
+    assert_eq!(request_budget(&net, 1, r_from_x), requests_before);
+    // The answers come back at the steady rate.
+    net.advance(1_000);
+    let before = net.count_sent(1, |f| matches!(f, Frame::RouteError { .. }));
+    for i in 0..200_u32 {
+        let mut label = [0xE6_u8; 16];
+        label[..4].copy_from_slice(&i.to_be_bytes());
+        let frame = Frame::Hop {
+            link: xcode,
+            label: Code(label),
+            dir: Direction::TowardTarget,
+            hops_left: None,
+            sealed: vec![1; 64],
+        };
+        net.input(1, Input::Frame { link: None, frame });
+    }
+    let more = net.count_sent(1, |f| matches!(f, Frame::RouteError { .. })) - before;
+    assert!(
+        (UNKNOWN_LABEL_ERRORS_PER_SEC as usize..=UNKNOWN_LABEL_ERRORS_PER_SEC as usize + 1)
+            .contains(&more),
+        "{more} errors after one second"
+    );
+}
+
+#[test]
+fn the_length_of_a_path_is_the_fewest_links_that_cost_as_much() {
+    let phones = [(0, 1), (6, 2), (12, 3), (18, 4), (24, 5)];
+    let powered_relays = [(4, 2), (8, 3)];
+    let with_lan_links = [(1, 2), (2, 3), (3, 2), (7, 3)];
+    let nonsense = [(1_000, 8), (u32::MAX, 8)];
+    let all = [&phones[..], &powered_relays, &with_lan_links, &nonsense].concat();
+    for (rest, links) in all {
+        assert_eq!(fewest_links(rest), links, "{rest}");
+    }
+}
+
+/// D-56: who asked for a path knows how long it is, because it knows what its request started with.
+/// The other end finds it out by looking itself. Then both know it.
+#[test]
+fn both_ends_find_out_how_long_their_path_is() {
+    for links in 1..=4_u8 {
+        let last = usize::from(links);
+        let mut net = Net::new(&vec![(true, false); last + 1]); // Phones run on their batteries.
+        net.pin(0, last);
+        for n in 0..last {
+            net.connect(n, n + 1, LinkKind::Ble);
+        }
+        net.advance(1_000);
+        net.discover(0, last);
+        let path = net.path(0, last);
+        assert_eq!((path.hops, path.kind), ((links, links), LinkKind::Ble));
+        let (fewest, most) = net.path(last, 0).hops;
+        assert!(
+            (fewest..=most).contains(&links),
+            "{fewest} to {most}, not {links}"
+        );
+        for _ in 0..5 {
+            for (n, to) in [(last, 0), (0, last)] {
+                net.look(n, to);
+                net.advance(1_000);
+                assert!(net.path(n, to).length_is_known());
+                let path = net.path(to, n);
+                assert_eq!(path.hops, (links, links), "node {to} still knows it");
+            }
+        }
+        let envelope = net.send(0, last);
+        assert_eq!(net.nodes[last].delivered, [envelope]);
+    }
+}
+
+/// D-56: with two equally good ways the question of the other end can come in on the other one.
+/// The length is still the same.
+#[test]
+fn two_equally_good_ways_do_not_make_the_length_unknown() {
+    let mut net = Net::new(&[(true, false); 4]);
+    net.pin(0, 3);
+    for (a, b) in [(0, 1), (0, 2), (1, 3), (2, 3)] {
+        net.connect(a, b, LinkKind::Ble);
+    }
+    net.advance(1_000);
+    net.discover(0, 3);
+    let mut first_links = HashSet::new();
+    for round in 0..6 {
+        let relay = 1 + round % 2;
+        net.cut(3, relay); // So the question takes the other one.
+        net.look(3, 0);
+        net.advance(1_000);
+        net.heal(3, relay);
+        first_links.insert(net.path(0, 3).link);
+        assert_eq!((net.path(0, 3).hops, net.path(3, 0).hops), ((2, 2), (2, 2)));
+    }
+    assert_eq!(first_links.len(), 2, "both ways were used");
+}
+
+/// D-56: looking again and again for somebody who is away costs no more than trying to send to them.
+#[test]
+fn looking_keeps_to_the_pauses_between_searches() {
+    let mut net = Net::simple(3);
+    net.pin(0, 2);
+    net.connect(0, 1, LinkKind::Ble);
+    net.look(0, 2);
+    assert!(net.nodes[0].d.is_searching(net.nodes[2].id));
+    for _ in 0..180 {
+        net.look(0, 2);
+        net.advance(1_000);
+    }
+    net.advance(DISCOVERY_TIMEOUT_MS);
+    assert!(!net.nodes[0].d.is_searching(net.nodes[2].id));
+    let searches = net.count_sent(0, is_request);
+    assert!((8..=10).contains(&searches), "{searches} searches");
+    net.connect(1, 2, LinkKind::Ble);
+    net.advance(31_000);
+    net.look(0, 2);
+    net.advance(1_000);
+    net.path(0, 2);
+    net.disconnect(0, LinkId(0));
+    assert_eq!(net.nodes[0].d.path(net.nodes[2].id), None);
+}
+
+/// D-56: from the moment of its answer a contact sends on the new label, also when the answer takes
+/// longer than a search waits, or when the search has begun anew meanwhile. So such an answer
+/// counts, too. Otherwise a question about a path that works would break it.
+#[test]
+fn a_late_answer_counts() {
+    for new_neighbour in [false, true] {
+        let mut net = Net::simple(4);
+        net.pin(0, 2);
+        net.connect(0, 1, LinkKind::Ble);
+        net.connect(1, 2, LinkKind::Ble);
+        net.advance(1_000);
+        net.discover(2, 0);
+        let label = |net: &Net, n: usize, to: usize| net.nodes[n].d.routes[&net.nodes[to].id];
+        let before = label(&net, 0, 2);
+        net.delay_ms = if new_neighbour { 400 } else { 1_000 }; // Over two links and back.
+        net.look(0, 2);
+        if new_neighbour {
+            net.connect(0, 3, LinkKind::Ble);
+            net.advance(1_200);
+        } else {
+            net.advance(DISCOVERY_TIMEOUT_MS + 100);
+        }
+        assert!(!net.nodes[0].d.is_searching(net.nodes[2].id));
+        assert_eq!(label(&net, 0, 2), before, "the answer is not here yet");
+        net.advance(1_500);
+        assert_ne!(label(&net, 0, 2), before);
+        assert_eq!(label(&net, 0, 2), label(&net, 2, 0), "both use the new one");
+        assert_eq!(net.path(0, 2).hops, (2, 2));
+        for (from, to) in [(0, 2), (2, 0)] {
+            let envelope = net.send(from, to);
+            net.advance(2_100);
+            assert_eq!(net.nodes[to].delivered, [envelope]);
+        }
+    }
+}
+
+/// D-56: an answer is forgotten together with its request, and when a later request was answered.
+#[test]
+fn an_answer_that_is_too_old_does_not_count() {
+    let mut net = Net::simple(3);
+    net.pin(0, 2);
+    net.connect(0, 1, LinkKind::Ble);
+    net.connect(1, 2, LinkKind::Ble);
+    net.advance(1_000);
+    net.look(0, 2);
+    net.advance(TARGET_WAIT_MS - 50);
+    let way_back = net.peers.remove(&(1, LinkId(0))).unwrap();
+    net.advance(1_000);
+    let is_answer = |(_, frame): &&(LinkId, Frame)| is_reply(frame);
+    let late = net.nodes[1].sent.iter().find(is_answer).cloned().unwrap();
+    net.peers.insert((1, LinkId(0)), way_back);
+    net.advance(DISCOVERY_TIMEOUT_MS);
+    let arrives = |net: &mut Net| {
+        let (_, frame) = late.clone();
+        let link = Some(LinkId(0));
+        net.input(0, Input::Frame { link, frame });
+    };
+    net.discover(0, 2);
+    let label = net.nodes[0].d.routes[&net.nodes[2].id];
+    arrives(&mut net);
+    assert_eq!(net.nodes[0].d.routes[&net.nodes[2].id], label);
+    net.advance(REQUEST_CACHE_TTL_MS + SWEEP_INTERVAL_MS);
+    assert!(net.nodes[0].d.pending.is_empty());
+}
+
+/// D-56: a question about the length of a path can stay without an answer. The path is still good,
+/// and if it breaks, the search for a new one starts at once.
+#[test]
+fn an_unanswered_look_does_not_hold_back_the_next_search() {
+    let mut net = Net::simple(3);
+    net.pin(0, 2);
+    net.connect(0, 1, LinkKind::Ble);
+    net.connect(1, 2, LinkKind::Ble);
+    net.advance(1_000);
+    net.discover(2, 0); // Node 0 does not know how long the path is.
+    assert!(!net.path(0, 2).length_is_known());
+    let peer = net.peers.remove(&(1, LinkId(1))).unwrap(); // Nothing gets to node 2 any more.
+    for _ in 0..5 {
+        net.look(0, 2);
+        net.advance(DISCOVERY_TIMEOUT_MS + 100);
+    }
+    assert_eq!(net.nodes[0].failed, [], "there is a path");
+    net.peers.insert((1, LinkId(1)), peer);
+    net.nodes[0].d.labels.clear(); // The path breaks.
+    net.advance(1_000);
+    net.discover(0, 2);
+    assert_eq!(net.path(0, 2).hops, (2, 2));
 }

@@ -1,12 +1,16 @@
 //! Experimental Bluetooth LE link adapter for Pathweft.
 //!
-//! The adapter runs beside a node and carries its frames over one LE L2CAP
-//! link. The node is unchanged: a route's next hop is the adapter's loopback
-//! port. See `docs/ble-link.md`.
+//! The adapter runs beside a node and carries bytes over LE L2CAP:
+//! * Legacy loopback mode: forwards length-prefixed frames to/from `--local` and `--node`.
+//! * Protected raw-pipe mode (`--adapter-socket`): attaches to `pathweft-node`'s
+//!   private `0600` Unix domain socket with an `AdapterAttach` v1 header and copies
+//!   raw L2CAP stream bytes bidirectionally with zero cryptographic code here.
 
 #[cfg(target_os = "linux")]
 pub mod bluez;
 pub mod bridge;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod cooldown;
 #[cfg(target_os = "macos")]
 pub mod macos;
 #[cfg(target_os = "macos")]
@@ -42,6 +46,31 @@ pub fn psm_from_service_data(data: &[u8]) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    pub(super) struct TempSocketDir(PathBuf);
+
+    impl TempSocketDir {
+        pub(super) fn new() -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Keep Unix socket paths short even when TMPDIR is long.
+            let path = PathBuf::from(format!("/tmp/pwble-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        pub(super) fn path(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for TempSocketDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn channel_service_data_rejects_wrong_size_and_reserved_values() {
         assert_eq!(psm_from_service_data(&[0x80, 0]), Some(128));
@@ -64,7 +93,7 @@ mod tests {
             None,
             "fixed/reserved PSMs are not dynamic"
         );
-        assert_eq!(psm_from_name("ordinary-device"), None);
+        assert_eq!(psm_from_name("macbookairm1"), None);
         assert!(
             advertised_name(u16::MAX).len() <= 8,
             "fits beside a 128-bit UUID in one advertisement"

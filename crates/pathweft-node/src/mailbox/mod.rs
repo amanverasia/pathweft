@@ -6,9 +6,31 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::{collections::HashSet, net::SocketAddr, path::PathBuf, time::Duration};
 use uuid::Uuid;
 
+pub(crate) mod account;
+pub(crate) mod advertisements;
+pub(crate) mod client;
+pub(crate) mod drops;
 pub(crate) mod protocol;
 pub(crate) mod routed;
 pub(crate) mod store;
+
+pub use client::{ContactLabel, stopped_contact_labels, stopped_queue_label_removal};
+pub use drops::DropTarget;
+pub use store::{
+    DEFAULT_INVITE_LABELS, DEFAULT_INVITE_TTL_MS, MAX_INVITE_LABELS, MAX_INVITE_TTL_MS,
+    MIN_INVITE_TTL_MS,
+};
+
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+/// A mailbox with no use for longer than this is removed, with its labels and copies (owner
+/// decision D-10, E-22). Use is a pickup, an account request from the mailbox's own key, or
+/// creating the account; a sender's deposit is not use.
+pub const DEFAULT_IDLE_REMOVAL_MS: u64 = 90 * DAY_MS;
+pub const MIN_IDLE_REMOVAL_MS: u64 = DAY_MS;
+pub const MAX_IDLE_REMOVAL_MS: u64 = 3650 * DAY_MS;
+/// After each relay start, no mailbox is removed as idle until the relay has run this long, so
+/// clients get a chance to check in after the relay itself was off (owner decision D-14).
+pub const IDLE_REMOVAL_START_GRACE_MS: u64 = 7 * DAY_MS;
 
 pub const DEFAULT_WAIT_MS: u64 = 24 * 60 * 60 * 1000;
 pub const MAX_WAIT_MS: u64 = 7 * DEFAULT_WAIT_MS;
@@ -28,6 +50,10 @@ pub(crate) fn default_wait() -> u64 {
     DEFAULT_WAIT_MS
 }
 
+fn default_idle_removal() -> u64 {
+    DEFAULT_IDLE_REMOVAL_MS
+}
+
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MailboxConfig {
@@ -35,6 +61,9 @@ pub struct MailboxConfig {
     pub max_wait_ms: u64,
     #[serde(default)]
     pub trusted_wall_clock: bool,
+    /// 0 turns idle removal off. Without a trusted clock only running time counts.
+    #[serde(default = "default_idle_removal")]
+    pub idle_removal_ms: u64,
 }
 
 impl MailboxConfig {
@@ -43,11 +72,16 @@ impl MailboxConfig {
             (1000..=MAX_WAIT_MS).contains(&self.max_wait_ms),
             "mailbox maximum wait must be between one second and seven days"
         );
+        ensure!(
+            self.idle_removal_ms == 0
+                || (MIN_IDLE_REMOVAL_MS..=MAX_IDLE_REMOVAL_MS).contains(&self.idle_removal_ms),
+            "mailbox idle_removal_ms must be 0 (off) or between one day and 3650 days"
+        );
         Ok(())
     }
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MailboxRelay {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -56,12 +90,10 @@ pub struct MailboxRelay {
 }
 
 impl MailboxRelay {
-    pub(crate) fn validate(self, owner: pathweft_core::NodeId) -> Result<()> {
-        ensure!(
-            self.address
-                .is_none_or(|address| address.ip().is_loopback() && address.port() != 0),
-            "prototype mailbox relay requires a loopback address with a port"
-        );
+    pub fn validate(self, owner: pathweft_core::NodeId) -> Result<()> {
+        if let Some(address) = self.address {
+            pathweft_core::validate_canonical_socket_addr(address)?;
+        }
         ensure!(
             self.public_key.node_id() != owner,
             "mailbox relay must be another node"
@@ -159,6 +191,35 @@ impl Copy {
     }
 }
 
+/// Fuzzing only: anyone can seal anything to a mailbox key, so after `open_anonymous` the bytes of
+/// a copy are the depositor's choice. Runs `Copy::open` on them.
+#[cfg(fuzzing)]
+pub(crate) fn fuzz_copy(recipient: &Identity, label: Uuid, raw: &[u8]) {
+    if let Ok(sealed) = seal_anonymous(recipient.public_key(), raw) {
+        let copy = Copy {
+            id: Uuid::from_u128(7),
+            hops_after_deposit: 3,
+            sealed,
+        };
+        let _ = copy.open(recipient, label, 1, 1);
+    }
+}
+
+/// Fuzzing only: the plaintext of a real copy, as `fuzz_copy` expects it.
+#[cfg(fuzzing)]
+pub(crate) fn fuzz_copy_seed(sender: &Identity, recipient: PublicKey, label: Uuid) -> Vec<u8> {
+    let mut packet = sender
+        .seal(
+            recipient,
+            pathweft_core::Payload::Text {
+                text: "hello".into(),
+            },
+        )
+        .unwrap();
+    packet.remaining_hops = 4;
+    serde_json::to_vec(&(DEPOSIT_DOMAIN, label, Uuid::from_u128(7), packet)).unwrap()
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Deposit {
@@ -230,4 +291,21 @@ mod encoded_bytes {
         let encoded = String::deserialize(deserializer)?;
         STANDARD.decode(&encoded).map_err(de::Error::custom)
     }
+}
+
+fn ordering_siblings_exist(control: &std::path::Path) -> Result<bool> {
+    for suffix in [
+        ".sessions",
+        ".outbox.json",
+        ".mailbox-client.json",
+        ".blocks.json",
+    ] {
+        let path = crate::storage::state_path(control, suffix)?;
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(false)
 }

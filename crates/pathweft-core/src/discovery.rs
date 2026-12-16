@@ -2,6 +2,7 @@
 //!
 //! No sockets, threads or clocks: the node feeds [`Input`]s with an explicit
 //! millisecond timestamp and performs the [`Output`]s it gets back.
+use crate::link::LinkBinding;
 use crate::{Envelope, Error, Identity, NodeId, PublicKey, crypto};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use sha2::{Digest, Sha256};
@@ -25,10 +26,42 @@ pub const MAX_LABELS_PER_NEIGHBOUR: usize = 32;
 pub const LABEL_IDLE_MS: u64 = 600_000;
 pub const REQUEST_RATE_PER_SEC: u64 = 10;
 pub const REQUEST_BURST: u64 = 20;
+/// `hop` frames accepted per label and direction (E-5): a steady rate per second and a burst.
+/// A frame over the limit is dropped before it is forwarded or opened. The highest honest rate seen
+/// in the tests and in loopback backlog runs was about 40 a second on one label, in bursts of 3.
+pub const HOP_RATE_PER_SEC: u64 = 100;
+pub const HOP_BURST: u64 = 200;
+/// `route_error` answers per neighbour to `hop` frames on labels this node does not know.
+pub const UNKNOWN_LABEL_ERRORS_PER_SEC: u64 = 10;
+pub const UNKNOWN_LABEL_ERROR_BURST: u64 = 20;
 pub const DISCOVERY_TIMEOUT_MS: u64 = 3_000;
 pub const BACKOFF_MS: [u64; 6] = [1_000, 2_000, 4_000, 8_000, 16_000, 30_000];
+/// A new neighbour ends the pauses between searches, but only this many times in this period.
+pub const SEARCH_AGAIN_TIMES: usize = 3;
+pub const SEARCH_AGAIN_MS: u64 = 15_000;
+/// Entries of a greeting that may say "I am at the other end of that link, too" (E-40). A phone
+/// has at most three other Bluetooth links.
+pub const MAX_SAME_END: usize = 4;
+/// Two links to one neighbour that opened within this time opened together. The two sides may not
+/// agree which one was first.
+pub const TOGETHER_MS: u64 = 5_000;
+/// From the decision to close a second link to one neighbour until it happens. By then both sides
+/// have left it, and what was on its way has arrived.
+pub const CLOSE_TWIN_MS: u64 = 1_000;
+/// A link stays alone by closing at most this many others in [`CLOSED_TWINS_MS`]. A phone closes
+/// one each time its neighbour's Bluetooth address changes, which is every 7 to 15 minutes. An
+/// adapter that keeps dialling may then keep its second link: that costs less than new ones.
+pub const MAX_CLOSED_TWINS: usize = 4;
+pub const CLOSED_TWINS_MS: u64 = 300_000;
 pub const UNPOWERED_RELAY_COST: u32 = 2;
+/// The cost of a request starts below this, at random.
+const START_COSTS: u8 = 3;
+/// Sealed route-request payload bound. Plaintext inside the anonymous box is the requester's
+/// public identity (64 bytes), a counter (8) and an authenticated box of the auth text
+/// (24 nonce + 16 MAC + 46 text = 86): 158 bytes, plus 48 bytes of sealed-box overhead = 206.
 const MAX_SEALED_BYTES: usize = 512;
+/// Length of a public identity inside a sealed route request (X25519 then Ed25519).
+const REQUESTER_BYTES: usize = 64;
 /// Purpose string that starts the plaintext of every sealed hop.
 pub const HOP_PURPOSE: &[u8] = b"pathweft/hop/v1";
 /// Largest accepted sealed hop. This covers ordinary envelopes and mailbox
@@ -307,11 +340,21 @@ pub struct CounterState {
     pub highest_seen: BTreeMap<NodeId, u64>,
 }
 
+/// The handshake of a protected Bluetooth link. Both ends know it and no other link has it.
+#[derive(Clone, Copy, Debug)]
+pub struct Handshake {
+    pub binding: LinkBinding,
+    /// We opened the link. The neighbour says the opposite.
+    pub dialled: bool,
+}
+
 #[derive(Clone, Debug)]
 pub enum Input {
     LinkUp {
         link: LinkId,
         kind: LinkKind,
+        /// Only for Bluetooth links, which are few: at most one to each neighbour stays open.
+        handshake: Option<Handshake>,
     },
     LinkDown {
         link: LinkId,
@@ -324,6 +367,11 @@ pub enum Input {
     Tick,
     /// Start discovery for a pinned contact.
     Want {
+        destination: NodeId,
+    },
+    /// Find out whether and how this contact can be reached. Like `Want`, but it also searches when
+    /// there is a path already, because the contact may have left or the length is not known.
+    Look {
         destination: NodeId,
     },
     /// Wrap an envelope in `hop` along a known path.
@@ -366,6 +414,14 @@ pub enum Output {
     NoRoute {
         destination: NodeId,
     },
+    /// These Bluetooth links lead to one neighbour. The first one stays.
+    SameNeighbour {
+        links: Vec<LinkId>,
+    },
+    /// Close this link now. Another one leads to the same neighbour.
+    CloseLink {
+        link: LinkId,
+    },
     Deliver {
         envelope: Envelope,
     },
@@ -383,6 +439,16 @@ struct LinkState {
     code: Code,
     next_hello: u64,
     last_hello_reply: Option<u64>,
+    handshake: Option<Handshake>,
+    opened_at: u64,
+    /// The neighbour's code on this link, from the last greeting that came in on it.
+    theirs: Option<Code>,
+    /// Our other links to the same neighbour.
+    twins: BTreeSet<LinkId>,
+    /// When to close this link, because one of its twins stays.
+    close_at: Option<u64>,
+    /// When it was decided to close a twin of this link.
+    closed_twins: VecDeque<u64>,
 }
 struct Binding {
     link: LinkId,
@@ -390,21 +456,56 @@ struct Binding {
     #[allow(dead_code)]
     powered: bool,
 }
+/// A token bucket counted in thousandths of a token.
 struct Bucket {
     milli: u64,
     at: u64,
 }
+impl Bucket {
+    fn full(now: u64, burst: u64) -> Self {
+        Self {
+            milli: burst * 1000,
+            at: now,
+        }
+    }
+    /// Refill for the time since the last call, then take one token if there is one.
+    fn take(&mut self, now: u64, rate_per_sec: u64, burst: u64) -> bool {
+        let elapsed = now.saturating_sub(self.at);
+        self.at = self.at.max(now);
+        self.milli = self
+            .milli
+            .saturating_add(elapsed.saturating_mul(rate_per_sec))
+            .min(burst * 1000);
+        if self.milli >= 1000 {
+            self.milli -= 1000;
+            true
+        } else {
+            false
+        }
+    }
+}
 struct ReqEntry {
     born: u64,
+    /// The neighbour this request first arrived from; `None` for our own requests.
+    origin: Option<LinkId>,
     own: bool,
     target: bool,
     copies: Vec<(LinkId, u32)>,
     /// Labels installed for this request (relay) so far.
     installs: u8,
 }
+/// A request of our own. It is remembered for as long as the devices on the way remember it,
+/// because the contact sends on the new label from the moment of its answer, also if that comes
+/// late.
 struct Pending {
     destination: NodeId,
-    deadline: u64,
+    asked: u64,
+    /// The search has failed without an answer, or another one has replaced it.
+    over: bool,
+    /// A contact answers its requests only in this order.
+    counter: u64,
+    /// What the cost of the request started with, so that nobody sees who asks.
+    start: u32,
 }
 struct TargetPending {
     requester: PublicKey,
@@ -426,8 +527,22 @@ enum Role {
 struct LabelEntry {
     role: Role,
     last_used: u64,
+    /// For our own paths: the least and the most that this one can cost. Who asked for it knows
+    /// it. The other end does not know what the request started with.
+    cost: (u32, u32),
+    /// `hop` frames accepted on this label, one bucket per direction (E-5). Per label, so a flood
+    /// on one path does not starve other paths that share the same neighbour link.
+    hops: [Bucket; 2],
 }
 impl LabelEntry {
+    fn new(role: Role, now: u64) -> Self {
+        Self {
+            role,
+            last_used: now,
+            cost: (0, u32::MAX),
+            hops: [Bucket::full(now, HOP_BURST), Bucket::full(now, HOP_BURST)],
+        }
+    }
     fn neighbour(&self) -> LinkId {
         match self.role {
             Role::Relay { toward_target, .. } => toward_target,
@@ -450,19 +565,59 @@ pub struct Discovery {
     rng: Box<dyn Random>,
     by_id: HashMap<NodeId, PublicKey>,
     by_key: HashSet<PublicKey>,
-    route_identities: HashMap<NodeId, Identity>,
+    /// Boxed, so the map moves only pointers when it grows: the identities' secrets are never
+    /// left behind in a freed table (ratchet review K-3, S-23).
+    route_identities: HashMap<NodeId, Box<Identity>>,
     counters: CounterState,
     links: BTreeMap<LinkId, LinkState>,
     bindings: BTreeMap<Code, Binding>,
     limiters: BTreeMap<LinkId, Bucket>,
+    /// Per neighbour: `route_error` answers to `hop` frames on unknown labels.
+    error_limiters: BTreeMap<LinkId, Bucket>,
+    /// `hop` frames dropped by the per-label limit since start.
+    hops_rate_limited: u64,
     cache: BTreeMap<Code, ReqEntry>,
     pending: BTreeMap<Code, Pending>,
     targets: BTreeMap<Code, TargetPending>,
     labels: BTreeMap<Code, LabelEntry>,
+    /// The label we send on, per contact.
     routes: HashMap<NodeId, Code>,
+    /// The label we sent on before, per contact (E-51, see [`Discovery::use_label`]). It may be
+    /// gone from `labels` already.
+    spares: HashMap<NodeId, Code>,
     attempts: HashMap<NodeId, Attempt>,
+    /// When new neighbours last ended the pauses between searches.
+    searched_again: VecDeque<u64>,
     heard: VecDeque<(Code, u64)>,
     next_sweep: u64,
+}
+
+/// A path to a contact, as far as we know it. Its length is an estimate from what it costs. Nobody
+/// proves the cost, and a device in between could lie about it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Path {
+    pub link: LinkId,
+    pub kind: LinkKind,
+    /// The fewest and the most links that it can have. If both are the same, the length is known.
+    pub hops: (u8, u8),
+}
+impl Path {
+    pub fn length_is_known(&self) -> bool {
+        self.hops.0 == self.hops.1
+    }
+}
+
+/// The fewest links of a path that costs `rest` more than its first link. A further link adds 4
+/// over Bluetooth or 1 over a LAN, and 2 if the device before it runs on its battery.
+fn fewest_links(rest: u32) -> u8 {
+    let mut sums = 1_u64; // Bit n: this many links can cost n more than the first one.
+    for links in 1..MAX_HOPS_LEFT {
+        if rest < u64::BITS && sums >> rest & 1 == 1 {
+            return links;
+        }
+        sums = sums << 1 | sums << 3 | sums << 4 | sums << 6;
+    }
+    MAX_HOPS_LEFT
 }
 
 fn hash16(parts: &[&[u8]]) -> Code {
@@ -478,8 +633,19 @@ fn hash16(parts: &[&[u8]]) -> Code {
 fn echo(heard: &Code, own: &Code) -> Code {
     hash16(&[b"pathweft/heard/v1", &heard.0, &own.0])
 }
+/// An entry of a greeting on link `on`: its sender is also at the other end of link `other`, where
+/// it got `code` from us. Only the two ends of `other` know that code. The handshakes make the
+/// entry useless on any other link, so a neighbour cannot pass on what somebody else sent to it.
+fn same_end(code: &Code, on: &LinkBinding, other: &LinkBinding) -> Code {
+    hash16(&[
+        b"pathweft/same-neighbour/v1",
+        &code.0,
+        on.as_bytes(),
+        other.as_bytes(),
+    ])
+}
 fn request_tag(target: &PublicKey, req: &Code) -> Code {
-    hash16(&[b"pathweft/route-request/v1", &target.0, &req.0])
+    hash16(&[b"pathweft/route-request/v1", &target.to_bytes(), &req.0])
 }
 fn auth_plain(req: &Code, counter: u64) -> Vec<u8> {
     let mut v = b"pathweft/route-auth/v1".to_vec();
@@ -504,7 +670,7 @@ impl Discovery {
         counters: CounterState,
         rng: Box<dyn Random>,
     ) -> Result<Self, Error> {
-        let me = Identity::from_secret(*identity.secret_bytes())?;
+        let me = Identity::from_seed(*identity.seed_bytes())?;
         let mut d = Self {
             id: me.id(),
             me,
@@ -518,12 +684,16 @@ impl Discovery {
             links: BTreeMap::new(),
             bindings: BTreeMap::new(),
             limiters: BTreeMap::new(),
+            error_limiters: BTreeMap::new(),
+            hops_rate_limited: 0,
             cache: BTreeMap::new(),
             pending: BTreeMap::new(),
             targets: BTreeMap::new(),
             labels: BTreeMap::new(),
             routes: HashMap::new(),
+            spares: HashMap::new(),
             attempts: HashMap::new(),
+            searched_again: VecDeque::new(),
             heard: VecDeque::new(),
             next_sweep: 0,
         };
@@ -547,11 +717,14 @@ impl Discovery {
     /// Set this before requesting routes. Incoming discovery still uses the node identity.
     pub fn set_route_identity(&mut self, peer: PublicKey, identity: Identity) {
         self.add_contact(peer);
-        self.route_identities.insert(peer.node_id(), identity);
+        self.route_identities
+            .insert(peer.node_id(), Box::new(identity));
     }
 
     fn route_identity(&self, destination: NodeId) -> &Identity {
-        self.route_identities.get(&destination).unwrap_or(&self.me)
+        self.route_identities
+            .get(&destination)
+            .map_or(&self.me, |identity| identity)
     }
     pub fn counters(&self) -> CounterState {
         self.counters.clone()
@@ -563,6 +736,37 @@ impl Discovery {
     pub fn has_route(&self, destination: NodeId) -> bool {
         self.endpoint_route(destination).is_some()
     }
+    /// A candidate first link, not evidence that the destination is the neighbour.
+    pub fn first_link(&self, destination: NodeId) -> Option<LinkId> {
+        self.endpoint_route(destination).map(|(_, link, _)| link)
+    }
+    pub fn link_kind(&self, link: LinkId) -> Option<LinkKind> {
+        self.links.get(&link).map(|l| l.kind)
+    }
+    /// What we know about the path to a contact, if there is one.
+    pub fn path(&self, destination: NodeId) -> Option<Path> {
+        let (label, link, _) = self.endpoint_route(destination)?;
+        let entry = self.labels.get(&label)?;
+        let first = self.link_cost(link);
+        let links = |cost: u32| fewest_links(cost.saturating_sub(first));
+        let (least, most) = entry.cost;
+        // At most the few values that a request can start with.
+        let possible = || (least.max(first)..=most.max(first)).take(START_COSTS as usize);
+        Some(Path {
+            link,
+            kind: self.links.get(&link)?.kind,
+            hops: (
+                possible().map(links).min().unwrap_or(1),
+                possible().map(links).max().unwrap_or(1),
+            ),
+        })
+    }
+    /// Whether a search for this contact is running.
+    pub fn is_searching(&self, destination: NodeId) -> bool {
+        self.attempts
+            .get(&destination)
+            .is_some_and(|a| a.inflight.is_some())
+    }
     pub fn label_count(&self) -> usize {
         self.labels.len()
     }
@@ -570,12 +774,34 @@ impl Discovery {
     pub fn neighbour_count(&self, now: u64) -> usize {
         self.bound_links(now).len()
     }
+    /// `hop` frames dropped by the per-label rate limit since this engine started.
+    pub fn hops_rate_limited(&self) -> u64 {
+        self.hops_rate_limited
+    }
     /// Destinations with a usable discovered path, for status output.
     pub fn route_count(&self) -> usize {
+        self.routed().len()
+    }
+    /// The contacts with a usable discovered path.
+    pub fn routed(&self) -> Vec<NodeId> {
         self.routes
             .keys()
             .filter(|d| self.endpoint_route(**d).is_some())
-            .count()
+            .copied()
+            .collect()
+    }
+    /// The contacts with a usable path, each with the label that it uses. A new label means that the
+    /// contact has just proved to be there. `true`: nobody has used the path for so long that it is
+    /// about to end.
+    pub fn routes(&self, now: u64) -> HashMap<NodeId, (Code, bool)> {
+        self.routes
+            .keys()
+            .filter_map(|contact| {
+                let (label, ..) = self.endpoint_route(*contact)?;
+                let unused = now.saturating_sub(self.labels.get(&label)?.last_used);
+                Some((*contact, (label, unused >= LABEL_IDLE_MS)))
+            })
+            .collect()
     }
     /// Follow a live relay on/off change; the state machine applies it to forwarding.
     pub fn set_relay(&mut self, enabled: bool) {
@@ -587,10 +813,15 @@ impl Discovery {
         self.timers(now, &mut outs);
         match input {
             Input::Tick => {}
-            Input::LinkUp { link, kind } => self.link_up(now, link, kind, &mut outs),
+            Input::LinkUp {
+                link,
+                kind,
+                handshake,
+            } => self.link_up(now, link, kind, handshake, &mut outs),
             Input::LinkDown { link } => self.link_down(link, &mut outs),
             Input::Frame { link, frame } => self.on_frame(now, link, frame, &mut outs),
             Input::Want { destination } => self.want(now, destination, &mut outs),
+            Input::Look { destination } => self.search(now, destination, &mut outs),
             Input::SendEnvelope {
                 destination,
                 envelope,
@@ -640,7 +871,8 @@ impl Discovery {
             .filter(|b| b.expires > now && self.links.contains_key(&b.link))
             .map(|b| b.link)
     }
-    fn bound_links(&self, now: u64) -> Vec<LinkId> {
+    /// The links with a neighbour that answers on them.
+    pub fn bound_links(&self, now: u64) -> Vec<LinkId> {
         let set: BTreeSet<LinkId> = self
             .bindings
             .values()
@@ -661,6 +893,42 @@ impl Discovery {
                 .count()
                 < MAX_LABELS_PER_NEIGHBOUR
     }
+    /// Room for one more label through `neighbour`. Our spare labels give way to it, the one that
+    /// was idle for the longest time first.
+    fn make_room(&mut self, neighbour: LinkId) -> bool {
+        while !self.can_install(neighbour) {
+            let full = self.labels.len() >= MAX_LABELS;
+            let spare = self
+                .spares
+                .values()
+                .filter_map(|code| Some((*code, self.labels.get(code)?)))
+                .filter(|(_, entry)| full || entry.neighbour() == neighbour)
+                .min_by_key(|(_, entry)| entry.last_used);
+            let Some((code, _)) = spare else {
+                return false;
+            };
+            self.labels.remove(&code);
+        }
+        true
+    }
+    /// Send to `peer` on `label` from now on, and keep the label before it open for what `peer`
+    /// sends. When two contacts look for each other at the same moment, each installs the label of
+    /// its own answer and then switches to the label of the other one's answer. Each then sends on
+    /// the label that the other one used before (E-51).
+    fn use_label(&mut self, peer: NodeId, label: Code) {
+        if let Some(before) = self.routes.insert(peer, label)
+            && let Some(oldest) = self.spares.insert(peer, before)
+        {
+            self.labels.remove(&oldest);
+        }
+    }
+    /// A path of our own to `peer`, on which we send from now on.
+    fn install_path(&mut self, now: u64, peer: NodeId, label: Code, role: Role, cost: (u32, u32)) {
+        self.use_label(peer, label);
+        let mut entry = LabelEntry::new(role, now);
+        entry.cost = cost;
+        self.labels.insert(label, entry);
+    }
     fn endpoint_route(&self, destination: NodeId) -> Option<(Code, LinkId, Direction)> {
         let label = *self.routes.get(&destination)?;
         match self.labels.get(&label)?.role {
@@ -671,23 +939,24 @@ impl Discovery {
         }
     }
     fn allow_request(&mut self, now: u64, link: LinkId) -> bool {
-        let b = self.limiters.entry(link).or_insert(Bucket {
-            milli: REQUEST_BURST * 1000,
-            at: now,
-        });
-        let elapsed = now.saturating_sub(b.at);
-        b.at = now;
-        b.milli = (b.milli + elapsed * REQUEST_RATE_PER_SEC).min(REQUEST_BURST * 1000);
-        if b.milli >= 1000 {
-            b.milli -= 1000;
-            true
-        } else {
-            false
-        }
+        self.limiters
+            .entry(link)
+            .or_insert_with(|| Bucket::full(now, REQUEST_BURST))
+            .take(now, REQUEST_RATE_PER_SEC, REQUEST_BURST)
+    }
+    fn allow_unknown_label_error(&mut self, now: u64, link: LinkId) -> bool {
+        self.error_limiters
+            .entry(link)
+            .or_insert_with(|| Bucket::full(now, UNKNOWN_LABEL_ERROR_BURST))
+            .take(now, UNKNOWN_LABEL_ERRORS_PER_SEC, UNKNOWN_LABEL_ERROR_BURST)
     }
     fn fail_discovery(&mut self, now: u64, dest: NodeId, outs: &mut Vec<Output>) {
+        let has_path = self.endpoint_route(dest).is_some();
         let a = self.attempts.entry(dest).or_default();
         a.inflight = None;
+        if has_path {
+            return; // It was only about the length of that path. The next search need not wait.
+        }
         a.failures = a.failures.saturating_add(1);
         let idx = (usize::from(a.failures) - 1).min(BACKOFF_MS.len() - 1);
         a.next_ok = now + BACKOFF_MS[idx];
@@ -712,15 +981,33 @@ impl Discovery {
                 self.reply_as_target(now, req, t, outs);
             }
         }
-        let expired: Vec<Code> = self
+        let expired: Vec<NodeId> = self
             .pending
-            .iter()
-            .filter(|(_, p)| p.deadline <= now)
-            .map(|(r, _)| *r)
+            .values_mut()
+            .filter(|p| !p.over && now >= p.asked + DISCOVERY_TIMEOUT_MS)
+            .map(|p| {
+                p.over = true;
+                p.destination
+            })
             .collect();
-        for req in expired {
-            if let Some(p) = self.pending.remove(&req) {
-                self.fail_discovery(now, p.destination, outs);
+        for destination in expired {
+            self.fail_discovery(now, destination, outs);
+        }
+        let close_due: Vec<LinkId> = self
+            .links
+            .iter()
+            .filter(|(_, l)| l.close_at.is_some_and(|at| at <= now))
+            .map(|(k, _)| *k)
+            .collect();
+        for link in close_due {
+            // The link that was to stay may be gone by now. Then this one is needed.
+            let stays = |twin: &LinkId| self.links.get(twin).is_some_and(|l| l.close_at.is_none());
+            let twin_stays = self.links[&link].twins.iter().any(stays);
+            if let Some(l) = self.links.get_mut(&link) {
+                l.close_at = twin_stays.then_some(u64::MAX);
+            }
+            if twin_stays {
+                outs.push(Output::CloseLink { link });
             }
         }
         let hello_due: Vec<LinkId> = self
@@ -741,6 +1028,8 @@ impl Discovery {
         self.bindings.retain(|_, b| b.expires > now);
         self.cache
             .retain(|_, e| now.saturating_sub(e.born) < REQUEST_CACHE_TTL_MS);
+        self.pending
+            .retain(|_, p| now.saturating_sub(p.asked) < REQUEST_CACHE_TTL_MS);
         self.heard
             .retain(|(_, t)| now.saturating_sub(*t) < BINDING_TTL_MS);
         let idle: Vec<Code> = self
@@ -764,7 +1053,14 @@ impl Discovery {
 
     // ---------- links and hello ----------
 
-    fn link_up(&mut self, now: u64, link: LinkId, kind: LinkKind, outs: &mut Vec<Output>) {
+    fn link_up(
+        &mut self,
+        now: u64,
+        link: LinkId,
+        kind: LinkKind,
+        handshake: Option<Handshake>,
+        outs: &mut Vec<Output>,
+    ) {
         if self.links.contains_key(&link) {
             self.link_down(link, outs);
         }
@@ -776,14 +1072,31 @@ impl Discovery {
                 code,
                 next_hello: now + HELLO_INTERVAL_MS,
                 last_hello_reply: None,
+                handshake,
+                opened_at: now,
+                theirs: None,
+                twins: BTreeSet::new(),
+                close_at: None,
+                closed_twins: VecDeque::new(),
             },
         );
         self.send_hello(now, link, outs);
     }
 
     fn link_down(&mut self, link: LinkId, outs: &mut Vec<Output>) {
-        self.links.remove(&link);
+        let twin = self
+            .links
+            .remove(&link)
+            .and_then(|l| l.twins.first().copied());
+        for l in self.links.values_mut() {
+            l.twins.remove(&link);
+        }
         self.limiters.remove(&link);
+        self.error_limiters.remove(&link);
+        if let Some(twin) = twin {
+            // The neighbour is still there, and it does the same. So there is nothing to undo below.
+            self.move_paths(link, self.stays(twin));
+        }
         self.bindings.retain(|_, b| b.link != link);
         self.targets.retain(|_, t| t.in_link != link);
         let affected: Vec<Code> = self
@@ -800,6 +1113,44 @@ impl Discovery {
             .collect();
         for label in affected {
             self.drop_label(label, Some(link), outs);
+        }
+    }
+
+    /// Which link to the neighbour on `link` stays (E-40): the one that opened first. Of those that
+    /// opened together it is the one with the smallest handshake. So both sides find the same one.
+    fn stays(&self, link: LinkId) -> LinkId {
+        let Some(l) = self.links.get(&link) else {
+            return link;
+        };
+        let all = || l.twins.iter().chain([&link]).map(|k| (k, &self.links[k]));
+        let first = all().map(|(_, l)| l.opened_at).min().unwrap_or_default();
+        let together = all().filter(|(_, l)| l.opened_at < first + TOGETHER_MS);
+        let stays = together.min_by_key(|(_, l)| l.handshake.map(|h| *h.binding.as_bytes()));
+        stays.map_or(link, |(k, _)| *k)
+    }
+
+    /// What went over the link `from` goes over `to` from now on. Both lead to one neighbour, which
+    /// knows the paths by their labels and not by the link.
+    fn move_paths(&mut self, from: LinkId, to: LinkId) {
+        let mut used: Vec<&mut LinkId> = Vec::new();
+        used.extend(self.bindings.values_mut().map(|b| &mut b.link));
+        used.extend(self.targets.values_mut().map(|t| &mut t.in_link));
+        for request in self.cache.values_mut() {
+            used.extend(request.copies.iter_mut().map(|(link, _)| link));
+        }
+        for label in self.labels.values_mut() {
+            match &mut label.role {
+                Role::Relay {
+                    toward_target,
+                    toward_requester,
+                } => used.extend([toward_target, toward_requester]),
+                Role::Endpoint { link, .. } => used.push(link),
+            }
+        }
+        for link in used {
+            if *link == from {
+                *link = to;
+            }
         }
     }
 
@@ -834,12 +1185,17 @@ impl Discovery {
             return;
         };
         let own = l.code;
-        let heard: Vec<Code> = self
+        let mut codes: Vec<Code> = self
             .heard
             .iter()
             .filter(|(_, t)| now.saturating_sub(*t) < BINDING_TTL_MS)
-            .map(|(c, _)| echo(c, &own))
+            .map(|(c, _)| *c)
             .collect();
+        // If there is not room for everybody, strangers are left out first (as in `on_hello`).
+        codes.sort_by_key(|c| self.resolve(now, c).is_none());
+        let mut heard = self.same_ends(link);
+        heard.extend(codes.iter().map(|c| echo(c, &own)));
+        heard.truncate(MAX_HEARD);
         outs.push(Output::Send {
             link,
             frame: Frame::Hello {
@@ -850,9 +1206,120 @@ impl Discovery {
         });
     }
 
+    /// Tells the neighbour on `link` at which other Bluetooth links we are its other end, too. We
+    /// do not know which of them lead to it, so there is an entry for each, the known ones first.
+    fn same_ends(&self, link: LinkId) -> Vec<Code> {
+        let Some((on, twins)) = self
+            .links
+            .get(&link)
+            .and_then(|l| Some((l.handshake?, &l.twins)))
+        else {
+            return Vec::new();
+        };
+        let mut others: Vec<_> = self.links.iter().filter(|(k, _)| **k != link).collect();
+        others.sort_by_key(|(k, _)| !twins.contains(k));
+        let entry = |l: &LinkState| {
+            let other = l.handshake?;
+            Some(same_end(&l.theirs?, &on.binding, &other.binding))
+        };
+        let entries = others.into_iter().filter_map(|(_, l)| entry(l));
+        entries.take(MAX_SAME_END).collect()
+    }
+
+    /// Two phones that dial each other have two links, and a phone that changed its Bluetooth
+    /// address is dialled once more (E-40). Each link takes one of the few seats on both sides,
+    /// so one is enough. A greeting that came in on `link` shows which of our other links have the
+    /// same neighbour. Returns whether it has any, and those that deserve a greeting now.
+    fn on_twins(
+        &mut self,
+        now: u64,
+        link: LinkId,
+        code: Code,
+        heard: &[Code],
+        outs: &mut Vec<Output>,
+    ) -> (bool, BTreeSet<LinkId>) {
+        let none = (false, BTreeSet::new());
+        let Some(on) = self.links.get_mut(&link).and_then(|l| {
+            l.theirs = Some(code);
+            l.handshake
+        }) else {
+            return none;
+        };
+        let proven: Vec<LinkId> = self
+            .links
+            .iter()
+            .filter(|(k, l)| {
+                **k != link
+                    && l.handshake.is_some_and(|other| {
+                        heard.contains(&same_end(&l.code, &on.binding, &other.binding))
+                    })
+            })
+            .map(|(k, _)| *k)
+            .collect();
+        let mut all: BTreeSet<LinkId> = self.links[&link].twins.clone();
+        for other in &proven {
+            all.insert(*other);
+            all.extend(&self.links[other].twins);
+        }
+        all.insert(link);
+        if all.len() < 2 {
+            return none;
+        }
+        let news = self.links[&link].twins.len() + 1 < all.len();
+        if news {
+            for l in &all {
+                let twins = all.iter().copied().filter(|other| other != l).collect();
+                if let Some(l) = self.links.get_mut(l) {
+                    l.twins = twins;
+                }
+            }
+        }
+        let stays = self.stays(link);
+        if news {
+            let mut links: Vec<LinkId> = all.iter().copied().collect();
+            links.sort_by_key(|l| *l != stays);
+            // The greeting that goes out on all of them comes before anything that we send on the
+            // one that stays. So the neighbour does the same before it gets there.
+            for l in &links[1..] {
+                self.move_paths(*l, stays);
+            }
+            outs.push(Output::SameNeighbour { links });
+        }
+        // Both sides know whose handshake is the smallest, so only one of them closes links. It
+        // does that when the link that stays has just carried a greeting, so it surely works.
+        let smallest = all
+            .iter()
+            .filter_map(|l| self.links[l].handshake)
+            .min_by_key(|h| *h.binding.as_bytes());
+        if link == stays && smallest.is_some_and(|h| h.dialled) {
+            for other in proven {
+                if self.links[&other].close_at.is_none()
+                    && self.may_close_twin(now, stays)
+                    && let Some(l) = self.links.get_mut(&other)
+                {
+                    l.close_at = Some(now + CLOSE_TWIN_MS);
+                }
+            }
+        }
+        (true, if news { all } else { BTreeSet::new() })
+    }
+
+    fn may_close_twin(&mut self, now: u64, stays: LinkId) -> bool {
+        let Some(l) = self.links.get_mut(&stays) else {
+            return false;
+        };
+        l.closed_twins.retain(|at| now < at + CLOSED_TWINS_MS);
+        let allowed = l.closed_twins.len() < MAX_CLOSED_TWINS;
+        if allowed {
+            l.closed_twins.push_back(now);
+        }
+        allowed
+    }
+
     fn on_hello(
         &mut self,
         now: u64,
+        arrived: Option<LinkId>,
         code: Code,
         heard: &[Code],
         powered: bool,
@@ -865,7 +1332,15 @@ impl Discovery {
             false
         } else {
             if self.heard.len() >= MAX_HEARD {
-                self.heard.pop_front();
+                // Drop the oldest code that is not a bound neighbour. Strangers can never bind
+                // (binding needs an echo of our own link code), so a flood of their hellos cannot
+                // push real neighbours out (discovery review D-2). If all are bound, drop the oldest.
+                let victim = self
+                    .heard
+                    .iter()
+                    .position(|(c, _)| self.resolve(now, c).is_none())
+                    .unwrap_or(0);
+                self.heard.remove(victim);
             }
             self.heard.push_back((code, now));
             true
@@ -877,9 +1352,16 @@ impl Discovery {
             .filter(|(_, l)| heard.contains(&echo(&l.code, &code)))
             .map(|(k, _)| *k)
             .collect();
-        if let Some(&p) = matched.first()
+        let (twins, mut greet) = match arrived {
+            Some(link) => self.on_twins(now, link, code, heard, outs),
+            None => (false, BTreeSet::new()),
+        };
+        let mut new_neighbour = false;
+        if let Some(p) = matched.first().map(|p| self.stays(*p))
             && (self.bindings.contains_key(&code) || self.bindings.len() < MAX_BINDINGS)
         {
+            let known = |b: &Binding| b.link == p && b.expires > now;
+            new_neighbour = !self.bindings.get(&code).is_some_and(known);
             self.bindings.insert(
                 code,
                 Binding {
@@ -900,7 +1382,7 @@ impl Discovery {
                     if let Some(l) = self.links.get_mut(&link) {
                         l.last_hello_reply = Some(now);
                     }
-                    self.send_hello(now, link, outs);
+                    greet.insert(link);
                 } else if let Some(l) = self.links.get_mut(&link) {
                     // Rate-limited: owe this link a hello as soon as the limit allows, rather
                     // than leaving a second new neighbour unbound until the 30 s hello.
@@ -908,6 +1390,34 @@ impl Discovery {
                     l.next_hello = l.next_hello.min(allowed);
                 }
             }
+        }
+        for link in greet {
+            self.send_hello(now, link, outs);
+        }
+        // After our own hello: a neighbour that has not seen it drops our requests. A second link
+        // to a neighbour that we have does not count.
+        if new_neighbour && !twins {
+            self.search_again(now, outs);
+        }
+    }
+
+    /// A new neighbour may be the way to a contact, or the contact itself (E-56). Searches that
+    /// failed may start again at once. Running ones start again here, because the neighbour does
+    /// not know them. A link that comes and goes cannot turn the pauses off.
+    fn search_again(&mut self, now: u64, outs: &mut Vec<Output>) {
+        self.searched_again.retain(|at| now < at + SEARCH_AGAIN_MS);
+        if self.searched_again.len() >= SEARCH_AGAIN_TIMES {
+            return;
+        }
+        self.searched_again.push_back(now);
+        self.attempts.clear();
+        let mut again = Vec::new();
+        for search in self.pending.values_mut().filter(|p| !p.over) {
+            search.over = true;
+            again.push(search.destination);
+        }
+        for destination in again {
+            self.want(now, destination, outs);
         }
     }
 
@@ -923,7 +1433,7 @@ impl Discovery {
             powered,
         } = &frame
         {
-            self.on_hello(now, *code, heard, *powered, outs);
+            self.on_hello(now, link, *code, heard, *powered, outs);
             return;
         }
         let Some(from) = self.resolve(now, &frame.sender_code()) else {
@@ -972,8 +1482,39 @@ impl Discovery {
         if self.cache.len() >= REQUEST_CACHE_CAPACITY {
             self.cache
                 .retain(|_, e| now.saturating_sub(e.born) < REQUEST_CACHE_TTL_MS);
-            if self.cache.len() >= REQUEST_CACHE_CAPACITY {
+        }
+        if self.cache.len() >= REQUEST_CACHE_CAPACITY {
+            // Full: make room by dropping the oldest entry of the neighbour that holds the most
+            // places, so neighbours sending at the allowed rate cannot shut everyone else out
+            // (discovery review D-4). That neighbour cannot push out its own entries, and our own
+            // requests (no origin) are never dropped.
+            let mut held: BTreeMap<LinkId, usize> = BTreeMap::new();
+            for e in self.cache.values() {
+                if let Some(origin) = e.origin {
+                    *held.entry(origin).or_default() += 1;
+                }
+            }
+            let Some(heaviest) = held
+                .iter()
+                .max_by_key(|(_, count)| **count)
+                .map(|(link, _)| *link)
+            else {
                 return false;
+            };
+            if entry.origin == Some(heaviest) {
+                return false;
+            }
+            let oldest = self
+                .cache
+                .iter()
+                .filter(|(_, e)| e.origin == Some(heaviest))
+                .min_by_key(|(_, e)| e.born)
+                .map(|(code, _)| *code);
+            match oldest {
+                Some(code) => {
+                    self.cache.remove(&code);
+                }
+                None => return false,
             }
         }
         self.cache.insert(req, entry);
@@ -1006,18 +1547,18 @@ impl Discovery {
             if e.own {
                 return;
             }
-            if e.target {
-                if let Some(t) = self.targets.get_mut(&req)
-                    && arrive_cost < t.cost
-                {
-                    t.cost = arrive_cost;
-                    t.in_link = from;
-                }
-                return;
+            if e.target
+                && let Some(t) = self.targets.get_mut(&req)
+                && arrive_cost < t.cost
+            {
+                t.cost = arrive_cost;
+                t.in_link = from;
             }
+            // A target forwards later copies exactly like a relay (see the target branch below).
             if !self.relay {
                 return;
             }
+            let e = self.cache.get(&req).expect("checked above");
             let fwd_cost = self.forward_cost(arrive_cost);
             let better = e.copies.iter().all(|(_, c)| fwd_cost < *c);
             if e.copies.len() < MAX_FORWARDED_COPIES && better {
@@ -1040,15 +1581,37 @@ impl Discovery {
         }
         let is_target = tag == request_tag(&self.me.public_key(), &req);
         if is_target {
+            let fwd_cost = self.forward_cost(arrive_cost);
             let entry = ReqEntry {
                 born: now,
+                origin: Some(from),
                 own: false,
                 target: true,
-                copies: Vec::new(),
+                copies: if self.relay {
+                    vec![(from, fwd_cost)]
+                } else {
+                    Vec::new()
+                },
+                // No relay labels are ever installed for a request aimed at us.
                 installs: MAX_LABELS_PER_REQ,
             };
             if !self.cache_insert(now, req, entry) {
                 return;
+            }
+            // Forward it exactly as a relay forwards any other request, so a neighbour cannot
+            // tell from our silence that we are the person sought (discovery review D-1).
+            if self.relay {
+                self.forward_request(
+                    now,
+                    from,
+                    req,
+                    tag,
+                    sealed.clone(),
+                    hops_left,
+                    fwd_cost,
+                    powered_path,
+                    outs,
+                );
             }
             if let Some(requester) = self.check_sealed(&req, &sealed, outs) {
                 self.targets.insert(
@@ -1065,6 +1628,7 @@ impl Discovery {
             let fwd_cost = self.forward_cost(arrive_cost);
             let entry = ReqEntry {
                 born: now,
+                origin: Some(from),
                 own: false,
                 target: false,
                 copies: vec![(from, fwd_cost)],
@@ -1136,15 +1700,20 @@ impl Discovery {
         outs: &mut Vec<Output>,
     ) -> Option<PublicKey> {
         let inner = self.me.open_anonymous(sealed).ok()?;
-        if inner.len() < 40 {
+        if inner.len() < REQUESTER_BYTES + 8 {
             return None;
         }
-        let key = PublicKey(inner[..32].try_into().ok()?);
-        let counter = u64::from_be_bytes(inner[32..40].try_into().ok()?);
+        // The requester's whole public identity (both keys), validated like any parsed key.
+        let key: PublicKey = hex::encode(&inner[..REQUESTER_BYTES]).parse().ok()?;
+        let counter = u64::from_be_bytes(
+            inner[REQUESTER_BYTES..REQUESTER_BYTES + 8]
+                .try_into()
+                .ok()?,
+        );
         if !self.by_key.contains(&key) {
             return None;
         }
-        let plain = self.me.box_from(key, &inner[40..]).ok()?;
+        let plain = self.me.box_from(key, &inner[REQUESTER_BYTES + 8..]).ok()?;
         if plain.as_slice() != auth_plain(req, counter).as_slice() {
             return None;
         }
@@ -1163,7 +1732,7 @@ impl Discovery {
     }
 
     fn reply_as_target(&mut self, now: u64, req: Code, t: TargetPending, outs: &mut Vec<Output>) {
-        if !self.links.contains_key(&t.in_link) || !self.can_install(t.in_link) {
+        if !self.links.contains_key(&t.in_link) || !self.make_room(t.in_link) {
             return;
         }
         let label = loop {
@@ -1179,20 +1748,22 @@ impl Discovery {
             return;
         };
         let peer = t.requester.node_id();
-        if let Some(old) = self.routes.insert(peer, label) {
-            self.labels.remove(&old);
+        let role = Role::Endpoint {
+            link: t.in_link,
+            peer,
+            dir: Direction::TowardRequester,
+        };
+        let mut cost = (t.cost.saturating_sub(u32::from(START_COSTS) - 1), t.cost);
+        // It is most likely the path whose cost we found out ourselves.
+        if let Some((before, link, _)) = self.endpoint_route(peer)
+            && let Some(known) = self.labels.get(&before).map(|entry| entry.cost)
+            && self.link_kind(link) == self.link_kind(t.in_link)
+            && known.0 == known.1
+            && (cost.0..=cost.1).contains(&known.0)
+        {
+            cost = known;
         }
-        self.labels.insert(
-            label,
-            LabelEntry {
-                role: Role::Endpoint {
-                    link: t.in_link,
-                    peer,
-                    dir: Direction::TowardRequester,
-                },
-                last_used: now,
-            },
-        );
+        self.install_path(now, peer, label, role, cost);
         let cost = t.cost;
         self.send(outs, t.in_link, |link| Frame::RouteReply {
             req,
@@ -1215,7 +1786,7 @@ impl Discovery {
         outs: &mut Vec<Output>,
     ) {
         if let Some(p) = self.pending.get(&req) {
-            let dest = p.destination;
+            let (dest, start, counter) = (p.destination, p.start, p.counter);
             let Some(&target) = self.by_id.get(&dest) else {
                 return;
             };
@@ -1223,24 +1794,19 @@ impl Discovery {
                 .route_identity(dest)
                 .box_from(target, &proof)
                 .is_ok_and(|plain| plain.as_slice() == proof_plain(&req, &label, cost).as_slice());
-            if !ok || self.labels.contains_key(&label) || !self.can_install(from) {
+            if !ok || self.labels.contains_key(&label) || !self.make_room(from) {
                 return;
             }
-            self.pending.remove(&req);
-            if let Some(old) = self.routes.insert(dest, label) {
-                self.labels.remove(&old);
-            }
-            self.labels.insert(
-                label,
-                LabelEntry {
-                    role: Role::Endpoint {
-                        link: from,
-                        peer: dest,
-                        dir: Direction::TowardTarget,
-                    },
-                    last_used: now,
-                },
-            );
+            let cost = cost.saturating_sub(start);
+            // The contact has left the labels of its earlier answers.
+            self.pending
+                .retain(|_, p| p.destination != dest || p.counter > counter);
+            let role = Role::Endpoint {
+                link: from,
+                peer: dest,
+                dir: Direction::TowardTarget,
+            };
+            self.install_path(now, dest, label, role, (cost, cost));
             let a = self.attempts.entry(dest).or_default();
             *a = Attempt::default();
             outs.push(Output::RouteFound { destination: dest });
@@ -1267,7 +1833,7 @@ impl Discovery {
         else {
             return;
         };
-        if self.labels.contains_key(&label) || !self.can_install(from) {
+        if self.labels.contains_key(&label) || !self.make_room(from) {
             return;
         }
         if let Some(e) = self.cache.get_mut(&req) {
@@ -1275,13 +1841,13 @@ impl Discovery {
         }
         self.labels.insert(
             label,
-            LabelEntry {
-                role: Role::Relay {
+            LabelEntry::new(
+                Role::Relay {
                     toward_target: from,
                     toward_requester,
                 },
-                last_used: now,
-            },
+                now,
+            ),
         );
         self.send(outs, toward_requester, |link| Frame::RouteReply {
             req,
@@ -1321,7 +1887,9 @@ impl Discovery {
             return;
         }
         let Some(entry) = self.labels.get_mut(&label) else {
-            self.send(outs, from, |link| Frame::RouteError { link, label });
+            if self.allow_unknown_label_error(now, from) {
+                self.send(outs, from, |link| Frame::RouteError { link, label });
+            }
             return;
         };
         match entry.role {
@@ -1334,6 +1902,10 @@ impl Discovery {
                     Direction::TowardRequester => (toward_target, toward_requester),
                 };
                 if !self.relay || from != expect_from || hops_left == Some(0) {
+                    return;
+                }
+                if !entry.hops[dir as usize].take(now, HOP_RATE_PER_SEC, HOP_BURST) {
+                    self.hops_rate_limited += 1;
                     return;
                 }
                 entry.last_used = now;
@@ -1354,8 +1926,15 @@ impl Discovery {
                 if !incoming_ok {
                     return;
                 }
+                // Before the box is opened: opening costs a key exchange.
+                if !entry.hops[dir as usize].take(now, HOP_RATE_PER_SEC, HOP_BURST) {
+                    self.hops_rate_limited += 1;
+                    return;
+                }
                 let identity = if ours == Direction::TowardTarget {
-                    self.route_identities.get(&peer).unwrap_or(&self.me)
+                    self.route_identities
+                        .get(&peer)
+                        .map_or(&self.me, |identity| identity)
                 } else {
                     &self.me
                 };
@@ -1396,14 +1975,19 @@ impl Discovery {
     // ---------- local actions ----------
 
     fn want(&mut self, now: u64, destination: NodeId, outs: &mut Vec<Output>) {
+        if self.by_id.contains_key(&destination) && self.endpoint_route(destination).is_some() {
+            outs.push(Output::RouteFound { destination });
+            return;
+        }
+        self.search(now, destination, outs);
+    }
+
+    /// Ask the neighbours for a path, also when there is one already.
+    fn search(&mut self, now: u64, destination: NodeId, outs: &mut Vec<Output>) {
         let Some(&target) = self.by_id.get(&destination) else {
             outs.push(Output::RouteFailed { destination });
             return;
         };
-        if self.endpoint_route(destination).is_some() {
-            outs.push(Output::RouteFound { destination });
-            return;
-        }
         let attempt = self.attempts.entry(destination).or_default();
         if attempt.inflight.is_some() {
             return;
@@ -1427,7 +2011,7 @@ impl Discovery {
         let req = self.rand16();
         let sealed = (|| -> Result<Vec<u8>, Error> {
             let identity = self.route_identity(destination);
-            let mut inner = identity.public_key().0.to_vec();
+            let mut inner = identity.public_key().to_bytes().to_vec();
             inner.extend(counter.to_be_bytes());
             inner.extend(identity.box_to(target, &auth_plain(&req, counter))?);
             crypto::seal_anonymous(target, &inner)
@@ -1438,6 +2022,7 @@ impl Discovery {
         };
         let entry = ReqEntry {
             born: now,
+            origin: None,
             own: true,
             target: false,
             copies: Vec::new(),
@@ -1450,15 +2035,18 @@ impl Discovery {
         self.counters.outgoing.insert(destination, counter);
         outs.push(Output::CountersChanged);
         self.attempts.entry(destination).or_default().inflight = Some(req);
+        let hops_left = 6 + self.rand_below(3);
+        let cost = u32::from(self.rand_below(START_COSTS));
         self.pending.insert(
             req,
             Pending {
                 destination,
-                deadline: now + DISCOVERY_TIMEOUT_MS,
+                asked: now,
+                over: false,
+                counter,
+                start: cost,
             },
         );
-        let hops_left = 6 + self.rand_below(3);
-        let cost = u32::from(self.rand_below(3));
         let tag = request_tag(&target, &req);
         let powered_path = self.powered;
         for p in links {

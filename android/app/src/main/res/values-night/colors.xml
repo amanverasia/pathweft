@@ -1,0 +1,15 @@
+<resources>
+    <color name="pw_ground">#0B1931</color>
+    <color name="pw_bar">#12254A</color>
+    <color name="pw_ink">#EFF6FB</color>
+    <color name="pw_soft">#A7BBCF</color>
+    <color name="pw_line">#22385D</color>
+    <color name="pw_none">#6F88AB</color>
+    <color name="pw_live">#73F1D4</color>
+    <color name="pw_on_live">#05231F</color>
+    <color name="pw_tint">#15404A</color>
+    <color name="pw_wait">#FFC38F</color>
+    <color name="pw_on_wait">#3A1C05</color>
+    <color name="pw_wait_tint">#3A2B2C</color>
+    <color name="pw_mark">#FFC38F</color>
+</resources>

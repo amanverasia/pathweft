@@ -49,10 +49,10 @@ pub fn render(text: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pathweft_core::{ContactCard, Identity};
 
-    #[test]
-    fn rendered_modules_decode_back_to_the_card() {
-        let card = "pathweft:contact/1/0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20/89cc/alice";
+    /// Render the card as a clean image and decode it with an independent QR decoder.
+    fn decode(card: &str) -> String {
         let grid = modules(card).unwrap();
         // Scale each module to 4x4 pixels so the decoder sees a clean image.
         let scale = 4;
@@ -63,7 +63,46 @@ mod tests {
         let grids = image.detect_grids();
         assert_eq!(grids.len(), 1);
         let (_, content) = grids[0].decode().unwrap();
-        assert_eq!(content, card);
         assert!(render(card).unwrap().lines().count() * 2 >= grid.len());
+        content
+    }
+
+    fn card_for(seed: u8, name: Option<&str>) -> String {
+        let key = Identity::from_seed([seed; 32]).unwrap().public_key();
+        ContactCard::new(key, name.map(str::to_owned))
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn rendered_modules_decode_back_to_the_card() {
+        let card = card_for(1, Some("alice"));
+        assert_eq!(card.len(), 158);
+        assert_eq!(decode(&card), card);
+    }
+
+    #[test]
+    fn longest_v2_card_still_scans() {
+        // The longest valid card: 19-character prefix, 128 hex, checksum, and a 32-character name.
+        let card = card_for(2, Some(&"n".repeat(32)));
+        assert_eq!(card.len(), 185);
+        assert_eq!(decode(&card), card);
+        // And without a name.
+        let bare = card_for(3, None);
+        assert_eq!(decode(&bare), bare);
+    }
+
+    #[test]
+    fn longest_mailbox_invite_card_still_scans() {
+        let key = Identity::from_seed([4; 32]).unwrap().public_key();
+        let addr = "[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535"
+            .parse()
+            .unwrap();
+        let invite =
+            pathweft_core::InviteCard::new(key, pathweft_core::random_invite_secret(), Some(addr))
+                .unwrap()
+                .to_string();
+        assert_eq!(invite.len(), 240);
+        assert_eq!(decode(&invite), invite);
     }
 }

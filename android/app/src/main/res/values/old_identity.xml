@@ -1,0 +1,9 @@
+<resources>
+    <string name="old_identity_title">Older identity</string>
+    <string name="old_identity_message">This app was created with an older single-key identity, which cannot be used any more. Start fresh? Saved messages, contacts and app approvals tied to the old identity will be set aside, not deleted.</string>
+    <string name="old_identity_start_fresh">Start fresh</string>
+    <string name="old_identity_not_now">Not now</string>
+    <string name="old_identity_status">Older identity not archived — start fresh to use Pathweft</string>
+    <string name="old_identity_review">Review older identity</string>
+    <string name="old_identity_archived">Old files were set aside in %1$s, inside the app\'s Pathweft folder. A new identity was created. Contacts saved in settings that still use old 64-character keys must be re-added from new cards.</string>
+</resources>

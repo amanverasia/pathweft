@@ -1,5 +1,6 @@
 package org.estudely.pathweft
 
+import android.app.KeyguardManager
 import android.content.Intent
 import android.os.Build
 import android.os.SystemClock
@@ -16,6 +17,8 @@ import java.util.concurrent.TimeUnit
 class BleHardwareTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context = instrumentation.targetContext
+    // A person agrees to the terms before the network can start (Terms.kt); these tests start it.
+    init { Terms.agree(context) }
     private val device = UiDevice.getInstance(instrumentation)
     private fun await(description: String, seconds: Int = 15, condition: () -> Boolean) {
         val deadline = SystemClock.elapsedRealtime() + seconds * 1000
@@ -42,10 +45,10 @@ class BleHardwareTest {
         device.findObject(By.res("android", "button1").text("Continue"))?.click()
     }
     private fun received(text: String): Boolean {
-        val events = NodeController.events()
+        val events = NodeController.receivedTexts()
         return (0 until events.length()).any {
             val event = events.getJSONObject(it)
-            event.optString("event") == "text_received" && event.getJSONObject("details").optString("text") == text
+            EventHistory.isTextReceived(event) && event.optJSONObject("details")?.optString("text") == text
         }
     }
 
@@ -55,16 +58,23 @@ class BleHardwareTest {
         check(Build.VERSION.SDK_INT >= 29)
         val key = checkNotNull(args.getString("peerKey"))
         val id = checkNotNull(args.getString("peerId"))
-        check(key.matches(Regex("[0-9a-f]{64}")) && id.matches(Regex("[0-9a-f]{64}")))
+        // A public key is two keys (128 hex characters); a node ID is still 64.
+        check(key.matches(Regex("[0-9a-f]{128}")) && id.matches(Regex("[0-9a-f]{64}")))
+        device.wakeUp()
+        val keyguard = context.getSystemService(KeyguardManager::class.java)
+        check(!keyguard.isDeviceLocked) { "Unlock the test phone before running the Bluetooth proof" }
+        if (keyguard.isKeyguardLocked && !keyguard.isDeviceSecure) device.pressMenu()
+        await("unlocked test screen", 10) { device.isScreenOn && !keyguard.isKeyguardLocked }
         NodeController.initialize(context)
         check(!PathweftService.active && !NodeController.running) { "Stop Pathweft before the hardware test" }
         val original = JSONObject(NodeController.settings())
         val publicIdentity = request("identity").toString()
         try {
             request("configure", JSONObject().put("name", "BLEPhone").put("listen", "127.0.0.1:0")
-                .put("relay", true).put("contacts", JSONArray().put(key)))
-            context.startActivity(Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            assertTrue(device.wait(Until.hasObject(By.res(context.packageName, "start_network")), 5000))
+                .put("relay", true).put("contacts", JSONArray().put(key))
+                .put("protected_links", false).put("forward_secrecy", false).put("discovery", false))
+            context.startActivity(Intent(context, SettingsActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
             click("start_network")
             await("network start") { allowPrompt(); NodeController.running }
             click("start_bluetooth")
@@ -91,7 +101,7 @@ class BleHardwareTest {
             assertFalse("Stopped Bluetooth must prevent delivery", failed.getBoolean("ok"))
             assertEquals(publicIdentity, request("identity").toString())
         } finally {
-            context.stopService(Intent(context, PathweftService::class.java))
+            PathweftService.stopForGood(context)
             await("service cleanup") { !PathweftService.active }
             request("stop")
             request("configure", original)

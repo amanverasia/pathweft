@@ -1,24 +1,57 @@
 #!/usr/bin/env python3
-"""Build Rust libraries and an Android debug APK (arm64 phone by default)."""
+"""Build Rust libraries and an Android debug APK (arm64 phone by default), and the files of a release."""
 import argparse
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
+import sys
+import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
 NDK_VERSION = "28.2.13676358"
 ABIS = {"arm64-v8a": "aarch64-linux-android", "x86_64": "x86_64-linux-android"}
 
 
-def build(sdk, gradle, abis):
+def source_folders(target):
+    """The folders of this computer that Rust writes into panic messages, and what a release says instead. They hold the
+    user's name. If two fit, Rust takes the last one."""
+    def rustc(*options):
+        return subprocess.check_output(["rustc", *options], cwd=ROOT, text=True)
+    commit = re.search(r"^commit-hash: (\w+)$", rustc("--version", "--verbose"), re.M).group(1)
+    cargo = os.environ.get("CARGO_HOME", Path.home() / ".cargo")
+    return {str(ROOT): "/pathweft", str(target): "/target", str(cargo): "/cargo",
+            str(Path(rustc("--print", "sysroot").strip()) / "lib/rustlib/src/rust"): f"/rustc/{commit}"}
+
+
+def traces(path, folders=()):
+    """What a release file tells about the computer it was built on: these folders, or any home folder."""
+    found = set()
+    with zipfile.ZipFile(path) as archive:
+        for name in archive.namelist():
+            data = archive.read(name)
+            found |= {f"{name}: {word}" for word in ["/home/", "/Users/", *folders]
+                      if any(word.encode(code) in data for code in ["utf-8", "utf-16-le"])}
+    return sorted(found)
+
+
+def build(sdk, gradle, abis, release=False):
+    if release:
+        if "CARGO_TARGET_DIR" in os.environ:
+            raise SystemExit("Unset CARGO_TARGET_DIR for a release. In a folder that several checkouts share, Cargo can "
+                             "take a library that was built from another one")
+        for script in ["third_party_licenses.py", "app_texts.py"]:
+            subprocess.run([sys.executable, str(ROOT / "scripts" / script), "--check"], check=True)
     sdk = sdk.resolve()
     ndk = Path(os.environ.get("ANDROID_NDK_HOME", sdk / "ndk" / NDK_VERSION))
     host = "darwin-x86_64" if platform.system() == "Darwin" else "linux-x86_64"
     tools = ndk / "toolchains/llvm/prebuilt" / host / "bin"
     if not (tools / "llvm-ar").is_file():
         raise SystemExit(f"Install NDK {NDK_VERSION} in {sdk}, or set ANDROID_NDK_HOME")
+    if release and f"Pkg.Revision = {NDK_VERSION}\n" not in (ndk / "source.properties").read_text() + "\n":
+        raise SystemExit(f"A release needs NDK {NDK_VERSION}, which the licence notices name. {ndk} is another version")
     env = os.environ.copy()
     env["ANDROID_HOME"] = str(sdk)
     env["ANDROID_SDK_ROOT"] = str(sdk)
@@ -34,6 +67,11 @@ def build(sdk, gradle, abis):
     target = Path(env.get("CARGO_TARGET_DIR", ROOT / "target"))
     if not target.is_absolute():
         target = ROOT / target
+    folders = source_folders(target) if release else {}
+    if release:
+        # The build ID tells Google Play which symbols belong to a crash.
+        env["RUSTFLAGS"] += " -C link-arg=-Wl,--build-id=sha1" + "".join(
+            f" --remap-path-prefix={folder}={name}" for folder, name in folders.items())
     for abi in abis:
         triple = ABIS[abi]
         clang = tools / f"{triple}26-clang"
@@ -53,17 +91,32 @@ def build(sdk, gradle, abis):
         destination.mkdir(parents=True, exist_ok=True)
         shutil.copy2(library, destination)
     command = [str(gradle.resolve())] if gradle else [str(ROOT / "android/gradlew")]
-    subprocess.run([*command, "--no-daemon", f"-PpathweftAbis={','.join(abis)}", "assembleDebug", "assembleDebugAndroidTest", "lintDebug"],
+    tasks = ["assembleDebug", "assembleDebugAndroidTest", "lintDebug"]
+    if release:
+        tasks += ["assembleRelease", "bundleRelease", "lintRelease", "bundleDebug"]
+    subprocess.run([*command, "--no-daemon", f"-PpathweftAbis={','.join(abis)}", *tasks],
                    cwd=ROOT / "android", env=env, check=True)
-    print("APK:", ROOT / "android/app/build/outputs/apk/debug/app-debug.apk")
+    outputs = ROOT / "android/app/build/outputs"
+    print("APK:", outputs / "apk/debug/app-debug.apk")
+    if release:
+        files = {"APK": outputs / "apk/release/app-release-unsigned.apk",
+                 "bundle for Google Play": outputs / "bundle/release/app-release.aab"}
+        for kind, path in files.items():
+            if found := traces(path, folders):
+                raise SystemExit(f"Do not publish {path}. It names folders of this computer: {found}")
+            print(f"Release {kind}, not signed yet (docs/release.md): {path}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sdk", type=Path, default=os.environ.get("ANDROID_HOME"))
     parser.add_argument("--gradle", type=Path, help="use an existing Gradle 9.4.1 executable instead of the wrapper")
-    parser.add_argument("--abi", action="append", choices=ABIS, help="repeat to package both supported ABIs; default: arm64-v8a")
+    parser.add_argument("--abi", action="append", choices=ABIS,
+                        help="repeat to package both supported ABIs; default: arm64-v8a, and both for a release")
+    parser.add_argument("--release", action="store_true",
+                        help="also build the release APK and the bundle for Google Play, which the owner then signs")
     args = parser.parse_args()
     if not args.sdk:
         parser.error("provide --sdk or ANDROID_HOME")
-    build(args.sdk, args.gradle, list(dict.fromkeys(args.abi or ["arm64-v8a"])))
+    abis = args.abi or (list(ABIS) if args.release else ["arm64-v8a"])
+    build(args.sdk, args.gradle, list(dict.fromkeys(abis)), args.release)

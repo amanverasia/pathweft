@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Before Android 9 the font has one weight; res/font-v28 has the real ones. -->
+<font-family xmlns:android="http://schemas.android.com/apk/res/android">
+    <font android:font="@font/dm_sans" android:fontWeight="640" />
+</font-family>

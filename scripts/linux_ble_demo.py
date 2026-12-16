@@ -34,12 +34,15 @@ n=struct.unpack('>I',read(4))[0];assert 0<n<=32768;print(read(n).decode())
 """
 
 
+POLL=.25  # seconds between checks in wait(); a driver may raise it to load a slow host less
+
+
 def wait(description, action, seconds=40):
     deadline=time.monotonic()+seconds
     while time.monotonic()<deadline:
         result=action()
         if result:return result
-        time.sleep(.25)
+        time.sleep(POLL)
     raise TimeoutError(description)
 
 

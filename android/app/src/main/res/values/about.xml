@@ -1,0 +1,5 @@
+<resources>
+    <color name="launcher_background">#FFEEF2EF</color>
+    <string name="app_version">Pathweft %1$s</string>
+    <string name="licenses">Open-source licences</string>
+</resources>

@@ -1,0 +1,24 @@
+<resources>
+    <string name="contacts_title">Contacts</string>
+    <string name="contacts_intro">Manage your pinned contacts and personal block list. Blocking works whether the network is running or stopped.</string>
+    <string name="contacts_active_title">Pinned contacts</string>
+    <string name="contacts_active_empty">No unblocked pinned contacts.</string>
+    <string name="contacts_blocked_title">Blocked contacts</string>
+    <string name="contacts_blocked_intro">Messages from blocked contacts are dropped before any app sees them, with no receipt.</string>
+    <string name="contacts_blocked_empty">No blocked contacts.</string>
+    <string name="contacts_block_title">Block %1$s?</string>
+    <string name="contacts_block_action">Block</string>
+    <string name="contacts_unblock_title">Unblock %1$s?</string>
+    <string name="contacts_unblock_action">Unblock</string>
+    <string name="contact_name_hint">Name</string>
+    <string name="contact_name_note">What do you want to call them? Only you see this name.</string>
+    <string name="contact_name_taken">This is too close to the name of another contact, %1$s. Choose a different name.</string>
+    <string name="contact_rename">Rename</string>
+    <string name="contact_rename_title">Contact %1$s</string>
+    <string name="contact_rename_save">Save</string>
+    <string name="own_name_title">Your name on the card</string>
+    <string name="own_name_note">Whoever scans your card sees this name. Use English letters, digits, - and _, or leave it empty.</string>
+    <string name="own_name_problem">Use only English letters, digits, - and _.</string>
+    <string name="own_name_show">Show my card</string>
+    <string name="own_name_change">Change name</string>
+</resources>

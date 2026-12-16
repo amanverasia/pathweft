@@ -23,7 +23,7 @@ use objc2_foundation::{
     NSObjectProtocol, NSOutputStream, NSRunLoop, NSStream, NSStreamDelegate, NSStreamEvent,
     NSString,
 };
-use std::{cell::RefCell, net::SocketAddr, time::Instant};
+use std::{cell::RefCell, time::Instant};
 use tokio::{
     runtime::Handle,
     sync::{mpsc, oneshot},
@@ -31,10 +31,19 @@ use tokio::{
 
 /// A discovered peer must reach an open L2CAP channel within this time, or the attempt is abandoned and scanning resumes.
 const CONNECT_TIMEOUT_NS: i64 = 20_000_000_000;
+use crate::cooldown::{COOLDOWN, Cooldowns};
+
+/// CoreBluetooth's stable per-Mac identifier for a peripheral.
+fn peer_id(peripheral: &CBPeripheral) -> String {
+    unsafe { peripheral.identifier() }.UUIDString().to_string()
+}
 
 struct Link {
     id: u64,
     peer: Option<Retained<CBPeripheral>>,
+    peer_id: Option<String>,
+    /// When the L2CAP channel opened; `None` until then.
+    opened: Option<Instant>,
     input: Option<Retained<NSInputStream>>,
     output: Option<Retained<NSOutputStream>>,
     _channel: Option<Retained<CBL2CAPChannel>>,
@@ -47,12 +56,12 @@ struct State {
     central: Retained<CBCentralManager>,
     delegate: Retained<Delegate>,
     runtime: Handle,
-    local: SocketAddr,
-    node: SocketAddr,
+    target: bridge::LinkTarget,
     events: bridge::Events,
     started: Instant,
     next_id: u64,
     link: Option<Link>,
+    cooldowns: Cooldowns<String>,
 }
 
 thread_local! {
@@ -73,6 +82,15 @@ impl State {
         (self.events)(name, details);
     }
 
+    /// True only for the peripheral of the current link: late callbacks from a cancelled
+    /// peripheral must not act on the next attempt (security review M-3, PENDING S-10).
+    fn is_current(&self, peripheral: &CBPeripheral) -> bool {
+        self.link
+            .as_ref()
+            .and_then(|link| link.peer_id.as_deref())
+            .is_some_and(|id| id == peer_id(peripheral))
+    }
+
     fn scan(&mut self) {
         self.started = Instant::now();
         let services = NSArray::from_retained_slice(&[uuid(SERVICE_UUID)]);
@@ -86,6 +104,14 @@ impl State {
     /// Close the current link (if any) and rescan after a short pause.
     fn link_down(&mut self, reason: &str) {
         let Some(link) = self.link.take() else { return };
+        if let Some(peer) = &link.peer_id
+            && self.cooldowns.link_ended(peer, link.opened, Instant::now())
+        {
+            self.event(
+                "peer_paused",
+                serde_json::json!({ "seconds": COOLDOWN.as_secs() }),
+            );
+        }
         for stream in [
             link.input.as_deref().map(|s| s as &NSStream),
             link.output.as_deref().map(|s| s as &NSStream),
@@ -209,10 +235,9 @@ impl State {
                 });
             });
         };
-        let inbound_tx = bridge::spawn_callback_link(
+        let inbound_tx = bridge::spawn_callback_target(
             &self.runtime,
-            self.local,
-            self.node,
+            self.target.clone(),
             self.events.clone(),
             outbound,
             closed,
@@ -220,6 +245,8 @@ impl State {
         let link = self.link.get_or_insert_with(|| Link {
             id,
             peer: None,
+            peer_id: None,
+            opened: None,
             input: None,
             output: None,
             _channel: None,
@@ -228,6 +255,7 @@ impl State {
             write_complete: None,
         });
         link.id = id;
+        link.opened = Some(Instant::now());
         link.input = Some(input);
         link.output = Some(output);
         link._channel = Some(channel.retain());
@@ -273,8 +301,33 @@ define_class!(
                 .and_then(|o| o.downcast::<NSString>().ok())
                 .map(|n| n.to_string())
                 .or_else(|| unsafe { peripheral.name() }.map(|n| n.to_string()));
+            let id = peer_id(peripheral);
             with_state(|s| {
                 if s.link.is_some() {
+                    return;
+                }
+                if let Some(left) = s.cooldowns.remaining(&id, Instant::now()) {
+                    // Keep scanning for other advertisers; this one is reported once per scan,
+                    // so scan again when its pause ends in case it is the only peer.
+                    s.event(
+                        "peer_skipped",
+                        serde_json::json!({ "seconds_left": left.as_secs() }),
+                    );
+                    let wait = i64::try_from(left.as_nanos())
+                        .unwrap_or(i64::MAX)
+                        .saturating_add(100_000_000);
+                    DispatchQueue::main()
+                        .after(dispatch2::DispatchTime::NOW.time(wait), || {
+                            with_state(|s| {
+                                if s.link.is_none()
+                                    && unsafe { s.central.state() } == CBManagerState::PoweredOn
+                                {
+                                    unsafe { s.central.stopScan() };
+                                    s.scan();
+                                }
+                            });
+                        })
+                        .ok();
                     return;
                 }
                 s.event(
@@ -306,6 +359,8 @@ define_class!(
                 s.link = Some(Link {
                     id: attempt,
                     peer: Some(peripheral.retain()),
+                    peer_id: Some(id),
+                    opened: None,
                     input: None,
                     output: None,
                     _channel: None,
@@ -318,6 +373,9 @@ define_class!(
 
         #[unsafe(method(centralManager:didConnectPeripheral:))]
         fn did_connect(&self, _central: &CBCentralManager, peripheral: &CBPeripheral) {
+            if with_state(|s| s.is_current(peripheral)) != Some(true) {
+                return;
+            }
             with_state(|s| s.event("connected", serde_json::json!({})));
             let services = NSArray::from_retained_slice(&[uuid(SERVICE_UUID)]);
             unsafe { peripheral.discoverServices(Some(&services)) };
@@ -327,34 +385,45 @@ define_class!(
         fn did_fail(
             &self,
             _central: &CBCentralManager,
-            _peripheral: &CBPeripheral,
+            peripheral: &CBPeripheral,
             error: Option<&NSError>,
         ) {
             let reason = format!(
                 "connect failed: {:?}",
                 error.map(|e| e.localizedDescription().to_string())
             );
-            with_state(|s| s.link_down(&reason));
+            with_state(|s| {
+                if s.is_current(peripheral) {
+                    s.link_down(&reason);
+                }
+            });
         }
 
         #[unsafe(method(centralManager:didDisconnectPeripheral:error:))]
         fn did_disconnect(
             &self,
             _central: &CBCentralManager,
-            _peripheral: &CBPeripheral,
+            peripheral: &CBPeripheral,
             error: Option<&NSError>,
         ) {
             let reason = format!(
                 "disconnected: {:?}",
                 error.map(|e| e.localizedDescription().to_string())
             );
-            with_state(|s| s.link_down(&reason));
+            with_state(|s| {
+                if s.is_current(peripheral) {
+                    s.link_down(&reason);
+                }
+            });
         }
     }
 
     unsafe impl CBPeripheralDelegate for Delegate {
         #[unsafe(method(peripheral:didDiscoverServices:))]
         fn did_discover_services(&self, peripheral: &CBPeripheral, _error: Option<&NSError>) {
+            if with_state(|s| s.is_current(peripheral)) != Some(true) {
+                return;
+            }
             let wanted = uuid(SERVICE_UUID);
             let service = unsafe { peripheral.services() }.and_then(|list| {
                 list.iter()
@@ -380,6 +449,9 @@ define_class!(
             service: &CBService,
             _error: Option<&NSError>,
         ) {
+            if with_state(|s| s.is_current(peripheral)) != Some(true) {
+                return;
+            }
             let wanted = uuid(PSM_CHARACTERISTIC_UUID);
             let found = unsafe { service.characteristics() }.and_then(|list| {
                 list.iter().find(|c: &Retained<CBCharacteristic>| {
@@ -403,6 +475,9 @@ define_class!(
             characteristic: &CBCharacteristic,
             _error: Option<&NSError>,
         ) {
+            if with_state(|s| s.is_current(peripheral)) != Some(true) {
+                return;
+            }
             let value = unsafe { characteristic.value() }.map(|data| data.to_vec());
             match value.as_deref() {
                 Some([low, high]) => {
@@ -419,10 +494,13 @@ define_class!(
         #[unsafe(method(peripheral:didOpenL2CAPChannel:error:))]
         fn did_open_channel(
             &self,
-            _peripheral: &CBPeripheral,
+            peripheral: &CBPeripheral,
             channel: Option<&CBL2CAPChannel>,
             error: Option<&NSError>,
         ) {
+            if with_state(|s| s.is_current(peripheral)) != Some(true) {
+                return;
+            }
             with_state(|s| match channel {
                 Some(channel) => s.link_up(channel),
                 None => s.link_down(&format!(
@@ -461,7 +539,8 @@ impl Delegate {
 }
 
 /// Run the central role on the current (main) thread until the process exits.
-pub fn connect(local: SocketAddr, node: SocketAddr, events: bridge::Events) -> Result<()> {
+pub fn connect(target: bridge::LinkTarget, events: bridge::Events) -> Result<()> {
+    target.validate()?;
     let mtm =
         MainThreadMarker::new().ok_or_else(|| anyhow::anyhow!("must run on the main thread"))?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -480,12 +559,12 @@ pub fn connect(local: SocketAddr, node: SocketAddr, events: bridge::Events) -> R
             central,
             delegate,
             runtime: runtime.handle().clone(),
-            local,
-            node,
+            target,
             events,
             started: Instant::now(),
             next_id: 0,
             link: None,
+            cooldowns: Cooldowns::default(),
         })
     });
     NSRunLoop::mainRunLoop().run();

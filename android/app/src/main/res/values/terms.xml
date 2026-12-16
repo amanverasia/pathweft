@@ -1,0 +1,17 @@
+<resources>
+    <string name="terms_first_title">Before you start</string>
+    <string name="terms_first_text">Pathweft is an early version for testing.\n\n• Do not rely on it in an emergency. Messages can arrive late or not at all.\n\n• No outside expert has checked its security yet. Do not use it for anything that would hurt you if someone read it.\n\n• Do not use it to harm anyone. You can block people and report them.\n\nWith “I agree” you accept the terms of use and confirm that you are 18 or older.</string>
+    <string name="terms_agree">I agree</string>
+    <string name="terms_close">Close</string>
+    <string name="terms_title">Terms of use</string>
+    <string name="privacy_title">Privacy policy</string>
+    <string name="report">Report</string>
+    <string name="report_button">Report a person or a problem</string>
+    <string name="report_group">Report this group or a member</string>
+    <string name="report_title">Report to Pathweft</string>
+    <string name="report_text">This opens your mail app with a message to %1$s. Say what happened and when, and copy the text of the message if you can. We have no other way to see it, because messages go only from phone to phone.\n\nAre you or a child in danger? Call the police first. Never send sexual material about children, not even as proof. Report it to the police.\n\nTo stop someone’s messages at once, block them in Contacts.</string>
+    <string name="report_write">Write e-mail</string>
+    <string name="report_no_mail">No mail app was found. Please write to this address:</string>
+    <string name="report_subject">Pathweft: report</string>
+    <string name="report_body">What happened, and when?\n\n\nThe text of the message, if you can copy it:\n%1$s\n\n%2$s</string>
+</resources>

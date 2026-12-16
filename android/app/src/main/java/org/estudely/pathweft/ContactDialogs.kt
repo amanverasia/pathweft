@@ -7,6 +7,7 @@ import android.content.ClipboardManager
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
+import android.text.InputFilter
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -20,7 +21,7 @@ import org.json.JSONObject
 class ContactDialogs(private val activity: Activity, private val scan: () -> Unit) {
     private fun request(operation: String, payload: JSONObject, action: (JSONObject) -> Unit) {
         NodeController.submit(operation, payload) { response ->
-            activity.runOnUiThread {
+            activity.ifOpen {
                 if (response.optBoolean("ok")) action(response.getJSONObject("result"))
                 else Toast.makeText(activity, response.optString("error", "Operation failed"), Toast.LENGTH_LONG).show()
             }
@@ -40,7 +41,37 @@ class ContactDialogs(private val activity: Activity, private val scan: () -> Uni
         column.addView(this)
     }
 
-    fun showMyCard() = request("contact_card", JSONObject()) { result ->
+    private fun nameInput(value: String) = EditText(activity).apply {
+        id = R.id.contact_name
+        setHint(R.string.contact_name_hint)
+        isSingleLine = true
+        filters = arrayOf(InputFilter.LengthFilter(Contacts.MAX_NAME))
+        setText(value)
+    }
+
+    /** The first time, ask for the name to put on the card. */
+    fun showMyCard() {
+        val name = ContactNames.own(activity) ?: return askOwnName()
+        request("contact_card", JSONObject().apply { if (name.isNotEmpty()) put("name", name) }) { showCard(it) }
+    }
+
+    private fun askOwnName() {
+        val input = nameInput(ContactNames.own(activity).orEmpty())
+        val dialog = AlertDialog.Builder(activity).setTitle(R.string.own_name_title).setMessage(R.string.own_name_note)
+            .setView(column().apply { addView(input) })
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.own_name_show, null).show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val name = Contacts.cardName(input.text.toString())
+            if (Contacts.cardNameAllowed(name)) {
+                ContactNames.saveOwn(activity, name)
+                dialog.dismiss()
+                showMyCard()
+            } else input.error = activity.getString(R.string.own_name_problem)
+        }
+    }
+
+    private fun showCard(result: JSONObject) {
         val card = result.getString("card")
         val column = column()
         text(column, "Let the other person scan this in person. Scanning in person is what makes it trustworthy.")
@@ -54,6 +85,7 @@ class ContactDialogs(private val activity: Activity, private val scan: () -> Uni
         AlertDialog.Builder(activity).setTitle("My contact card")
             .setView(ScrollView(activity).apply { addView(column) })
             .setNegativeButton("Close", null)
+            .setNeutralButton(R.string.own_name_change) { _, _ -> askOwnName() }
             .setPositiveButton("Copy card") { _, _ ->
                 activity.getSystemService(ClipboardManager::class.java)
                     .setPrimaryClip(ClipData.newPlainText("Pathweft contact card", card))
@@ -64,7 +96,7 @@ class ContactDialogs(private val activity: Activity, private val scan: () -> Uni
     fun showAdd() {
         val input = EditText(activity).apply {
             id = R.id.contact_card_input
-            hint = "pathweft:contact/1/…"
+            hint = "pathweft:contact/2/…"
             typeface = Typeface.MONOSPACE
             textSize = 12f
         }
@@ -84,8 +116,9 @@ class ContactDialogs(private val activity: Activity, private val scan: () -> Uni
         val name = peer.optString("name").takeIf { it.isNotEmpty() && !peer.isNull("name") }
         val settings = JSONObject(NodeController.settings())
         val contacts = settings.optJSONArray("contacts").let { a -> (0 until (a?.length() ?: 0)).map { a!!.getString(it) } }
-        val names = savedNames()
+        val names = ContactNames.read(activity)
         val decision = Contacts.decide(contacts, names, key, name)
+        val input = nameInput(if (decision == Contacts.Decision.New) name.orEmpty() else "")
         val column = column()
         text(column, "${name ?: "Unnamed"} · ${SavedMessages.shortId(peer.getString("id"))}")
         text(column, "Verification code").setTypeface(null, Typeface.BOLD)
@@ -94,37 +127,40 @@ class ContactDialogs(private val activity: Activity, private val scan: () -> Uni
         when (decision) {
             is Contacts.Decision.AlreadyContact -> text(column, "This key is already one of your contacts.")
             is Contacts.Decision.NameConflict -> text(column,
-                "Warning: you already have a contact called \"$name\" with a different key " +
+                "Warning: you already have a contact called \"${names[decision.existingKey]}\" with a different key " +
                     "(${SavedMessages.shortId(decision.existingKey)}). This is a different device or person; " +
                     "your existing contact will not be changed.")
             Contacts.Decision.New -> {}
         }
         text(column, "They must also add your card, or their replies will be dropped.")
-        val dialog = AlertDialog.Builder(activity).setTitle("Check before adding")
+        val builder = AlertDialog.Builder(activity).setTitle("Check before adding")
             .setView(ScrollView(activity).apply { addView(column) })
             .setNegativeButton("Cancel", null)
-        if (decision != Contacts.Decision.AlreadyContact) dialog.setPositiveButton("Add contact") { _, _ ->
+        if (decision == Contacts.Decision.AlreadyContact) {
+            builder.show()
+            return
+        }
+        text(column, activity.getString(R.string.contact_name_note))
+        column.addView(input)
+        val dialog = builder.setPositiveButton("Add contact", null).show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val label = Contacts.label(input.text.toString())
+            val taken = label?.let { Contacts.similar(contacts, names, key, it) }
+            if (taken != null) {
+                input.error = activity.getString(R.string.contact_name_taken, names[taken])
+                return@setOnClickListener
+            }
+            dialog.dismiss()
             NodeController.submit("add_contact", JSONObject().put("public_key", key)) { response ->
+                // Also when this screen is gone: the name belongs to the new contact.
                 activity.runOnUiThread {
                     if (response.optBoolean("ok")) {
-                        name?.let { saveName(key, it) }
+                        ContactNames.save(activity, key, label)
                         Toast.makeText(activity, "Contact added", Toast.LENGTH_SHORT).show()
                     } else Toast.makeText(activity, response.optString("error", "Could not add contact"), Toast.LENGTH_LONG).show()
                 }
             }
         }
-        dialog.show()
-    }
-
-    private fun savedNames(): Map<String, String> {
-        val json = JSONObject(activity.getSharedPreferences("contacts", 0).getString("names", "{}")!!)
-        return json.keys().asSequence().associateWith { json.getString(it) }
-    }
-
-    private fun saveName(key: String, name: String) {
-        val prefs = activity.getSharedPreferences("contacts", 0)
-        val json = JSONObject(prefs.getString("names", "{}")!!).put(key, name)
-        prefs.edit().putString("names", json.toString()).apply()
     }
 
     private fun qrBitmap(rows: JSONArray): Bitmap {

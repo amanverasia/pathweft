@@ -52,4 +52,19 @@ mod tests {
         drop(a);
         assert!(read::<serde_json::Value, _>(&mut b).await.is_err());
     }
+    #[tokio::test]
+    async fn legacy_read_rejects_protected_link_msg1_immediately() {
+        let cfg = pathweft_core::link::LinkAuthConfig::anonymous(None);
+        let (_hs, msg1) =
+            pathweft_core::link::InitiatorHandshake::start(cfg, *pathweft_core::random_secret())
+                .unwrap();
+        let (mut a, mut b) = tokio::io::duplex(64);
+        a.write_all(&msg1).await.unwrap();
+        // Keep `a` open to prove `read_bytes` does not wait/hang for >=16 MiB after reading 4 bytes.
+        let result =
+            tokio::time::timeout(std::time::Duration::from_millis(250), read_bytes(&mut b))
+                .await
+                .expect("read_bytes must reject 0x01 prefix immediately without hanging");
+        assert!(result.is_err());
+    }
 }

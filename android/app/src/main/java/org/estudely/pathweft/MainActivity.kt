@@ -1,239 +1,364 @@
 package org.estudely.pathweft
 
-import android.Manifest
 import android.app.Activity
-import android.app.AlertDialog
-import android.content.ClipData
-import android.content.ClipboardManager
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Typeface
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.provider.Settings
-import android.text.InputType
-import android.view.View
-import android.view.WindowInsets
-import android.view.WindowManager
-import android.widget.*
+import android.os.SystemClock
+import android.text.format.DateFormat
+import android.view.Gravity
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
 import org.json.JSONObject
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.time.ZoneId
+import java.util.Locale
 
+/**
+ * The Network screen: one switch for the network and Bluetooth, who can be reached and how, what waits for the owner.
+ * It is the start of the app. Today's main screen with all its controls is [SettingsActivity].
+ */
 class MainActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
-    private lateinit var status: TextView
-    private lateinit var identity: TextView
-    private lateinit var result: TextView
-    private lateinit var received: TextView
-    private lateinit var relay: Switch
-    private lateinit var discovery: Switch
-    private lateinit var bluetooth: TextView
-    private val savedDialogs by lazy { SavedMessageDialogs(this) }
-    private val contactDialogs by lazy { ContactDialogs(this) { scanContact() } }
-    private var updating = false
-    /** Shown instead of the service's last message until the user acts again. */
-    private var notice: String? = null
-    private val poll = object : Runnable {
-        override fun run() { render(); handler.postDelayed(this, 500) }
+    private val start = StartFlow(this) { show() }
+    private val cards = CardScan(this)
+    private val contactDialogs by lazy { ContactDialogs(this) { cards.scan(ScannerActivity.KIND_CONTACT) } }
+    private val secureSessionDialogs by lazy { SecureSessionDialogs(this) }
+    private val terms = TermsDialogs(this)
+    private val texts by lazy { ResourceTexts(resources) }
+    private lateinit var look: Look
+    private lateinit var line: TextView
+    private lateinit var power: PillSwitch
+    private lateinit var scroll: ScrollView
+    private lateinit var rows: RowList
+    private lateinit var nav: NavBar
+    private var shownScreen: NetworkScreen? = null
+    private var lineColor = 0
+
+    // What the screen was told last. Everything is read again where it lives; nothing here is a second memory.
+    private var reply: NetworkReply? = null
+    /** Null until they were read for the first time. */
+    private var contacts: List<Contact>? = null
+    private var contactsKey: String? = null
+    /** A read of the contacts that failed is tried again then. */
+    private var contactsRetryAt = 0L
+    private var unread = 0
+    private var invitations = 0
+    private var appsAsking = 0
+    private var wifi = false
+    /** The owner switched it off and the node is still ending. */
+    private var stopping = false
+    private var stoppingAt = 0L
+    /** The relay switch as the owner set it, until the node says the same. */
+    private var relay: Pair<Boolean, Long>? = null
+    private var networkAt = 0L
+    private var slowAt = 0L
+    private var inboxAt = 0L
+    private var inboxRevision = -1L
+    private var asking = false
+    private var loadingInbox = false
+    /** Grows whenever the screen comes to the front or leaves it; an answer that belongs to an earlier one is dropped. */
+    private var generation = 0
+
+    private val tick = object : Runnable {
+        override fun run() {
+            NodeController.poll()
+            refresh()
+            show()
+            handler.postDelayed(this, TICK_MS)
+        }
     }
+
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        if (BuildConfig.DEBUG) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         NodeController.initialize(this)
-        val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(32, 24, 32, 40) }
-        column.setOnApplyWindowInsetsListener { view, insets ->
-            val top = if (Build.VERSION.SDK_INT >= 30) insets.getInsets(WindowInsets.Type.systemBars()).top else insets.systemWindowInsetTop
-            val bottom = if (Build.VERSION.SDK_INT >= 30) insets.getInsets(WindowInsets.Type.systemBars()).bottom else insets.systemWindowInsetBottom
-            view.setPadding(32, top + 24, 32, bottom + 40)
-            insets
+        look = Look(this)
+        line = look.label(15.5f, look.soft).apply { id = R.id.network_line }
+        power = PillSwitch(this, look).apply {
+            id = R.id.network_switch
+            onToggle = { on -> turn(on) }
         }
-        setContentView(ScrollView(this).apply { addView(column) })
-        fun text(value: String, size: Float = 16f): TextView = TextView(this).apply {
-            text = value; textSize = size; setPadding(0, 12, 0, 12); column.addView(this)
+        val name = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_mark)
+                importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, LinearLayout.LayoutParams(look.px(25f), look.px(25f)).apply { marginEnd = look.px(9f) })
+            addView(look.label(25f, look.ink, look.bold).apply { setText(R.string.network_app_name); look.heading(this) })
         }
-        fun button(label: String, action: () -> Unit) = Button(this).apply {
-            text = label; setOnClickListener { action() }; column.addView(this)
+        val title = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = look.px(72f)
+            setPadding(look.px(20f), look.px(8f), look.px(20f), 0)
+            addView(LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL; addView(name); addView(line) },
+                LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(power)
         }
-        text("Pathweft", 28f)
-        text("Every path. One network.\nAndroid LAN development app")
-        // Running status uses up to four lines; reserve them so the buttons never move.
-        status = text("Preparing identity…").apply { id = R.id.network_status; minLines = 4 }
-        identity = text("").apply { id = R.id.public_identity; typeface = Typeface.MONOSPACE; textSize = 12f; setTextIsSelectable(true) }
-        button("Copy my public key") {
-            getSystemService(ClipboardManager::class.java).setPrimaryClip(
-                ClipData.newPlainText("Pathweft public key", NodeController.publicIdentity.optString("public_key")))
-            Toast.makeText(this, "Public key copied", Toast.LENGTH_SHORT).show()
+        val list = LinearLayout(this).apply {
+            id = R.id.network_list
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, look.px(4f), 0, look.px(16f))
         }
-        button("Start network") { startNetwork() }.id = R.id.start_network
-        button("Stop network") { stopService(Intent(this, PathweftService::class.java)) }.id = R.id.stop_network
-        relay = Switch(this).apply { id = R.id.relay_enabled; text = "Relay messages for other devices"; isChecked = true; column.addView(this) }
-        relay.setOnCheckedChangeListener { _, checked ->
-            if (!updating) NodeController.submit("relay", JSONObject().put("enabled", checked))
+        scroll = ScrollView(this).apply { id = R.id.network_scroll; addView(list) }
+        nav = NavBar(this, look) { open(it) }
+        rows = RowList(list, look, actions)
+        val root = LinearLayout(this).apply {
+            id = R.id.network_screen
+            orientation = LinearLayout.VERTICAL
+            addView(title)
+            addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+            addView(nav, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
-        discovery = Switch(this).apply { id = R.id.discovery_enabled; text = "Find routes automatically"; isChecked = false; column.addView(this) }
-        discovery.setOnCheckedChangeListener { _, checked ->
-            // Rare setting: applying it restarts a running node, like any other configuration change.
-            if (!updating) NodeController.submit("configure", JSONObject(NodeController.settings()).put("discovery", checked))
-        }
-        text("Finds paths to your contacts through nearby Pathweft devices. Off by default.", 14f)
-        bluetooth = text("Bluetooth stopped").apply { id = R.id.bluetooth_status }
-        button("Listen over Bluetooth") { startBluetooth() }.id = R.id.start_bluetooth
-        button("Stop Bluetooth") { NodeController.submit("ble_stop") }.id = R.id.stop_bluetooth
-        button("Connection settings") {
-            val input = EditText(this).apply { id = R.id.settings_json; setText(NodeController.settings()); minLines = 8; textSize = 12f;
-                typeface = Typeface.MONOSPACE; inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE }
-            AlertDialog.Builder(this).setTitle("Pinned contacts and manual routes").setView(input)
-                .setMessage("Public keys identify endpoints. Routes select the next device. These are development settings.")
-                .setNegativeButton("Cancel", null).setPositiveButton("Apply") { _, _ ->
-                    try { NodeController.submit("configure", JSONObject(input.text.toString())) }
-                    catch (_: Exception) { Toast.makeText(this, "Settings must be valid JSON", Toast.LENGTH_LONG).show() }
-                }.show()
-        }.id = R.id.connection_settings
-        text("Send a test message", 20f)
-        val destination = EditText(this).apply { id = R.id.recipient_id; hint = "Recipient node ID (64 hex characters)"; isSingleLine = true; column.addView(this) }
-        val message = EditText(this).apply { id = R.id.message_text; hint = "Message (up to 512 UTF-8 bytes)"; minLines = 2;
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE; column.addView(this) }
-        button("Send and confirm delivery") {
-            if (!NodeController.running) Toast.makeText(this, "Start the network first", Toast.LENGTH_SHORT).show()
-            else NodeController.submit("send", JSONObject().put("to", destination.text.toString().trim())
-                .put("message", message.text.toString()).put("timeout_ms", 3000))
-        }.id = R.id.send_message
-        button("Save in outbox") {
-            if (!NodeController.running) Toast.makeText(this, "Start the network first", Toast.LENGTH_SHORT).show()
-            else NodeController.submit("queue", JSONObject().put("to", destination.text.toString().trim())
-                .put("message", message.text.toString()).put("ttl_ms", 3_600_000))
-        }.id = R.id.queue_message
-        result = text("").apply { id = R.id.operation_result }
-        button("Saved outgoing") { savedDialogs.showOutbox() }.id = R.id.saved_outgoing
-        button("Saved incoming") { savedDialogs.showInbox() }.id = R.id.saved_incoming
-        button("My contact card") { contactDialogs.showMyCard() }.id = R.id.my_contact_card
-        button("Add contact") { contactDialogs.showAdd() }.id = R.id.add_contact
-        text("Received messages", 20f)
-        received = text("No messages yet.")
+        setScreen(root, bottomBar = { nav.setBottomInset(it) })
+        show()
     }
-    private fun startBluetooth() {
-        if (!NodeController.running || !PathweftService.active) {
-            Toast.makeText(this, "Start the network first", Toast.LENGTH_SHORT).show(); return
+
+    override fun onResume() {
+        super.onResume()
+        terms.askOnce()
+        generation++
+        // Returning from Android's settings with access granted: the refusal is out of date.
+        if (Build.VERSION.SDK_INT >= 37 && checkSelfPermission(StartFlow.LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED) {
+            start.clearRefusal()
         }
-        if (Build.VERSION.SDK_INT < 29) {
-            Toast.makeText(this, "Bluetooth links need Android 10 or later", Toast.LENGTH_LONG).show(); return
+        // The identity file can change while the app is closed; look again every time the screen returns.
+        if (!NodeController.running) try { NodeController.submit("identity") }
+            catch (_: java.util.concurrent.RejectedExecutionException) { }
+        // E-54: what the owner wanted and is not running (a refused or failed start) comes back when the app opens.
+        if (!PathweftService.active && NodeController.networkWanted(this) && Terms.agreed(this)) {
+            try { startForegroundService(Intent(this, PathweftService::class.java)) } catch (_: Exception) { }
         }
-        if (Build.VERSION.SDK_INT >= 31) {
-            val permissions = arrayOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_ADVERTISE)
-                .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
-            if (permissions.isNotEmpty()) { requestPermissions(permissions.toTypedArray(), 42); return }
-        }
-        NodeController.submit("ble_start")
+        contactsKey = null
+        networkAt = 0; inboxAt = 0; slowAt = 0
+        handler.post(tick)
     }
-    private fun startNetwork() {
-        notice = null
-        if (Build.VERSION.SDK_INT >= 37 && checkSelfPermission(LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED) {
-            if (getPreferences(0).getBoolean("localNetworkAsked", false) && !shouldShowRequestPermissionRationale(LOCAL_NETWORK)) {
-                showLocalNetworkSettings()
-            } else {
-                AlertDialog.Builder(this).setTitle("Allow local connections")
-                    .setMessage("Pathweft sends and relays messages by connecting directly to other devices on the same Wi-Fi.\n\n" +
-                        "Android calls this \"Nearby devices\" and mentions finding their relative position. " +
-                        "Pathweft only uses it to connect to devices on your local network. It does not use your location.")
-                    .setNegativeButton("Not now") { _, _ -> refused() }
-                    .setPositiveButton("Continue") { _, _ ->
-                        getPreferences(0).edit().putBoolean("localNetworkAsked", true).apply()
-                        requestPermissions(arrayOf(LOCAL_NETWORK), 40)
-                    }.show()
+
+    override fun onDestroy() {
+        terms.close()
+        super.onDestroy()
+    }
+
+    /** Nothing is asked of the node while the screen is away, so it stops looking for people without a path by itself. */
+    override fun onPause() {
+        generation++
+        asking = false
+        loadingInbox = false
+        handler.removeCallbacks(tick)
+        super.onPause()
+    }
+
+    // The data.
+
+    private fun refresh() {
+        val now = SystemClock.elapsedRealtime()
+        val seq = generation
+        if (!NodeController.running) { reply = null; networkAt = 0; unread = 0; invitations = 0; inboxRevision = -1 }
+        // The stop of the owner should end within seconds; if the node still runs after a while, say so.
+        if (stopping && ((!NodeController.running && !PathweftService.active) || now - stoppingAt > STOPPING_MS)) stopping = false
+        if (NodeController.running && !asking && now - networkAt >= NETWORK_MS) {
+            asking = true
+            networkAt = now
+            NodeController.loadNetwork { answer ->
+                runOnUiThread {
+                    if (seq != generation) return@runOnUiThread
+                    asking = false
+                    if (answer != null) { reply = NetworkReply.parse(answer); show() }
+                }
             }
-            return
         }
-        val preferences = getPreferences(0)
-        if (Build.VERSION.SDK_INT >= 33 && !preferences.getBoolean("notificationsAsked", false)
-            && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            preferences.edit().putBoolean("notificationsAsked", true).apply()
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 41); return
+        val revision = NodeController.chatRevision
+        if (NodeController.running && !loadingInbox && (revision != inboxRevision || now - inboxAt >= INBOX_MS)) {
+            loadingInbox = true
+            inboxAt = now
+            NodeController.loadInbox { snapshot ->
+                runOnUiThread {
+                    if (seq != generation) return@runOnUiThread
+                    loadingInbox = false
+                    inboxRevision = revision
+                    if (snapshot != null) { unread = snapshot.unread; invitations = snapshot.invitations; show() }
+                }
+            }
         }
-        startForegroundService(Intent(this, PathweftService::class.java))
+        if (now - slowAt >= SLOW_MS) {
+            slowAt = now
+            wifi = wifiConnected()
+            appsAsking = try { AppAccessRegistry.summarize(AppAccess.list(this)).pending } catch (_: Exception) { 0 }
+        }
+        // The names, and who is blocked, are read again when the contacts or the names change.
+        val key = NodeController.settings() + ContactNames.read(this) + NodeController.running
+        if (key != contactsKey && now >= contactsRetryAt) { contactsKey = key; loadContacts(seq) }
     }
-    private fun refused() {
-        notice = "Network not started: Pathweft needs local network access (\"Nearby devices\") to connect to other devices."
-        render()
+
+    private fun loadContacts(seq: Int) {
+        // Whatever goes wrong, the same read is tried again soon, and nothing is shown that was not read.
+        fun failed() = runOnUiThread { if (seq == generation) { contactsKey = null; contactsRetryAt = SystemClock.elapsedRealtime() + SLOW_MS } }
+        try {
+            GroupsScreen.loadPinned(this) { pinned ->
+                if (pinned == null) return@loadPinned failed()
+                try {
+                    NodeController.submit("contact_blocks") { blocks ->
+                        if (!blocks.optBoolean("ok")) return@submit failed()
+                        val blocked = ContactBlocks.parseBlockedIds(blocks)
+                        runOnUiThread {
+                            if (seq != generation) return@runOnUiThread
+                            contacts = pinned.ids.filter { it !in blocked }.map { Contact(it, pinned.names[it]) }
+                            show()
+                        }
+                    }
+                } catch (_: java.util.concurrent.RejectedExecutionException) { failed() }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) { failed() }
     }
-    /** Android stops showing its prompt after repeated refusals; only Settings can grant it then. */
-    private fun showLocalNetworkSettings() {
-        AlertDialog.Builder(this).setTitle("Local connections are turned off")
-            .setMessage("To start the network, open Settings → Permissions → Nearby devices and choose Allow.")
-            .setNegativeButton("Not now") { _, _ -> refused() }
-            .setPositiveButton("Open settings") { _, _ ->
-                startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
-            }.show()
+
+    private fun wifiConnected(): Boolean = try {
+        NetworkInterface.getNetworkInterfaces().toList().filter { it.name == "wlan0" }
+            .flatMap { it.inetAddresses.toList() }.any { it is Inet4Address }
+    } catch (_: Exception) { false }
+
+    private fun granted(permission: String) = checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+
+    private fun bluetoothInput(): BluetoothInput {
+        val ble = NodeController.snapshot.optJSONObject("bluetooth") ?: JSONObject()
+        val adapter = getSystemService(BluetoothManager::class.java)?.adapter
+        val canLook = BlePermissions.centralSupported(Build.VERSION.SDK_INT) && start.centralWanted()
+        return BluetoothInput(
+            tooOld = Build.VERSION.SDK_INT < 29,
+            adapter = when {
+                adapter == null -> BluetoothInput.Adapter.MISSING
+                adapter.isEnabled -> BluetoothInput.Adapter.ON
+                else -> BluetoothInput.Adapter.OFF
+            },
+            missingPermission = start.missingBluetoothPermissions(central = false).isNotEmpty(),
+            canLookForOthers = canLook,
+            lookingNeedsPermission = canLook && !granted(BlePermissions.SCAN),
+            listening = ble.optBoolean("listening"),
+            wanted = ble.optBoolean("wanted"),
+            links = ble.optJSONArray("links")?.length() ?: 0,
+            maxLinks = BleTransport.MAX_LINKS,
+            error = ble.optString("error").takeIf { it != "null" && it.isNotEmpty() },
+        )
     }
-    private fun scanContact() {
-        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-            @Suppress("DEPRECATION") startActivityForResult(Intent(this, ScannerActivity::class.java), SCAN_REQUEST)
-        } else requestPermissions(arrayOf(Manifest.permission.CAMERA), CAMERA_REQUEST)
+
+    private fun show() {
+        val running = NodeController.running && !stopping
+        var saved = try { JSONObject(NodeController.settings()).optBoolean("relay", true) } catch (_: Exception) { true }
+        var answer = reply
+        relay?.let { (wanted, at) ->
+            if (SystemClock.elapsedRealtime() - at > RELAY_MS || answer?.relay == wanted) relay = null
+            else { saved = wanted; answer = answer?.copy(relay = wanted) }
+        }
+        val screen = NetworkModel.build(NetworkInput(
+            running = running,
+            starting = !stopping && start.starting(),
+            reply = answer.takeIf { running },
+            contacts = contacts,
+            relayOn = saved,
+            bluetooth = bluetoothInput(),
+            wifiConnected = wifi,
+            needs = Needs(NodeController.oldIdentity, NodeController.sessions.waitingRequests, invitations, start.localNetworkRefused),
+            unreadChats = unread,
+            appsAsking = appsAsking,
+            nowMs = System.currentTimeMillis(),
+            times = NetworkTimes(ZoneId.systemDefault(), Locale.getDefault(), DateFormat.is24HourFormat(this)),
+        ), texts)
+        if (screen == shownScreen) return
+        val before = shownScreen
+        shownScreen = screen
+        if (before?.status != screen.status) line.text = screen.status
+        val color = if (screen.tone == Tone.ATTENTION) look.wait else look.soft
+        if (color != lineColor) { lineColor = color; line.setTextColor(color) }
+        line.typeface = if (screen.tone == Tone.ATTENTION) look.semibold else look.text
+        power.checked = screen.switchOn
+        power.contentDescription = screen.switchDescription
+        rows.show(screen.items)
+        nav.show(screen.unreadChats, screen.appsAsking, screen.chatsDescription, screen.appsDescription)
     }
+
+    // What the owner does.
+
+    private fun turn(on: Boolean) {
+        if (on) { stopping = false; start.startNetwork(bluetooth = true) }
+        else { stopping = true; stoppingAt = SystemClock.elapsedRealtime(); start.stopNetwork() }
+        show()
+    }
+
+    private fun open(place: NavBar.Place) {
+        when (place) {
+            NavBar.Place.NETWORK -> scroll.smoothScrollTo(0, 0)
+            NavBar.Place.CHATS -> startActivity(Intent(this, InboxActivity::class.java))
+            NavBar.Place.APPS -> startActivity(Intent(this, AppApprovalsActivity::class.java))
+            NavBar.Place.SETTINGS -> startActivity(Intent(this, SettingsActivity::class.java))
+        }
+    }
+
+    private val actions = object : NetworkActions {
+        override fun run(action: Action) {
+            when (action) {
+                Action.TURN_ON_BLUETOOTH -> turnOnBluetooth()
+                Action.ALLOW_BLUETOOTH -> start.allowBluetooth()
+                Action.START_BLUETOOTH -> start.startBluetooth(wait = true)
+                Action.OPEN_SETTINGS -> startActivity(Intent(this@MainActivity, SettingsActivity::class.java))
+                Action.OLDER_IDENTITY -> start.showOldIdentityDialog()
+                Action.ANSWER_RESTART -> secureSessionDialogs.show()
+                Action.REVIEW_INVITATIONS -> startActivity(Intent(this@MainActivity, GroupsActivity::class.java))
+                Action.ALLOW_LOCAL_NETWORK -> start.startNetwork(bluetooth = true)
+            }
+        }
+
+        override fun openPerson(id: String) = startActivity(Intent(this@MainActivity, ContactsActivity::class.java))
+
+        override fun writeTo(id: String, name: String) = startActivity(Intent(this@MainActivity, GroupChatActivity::class.java)
+            .putExtra(GroupChatActivity.EXTRA_CONTACT, id).putExtra("name", name))
+
+        override fun addPerson() = contactDialogs.showAdd()
+
+        override fun showMyCard() = contactDialogs.showMyCard()
+
+        override fun setRelay(on: Boolean) {
+            relay = on to SystemClock.elapsedRealtime()
+            try { NodeController.submit("relay", JSONObject().put("enabled", on)) }
+            catch (_: java.util.concurrent.RejectedExecutionException) { relay = null }
+            show()
+        }
+    }
+
+    /** Android asks the owner itself; the phone needs the permission for Nearby devices to be allowed to ask. */
+    @android.annotation.SuppressLint("MissingPermission") // The permission is checked on the line above, where Android needs it.
+    private fun turnOnBluetooth() {
+        if (Build.VERSION.SDK_INT >= 31 && !granted(BlePermissions.CONNECT)) return start.allowBluetooth()
+        @Suppress("DEPRECATION")
+        startActivityForResult(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE), ENABLE_BLUETOOTH)
+    }
+
     @Deprecated("Plain Activity result API; this app has no AndroidX dependency.")
     override fun onActivityResult(code: Int, resultCode: Int, data: Intent?) {
         @Suppress("DEPRECATION") super.onActivityResult(code, resultCode, data)
-        val card = data?.getStringExtra(ScannerActivity.EXTRA_CARD)
-        if (code == SCAN_REQUEST && resultCode == RESULT_OK && card != null) contactDialogs.check(card)
+        cards.onActivityResult(code, resultCode, data) { _, card -> contactDialogs.check(card) }
     }
+
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, permissions, results)
-        when {
-            code == CAMERA_REQUEST && results.firstOrNull() == PackageManager.PERMISSION_GRANTED -> scanContact()
-            code == CAMERA_REQUEST && results.isNotEmpty() ->
-                Toast.makeText(this, "Camera access is needed only to scan a contact's QR code. You can paste their card instead.", Toast.LENGTH_LONG).show()
-            code == 42 && results.isNotEmpty() && results.all { it == PackageManager.PERMISSION_GRANTED } -> startBluetooth()
-            code == 42 -> { notice = "Bluetooth not started: allow Nearby devices in app permissions."; render() }
-            code == 41 || (code == 40 && results.firstOrNull() == PackageManager.PERMISSION_GRANTED) -> startNetwork()
-            // An empty result means the prompt was interrupted, not refused.
-            code == 40 && results.isNotEmpty() -> refused()
-        }
+        if (!cards.onPermissionResult(code, results)) start.onPermissionResult(code, permissions, results)
     }
-    private fun wifiAddress(): String = try {
-        NetworkInterface.getNetworkInterfaces().toList().filter { it.name == "wlan0" }
-            .flatMap { it.inetAddresses.toList() }.filterIsInstance<Inet4Address>().firstOrNull()?.hostAddress ?: "not connected"
-    } catch (_: Exception) { "unavailable" }
-    private fun render() {
-        NodeController.poll()
-        val snapshot = NodeController.snapshot
-        val listener = snapshot.optString("listen", "")
-        val found = snapshot.optJSONObject("discovery")?.takeIf { it.optBoolean("enabled") }
-            ?.let { "\nRoutes found automatically: ${it.optInt("routes")}" } ?: ""
-        status.show(if (NodeController.running) "Running · Wi-Fi ${wifiAddress()}\nTCP $listener\nForwarded: ${snapshot.optInt("forwarded")} · Received: ${snapshot.optInt("delivered_texts")}$found" else "Network stopped · Wi-Fi ${wifiAddress()}")
-        identity.show("Node ID\n${NodeController.publicIdentity.optString("id")}\n\nPublic key\n${NodeController.publicIdentity.optString("public_key")}")
-        updating = true
-        relay.isChecked = if (NodeController.running) snapshot.optBoolean("relay", true) else JSONObject(NodeController.settings()).optBoolean("relay", true)
-        discovery.isChecked = JSONObject(NodeController.settings()).optBoolean("discovery", false)
-        updating = false
-        result.show(notice ?: NodeController.lastMessage)
-        val ble = snapshot.optJSONObject("bluetooth") ?: JSONObject()
-        val links = ble.optJSONArray("links") ?: org.json.JSONArray()
-        bluetooth.show(ble.optString("error").takeIf { it != "null" && it.isNotEmpty() }
-            ?: if (ble.optBoolean("listening")) "Bluetooth ${if (ble.optBoolean("advertising")) "listening" else "starting"} · ${links.length()} links\n" +
-                (0 until links.length()).joinToString("\n") { links.getJSONObject(it).optString("local", "Connecting…") }
-            else "Bluetooth stopped")
-        val events = NodeController.events()
-        val messages = (0 until events.length()).map { events.getJSONObject(it) }.filter { it.optString("event") == "text_received" }
-        received.show(messages.takeLast(12).joinToString("\n\n") {
-            val details = it.getJSONObject("details")
-            "${details.getString("source").take(12)}…\n${details.getString("text")}"
-        }.ifEmpty { "No messages yet." })
-    }
-    /** Polling runs every 500 ms; only touch views whose text changed, so selections and UI inspection are not disrupted. */
-    private fun TextView.show(value: String) { if (text.toString() != value) text = value }
+
     private companion object {
-        const val LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
-        const val CAMERA_REQUEST = 43
-        const val SCAN_REQUEST = 50
+        const val TICK_MS = 500L
+        /** The node looks for people without a path while it is asked at least every 15 s; this is well inside. */
+        const val NETWORK_MS = 2_000L
+        const val SLOW_MS = 2_000L
+        const val INBOX_MS = 10_000L
+        const val RELAY_MS = 5_000L
+        const val STOPPING_MS = 20_000L
+        const val ENABLE_BLUETOOTH = 60
     }
-    override fun onResume() {
-        super.onResume()
-        // Returning from Settings with access granted: drop the stale refusal message.
-        if (Build.VERSION.SDK_INT >= 37 && checkSelfPermission(LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED) notice = null
-        handler.post(poll)
-    }
-    override fun onPause() { handler.removeCallbacks(poll); super.onPause() }
 }

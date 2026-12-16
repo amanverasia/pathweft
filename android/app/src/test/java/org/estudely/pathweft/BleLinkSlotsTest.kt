@@ -75,4 +75,20 @@ class BleLinkSlotsTest {
             } finally { resources.asReversed().forEach { runCatching { it.close() } } }
         }
     }
+
+    @Test fun capacityGoesUpToFourWithDistinctPorts() {
+        val slots = BleLinkSlots(4)
+        val leases = List(4) { slots.claim()!! }
+        assertEquals(4, leases.map { it.port }.toSet().size)
+        assertNull("four links exhaust capacity", slots.claim())
+        assertTrue(slots.release(leases[2]))
+        assertEquals("a freed slot keeps its address", leases[2].port, slots.claim()!!.port)
+    }
+
+    @Test fun capacityMustBeOneToFour() {
+        assertEquals(4, BleLinkSlots.MAX_CAPACITY)
+        assertNotNull(BleLinkSlots(1).claim())
+        assertThrows(IllegalArgumentException::class.java) { BleLinkSlots(0) }
+        assertThrows(IllegalArgumentException::class.java) { BleLinkSlots(5) }
+    }
 }

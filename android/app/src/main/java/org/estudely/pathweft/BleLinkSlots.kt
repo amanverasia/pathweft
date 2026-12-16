@@ -5,13 +5,18 @@ import java.net.ServerSocket
 
 /** Stable next-hop addresses for this process; an unused slot has no open listener. */
 internal class BleLinkSlots(capacity: Int) {
+    companion object {
+        /** Two accepted and two dialled links (design E-40 section 2). */
+        const val MAX_CAPACITY = 4
+    }
+
     class Lease internal constructor(val port: Int)
 
     private val ports: List<Int>
     private val occupied = mutableMapOf<Int, Lease>()
 
     init {
-        require(capacity in 1..2)
+        require(capacity in 1..MAX_CAPACITY)
         val reservations = mutableListOf<ServerSocket>()
         try {
             // Hold all sockets until allocation finishes so the ports are distinct.

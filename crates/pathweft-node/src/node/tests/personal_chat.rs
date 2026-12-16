@@ -1,0 +1,119 @@
+//! E-49: a whole personal conversation is deleted, also when the node stops in the middle of it.
+//! D-54: how much may wait for one contact, and for how long.
+use super::*;
+use std::os::unix::fs::OpenOptionsExt;
+
+struct Chat {
+    folder: TestDirectory,
+    owner: Identity,
+    friend: Identity,
+}
+
+impl Chat {
+    fn new() -> Self {
+        let folder = TestDirectory(PathBuf::from(format!("/tmp/pw-test-{}", Uuid::new_v4())));
+        storage::private_directory(&folder.0).unwrap();
+        let (owner, friend) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        storage::save_identity(&folder.0.join("identity.json"), &owner).unwrap();
+        Self {
+            folder,
+            owner,
+            friend,
+        }
+    }
+
+    fn file(&self, suffix: &str) -> PathBuf {
+        self.folder.0.join(format!("control.sock{suffix}"))
+    }
+
+    async fn start(&self) -> Node {
+        let config = json!({"name":"phone","identity":self.folder.0.join("identity.json"),
+            "control_socket":self.file(""),"listen":"127.0.0.1:0",
+            "contacts":[self.friend.public_key()],"forward_secrecy":false});
+        let config = serde_json::from_value(config).unwrap();
+        Node::start_with_history(config, Arc::new(|_| {}))
+            .await
+            .unwrap()
+    }
+
+    fn receive(&self, node: &Node, text: &str) {
+        let text = text.to_owned();
+        let payload = Payload::Text { text };
+        let packet = self.friend.seal(self.owner.public_key(), payload).unwrap();
+        let mut inbox = node.state.inbox.lock().unwrap();
+        let saved = inbox.accept(&self.owner, self.friend.public_key(), &packet, 1);
+        assert!(matches!(saved.unwrap(), Acceptance::New { .. }));
+    }
+
+    async fn write(&self, node: &Node, text: &str) {
+        let queued = self.try_write(node, text).await;
+        assert!(queued.ok, "{:?}", queued.error);
+    }
+
+    async fn try_write(&self, node: &Node, text: &str) -> Response {
+        let week = 7 * 24 * 60 * 60 * 1000_u64;
+        let queue = json!({"command":"queue","to":self.friend.id(),"message":text,"ttl_ms":week});
+        node.request(serde_json::from_value(queue).unwrap()).await
+    }
+
+    fn texts(&self, node: &Node) -> HashSet<String> {
+        let page = node.personal_messages(Some(self.friend.id()), 0).unwrap();
+        let rows = page["messages"].as_array().unwrap().iter();
+        rows.map(|row| row["text"].as_str().unwrap().to_owned())
+            .collect()
+    }
+}
+
+fn set<const N: usize>(texts: [&str; N]) -> HashSet<String> {
+    texts.map(str::to_owned).into()
+}
+
+#[tokio::test]
+async fn a_deletion_that_was_interrupted_is_finished_at_the_next_start() {
+    let chat = Chat::new();
+    let node = chat.start().await;
+    chat.receive(&node, "from a friend");
+    chat.write(&node, "from me").await;
+    assert_eq!(chat.texts(&node), set(["from a friend", "from me"]));
+    // The deletion stops after the outbox: the inbox cannot be saved, because the unfinished copy
+    // it would write first is already there.
+    let unfinished = storage::temporary_path(&chat.file(".inbox.json"), chat.owner.id());
+    let mut options = std::fs::OpenOptions::new();
+    let options = options.write(true).create_new(true).mode(0o600);
+    options.open(unfinished).unwrap();
+    let friend = chat.friend.id();
+    assert!(node.forget_personal_messages(friend).is_err());
+    assert!(chat.file(".chat-deletion.json").exists());
+    // The node goes on, and the person writes again before it stops.
+    chat.write(&node, "a new start").await;
+    node.shutdown().await.unwrap();
+
+    for _ in 0..2 {
+        let node = chat.start().await;
+        assert_eq!(chat.texts(&node), set(["a new start"]));
+        assert!(!chat.file(".chat-deletion.json").exists());
+        node.shutdown().await.unwrap();
+    }
+    let node = chat.start().await;
+    chat.receive(&node, "hello again");
+    assert_eq!(node.forget_personal_messages(friend).unwrap()["deleted"], 2);
+    assert!(chat.texts(&node).is_empty());
+    assert!(!chat.file(".chat-deletion.json").exists());
+    node.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_absent_friend_gets_sixteen_waiting_messages() {
+    let chat = Chat::new();
+    let node = chat.start().await;
+    for n in 0..outbox::WAITING_PER_CONTACT {
+        chat.write(&node, &n.to_string()).await;
+    }
+    let refused = chat.try_write(&node, "one too many").await.error.unwrap();
+    assert!(refused.starts_with("16 messages already wait"), "{refused}");
+    let free = node.state.outbox.lock().unwrap().free_slots();
+    assert_eq!(free, outbox::CAPACITY - outbox::WAITING_PER_CONTACT);
+    node.forget_personal_messages(chat.friend.id()).unwrap();
+    chat.write(&node, "a new start").await;
+    node.shutdown().await.unwrap();
+}

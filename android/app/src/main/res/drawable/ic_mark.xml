@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The interlace in the colour of the screen's title. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="25dp" android:height="25dp" android:viewportWidth="128" android:viewportHeight="128">
+    <group android:pivotX="64" android:pivotY="64" android:rotation="45">
+        <group android:pivotX="64" android:pivotY="64" android:rotation="0">
+            <path android:strokeColor="@color/pw_mark" android:strokeWidth="15" android:pathData="M42,27C42,2.5 86,2.5 86,27V71" />
+        </group>
+        <group android:pivotX="64" android:pivotY="64" android:rotation="90">
+            <path android:strokeColor="@color/pw_mark" android:strokeWidth="15" android:pathData="M42,27C42,2.5 86,2.5 86,27V71" />
+        </group>
+        <group android:pivotX="64" android:pivotY="64" android:rotation="180">
+            <path android:strokeColor="@color/pw_mark" android:strokeWidth="15" android:pathData="M42,27C42,2.5 86,2.5 86,27V71" />
+        </group>
+        <group android:pivotX="64" android:pivotY="64" android:rotation="270">
+            <path android:strokeColor="@color/pw_mark" android:strokeWidth="15" android:pathData="M42,27C42,2.5 86,2.5 86,27V71" />
+        </group>
+    </group>
+</vector>

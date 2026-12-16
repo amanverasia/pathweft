@@ -1,0 +1,51 @@
+<resources>
+    <string name="poc_chat_app_name">Pathweft PoC Chat</string>
+    <string name="poc_chat_subtitle">Third-party demo using Pathweft</string>
+    <string name="poc_chat_status_checking">Checking Pathweft access…</string>
+    <string name="poc_chat_status_unavailable">Pathweft app is not available on this device.</string>
+    <string name="poc_chat_status_none">Access: not requested</string>
+    <string name="poc_chat_status_pending">Access: pending owner approval in Pathweft</string>
+    <plurals name="poc_chat_status_approved">
+        <item quantity="one">Access: approved (%1$d contact)</item>
+        <item quantity="other">Access: approved (%1$d contacts)</item>
+    </plurals>
+    <string name="poc_chat_request_access">Request access</string>
+    <string name="poc_chat_refresh">Refresh</string>
+    <string name="poc_chat_open_pathweft">Open Pathweft</string>
+    <string name="poc_chat_contacts_heading">Contacts</string>
+    <string name="poc_chat_no_contacts">No approved contacts or saved conversations yet.</string>
+    <string name="poc_chat_contact_row_approved">%1$s · Approved</string>
+    <string name="poc_chat_contact_row_history">%1$s · History only</string>
+    <string name="poc_chat_contact_selected">&gt; %1$s</string>
+    <string name="poc_chat_select_contact_hint">Select a contact to view or send messages.</string>
+    <string name="poc_chat_thread_heading">Conversation: %1$s</string>
+    <string name="poc_chat_nickname">Nickname</string>
+    <string name="poc_chat_nickname_title">Set local nickname</string>
+    <string name="poc_chat_nickname_hint">Nickname (leave blank to clear)</string>
+    <string name="poc_chat_save">Save</string>
+    <string name="poc_chat_clear">Clear history</string>
+    <string name="poc_chat_clear_title">Clear local conversation?</string>
+    <string name="poc_chat_clear_message">Remove local messages for this contact? Any messages still stored in Pathweft\'s inbox may reappear when you refresh.</string>
+    <string name="poc_chat_no_messages">No messages in this conversation yet.</string>
+    <string name="poc_chat_direction_outgoing">You</string>
+    <string name="poc_chat_direction_incoming">%1$s</string>
+    <string name="poc_chat_message_header">%1$s · %2$s</string>
+    <string name="poc_chat_plain_after_secure">Warning: sent without forward secrecy after a secure session</string>
+    <string name="poc_chat_forgotten_note">Removed from Pathweft inbox</string>
+    <string name="poc_chat_forget">Forget</string>
+    <string name="poc_chat_forget_title">Forget message from Pathweft?</string>
+    <string name="poc_chat_forget_message">Remove this message from Pathweft\'s inbox? Pathweft will stop sending delivery receipts for it. Your local chat copy stays.</string>
+    <string name="poc_chat_message_hint">Message (up to 512 UTF-8 bytes)</string>
+    <string name="poc_chat_send">Send</string>
+    <string name="poc_chat_sent_ok">Delivered (receipt %1$s)</string>
+    <plurals name="poc_chat_sync_done">
+        <item quantity="one">Synced %1$d new message</item>
+        <item quantity="other">Synced %1$d new messages</item>
+    </plurals>
+    <plurals name="poc_chat_sync_partial">
+        <item quantity="one">Synced %1$d new message (%2$d skipped)</item>
+        <item quantity="other">Synced %1$d new messages (%2$d skipped)</item>
+    </plurals>
+    <string name="poc_chat_open_pathweft_missing">Pathweft app could not be opened.</string>
+    <string name="poc_chat_history_only_notice">This contact is not currently approved in Pathweft; history is read-only.</string>
+</resources>

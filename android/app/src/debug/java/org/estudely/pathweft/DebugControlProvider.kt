@@ -23,15 +23,20 @@ class DebugControlProvider : ContentProvider() {
         val payload = if (arg.isNullOrEmpty()) JSONObject() else
             JSONObject(String(Base64.decode(arg, Base64.DEFAULT), Charsets.UTF_8))
         val response = try {
+            // Only the debug build has this control, and whoever drives it (the phone scripts) runs the test: it agrees
+            // to the terms for them, since the service refuses to run without (Terms.kt).
+            if (method == "start") Terms.agree(requireNotNull(context))
             if (method == "start") requireNotNull(context).startForegroundService(
                 Intent(context, PathweftService::class.java))
             if (method == "stop") {
-                requireNotNull(context).stopService(Intent(context, PathweftService::class.java))
+                PathweftService.stopForGood(requireNotNull(context))
                 val deadline = android.os.SystemClock.elapsedRealtime() + 3000
                 while (PathweftService.active && android.os.SystemClock.elapsedRealtime() < deadline) Thread.sleep(20)
                 check(!PathweftService.active) { "Foreground service did not stop" }
             }
-            NodeController.submit(method, payload).get(15, TimeUnit.SECONDS)
+            // "chat": what the built-in group chat asks the node for (group_create, group_add, group_send and so on).
+            (if (method == "chat") NodeController.submitChat(payload) {} else NodeController.submit(method, payload))
+                .get(15, TimeUnit.SECONDS)
         } catch (error: Exception) {
             JSONObject().put("ok", false).put("error", error.cause?.message ?: error.message ?: "Control failed")
         }

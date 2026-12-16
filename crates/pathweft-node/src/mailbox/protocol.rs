@@ -24,7 +24,7 @@ struct Hello {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Boxed(#[serde(with = "encoded_bytes")] Vec<u8>);
+pub(super) struct Boxed(#[serde(with = "encoded_bytes")] pub(super) Vec<u8>);
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -100,37 +100,60 @@ impl Channel<'_> {
 /// protected messages as individually bounded datagrams.
 pub(crate) enum Transport<'a> {
     Direct(TcpStream),
+    Protected(Box<crate::protected::ProtectedStream<TcpStream>>),
     Discovered(Circuit<'a>),
 }
 
 impl Transport<'_> {
-    async fn hello(&mut self, hello: &Hello) -> Result<()> {
-        let bytes = serde_json::to_vec(hello)?;
+    pub(super) async fn open_bytes(
+        &mut self,
+        direct_bytes: Vec<u8>,
+        circuit_bytes: Vec<u8>,
+    ) -> Result<()> {
         match self {
-            Self::Direct(stream) => {
-                let mut message = PREFIX.to_vec();
-                message.extend(bytes);
-                wire::write_bytes(stream, &message).await
-            }
-            Self::Discovered(circuit) => circuit.open(bytes).await,
+            Self::Direct(stream) => wire::write_bytes(stream, &direct_bytes).await,
+            Self::Protected(link) => link.send_data(&direct_bytes).await,
+            Self::Discovered(circuit) => circuit.open(circuit_bytes).await,
         }
     }
 
-    async fn send(&mut self, sealed: Boxed, max_hops: u8) -> Result<()> {
+    async fn hello(&mut self, hello: &Hello) -> Result<()> {
+        let bytes = serde_json::to_vec(hello)?;
+        let mut direct = Vec::with_capacity(PREFIX.len() + bytes.len());
+        direct.extend_from_slice(PREFIX);
+        direct.extend_from_slice(&bytes);
+        self.open_bytes(direct, bytes).await
+    }
+
+    pub(super) async fn send(&mut self, sealed: Boxed, max_hops: u8) -> Result<()> {
         ensure!(max_hops > 0, "mailbox handoff allowance exhausted");
         match self {
             Self::Direct(stream) => wire::write(stream, &sealed).await,
+            Self::Protected(link) => link.send_data(&serde_json::to_vec(&sealed)?).await,
             Self::Discovered(circuit) => circuit.send(sealed.0, max_hops).await,
         }
     }
 
-    async fn receive(&mut self) -> Result<(Boxed, u8)> {
+    pub(super) async fn receive(&mut self) -> Result<(Boxed, u8)> {
         match self {
             Self::Direct(stream) => Ok((wire::read(stream).await?, 1)),
+            Self::Protected(link) => {
+                let bytes = link
+                    .recv_data()
+                    .await?
+                    .context("protected mailbox stream closed before reply")?;
+                Ok((serde_json::from_slice(&bytes)?, 1))
+            }
             Self::Discovered(circuit) => {
                 let (bytes, hops) = circuit.receive().await?;
                 Ok((Boxed(bytes), hops))
             }
+        }
+    }
+
+    pub(super) async fn close(self) {
+        if let Self::Protected(mut link) = self {
+            link.close_gracefully().await;
         }
     }
 }
@@ -169,7 +192,9 @@ pub(crate) async fn serve(
                     .deposit(hello.label, copy, remaining_ms, hops_used)?;
             session
                 .send(Body::Deposited { id, result }, DEFAULT_HOPS)
-                .await
+                .await?;
+            session.wire.close().await;
+            Ok(())
         }
         Body::Pickup { after } => {
             ensure!(
@@ -178,7 +203,7 @@ pub(crate) async fn serve(
             );
             let copy = store.lock().unwrap().pickup(hello.label, after)?;
             let Some((copy, deposit_hops)) = copy else {
-                return session
+                session
                     .send(
                         Body::Page {
                             copy: None,
@@ -186,7 +211,9 @@ pub(crate) async fn serve(
                         },
                         DEFAULT_HOPS,
                     )
-                    .await;
+                    .await?;
+                session.wire.close().await;
+                return Ok(());
             };
             let max_pickup_hops = copy.hops_after_deposit + 1 - deposit_hops;
             let served = copy.id;
@@ -204,10 +231,74 @@ pub(crate) async fn serve(
             };
             ensure!(id == served, "mailbox save confirmation copy mismatch");
             store.lock().unwrap().acknowledge(hello.label, id)?;
-            session.send(Body::Released { id }, DEFAULT_HOPS).await
+            session.send(Body::Released { id }, DEFAULT_HOPS).await?;
+            session.wire.close().await;
+            Ok(())
         }
         _ => bail!("unexpected mailbox request"),
     }
+}
+
+/// Fuzzing only: one line from a mailbox client that authenticated with `client_key` on `label`,
+/// applied to the store the way `serve` applies it (a page served is then saved and released).
+#[cfg(fuzzing)]
+pub(crate) fn fuzz_line(store: &Mutex<Store>, label: Uuid, client_key: PublicKey, line: &[u8]) {
+    if let Ok(hello) = serde_json::from_slice::<Hello>(line) {
+        let _ = store.lock().unwrap().key(hello.label);
+    }
+    let Ok(body) = serde_json::from_slice::<Body>(line) else {
+        return;
+    };
+    let mut store = store.lock().unwrap();
+    match body {
+        Body::Deposit { copy, remaining_ms } => {
+            let hops = (line.len() % 3) as u8 + 1;
+            let _ = store.deposit(label, copy, remaining_ms, hops);
+        }
+        Body::Pickup { after } => {
+            if store.key(label).is_ok_and(|key| key == client_key)
+                && let Ok(Some((copy, _))) = store.pickup(label, after)
+            {
+                let _ = store.acknowledge(label, copy.id);
+            }
+        }
+        Body::Saved { id } => {
+            let _ = store.acknowledge(label, id);
+        }
+        _ => {}
+    }
+}
+
+/// Fuzzing only: example exchange messages, one per line: a deposit of a real copy for
+/// `recipient` on `label`, a pickup, and a save confirmation.
+#[cfg(fuzzing)]
+pub(crate) fn fuzz_seed_lines(
+    sender: &Identity,
+    recipient: PublicKey,
+    relay: MailboxRelay,
+    label: Uuid,
+) -> Vec<String> {
+    let packet = sender
+        .seal(
+            recipient,
+            pathweft_core::Payload::Text {
+                text: "hello".into(),
+            },
+        )
+        .unwrap();
+    let deposit = Deposit::new(relay, label, recipient, &packet).unwrap();
+    let id = deposit.copy.id;
+    [
+        Body::Deposit {
+            copy: deposit.copy,
+            remaining_ms: 60_000,
+        },
+        Body::Pickup { after: None },
+        Body::Saved { id },
+    ]
+    .iter()
+    .map(|body| serde_json::to_string(body).unwrap())
+    .collect()
 }
 
 struct Session<'a> {
@@ -261,15 +352,27 @@ impl<'a> Session<'a> {
     }
 }
 
+/// Deposit one copy at the relay. `still_wanted` is asked once the connection and authentication
+/// are done and before the copy is written: a copy whose entry was cancelled (revoke, uninstall,
+/// block) while the connection was being made is dropped, not deposited (D-18 review).
 pub(crate) async fn deposit(
     wire: Transport<'_>,
     deposit: &Deposit,
     expires_at_ms: u64,
     lifetime_ms: u64,
+    still_wanted: &(dyn Fn() -> bool + Sync),
 ) -> Result<DepositResult> {
     timeout(EXCHANGE_TIMEOUT, async {
+        ensure!(
+            still_wanted(),
+            "the entry was cancelled before its mailbox exchange"
+        );
         let ephemeral = Identity::generate()?;
         let mut session = Session::connect(wire, deposit.relay, deposit.label, &ephemeral).await?;
+        ensure!(
+            still_wanted(),
+            "the entry was cancelled before its copy was deposited"
+        );
         let remaining_ms = expires_at_ms
             .saturating_sub(outbox::now_ms()?)
             .min(lifetime_ms);
@@ -290,6 +393,7 @@ pub(crate) async fn deposit(
             id == deposit.copy.id,
             "mailbox deposit result copy mismatch"
         );
+        session.wire.close().await;
         Ok(result)
     })
     .await
@@ -315,6 +419,7 @@ impl Page<'_> {
             matches!(reply, Body::Released { id: released } if released == id),
             "mailbox release mismatch"
         );
+        self.session.wire.close().await;
         Ok(())
     }
 }
@@ -334,15 +439,18 @@ pub(crate) async fn pickup<'a>(
         else {
             bail!("expected mailbox pickup page");
         };
-        if let Some(copy) = &copy {
+        if let Some(copy) = copy {
             copy.validate()?;
+            Ok(Some(Page {
+                session,
+                copy,
+                deposit_hops,
+                pickup_hops,
+            }))
+        } else {
+            session.wire.close().await;
+            Ok(None)
         }
-        Ok(copy.map(|copy| Page {
-            session,
-            copy,
-            deposit_hops,
-            pickup_hops,
-        }))
     })
     .await
     .context("mailbox pickup timed out")?
@@ -449,6 +557,7 @@ mod tests {
             MailboxConfig {
                 max_wait_ms: 60_000,
                 trusted_wall_clock: false,
+                idle_removal_ms: crate::DEFAULT_IDLE_REMOVAL_MS,
             },
         )
         .unwrap();
@@ -566,6 +675,104 @@ mod tests {
             state.pickup(other_label, None).unwrap().unwrap().0.id,
             other_copy.id
         );
+    }
+
+    /// E-22: a deposit and a pickup with the wrong key are not use of a mailbox; an empty pickup
+    /// with the mailbox's key is. Idle time carried from an earlier run shows whether a use was
+    /// recorded, since any recorded use clears it.
+    #[tokio::test]
+    async fn only_a_pickup_with_the_mailbox_key_counts_as_use() {
+        let directory =
+            Directory(std::env::temp_dir().join(format!("pw-protocol-{}", Uuid::new_v4())));
+        storage::private_directory(&directory.0).unwrap();
+        let relay = Identity::generate().unwrap();
+        let owner = Identity::generate().unwrap();
+        let wrong_key = Identity::generate().unwrap();
+        let sender = Identity::generate().unwrap();
+        let label = Uuid::new_v4();
+        let carried = 5 * 60 * 60 * 1000;
+        let mut store = Store::open(
+            &directory.0.join("relay.sock"),
+            relay.id(),
+            MailboxConfig {
+                max_wait_ms: 60_000,
+                trusted_wall_clock: false,
+                idle_removal_ms: crate::DEFAULT_IDLE_REMOVAL_MS,
+            },
+        )
+        .unwrap();
+        store.register(label, owner.public_key()).unwrap();
+        store.set_idle_carried_ms_for_test(owner.public_key(), carried);
+        let store = Arc::new(Mutex::new(store));
+        let served_store = store.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = MailboxRelay {
+            address: Some(listener.local_addr().unwrap()),
+            public_key: relay.public_key(),
+        };
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let bytes = wire::read_bytes(&mut stream).await.unwrap();
+                let _ = serve(
+                    Transport::Direct(stream),
+                    &relay,
+                    &served_store,
+                    bytes.strip_prefix(PREFIX).unwrap(),
+                )
+                .await;
+            }
+        });
+        let carried_now = || {
+            store
+                .lock()
+                .unwrap()
+                .idle_carried_ms_for_test(owner.public_key())
+        };
+
+        assert!(
+            pickup(connect_to(target).await, target, label, &wrong_key, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(carried_now(), carried);
+
+        let packet = sender
+            .seal(
+                owner.public_key(),
+                Payload::Text {
+                    text: "hello".into(),
+                },
+            )
+            .unwrap();
+        let copy = Deposit::new(target, label, owner.public_key(), &packet).unwrap();
+        let result = deposit(
+            connect_to(target).await,
+            &copy,
+            outbox::now_ms().unwrap() + 60_000,
+            60_000,
+            &|| true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, DepositResult::Stored);
+        assert_eq!(carried_now(), carried);
+
+        // An empty page: nothing after the deposited copy.
+        assert!(
+            pickup(
+                connect_to(target).await,
+                target,
+                label,
+                &owner,
+                Some(copy.copy.id)
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(carried_now(), 0);
+        server.await.unwrap();
     }
 
     #[test]

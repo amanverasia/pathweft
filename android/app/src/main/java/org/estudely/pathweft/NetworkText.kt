@@ -1,0 +1,87 @@
+package org.estudely.pathweft
+
+import android.content.res.Resources
+
+/** The texts of the Network screen, from `res/values/network.xml`. A JVM test checks that every entry has its text. */
+internal val NETWORK_STRINGS: Map<Msg, Int> = mapOf(
+    Msg.STATUS_OFF to R.string.network_status_off,
+    Msg.STARTING to R.string.network_starting,
+    Msg.STATUS_ON to R.string.network_status_on,
+    Msg.STATUS_ON_SINCE to R.string.network_status_on_since,
+    Msg.STATUS_NOBODY to R.string.network_status_nobody,
+    Msg.STATUS_LOOKING to R.string.network_status_looking,
+    Msg.SWITCH_DESCRIPTION to R.string.network_switch_description,
+    Msg.BLUETOOTH to R.string.network_bluetooth,
+    Msg.BLUETOOTH_OFF_TITLE to R.string.network_bluetooth_off_title,
+    Msg.BLUETOOTH_OFF_TEXT to R.string.network_bluetooth_off_text,
+    Msg.BLUETOOTH_TURN_ON to R.string.network_bluetooth_turn_on,
+    Msg.ALLOW to R.string.network_allow,
+    Msg.BLUETOOTH_NEEDS_PERMISSION to R.string.network_bluetooth_needs_permission,
+    Msg.BLUETOOTH_LINKS to R.string.network_bluetooth_links,
+    Msg.BLUETOOTH_LOOKING to R.string.network_bluetooth_looking,
+    Msg.BLUETOOTH_FOUND_ONLY to R.string.network_bluetooth_found_only,
+    Msg.BLUETOOTH_NO_SCAN to R.string.network_bluetooth_no_scan,
+    Msg.BLUETOOTH_IDLE to R.string.network_bluetooth_idle,
+    Msg.BLUETOOTH_START to R.string.network_bluetooth_start,
+    Msg.BLUETOOTH_TOO_OLD to R.string.network_bluetooth_too_old,
+    Msg.BLUETOOTH_MISSING to R.string.network_bluetooth_missing,
+    Msg.CONNECTION_OFF to R.string.network_connection_off,
+    Msg.WIFI to R.string.network_wifi,
+    Msg.WIFI_CONNECTED to R.string.network_wifi_connected,
+    Msg.WIFI_NOT_CONNECTED to R.string.network_wifi_not_connected,
+    Msg.FIXED_ROUTE to R.string.network_fixed_route,
+    Msg.OTHER_TITLE to R.string.network_other_title,
+    Msg.OTHER_TEXT to R.string.network_other_text,
+    Msg.PATH_DIRECT to R.string.network_path_direct,
+    Msg.PATH_HOPS_ONE_DEVICE to R.string.network_path_hops_one_device,
+    Msg.PATH_HOPS_OTHER_DEVICES to R.string.network_path_hops_other_devices,
+    Msg.PATH_THROUGH_OTHERS to R.string.network_path_through_others,
+    Msg.PATH_IN_REACH to R.string.network_path_in_reach,
+    Msg.NO_PATH_TITLE to R.string.network_no_path_title,
+    Msg.LAST_REACHED to R.string.network_last_reached,
+    Msg.NOT_REACHED_YET to R.string.network_not_reached_yet,
+    Msg.YESTERDAY to R.string.network_yesterday,
+    Msg.LOOKING to R.string.network_looking,
+    Msg.WAITING_GO_OUT to R.string.network_waiting_go_out,
+    Msg.FINDING_OFF to R.string.network_finding_off,
+    Msg.SETTINGS to R.string.network_settings,
+    Msg.NOBODY_ADDED to R.string.network_nobody_added,
+    Msg.ADD_PERSON to R.string.network_add_person,
+    Msg.MY_CARD to R.string.network_my_card,
+    Msg.RELAY_TITLE to R.string.network_relay_title,
+    Msg.RELAY_OFF to R.string.network_relay_off,
+    Msg.RELAY_WAITING to R.string.network_relay_waiting,
+    Msg.LATELY_TITLE to R.string.network_lately_title,
+    Msg.LATELY_CONFIRMED to R.string.network_lately_confirmed,
+    Msg.LATELY_FOUND to R.string.network_lately_found,
+    Msg.LATELY_FOUND_HOPS to R.string.network_lately_found_hops,
+    Msg.LATELY_FOUND_DIRECT to R.string.network_lately_found_direct,
+    Msg.LATELY_LOST to R.string.network_lately_lost,
+    Msg.NEED_OLDER_IDENTITY to R.string.network_need_older_identity,
+    Msg.NEED_REVIEW to R.string.network_need_review,
+    Msg.NEED_ANSWER to R.string.network_need_answer,
+    Msg.NEED_LOCAL_NETWORK to R.string.network_need_local_network,
+    Msg.PERSON_IN_REACH to R.string.network_person_in_reach,
+    Msg.PERSON_AWAY to R.string.network_person_away,
+    Msg.WRITE_TO to R.string.network_write_to,
+    Msg.NAV_CHATS to R.string.network_nav_chats,
+    Msg.NAV_APPS to R.string.network_nav_apps,
+)
+
+internal val NETWORK_PLURALS: Map<Plural, Int> = mapOf(
+    Plural.PEOPLE_IN_REACH to R.plurals.network_people_in_reach,
+    Plural.MESSAGES_WAITING to R.plurals.network_messages_waiting,
+    Plural.RELAY_COUNT to R.plurals.network_relay_count,
+    Plural.RELAY_COUNT_UNKNOWN to R.plurals.network_relay_count_unknown,
+    Plural.LATELY_PASSED_ON to R.plurals.network_lately_passed_on,
+    Plural.NEED_RESTART to R.plurals.network_need_restart,
+    Plural.NEED_INVITATIONS to R.plurals.network_need_invitations,
+    Plural.NAV_CHATS_UNREAD to R.plurals.network_nav_chats_unread,
+    Plural.NAV_APPS_ASKING to R.plurals.network_nav_apps_asking,
+)
+
+internal class ResourceTexts(private val resources: Resources) : NetworkTexts {
+    override fun text(id: Msg, vararg args: Any): String = resources.getString(NETWORK_STRINGS.getValue(id), *args)
+    override fun plural(id: Plural, count: Int, vararg args: Any): String =
+        resources.getQuantityString(NETWORK_PLURALS.getValue(id), count, *args)
+}

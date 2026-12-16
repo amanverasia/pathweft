@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Run on the Linux USB host: opt-in Pixel/Linux BLE proof via the project's instrumentation test.
+"""Run the opt-in Android/Linux BLE proof on the Linux host with ADB access.
 
 Install the matching debug and androidTest APKs first. The phone must be unlocked
-and available exclusively for this test. USB manages tests; every data listener
+and available exclusively for this test. ADB manages tests; every data listener
 and route is loopback-only, and Bluetooth is the only cross-device data link.
 """
 import argparse
@@ -17,7 +17,9 @@ import subprocess
 import tempfile
 import time
 
-PACKAGE = "org.estudely.pathweft"
+PACKAGE = "com.pathweft.app.debug"
+ISOLATED_PACKAGE = "com.pathweft.app.approvaltest"
+TEST_CLASS = "org.estudely.pathweft.BleHardwareTest"
 
 
 def main():
@@ -26,7 +28,12 @@ def main():
     parser.add_argument("--ble-binary", type=Path, required=True)
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--serial", help="default: the single USB device (-d)")
+    parser.add_argument("--isolated", action="store_true",
+                        help="target debug APKs built with -PpathweftIsolatedApproval=true")
     args = parser.parse_args()
+    if args.isolated and not args.serial:
+        parser.error("--isolated requires an explicit --serial")
+    package = ISOLATED_PACKAGE if args.isolated else PACKAGE
     adb = ["adb", "-s", args.serial] if args.serial else ["adb", "-d"]
     report = {"test": "android-linux-ble", "passed": False, "utc": datetime.now(timezone.utc).isoformat(),
               "data_transport": "LE L2CAP; nodes and next hops loopback-only", "checks": [],
@@ -37,7 +44,7 @@ def main():
 
     def control(operation, payload=None):
         encoded = base64.b64encode(json.dumps(payload or {}).encode()).decode()
-        output = run([*adb, "shell", "content", "call", "--uri", f"content://{PACKAGE}.debug", "--method", operation, "--arg", encoded])
+        output = run([*adb, "shell", "content", "call", "--uri", f"content://{package}.debug", "--method", operation, "--arg", encoded])
         match = re.search(r"result=([A-Za-z0-9+/=]+)", output)
         if not match:
             raise RuntimeError(f"Missing control response: {output}")
@@ -82,7 +89,7 @@ def main():
                 link_port = available.getsockname()[1]
             config = root / "node.json"
             config.write_text(json.dumps({"name": "BLEOffice", "identity": str(key), "control_socket": str(root / "node.sock"),
-                "listen": "127.0.0.1:0", "relay": True, "contacts": [phone["public_key"]],
+                "listen": "127.0.0.1:0", "relay": True, "protected_links": False, "forward_secrecy": False, "contacts": [phone["public_key"]],
                 "routes": [{"destination": phone["id"], "via": f"127.0.0.1:{link_port}"}]}))
             node_log = root / "node.log"
             with node_log.open("w") as output:
@@ -93,9 +100,9 @@ def main():
             check("desktop_listener_loopback_only", status["listen"].startswith("127.0.0.1:"))
             with instrument_log.open("w") as output:
                 instrumentation = subprocess.Popen([*adb, "shell", "am", "instrument", "-w", "--user", "0",
-                    "-e", "class", f"{PACKAGE}.BleHardwareTest", "-e", "bleHardware", "true",
+                    "-e", "class", TEST_CLASS, "-e", "bleHardware", "true",
                     "-e", "peerKey", linux["public_key"], "-e", "peerId", linux["id"],
-                    f"{PACKAGE}.test/androidx.test.runner.AndroidJUnitRunner"], stdout=output, stderr=subprocess.STDOUT)
+                    f"{package}.test/androidx.test.runner.AndroidJUnitRunner"], stdout=output, stderr=subprocess.STDOUT)
             wait("phone advertising", lambda: control("status").get("bluetooth", {}).get("advertising"), 40)
             check("phone_listener_loopback_only", control("status")["listen"].startswith("127.0.0.1:"))
             adapter_log = root / "adapter.log"
@@ -133,7 +140,7 @@ def main():
             if instrumentation is not None and instrumentation.poll() is None:
                 # Cancelling the host adb process alone leaves instrumentation
                 # running on the phone. Stop only our target app first.
-                subprocess.run([*adb, "shell", "am", "force-stop", PACKAGE], capture_output=True, timeout=10)
+                subprocess.run([*adb, "shell", "am", "force-stop", package], capture_output=True, timeout=10)
                 instrumentation.terminate()
                 instrumentation.wait(timeout=5)
             try:

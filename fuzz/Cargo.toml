@@ -1,0 +1,80 @@
+[package]
+name = "pathweft-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+pathweft-core = { path = "../crates/pathweft-core" }
+pathweft-node = { path = "../crates/pathweft-node" }
+serde_json = "1"
+
+[[bin]]
+name = "network_frame"
+path = "fuzz_targets/network_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "payload"
+path = "fuzz_targets/payload.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ratchet_decrypt"
+path = "fuzz_targets/ratchet_decrypt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "link"
+path = "fuzz_targets/link.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "text_formats"
+path = "fuzz_targets/text_formats.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mailbox_session"
+path = "fuzz_targets/mailbox_session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mailbox_copy"
+path = "fuzz_targets/mailbox_copy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "routed_datagram"
+path = "fuzz_targets/routed_datagram.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "feed_request"
+path = "fuzz_targets/feed_request.rs"
+test = false
+doc = false
+bench = false

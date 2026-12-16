@@ -1,7 +1,8 @@
 //! CoreBluetooth peripheral role. Each accepted channel owns one configured
-//! loopback next-hop port; no process-global radio or computer name is changed.
+//! loopback next-hop port or raw-pipe `--adapter-socket` slot; no process-global
+//! radio or computer name is changed.
 use crate::{SERVICE_UUID, advertised_name, bridge};
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use dispatch2::DispatchQueue;
 use objc2::{
     AnyThread, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
@@ -17,14 +18,14 @@ use objc2_foundation::{
     NSObjectProtocol, NSOutputStream, NSRunLoop, NSStream, NSStreamDelegate, NSStreamEvent,
     NSString,
 };
-use std::{cell::RefCell, collections::BTreeMap, net::SocketAddr, sync::Arc};
+use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
 use tokio::{
     runtime::Handle,
     sync::{mpsc, oneshot},
 };
 
 struct Link {
-    local: SocketAddr,
+    slot_index: usize,
     input: Retained<NSInputStream>,
     output: Retained<NSOutputStream>,
     _channel: Retained<CBL2CAPChannel>,
@@ -36,8 +37,7 @@ struct State {
     manager: Retained<CBPeripheralManager>,
     delegate: Retained<Delegate>,
     runtime: Handle,
-    locals: Vec<SocketAddr>,
-    node: SocketAddr,
+    targets: bridge::ServeTargets,
     events: bridge::Events,
     links: BTreeMap<u64, Link>,
     next_id: u64,
@@ -65,10 +65,10 @@ impl State {
             }
         }
         drop(link.inbound);
-        self.event(
-            "channel_closed",
-            serde_json::json!({"id": id, "local":link.local, "reason":reason}),
-        );
+        let mut details = serde_json::json!({"id": id, "reason": reason});
+        self.targets
+            .attach_event_fields(link.slot_index, &mut details);
+        self.event("channel_closed", details);
     }
 
     fn flush(&mut self, id: u64) {
@@ -131,12 +131,9 @@ impl State {
             );
             return;
         };
-        let local = self
-            .locals
-            .iter()
-            .find(|port| !self.links.values().any(|link| link.local == **port))
-            .copied();
-        let Some(local) = local else {
+        let slot_index = (0..self.targets.len())
+            .find(|&idx| !self.links.values().any(|link| link.slot_index == idx));
+        let Some(slot_index) = slot_index else {
             input.close();
             output.close();
             self.event(
@@ -155,15 +152,15 @@ impl State {
             }
         }
         let sink = self.events.clone();
+        let targets = self.targets.clone();
         let link_events: bridge::Events = Arc::new(move |event, mut details| {
             details["channel_id"] = serde_json::json!(id);
-            details["local"] = serde_json::json!(local);
+            targets.attach_event_fields(slot_index, &mut details);
             sink(event, details);
         });
-        let inbound = bridge::spawn_callback_link(
+        let inbound = bridge::spawn_callback_target(
             &self.runtime,
-            local,
-            self.node,
+            self.targets.target_for(slot_index),
             link_events,
             move |bytes, done| {
                 DispatchQueue::main().exec_async(move || {
@@ -185,7 +182,7 @@ impl State {
         self.links.insert(
             id,
             Link {
-                local,
+                slot_index,
                 input,
                 output,
                 _channel: channel.retain(),
@@ -194,7 +191,10 @@ impl State {
                 write_complete: None,
             },
         );
-        self.event("channel_open", serde_json::json!({"id":id, "local":local}));
+        let mut open_details = serde_json::json!({"id": id});
+        self.targets
+            .attach_event_fields(slot_index, &mut open_details);
+        self.event("channel_open", open_details);
     }
 }
 
@@ -319,19 +319,8 @@ impl Delegate {
     }
 }
 
-pub fn serve(locals: Vec<SocketAddr>, node: SocketAddr, events: bridge::Events) -> Result<()> {
-    ensure!(
-        (1..=2).contains(&locals.len()),
-        "provide one or two --local ports"
-    );
-    ensure!(
-        locals.iter().all(|p| p.port() != 0 && p.ip().is_loopback()),
-        "local ports must be fixed loopback ports"
-    );
-    ensure!(
-        locals.len() == 1 || locals[0] != locals[1],
-        "local ports must be distinct"
-    );
+pub fn serve(targets: bridge::ServeTargets, events: bridge::Events) -> Result<()> {
+    targets.validate()?;
     let marker =
         MainThreadMarker::new().ok_or_else(|| anyhow::anyhow!("must run on main thread"))?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -350,8 +339,7 @@ pub fn serve(locals: Vec<SocketAddr>, node: SocketAddr, events: bridge::Events) 
             manager,
             delegate,
             runtime: runtime.handle().clone(),
-            locals,
-            node,
+            targets,
             events,
             links: BTreeMap::new(),
             next_id: 0,

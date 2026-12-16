@@ -1,7 +1,8 @@
 //! Contact cards (what a QR code carries) and out-of-band verification codes.
 //!
 //! A card lets one person give another their public key in person:
-//! `pathweft:contact/1/<64 hex key>/<4 hex checksum>[/<name>]`.
+//! `pathweft:contact/2/<128 hex public identity>/<4 hex checksum>[/<name>]`.
+//! The public identity is two keys (X25519 then Ed25519), 64 bytes; see docs/identity-v2-spec.md.
 //! The checksum only catches typing mistakes; it is not authentication.
 //! The name is an untrusted label chosen by the card's owner.
 //!
@@ -11,18 +12,20 @@
 //! substitutes keys must find a key whose half matches a specific victim's
 //! half (a preimage), rather than any two matching combined values (a much
 //! cheaper birthday search). Each half is 15 decimal digits (~50 bits) after
-//! 5200 SHA-256 rounds.
+//! 5200 SHA-256 rounds. Each half hashes the full 64-byte public identity, so the
+//! code verifies both keys at once.
 
 use crate::{Error, PublicKey};
 use sha2::{Digest, Sha256};
 use std::fmt;
 
-const PREFIX: &str = "pathweft:contact/1/";
+const PREFIX: &str = "pathweft:contact/2/";
+const OLD_PREFIX: &str = "pathweft:contact/1/";
 /// Longest accepted card text; checked before any parsing.
-pub const MAX_CARD_CHARS: usize = 128;
+pub const MAX_CARD_CHARS: usize = 224;
 const MAX_NAME_CHARS: usize = 32;
-const CARD_DOMAIN: &[u8] = b"pathweft/contact-card/v1\0";
-const CODE_DOMAIN: &[u8] = b"pathweft/verification-code/v1\0";
+const CARD_DOMAIN: &[u8] = b"pathweft/contact-card/v2\0";
+const CODE_DOMAIN: &[u8] = b"pathweft/verification-code/v2\0";
 const CODE_ROUNDS: usize = 5200;
 const HALF_CHUNKS: usize = 3; // 3 chunks x 5 digits = 15 digits per key
 
@@ -42,7 +45,7 @@ fn valid_name(name: &str) -> bool {
 fn checksum(key: &PublicKey, name: Option<&str>) -> String {
     let mut hash = Sha256::new();
     hash.update(CARD_DOMAIN);
-    hash.update(key.0);
+    hash.update(key.to_bytes());
     hash.update(name.unwrap_or("").as_bytes());
     hex::encode(&hash.finalize()[..2])
 }
@@ -63,9 +66,14 @@ impl ContactCard {
         if text.len() > MAX_CARD_CHARS {
             return Err(Error::InvalidCard("card is too long"));
         }
+        if text.starts_with(OLD_PREFIX) {
+            return Err(Error::InvalidCard(
+                "version 1 cards are no longer accepted; ask the person for a new card",
+            ));
+        }
         let rest = text
             .strip_prefix(PREFIX)
-            .ok_or(Error::InvalidCard("not a version 1 Pathweft contact card"))?;
+            .ok_or(Error::InvalidCard("not a version 2 Pathweft contact card"))?;
         let mut parts = rest.split('/');
         let key = parts.next().unwrap_or("");
         let sum = parts.next().ok_or(Error::InvalidCard("missing checksum"))?;
@@ -73,13 +81,13 @@ impl ContactCard {
         if parts.next().is_some() {
             return Err(Error::InvalidCard("too many fields"));
         }
-        if key.len() != 64
+        if key.len() != 128
             || !key
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         {
             return Err(Error::InvalidCard(
-                "key must be 64 lowercase hex characters",
+                "key must be 128 lowercase hex characters",
             ));
         }
         let key: PublicKey = key.parse()?;
@@ -115,17 +123,18 @@ impl fmt::Display for ContactCard {
     }
 }
 
-/// 15 digits derived from one key only.
+/// 15 digits derived from one public identity (both keys) only.
 fn half(key: &PublicKey) -> String {
+    let key = key.to_bytes();
     let mut digest: [u8; 32] = Sha256::new()
         .chain_update(CODE_DOMAIN)
-        .chain_update(key.0)
+        .chain_update(key)
         .finalize()
         .into();
     for _ in 1..CODE_ROUNDS {
         digest = Sha256::new()
             .chain_update(digest)
-            .chain_update(key.0)
+            .chain_update(key)
             .finalize()
             .into();
     }

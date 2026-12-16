@@ -83,6 +83,14 @@ print(json.dumps(result))
 '''
 
 
+# Test-harness knobs. Defaults reproduce the original behaviour; a driver may
+# change them (for example --light-polling in linux_ble_two_link_demo.py).
+SSH_OPTIONS = []    # extra ssh options placed before the target host
+START_POLL = .05    # seconds between status polls while a node starts
+SSH_LOG = []
+SEND_TIMEOUT_MS = 3000  # how long a send that should succeed waits for its receipt        # (time.monotonic(), ssh target) for every ssh process spawned
+
+
 def require(condition, message):
     if not condition:
         raise AssertionError(message)
@@ -112,6 +120,8 @@ class Node:
                 command += ["-i", self.spec["identity_file"], "-o", "IdentitiesOnly=yes"]
             if self.spec.get("known_hosts_file"):
                 command += ["-o", "UserKnownHostsFile=" + self.spec["known_hosts_file"]]
+            command += SSH_OPTIONS
+            SSH_LOG.append((time.monotonic(), self.ssh))
             command += [self.ssh, shlex.join(["python3", "-c", helper])]
         else:
             command = [sys.executable, "-c", helper]
@@ -145,7 +155,7 @@ class Node:
 
     def start(self, nodes, relay=None):
         config = {"name": self.name, "identity": "identity.key", "control_socket": "control.sock",
-                  "listen": self.address + ":0",
+                  "listen": self.address + ":0", "protected_links": False, "forward_secrecy": False,
                   "contacts": [node.identity["public_key"] for node in nodes if node != self]}
         if relay is not None:
             config["relay"] = relay
@@ -163,7 +173,7 @@ class Node:
                 require(self.status["listen"].rsplit(":", 1)[0] == self.address,
                         "node did not bind the requested interface")
                 return
-            time.sleep(.05)
+            time.sleep(START_POLL)
         raise RuntimeError(f"{self.name} failed to start: {self.call('log')['log']}")
 
     def inspect(self):
@@ -176,7 +186,7 @@ class Node:
     def send(self, destination, message, succeeds=True):
         result = self.cli("send", "--socket", self.root + "/control.sock", "--to",
                           destination.identity["id"], "--message", message,
-                          "--timeout-ms", "3000" if succeeds else "700", succeeds=succeeds)
+                          "--timeout-ms", str(SEND_TIMEOUT_MS) if succeeds else "700", succeeds=succeeds)
         if succeeds:
             require(result["status"] == "delivered" and result["recipient"] == destination.identity["id"],
                     "delivery receipt does not match the intended recipient")

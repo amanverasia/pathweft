@@ -1,11 +1,10 @@
-use pathweft_node::{
-    self as node, DEFAULT_WAIT_MS, DiscoveryLinkKind, MAX_WAIT_MS, MailboxRelay, Request, Response,
-    storage, wire,
-};
+use pathweft_node::{self as node, DiscoveryLinkKind, Request, Response, storage, wire};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use pathweft_core::{ContactCard, Identity, NodeId, Payload, PublicKey, verification_code};
+use pathweft_core::{
+    AppChannel, ContactCard, Identity, NodeId, Payload, PublicKey, verification_code,
+};
 use serde_json::{Value, json};
 use std::{
     net::SocketAddr,
@@ -13,8 +12,11 @@ use std::{
     time::Duration,
 };
 use tokio::net::UnixStream;
-use uuid::Uuid;
 
+mod apps;
+mod feed;
+mod groups;
+mod mailbox;
 mod qr;
 
 #[derive(Parser)]
@@ -35,15 +37,49 @@ enum Command {
         #[command(subcommand)]
         command: IdentityCommand,
     },
-    /// Share and check contact keys: QR contact cards and verification codes.
+    /// Share, check and block contact keys: QR contact cards, verification codes and blocking.
     Contact {
         #[command(subcommand)]
         command: ContactCommand,
     },
+    /// Announcement feeds on local files: create, follow, publish and read signed posts.
+    Feed {
+        #[command(subcommand)]
+        command: feed::FeedCommand,
+    },
+    /// Manage local group membership.
+    Group {
+        #[arg(long)]
+        socket: PathBuf,
+        #[command(subcommand)]
+        command: groups::GroupCommand,
+    },
     /// Run a node with explicitly configured contacts and routes.
+    ///
+    /// The config's `protected_links` (encrypted links) and `forward_secrecy` (experimental,
+    /// until an outside review) switches are on unless the config sets them to `false`.
     Node {
         #[arg(long)]
         config: PathBuf,
+        /// Enable the experimental restricted local app socket.
+        #[arg(long)]
+        app_access: bool,
+    },
+    /// Request access or use an approved desktop app pass.
+    App {
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(long)]
+        pass_file: PathBuf,
+        #[command(subcommand)]
+        command: apps::AppCommand,
+    },
+    /// Review and manage app requests through the owner socket.
+    Apps {
+        #[arg(long)]
+        socket: PathBuf,
+        #[command(subcommand)]
+        command: apps::OwnerCommand,
     },
     /// Send text and wait for an authenticated receipt from the recipient.
     Send {
@@ -51,8 +87,12 @@ enum Command {
         socket: PathBuf,
         #[arg(long)]
         to: NodeId,
+        /// The text, or `-` to read it from standard input (keeps it out of the process list).
         #[arg(long)]
         message: String,
+        /// Deliver to this encrypted app channel.
+        #[arg(long)]
+        channel: Option<AppChannel>,
         #[arg(long, default_value_t = 3000)]
         timeout_ms: u64,
     },
@@ -62,15 +102,21 @@ enum Command {
         socket: PathBuf,
         #[arg(long)]
         to: NodeId,
+        /// The text, or `-` to read it from standard input (keeps it out of the process list).
         #[arg(long)]
         message: String,
-        #[arg(long, default_value_t = 3600, value_parser = clap::value_parser!(u64).range(1..=86400))]
+        /// Deliver to this encrypted app channel.
+        #[arg(long)]
+        channel: Option<AppChannel>,
+        /// How long the message may wait, in seconds: 1 to 604800 (7 days). The default is 86400
+        /// (24 hours).
+        #[arg(long, default_value_t = 86400, value_parser = clap::value_parser!(u64).range(1..=604800))]
         ttl_seconds: u64,
     },
-    /// Set up or send to a prototype offline mailbox.
+    /// Set up or use an offline mailbox and single-use invites.
     Mailbox {
         #[command(subcommand)]
-        command: MailboxCommand,
+        command: mailbox::MailboxCommand,
     },
     /// Inspect delivery history, cancel unsent text, or forget terminal records.
     Outbox {
@@ -83,8 +129,22 @@ enum Command {
     Inbox {
         #[arg(long)]
         socket: PathBuf,
+        /// Operate on this app channel's messages.
+        #[arg(long)]
+        channel: Option<AppChannel>,
         #[command(subcommand)]
         command: InboxCommand,
+    },
+    /// Inspect forward-secrecy sessions and manage strict restart approval (counts and ids only;
+    /// never a secret).
+    ///
+    /// Forward secrecy is on by default (the config's `forward_secrecy` switch) and still
+    /// EXPERIMENTAL: it has had no outside review. Set `"forward_secrecy": false` to turn it off.
+    Sessions {
+        #[arg(long)]
+        socket: PathBuf,
+        #[command(subcommand)]
+        command: SessionsCommand,
     },
     /// Inspect a running node's public status/counters.
     Status {
@@ -104,39 +164,6 @@ enum Command {
         to: NodeId,
         #[arg(long)]
         via: SocketAddr,
-    },
-}
-
-#[derive(Subcommand)]
-enum MailboxCommand {
-    /// Generate a private deposit label to share with one contact.
-    NewLabel,
-    /// Allow a label on a node configured to store sealed copies.
-    Register {
-        #[arg(long)]
-        socket: PathBuf,
-        #[arg(long)]
-        label: Uuid,
-        #[arg(long)]
-        public_key: PublicKey,
-    },
-    /// Queue text for a contact's pinned pickup relay.
-    Queue {
-        #[arg(long)]
-        socket: PathBuf,
-        #[arg(long)]
-        to: NodeId,
-        #[arg(long)]
-        message: String,
-        #[arg(long)]
-        label: Uuid,
-        #[arg(long)]
-        relay_address: Option<SocketAddr>,
-        #[arg(long)]
-        relay_key: PublicKey,
-        #[arg(long, default_value_t = DEFAULT_WAIT_MS / 1000,
-            value_parser = clap::value_parser!(u64).range(1..=MAX_WAIT_MS / 1000))]
-        ttl_seconds: u64,
     },
 }
 
@@ -170,6 +197,43 @@ fn parse_link_kind(text: &str) -> Result<DiscoveryLinkKind, String> {
 }
 
 #[derive(Subcommand)]
+enum SessionsCommand {
+    /// List each contact's hello keys, sessions, strict flag and any pending restart request.
+    List,
+    /// Turn strict restart approval on or off for a pinned contact. Turning it off clears any
+    /// pending restart request for that contact.
+    Strict {
+        #[arg(long)]
+        contact: NodeId,
+        #[arg(long, conflicts_with = "off", required_unless_present = "off")]
+        on: bool,
+        #[arg(long)]
+        off: bool,
+    },
+    /// Approve a contact's pending restart request. `--received-ms` is the request's
+    /// `received_ms` from `sessions list`, so a newer request is never approved by mistake.
+    Approve {
+        #[arg(long)]
+        contact: NodeId,
+        #[arg(long)]
+        received_ms: u64,
+        /// Name the exact group for a group-only session.
+        #[arg(long)]
+        group: Option<NodeId>,
+    },
+    /// Reject a contact's pending restart request silently (no reset is sent).
+    Reject {
+        #[arg(long)]
+        contact: NodeId,
+        #[arg(long)]
+        received_ms: u64,
+        /// Name the exact group for a group-only session.
+        #[arg(long)]
+        group: Option<NodeId>,
+    },
+}
+
+#[derive(Subcommand)]
 enum OutboxCommand {
     List,
     Cancel {
@@ -188,11 +252,19 @@ enum InboxCommand {
     Read {
         #[arg(long)]
         message_id: String,
+        /// The sender's node ID; needed only when two senders used this message ID.
+        #[arg(long)]
+        source: Option<NodeId>,
     },
     Forget {
         #[arg(long)]
         message_id: String,
+        /// The sender's node ID; needed only when two senders used this message ID.
+        #[arg(long)]
+        source: Option<NodeId>,
     },
+    /// Delete every message of the app named by --channel (for an uninstalled app).
+    ForgetApp,
 }
 
 #[derive(Subcommand)]
@@ -214,7 +286,7 @@ enum ContactCommand {
     Add {
         #[arg(long)]
         socket: PathBuf,
-        /// Their contact card or 64-hex public key.
+        /// Their contact card or 128-hex public key.
         #[arg(long)]
         peer: String,
     },
@@ -222,10 +294,62 @@ enum ContactCommand {
     Code {
         #[arg(long)]
         identity: PathBuf,
-        /// Their contact card or 64-hex public key.
+        /// Their contact card or 128-hex public key.
         #[arg(long)]
         peer: String,
     },
+    /// Block a contact: drop their incoming messages with no receipt (survives restart).
+    Block {
+        #[arg(long)]
+        socket: PathBuf,
+        /// Their 64-hex node ID, 128-hex public key, or contact card.
+        #[arg(long)]
+        contact: String,
+    },
+    /// Remove a contact from the block list.
+    Unblock {
+        #[arg(long)]
+        socket: PathBuf,
+        /// Their 64-hex node ID, 128-hex public key, or contact card.
+        #[arg(long)]
+        contact: String,
+    },
+    /// List blocked contact node IDs.
+    Blocks {
+        #[arg(long)]
+        socket: PathBuf,
+    },
+}
+
+/// Most bytes read from standard input for a `-` value.
+const MAX_STDIN_VALUE_BYTES: u64 = 64 * 1024;
+
+/// A value given on the command line, or `-` to read it from `input` (standard input) instead, so
+/// message text and invite cards need not appear in the process list or shell history (CLI review
+/// C-1, S-16). One trailing newline is dropped.
+pub(crate) fn value_or_input(value: String, input: impl std::io::Read) -> Result<String> {
+    use std::io::Read as _;
+    if value != "-" {
+        return Ok(value);
+    }
+    let mut text = String::new();
+    input
+        .take(MAX_STDIN_VALUE_BYTES + 1)
+        .read_to_string(&mut text)
+        .context("read the value from standard input")?;
+    anyhow::ensure!(
+        text.len() as u64 <= MAX_STDIN_VALUE_BYTES,
+        "standard input exceeds {MAX_STDIN_VALUE_BYTES} bytes"
+    );
+    if let Some(stripped) = text.strip_suffix('\n') {
+        text.truncate(stripped.strip_suffix('\r').unwrap_or(stripped).len());
+    }
+    Ok(text)
+}
+
+/// `value_or_input` with the process's standard input.
+pub(crate) fn value_or_stdin(value: String) -> Result<String> {
+    value_or_input(value, std::io::stdin().lock())
 }
 
 fn peer_key(peer: &str) -> Result<PublicKey> {
@@ -233,6 +357,16 @@ fn peer_key(peer: &str) -> Result<PublicKey> {
         Ok(ContactCard::parse(peer)?.key)
     } else {
         Ok(peer.parse()?)
+    }
+}
+
+fn peer_id(peer: &str) -> Result<NodeId> {
+    if peer.starts_with("pathweft:") {
+        Ok(ContactCard::parse(peer)?.key.node_id())
+    } else if peer.len() == 128 {
+        Ok(peer.parse::<PublicKey>()?.node_id())
+    } else {
+        Ok(peer.parse::<NodeId>()?)
     }
 }
 
@@ -246,13 +380,24 @@ enum IdentityCommand {
         #[arg(long)]
         identity: PathBuf,
     },
+    /// Move an old single-key identity and every file bound to it into a new
+    /// `old-identity-<date>` folder inside the state directory. Nothing is deleted.
+    ArchiveOld {
+        #[arg(long)]
+        dir: PathBuf,
+    },
 }
 
 fn public_identity(identity: &Identity) -> Value {
     json!({"id":identity.id(), "public_key":identity.public_key()})
 }
 
-async fn exchange(socket: &Path, request: &Request, wait: Duration) -> Result<Value> {
+pub(crate) async fn exchange(
+    socket: &Path,
+    request: &impl serde::Serialize,
+    wait: Duration,
+) -> Result<Value> {
+    storage::check_node_socket(socket)?;
     let reply: Response = tokio::time::timeout(wait, async {
         let mut stream = UnixStream::connect(socket)
             .await
@@ -284,6 +429,11 @@ async fn main() -> Result<()> {
                     identity
                 }
                 IdentityCommand::Show { identity } => storage::load_identity(&identity)?,
+                IdentityCommand::ArchiveOld { dir } => {
+                    let archive = storage::archive_old_identity(&dir)?;
+                    println!("{}", json!({"archived_to": archive}));
+                    return Ok(());
+                }
             };
             println!("{}", public_identity(&identity));
         }
@@ -324,19 +474,56 @@ async fn main() -> Result<()> {
                     verification_code(&identity.public_key(), &peer_key(&peer)?)?
                 );
             }
+            ContactCommand::Block { socket, contact } => {
+                let request = Request::ContactBlock {
+                    contact: peer_id(&contact)?,
+                };
+                println!(
+                    "{}",
+                    exchange(&socket, &request, Duration::from_secs(5)).await?
+                );
+            }
+            ContactCommand::Unblock { socket, contact } => {
+                let request = Request::ContactUnblock {
+                    contact: peer_id(&contact)?,
+                };
+                println!(
+                    "{}",
+                    exchange(&socket, &request, Duration::from_secs(5)).await?
+                );
+            }
+            ContactCommand::Blocks { socket } => {
+                println!(
+                    "{}",
+                    exchange(&socket, &Request::ContactBlocks, Duration::from_secs(5)).await?
+                );
+            }
         },
-        Command::Node { config } => node::run(&config).await?,
+        Command::Feed { command } => feed::run(command).await?,
+        Command::Group { socket, command } => groups::run(&socket, command).await?,
+        Command::Node { config, app_access } => {
+            node::run_with_app_access(&config, app_access).await?
+        }
+        Command::App {
+            socket,
+            pass_file,
+            command,
+        } => apps::run(&socket, &pass_file, command).await?,
+        Command::Apps { socket, command } => apps::manage(&socket, command).await?,
         Command::Queue {
             socket,
             to,
             message,
+            channel,
             ttl_seconds,
         } => {
+            let message = value_or_stdin(message)?;
             let reply = exchange(
                 &socket,
                 &Request::Queue {
                     to,
                     message,
+                    channel,
                     ttl_ms: ttl_seconds * 1000,
                 },
                 Duration::from_secs(3),
@@ -345,37 +532,51 @@ async fn main() -> Result<()> {
             println!("{reply}");
         }
         Command::Mailbox { command } => {
-            let (socket, request) = match command {
-                MailboxCommand::NewLabel => {
-                    println!("{}", json!({"label": Uuid::new_v4()}));
-                    return Ok(());
-                }
-                MailboxCommand::Register {
-                    socket,
-                    label,
-                    public_key,
-                } => (socket, Request::RegisterMailbox { label, public_key }),
-                MailboxCommand::Queue {
-                    socket,
-                    to,
-                    message,
-                    label,
-                    relay_address,
-                    relay_key,
-                    ttl_seconds,
-                } => (
-                    socket,
-                    Request::QueueMailbox {
-                        to,
-                        message,
-                        label,
-                        relay: MailboxRelay {
-                            address: relay_address,
-                            public_key: relay_key,
-                        },
-                        ttl_ms: ttl_seconds * 1000,
-                    },
-                ),
+            mailbox::run(command).await?;
+        }
+        Command::Sessions { socket, command } => {
+            let request = match command {
+                SessionsCommand::List => Request::Sessions,
+                SessionsCommand::Strict { contact, on, .. } => Request::SetStrictRestart {
+                    contact,
+                    strict: on,
+                },
+                SessionsCommand::Approve {
+                    contact,
+                    received_ms,
+                    group: Some(group),
+                } => Request::GroupRestartDecision {
+                    group,
+                    peer: contact,
+                    received_ms,
+                    approve: true,
+                },
+                SessionsCommand::Approve {
+                    contact,
+                    received_ms,
+                    group: None,
+                } => Request::ApproveRestart {
+                    contact,
+                    received_ms,
+                },
+                SessionsCommand::Reject {
+                    contact,
+                    received_ms,
+                    group: Some(group),
+                } => Request::GroupRestartDecision {
+                    group,
+                    peer: contact,
+                    received_ms,
+                    approve: false,
+                },
+                SessionsCommand::Reject {
+                    contact,
+                    received_ms,
+                    group: None,
+                } => Request::RejectRestart {
+                    contact,
+                    received_ms,
+                },
             };
             println!(
                 "{}",
@@ -397,14 +598,25 @@ async fn main() -> Result<()> {
                 exchange(&socket, &request, Duration::from_secs(3)).await?
             );
         }
-        Command::Inbox { socket, command } => {
+        Command::Inbox {
+            socket,
+            channel,
+            command,
+        } => {
             let request = match command {
-                InboxCommand::List => Request::Inbox,
-                InboxCommand::Read { message_id } => Request::InboxRead {
+                InboxCommand::List => Request::Inbox { channel },
+                InboxCommand::Read { message_id, source } => Request::InboxRead {
                     message_id: message_id.parse().context("invalid message UUID")?,
+                    source,
+                    channel,
                 },
-                InboxCommand::Forget { message_id } => Request::InboxForget {
+                InboxCommand::Forget { message_id, source } => Request::InboxForget {
                     message_id: message_id.parse().context("invalid message UUID")?,
+                    source,
+                    channel,
+                },
+                InboxCommand::ForgetApp => Request::InboxForgetApp {
+                    channel: channel.context("forget-app needs --channel")?,
                 },
             };
             println!(
@@ -416,12 +628,11 @@ async fn main() -> Result<()> {
             socket,
             to,
             message,
+            channel,
             timeout_ms,
         } => {
-            Payload::Text {
-                text: message.clone(),
-            }
-            .validate()?;
+            let message = value_or_stdin(message)?;
+            Payload::text(message.clone(), channel.clone()).validate()?;
             anyhow::ensure!(
                 (100..=10_000).contains(&timeout_ms),
                 "timeout-ms must be 100..10000"
@@ -431,6 +642,7 @@ async fn main() -> Result<()> {
                 &Request::Send {
                     to,
                     message,
+                    channel,
                     timeout_ms,
                 },
                 Duration::from_millis(timeout_ms + 3000),
@@ -450,7 +662,14 @@ async fn main() -> Result<()> {
                     socket,
                     address,
                     kind,
-                } => (socket, Request::LinkUp { address, kind }),
+                } => (
+                    socket,
+                    Request::LinkUp {
+                        address,
+                        kind,
+                        expected_peer: None,
+                    },
+                ),
                 LinkCommand::Down { socket, address } => (socket, Request::LinkDown { address }),
             };
             println!(
@@ -461,9 +680,178 @@ async fn main() -> Result<()> {
         Command::Route { socket, to, via } => {
             println!(
                 "{}",
-                exchange(&socket, &Request::Route { to, via }, Duration::from_secs(3)).await?
+                exchange(
+                    &socket,
+                    &Request::Route {
+                        to,
+                        via,
+                        expected_peer: None
+                    },
+                    Duration::from_secs(3)
+                )
+                .await?
             );
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::{io::AsyncReadExt, net::UnixListener};
+
+    /// S-17 regression (CLI review C-2). A real node's control socket always sits in a private
+    /// (0700) folder it owns, because the node refuses to start otherwise. Before the fix the CLI
+    /// sent its request (message text, invite cards) to any socket at the given path, so a socket
+    /// another user planted in a shared folder received it (this test failed). Now it refuses.
+    /// S-16: `-` reads the value from standard input, without its final newline, and is capped.
+    #[test]
+    fn queue_waits_24_hours_by_default_and_accepts_up_to_7_days() {
+        let id = "ab".repeat(32);
+        let parse = |extra: &[&str]| {
+            let mut args = vec![
+                "pathweft",
+                "queue",
+                "--socket",
+                "s",
+                "--to",
+                &id,
+                "--message",
+                "m",
+            ];
+            args.extend_from_slice(extra);
+            Args::try_parse_from(args)
+        };
+        let ttl = |args: Args| match args.command {
+            Command::Queue { ttl_seconds, .. } => ttl_seconds,
+            _ => panic!("not a queue command"),
+        };
+        assert_eq!(ttl(parse(&[]).unwrap()), 86_400);
+        assert_eq!(ttl(parse(&["--ttl-seconds", "604800"]).unwrap()), 604_800);
+        assert_eq!(ttl(parse(&["--ttl-seconds", "1"]).unwrap()), 1);
+        assert!(parse(&["--ttl-seconds", "604801"]).is_err());
+        assert!(parse(&["--ttl-seconds", "0"]).is_err());
+    }
+
+    /// D-39: the owner sets the groups permission with its own command, and the app reads the
+    /// status with `app group-status`. Neither takes a group, a contact or a channel.
+    #[test]
+    fn the_groups_permission_and_the_app_group_status_parse() {
+        let id = "11111111-2222-4333-8444-555555555555";
+        let owner = |setting: &str| {
+            Args::try_parse_from([
+                "pathweft",
+                "apps",
+                "--socket",
+                "s",
+                "groups",
+                "--request-id",
+                id,
+                setting,
+            ])
+        };
+        let setting = |args: Args| match args.command {
+            Command::Apps {
+                command:
+                    apps::OwnerCommand::Groups {
+                        request_id,
+                        setting,
+                    },
+                ..
+            } => (
+                request_id.to_string(),
+                matches!(setting, apps::GroupsSetting::On),
+            ),
+            _ => panic!("not the groups command"),
+        };
+        assert_eq!(setting(owner("on").unwrap()), (id.to_owned(), true));
+        assert_eq!(setting(owner("off").unwrap()), (id.to_owned(), false));
+        assert!(owner("maybe").is_err());
+        assert!(
+            Args::try_parse_from(["pathweft", "apps", "--socket", "s", "groups", "on"]).is_err()
+        );
+        let status = Args::try_parse_from([
+            "pathweft",
+            "app",
+            "--socket",
+            "s",
+            "--pass-file",
+            "p",
+            "group-status",
+        ])
+        .unwrap();
+        assert!(matches!(
+            status.command,
+            Command::App {
+                command: apps::AppCommand::GroupStatus,
+                ..
+            }
+        ));
+        assert!(
+            Args::try_parse_from([
+                "pathweft",
+                "app",
+                "--socket",
+                "s",
+                "--pass-file",
+                "p",
+                "group-status",
+                "--group",
+                "x",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_dash_value_is_read_from_standard_input() {
+        let read = |value: &str, input: &str| value_or_input(value.into(), input.as_bytes());
+        assert_eq!(read("hello", "ignored").unwrap(), "hello");
+        assert_eq!(read("-", "secret card\n").unwrap(), "secret card");
+        assert_eq!(read("-", "line one\r\n").unwrap(), "line one");
+        assert_eq!(read("-", "two\nlines\n").unwrap(), "two\nlines");
+        assert_eq!(read("-", "").unwrap(), "");
+        let big = "x".repeat(MAX_STDIN_VALUE_BYTES as usize + 1);
+        assert!(read("-", &big).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_cli_refuses_a_socket_in_a_shared_folder() {
+        let dir = PathBuf::from(format!("/tmp/pw-cli-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let path = dir.join("node.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let planted = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut got = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_millis(500), stream.read_to_end(&mut got))
+                .await;
+            got
+        });
+        let secret = "pathweft:mailbox-invite/secret-would-leak";
+        let result = exchange(
+            &path,
+            &Request::MailboxRedeem {
+                card: secret.into(),
+                labels: vec![],
+                contact_labels: vec![],
+                identity: None,
+            },
+            Duration::from_millis(300),
+        )
+        .await;
+        let received = tokio::time::timeout(Duration::from_secs(2), planted)
+            .await
+            .map(|joined| joined.unwrap_or_default())
+            .unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(result.is_err());
+        assert!(
+            !String::from_utf8_lossy(&received).contains(secret),
+            "the invite card reached a socket in a world-writable folder"
+        );
+    }
 }

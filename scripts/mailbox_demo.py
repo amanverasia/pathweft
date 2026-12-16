@@ -79,7 +79,7 @@ def intercept(address, handler):
 class MailboxNetwork(Network):
     def __init__(self, binary):
         self.binary = binary
-        self.temp = tempfile.TemporaryDirectory(prefix="pw-")
+        self.temp = tempfile.TemporaryDirectory(prefix="pw-", dir="/tmp")
         self.root = Path(self.temp.name)
         self.processes, self.logs, self.identities = {}, {}, {}
         self.addresses = {node: f"127.0.0.1:{port}" for node, port in zip("ABC", free_ports(3))}
@@ -103,7 +103,7 @@ class MailboxNetwork(Network):
             self.logs[name].close()
         config = {
             "name": name, "identity": f"{name}.key", "control_socket": f"{name}.sock",
-            "listen": self.addresses[name], **settings,
+            "listen": self.addresses[name], "protected_links": False, "forward_secrecy": False, **settings,
         }
         path = self.root / f"{name}.json"
         path.write_text(json.dumps(config))
@@ -132,10 +132,10 @@ class MailboxNetwork(Network):
         process.kill()
         process.wait(timeout=3)
 
-    def relay_status(self, stored, retired):
+    def relay_status(self, stored, retired, timeout=5):
         return self.wait_for("B", lambda status: (
             status["mailbox"]["stored"] == stored and status["mailbox"]["retired"] == retired
-        ))
+        ), timeout)
 
     def outgoing(self, message_id):
         entries = self.request("A", {"command": "outbox"})["entries"]
@@ -222,7 +222,7 @@ def demonstrate(binary):
 class DiscoveredMailboxNetwork(MailboxNetwork):
     def __init__(self, binary):
         self.binary = binary
-        self.temp = tempfile.TemporaryDirectory(prefix="pw-")
+        self.temp = tempfile.TemporaryDirectory(prefix="pw-", dir="/tmp")
         self.root = Path(self.temp.name)
         self.processes, self.logs, self.identities = {}, {}, {}
         topology = "AXBYC"
@@ -284,7 +284,9 @@ def demonstrate_discovery(binary):
         net.start_relay()
         net.relay_status(stored=1, retired=0)
         net.start_discovered_recipient()
-        net.relay_status(stored=0, retired=1)
+        # C's first pickup can run before discovery finds the relay; the retries come 4 s and then 8 s later
+        # (pickup_delay), so allow 15 s (E-29).
+        net.relay_status(stored=0, retired=1, timeout=15)
         assert net.request("C", {"command": "inbox_read", "message_id": identifier})["text"] == message
         inbox = json.loads((net.root / "C.sock.inbox.json").read_text())
         assert len(inbox["messages"]) == 1
@@ -303,10 +305,70 @@ def demonstrate_discovery(binary):
         print("PASS: the mailbox host and both intermediate relays logged no endpoint IDs, keys or text.")
 
 
+def demonstrate_channels(binary):
+    chat = "org.example.chat"
+    notes = "org.example." + "n" * 52
+    chat_text = "private chat — café"
+    queued_text = "queued app notes"
+    offline_text = "\x01" * 512  # Largest text after JSON escaping.
+    with DiscoveredMailboxNetwork(binary) as net:
+        net.start_discovered_recipient()
+        send = ("--socket", net.root / "A.sock", "--to", net.identities["C"]["id"])
+        plain = net.cli("send", *send, "--message", "legacy text", "--timeout-ms", "8000")
+        delivered = net.cli(
+            "send", *send, "--message", chat_text, "--channel", chat, "--timeout-ms", "8000",
+        )
+        assert delivered["receipt_id"]
+        queued = net.cli("queue", *send, "--message", queued_text, "--channel", notes)
+        net.wait_for("A", lambda _: net.outgoing(queued["message_id"])["state"] == "delivered")
+        net.stop("C")
+
+        mail = net.cli(
+            "mailbox", "queue", *send, "--message", offline_text, "--channel", notes,
+            "--label", net.label, "--relay-key", net.relay["public_key"],
+        )
+        mail_id = mail["message_id"]
+        net.wait_for("A", lambda _: net.outgoing(mail_id)["mailbox"]["relay_result"] == "stored")
+        net.relay_status(stored=1, retired=0)
+        relay_storage = (net.root / "B.sock.mailbox.json").read_text()
+        net.start_discovered_recipient()
+        # C's first pickup can run before discovery finds the relay; the retries come 4 s and then 8 s later
+        # (pickup_delay), so allow 15 s (E-29).
+        net.relay_status(stored=0, retired=1, timeout=15)
+        net.wait_for("A", lambda _: net.outgoing(mail_id)["state"] == "delivered")
+        assert net.outgoing(mail_id)["receipt_id"]
+
+        inbox = ("inbox", "--socket", net.root / "C.sock")
+        chat_inbox = (*inbox, "--channel", chat)
+        notes_inbox = (*inbox, "--channel", notes)
+        for args, expected in (
+            (inbox, [plain["message_id"]]),
+            (chat_inbox, [delivered["message_id"]]),
+            (notes_inbox, [queued["message_id"], mail_id]),
+        ):
+            assert [entry["message_id"] for entry in net.cli(*args, "list")["entries"]] == expected
+        for args in (inbox, chat_inbox):
+            net.cli(*args, "read", "--message-id", mail_id, succeeds=False)
+            net.cli(*args, "forget", "--message-id", mail_id, succeeds=False)
+        assert net.cli(*chat_inbox, "read", "--message-id", delivered["message_id"])["text"] == chat_text
+        read = net.cli(*notes_inbox, "read", "--message-id", mail_id)
+        assert read["text"] == offline_text and read["channel"] == notes
+        net.cli(*notes_inbox, "forget", "--message-id", mail_id)
+        assert len(net.cli(*notes_inbox, "list")["entries"]) == 1
+
+        inbox_storage = (net.root / "C.sock.inbox.json").read_text()
+        relay_logs = "".join(net.log_text(name) for name in "XBY")
+        for value in (chat, notes, chat_text, queued_text):
+            assert value not in relay_storage + relay_logs + inbox_storage + net.log_text("C")
+        print("PASS: two app channels and legacy text stayed separate across delivery, storage and restart.")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, help="use an already built executable")
-    parser.add_argument("--discovered", action="store_true", help="test five nodes with discovered paths")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--discovered", action="store_true", help="test five nodes with discovered paths")
+    mode.add_argument("--channels", action="store_true", help="test app channels and offline pickup")
     args = parser.parse_args()
     if args.binary:
         binary = args.binary.resolve()
@@ -314,4 +376,9 @@ if __name__ == "__main__":
         subprocess.run(["cargo", "build", "--locked", "-p", "pathweft"],
                        cwd=ROOT, check=True, timeout=600)
         binary = ROOT / "target/debug/pathweft"
-    (demonstrate_discovery if args.discovered else demonstrate)(binary)
+    if args.channels:
+        demonstrate_channels(binary)
+    elif args.discovered:
+        demonstrate_discovery(binary)
+    else:
+        demonstrate(binary)

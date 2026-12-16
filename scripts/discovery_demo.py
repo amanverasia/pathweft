@@ -17,11 +17,11 @@ import demo
 ROOT = demo.ROOT
 
 
-def free_ports(count):
+def free_ports(count, host="127.0.0.1"):
     sockets = [socket.socket() for _ in range(count)]
     try:
         for s in sockets:
-            s.bind(("127.0.0.1", 0))
+            s.bind((host, 0))
         return [s.getsockname()[1] for s in sockets]
     finally:
         for s in sockets:
@@ -31,7 +31,7 @@ def free_ports(count):
 class DiscoveryNetwork(demo.Network):
     def __init__(self, binary):
         self.binary = binary
-        self.temp = tempfile.TemporaryDirectory(prefix="pw-")
+        self.temp = tempfile.TemporaryDirectory(prefix="pw-", dir="/tmp")
         self.root = Path(self.temp.name)
         self.processes, self.logs, self.identities, self.addresses = {}, {}, {}, {}
         try:
@@ -45,7 +45,7 @@ class DiscoveryNetwork(demo.Network):
             # allows, so the last neighbour is not left waiting for the 30 s hello.
             for name in "ABC":
                 config = {"name": name, "identity": f"{name}.key", "control_socket": f"{name}.sock",
-                          "listen": self.addresses[name],
+                          "listen": self.addresses[name], "protected_links": False, "forward_secrecy": False,
                           "contacts": [self.identities[n]["public_key"] for n in contacts[name]],
                           "links": [{"address": self.addresses[n], "kind": "lan"} for n in links[name]]}
                 path = self.root / f"{name}.json"

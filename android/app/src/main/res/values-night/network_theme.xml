@@ -1,0 +1,7 @@
+<resources>
+    <style name="PathweftNetworkTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/pw_ground</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:textColorPrimary">@color/pw_ink</item>
+    </style>
+</resources>

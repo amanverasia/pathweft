@@ -3,6 +3,7 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 plugins { id("com.android.application") }
 
 val pathweftAbis = providers.gradleProperty("pathweftAbis").orElse("arm64-v8a").get().split(",")
+val isolatedApproval = providers.gradleProperty("pathweftIsolatedApproval").orNull == "true"
 require(pathweftAbis.isNotEmpty() && pathweftAbis.all { it in setOf("arm64-v8a", "x86_64") }) {
     "pathweftAbis must contain arm64-v8a and/or x86_64"
 }
@@ -12,15 +13,29 @@ android {
     compileSdk = 37
     ndkVersion = "28.2.13676358"
     defaultConfig {
-        applicationId = "org.estudely.pathweft"
+        // The app's name for Android and Google Play, fixed for ever. The namespace above is only the folder of the code.
+        applicationId = "com.pathweft.app"
         minSdk = 26
         targetSdk = 37
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
         ndk { abiFilters += pathweftAbis }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        manifestPlaceholders["pathweftLabel"] = "Pathweft"
     }
     buildFeatures { buildConfig = true }
+    buildTypes {
+        getByName("debug") {
+            // Another app for Android, so that a test build and the version from Google Play can be on one phone.
+            applicationIdSuffix = if (isolatedApproval) ".approvaltest" else ".debug"
+            manifestPlaceholders["pathweftLabel"] = if (isolatedApproval) "Pathweft approval test" else "Pathweft test"
+        }
+        getByName("release") {
+            // The names of our native functions go into the bundle, not onto the phones. Google Play then shows a crash
+            // in the Rust code with the names of the functions.
+            ndk { debugSymbolLevel = "SYMBOL_TABLE" }
+        }
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -43,6 +58,15 @@ dependencies {
     // QR decoding for contact cards: pure Java, Apache-2.0, no Google Play Services, no runtime dependencies.
     implementation("com.google.zxing:core:3.5.4")
     testImplementation("junit:junit:4.13.2")
+    // The Android stubs of org.json throw in JVM tests; the real library (same API) parses the node JSON there.
+    testImplementation("org.json:json:20260814")
     androidTestImplementation("androidx.test:runner:1.7.0")
     androidTestImplementation("androidx.test.uiautomator:uiautomator:2.3.0")
+}
+
+// BackupRulesTest reads these source files directly, so a change to them must rerun the unit tests.
+tasks.withType<Test>().configureEach {
+    inputs.files("src/main/AndroidManifest.xml", "src/main/res/xml/data_extraction_rules.xml", "src/main/res/xml/backup_rules.xml",
+        "src/main/res/values/network.xml")
+        .withPropertyName("backupRulesSources")
 }

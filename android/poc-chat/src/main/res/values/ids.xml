@@ -1,0 +1,14 @@
+<resources>
+    <item name="chat_access_status" type="id" />
+    <item name="chat_request_access" type="id" />
+    <item name="chat_refresh" type="id" />
+    <item name="chat_open_pathweft" type="id" />
+    <item name="chat_notice" type="id" />
+    <item name="chat_contacts_list" type="id" />
+    <item name="chat_thread_heading" type="id" />
+    <item name="chat_nickname_button" type="id" />
+    <item name="chat_clear_button" type="id" />
+    <item name="chat_messages_list" type="id" />
+    <item name="chat_message_input" type="id" />
+    <item name="chat_send_button" type="id" />
+</resources>

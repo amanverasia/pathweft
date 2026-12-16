@@ -2,12 +2,13 @@ package org.estudely.pathweft
 
 import android.content.Context
 import android.app.Application
+import android.content.pm.PackageManager
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.util.ArrayDeque
-import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Future
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -17,8 +18,14 @@ object NodeController {
     private lateinit var app: Application
     private lateinit var directory: String
     private lateinit var bluetooth: BleTransport
-    private val worker = ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS,
-        ArrayBlockingQueue(16), ThreadPoolExecutor.AbortPolicy())
+    private val worker = ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, LinkedBlockingQueue())
+    private const val MAX_WAITING = 16
+
+    /** The worker for everything but the owner's stop: when [MAX_WAITING] requests wait, another one is refused. */
+    private fun worker(): ThreadPoolExecutor {
+        if (worker.queue.size >= MAX_WAITING) throw RejectedExecutionException("The worker is busy")
+        return worker
+    }
     private val polling = AtomicBoolean(false)
     /** Link reports must not wait behind sends, and must not run on Bluetooth threads. */
     private val linkWorker = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
@@ -26,10 +33,15 @@ object NodeController {
     private val liveLinks = LiveLinks { request ->
         try { linkWorker.execute { native("request", JSONObject().put("command", request.command)
             .put("address", request.address).also { json -> request.kind?.let { json.put("kind", it) } }) } }
-        catch (_: java.util.concurrent.RejectedExecutionException) { }
+        catch (_: RejectedExecutionException) { }
     }
     private var nativeFailure: String? = null
-    private val history = ArrayDeque<JSONObject>()
+    private val history = EventHistory()
+    private val chats by lazy {
+        ChatCenter(app, { native("personal_messages") }, { chatRequest(it) },
+            { native("request", JSONObject().put("command", "group_invitations")) })
+    }
+    internal val chatRevision get() = chats.revision
     @Volatile var running = false
         private set
     @Volatile var snapshot = JSONObject().put("running", false)
@@ -38,6 +50,17 @@ object NodeController {
         private set
     @Volatile var lastMessage = "Ready. Connect devices to the same local network."
         private set
+    /** The node's latest `sessions` rows (forward secrecy); DISABLED while it is off or the node is stopped. */
+    @Volatile var sessions: SessionsView = SessionsView.DISABLED
+        private set
+    /** What the restart screens already reported, and the notices still shown. Persisted. */
+    @Volatile var restartState = RestartUiState()
+        private set
+    @Volatile private var sessionsDirty = true
+    private var sessionsReadAt = 0L
+    /** True while the saved identity is an old single-key one that must be set aside before anything can start. */
+    @Volatile var oldIdentity = false
+        private set
 
     @Synchronized fun initialize(context: Context) {
         if (::app.isInitialized) return
@@ -45,9 +68,27 @@ object NodeController {
         directory = File(app.filesDir, "pathweft").absolutePath
         bluetooth = BleTransport(app, liveLinks)
         worker.submit {
-            val response = native("identity")
-            if (response.optBoolean("ok")) publicIdentity = response.getJSONObject("result")
+            val prefs = securePrefs()
+            // Until E-1 the app kept the ids of unconfirmed messages itself; the node's inbox row has the flag now.
+            prefs.edit().remove("unconfirmed_ids").apply()
+            restartState = RestartUiState.fromJson(prefs.getString("restart_ui", null))
+            loadIdentity()
         }
+    }
+
+    /**
+     * Re-reads the saved identity (creating a two-key one only when there is no file). An old single-key
+     * identity is reported by the bridge as an error: it is remembered here so the app can offer to set it aside.
+     */
+    private fun loadIdentity(): JSONObject {
+        val response = native("identity")
+        if (response.optBoolean("ok")) {
+            publicIdentity = response.getJSONObject("result")
+            oldIdentity = false
+        } else if (OldIdentity.isOldIdentityError(response.optString("error"))) {
+            publicIdentity = JSONObject()
+        }
+        return response
     }
 
     fun settings(): String = app.getSharedPreferences("node", 0).getString("settings",
@@ -55,31 +96,314 @@ object NodeController {
 
     private fun native(operation: String, payload: JSONObject = JSONObject()): JSONObject {
         nativeFailure?.let { return JSONObject().put("ok", false).put("error", it) }
-        return try { JSONObject(NativeBridge.call(directory, operation, payload.toString())) }
+        val response = try { JSONObject(NativeBridge.call(directory, operation, payload.toString())) }
         catch (_: LinkageError) {
             nativeFailure = "The native library could not be loaded. Install a corrected build."
             lastMessage = nativeFailure!!
             JSONObject().put("ok", false).put("error", nativeFailure)
         }
+        // Any operation that needs the identity reports an old one the same way.
+        if (!response.optBoolean("ok") && OldIdentity.isOldIdentityError(response.optString("error"))) oldIdentity = true
+        return response
     }
 
     private fun identitySnapshot() = JSONObject(publicIdentity.toString()).put("running", false)
 
+    private fun securePrefs() = app.getSharedPreferences("secure_sessions", 0)
+
+    private fun mailboxPrefs() = app.getSharedPreferences("mailbox_labels", 0)
+
+    private fun centralPrefs() = app.getSharedPreferences("central", 0)
+
+    private val wish by lazy { StartWish(readWanted(app), ::saveWanted) }
+
+    /** Whether the owner wants the network to run (E-54). Read where no node exists yet: the boot receiver and the service. */
+    fun networkWanted(context: Context): Boolean = readWanted(context).network
+
+    private fun readWanted(context: Context) = context.getSharedPreferences("starts_again", 0).let {
+        Wanted(it.getBoolean("network", false), it.getBoolean("bluetooth", false))
+    }
+
+    @android.annotation.SuppressLint("ApplySharedPref")
+    private fun saveWanted(wanted: Wanted): Boolean =
+        app.getSharedPreferences("starts_again", 0).edit().putBoolean("network", wanted.network)
+            .putBoolean("bluetooth", wanted.bluetooth).commit()
+            .also { if (!it) lastMessage = "Pathweft could not save whether it should start again by itself." }
+
+    /**
+     * The owner stops the network: nothing starts by itself any more, also not after a restart of the phone. This counts
+     * at once and not when the worker gets to it, because the process may end or the app may open again before that.
+     */
+    fun stopWanted() = wish.networkStopped()
+
+    /** E-40: whether this phone may scan and dial other devices. On by default; debug-only change. */
+    fun centralEnabled(): Boolean =
+        if (::app.isInitialized) centralPrefs().getBoolean("enabled", true) else true
+
+    private fun setCentralEnabled(enabled: Boolean) {
+        centralPrefs().edit().putBoolean("enabled", enabled).apply()
+    }
+
+    private fun appRemovalStore() = object : KeyValueStore {
+        private val prefs = app.getSharedPreferences("app_removals", 0)
+        override fun getString(key: String, default: String?): String? = prefs.getString(key, default)
+        @android.annotation.SuppressLint("ApplySharedPref")
+        override fun putString(key: String, value: String): Boolean = prefs.edit().putString(key, value).commit()
+        @android.annotation.SuppressLint("ApplySharedPref")
+        override fun putStrings(entries: Map<String, String>): Boolean =
+            prefs.edit().apply { entries.forEach { (k, v) -> putString(k, v) } }.commit()
+    }
+
+    // One object each: the lists are changed from several threads, and each object is its own lock.
+    private val removedApps by lazy { RemovedApps(appRemovalStore()) }
+
+    private val outboxCancels by lazy { PendingOutboxCancels(appRemovalStore()) }
+
+    /**
+     * Android reported `name` uninstalled (E-15, D-16, D-17): save it first, then delete its inbox messages, erase
+     * the text of its groups and cancel its waiting outbox entries when the node runs. Called from the broadcast
+     * receiver, possibly before any screen has started the app, and by the provider when a new installation of the
+     * app asks for access and Android never reported the removal of the old one. It fails if the name could not be
+     * saved, so that the caller keeps the record of the old installation.
+     */
+    fun noteAppRemoved(name: String) {
+        val saved = removedApps.add(name) and outboxCancels.add(name)
+        submit("apply_removed_apps")
+        check(saved) { "App removal storage failed. Restart Pathweft and try again." }
+    }
+
+    /**
+     * The owner revoked app `name` on the App access screen (D-16): save the name first, then cancel its waiting
+     * outbox entries when the node runs (it works while the network is stopped, so the node may hear of it
+     * later). Its inbox messages stay until they expire. Not for a grant edit that only removes a contact.
+     */
+    fun noteAppRevoked(name: String) {
+        outboxCancels.add(name)
+        submit("apply_removed_apps")
+    }
+
+    /**
+     * Deletes the inbox messages and the stored group text of every uninstalled app still pending, and cancels the
+     * waiting outbox entries of every revoked or uninstalled app still pending. Its groups stay, so the person can
+     * leave them in Pathweft (D-17). A name stays on its list until the node confirms every step.
+     */
+    private fun applyRemovedApps(): JSONObject {
+        val applied = JSONArray()
+        if (running) {
+            for (name in removedApps.pending()) {
+                val inbox = native("request", JSONObject().put("command", "inbox_forget_app").put("channel", name))
+                val groups = native("request", JSONObject().put("command", "group_forget_app").put("channel", name))
+                if (inbox.optBoolean("ok") && groups.optBoolean("ok") && removedApps.done(name)) {
+                    val texts = groups.getJSONObject("result")
+                    val unreadable = texts.getInt("unreadable")
+                    if (unreadable > 0) lastMessage =
+                        "Some saved groups cannot be read. They may still hold text of the uninstalled app $name."
+                    applied.put(inbox.getJSONObject("result")
+                        .put("erased", texts.getInt("erased")).put("unreadable", unreadable))
+                }
+            }
+            for (name in outboxCancels.pending()) {
+                val response = native("request", JSONObject().put("command", "outbox_cancel_app").put("channel", name))
+                if (response.optBoolean("ok")) outboxCancels.done(name)
+            }
+        }
+        return JSONObject().put("ok", true).put("result", JSONObject().put("applied", applied)
+            .put("pending", JSONArray(removedApps.pending()))
+            .put("outbox_pending", JSONArray(outboxCancels.pending())))
+    }
+
+    private fun settingsContacts(): List<String> {
+        val array = JSONObject(settings()).optJSONArray("contacts") ?: JSONArray()
+        return (0 until array.length()).mapNotNull {
+            array.optString(it, "").takeIf { key -> key.isNotEmpty() }
+        }
+    }
+
+    private fun activeMailboxRelay(): JSONObject? =
+        snapshot.optJSONObject("mailbox_client")
+            ?.takeIf { it.optBoolean("configured") }
+            ?.optJSONObject("relay")
+            ?: JSONObject(settings()).optJSONObject("mailbox_client")?.optJSONObject("relay")
+
+    /**
+     * Saved per-contact deposit labels by contact public key, as the node last reported them
+     * (refreshed after every operation that can change them, also while the network is stopped).
+     */
+    fun contactMailboxLabels(): Map<String, String> = labelsByKey ?: refreshLabelCache()
+
+    /** Same map, for the Contacts screen. */
+    fun mappedMailboxLabels(): Map<String, String> = contactMailboxLabels()
+
+    @Volatile private var labelsByKey: Map<String, String>? = null
+
+    /** The node's issued-label map by contact node ID (an empty map when it cannot be read). */
+    private fun nodeLabelMap(): Map<String, String> {
+        val res = native("mailbox_contact_labels")
+        return if (res.optBoolean("ok")) MailboxLabelStore.parseNodeMap(res.optJSONObject("result")) else emptyMap()
+    }
+
+    private fun keyToIdMap(): Map<String, String> =
+        resolveKeys(JSONArray(settingsContacts())).mapNotNull { entry -> entry.id?.let { entry.key to it } }.toMap()
+
+    private fun refreshLabelCache(): Map<String, String> {
+        val byKey = MailboxLabelStore.byKey(nodeLabelMap(), keyToIdMap())
+        labelsByKey = byKey
+        return byKey
+    }
+
+    /**
+     * Once per start: hand the contact-to-label map older builds kept in preferences to the node,
+     * then delete it. The node is the only keeper of that map from then on. Keeps the saved map
+     * when the node refuses it, so it can be tried again.
+     */
+    private fun handOverLegacyLabelMap() {
+        val raw = mailboxPrefs().getString("mapping", null)
+        val statusRes = native("request", JSONObject().put("command", "status"))
+        val client = if (statusRes.optBoolean("ok")) statusRes.getJSONObject("result").optJSONObject("mailbox_client") else null
+        val relayKey = client?.takeIf { it.optBoolean("configured") && it.optBoolean("redeemed") }
+            ?.optJSONObject("relay")?.optString("public_key", "")?.takeIf { it.isNotEmpty() }
+        when (val plan = MailboxLabelStore.handOver(raw, relayKey, keyToIdMap())) {
+            MailboxLabelStore.HandOver.None, MailboxLabelStore.HandOver.Wait -> {}
+            MailboxLabelStore.HandOver.Discard -> mailboxPrefs().edit().remove("mapping").commit()
+            is MailboxLabelStore.HandOver.Send -> {
+                val res = native("request", JSONObject().put("command", "mailbox_import_contact_labels")
+                    .put("labels", MailboxLabelStore.entriesJson(plan.byId)))
+                if (res.optBoolean("ok")) mailboxPrefs().edit().remove("mapping").commit()
+            }
+        }
+    }
+
+    private fun resolveKeys(keys: JSONArray): List<ContactChoices.Entry> {
+        val out = ArrayList<ContactChoices.Entry>(keys.length())
+        for (index in 0 until keys.length()) {
+            val key = keys.getString(index)
+            val parsed = native("contact_parse", JSONObject().put("peer", key))
+            out.add(
+                if (parsed.optBoolean("ok")) ContactChoices.Entry(key, parsed.getJSONObject("result").getString("id"), null)
+                else ContactChoices.Entry(key, null, parsed.optString("error", "Contact cannot be used")),
+            )
+        }
+        return out
+    }
+
+    private fun blockedNodeIds(): Set<String> {
+        val res = native("contact_blocks")
+        return if (res.optBoolean("ok")) ContactBlocks.parseBlockedIds(res) else emptySet()
+    }
+
+    /** Node IDs of the pinned contacts that are not blocked (the ones that may hold a deposit label). */
+    private fun activeMailboxContacts(): List<String> {
+        val blockedIds = blockedNodeIds()
+        return resolveKeys(JSONArray(settingsContacts())).mapNotNull { it.id }.filter { it !in blockedIds }
+    }
+
+    private fun jsonArrayStrings(array: JSONArray?): List<String> =
+        (0 until (array?.length() ?: 0)).mapNotNull { index ->
+            if (array == null || array.isNull(index)) null
+            else array.optString(index, "").takeIf { it.isNotEmpty() }
+        }
+
+    private fun syncMailboxLabelsIfActive(requireRedeemed: Boolean = false): JSONObject {
+        val statusRes = native("request", JSONObject().put("command", "status"))
+        if (!statusRes.optBoolean("ok")) return statusRes
+        val client = statusRes.getJSONObject("result").optJSONObject("mailbox_client")
+        if (client == null || !client.optBoolean("configured") || !client.optBoolean("redeemed")) {
+            return if (requireRedeemed) {
+                JSONObject().put("ok", false).put("error", "Redeem a mailbox invite first")
+            } else {
+                JSONObject().put("ok", true).put("result", JSONObject().put("skipped", true))
+            }
+        }
+        if (client.optJSONObject("relay")?.optString("public_key", "").isNullOrEmpty()) {
+            return JSONObject().put("ok", false).put("error", "Missing relay key")
+        }
+        val listRes = native("request", JSONObject().put("command", "mailbox_list_labels"))
+        if (!listRes.optBoolean("ok")) return listRes
+        val listResult = listRes.getJSONObject("result")
+        val relayLabels = jsonArrayStrings(listResult.optJSONArray("labels"))
+        val maxLabels = listResult.optInt("max_labels", MailboxLabels.DEFAULT_MAX_LABELS)
+        val contacts = activeMailboxContacts()
+        // The node keeps who holds which label (contact node ID to label), so a sync starts from it.
+        val existing = nodeLabelMap()
+        val plan = MailboxLabels.planSync(contacts, existing, relayLabels.toSet(), maxLabels)
+        var removedCount = 0
+        var addedCount = 0
+        var firstError: String? = null
+
+        // A removal is also forgotten by the node (map and pending list); an add is recorded by it.
+        for (label in plan.toRemove) {
+            val res = native("request", JSONObject().put("command", "mailbox_remove_label").put("label", label))
+            if (res.optBoolean("ok")) removedCount++
+            else if (firstError == null) firstError = res.optString("error", "Could not remove mailbox label")
+        }
+        for ((contact, label) in plan.toAdd) {
+            val res = native("request", JSONObject().put("command", "mailbox_add_label")
+                .put("label", label).put("contact", contact))
+            if (res.optBoolean("ok")) addedCount++
+            else if (firstError == null) firstError = res.optString("error", "Could not add mailbox label")
+        }
+        val labelsNow = jsonArrayStrings(native("request", JSONObject().put("command", "mailbox_list_labels"))
+            .optJSONObject("result")?.optJSONArray("labels"))
+        val persisted = nodeLabelMap()
+        if (firstError != null) return JSONObject().put("ok", false).put("error", firstError)
+        return JSONObject().put("ok", true).put("result", JSONObject()
+            .put("added", addedCount)
+            .put("removed", removedCount)
+            .put("over_cap", JSONArray(plan.overCap))
+            .put("labels", JSONArray(labelsNow.sorted()))
+            .put("contact_labels", JSONObject(persisted)))
+    }
+
     private fun collectEvents(): JSONArray {
         val response = native("events")
         if (response.optBoolean("ok")) {
-            val events = response.getJSONObject("result").getJSONArray("events")
-            synchronized(history) {
-                for (i in 0 until events.length()) {
-                    if (history.size == 64) history.removeFirst()
-                    history.addLast(events.getJSONObject(i))
-                }
+            val events = response.getJSONObject("result").optJSONArray("events")
+            synchronized(history) { history.addAll(events) }
+            for (index in 0 until (events?.length() ?: 0)) {
+                val event = events?.optJSONObject(index) ?: continue
+                if (SecureSessions.triggersRefresh(event)) sessionsDirty = true
+            }
+            // Notification work is best-effort. Never turn a successful network call into an error.
+            if (running && events != null && events.length() > 0) {
+                runCatching { chats.onEvents(publicIdentity.getString("id"), events) }
             }
         }
         return events()
     }
 
-    fun events(): JSONArray = synchronized(history) { JSONArray(history.map { JSONObject(it.toString()) }) }
+    private fun saveRestartState(state: RestartUiState) {
+        if (state == restartState) return
+        restartState = state
+        securePrefs().edit().putString("restart_ui", state.toJson().toString()).apply()
+    }
+
+    /**
+     * Reads the `sessions` rows when forward secrecy is on: after a relevant event, when asked ([force]) and at
+     * most every 30 s otherwise. The request takes each contact's lock and reads its file, so it is never part
+     * of the 500 ms status poll.
+     */
+    private fun refreshSessions(force: Boolean = false): JSONObject? {
+        val enabled = running && snapshot.optJSONObject("sessions")?.optBoolean("enabled") == true
+        if (!enabled) { sessions = SessionsView.DISABLED; return null }
+        val now = System.currentTimeMillis()
+        if (!force && !sessionsDirty && now - sessionsReadAt in 0 until SESSIONS_INTERVAL_MS) return null
+        val response = native("request", JSONObject().put("command", "sessions"))
+        if (response.optBoolean("ok")) {
+            val view = SecureSessions.parse(response.optJSONObject("result"))
+            sessions = view
+            sessionsDirty = false
+            sessionsReadAt = now
+            saveRestartState(restartState.reconcile(view, now))
+        }
+        return response
+    }
+
+    fun events(): JSONArray = synchronized(history) { history.all() }
+
+    fun receivedTexts(): JSONArray = synchronized(history) { history.receivedTexts() }
+
+    fun formattedReceivedTexts(limit: Int = EventHistory.DEFAULT_DISPLAY_LIMIT): String =
+        synchronized(history) { history.formatReceived(limit) }
 
     private fun refresh() {
         snapshot = if (running) {
@@ -87,30 +411,316 @@ object NodeController {
             if (response.optBoolean("ok")) response.getJSONObject("result").put("running", true)
             else identitySnapshot().put("error", response.optString("error"))
         } else identitySnapshot()
-        snapshot.put("bluetooth", bluetooth.status())
+        // A Bluetooth status problem must never break the node's refresh (and must never make a
+        // successful start look failed to PathweftService).
+        snapshot.put("bluetooth", try {
+            // "wanted": the owner started it, and it may be waiting for the phone's Bluetooth.
+            bluetooth.status().put("wanted", bluetooth.wanted())
+        } catch (failure: Exception) {
+            JSONObject().put("listening", false).put("advertising", false)
+                .put("error", failure.message ?: "Bluetooth status failed")
+        })
         collectEvents()
+        refreshSessions()
     }
 
     fun poll() {
         if (worker.activeCount != 0 || worker.queue.isNotEmpty() || !polling.compareAndSet(false, true)) return
         try {
-            worker.submit { try { refresh() } finally { polling.set(false) } }
-        } catch (_: java.util.concurrent.RejectedExecutionException) { polling.set(false) }
+            worker().submit { try { refresh() } finally { polling.set(false) } }
+        } catch (_: RejectedExecutionException) { polling.set(false) }
     }
 
     private fun updateSettings(settings: JSONObject) {
         app.getSharedPreferences("node", 0).edit().putString("settings", settings.toString()).apply()
     }
 
-    fun submit(operation: String, payload: JSONObject = JSONObject(), completion: ((JSONObject) -> Unit)? = null): Future<JSONObject> = worker.submit<JSONObject> {
+    /** Runs on the worker, which takes one request at a time: see [AppGroups.answer] for when the grant is checked. */
+    internal fun submitForApp(caller: AppCaller, request: JSONObject): Future<JSONObject> = worker().submit<JSONObject> {
+        val cleared = !running || listOf(removedApps, outboxCancels).all { list ->
+            list.clearedFor(caller.packageName) { applyRemovedApps() }
+        }
+        if (!cleared) return@submit JSONObject().put("ok", false)
+            .put("error", "Pathweft is still clearing what this app left earlier. Try again.")
+        AppGroups.answer(request, { AppAccess.grant(app, caller) }) { contacts, groups ->
+            native("app_request", JSONObject().put("channel", caller.packageName)
+                .put("contacts", JSONArray(contacts)).put("request", request).put("groups", groups))
+        }
+    }
+
+    private fun chatRequest(request: JSONObject, contacts: JSONArray = JSONArray()) =
+        native("app_request", JSONObject().put("channel", AppAccessProtocol.CHAT_CHANNEL)
+            .put("contacts", contacts).put("groups", true).put("request", request))
+
+    internal fun loadInbox(done: (ChatInbox.Snapshot?) -> Unit) {
+        try {
+            worker().execute {
+                val snapshot = runCatching {
+                    check(running)
+                    chats.snapshot(publicIdentity.getString("id"))
+                }.getOrNull()
+                done(snapshot)
+            }
+        } catch (_: RejectedExecutionException) { done(null) }
+    }
+
+    /**
+     * The node's answer about the network, every page of it, for the Network screen (D-56). With `watching` the node
+     * looks for the people who have no path, so only a screen that is in front may ask. Null when there is none: the
+     * network is stopped, the node answered with an error, or the worker is busy.
+     */
+    internal fun loadNetwork(done: (JSONObject?) -> Unit) {
+        try {
+            worker().execute {
+                val answer = try {
+                    if (!running) null
+                    else allPages("network", JSONObject().put("watching", true), "people").takeIf { it.optBoolean("ok") }?.getJSONObject("result")
+                } catch (_: Exception) { null }
+                done(answer)
+            }
+        } catch (_: RejectedExecutionException) { done(null) }
+    }
+
+    internal fun markRead(key: ChatKey, ids: Set<String>): Boolean {
+        val owner = publicIdentity.optString("id")
+        return try {
+            worker().execute {
+                if (owner == publicIdentity.optString("id")) chats.mark(owner, key, ids)
+            }
+            true
+        } catch (_: RejectedExecutionException) { false }
+    }
+
+    internal fun readChat(key: ChatKey, start: Int, done: (JSONObject) -> Unit) {
+        try {
+            worker().execute {
+                val reply = try {
+                    check(running) { "Start the network first" }
+                    val page = JSONObject().put("start", start)
+                    if (key.group) chatRequest(page.put("command", "group_messages").put("group", key.id))
+                    else native("personal_messages", page.put("contact", key.id))
+                } catch (error: Exception) {
+                    JSONObject().put("ok", false).put("error", error.message ?: "Conversation unavailable")
+                }
+                done(reply)
+            }
+        } catch (_: RejectedExecutionException) {
+            done(JSONObject().put("ok", false).put("error", "Network busy. Trying again…"))
+        }
+    }
+
+    /** The built-in chat is part of this installation. It cannot choose a channel or claim
+     * the owner's other groups. The only contact it needs is the pin selected for an invite. */
+    internal fun submitChat(request: JSONObject, completion: (JSONObject) -> Unit): Future<JSONObject> =
+        worker().submit<JSONObject> {
+            val response = try {
+                check(running) { "Start the network first" }
+                val contacts = JSONArray()
+                when (request.getString("command")) {
+                    "group_add" -> {
+                        val selected = request.getString("contact")
+                        check(resolveKeys(JSONArray(settingsContacts())).any { it.id == selected }) {
+                            "This contact is no longer pinned."
+                        }
+                        contacts.put(selected)
+                    }
+                    "group_create", "group_send", "group_retract", "group_messages" -> Unit
+                    else -> error("Unknown chat operation")
+                }
+                chatRequest(request, contacts)
+            } catch (error: Exception) {
+                JSONObject().put("ok", false).put("error", error.message ?: "Group chat unavailable")
+            }
+            completion(response)
+            response
+        }
+
+    /**
+     * The contacts an approved app may use, without the ones the owner blocked. The block list is
+     * read from the node (or its files while stopped); if it cannot be read the answer is an
+     * error, never a list that still holds a blocked contact.
+     */
+    internal fun contactsForApp(caller: AppCaller): Future<JSONObject> = worker().submit<JSONObject> {
+        val grant = AppAccess.grant(app, caller) ?: return@submit AppAccessProtocol.contactsResponse(null)
+        val blocks = native("contact_blocks")
+        if (!blocks.optBoolean("ok")) {
+            return@submit JSONObject().put("ok", false).put("error", "Pathweft could not read the contact list")
+        }
+        AppAccessProtocol.contactsResponse(grant, ContactBlocks.parseBlockedIds(blocks))
+    }
+
+    private const val SESSIONS_INTERVAL_MS = 30_000L
+    /** Most pages one screen load reads of a paged owner answer; every page already fits the control frame. */
+    private const val MAX_PAGES = 64
+
+    /**
+     * Every row of a paged owner answer. The fields of the first page are kept, `field` holds the rows of all
+     * pages, and `next_start` is null. A failed page gives that failure. Stops after [MAX_PAGES] pages, or when a
+     * page does not move the start on, so a faulty answer cannot loop.
+     */
+    private fun allPages(command: String, extra: JSONObject, field: String): JSONObject {
+        var merged: JSONObject? = null
+        val rows = JSONArray()
+        var start = 0
+        var truncated = false
+        for (page in 0 until MAX_PAGES) {
+            val response = native("request", JSONObject(extra.toString()).put("command", command).put("start", start))
+            if (!response.optBoolean("ok")) return response
+            val result = response.getJSONObject("result")
+            if (merged == null) merged = result
+            val got = result.optJSONArray(field) ?: JSONArray()
+            for (index in 0 until got.length()) rows.put(got.get(index))
+            if (result.isNull("next_start")) break
+            val next = result.optInt("next_start", -1)
+            // A page that does not move the start on is a faulty answer: say rows are missing, never loop.
+            if (next <= start || page == MAX_PAGES - 1) { truncated = true; break }
+            start = next
+        }
+        val out = requireNotNull(merged)
+        out.put(field, rows).put("next_start", JSONObject.NULL).put("more_not_shown", truncated)
+        return JSONObject().put("ok", true).put("result", out)
+    }
+
+    /**
+     * Everything the Groups screen needs, in one worker task (a screen of calls could overflow the worker's queue):
+     * the node's group list (rows carry the signed name, pending key-change count and missing count), the group
+     * places and invitation counts including the refused-offer count, and the invitations with their add event ID,
+     * inviter's node ID and code.
+     */
+    private fun groupsOverview(): JSONObject {
+        val list = allPages("group_list", JSONObject(), "groups")
+        if (!list.optBoolean("ok")) return list
+        val listed = list.getJSONObject("result")
+        val groups = listed.getJSONArray("groups")
+        val status = native("request", JSONObject().put("command", "status"))
+        val statusResult = status.optJSONObject("result")
+        val network = statusResult?.optJSONObject("group_network")
+        val invitations = JSONArray()
+        val inviteReply = native("request", JSONObject().put("command", "group_invitations"))
+        val invited = if (inviteReply.optBoolean("ok")) inviteReply.getJSONObject("result").optJSONArray("invitations") else null
+        for (index in 0 until (invited?.length() ?: 0)) {
+            val row = invited!!.getJSONObject(index)
+            // The row names the inviter by public key; the node ID and the verification code come from the bridge.
+            val parsed = native("contact_parse", JSONObject().put("peer", row.optString("peer")))
+            if (parsed.optBoolean("ok")) {
+                val who = parsed.getJSONObject("result")
+                row.put("inviter_id", who.optString("id")).put("inviter_code", who.optString("code"))
+            }
+            invitations.put(row)
+        }
+        val result = JSONObject().put("groups", groups).put("invitations", invitations)
+            .put("more_not_shown", listed.optBoolean("more_not_shown"))
+            .put("capacity", network?.optJSONObject("capacity") ?: JSONObject.NULL)
+            .put("groups_checked", network?.optInt("groups_checked") ?: JSONObject.NULL)
+        statusResult?.optJSONObject("group_invitations")?.let { counts ->
+            if (counts.has("refused")) result.put("refused", counts.optInt("refused"))
+        }
+        if (!inviteReply.optBoolean("ok")) result.put("invitations_error", inviteReply.optString("error"))
+        return JSONObject().put("ok", true).put("result", result)
+    }
+
+    /** One group for its detail screen: every page of `group show` and of `group keys`, in one worker task. */
+    private fun groupDetail(group: String): JSONObject {
+        val show = allPages("group_show", JSONObject().put("group", group), "reports")
+        if (!show.optBoolean("ok")) return show
+        val keys = allPages("group_keys", JSONObject().put("group", group), "keys")
+        val result = JSONObject().put("show", show.getJSONObject("result"))
+            .put("more_not_shown", show.getJSONObject("result").optBoolean("more_not_shown") ||
+                (keys.optBoolean("ok") && keys.getJSONObject("result").optBoolean("more_not_shown")))
+            .put("keys", if (keys.optBoolean("ok")) keys.getJSONObject("result").getJSONArray("keys") else JSONArray())
+        if (!keys.optBoolean("ok")) result.put("keys_error", keys.optString("error"))
+        return JSONObject().put("ok", true).put("result", result)
+    }
+
+    /** Operations after which the cached contact-to-label map is read from the node again. */
+    private val LABEL_OPERATIONS = setOf("start", "stop", "configure", "add_contact", "contact_block",
+        "contact_unblock", "mailbox_redeem", "mailbox_add_label", "mailbox_remove_label", "mailbox_leave",
+        "mailbox_sync_labels", "archive_old_identity")
+
+    fun submit(operation: String, payload: JSONObject = JSONObject(), completion: ((JSONObject) -> Unit)? = null): Future<JSONObject> {
+        if (operation == "ble_stop") wish.bluetoothStopped() // At once, as in [stopWanted].
+        return submitWith(operation, payload, null, completion)
+    }
+
+    /**
+     * Changes one switch ([NodeSwitches.KEYS]) on the **latest** saved settings, then validates and saves like
+     * `configure`. The merge runs on the worker, after every earlier request, so two quick toggles cannot
+     * overwrite each other with stale copies of the settings.
+     */
+    fun setSwitch(key: String, value: Boolean, completion: ((JSONObject) -> Unit)? = null): Future<JSONObject> {
+        require(key in NodeSwitches.KEYS) { "not a switch: $key" }
+        return submitWith("configure", JSONObject(), { latest -> NodeSwitches.withSwitch(latest, key, value) }, completion)
+    }
+
+    /** The Bluetooth start that fits the running node. Only protected links may dial other phones (E-40, D-49). */
+    private fun bleStart(central: Boolean) = BleStart(
+        if (snapshot.optBoolean("protected_links", false))
+            BleLinkMode.Protected(File(directory, "adapter.sock").absolutePath)
+        else BleLinkMode.Legacy(snapshot.getString("listen").substringAfterLast(':').toInt()), central)
+
+    /** The network started again, with other settings or by itself. Bluetooth goes on as the owner left it. */
+    private fun listenAgain() {
+        refresh()
+        val mayScan = app.checkSelfPermission(BlePermissions.SCAN) == PackageManager.PERMISSION_GRANTED
+        bluetooth.listen(bleStart(centralEnabled() && mayScan), again = true)
+    }
+
+    /** The network runs and the owner wants it: remember that, and bring back Bluetooth if it is wanted but not running. */
+    private fun comeBack(asked: Asked) {
+        wish.networkStarted(asked)
+        if (wish.bluetoothToBringBack(bluetooth.wanted())) runCatching { listenAgain() }
+    }
+
+    private fun submitWith(
+        operation: String,
+        given: JSONObject,
+        merge: ((JSONObject) -> JSONObject)?,
+        completion: ((JSONObject) -> Unit)?,
+        asked: Asked? = if (operation == "start" || operation == "ble_start") wish.asked() else null,
+    ): Future<JSONObject> = (if (operation == "stop" || operation == "ble_stop") worker else worker()).submit<JSONObject> {
+        val payload = merge?.invoke(JSONObject(settings())) ?: given
         val outcome = try {
             val response = when (operation) {
-                "identity" -> native("identity")
-                "start" -> if (running) JSONObject().put("ok", true).put("result", snapshot)
+                "identity" -> loadIdentity()
+                "archive_old_identity" -> {
+                    val moved = if (running) JSONObject().put("ok", false)
+                        .put("error", "Stop the network before setting the older identity aside")
+                        else native("archive_old_identity")
+                    if (moved.optBoolean("ok")) {
+                        val result = moved.getJSONObject("result")
+                        val folder = OldIdentity.folderName(result.getString("archived_to"))
+                        result.put("folder", folder)
+                        // The new identity comes from the existing creation path (the "identity" operation).
+                        loadIdentity()
+                        try { AppAccess.setAsideForOldIdentity(app, folder) }
+                        catch (error: Exception) { result.put("approvals_note", error.message ?: "App approvals were not set aside") }
+                        mailboxPrefs().getString("mapping", null)?.let { oldMapping ->
+                            mailboxPrefs().edit().putString("set_aside_$folder", oldMapping).remove("mapping").apply()
+                        }
+                    }
+                    moved
+                }
+                "contact_ids" -> {
+                    // Node IDs come from the bridge; a key the Rust side refuses (such as an old 64-hex one) keeps its error text.
+                    val contacts = JSONArray()
+                    for (entry in resolveKeys(payload.getJSONArray("keys"))) {
+                        contacts.put(JSONObject().put("key", entry.key).also {
+                            if (entry.id != null) it.put("id", entry.id)
+                            else it.put("error", entry.error ?: "Contact cannot be used")
+                        })
+                    }
+                    JSONObject().put("ok", true).put("result", JSONObject().put("contacts", contacts))
+                }
+                "start" -> (if (running) JSONObject().put("ok", true).put("result", snapshot)
+                    else if (asked?.let(wish::networkCounts) == false) JSONObject().put("ok", false).put("error", "Stopped meanwhile")
                     else native("start", JSONObject(settings())).also {
                         running = it.optBoolean("ok")
-                        if (running) synchronized(history) { history.clear() }
-                    }
+                        if (running) asked?.let(wish::networkStarted)
+                        if (running) { synchronized(history) { history.clear() }; sessionsDirty = true }
+                        // Apps uninstalled while the network was stopped (or before the process started).
+                        if (running) { applyRemovedApps(); handOverLegacyLabelMap() }
+                    }).also { if (running) asked?.let(::comeBack) }
+                "apply_removed_apps" -> applyRemovedApps()
                 "stop" -> {
                     liveLinks.setEnabled(false)
                     bluetooth.stop()
@@ -121,10 +731,28 @@ object NodeController {
                 "events" -> JSONObject().put("ok", true).put("result", JSONObject().put("events", collectEvents()))
                 "ble_start" -> {
                     check(running) { "Start the network first" }
-                    val port = snapshot.getString("listen").substringAfterLast(':').toInt()
-                    JSONObject().put("ok", true).put("result", bluetooth.listen(port))
+                    check(asked?.let(wish::bluetoothCounts) != false) { "Bluetooth was stopped meanwhile" }
+                    // The caller may turn the central off for this start (e.g. scan permission denied in MainActivity).
+                    val start = bleStart(BleStartRequest.centralAllowed(centralEnabled(), payload))
+                    // "wait": the owner's switch started it, so a Bluetooth that is off is waited for, as after a restart.
+                    JSONObject().put("ok", true).put("result", bluetooth.listen(start, again = payload.optBoolean("wait")))
+                        .also { asked?.let(wish::bluetoothStarted) }
                 }
                 "ble_stop" -> { bluetooth.stop(); JSONObject().put("ok", true).put("result", bluetooth.status()) }
+                // E-40 debug switch: choose which phone may dial during the phone runs. Release builds ignore it.
+                "central", "central_off", "central_on" -> {
+                    if (!BuildConfig.DEBUG) {
+                        JSONObject().put("ok", false).put("error", "The central switch is only available in debug builds")
+                    } else {
+                        val enabled = when (operation) {
+                            "central_off" -> false
+                            "central_on" -> true
+                            else -> if (payload.has("enabled")) payload.getBoolean("enabled") else centralEnabled()
+                        }
+                        setCentralEnabled(enabled)
+                        JSONObject().put("ok", true).put("result", JSONObject().put("enabled", enabled))
+                    }
+                }
                 "configure" -> {
                     val validation = native("validate", payload)
                     if (!validation.optBoolean("ok")) return@submit validation.also {
@@ -133,14 +761,22 @@ object NodeController {
                     }
                     val old = JSONObject(settings())
                     val wasRunning = running
+                    val bluetoothWanted = bluetooth.wanted()
                     if (wasRunning) { liveLinks.setEnabled(false); bluetooth.stop(); native("stop"); running = false }
+                    collectEvents()
                     val result = if (wasRunning) native("start", payload) else
                         JSONObject().put("ok", true).put("result", JSONObject().put("saved", true))
                     if (result.optBoolean("ok")) {
                         updateSettings(payload); running = wasRunning
-                        if (running) synchronized(history) { history.clear() }
+                        if (running) {
+                            synchronized(history) { history.clear() }
+                            sessionsDirty = true
+                            handOverLegacyLabelMap()
+                            syncMailboxLabelsIfActive()
+                        }
                     }
                     else if (wasRunning) { running = native("start", old).optBoolean("ok") }
+                    if (running && bluetoothWanted) runCatching { listenAgain() }
                     result
                 }
                 "relay" -> {
@@ -150,7 +786,48 @@ object NodeController {
                     if (result.optBoolean("ok")) updateSettings(JSONObject(settings()).put("relay", enabled))
                     result
                 }
-                "contact_card", "contact_parse", "verification_code" -> native(operation, payload)
+                "contact_card", "contact_parse", "verification_code", "mailbox_identity", "mailbox_invite_parse" ->
+                    native(operation, payload)
+                "mailbox_redeem" -> {
+                    check(running) { "Start the network first" }
+                    val card = payload.getString("card")
+                    val parsed = native("mailbox_invite_parse", JSONObject().put("card", card))
+                    if (!parsed.optBoolean("ok")) parsed
+                    else {
+                        val explicitLabels = payload.optJSONArray("labels")
+                        val assigned = if (explicitLabels != null) emptyMap()
+                            else MailboxLabels.initialLabelsForContacts(activeMailboxContacts())
+                        val request = JSONObject().put("card", card)
+                            .put("labels", explicitLabels ?: JSONArray(assigned.values.toList()))
+                        // The node records which contact got which label.
+                        if (assigned.isNotEmpty()) request.put("contact_labels", MailboxLabelStore.entriesJson(assigned))
+                        native("mailbox_redeem", request)
+                    }
+                }
+                "mailbox_add_label", "mailbox_list_labels" -> {
+                    check(running) { "Start the network first" }
+                    native("request", JSONObject(payload.toString()).put("command", operation))
+                }
+                "mailbox_remove_label" -> {
+                    check(running) { "Start the network first" }
+                    // The node forgets the label's contact entry (and any pending removal) itself.
+                    native("request", JSONObject(payload.toString()).put("command", operation))
+                }
+                "mailbox_leave" -> {
+                    check(running) { "Start the network first" }
+                    // The bridge leaves through the node, then deletes the mailbox key unless the
+                    // Connection settings still use it. The node drops the contact-label map with the account.
+                    native("mailbox_leave")
+                }
+                "mailbox_sync_labels" -> {
+                    check(running) { "Start the network first" }
+                    syncMailboxLabelsIfActive(requireRedeemed = true)
+                }
+                "queue_mailbox" -> {
+                    val relay = payload.optJSONObject("relay") ?: activeMailboxRelay()
+                        ?: error("Configure or redeem a mailbox relay first")
+                    native("request", JSONObject(payload.toString()).put("command", operation).put("relay", relay))
+                }
                 "add_contact" -> {
                     // Pin the key live when running (no restart, Bluetooth links stay up) and keep it in settings.
                     val key = payload.getString("public_key")
@@ -164,28 +841,146 @@ object NodeController {
                     else {
                         val live = if (running) native("request", JSONObject().put("command", "add_contact").put("public_key", key))
                             else JSONObject().put("ok", true).put("result", JSONObject().put("added", !known))
-                        if (live.optBoolean("ok")) updateSettings(updated)
+                        if (live.optBoolean("ok")) {
+                            updateSettings(updated)
+                            if (running) {
+                                val sync = syncMailboxLabelsIfActive()
+                                val liveResult = live.optJSONObject("result")
+                                if (sync.optBoolean("ok") && !sync.getJSONObject("result").optBoolean("skipped", false)) {
+                                    liveResult?.put("mailbox_sync", sync.getJSONObject("result"))
+                                } else if (!sync.optBoolean("ok")) {
+                                    liveResult?.put("mailbox_label_sync_error", sync.optString("error"))
+                                }
+                            }
+                        }
                         live
                     }
                 }
+                "contact_blocks" -> native("contact_blocks")
+                "contact_block" -> {
+                    // The node removes the contact's mailbox deposit label itself (now when the relay
+                    // answers, otherwise in the background, also after a restart) and reports it in
+                    // `mailbox_label_removed` / `mailbox_label_pending`.
+                    native("contact_block", JSONObject().put("contact", payload.getString("contact")))
+                }
+                "contact_unblock" -> {
+                    val contact = payload.getString("contact")
+                    val res = native("contact_unblock", JSONObject().put("contact", contact))
+                    if (res.optBoolean("ok") && running) {
+                        val sync = syncMailboxLabelsIfActive()
+                        val result = res.optJSONObject("result")
+                        if (sync.optBoolean("ok") && !sync.getJSONObject("result").optBoolean("skipped", false)) {
+                            result?.put("mailbox_sync", sync.getJSONObject("result"))
+                        } else if (!sync.optBoolean("ok")) {
+                            result?.put("mailbox_label_sync_error", sync.optString("error"))
+                        }
+                    }
+                    res
+                }
                 "send", "queue", "route", "outbox", "inbox", "cancel", "forget",
-                "inbox_read", "inbox_forget" ->
+                "inbox_read", "inbox_forget", "inbox_forget_app", "feed_follow", "feed_unfollow", "feed_list", "feed_read" ->
                     native("request", JSONObject(payload.toString()).put("command", operation))
+                "mailbox_drop_status", "mailbox_drop_set", "mailbox_drop_clear",
+                "mailbox_drop_automatic", "mailbox_drop_retry", "mailbox_drop_manual_only" -> {
+                    check(running) { ContactMailboxDrop.START_NETWORK }
+                    native("request", JSONObject(payload.toString()).put("command", operation))
+                }
+                // E-7 part 2c on Android: the owner's group screens. Every one needs the running node, which owns the
+                // group files. The owner `group_create` here is only for test fixtures; the UI uses submitChat.
+                "groups_overview" -> { check(running) { "Start the network first" }; groupsOverview() }
+                "group_detail" -> { check(running) { "Start the network first" }; groupDetail(payload.getString("group")) }
+                "group_key_approve", "group_key_reject", "group_forget", "group_invite_import",
+                "group_invite_accept", "group_invite_decline", "group_create" -> {
+                    check(running) { "Start the network first" }
+                    native("request", JSONObject(payload.toString()).put("command", operation))
+                }
+                // E-49: one whole personal chat, with its history and what still waits to be sent.
+                "personal_forget" -> {
+                    check(running) { "Start the network first" }
+                    native("personal_forget", payload)
+                }
+                // Forward-secrecy restarts. With forward secrecy off the node answers `sessions` with nothing and
+                // refuses the other three ("forward secrecy is not enabled").
+                "sessions" -> {
+                    check(running) { "Start the network first" }
+                    refreshSessions(force = true)
+                        ?: JSONObject().put("ok", true).put("result", JSONObject().put("forward_secrecy", false).put("sessions", JSONArray()))
+                }
+                "set_strict_restart", "approve_restart", "reject_restart" -> {
+                    check(running) { "Start the network first" }
+                    val contact = payload.getString("contact")
+                    native("request", JSONObject(payload.toString()).put("command", operation)).also {
+                        val answered = operation != "set_strict_restart" || !payload.getBoolean("strict")
+                        if (it.optBoolean("ok") && answered) saveRestartState(restartState.answered(contact))
+                        sessionsDirty = true
+                        refreshSessions(force = true)
+                    }
+                }
+                "dismiss_restart_notices" -> {
+                    saveRestartState(restartState.dismissAll())
+                    JSONObject().put("ok", true).put("result", JSONObject())
+                }
                 else -> JSONObject().put("ok", false).put("error", "Unknown operation")
             }
-            liveLinks.setEnabled(running && JSONObject(settings()).optBoolean("discovery"))
+            val savedSettings = JSONObject(settings())
+            liveLinks.setEnabled(NodeSwitches.liveLinksEnabled(running, savedSettings))
             if (operation !in setOf("events", "status", "identity", "outbox", "inbox", "inbox_read",
-                    "contact_card", "contact_parse", "verification_code")) {
+                    "contact_card", "contact_parse", "verification_code", "mailbox_identity",
+                    "mailbox_invite_parse", "mailbox_list_labels",
+                    "mailbox_drop_status", "mailbox_drop_set", "mailbox_drop_clear",
+                    "mailbox_drop_automatic", "mailbox_drop_retry", "mailbox_drop_manual_only",
+                    "feed_list", "feed_read", "contact_ids", "contact_blocks", "sessions",
+                    "dismiss_restart_notices", "apply_removed_apps", "groups_overview", "group_detail")) {
                 lastMessage = if (response.optBoolean("ok")) {
                     when (operation) {
                         "send" -> "Delivered: recipient authenticated the message."
-                        "queue" -> "Saved in outbox; delivery will retry in the background."
+                        "queue", "queue_mailbox" -> "Saved in outbox; delivery will retry in the background."
                         "add_contact" -> "Contact added."
+                        "contact_block" -> ContactBlocks.blockResultSummary(response.getJSONObject("result"))
+                        "contact_unblock" -> ContactBlocks.unblockResultSummary(response.getJSONObject("result"))
+                        "mailbox_redeem" -> "Mailbox invite redeemed."
+                        "mailbox_add_label" -> "Mailbox deposit label added."
+                        "mailbox_remove_label" -> "Mailbox deposit label removed."
+                        "mailbox_leave" -> "Left the mailbox."
+                        "mailbox_sync_labels" -> response.getJSONObject("result").let {
+                            "Mailbox labels synced (${it.optInt("added")} added, ${it.optInt("removed")} removed)."
+                        }
+                        "archive_old_identity" -> response.getJSONObject("result").let {
+                            app.getString(R.string.old_identity_archived, it.getString("folder")) +
+                                it.optString("approvals_note").let { note -> if (note.isEmpty()) "" else " $note" }
+                        }
+                        "inbox_forget_app" -> response.getJSONObject("result").let {
+                            "Deleted ${it.optInt("deleted")} saved messages for ${it.optString("channel")}."
+                        }
+                        "group_key_approve" -> "Key change approved for this group."
+                        "group_key_reject" -> "Key change rejected for this group."
+                        "group_forget" -> "Group forgotten."
+                        "personal_forget" -> "Chat deleted."
+                        "group_invite_import" -> GroupsUse.importResultText(response.getJSONObject("result"))
+                        "group_invite_accept" -> "Invitation accepted. This device joins when the inviter confirms."
+                        "group_invite_decline" -> "Invitation declined."
+                        "group_create" -> "Group created."
+                        "feed_follow" -> "Feed followed."
+                        "feed_unfollow" -> "Feed unfollowed."
+                        "set_strict_restart" -> if (payload.getBoolean("strict")) "Strict mode on for this contact."
+                            else "Strict mode off for this contact."
+                        "approve_restart" -> RestartWording.APPROVED_RESULT
+                        "reject_restart" -> RestartWording.REJECTED_RESULT
+                        "central", "central_off", "central_on" ->
+                            if (response.getJSONObject("result").optBoolean("enabled")) "Dialling other devices is on."
+                            else "Dialling other devices is off."
                         else -> "$operation complete"
                     }
                 } else response.optString("error", "Operation failed")
             }
-            refresh()
+            // Post-operation status/label reads are housekeeping: an exception there must not
+            // turn a completed operation into a failure (which would stop PathweftService on start).
+            if (response.optBoolean("ok")) when (operation) {
+                "group_forget" -> runCatching { chats.forget(ChatKey(payload.getString("group"), true)) }
+                "personal_forget" -> runCatching { chats.forget(ChatKey(payload.getString("contact"), false)) }
+            }
+            runCatching { refresh() }
+            if (operation in LABEL_OPERATIONS) runCatching { refreshLabelCache() }
             response
         } catch (error: Exception) {
             lastMessage = error.message ?: "Operation failed"

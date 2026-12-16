@@ -1,0 +1,17 @@
+<!-- Interlace, the project logo (assets/icon.svg), inside the part of the icon that no launcher cuts away. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <group android:translateX="25.2" android:translateY="25.2" android:scaleX="0.45" android:scaleY="0.45">
+        <group android:rotation="45" android:pivotX="64" android:pivotY="64">
+            <path android:strokeColor="#FF88471C" android:strokeWidth="14" android:pathData="M42,27 C42,2.5 86,2.5 86,27 V71" />
+        </group>
+        <group android:rotation="135" android:pivotX="64" android:pivotY="64">
+            <path android:strokeColor="#FF88471C" android:strokeWidth="14" android:pathData="M42,27 C42,2.5 86,2.5 86,27 V71" />
+        </group>
+        <group android:rotation="225" android:pivotX="64" android:pivotY="64">
+            <path android:strokeColor="#FF88471C" android:strokeWidth="14" android:pathData="M42,27 C42,2.5 86,2.5 86,27 V71" />
+        </group>
+        <group android:rotation="315" android:pivotX="64" android:pivotY="64">
+            <path android:strokeColor="#FF88471C" android:strokeWidth="14" android:pathData="M42,27 C42,2.5 86,2.5 86,27 V71" />
+        </group>
+    </group>
+</vector>

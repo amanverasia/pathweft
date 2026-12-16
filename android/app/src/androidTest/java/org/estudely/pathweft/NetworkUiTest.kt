@@ -1,0 +1,233 @@
+package org.estudely.pathweft
+
+import android.Manifest
+import android.content.Intent
+import android.os.Build
+import android.os.SystemClock
+import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.uiautomator.By
+import androidx.test.uiautomator.BySelector
+import androidx.test.uiautomator.UiDevice
+import androidx.test.uiautomator.UiObject2
+import androidx.test.uiautomator.Until
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.FixMethodOrder
+import org.junit.Test
+import org.junit.runners.MethodSorters
+
+/** The Network screen on a disposable emulator: the switch, the empty state, a contact without a path, the four places. */
+@FixMethodOrder(MethodSorters.NAME_ASCENDING)
+class NetworkUiTest {
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val context = instrumentation.targetContext
+    private val device = UiDevice.getInstance(instrumentation)
+    private val packageName = context.packageName
+    private val settings = context.getSharedPreferences("node", 0)
+    private val names = context.getSharedPreferences("contacts", 0)
+    private var savedSettings: String? = null
+    private var savedNames: String? = null
+
+    @Before fun prepare() {
+        savedSettings = settings.getString("settings", null)
+        savedNames = names.getString("names", null)
+        val grant = { permission: String -> instrumentation.uiAutomation.grantRuntimePermission(packageName, permission) }
+        if (Build.VERSION.SDK_INT >= 33) grant(Manifest.permission.POST_NOTIFICATIONS)
+        if (Build.VERSION.SDK_INT >= 37) grant(StartFlow.LOCAL_NETWORK)
+        if (Build.VERSION.SDK_INT >= 31) listOf(BlePermissions.CONNECT, BlePermissions.ADVERTISE, BlePermissions.SCAN).forEach(grant)
+        stopEverything()
+        saveSettings(emptyList())
+        Terms.agree(context)
+    }
+
+    @After fun restore() {
+        stopEverything()
+        settings.edit().apply { savedSettings?.let { putString("settings", it) } ?: remove("settings") }.commit()
+        names.edit().apply { savedNames?.let { putString("names", it) } ?: remove("names") }.commit()
+    }
+
+    private fun stopEverything() {
+        PathweftService.stopForGood(context)
+        await("stopped") { !PathweftService.active && !NodeController.running }
+    }
+
+    private fun saveSettings(contacts: List<String>) {
+        val json = JSONObject().put("name", "Android").put("listen", "127.0.0.1:0").put("relay", true)
+            .put("contacts", JSONArray(contacts)).put("routes", JSONArray())
+        assertTrue(settings.edit().putString("settings", json.toString()).commit())
+    }
+
+    private fun await(what: String, seconds: Int = 15, condition: () -> Boolean) {
+        val deadline = SystemClock.elapsedRealtime() + seconds * 1000
+        while (!condition()) {
+            check(SystemClock.elapsedRealtime() < deadline) { "Timed out: $what; ${NodeController.lastMessage}" }
+            SystemClock.sleep(100)
+        }
+    }
+
+    private fun launch() {
+        context.startActivity(Intent(context, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
+        assertTrue(device.wait(Until.hasObject(By.res(packageName, "network_switch")), 10_000))
+    }
+
+    private fun res(name: String): BySelector = By.res(packageName, name)
+
+    private fun find(selector: BySelector, what: String): UiObject2 =
+        device.wait(Until.findObject(selector), 10_000) ?: error("Missing $what")
+
+    private fun line() = find(res("network_line"), "the line under the name").text
+
+    @Test fun a_fourPlacesAndWhereTheyLead() {
+        launch()
+        for (place in listOf("nav_network", "nav_chats", "nav_apps", "nav_settings")) find(res(place), place)
+        find(res("nav_settings"), "Settings").click()
+        find(res("start_network"), "today's main screen, now Settings")
+        device.pressBack()
+        assertTrue(device.wait(Until.hasObject(res("network_switch")), 5000))
+        find(res("nav_chats"), "Chats").click()
+        find(res("inbox_root"), "the inbox")
+        device.pressBack()
+        assertTrue(device.wait(Until.hasObject(res("network_switch")), 5000))
+        find(res("nav_apps"), "Apps").click()
+        find(res("app_access_list"), "app access")
+        device.pressBack()
+        assertTrue(device.wait(Until.hasObject(res("network_switch")), 5000))
+        // The place that is shown stays.
+        find(res("nav_network"), "Network").click()
+        assertTrue(device.hasObject(res("network_switch")))
+    }
+
+    @Test fun b_theSwitchTurnsNetworkAndBluetoothOnAndOff() {
+        launch()
+        assertEquals("Off. Messages wait on this phone.", line())
+        val switch = find(res("network_switch"), "the switch")
+        assertTrue(switch.isCheckable)
+        assertFalse(switch.isChecked)
+        switch.click()
+        await("the network runs") { NodeController.running && PathweftService.active }
+        assertTrue(device.wait(Until.hasObject(res("network_line").textStartsWith("On")), 10_000))
+        // Bluetooth is wanted too, also when the phone's Bluetooth is off at that moment.
+        await("bluetooth wanted") { NodeController.snapshot.optJSONObject("bluetooth")?.optBoolean("wanted") == true }
+        assertTrue(device.wait(Until.hasObject(res("network_switch").checked(true)), 5000))
+        find(res("network_switch"), "the switch").click()
+        await("the network is off") { !NodeController.running && !PathweftService.active }
+        assertTrue(device.wait(Until.hasObject(res("network_line").text("Off. Messages wait on this phone.")), 10_000))
+        assertFalse("nothing starts again by itself", NodeController.networkWanted(context))
+        assertFalse(device.hasObject(res("network_switch").checked(true)))
+    }
+
+    @Test fun c_withNobodyAddedYetOneSentenceAndTwoButtons() {
+        launch()
+        find(By.text("Nobody added yet. Meet in person and scan each other’s card."), "the sentence")
+        find(res("network_my_card"), "My card")
+        find(res("network_add_person"), "Add a person").click()
+        find(By.text("Add contact"), "the dialog of today")
+        device.pressBack()
+    }
+
+    @Test fun d_aContactWithoutAPathIsListedBelowNoPathRightNow() {
+        saveSettings(listOf(KEY))
+        names.edit().putString("names", JSONObject().put(KEY, "Anna").toString()).commit()
+        launch()
+        find(By.text("No path right now"), "the heading")
+        find(By.text("Anna"), "the name")
+        // The network is off: nothing is known, so no time is shown, and the person is described as a whole.
+        assertFalse(device.hasObject(By.textStartsWith("Last reached")))
+        find(By.desc("Anna, no path right now"), "the spoken description of the row")
+        find(By.desc("Write to Anna"), "the speech bubble")
+        // Running, the same person is still without a path, and says that she was never reached.
+        find(res("network_switch"), "the switch").click()
+        await("the network runs") { NodeController.running }
+        find(By.text("Not reached yet"), "the time of the last contact")
+        assertTrue(device.hasObject(By.text("Bluetooth")))
+        find(By.text("Wi-Fi"), "the Wi-Fi row")
+    }
+
+    @Test fun e_aTapOnThePersonAndOnTheBubbleOpenTheirScreens() {
+        saveSettings(listOf(KEY))
+        names.edit().putString("names", JSONObject().put(KEY, "Anna").toString()).commit()
+        launch()
+        find(By.desc("Write to Anna"), "the speech bubble").click()
+        find(res("group_chat_root"), "the chat")
+        device.pressBack()
+        assertTrue(device.wait(Until.hasObject(res("network_switch")), 5000))
+        find(By.descStartsWith("Anna, no path right now"), "the row").click()
+        find(res("contacts_screen_list"), "the contacts")
+    }
+
+    @Test fun f_passingMessagesOnCanBeSwitchedOffAndOn() {
+        launch()
+        find(res("network_switch"), "the switch").click()
+        await("the network runs") { NodeController.running }
+        assertTrue(device.wait(Until.hasObject(By.textContains("packets since")), 10_000) ||
+            device.hasObject(By.textContains("packet")))
+        find(res("network_relay"), "the relay switch").click()
+        await("relay off") { !NodeController.snapshot.optBoolean("relay", true) && !JSONObject(NodeController.settings()).getBoolean("relay") }
+        assertTrue(device.wait(Until.hasObject(By.text("Off. Messages for others are not passed on.")), 10_000))
+        find(res("network_relay"), "the relay switch").click()
+        await("relay on") { NodeController.snapshot.optBoolean("relay", false) }
+        assertTrue(device.wait(Until.hasObject(By.textContains("packet")), 10_000))
+    }
+
+    /** Google Play asks for this: no message before the person has agreed to the terms. */
+    @Test fun g_theTermsComeFirstAndOnlyOnce() {
+        val agreement = context.getSharedPreferences("terms", 0)
+        assertTrue(agreement.edit().clear().commit())
+        val open = {
+            context.startActivity(Intent(context, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
+        }
+        val title = By.text("Before you start")
+        open()
+        find(title, "the question")
+        // "Close" leaves the app and agrees to nothing.
+        find(By.res("android", "button2"), "Close").click()
+        assertTrue(device.wait(Until.gone(title), 5000))
+        assertFalse(Terms.agreed(context))
+        open()
+        find(title, "the question again")
+        for ((button, sentence) in listOf("terms_open" to "3. Not for emergencies", "privacy_open" to "What stays on your phone")) {
+            find(res(button), button).click()
+            assertTrue(button, sentence in find(res("terms_document"), "the text").text)
+            find(By.res("android", "button1"), "Close").click()
+            assertTrue(device.wait(Until.gone(res("terms_document")), 5000))
+        }
+        device.pressBack()
+        find(title, "the question, which Back does not answer")
+        find(By.res("android", "button1"), "I agree").click()
+        await("agreed") { Terms.agreed(context) }
+        launch()
+        assertFalse(device.wait(Until.hasObject(title), 2000) == true)
+    }
+
+    /** Not only the screen: a start without agreement (after a reboot, an update, from Android) runs nothing. */
+    @Test fun i_theServiceRunsNothingWithoutAgreement() {
+        assertTrue(context.getSharedPreferences("terms", 0).edit().clear().commit())
+        context.startForegroundService(Intent(context, PathweftService::class.java).setAction(PathweftService.RESTORE))
+        context.startForegroundService(Intent(context, PathweftService::class.java))
+        SystemClock.sleep(3000)
+        assertFalse(NodeController.running)
+        assertFalse(PathweftService.active)
+        Terms.agree(context)
+    }
+
+    @Test fun h_aPersonCanBeReported() {
+        saveSettings(listOf(KEY))
+        names.edit().putString("names", JSONObject().put(KEY, "Anna").toString()).commit()
+        launch()
+        find(By.descStartsWith("Anna, no path right now"), "the row").click()
+        find(By.descStartsWith("Report for Anna"), "Report").click()
+        assertTrue(find(By.textContains(Terms.CONTACT), "where the report goes").text.contains("Call the police first"))
+        find(By.res("android", "button2"), "Cancel").click()
+    }
+
+    private companion object {
+        const val KEY = "b27ea1fffe635725ef4748e2e990c9ba3be8eb8087443c602a4fbdf43132065e3339ee5bc85e982fc3223a66d9e55b1276e41a94746402ae8531c76cead3eb69"
+    }
+}

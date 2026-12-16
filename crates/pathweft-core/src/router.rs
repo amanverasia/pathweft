@@ -65,6 +65,10 @@ impl<NextHop: Clone> Router<NextHop> {
     pub fn route_count(&self) -> usize {
         self.routes.len()
     }
+    /// The configured next hop for `destination`, if there is one. Changes nothing.
+    pub fn next_hop(&self, destination: &NodeId) -> Option<NextHop> {
+        self.routes.get(destination).cloned()
+    }
     pub fn relay_enabled(&self) -> bool {
         self.relay
     }

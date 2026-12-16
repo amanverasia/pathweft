@@ -1,0 +1,436 @@
+package org.estudely.pathweft
+
+import org.json.JSONObject
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.FormatStyle
+import java.time.format.TextStyle
+import java.util.Locale
+
+/*
+ * What the Network screen shows, worked out from the node's `network` reply, the state of Bluetooth, the names the
+ * owner gave and the time. No Android types: the screen only draws the result, and JVM tests check every state.
+ */
+
+/** The node's answer to `{"command":"network"}`. Everything but `id`, `at_ms` and `what` can be missing. */
+internal data class NetworkReply(
+    val sinceMs: Long?,
+    val nowMs: Long?,
+    val findsPaths: Boolean,
+    val relay: Boolean?,
+    val passedOn: Long?,
+    val people: List<Person>,
+    val lately: List<Event>,
+) {
+    /** [over] is "bluetooth", "lan", "other" or "fixed"; a fixed route has no hops. */
+    data class Path(val over: String, val fewest: Int?, val most: Int?)
+    data class Person(val id: String, val path: Path?, val looking: Boolean, val reachedMs: Long?, val waiting: Int)
+    data class Event(val atMs: Long, val what: String, val contact: String?, val hops: Int?, val count: Long?)
+
+    companion object {
+        /** A row that cannot be read is left out; a missing field is no reason to show nothing. */
+        fun parse(json: JSONObject): NetworkReply {
+            fun long(from: JSONObject, key: String) = if (from.has(key) && !from.isNull(key)) from.optLong(key) else null
+            val people = json.optJSONArray("people")
+            val lately = json.optJSONArray("lately")
+            return NetworkReply(
+                long(json, "since_ms"), long(json, "now_ms"), json.optBoolean("finds_paths", true),
+                if (json.has("relay") && !json.isNull("relay")) json.optBoolean("relay") else null,
+                long(json, "passed_on"),
+                List(people?.length() ?: 0) { people?.optJSONObject(it) }.mapNotNull { row ->
+                    val id = row?.optString("id").orEmpty()
+                    if (row == null || id.isEmpty()) return@mapNotNull null
+                    val path = row.optJSONObject("path")?.let { found ->
+                        val hops = found.optJSONArray("hops")
+                        Path(found.optString("over", "other"), if (hops != null && hops.length() > 0) hops.optInt(0) else null,
+                            if (hops != null && hops.length() > 1) hops.optInt(1) else null)
+                    }
+                    Person(id, path, row.optBoolean("looking"), long(row, "reached_ms"), row.optInt("waiting"))
+                },
+                List(lately?.length() ?: 0) { lately?.optJSONObject(it) }.mapNotNull { row ->
+                    val what = row?.optString("what").orEmpty()
+                    if (row == null || what.isEmpty() || !row.has("at_ms")) return@mapNotNull null
+                    Event(row.optLong("at_ms"), what, row.optString("contact").ifEmpty { null },
+                        if (row.has("hops") && !row.isNull("hops")) row.optInt("hops") else null, long(row, "count"))
+                },
+            )
+        }
+    }
+}
+
+/** What the phone says about Bluetooth. */
+internal data class BluetoothInput(
+    /** Android before 10 has no Bluetooth links. */
+    val tooOld: Boolean = false,
+    val adapter: Adapter = Adapter.ON,
+    /** Listening needs a permission the owner has not given. */
+    val missingPermission: Boolean = false,
+    /** Android 12 and later may look for other devices; it needs its own permission. */
+    val canLookForOthers: Boolean = true,
+    val lookingNeedsPermission: Boolean = false,
+    val listening: Boolean = false,
+    /** The owner switched it on and Pathweft waits for it. */
+    val wanted: Boolean = false,
+    val links: Int = 0,
+    val maxLinks: Int = 4,
+    /** The app's own text about a problem. */
+    val error: String? = null,
+) {
+    enum class Adapter { MISSING, OFF, ON }
+}
+
+/** What waits for the owner, at the top of the screen. */
+internal data class Needs(
+    val olderIdentity: Boolean = false,
+    val restartRequests: Int = 0,
+    val invitations: Int = 0,
+    val localNetworkRefused: Boolean = false,
+)
+
+internal data class Contact(val id: String, val name: String?)
+
+internal class NetworkTimes(val zone: ZoneId, val locale: Locale, val is24Hour: Boolean)
+
+internal data class NetworkInput(
+    /** The node runs. */
+    val running: Boolean,
+    /** The service runs and the node is not up yet. */
+    val starting: Boolean = false,
+    /** Null with the network off, and until the first answer. */
+    val reply: NetworkReply? = null,
+    /** The contacts of the owner who are not blocked, with the names the owner gave. Null until they were read. */
+    val contacts: List<Contact>? = emptyList(),
+    /** The saved relay setting; the running node's own answer counts when there is one. */
+    val relayOn: Boolean = true,
+    val bluetooth: BluetoothInput = BluetoothInput(),
+    val wifiConnected: Boolean = false,
+    val needs: Needs = Needs(),
+    val unreadChats: Int = 0,
+    val appsAsking: Int = 0,
+    val nowMs: Long,
+    val times: NetworkTimes,
+)
+
+internal enum class Action {
+    TURN_ON_BLUETOOTH, ALLOW_BLUETOOTH, START_BLUETOOTH, OPEN_SETTINGS,
+    OLDER_IDENTITY, ANSWER_RESTART, REVIEW_INVITATIONS, ALLOW_LOCAL_NETWORK,
+}
+
+/** A button that comes with a row: its label, and what it does. */
+internal data class Offer(val label: String, val action: Action)
+
+internal enum class Tone { NORMAL, ATTENTION }
+
+/** The line from a connection to a person: one ring per device in between, or only an open ring without a path. */
+internal sealed interface Line {
+    data class Branch(val rings: Int, val last: Boolean) : Line
+    object Away : Line
+}
+
+internal sealed interface Item {
+    val key: String
+
+    data class Need(override val key: String, val text: String, val button: Offer) : Item
+    data class Connection(
+        override val key: String, val kind: Kind, val title: String, val text: String, val state: State,
+        val button: Offer?, val hasPeople: Boolean,
+    ) : Item {
+        enum class Kind { BLUETOOTH, WIFI, OTHER }
+        enum class State { LIVE, IDLE, BAD }
+    }
+    data class Person(
+        override val key: String, val id: String, val name: String, val text: String?, val looking: String?,
+        val waiting: String?, val line: Line, val description: String, val writeDescription: String,
+    ) : Item
+    data class Heading(override val key: String, val text: String) : Item
+    data class Note(override val key: String, val text: String, val button: Offer? = null) : Item
+    data class Actions(override val key: String, val highlightFirst: Boolean) : Item
+    data class Relay(override val key: String, val title: String, val text: String, val on: Boolean) : Item
+    /** [timeWidth] is the widest time of the format in use: every row keeps the same room for its time. */
+    data class Log(override val key: String, val time: String, val text: String, val timeWidth: String) : Item
+}
+
+internal data class NetworkScreen(
+    val status: String,
+    val tone: Tone,
+    val switchOn: Boolean,
+    val switchDescription: String,
+    val items: List<Item>,
+    val unreadChats: Int,
+    val appsAsking: Int,
+    val chatsDescription: String,
+    val appsDescription: String,
+)
+
+/** Every text of the screen. The Android side reads them from `res/values/network.xml`. */
+internal enum class Msg {
+    STATUS_OFF, STARTING, STATUS_ON, STATUS_ON_SINCE, STATUS_NOBODY, STATUS_LOOKING, SWITCH_DESCRIPTION,
+    BLUETOOTH, BLUETOOTH_OFF_TITLE, BLUETOOTH_OFF_TEXT, BLUETOOTH_TURN_ON, ALLOW, BLUETOOTH_NEEDS_PERMISSION,
+    BLUETOOTH_LINKS, BLUETOOTH_LOOKING, BLUETOOTH_FOUND_ONLY, BLUETOOTH_NO_SCAN, BLUETOOTH_IDLE, BLUETOOTH_START,
+    BLUETOOTH_TOO_OLD, BLUETOOTH_MISSING, CONNECTION_OFF, WIFI, WIFI_CONNECTED, WIFI_NOT_CONNECTED, FIXED_ROUTE,
+    OTHER_TITLE, OTHER_TEXT,
+    PATH_DIRECT, PATH_HOPS_ONE_DEVICE, PATH_HOPS_OTHER_DEVICES, PATH_THROUGH_OTHERS, PATH_IN_REACH,
+    NO_PATH_TITLE, LAST_REACHED, NOT_REACHED_YET, YESTERDAY, LOOKING, WAITING_GO_OUT, FINDING_OFF, SETTINGS,
+    NOBODY_ADDED, ADD_PERSON, MY_CARD,
+    RELAY_TITLE, RELAY_OFF, RELAY_WAITING,
+    LATELY_TITLE, LATELY_CONFIRMED, LATELY_FOUND, LATELY_FOUND_HOPS, LATELY_FOUND_DIRECT, LATELY_LOST,
+    NEED_OLDER_IDENTITY, NEED_REVIEW, NEED_ANSWER, NEED_LOCAL_NETWORK,
+    PERSON_IN_REACH, PERSON_AWAY, WRITE_TO, NAV_CHATS, NAV_APPS,
+}
+
+/** The texts that have a number in them: the form follows the number. */
+internal enum class Plural {
+    PEOPLE_IN_REACH, MESSAGES_WAITING, RELAY_COUNT, RELAY_COUNT_UNKNOWN, LATELY_PASSED_ON, NEED_RESTART,
+    NEED_INVITATIONS, NAV_CHATS_UNREAD, NAV_APPS_ASKING,
+}
+
+internal interface NetworkTexts {
+    fun text(id: Msg, vararg args: Any): String
+    fun plural(id: Plural, count: Int, vararg args: Any): String
+}
+
+internal object NetworkModel {
+    /** So many devices in between are drawn; more would not fit the line, and the text says the number. */
+    private const val MOST_RINGS = 3
+    private const val LATELY_LINES = 3
+    private const val WEEK_DAYS = 6L
+
+    fun build(input: NetworkInput, texts: NetworkTexts): NetworkScreen {
+        val reply = input.reply.takeIf { input.running }
+        val now = reply?.nowMs ?: input.nowMs
+        val names = input.contacts.orEmpty().associate { it.id to it.name }
+        fun name(id: String) = names[id]?.takeIf { it.isNotBlank() } ?: SavedMessages.shortId(id)
+        val clock = Clock(input.times, now, texts)
+        val people = people(input, reply)
+        val reached = people.filter { it.path != null }
+        val away = people.filter { it.path == null }
+
+        val items = mutableListOf<Item>()
+        items += needs(input.needs, texts)
+        val groups = reached.groupBy { group(it.path!!) }
+        fun branch(kind: Item.Connection.Kind) = groups[kind].orEmpty()
+            .sortedWith(compareBy({ it.path!!.fewest ?: Int.MAX_VALUE }, { name(it.id).lowercase() }, { it.id }))
+            .let { sorted -> sorted.mapIndexed { index, person -> reachedRow(person, name(person.id), index == sorted.lastIndex, texts) } }
+        val bluetoothPeople = branch(Item.Connection.Kind.BLUETOOTH)
+        items += bluetoothConnection(input, texts, bluetoothPeople.isNotEmpty())
+        items += bluetoothPeople
+        val wifiPeople = branch(Item.Connection.Kind.WIFI)
+        items += Item.Connection("wifi", Item.Connection.Kind.WIFI, texts.text(Msg.WIFI), when {
+            !input.running -> texts.text(Msg.CONNECTION_OFF)
+            input.wifiConnected || wifiPeople.isNotEmpty() -> texts.text(Msg.WIFI_CONNECTED)
+            else -> texts.text(Msg.WIFI_NOT_CONNECTED)
+        }, if (input.running && (input.wifiConnected || wifiPeople.isNotEmpty())) Item.Connection.State.LIVE
+        else Item.Connection.State.IDLE, null, wifiPeople.isNotEmpty())
+        items += wifiPeople
+        val otherPeople = branch(Item.Connection.Kind.OTHER)
+        if (otherPeople.isNotEmpty()) {
+            items += Item.Connection("other", Item.Connection.Kind.OTHER, texts.text(Msg.OTHER_TITLE),
+                texts.text(Msg.OTHER_TEXT), Item.Connection.State.LIVE, null, true)
+            items += otherPeople
+        }
+
+        val findingOff = reply != null && !reply.findsPaths
+        if (away.isNotEmpty()) {
+            items += Item.Heading("no-path", texts.text(Msg.NO_PATH_TITLE))
+            items += away.sortedWith(compareBy<NetworkReply.Person>({ it.reachedMs == null }, { -(it.reachedMs ?: 0) }, { name(it.id).lowercase() }, { it.id }))
+                .map { awayRow(it, name(it.id), reply != null, clock, texts) }
+            if (findingOff) items += Item.Note("finding-off", texts.text(Msg.FINDING_OFF), Offer(texts.text(Msg.SETTINGS), Action.OPEN_SETTINGS))
+            if (away.any { it.waiting > 0 }) items += Item.Note("waiting-go-out", texts.text(Msg.WAITING_GO_OUT))
+        }
+        // Until the contacts are read, nobody can be said to be missing.
+        val nobody = input.contacts != null && people.isEmpty()
+        if (nobody) items += Item.Note("nobody-added", texts.text(Msg.NOBODY_ADDED))
+        items += Item.Actions("actions", highlightFirst = nobody)
+        items += relay(input, reply, clock, texts)
+        if (reply != null) {
+            val lines = lately(reply, names.keys + people.map { it.id }, ::name, clock, texts)
+            if (lines.isNotEmpty()) { items += Item.Heading("lately", texts.text(Msg.LATELY_TITLE)); items += lines }
+        }
+
+        val (status, tone) = status(input, reply, people, reached.size, clock, texts)
+        return NetworkScreen(status, tone, input.running || input.starting, texts.text(Msg.SWITCH_DESCRIPTION), items,
+            input.unreadChats, input.appsAsking,
+            if (input.unreadChats > 0) texts.plural(Plural.NAV_CHATS_UNREAD, input.unreadChats, input.unreadChats) else texts.text(Msg.NAV_CHATS),
+            if (input.appsAsking > 0) texts.plural(Plural.NAV_APPS_ASKING, input.appsAsking, input.appsAsking) else texts.text(Msg.NAV_APPS))
+    }
+
+    private fun people(input: NetworkInput, reply: NetworkReply?): List<NetworkReply.Person> = when {
+        input.contacts == null -> emptyList()
+        reply != null -> reply.people
+        // No answer yet: the first search is about to begin, so nobody is called out of reach yet.
+        else -> input.contacts.map { NetworkReply.Person(it.id, null, input.running, null, 0) }
+    }
+
+    private fun group(path: NetworkReply.Path) = when (path.over) {
+        "bluetooth" -> Item.Connection.Kind.BLUETOOTH
+        "lan", "fixed" -> Item.Connection.Kind.WIFI
+        else -> Item.Connection.Kind.OTHER
+    }
+
+    private fun status(
+        input: NetworkInput, reply: NetworkReply?, people: List<NetworkReply.Person>, reached: Int, clock: Clock, texts: NetworkTexts,
+    ): Pair<String, Tone> {
+        if (!input.running) return (if (input.starting) texts.text(Msg.STARTING) else texts.text(Msg.STATUS_OFF)) to Tone.NORMAL
+        val searching = people.any { it.path == null && it.looking }
+        // Nobody in reach is a warning only when nobody is being looked for either: right after the screen opens the
+        // node has no paths and its first searches are still running.
+        if (reply != null && people.isNotEmpty() && reached == 0 && !searching) return texts.text(Msg.STATUS_NOBODY) to Tone.ATTENTION
+        val on = reply?.sinceMs?.let { texts.text(Msg.STATUS_ON_SINCE, clock.time(it)) } ?: texts.text(Msg.STATUS_ON)
+        val count = when {
+            reply == null || people.isEmpty() -> ""
+            reached == 0 -> " " + texts.text(Msg.STATUS_LOOKING)
+            else -> " " + texts.plural(Plural.PEOPLE_IN_REACH, people.size, reached, people.size)
+        }
+        return (on + count) to Tone.NORMAL
+    }
+
+    private fun needs(needs: Needs, texts: NetworkTexts): List<Item> = listOfNotNull(
+        needs.olderIdentity.takeIf { it }?.let {
+            Item.Need("need-identity", texts.text(Msg.NEED_OLDER_IDENTITY), Offer(texts.text(Msg.NEED_REVIEW), Action.OLDER_IDENTITY))
+        },
+        needs.localNetworkRefused.takeIf { it }?.let {
+            Item.Need("need-local-network", texts.text(Msg.NEED_LOCAL_NETWORK), Offer(texts.text(Msg.ALLOW), Action.ALLOW_LOCAL_NETWORK))
+        },
+        needs.restartRequests.takeIf { it > 0 }?.let {
+            Item.Need("need-restart", texts.plural(Plural.NEED_RESTART, it, it), Offer(texts.text(Msg.NEED_ANSWER), Action.ANSWER_RESTART))
+        },
+        needs.invitations.takeIf { it > 0 }?.let {
+            Item.Need("need-invitations", texts.plural(Plural.NEED_INVITATIONS, it, it), Offer(texts.text(Msg.NEED_REVIEW), Action.REVIEW_INVITATIONS))
+        },
+    )
+
+    private fun bluetoothConnection(input: NetworkInput, texts: NetworkTexts, hasPeople: Boolean): Item.Connection {
+        val bluetooth = input.bluetooth
+        val title = texts.text(Msg.BLUETOOTH)
+        fun row(text: String, state: Item.Connection.State, button: Offer? = null, heading: String = title) =
+            Item.Connection("bluetooth", Item.Connection.Kind.BLUETOOTH, heading, text, state, button, hasPeople)
+        val idle = Item.Connection.State.IDLE
+        val bad = Item.Connection.State.BAD
+        return when {
+            !input.running -> row(texts.text(if (input.starting) Msg.STARTING else Msg.CONNECTION_OFF), idle)
+            bluetooth.tooOld -> row(texts.text(Msg.BLUETOOTH_TOO_OLD), bad)
+            bluetooth.adapter == BluetoothInput.Adapter.MISSING -> row(texts.text(Msg.BLUETOOTH_MISSING), idle)
+            bluetooth.adapter == BluetoothInput.Adapter.OFF -> row(texts.text(Msg.BLUETOOTH_OFF_TEXT), bad,
+                Offer(texts.text(Msg.BLUETOOTH_TURN_ON), Action.TURN_ON_BLUETOOTH), texts.text(Msg.BLUETOOTH_OFF_TITLE))
+            !bluetooth.listening && bluetooth.missingPermission -> row(texts.text(Msg.BLUETOOTH_NEEDS_PERMISSION), bad,
+                Offer(texts.text(Msg.ALLOW), Action.ALLOW_BLUETOOTH))
+            !bluetooth.error.isNullOrEmpty() -> row(bluetooth.error, bad)
+            bluetooth.listening -> {
+                val text = when {
+                    bluetooth.links > 0 -> texts.text(Msg.BLUETOOTH_LINKS, bluetooth.links, bluetooth.maxLinks)
+                    bluetooth.canLookForOthers -> texts.text(Msg.BLUETOOTH_LOOKING)
+                    else -> texts.text(Msg.BLUETOOTH_FOUND_ONLY)
+                }
+                if (bluetooth.canLookForOthers && bluetooth.lookingNeedsPermission) {
+                    row(text + "\n" + texts.text(Msg.BLUETOOTH_NO_SCAN), Item.Connection.State.LIVE, Offer(texts.text(Msg.ALLOW), Action.ALLOW_BLUETOOTH))
+                } else row(text, Item.Connection.State.LIVE)
+            }
+            bluetooth.wanted -> row(texts.text(Msg.STARTING), idle)
+            else -> row(texts.text(Msg.BLUETOOTH_IDLE), idle, Offer(texts.text(Msg.BLUETOOTH_START), Action.START_BLUETOOTH))
+        }
+    }
+
+    /** What the hops, fewest and most, allow to say. Nobody proves them, and a relay could lie, so the text stays careful. */
+    fun pathText(path: NetworkReply.Path, texts: NetworkTexts): String {
+        if (path.over == "fixed") return texts.text(Msg.FIXED_ROUTE)
+        val (fewest, most) = hops(path) ?: return texts.text(Msg.PATH_IN_REACH)
+        return when {
+            fewest == 1 && most == 1 -> texts.text(Msg.PATH_DIRECT)
+            fewest == most -> texts.text(if (fewest == 2) Msg.PATH_HOPS_ONE_DEVICE else Msg.PATH_HOPS_OTHER_DEVICES, fewest)
+            fewest >= 2 -> texts.text(Msg.PATH_THROUGH_OTHERS)
+            else -> texts.text(Msg.PATH_IN_REACH) // The length is not known yet: one device or several are possible.
+        }
+    }
+
+    private fun hops(path: NetworkReply.Path): Pair<Int, Int>? {
+        val fewest = path.fewest?.takeIf { it >= 1 } ?: return null
+        return fewest to maxOf(path.most ?: fewest, fewest)
+    }
+
+    private fun rings(path: NetworkReply.Path): Int {
+        val (fewest, most) = hops(path) ?: return 0
+        // Only what is certain is drawn: the devices that every path of this length has to cross.
+        return if (fewest == 1 && most != 1) 0 else (fewest - 1).coerceIn(0, MOST_RINGS)
+    }
+
+    private fun reachedRow(person: NetworkReply.Person, name: String, last: Boolean, texts: NetworkTexts): Item.Person {
+        val path = person.path!!
+        val text = pathText(path, texts)
+        return Item.Person("person:${person.id}", person.id, name, text, null, null, Line.Branch(rings(path), last),
+            texts.text(Msg.PERSON_IN_REACH, name, text), texts.text(Msg.WRITE_TO, name))
+    }
+
+    private fun awayRow(person: NetworkReply.Person, name: String, known: Boolean, clock: Clock, texts: NetworkTexts): Item.Person {
+        // With the network off nothing is known, so no time is shown.
+        val last = if (!known) null else person.reachedMs?.let { texts.text(Msg.LAST_REACHED, clock.whenReached(it)) } ?: texts.text(Msg.NOT_REACHED_YET)
+        val looking = texts.text(Msg.LOOKING).takeIf { person.looking }
+        val waiting = person.waiting.takeIf { it > 0 }?.let { texts.plural(Plural.MESSAGES_WAITING, it, it) }
+        val description = listOfNotNull(texts.text(Msg.PERSON_AWAY, name), last, looking, waiting).joinToString(". ")
+        return Item.Person("person:${person.id}", person.id, name, last, looking, waiting, Line.Away, description, texts.text(Msg.WRITE_TO, name))
+    }
+
+    private fun relay(input: NetworkInput, reply: NetworkReply?, clock: Clock, texts: NetworkTexts): Item.Relay {
+        val on = reply?.relay ?: input.relayOn
+        val text = when {
+            !input.running -> texts.text(Msg.RELAY_WAITING)
+            !on -> texts.text(Msg.RELAY_OFF)
+            reply?.passedOn == null -> texts.plural(Plural.RELAY_COUNT_UNKNOWN, 0, 0)
+            reply.sinceMs == null -> texts.plural(Plural.RELAY_COUNT_UNKNOWN, reply.passedOn.toInt(), reply.passedOn.toInt())
+            else -> texts.plural(Plural.RELAY_COUNT, reply.passedOn.toInt(), reply.passedOn.toInt(), clock.time(reply.sinceMs))
+        }
+        return Item.Relay("relay", texts.text(Msg.RELAY_TITLE), text, on)
+    }
+
+    /** The last three lines that say something a person understands. Links are not among them. */
+    private fun lately(
+        reply: NetworkReply, known: Set<String>, name: (String) -> String, clock: Clock, texts: NetworkTexts,
+    ): List<Item.Log> = reply.lately.mapNotNull { event ->
+        val who = event.contact
+        val text = when (event.what) {
+            "confirmed" -> who?.takeIf { it in known }?.let { texts.text(Msg.LATELY_CONFIRMED, name(it)) }
+            "path_found" -> who?.takeIf { it in known }?.let {
+                when (event.hops) {
+                    null -> texts.text(Msg.LATELY_FOUND, name(it))
+                    1 -> texts.text(Msg.LATELY_FOUND_DIRECT, name(it))
+                    else -> texts.text(Msg.LATELY_FOUND_HOPS, name(it), event.hops)
+                }
+            }
+            "path_lost" -> who?.takeIf { it in known }?.let { texts.text(Msg.LATELY_LOST, name(it)) }
+            "passed_on" -> event.count?.toInt()?.let { texts.plural(Plural.LATELY_PASSED_ON, it, it) }
+            else -> null
+        }
+        text?.let { event to it }
+    }.take(LATELY_LINES).mapIndexed { index, (event, text) -> Item.Log("log:$index", clock.short(event.atMs), text, clock.widest) }
+
+    private class Clock(private val times: NetworkTimes, private val now: Long, private val texts: NetworkTexts) {
+        private val clock = DateTimeFormatter.ofPattern(if (times.is24Hour) "H:mm" else "h:mm a", times.locale)
+        private val date = DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM).withLocale(times.locale)
+        private val short = DateTimeFormatter.ofPattern("d MMM", times.locale)
+        private fun at(ms: Long) = Instant.ofEpochMilli(ms).atZone(times.zone)
+        private fun daysAgo(ms: Long) = at(now).toLocalDate().toEpochDay() - at(ms).toLocalDate().toEpochDay()
+
+        fun time(ms: Long): String = clock.format(at(ms))
+
+        /** "9:40" today, "yesterday", the weekday within a week, then the date. */
+        fun whenReached(ms: Long): String = when (daysAgo(ms)) {
+            in Long.MIN_VALUE..0 -> time(ms)
+            1L -> texts.text(Msg.YESTERDAY)
+            in 2..WEEK_DAYS -> at(ms).dayOfWeek.getDisplayName(TextStyle.FULL, times.locale)
+            else -> date.format(at(ms))
+        }
+
+        /** The longest text that the column of the log can hold in this format: a late and an early time, and a day. */
+        val widest: String by lazy {
+            val day = LocalDate.of(2000, 12, 28)
+            listOf(time(day.atTime(0, 0).atZone(times.zone).toInstant().toEpochMilli()),
+                time(day.atTime(10, 22).atZone(times.zone).toInstant().toEpochMilli()),
+                time(day.atTime(22, 22).atZone(times.zone).toInstant().toEpochMilli()),
+                short.format(day)).maxByOrNull { it.length }!!
+        }
+
+        /** For the narrow column of the log: the time today, otherwise the day. */
+        fun short(ms: Long): String = if (daysAgo(ms) <= 0) time(ms) else short.format(at(ms))
+    }
+}

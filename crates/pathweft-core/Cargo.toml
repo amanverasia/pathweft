@@ -6,7 +6,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# Test helpers that production code must not use. The node crate enables it for its own tests.
+test-support = []
+
 [dependencies]
+base64 = "0.23"
 hex = "0.4"
 serde.workspace = true
 serde_json.workspace = true

@@ -1,5 +1,8 @@
 # Relay mailbox prototype
 
+> This page describes Pathweft 0.1.0. The current design, with its limits, two-key identities and invite codes, is in [Relay mailbox specification](relay-mailbox-spec.md).
+
+
 Alice sends, a designated relay stores, and Bob collects automatically when his node is running. The prototype supports direct loopback connections and paths discovered over configured neighbour links. Both modes use privately provisioned credentials.
 
 ## Run the prototype

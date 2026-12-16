@@ -22,7 +22,8 @@ print(json.dumps({"code": result.returncode, "stdout": result.stdout, "stderr": 
 
 
 class AndroidNode(Node):
-    PACKAGE = "org.estudely.pathweft"
+    PACKAGE = "com.pathweft.app.debug"
+    SCREEN = "org.estudely.pathweft.MainActivity"
 
     def __init__(self, spec):
         super().__init__({**spec, "binary": "/unused-on-android"})
@@ -60,7 +61,7 @@ class AndroidNode(Node):
         raise ValueError("unsupported Android management operation")
 
     def prepare(self):
-        self.adb("shell", "am", "start", "-n", self.PACKAGE + "/.MainActivity")
+        self.adb("shell", "am", "start", "-n", self.PACKAGE + "/" + self.SCREEN)
         self.root = "app-private Pathweft state (persistent identity retained)"
         self.original_settings = self.control("settings")
         self.original_running = self.control("status").get("running", False)
@@ -70,12 +71,12 @@ class AndroidNode(Node):
         self.info = {"hostname": self.adb("shell", "getprop", "ro.product.model").strip(),
                      "os": "Android " + self.adb("shell", "getprop", "ro.build.version.release").strip(),
                      "architecture": self.adb("shell", "getprop", "ro.product.cpu.abi").strip(),
-                     "version": "Pathweft Android 0.1.0 debug", "root": self.root}
+                     "version": "Pathweft Android debug build", "root": self.root}
         print(f"{self.name}: {self.info['hostname']} / {self.info['os']} {self.info['architecture']}", flush=True)
 
     def start(self, nodes, relay=None):
-        self.adb("shell", "am", "start", "-W", "-n", self.PACKAGE + "/.MainActivity")
-        config = {"name": self.name, "listen": "0.0.0.0:0",
+        self.adb("shell", "am", "start", "-W", "-n", self.PACKAGE + "/" + self.SCREEN)
+        config = {"name": self.name, "listen": "0.0.0.0:0", "protected_links": False, "forward_secrecy": False, "discovery": False,
                   "contacts": [node.identity["public_key"] for node in nodes if node != self], "routes": []}
         if relay is not None:
             config["relay"] = relay
@@ -121,7 +122,7 @@ class AndroidNode(Node):
             if self.original_settings is not None:
                 self.control("configure", self.original_settings)
             if self.original_running:
-                self.adb("shell", "am", "start", "-W", "-n", self.PACKAGE + "/.MainActivity")
+                self.adb("shell", "am", "start", "-W", "-n", self.PACKAGE + "/" + self.SCREEN)
                 self.control("start")
             self.root = None
 

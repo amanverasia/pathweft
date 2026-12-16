@@ -18,3 +18,7 @@ qrcode = { version = "=0.14.1", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time"] }
+uuid.workspace = true
+
+[dev-dependencies]
+pathweft-node = { path = "../pathweft-node", features = ["test-support"] }
