@@ -48,7 +48,7 @@
 
   <main id="text">
     <h1>Privacy <em>policy</em></h1>
-    <p class="when">For the Android app Pathweft (com.pathweft.app) and the website pathweft.com.<br>Last changed on 16 December 2026.</p>
+    <p class="when">For the Android app Pathweft (com.pathweft.app) and the website pathweft.com.<br>Last changed on 17 December 2026.</p>
 
     <section class="short" aria-labelledby="short">
       <h2 id="short">In short</h2>
@@ -100,12 +100,14 @@
     <section aria-labelledby="nearby">
       <h2 id="nearby">What someone nearby can notice</h2>
       <p>While Pathweft is on, your phone sends a short Bluetooth signal so that other phones can find it. The signal says that it comes from Pathweft and contains no name. It also carries a number that other phones use to connect, and that stays the same while Pathweft runs. Anyone with a Bluetooth scanner can tell from it that a device with Pathweft is near, and can recognise the same phone while it is in range, also after Android has changed its Bluetooth address.</p>
-      <p>They can also see that data is being sent, when, and how much. They cannot see what it says or whom it is for. If you do not want to be noticed, switch Pathweft off.</p>
+      <p>On Wi-Fi, Pathweft sends a local signal about every 20 seconds. Anyone on that network can see when your device is present, its network address and the port it offers for connections. The signal carries a fresh random number and no name or key. Android chooses a new port each time you join a network. A desktop can keep the same port across networks, which can help someone recognise it. Turn off “Find paths by itself” to stop these signals.</p>
+      <p>Anyone on the same Wi-Fi can join as a neighbour. A neighbour who already knows a public key can check whether a search is for that key and may be able to tell who started it. Neighbours can also infer how many devices you hear, whether your device reports external power and whether they see the same device over Bluetooth.</p>
+      <p>The network operator can see which devices connect directly, when and how much data they exchange. Message contents remain encrypted. To stop participating, switch Pathweft off.</p>
     </section>
 
     <section aria-labelledby="internet">
       <h2 id="internet">Wi-Fi and the internet</h2>
-      <p>Pathweft works without both. While it is on, it also accepts connections from the local network that your phone is in. It uses the internet only in these two cases:</p>
+      <p>Pathweft works without both. While it is on and your phone is on a Wi-Fi, it finds the other phones with Pathweft on that Wi-Fi by itself (see above), connects to them and accepts their connections, as it does over Bluetooth. The app sends discovery signals only on the selected local network. Direct connections follow Android’s routing rules and can use a VPN or mobile data. These two features also use the internet:</p>
       <ul>
         <li>You join a mailbox, or you enter the address of a relay or of another device yourself. A mailbox is a device that keeps sealed messages for someone who is away.</li>
         <li>Someone you added uses a mailbox. If your message cannot reach this person directly, your phone leaves a sealed copy there. Pathweft’s mailbox software deletes it once it has been collected, or after 7 days at the latest.</li>
@@ -127,7 +129,7 @@
         <dt>Starting with the phone</dt>
         <dd>If you left Pathweft on, it starts again after you have restarted and unlocked your phone.</dd>
         <dt>Network access</dt>
-        <dd>For the connections in the section above.</dd>
+        <dd>For the connections in the sections above, and to hear the signals of other phones with Pathweft on the same Wi-Fi.</dd>
       </dl>
       <p>Pathweft does not ask for your location, your address book, your phone number, your files or your microphone.</p>
     </section>
