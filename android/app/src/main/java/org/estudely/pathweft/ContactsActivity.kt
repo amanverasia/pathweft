@@ -1,234 +1,109 @@
 package org.estudely.pathweft
 
 import android.app.Activity
-import android.app.AlertDialog
+import android.content.Intent
 import android.os.Bundle
-import android.text.InputFilter
+import android.os.Handler
+import android.os.Looper
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
-import android.widget.Button
-import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
-import android.widget.TextView
-import android.widget.Toast
-import org.json.JSONArray
-import org.json.JSONObject
 
-/** Owner-only screen listing pinned contacts and the personal block list (E-14). */
+/**
+ * The list of people (D-56): everybody the owner added, by name, and below them the blocked ones, which the Network
+ * screen leaves out. A tap opens the page of the person ([PersonActivity]), where they can be blocked, unblocked,
+ * renamed and reported; nothing on this list does that by itself (E-14 moved there).
+ */
 class ContactsActivity : Activity() {
-    private lateinit var root: LinearLayout
+    private val handler = Handler(Looper.getMainLooper())
+    private val texts by lazy { PersonResourceTexts(resources) }
+    private lateinit var look: Look
+    private lateinit var list: LinearLayout
     private lateinit var activeList: LinearLayout
     private lateinit var blockedList: LinearLayout
     private var renderSeq = 0
+    private var shown: List<PersonModel.PeopleItem>? = null
+    /** The last read that worked: a later one that fails keeps it on the list, with the error above it. */
+    private var lastRead: PersonListRead.Result.Read? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         NodeController.initialize(this)
-        root = LinearLayout(this).apply {
+        look = Look(this)
+        val head = PersonHead(this, look, back = { finish() }, more = null)
+        head.title.setText(R.string.person_people_title)
+        activeList = LinearLayout(this).apply { id = R.id.contacts_active_list; orientation = LinearLayout.VERTICAL }
+        blockedList = LinearLayout(this).apply { id = R.id.contacts_blocked_list; orientation = LinearLayout.VERTICAL }
+        list = LinearLayout(this).apply {
             id = R.id.contacts_screen_list
             orientation = LinearLayout.VERTICAL
-            val padding = (16 * resources.displayMetrics.density).toInt()
-            setPadding(padding, padding, padding, padding)
+            setPadding(0, look.px(4f), 0, look.px(24f))
+            addView(activeList, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(blockedList, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
-        setScreen(ScrollView(this).apply { addView(root) })
+        setScreen(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(look.ground)
+            addView(head, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(ScrollView(this@ContactsActivity).apply { addView(list) }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        })
     }
 
+    /** Read again each time: a person may have been blocked, unblocked or renamed on their page meanwhile. */
     override fun onResume() {
         super.onResume()
-        render()
+        read(++renderSeq)
     }
 
-    private fun render() {
-        val seq = ++renderSeq
-        val density = resources.displayMetrics.density
-        root.removeAllViews()
-        root.addView(TextView(this).apply {
-            setText(R.string.contacts_title)
-            textSize = 24f
-        })
-        root.addView(TextView(this).apply {
-            setText(R.string.contacts_intro)
-            setPadding(0, (8 * density).toInt(), 0, (12 * density).toInt())
-        })
-        root.addView(TextView(this).apply {
-            setText(R.string.contacts_active_title)
-            textSize = 20f
-            setPadding(0, (8 * density).toInt(), 0, (4 * density).toInt())
-        })
-        activeList = LinearLayout(this).apply {
-            id = R.id.contacts_active_list
-            orientation = LinearLayout.VERTICAL
-        }
-        root.addView(activeList)
+    override fun onPause() {
+        renderSeq++
+        handler.removeCallbacksAndMessages(null)
+        super.onPause()
+    }
 
-        root.addView(TextView(this).apply {
-            setText(R.string.contacts_blocked_title)
-            textSize = 20f
-            setPadding(0, (24 * density).toInt(), 0, (4 * density).toInt())
-        })
-        root.addView(TextView(this).apply {
-            setText(R.string.contacts_blocked_intro)
-            setPadding(0, 0, 0, (8 * density).toInt())
-        })
-        blockedList = LinearLayout(this).apply {
-            id = R.id.contacts_blocked_list
-            orientation = LinearLayout.VERTICAL
-        }
-        root.addView(blockedList)
-
-        val keys = JSONObject(NodeController.settings()).optJSONArray("contacts") ?: JSONArray()
-        NodeController.submit("contact_ids", JSONObject().put("keys", keys)) { idsResponse ->
-            NodeController.submit("contact_blocks") { blocksResponse ->
-                runOnUiThread {
-                    if (isFinishing || isDestroyed || seq != renderSeq) return@runOnUiThread
-                    activeList.removeAllViews()
-                    blockedList.removeAllViews()
-                    if (!idsResponse.optBoolean("ok")) {
-                        activeList.addView(TextView(this).apply {
-                            text = idsResponse.optString("error", "Contacts could not be read")
-                        })
-                        return@runOnUiThread
+    /** A read that fails says so and is tried again a little later, while the list is in front. */
+    private fun read(seq: Int) {
+        PersonListRead.load(this) { result ->
+            ifOpen {
+                if (seq != renderSeq) return@ifOpen
+                show(when (result) {
+                    is PersonListRead.Result.Read -> {
+                        lastRead = result
+                        PersonModel.people(result.sections, result.problem, texts)
                     }
-                    if (!blocksResponse.optBoolean("ok")) {
-                        blockedList.addView(TextView(this).apply {
-                            text = blocksResponse.optString("error", "Block list could not be read")
-                        })
-                        return@runOnUiThread
+                    is PersonListRead.Result.Failed -> {
+                        handler.postDelayed({ if (seq == renderSeq) read(seq) }, RETRY_MS)
+                        PersonModel.people(lastRead?.sections, lastRead?.problem, texts, failed = result.error)
                     }
-                    val found = idsResponse.getJSONObject("result").getJSONArray("contacts")
-                    val split = ContactChoices.split(List(found.length()) {
-                        val item = found.getJSONObject(it)
-                        ContactChoices.Entry(
-                            item.getString("key"),
-                            item.optString("id").ifEmpty { null },
-                            item.optString("error").ifEmpty { null },
-                        )
-                    })
-                    split.problem?.let { problem ->
-                        activeList.addView(TextView(this).apply {
-                            text = problem
-                            setPadding(0, 0, 0, (8 * density).toInt())
-                        })
-                    }
-                    val blockedIds = ContactBlocks.parseBlockedIds(blocksResponse)
-                    val sections = ContactBlocks.buildSections(
-                        split.usable,
-                        blockedIds,
-                        ContactNames.read(this),
-                        NodeController.mappedMailboxLabels(),
-                    )
-                    if (sections.active.isEmpty()) {
-                        activeList.addView(TextView(this).apply { setText(R.string.contacts_active_empty) })
-                    } else {
-                        for (entry in sections.active) {
-                            activeList.addView(Button(this).apply {
-                                isAllCaps = false
-                                text = ContactBlocks.describeActive(entry)
-                                setOnClickListener { confirmBlock(entry) }
-                            })
-                            addContactActions(activeList, entry)
-                        }
-                    }
-                    if (sections.blocked.isEmpty()) {
-                        blockedList.addView(TextView(this).apply { setText(R.string.contacts_blocked_empty) })
-                    } else {
-                        for (entry in sections.blocked) {
-                            blockedList.addView(Button(this).apply {
-                                isAllCaps = false
-                                text = ContactBlocks.describeBlocked(entry)
-                                setOnClickListener { confirmUnblock(entry) }
-                            })
-                            if (entry.key != null) addContactActions(blockedList, entry)
-                        }
-                    }
-                }
+                })
             }
         }
     }
 
-    private fun addContactActions(list: LinearLayout, entry: ContactBlocks.Entry) {
-        val actions = LinearLayout(this)
-        fun action(viewId: Int, label: String, open: () -> Unit) = actions.addView(Button(this).apply {
-            id = viewId
-            isAllCaps = false
-            text = label
-            contentDescription = "$label for ${ContactBlocks.displayName(entry)}"
-            setOnClickListener { open() }
-        }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        action(R.id.contact_rename, getString(R.string.contact_rename)) { rename(entry) }
-        action(R.id.contact_mailbox_drop, ContactMailboxDrop.TITLE) { ContactMailboxDropDialog(this, entry).show() }
-        action(R.id.contact_report, getString(R.string.report)) { TermsDialogs(this).report("person ${entry.id}") }
-        list.addView(actions)
-    }
-
-    private fun rename(entry: ContactBlocks.Entry) {
-        val key = entry.key ?: return
-        val names = ContactNames.read(this)
-        val input = EditText(this).apply {
-            id = R.id.contact_name
-            setHint(R.string.contact_name_hint)
-            isSingleLine = true
-            filters = arrayOf(InputFilter.LengthFilter(Contacts.MAX_NAME))
-            setText(names[key].orEmpty())
-        }
-        val dialog = AlertDialog.Builder(this)
-            .setTitle(getString(R.string.contact_rename_title, SavedMessages.shortId(entry.id)))
-            .setMessage(R.string.contact_name_note)
-            .setView(input)
-            .setNegativeButton(android.R.string.cancel, null)
-            .setPositiveButton(R.string.contact_rename_save, null)
-            .show()
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-            val label = Contacts.label(input.text.toString())
-            val keys = JSONObject(NodeController.settings()).optJSONArray("contacts") ?: JSONArray()
-            val taken = label?.let { Contacts.similar(List(keys.length(), keys::getString), names, key, it) }
-            if (taken != null) {
-                input.error = getString(R.string.contact_name_taken, names[taken])
-                return@setOnClickListener
-            }
-            ContactNames.save(this, key, label)
-            dialog.dismiss()
-            render()
+    private fun show(items: List<PersonModel.PeopleItem>) {
+        if (items == shown) return
+        shown = items
+        activeList.removeAllViews()
+        blockedList.removeAllViews()
+        var target = activeList
+        for (item in items) {
+            if (item is PersonModel.PeopleItem.Heading) target = blockedList
+            target.addView(when (item) {
+                is PersonModel.PeopleItem.Heading -> look.personListHeading(this, item.text)
+                is PersonModel.PeopleItem.Note -> look.personListNote(this, item.text)
+                is PersonModel.PeopleItem.Person -> PersonListRow(this, look) { open(it) }.apply { bind(item) }
+            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
     }
 
-    private fun confirmBlock(entry: ContactBlocks.Entry) {
-        AlertDialog.Builder(this)
-            .setTitle(getString(R.string.contacts_block_title, ContactBlocks.displayName(entry)))
-            .setMessage(ContactBlocks.blockConfirmMessage(entry))
-            .setPositiveButton(R.string.contacts_block_action) { _, _ ->
-                val payload = JSONObject().put("contact", entry.id)
-                entry.key?.let { payload.put("public_key", it) }
-                NodeController.submit("contact_block", payload) { response ->
-                    runOnUiThread {
-                        if (isFinishing || isDestroyed) return@runOnUiThread
-                        val message = if (response.optBoolean("ok")) NodeController.lastMessage
-                        else response.optString("error", "Could not block contact")
-                        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
-                        render()
-                    }
-                }
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
+    private fun open(id: String) {
+        val name = (shown.orEmpty().firstOrNull { it is PersonModel.PeopleItem.Person && it.id == id } as? PersonModel.PeopleItem.Person)?.name
+        startActivity(Intent(this, PersonActivity::class.java).putExtra(PersonActivity.EXTRA_CONTACT, id)
+            .putExtra(PersonActivity.EXTRA_NAME, name))
     }
 
-    private fun confirmUnblock(entry: ContactBlocks.Entry) {
-        AlertDialog.Builder(this)
-            .setTitle(getString(R.string.contacts_unblock_title, ContactBlocks.displayName(entry)))
-            .setMessage(ContactBlocks.unblockConfirmMessage(entry))
-            .setPositiveButton(R.string.contacts_unblock_action) { _, _ ->
-                NodeController.submit("contact_unblock", JSONObject().put("contact", entry.id)) { response ->
-                    runOnUiThread {
-                        if (isFinishing || isDestroyed) return@runOnUiThread
-                        val message = if (response.optBoolean("ok")) NodeController.lastMessage
-                        else response.optString("error", "Could not unblock contact")
-                        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
-                        render()
-                    }
-                }
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
+    private companion object {
+        const val RETRY_MS = 2_000L
     }
 }

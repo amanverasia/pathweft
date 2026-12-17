@@ -19,7 +19,7 @@ Pathweft sends text straight from phone to phone over Bluetooth. There is no acc
 2. Turn on the switch at the top. Android asks up to three questions: about local connections, notifications and **Nearby devices**. Allow all of them. Pathweft does not use your location.
 3. Check that the line below the name says **On since …** and that Bluetooth says **Looking for devices nearby**. If your phone's Bluetooth is off, tap **Turn on Bluetooth**.
 
-Pathweft now also works while you use other apps. Android shows a notification as long as it runs. It starts again by itself after the phone restarts, after an update and after Android closed it to free memory, until you turn the switch off (or tap **Stop** in the notification). After a restart this happens once you have unlocked the phone. If Android does not let it start, a quiet notification says that Pathweft is off. Tap it to open Pathweft, which starts again. If you stopped Pathweft with Android's **Force stop**, open the app once.
+Pathweft now also works while you use other apps. Android shows a notification as long as it runs. It starts again by itself after the phone restarts, after an update and after Android closed it to free memory, until you turn the switch off (or tap **Stop** in the notification). If it should not come back after the phone restarts, turn off **Start by itself** in **Settings**. After a restart this happens once you have unlocked the phone. If Android does not let it start, a quiet notification says that Pathweft is off. Tap it to open Pathweft, which starts again. If you stopped Pathweft with Android's **Force stop**, open the app once.
 
 ## 3. Add each other
 
@@ -32,35 +32,39 @@ Pathweft now also works while you use other apps. Android shows a notification a
 
 Did you get a card some other way, for example by mail? Then first compare the 30-digit code with the person, in person or in a call. If any digit differs, do not add the contact.
 
-A moment later, each of you sees the other below **Bluetooth**, with the word **Direct**. Somebody who is out of reach is under **No path right now**.
+A moment later, each of you sees the other below **Bluetooth**, with the word **Direct**. Somebody who is out of reach is under **No path right now**. Tap a person to open their page: how your messages reach them, and their safety code. Compare the code when you meet; if you both see the same digits, you are really writing to each other.
 
 ## 4. Send a message
 
-1. Tap the speech bubble next to the person.
-2. Write something and tap **Send**. Below your message you see what happened to it:
-   - **Queued:** it waits on your phone.
-   - **Awaiting receipt:** it is on its way.
-   - **Delivered:** it is on the other phone. That does not mean the person has read it.
+1. Tap the speech bubble next to the person on the Network screen, or open **Chats** at the bottom and tap the chat (**New chat** starts one).
+2. Below the name you see whether there is a path to the person now ("Direct", "2 hops"), or "Looking…" while Pathweft looks for them.
+3. Write something and tap **Send**. Below your message you see what happened to it:
+   - **on its way:** it went out and the other phone has not confirmed it yet.
+   - **waiting:** there is no path yet. It stays on your phone and goes out by itself.
+   - **delivered:** it is on the other phone. That does not mean the person has read it.
+   - **not confirmed** or **not delivered:** its 7 days ended without a confirmation. Pathweft no longer sends it.
+4. Tap your message to see when it was first sent, over what, and when the other phone confirmed it.
 
-Is your friend out of reach? Leave Pathweft running. The message waits for up to 7 days and is sent when your phones meet again. Up to 16 messages can wait for one person.
+In **Chats** a dot before each name shows who is in reach: filled, or an empty ring without a path. Is your friend out of reach? Leave Pathweft running. The message waits for up to 7 days and is sent when your phones meet again. Up to 16 messages can wait for one person. **Delete chat** is behind the three dots at the top right of a chat.
 
 ## 5. Make a group
 
 1. First, everyone adds everyone else as a contact (step 3).
-2. Tap **Chats**, then **Groups**, then **New group**, and give it a name.
-3. Tap **Invite a contact**. Invite one person at a time, and keep your phones close together.
-4. The other person sees **1 group invitation waits for you** at the top of Pathweft, taps **Review**, then the invitation, then **Accept**.
-5. Tap **Refresh** until that person is a member. Then invite the next one.
-6. Tap **Open chat**.
+2. Tap **Chats**, then **New group** below your chats, and give it a name.
+3. Tap **Invite a person**. You can invite up to four people while their invitations wait, and invite more as they answer. Keep your phone close to each of theirs: an invitation goes only straight from one phone to the other, not through other devices.
+4. The other person sees **1 group invitation waits for you** in **Chats** and on the Network screen, taps **Review**, then **Accept**.
+5. Wait on the group's page until each person is listed as a member. It updates by itself, and lists the invitations that still wait.
+6. Tap **Open chat**. In a group, tap your message to see who has it.
 
-A member who was away gets the missed messages from any other member they meet, even if the author is not there.
+A member who was away gets the missed messages from any other member they meet, even if the author is not there. To get to a group's page from its chat, tap the three dots at the top right, then **Group details**. **Leave group** is at the end of that page. An admin removes someone with the three dots on their row; the same dots let you block someone who is not your contact.
 
 ## Good to know
 
 - **Phones pass messages on.** A phone between two others can carry their messages, but it cannot read them. That is how you reach someone who is too far away. Leave **Pass messages on for others** on to help.
 - **Flight mode and Bluetooth.** If you switch Bluetooth off, Pathweft waits. It goes on by itself when you switch it on again.
 - **There is no backup.** Your identity, contacts and messages exist only on your phone. If you uninstall Pathweft or lose the phone, they are gone, and your friends have to add you again.
-- **Blocking and reporting.** Tap the person. In the list that opens, tap them again and choose **Block**. Their messages no longer reach you, and Pathweft does not tell them. With **Report** in the same list you can tell us about them. To report one message, hold it.
+- **Blocking, reporting and deleting.** Open the person's page (tap them on the Network screen) and tap **Block** at the end. Their messages no longer reach you, and Pathweft does not tell them. **Report** and **Delete contact** are behind the three dots at the top right; deleting removes your chat with them, they are not told, and you can add them again from their card. To report one message, hold it. **Settings → Blocked people** lists everyone you blocked; you can unblock them there.
+- **Other apps.** When another app asks to use your Pathweft network, **Apps** at the bottom shows a number. Tap **Review**, tick the people it may reach and tap **Allow**, or **Refuse**. Under **Apps** you can change it later or end its access.
 - **What others can notice.** Someone nearby can tell that a Pathweft phone is there, but not read what you write.
 
 ## If it does not work
@@ -73,4 +77,4 @@ A member who was away gets the missed messages from any other member they meet, 
 
 If Android says the app is not compatible with your phone, its Android version is too old or it is a 32-bit system, which Pathweft does not support.
 
-Still stuck? Write to support@pathweft.com, or open an issue on the project page. Say which phones you have, which Android version and which Pathweft version (in **Settings**, above **Terms of use**), and what you saw. The project page is public, so leave out your contact card and your messages there.
+Still stuck? Write to support@pathweft.com, or open an issue on the project page. Say which phones you have, which Android version and which Pathweft version (at the end of **Settings**), and what you saw. The project page is public, so leave out your contact card and your messages there.

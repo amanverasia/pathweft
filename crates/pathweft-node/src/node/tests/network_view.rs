@@ -2,7 +2,11 @@
 use super::*;
 
 async fn view(peer: &Peer, watching: bool) -> Value {
-    let request = Request::Network { watching, start: 0 };
+    let request = Request::Network {
+        contact: None,
+        watching,
+        start: 0,
+    };
     let reply = peer.node().request(request).await;
     reply.result.unwrap()
 }
@@ -29,7 +33,7 @@ async fn watch(peer: &Peer, what: &str, ready: impl Fn(&Value) -> bool) -> Value
     until(peer, true, what, ready).await
 }
 
-async fn link(a: &Peer, b: &Peer) {
+pub(super) async fn link(a: &Peer, b: &Peer) {
     for (node, peer) in [(a, b), (b, a)] {
         let up = Request::LinkUp {
             address: peer.addr,
@@ -38,6 +42,72 @@ async fn link(a: &Peer, b: &Peer) {
         };
         assert!(node.node().request(up).await.ok);
     }
+}
+
+/// The row of one person, as their chat or their page asks for it.
+async fn person(peer: &Peer, contact: &Peer, watching: bool) -> Value {
+    let request = Request::Network {
+        contact: Some(contact.id),
+        watching,
+        start: 0,
+    };
+    peer.node().request(request).await.result.unwrap()
+}
+
+/// Keep the chat of `contact` open on `peer` until `ready` says that it is right.
+async fn chat_open(
+    peer: &Peer,
+    contact: &Peer,
+    what: &str,
+    ready: impl Fn(&Value) -> bool,
+) -> Value {
+    for _ in 0..300 {
+        let seen = person(peer, contact, true).await;
+        if ready(&seen) {
+            return seen;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    panic!("{what}: {}", person(peer, contact, true).await);
+}
+
+/// How many searches for `contact` failed.
+fn searches_for(peer: &Peer, contact: &Peer) -> usize {
+    let failed = peer.events_named("route_failed");
+    let named = |e: &&Value| e["details"]["destination"] == json!(contact.id);
+    failed.iter().filter(named).count()
+}
+
+async fn group_reach(peer: &Peer, group: NodeId) -> Value {
+    let reply = peer.node().request(Request::GroupReach { group }).await;
+    assert!(reply.ok, "{:?}", reply.error);
+    reply.result.unwrap()
+}
+
+fn member(reach: &Value, person: &Peer) -> Value {
+    let members = reach["members"].as_array().unwrap();
+    let row = members.iter().find(|row| row["id"] == json!(person.id));
+    row.unwrap_or_else(|| panic!("{} is missing: {reach}", person.name))
+        .clone()
+}
+
+/// A group of `owner` with `others` added, as `owner` sees it. Nothing has to reach them.
+async fn new_group(owner: &Peer, others: &[&Peer]) -> NodeId {
+    let create = Request::GroupCreate {
+        name: "Friends".into(),
+        channel: "test.groups".parse().unwrap(),
+    };
+    let created = owner.node().request(create).await.result.unwrap();
+    let group: NodeId = serde_json::from_value(created["group"].clone()).unwrap();
+    for other in others {
+        let add = Request::GroupAdd {
+            group,
+            contact: other.id,
+            label: String::new(),
+        };
+        assert!(owner.node().request(add).await.ok);
+    }
+    group
 }
 
 /// The clock on the wall says that the last sign of life of `contact` was so long ago, and so was
@@ -355,6 +425,7 @@ async fn many_people_come_in_pages() {
     let mut start = 0;
     loop {
         let request = Request::Network {
+            contact: None,
             watching: false,
             start,
         };
@@ -369,4 +440,243 @@ async fn many_people_come_in_pages() {
     }
     assert_eq!((seen.len(), start), (120, 100));
     a.stop().await;
+}
+
+/// D-56 step 2: the chat or the page of one person asks for their row only, and while it is open
+/// the node looks for that person and nobody else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_person_whose_chat_is_open_is_looked_for() {
+    let (mut a, b, c) = (Peer::new("A"), Peer::new("B"), Peer::new("C"));
+    let mut stranger = Peer::new("S");
+    stranger.start_with(&[], &[], true).await;
+    a.start_with(&[&b, &c], &[], true).await;
+    link(&a, &stranger).await;
+    a.wait_bound(1).await;
+    let quiet = person(&a, &b, false).await;
+    assert_eq!(quiet["people"].as_array().unwrap().len(), 1);
+    assert!(row(&quiet, &b).get("looking").is_none());
+    assert!(a.node().state.next_to_look_for().is_none(), "nobody looks");
+
+    // B's chat opens. The reply is today's, with only B's row.
+    let first = person(&a, &b, true).await;
+    assert_eq!(first["people"].as_array().unwrap().len(), 1);
+    assert_eq!(row(&first, &b)["looking"], true);
+    for key in [
+        "since_ms",
+        "now_ms",
+        "finds_paths",
+        "relay",
+        "passed_on",
+        "lately",
+    ] {
+        assert!(first.get(key).is_some(), "{key}: {first}");
+    }
+    let gone = |v: &Value| row(v, &b).get("looking").is_none();
+    chat_open(&a, &b, "no path to B", gone).await;
+    for _ in 0..30 {
+        assert!(gone(&person(&a, &b, true).await));
+        sleep(Duration::from_millis(100)).await;
+    }
+    let looked = searches_for(&a, &b);
+    assert!(looked >= 1);
+    assert_eq!(searches_for(&a, &c), 0, "only B is looked for");
+
+    // The chat closes. Then nobody is looked for, even when everybody is due again.
+    sleep(Duration::from_secs(16)).await;
+    a.node().state.view.new_neighbour();
+    assert!(a.node().state.next_to_look_for().is_none());
+    sleep(Duration::from_secs(4)).await;
+    assert_eq!((searches_for(&a, &b), searches_for(&a, &c)), (looked, 0));
+    for peer in [&mut a, &mut stranger] {
+        peer.stop().await;
+    }
+}
+
+/// The row of a person whose chat is open is the row of the Network screen, found by the same
+/// rules. Nobody is looked for for a blocked person or somebody who is no contact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chat_shows_the_row_of_the_network_screen_and_never_a_blocked_one() {
+    let (mut a, mut b, c, d) = (
+        Peer::new("A"),
+        Peer::new("B"),
+        Peer::new("C"),
+        Peer::new("D"),
+    );
+    let mut relay = Peer::new("R");
+    relay.start_with(&[], &[], true).await;
+    b.start_with(&[&a], &[], true).await;
+    a.start_with(&[&b, &c], &[], true).await;
+    link(&a, &relay).await;
+    link(&b, &relay).await;
+    a.wait_bound(1).await;
+    b.wait_bound(1).await;
+    a.node().state.contact_block(c.id).await.unwrap();
+    for _ in 0..10 {
+        for nobody in [&c, &d, &relay] {
+            assert_eq!(person(&a, nobody, true).await["people"], json!([]));
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert!(a.node().state.next_to_look_for().is_none());
+
+    let found = |v: &Value| row(v, &b)["path"]["hops"] == json!([2, 2]);
+    let chat = chat_open(&a, &b, "a path to B", found).await;
+    assert_eq!(chat["people"].as_array().unwrap().len(), 1);
+    let screen = view(&a, false).await;
+    assert_eq!(row(&chat, &b), row(&screen, &b));
+    assert_eq!(row(&chat, &b)["path"]["over"], "bluetooth");
+    sleep(Duration::from_secs(4)).await; // A search for C or D would have ended by now.
+    assert_eq!((searches_for(&a, &c), searches_for(&a, &d)), (0, 0));
+    for peer in [&mut a, &mut b, &mut relay] {
+        peer.stop().await;
+    }
+}
+
+/// D-56 step 2: who of a group is in reach, by the rule of the Network screen, without looking
+/// for anybody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_is_in_reach_by_the_rule_of_the_network_screen() {
+    let (mut a, mut b, c, d) = (
+        Peer::new("A"),
+        Peer::new("B"),
+        Peer::new("C"),
+        Peer::new("D"),
+    );
+    let mut relay = Peer::new("R");
+    relay.start_with(&[], &[], true).await;
+    b.start_with(&[&a], &[], true).await;
+    a.start_with(&[&b, &c, &d], &[], true).await;
+    link(&a, &relay).await;
+    link(&b, &relay).await;
+    a.wait_bound(1).await;
+    b.wait_bound(1).await;
+    // D is a contact, but not in the group.
+    let group = new_group(&a, &[&b, &c]).await;
+    for _ in 0..5 {
+        let reach = group_reach(&a, group).await;
+        assert_eq!(
+            (&reach["total"], &reach["in_reach"]),
+            (&json!(2), &json!(0))
+        );
+        assert_eq!(reach["members"].as_array().unwrap().len(), 2, "{reach}");
+        assert!(a.node().state.next_to_look_for().is_none(), "no search");
+        sleep(Duration::from_millis(100)).await;
+    }
+    let unreached = json!({"id": c.id, "contact": true, "in_reach": false});
+    assert_eq!(member(&group_reach(&a, group).await, &c), unreached);
+
+    // The Network screen finds B. Now B counts, over the first link of the path.
+    watch(&a, "a path to B", |v| row(v, &b)["path"].is_object()).await;
+    let reach = group_reach(&a, group).await;
+    let reached = json!({"id": b.id, "contact": true, "in_reach": true, "over": "bluetooth"});
+    assert_eq!(member(&reach, &b), reached);
+    assert_eq!(
+        (&reach["total"], &reach["in_reach"]),
+        (&json!(2), &json!(1))
+    );
+    let listed = reach.to_string();
+    assert!(!listed.contains(&a.id.to_string()) && !listed.contains(&d.id.to_string()));
+
+    // Without a sign of life for more than 10 minutes the path does not count, as on the screen.
+    // (First the screen closes, so that nobody looks for B again meanwhile.)
+    sleep(Duration::from_secs(16)).await;
+    no_sign_of_life(&a, &b, 11);
+    assert_eq!(member(&group_reach(&a, group).await, &b)["in_reach"], false);
+    a.node().state.view.reached(b.id, outbox::now_ms().unwrap());
+    assert_eq!(member(&group_reach(&a, group).await, &b), reached);
+    // A blocked member is never in reach.
+    a.node().state.contact_block(b.id).await.unwrap();
+    let blocked = json!({"id": b.id, "contact": true, "in_reach": false});
+    assert_eq!(member(&group_reach(&a, group).await, &b), blocked);
+    // A group this node does not keep is refused.
+    let unknown = a.node().request(Request::GroupReach { group: d.id }).await;
+    assert_eq!(unknown.error.as_deref(), Some("unknown group"));
+    for peer in [&mut a, &mut b, &mut relay] {
+        peer.stop().await;
+    }
+}
+
+/// A member who is no contact is reached only over the route the person set for them in this
+/// group, and only while a link that is open now carries their proof of the group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_only_member_is_in_reach_over_their_route_and_a_proven_link() {
+    use super::scoped_group::{ok, secured_trio, wait_for};
+    let t = secured_trio().await;
+    wait_for("a proven link", &t.b, || {
+        t.b.node().state.scoped_proven(t.group, t.c.id)
+    })
+    .await;
+    let reach = group_reach(&t.b, t.group).await;
+    let reached = json!({"id": t.c.id, "contact": false, "in_reach": true, "over": "fixed"});
+    assert_eq!(member(&reach, &t.c), reached);
+    // A is a contact of B, but B has no route to A and does not look for paths.
+    let unreached = json!({"id": t.a.id, "contact": true, "in_reach": false});
+    assert_eq!(member(&reach, &t.a), unreached);
+    assert_eq!(
+        (&reach["total"], &reach["in_reach"]),
+        (&json!(2), &json!(1))
+    );
+    let clear = Request::GroupRouteClear {
+        group: t.group,
+        peer: t.c.id,
+    };
+    ok(&t.b, clear).await;
+    let reach = group_reach(&t.b, t.group).await;
+    assert_eq!(member(&reach, &t.c)["in_reach"], false);
+}
+
+/// A group that the person left still lists the others, but nobody there is reachable for them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn group_reach_refuses_a_group_that_the_person_left() {
+    use super::scoped_group::secured_trio;
+    let t = secured_trio().await;
+    assert_eq!(group_reach(&t.b, t.group).await["total"], 2);
+    let left =
+        t.b.node()
+            .request(Request::GroupLeave { group: t.group })
+            .await;
+    assert!(left.ok, "{:?}", left.error);
+    let reply =
+        t.b.node()
+            .request(Request::GroupReach { group: t.group })
+            .await;
+    assert!(!reply.ok);
+    assert_eq!(reply.error.as_deref(), Some("not a member of this group"));
+}
+
+/// `group_reach` is the owner's: neither an app on the desktop socket nor one of a platform host
+/// can name it.
+#[test]
+fn apps_cannot_ask_who_of_a_group_is_in_reach() {
+    let group = Identity::generate().unwrap().id();
+    let asked = json!({"command": "group_reach", "group": group});
+    assert!(serde_json::from_value::<Request>(asked.clone()).is_ok());
+    assert!(serde_json::from_value::<AppOperation>(asked.clone()).is_err());
+    let mut with_pass = asked;
+    with_pass["pass"] = json!("ab".repeat(32));
+    assert!(serde_json::from_value::<AppRequest>(with_pass).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn network_view_reports_direct_wifi_over() {
+    let (mut a, mut b) = (Peer::new("A"), Peer::new("B"));
+    b.start_with(&[&a], &[], true).await;
+    a.start_with(&[&b], &[], true).await;
+    for (node, peer) in [(&a, &b), (&b, &a)] {
+        let up = Request::LinkUp {
+            address: peer.addr,
+            kind: DiscoveryLinkKind::DirectWifi,
+            expected_peer: None,
+        };
+        assert!(node.node().request(up).await.ok);
+    }
+    a.wait_bound(1).await;
+    b.wait_bound(1).await;
+    let found = watch(&a, "direct_wifi path to B", |v| {
+        row(v, &b)["path"].is_object()
+    })
+    .await;
+    assert_eq!(row(&found, &b)["path"]["over"], json!("direct_wifi"));
+    a.stop().await;
+    b.stop().await;
 }

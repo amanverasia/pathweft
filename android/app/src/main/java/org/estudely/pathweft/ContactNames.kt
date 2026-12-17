@@ -16,10 +16,14 @@ internal object ContactNames {
     fun read(context: Context): Map<String, String> =
         names(context).let { saved -> saved.keys().asSequence().associateWith { saved.optString(it, "") } }
 
-    /** Without a [label] the contact is shown by its short ID. */
-    fun save(context: Context, key: String, label: String?) {
+    /**
+     * Without a [label] the contact is shown by its short ID. [now]: written before this returns, on a worker, as the end
+     * of a delete needs it (E-66 review); otherwise in the background. False when it could not be written.
+     */
+    fun save(context: Context, key: String, label: String?, now: Boolean = false): Boolean {
         val names = names(context).apply { if (label == null) remove(key) else put(key, label) }
-        preferences(context).edit().putString("names", names.toString()).apply()
+        val edit = preferences(context).edit().putString("names", names.toString())
+        return if (now) edit.commit() else { edit.apply(); true }
     }
 
     /** Null until the owner was asked; empty when they left it out. */

@@ -38,6 +38,11 @@ internal class ChatCenter(
         revision++
     }
 
+    /** Something about a chat changed without a new message, for example the person left a group (E-66). */
+    fun changed() {
+        revision++
+    }
+
     private fun result(response: JSONObject): JSONObject? =
         response.takeIf { it.optBoolean("ok") }?.optJSONObject("result")
 
@@ -74,11 +79,12 @@ internal class ChatCenter(
             val groups = response.getJSONArray("groups")
             for (index in 0 until groups.length()) {
                 val group = groups.getJSONObject(index)
-                if (!group.optBoolean("owner_is_member")) continue
                 val key = ChatKey(group.getString("group"), true)
                 val item = activity(key.id)
                 if (item == null) { incomplete = true; continue }
-                rows.add(ChatInbox.row(key, group.optString("name"), item, owner, reads(owner, key)))
+                // A group the person left or was removed from stays, to read, until it is forgotten (E-66, D-62).
+                rows.add(ChatInbox.row(key, group.optString("name"), item, owner, reads(owner, key),
+                    member = group.optBoolean("owner_is_member")))
             }
             if (response.isNull("next_start")) break
             val next = response.optInt("next_start", -1)

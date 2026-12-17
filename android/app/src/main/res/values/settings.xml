@@ -1,0 +1,58 @@
+<resources>
+    <!-- The Settings place (D-56, mine/settings-*.png). Each text is "settings_" and the name of its entry in SettingsModel.kt, in lower case. -->
+    <string name="settings_title">Settings</string>
+    <string name="settings_start_by_itself">Start by itself</string>
+    <string name="settings_start_by_itself_text">Also after the phone restarts</string>
+    <string name="settings_find_paths">Find paths by itself</string>
+    <string name="settings_find_paths_text">Asks devices nearby for a way to your people</string>
+    <string name="settings_protect_links">Protect every link</string>
+    <string name="settings_protect_links_text">Encrypts each hop. Devices without it are refused</string>
+    <string name="settings_change_keys">Change keys as you write</string>
+    <string name="settings_change_keys_text">Experimental, not yet checked by outside experts</string>
+
+    <string name="settings_blocked">Blocked people</string>
+    <string name="settings_none">None</string>
+    <plurals name="settings_blocked_people">
+        <item quantity="one">%1$d person</item>
+        <item quantity="other">%1$d people</item>
+    </plurals>
+    <string name="settings_mailbox">Mailbox</string>
+    <string name="settings_mailbox_none">None. A relay can keep messages for you while you are away.</string>
+    <string name="settings_mailbox_on">On. A relay keeps messages for you while you are away.</string>
+    <string name="settings_mailbox_no_labels">On, but nobody can leave messages there yet.</string>
+    <string name="settings_mailbox_raw">Set up in the raw settings.</string>
+    <string name="settings_feeds">Feeds</string>
+    <plurals name="settings_feeds_followed">
+        <item quantity="one">Following %1$d feed</item>
+        <item quantity="other">Following %1$d feeds</item>
+    </plurals>
+    <string name="settings_when_on">Shown when Pathweft is on.</string>
+    <string name="settings_your_id">Your ID</string>
+    <string name="settings_your_id_text">%1$s Tap to copy it</string>
+    <string name="settings_your_id_spoken">Your ID, beginning %1$s. Tap to copy it.</string>
+    <string name="settings_your_id_unknown">Not known yet</string>
+    <string name="settings_raw">Log, fixed routes and raw settings</string>
+    <string name="settings_raw_text">For finding faults and for developers</string>
+    <string name="settings_row_spoken">%1$s, %2$s</string>
+
+    <!-- The log on the page "Log, fixed routes and raw settings" (RawLog.kt); its other lines are those of "Lately" on Network. -->
+    <string name="settings_log_link_opened">Link opened over %1$s</string>
+    <string name="settings_log_link_closed">Link closed over %1$s</string>
+    <string name="settings_log_over_bluetooth">Bluetooth</string>
+    <string name="settings_log_over_lan">the local network</string>
+    <string name="settings_log_over_direct_wifi">Direct Wi-Fi</string>
+    <string name="settings_log_over_other">another connection</string>
+    <string name="settings_log_title">Log of the network</string>
+    <string name="settings_log_empty">Nothing yet since Pathweft was switched on.</string>
+    <string name="settings_log_off">Pathweft keeps this log while it is on, and only in memory.</string>
+
+    <!-- Only on the screen, not in SettingsModel. -->
+    <string name="settings_id_copied">Your ID was copied.</string>
+    <string name="settings_id_clip">Pathweft ID</string>
+    <string name="settings_busy">Pathweft is busy. Try again.</string>
+    <string name="settings_not_saved">Pathweft could not save this choice. Try again.</string>
+    <string name="settings_back">Back</string>
+    <string name="settings_keys_off_title">Stop changing keys as you write?</string>
+    <string name="settings_keys_turn_off">Turn off</string>
+    <string name="settings_keys_keep_on">Keep on</string>
+</resources>

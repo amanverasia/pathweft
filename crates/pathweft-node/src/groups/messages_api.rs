@@ -423,6 +423,7 @@ impl Groups {
         .await
     }
 
+    /// One page in chat order (E-72). `since`: see [`messages::ChatPage::earlier`].
     pub(crate) async fn chat_page(
         &self,
         identity: Arc<Identity>,
@@ -430,12 +431,13 @@ impl Groups {
         blocked: Vec<NodeId>,
         start: usize,
         limit: usize,
-    ) -> Result<(Vec<messages::ChatRow>, Option<usize>)> {
+        since: Option<MessageId>,
+    ) -> Result<messages::ChatPage> {
         self.message_job(
             identity,
             group,
             || false,
-            move |store, env, _| store.chat_page(env.identity, &blocked, start, limit),
+            move |store, env, _| store.chat_page(env.identity, &blocked, start, limit, since),
         )
         .await
     }

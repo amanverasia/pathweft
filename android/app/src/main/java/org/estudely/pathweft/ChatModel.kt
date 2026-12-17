@@ -1,0 +1,588 @@
+package org.estudely.pathweft
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.FormatStyle
+import java.time.format.TextStyle
+import java.util.Locale
+
+/*
+ * What one chat shows (D-56, mine/chat-light.png): the name and the path at the top, the messages, and for an own
+ * message what happened to it. Worked out from the node's replies (a page of `personal_messages` or `group_messages`,
+ * `network` for the one person of a personal chat, `group_reach` for a group), the names the owner gave and the time.
+ * No Android types: GroupChatActivity only draws the result, and ChatModelTest checks every state.
+ */
+
+private fun long(from: JSONObject, key: String): Long? = if (from.has(key) && !from.isNull(key)) from.optLong(key) else null
+
+private fun hop(hops: JSONArray?, index: Int): Int? =
+    hops?.takeIf { it.length() > index && !it.isNull(index) }?.optInt(index, 0)?.takeIf { it >= 1 }
+
+/** The path to the one person of a personal chat: their row in the node's `network` reply. */
+internal data class ChatPersonReach(val path: Path?, val looking: Boolean, val reachedMs: Long?) {
+    /** [over] is "bluetooth", "lan", "direct_wifi", "other" or "fixed"; [fewest] and [most] are the hops, an estimate. */
+    data class Path(val over: String, val fewest: Int?, val most: Int?)
+
+    companion object {
+        /**
+         * The row of [contact] in a `network` reply. Asked with `contact`, the node sends only that row, and none for
+         * somebody blocked or not a contact; an older node sends everybody, and the row is picked out here.
+         */
+        fun parse(result: JSONObject, contact: String): ChatPersonReach? {
+            val people = result.optJSONArray("people") ?: return null
+            for (index in 0 until people.length()) {
+                val row = people.optJSONObject(index) ?: continue
+                if (row.optString("id") != contact) continue
+                val path = row.optJSONObject("path")?.let { found ->
+                    val hops = found.optJSONArray("hops")
+                    val over = if (found.has("over") && !found.isNull("over")) found.optString("over") else ""
+                    Path(over.ifEmpty { "other" }, hop(hops, 0), hop(hops, 1))
+                }
+                return ChatPersonReach(path, row.optBoolean("looking"), long(row, "reached_ms"))
+            }
+            return null
+        }
+    }
+}
+
+/** How many of the other members of a group are in reach now (`group_reach`). */
+internal data class ChatGroupReach(val total: Int, val inReach: Int) {
+    companion object {
+        fun parse(result: JSONObject): ChatGroupReach? {
+            val members = result.optJSONArray("members")
+            if (!result.has("total") && members == null) return null
+            val listed = List(members?.length() ?: 0) { members!!.optJSONObject(it) }.filterNotNull()
+            val total = (if (result.has("total")) result.optInt("total") else listed.size).coerceAtLeast(0)
+            val inReach = if (result.has("in_reach")) result.optInt("in_reach") else listed.count { it.optBoolean("in_reach") }
+            return ChatGroupReach(total, inReach.coerceIn(0, total))
+        }
+    }
+}
+
+internal class ChatTimes(val zone: ZoneId, val locale: Locale, val is24Hour: Boolean)
+
+internal data class ChatInput(
+    /** The node ID of the person, or the group's ID. */
+    val id: String,
+    val group: Boolean,
+    /** The name the owner gave the person, or the group's name; null when there is none. */
+    val name: String?,
+    /** The owner's own node ID. */
+    val me: String,
+    /** The names the owner gave, by node ID: the authors of a group. */
+    val names: Map<String, String>,
+    /** Null until a page was read, and when it could not be read. */
+    val page: GroupChat.Page?,
+    /** The node runs. */
+    val running: Boolean,
+    /** Personal: the person's row; null when it is not known (no answer yet, not a contact). */
+    val person: ChatPersonReach? = null,
+    /** Group: null when it is not known (no answer yet, or an older node). */
+    val members: ChatGroupReach? = null,
+    /** The messages whose part "what happened to it" is open. */
+    val opened: Set<String> = emptySet(),
+    val older: Boolean = false,
+    val newer: Boolean = false,
+    /** Another page is being read: "Older messages" and "Newer messages" wait for it. */
+    val paging: Boolean = false,
+    /** A group in which the owner was the only member when it was opened. */
+    val alone: Boolean = false,
+    val nowMs: Long,
+    val times: ChatTimes,
+    /** Group (E-72): messages that arrived above messages that were there already and were not on screen yet. */
+    val earlier: Int = 0,
+)
+
+/** Colour means state: the path colour for a message on its way, the attention colour for one that waits. */
+internal enum class ChatTone { SOFT, LIVE, ATTENTION }
+
+/** What is drawn in front of the text below the name. */
+internal sealed interface ChatHeaderLine {
+    /** Nothing is known: nothing is drawn. */
+    object None : ChatHeaderLine
+    /** No path: one open grey ring. */
+    object Away : ChatHeaderLine
+    /** This phone and the person, with one ring for each device that every path of this length has to cross. */
+    data class Path(val rings: Int) : ChatHeaderLine
+    /** One dot per other member, filled when in reach. Empty with too many members to draw. */
+    data class Members(val dots: List<Boolean>) : ChatHeaderLine
+}
+
+internal data class ChatHeader(val title: String, val line: ChatHeaderLine, val text: String?, val description: String)
+
+/** The dot of one step of what happened to a message. */
+internal enum class ChatDot { FILLED, RING_LIVE, RING_WAIT, RING_NONE, NONE }
+
+/** One line of what happened: a dot on the line, maybe a time, the text and a second line. */
+internal data class ChatStep(
+    val dot: ChatDot, val time: String?, val text: String, val detail: String? = null,
+    /** The line comes from the step above and goes on to the step below. */
+    val joinAbove: Boolean = false, val joinBelow: Boolean = false,
+)
+
+/** What the menu of a held message offers (E-75). */
+internal enum class ChatOption { COPY, REPORT }
+
+internal sealed interface ChatItem {
+    val key: String
+
+    /** "Older messages" or "Newer messages"; not [enabled] while another page is being read. */
+    data class Page(override val key: String, val label: String, val older: Boolean, val enabled: Boolean = true) : ChatItem
+    data class Note(override val key: String, val text: String) : ChatItem
+    /** Below the newest message (E-72): earlier messages arrived above it. A tap goes to the first of them. */
+    data class Earlier(override val key: String, val text: String) : ChatItem
+    data class Say(
+        override val key: String,
+        val id: String,
+        val mine: Boolean,
+        /** The author's name above the text: in a group, on the first of their messages in a row. */
+        val author: String?,
+        val text: String,
+        val retracted: Boolean,
+        /** The time, and for an own message how far it got. */
+        val small: String,
+        val tone: ChatTone,
+        val warnings: List<String>,
+        /** Another author than the message before: a little more room above. */
+        val turn: Boolean,
+        /** A tap opens what happened to it, and what can be done with it. */
+        val opens: Boolean,
+        val open: Boolean,
+        /** It counts as read once it was seen. */
+        val unread: Boolean,
+        /** Report in the long-press menu: what the report is about. */
+        val report: String?,
+        val description: String,
+        /** What TalkBack calls the tap. */
+        val tapName: String?,
+        /** Copy in the long-press menu (E-75): the text of the message alone, without name, time or warnings. */
+        val copyText: String? = null,
+    ) : ChatItem {
+        /** What holding the message offers, in the order of its menu; nothing to hold when it is empty. */
+        val options: List<ChatOption>
+            get() = listOfNotNull(ChatOption.COPY.takeIf { copyText != null }, ChatOption.REPORT.takeIf { report != null })
+    }
+    /** What happened to a message: below it, when it is open. */
+    data class Trace(
+        override val key: String, val id: String, val mine: Boolean, val steps: List<ChatStep>, val footer: String,
+        val retract: Boolean,
+    ) : ChatItem
+}
+
+internal data class ChatScreen(val header: ChatHeader, val items: List<ChatItem>, val hint: String)
+
+/** Every text of the chat. The Android side reads them from `res/values/chat_screen.xml` (see ChatText.kt). */
+internal enum class ChatMsg {
+    HEADER_DIRECT, HEADER_HOPS, HEADER_THROUGH_OTHERS, HEADER_IN_REACH, HEADER_FIXED, HEADER_LOOKING, HEADER_NO_PATH,
+    HEADER_LAST_REACHED, HEADER_OFF, HEADER_MEMBERS, HEADER_ALONE, YESTERDAY,
+    DESC_IN_REACH, DESC_IN_REACH_PATH, DESC_AWAY, DESC_AWAY_LOOKING, DESC_AWAY_REACHED, DESC_OFF, DESC_GROUP, DESC_GROUP_ALONE,
+    PATH_DIRECT, PATH_ONE_DEVICE, PATH_OTHER_DEVICES, PATH_THROUGH_OTHERS, PATH_FIXED,
+    STATUS_WAITING, STATUS_ON_ITS_WAY, STATUS_DELIVERED, STATUS_DELIVERED_SOME, STATUS_NOT_DELIVERED, STATUS_NOT_CONFIRMED, STATUS_CANCELLED,
+    STATUS_SAVED_HERE, TIME_AND_STATUS, DAY_TIME, DAY_TODAY, DAY_YESTERDAY,
+    SENT, SENT_BLUETOOTH, SENT_WIFI, SENT_OTHER, SENT_FIXED, SENT_MAILBOX,
+    THROUGH_DIRECT, THROUGH_ONE, THROUGH_MANY, THROUGH_OTHERS, THROUGH_UNKNOWN,
+    CONFIRMED, NOT_CONFIRMED, WAITS_FOR_PATH, ABOUT_TO_GO_OUT, EXPIRED, GAVE_UP, CANCELLED, STATE_UNKNOWN,
+    MEMBER_ON_ITS_WAY, MEMBER_WAITING, MEMBER_EXPIRED, MEMBER_CANCELLED, MEMBER_REMOVED, MEMBER_SKIPPED, MEMBER_UNKNOWN,
+    DETAIL_SENT, DETAIL_SENT_AT, DETAIL_MAILBOX, DETAIL_MAILBOX_AT, DETAIL_THROUGH, DETAIL_CONFIRMED,
+    OVER_BLUETOOTH, OVER_WIFI, OVER_OTHER, OVER_FIXED,
+    SEALED, SEALED_UNKNOWN, CONFIRMED_AFTER, GOES_OUT_BY_ITSELF, RECEIVED, HISTORY_UNAVAILABLE, SAVED_HERE_ONLY,
+    RECEIPTS, RETRACTED, YOU, EMPTY, NO_PEERS, OLDER, NEWER, HINT,
+    DESC_SAY, TAP_OPEN, TAP_CLOSE, TAP_OPEN_RECEIVED, TAP_CLOSE_RECEIVED,
+}
+
+/** Texts the chat shares with other screens keep the names they had; every other one is "chat_screen_" + its name. */
+internal val CHAT_SHARED_TEXTS: Map<ChatMsg, String> = mapOf(
+    ChatMsg.RETRACTED to "group_chat_retracted",
+    ChatMsg.RECEIPTS to "chat_receipts",
+    ChatMsg.YOU to "group_chat_author",
+    ChatMsg.EMPTY to "group_chat_empty",
+    ChatMsg.NO_PEERS to "group_chat_no_peers",
+    ChatMsg.OLDER to "group_chat_older",
+    ChatMsg.NEWER to "group_chat_newer",
+)
+
+internal fun chatTextName(id: ChatMsg): String = CHAT_SHARED_TEXTS[id] ?: ("chat_screen_" + id.name.lowercase())
+internal fun chatPluralName(id: ChatPlural): String = "chat_screen_" + id.name.lowercase()
+
+/** The texts with a number in them: the form follows the number. */
+internal enum class ChatPlural { SECONDS, MINUTES, HOURS, DAYS, EARLIER }
+
+internal interface ChatTexts {
+    fun text(id: ChatMsg, vararg args: Any): String
+    fun plural(id: ChatPlural, count: Int, vararg args: Any): String
+}
+
+internal object ChatModel {
+    /** So many members are drawn as dots; with more, only the numbers are said. */
+    const val MOST_DOTS = 5
+    /** So many devices in between are drawn on the line at the top, as on the Network screen. */
+    private const val MOST_RINGS = 3
+
+    fun build(input: ChatInput, texts: ChatTexts): ChatScreen {
+        val clock = Clock(input.times, input.nowMs, texts)
+        val title = title(input)
+        return ChatScreen(header(input, title, clock, texts), items(input, title, clock, texts), texts.text(ChatMsg.HINT, title))
+    }
+
+    /** The name, or the start of the ID when there is none. */
+    fun title(input: ChatInput): String = name(input.id, input.name)
+
+    fun name(id: String, name: String?): String =
+        name?.let { FeedText.clean(it, GroupsUse.NAME_CAP) }?.takeIf { it.isNotBlank() } ?: SavedMessages.shortId(id)
+
+    /** An older node refuses a field or a request that it does not know; the screen then does without it. */
+    fun olderNode(reply: JSONObject): Boolean =
+        !reply.optBoolean("ok") && reply.optString("error").let { "unknown field" in it || "unknown variant" in it }
+
+    /** `group_reach` for a group that the owner left, or that is gone: no dots then, only the name. */
+    fun groupRefused(reply: JSONObject): Boolean = !reply.optBoolean("ok") &&
+        reply.optString("error").lowercase().let { "not a member" in it || "not_a_member" in it || "not_member" in it || "unknown group" in it }
+
+    // The top.
+
+    private fun header(input: ChatInput, title: String, clock: Clock, texts: ChatTexts): ChatHeader {
+        if (!input.running) return ChatHeader(title, ChatHeaderLine.Away, texts.text(ChatMsg.HEADER_OFF), texts.text(ChatMsg.DESC_OFF, title))
+        if (input.group) {
+            val reach = input.members ?: return ChatHeader(title, ChatHeaderLine.None, null, title)
+            if (reach.total == 0) return ChatHeader(title, ChatHeaderLine.None, texts.text(ChatMsg.HEADER_ALONE), texts.text(ChatMsg.DESC_GROUP_ALONE, title))
+            val dots = if (reach.total <= MOST_DOTS) List(reach.total) { it < reach.inReach } else emptyList()
+            return ChatHeader(title, ChatHeaderLine.Members(dots), texts.text(ChatMsg.HEADER_MEMBERS, reach.inReach, reach.total),
+                texts.text(ChatMsg.DESC_GROUP, title, reach.inReach, reach.total))
+        }
+        val person = input.person ?: return ChatHeader(title, ChatHeaderLine.None, null, title)
+        val path = person.path
+        if (path == null) {
+            val reached = person.reachedMs?.let { clock.whenReached(it) }
+            return when {
+                person.looking -> ChatHeader(title, ChatHeaderLine.Away, texts.text(ChatMsg.HEADER_LOOKING), texts.text(ChatMsg.DESC_AWAY_LOOKING, title))
+                reached != null -> ChatHeader(title, ChatHeaderLine.Away, texts.text(ChatMsg.HEADER_LAST_REACHED, reached),
+                    texts.text(ChatMsg.DESC_AWAY_REACHED, title, reached))
+                else -> ChatHeader(title, ChatHeaderLine.Away, texts.text(ChatMsg.HEADER_NO_PATH), texts.text(ChatMsg.DESC_AWAY, title))
+            }
+        }
+        val spoken = pathDescription(path, texts)
+        return ChatHeader(title, ChatHeaderLine.Path(rings(path)), pathText(path, texts),
+            if (spoken == null) texts.text(ChatMsg.DESC_IN_REACH, title) else texts.text(ChatMsg.DESC_IN_REACH_PATH, title, spoken))
+    }
+
+    private fun hops(fewest: Int?, most: Int?): Pair<Int, Int>? {
+        val low = fewest?.takeIf { it >= 1 } ?: return null
+        return low to maxOf(most ?: low, low)
+    }
+
+    /** What the hops allow to say (as on the Network screen): nobody proves them, and a relay could lie. */
+    private fun pathText(path: ChatPersonReach.Path, texts: ChatTexts): String {
+        if (path.over == "fixed") return texts.text(ChatMsg.HEADER_FIXED)
+        val (fewest, most) = hops(path.fewest, path.most) ?: return texts.text(ChatMsg.HEADER_IN_REACH)
+        return when {
+            fewest == 1 && most == 1 -> texts.text(ChatMsg.HEADER_DIRECT)
+            fewest == most -> texts.text(ChatMsg.HEADER_HOPS, fewest)
+            fewest >= 2 -> texts.text(ChatMsg.HEADER_THROUGH_OTHERS)
+            else -> texts.text(ChatMsg.HEADER_IN_REACH)
+        }
+    }
+
+    /** The same, in full words for TalkBack; null when nothing more than "in reach" can be said. */
+    private fun pathDescription(path: ChatPersonReach.Path, texts: ChatTexts): String? {
+        if (path.over == "fixed") return texts.text(ChatMsg.PATH_FIXED)
+        val (fewest, most) = hops(path.fewest, path.most) ?: return null
+        return when {
+            fewest == 1 && most == 1 -> texts.text(ChatMsg.PATH_DIRECT)
+            fewest == most -> texts.text(if (fewest == 2) ChatMsg.PATH_ONE_DEVICE else ChatMsg.PATH_OTHER_DEVICES, fewest)
+            fewest >= 2 -> texts.text(ChatMsg.PATH_THROUGH_OTHERS)
+            else -> null
+        }
+    }
+
+    /** Only what is certain is drawn: the devices that every path of this length has to cross. */
+    private fun rings(path: ChatPersonReach.Path): Int {
+        if (path.over == "fixed") return 0
+        val (fewest, most) = hops(path.fewest, path.most) ?: return 0
+        return if (fewest == 1 && most != 1) 0 else (fewest - 1).coerceIn(0, MOST_RINGS)
+    }
+
+    // The messages.
+
+    private fun items(input: ChatInput, title: String, clock: Clock, texts: ChatTexts): List<ChatItem> {
+        val page = input.page ?: return emptyList()
+        val items = mutableListOf<ChatItem>()
+        if (input.older) items += ChatItem.Page("older", texts.text(ChatMsg.OLDER), older = true, enabled = !input.paging)
+        if (page.messages.isEmpty()) items += ChatItem.Note("empty", texts.text(if (input.alone) ChatMsg.NO_PEERS else ChatMsg.EMPTY))
+        val seen = HashMap<String, Int>()
+        var before: String? = null
+        for (message in page.messages) {
+            val base = "${message.author}:${message.id}"
+            val copy = seen.merge(base, 1, Int::plus)!!
+            val key = if (copy == 1) base else "$base:$copy"
+            items += say(input, message, key, before, title, clock, texts)
+            if (message.id in input.opened) trace(input, message, key, title, clock, texts)?.let { items += it }
+            before = message.author
+        }
+        // Only below the newest message, where the person reads and where every one of them is above (E-72).
+        if (input.group && input.earlier > 0 && !input.newer && page.messages.isNotEmpty()) {
+            items += ChatItem.Earlier("earlier", texts.plural(ChatPlural.EARLIER, input.earlier, input.earlier))
+        }
+        if (input.newer) items += ChatItem.Page("newer", texts.text(ChatMsg.NEWER), older = false, enabled = !input.paging)
+        return items
+    }
+
+    private fun mine(input: ChatInput, message: GroupChat.Message) = message.author == input.me
+
+    /** A name for a member or the author of a message: the name the owner gave, or the start of the ID. */
+    private fun member(id: String, input: ChatInput): String = name(id, input.names[id])
+
+    private fun opens(input: ChatInput, message: GroupChat.Message): Boolean =
+        message.text != null && (mine(input, message) || (input.group && message.canRetract))
+
+    private fun say(
+        input: ChatInput, message: GroupChat.Message, key: String, before: String?, title: String, clock: Clock, texts: ChatTexts,
+    ): ChatItem.Say {
+        val mine = mine(input, message)
+        val retracted = message.text == null
+        val text = message.text ?: texts.text(ChatMsg.RETRACTED)
+        val time = if (message.timeMs > 0) clock.short(message.timeMs) else ""
+        val (status, tone) = if (!mine || retracted) null to ChatTone.SOFT
+            else if (input.group) groupStatus(message.deliveries, texts)
+            else personalStatus(message.state, texts, message.gaveUp || (message.state == "expired" && message.left != null), noPath(input))
+        val small = when {
+            status == null -> time
+            time.isEmpty() -> status
+            else -> texts.text(ChatMsg.TIME_AND_STATUS, time, status)
+        }
+        val name = if (mine) texts.text(ChatMsg.YOU) else if (input.group) member(message.author, input) else title
+        val opens = opens(input, message)
+        val open = opens && message.id in input.opened
+        val spoken = listOf(texts.text(ChatMsg.DESC_SAY, name, text), small).filter { it.isNotEmpty() } + message.warnings
+        return ChatItem.Say(
+            key = key, id = message.id, mine = mine,
+            author = if (input.group && !mine && before != message.author) member(message.author, input) else null,
+            text = text, retracted = retracted, small = small, tone = tone, warnings = message.warnings,
+            turn = before != null && before != message.author,
+            opens = opens, open = open,
+            unread = !mine && !retracted,
+            report = if (mine || retracted) null else "person ${message.author}" + if (input.group) " in group ${input.id}" else "",
+            copyText = message.text?.takeIf { it.isNotBlank() },
+            description = sentences(spoken),
+            tapName = when {
+                !opens -> null
+                mine -> texts.text(if (open) ChatMsg.TAP_CLOSE else ChatMsg.TAP_OPEN)
+                else -> texts.text(if (open) ChatMsg.TAP_CLOSE_RECEIVED else ChatMsg.TAP_OPEN_RECEIVED)
+            },
+        )
+    }
+
+    /** The person is known to have no path now: the node said so. Not known (no answer yet) is not "no path". */
+    private fun noPath(input: ChatInput) = !input.group && input.person != null && input.person.path == null
+
+    /**
+     * "On its way" in the path colour, "waiting" in the attention colour. A text waits (on this phone, for a path) only
+     * while the person has no path: one that is about to leave, in a pause between tries or sealed again after a new
+     * session is queued as well, and it is on its way.
+     */
+    fun personalStatus(state: String?, texts: ChatTexts, gaveUp: Boolean = false, noPath: Boolean = false): Pair<String?, ChatTone> = when {
+        // Sent, but no receipt came in its lifetime, and nothing sends it again: it may still have arrived.
+        gaveUp -> texts.text(ChatMsg.STATUS_NOT_CONFIRMED) to ChatTone.ATTENTION
+        else -> personalState(state, texts, noPath)
+    }
+
+    private fun personalState(state: String?, texts: ChatTexts, noPath: Boolean): Pair<String?, ChatTone> = when (state) {
+        "queued" -> if (noPath) texts.text(ChatMsg.STATUS_WAITING) to ChatTone.ATTENTION else texts.text(ChatMsg.STATUS_ON_ITS_WAY) to ChatTone.LIVE
+        "in_flight", "unconfirmed" -> texts.text(ChatMsg.STATUS_ON_ITS_WAY) to ChatTone.LIVE
+        "delivered" -> texts.text(ChatMsg.STATUS_DELIVERED) to ChatTone.SOFT
+        "expired" -> texts.text(ChatMsg.STATUS_NOT_DELIVERED) to ChatTone.ATTENTION
+        "cancelled" -> texts.text(ChatMsg.STATUS_CANCELLED) to ChatTone.SOFT
+        else -> null to ChatTone.SOFT
+    }
+
+    /** The same for a group, over the copies of all members. Only confirmed copies count as delivered. */
+    fun groupStatus(copies: List<GroupChat.Copy>?, texts: ChatTexts): Pair<String?, ChatTone> {
+        if (copies == null) return null to ChatTone.SOFT
+        if (copies.isEmpty()) return texts.text(ChatMsg.STATUS_SAVED_HERE) to ChatTone.SOFT
+        val delivered = copies.count { it.state == "delivered" }
+        val moving = copies.any { it.state == "in_flight" || it.state == "unconfirmed" }
+        val waiting = copies.any { it.state == "queued" }
+        return when {
+            delivered == copies.size -> texts.text(ChatMsg.STATUS_DELIVERED) to ChatTone.SOFT
+            delivered == 0 && moving -> texts.text(ChatMsg.STATUS_ON_ITS_WAY) to ChatTone.LIVE
+            delivered == 0 && waiting -> texts.text(ChatMsg.STATUS_WAITING) to ChatTone.ATTENTION
+            delivered == 0 -> texts.text(ChatMsg.STATUS_NOT_DELIVERED) to ChatTone.ATTENTION
+            else -> texts.text(ChatMsg.STATUS_DELIVERED_SOME, delivered, copies.size) to
+                if (moving) ChatTone.LIVE else if (waiting) ChatTone.ATTENTION else ChatTone.SOFT
+        }
+    }
+
+    // What happened to a message.
+
+    private fun trace(input: ChatInput, message: GroupChat.Message, key: String, title: String, clock: Clock, texts: ChatTexts): ChatItem.Trace? {
+        if (!opens(input, message)) return null
+        val sealed = message.timeMs.takeIf { it > 0 }
+        val retract = input.group && message.canRetract
+        if (!mine(input, message)) {
+            val footer = sentences(listOfNotNull(sealed?.let { texts.text(ChatMsg.RECEIVED, clock.precise(it)) }))
+            return ChatItem.Trace("trace:$key", message.id, false, emptyList(), footer, retract)
+        }
+        val sealedText = sealed?.let { texts.text(ChatMsg.SEALED, clock.precise(it)) } ?: texts.text(ChatMsg.SEALED_UNKNOWN)
+        if (!input.group) {
+            val waits = message.state == "queued" && noPath(input)
+            val steps = personalSteps(message, title, sealed, waits, clock, texts)
+            val after = message.left?.atMs?.let { left -> message.confirmedMs?.takeIf { message.state == "delivered" && it >= left }?.let { it - left } }
+            val footer = sentences(listOfNotNull(sealedText,
+                after?.let { texts.text(ChatMsg.CONFIRMED_AFTER, duration(it, texts)) },
+                texts.text(ChatMsg.GOES_OUT_BY_ITSELF).takeIf { waits }))
+            return ChatItem.Trace("trace:$key", message.id, true, steps, footer, false)
+        }
+        val copies = message.deliveries
+        val steps = copies.orEmpty().sortedWith(compareBy({ member(it.member, input).lowercase() }, { it.member }))
+            .map { memberStep(it, member(it.member, input), sealed, clock, texts) }
+        val footer = sentences(listOfNotNull(sealedText,
+            when {
+                copies == null -> texts.text(ChatMsg.HISTORY_UNAVAILABLE)
+                copies.isEmpty() -> texts.text(ChatMsg.SAVED_HERE_ONLY)
+                else -> texts.text(ChatMsg.RECEIPTS)
+            }))
+        return ChatItem.Trace("trace:$key", message.id, true, steps, footer, retract)
+    }
+
+    private fun personalSteps(
+        message: GroupChat.Message, name: String, sealed: Long?, waits: Boolean, clock: Clock, texts: ChatTexts,
+    ): List<ChatStep> {
+        val steps = mutableListOf<ChatStep>()
+        message.left?.let { left ->
+            steps += ChatStep(ChatDot.FILLED, left.atMs?.let { clock.precise(it, sealed) }, sentText(left.over, texts))
+            through(left, texts)?.let { (rings, text) -> steps += ChatStep(if (rings) ChatDot.RING_LIVE else ChatDot.NONE, null, text) }
+        }
+        steps += when (message.state) {
+            "delivered" -> ChatStep(ChatDot.FILLED, message.confirmedMs?.let { clock.precise(it, sealed) }, texts.text(ChatMsg.CONFIRMED, name))
+            "in_flight", "unconfirmed" ->
+                if (message.gaveUp) ChatStep(ChatDot.RING_NONE, null, texts.text(ChatMsg.GAVE_UP))
+                else ChatStep(ChatDot.RING_LIVE, null, texts.text(ChatMsg.NOT_CONFIRMED))
+            // Queued with a path: about to leave, or between tries; then it went out before and only waits for its receipt.
+            "queued" -> when {
+                waits -> ChatStep(ChatDot.RING_WAIT, null, texts.text(ChatMsg.WAITS_FOR_PATH, name))
+                message.left != null -> ChatStep(ChatDot.RING_LIVE, null, texts.text(ChatMsg.NOT_CONFIRMED))
+                else -> ChatStep(ChatDot.RING_LIVE, null, texts.text(ChatMsg.ABOUT_TO_GO_OUT))
+            }
+            // A text that left and was sealed again before it expired may have arrived: only "not confirmed" is true.
+            "expired" -> ChatStep(ChatDot.RING_NONE, null, texts.text(if (message.left != null) ChatMsg.GAVE_UP else ChatMsg.EXPIRED))
+            "cancelled" -> ChatStep(ChatDot.RING_NONE, null, texts.text(ChatMsg.CANCELLED))
+            else -> ChatStep(ChatDot.RING_NONE, null, texts.text(ChatMsg.STATE_UNKNOWN))
+        }
+        return steps.mapIndexed { index, step -> step.copy(joinAbove = index > 0, joinBelow = index < steps.lastIndex) }
+    }
+
+    private fun sentText(over: String?, texts: ChatTexts): String = texts.text(when (over) {
+        "bluetooth" -> ChatMsg.SENT_BLUETOOTH
+        "lan", "direct_wifi" -> ChatMsg.SENT_WIFI
+        "other" -> ChatMsg.SENT_OTHER
+        "fixed" -> ChatMsg.SENT_FIXED
+        "mailbox" -> ChatMsg.SENT_MAILBOX
+        else -> ChatMsg.SENT
+    })
+
+    /**
+     * What lay between when it was first sent, with the same care as the Network screen: "Direct" only when one link is
+     * the only length that fits, a number only when one number fits, and never whose device it was. It is an estimate,
+     * and the copy that arrived may have gone another way. The first is true when a ring is drawn. Nothing for a fixed
+     * route and a mailbox, which say no hops.
+     */
+    private fun through(left: GroupChat.Left, texts: ChatTexts): Pair<Boolean, String>? {
+        if (left.over == "fixed" || left.over == "mailbox") return null
+        val (fewest, most) = hops(left.fewest, left.most) ?: return false to texts.text(ChatMsg.THROUGH_UNKNOWN)
+        return when {
+            fewest == 1 && most == 1 -> false to texts.text(ChatMsg.THROUGH_DIRECT)
+            fewest == most && fewest == 2 -> true to texts.text(ChatMsg.THROUGH_ONE)
+            fewest == most -> true to texts.text(ChatMsg.THROUGH_MANY, fewest - 1)
+            fewest >= 2 -> true to texts.text(ChatMsg.THROUGH_OTHERS)
+            else -> false to texts.text(ChatMsg.THROUGH_UNKNOWN)
+        }
+    }
+
+    private fun memberStep(copy: GroupChat.Copy, name: String, sealed: Long?, clock: Clock, texts: ChatTexts): ChatStep {
+        val (dot, line) = when (copy.state) {
+            "delivered" -> ChatDot.FILLED to texts.text(ChatMsg.CONFIRMED, name)
+            "in_flight", "unconfirmed" -> ChatDot.RING_LIVE to texts.text(ChatMsg.MEMBER_ON_ITS_WAY, name)
+            "queued" -> ChatDot.RING_WAIT to texts.text(ChatMsg.MEMBER_WAITING, name)
+            "expired" -> ChatDot.RING_NONE to texts.text(ChatMsg.MEMBER_EXPIRED, name)
+            "cancelled" -> ChatDot.RING_NONE to texts.text(ChatMsg.MEMBER_CANCELLED, name)
+            "cancelled_removed" -> ChatDot.RING_NONE to texts.text(ChatMsg.MEMBER_REMOVED, name)
+            "skipped" -> ChatDot.RING_NONE to texts.text(ChatMsg.MEMBER_SKIPPED, name)
+            else -> ChatDot.RING_NONE to texts.text(ChatMsg.MEMBER_UNKNOWN, name)
+        }
+        val sent = copy.left?.let { left ->
+            val at = left.atMs?.let { clock.precise(it, sealed) }
+            val base = if (left.over == "mailbox") {
+                if (at == null) texts.text(ChatMsg.DETAIL_MAILBOX) else texts.text(ChatMsg.DETAIL_MAILBOX_AT, at)
+            } else {
+                val over = when (left.over) {
+                    "bluetooth" -> texts.text(ChatMsg.OVER_BLUETOOTH)
+                    "lan", "direct_wifi" -> texts.text(ChatMsg.OVER_WIFI)
+                    "other" -> texts.text(ChatMsg.OVER_OTHER)
+                    "fixed" -> texts.text(ChatMsg.OVER_FIXED)
+                    else -> null
+                }
+                listOfNotNull(if (at == null) texts.text(ChatMsg.DETAIL_SENT) else texts.text(ChatMsg.DETAIL_SENT_AT, at), over).joinToString(" ")
+            }
+            listOfNotNull(base, through(left, texts)?.second?.let { texts.text(ChatMsg.DETAIL_THROUGH, it.lowercase()) }).joinToString("")
+        }
+        val confirmed = copy.confirmedMs?.takeIf { copy.state == "delivered" }?.let { texts.text(ChatMsg.DETAIL_CONFIRMED, clock.precise(it, sealed)) }
+        val detail = listOfNotNull(sent, confirmed).takeIf { it.isNotEmpty() }?.let { sentences(it) }
+        return ChatStep(dot, null, line, detail)
+    }
+
+    private fun duration(ms: Long, texts: ChatTexts): String {
+        val seconds = (ms / 1000).coerceAtLeast(1)
+        return when {
+            seconds < 60 -> texts.plural(ChatPlural.SECONDS, seconds.toInt(), seconds)
+            seconds < 3600 -> (seconds / 60).toInt().let { texts.plural(ChatPlural.MINUTES, it, it) }
+            seconds < 86_400 -> (seconds / 3600).toInt().let { texts.plural(ChatPlural.HOURS, it, it) }
+            else -> (seconds / 86_400).toInt().let { texts.plural(ChatPlural.DAYS, it, it) }
+        }
+    }
+
+    /** Parts that end in a full stop each, without a second one after "?" or "!". */
+    private fun sentences(parts: List<String>): String = parts.filter { it.isNotBlank() }.joinToString(" ") { part ->
+        val trimmed = part.trim()
+        if (trimmed.last() in ".?!…") trimmed else "$trimmed."
+    }
+
+    private class Clock(private val times: ChatTimes, private val now: Long, private val texts: ChatTexts) {
+        private val minutes = DateTimeFormatter.ofPattern(if (times.is24Hour) "H:mm" else "h:mm a", times.locale)
+        private val seconds = DateTimeFormatter.ofPattern(if (times.is24Hour) "H:mm:ss" else "h:mm:ss a", times.locale)
+        private val day = DateTimeFormatter.ofPattern("d MMM", times.locale)
+        private val dayAndYear = DateTimeFormatter.ofPattern("d MMM yyyy", times.locale)
+        private val date = DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM).withLocale(times.locale)
+        private fun at(ms: Long) = Instant.ofEpochMilli(ms).atZone(times.zone)
+        private fun days(from: Long, to: Long) = at(to).toLocalDate().toEpochDay() - at(from).toLocalDate().toEpochDay()
+
+        /** The day of [ms] in a few words: "Today", "Yesterday", a weekday within the week, then the date. */
+        private fun dayName(ms: Long): String = when (days(ms, now)) {
+            in Long.MIN_VALUE..0 -> texts.text(ChatMsg.DAY_TODAY)
+            1L -> texts.text(ChatMsg.DAY_YESTERDAY)
+            in 2..6 -> at(ms).dayOfWeek.getDisplayName(TextStyle.FULL, times.locale)
+            else -> (if (at(ms).year == at(now).year) day else dayAndYear).format(at(ms))
+        }
+
+        /** The time of a message: the time today, otherwise with its day. */
+        fun short(ms: Long): String =
+            if (days(ms, now) <= 0) minutes.format(at(ms)) else texts.text(ChatMsg.DAY_TIME, dayName(ms), minutes.format(at(ms)))
+
+        /**
+         * With seconds, for what happened to a message. The day is said when it is not the day of [reference]: the
+         * footer says on which day the message was sealed, and a step only when it happened on another day.
+         */
+        fun precise(ms: Long, reference: Long? = now): String =
+            if (days(ms, reference ?: now) == 0L) seconds.format(at(ms))
+            else texts.text(ChatMsg.DAY_TIME, dayName(ms), seconds.format(at(ms)))
+
+        /** "9:40" today, "yesterday", the weekday within a week, then the date: as on the Network screen. */
+        fun whenReached(ms: Long): String = when (days(ms, now)) {
+            in Long.MIN_VALUE..0 -> minutes.format(at(ms))
+            1L -> texts.text(ChatMsg.YESTERDAY)
+            in 2..6 -> at(ms).dayOfWeek.getDisplayName(TextStyle.FULL, times.locale)
+            else -> date.format(at(ms))
+        }
+    }
+}

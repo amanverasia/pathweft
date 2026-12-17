@@ -1,0 +1,70 @@
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- The Chats place (D-56). The name of each text is "chats_" and the name of its entry in ChatsText.kt, in lower case. -->
+    <string name="chats_title">Chats</string>
+    <string name="chats_new_chat">New chat</string>
+    <string name="chats_new_group">New group</string>
+    <string name="chats_join_group">Join a group</string>
+    <plurals name="chats_need_invitations">
+        <item quantity="one">%1$d group invitation waits for you.</item>
+        <item quantity="other">%1$d group invitations wait for you.</item>
+    </plurals>
+    <string name="chats_review">Review</string>
+    <string name="chats_off">Pathweft is off. Your chats show here when it is on.</string>
+    <string name="chats_open_network">Open Network</string>
+    <string name="chats_reading">Reading your chats…</string>
+    <string name="chats_partial">Some chats could not be read. Trying again…</string>
+    <string name="chats_nobody">Nobody to write to yet. Meet in person and scan each other’s card.</string>
+    <string name="chats_add_person">Add a person</string>
+    <string name="chats_empty">No chats yet. Start one with New chat, or make a group.</string>
+    <string name="chats_alerts_off">Notifications are off, so new messages arrive without an alert.</string>
+    <string name="chats_open_settings">Open settings</string>
+    <string name="chats_on_its_way">On its way</string>
+    <string name="chats_waiting">Waiting</string>
+    <string name="chats_not_delivered">Not delivered</string>
+    <string name="chats_not_confirmed">Not confirmed</string>
+    <string name="chats_cancelled">Cancelled</string>
+    <string name="chats_delivered">delivered</string>
+    <string name="chats_yesterday">Yesterday</string>
+    <string name="chats_in_reach">in reach</string>
+    <string name="chats_no_path">no path right now</string>
+    <string name="chats_members_count" tools:ignore="PluralsCandidate">%1$d of %2$d</string>
+    <plurals name="chats_members_in_reach">
+        <item quantity="one">%1$d of %2$d member in reach</item>
+        <item quantity="other">%1$d of %2$d members in reach</item>
+    </plurals>
+    <string name="chats_group">group</string>
+    <string name="chats_only_you">only you so far</string>
+    <string name="chats_no_messages">No messages yet</string>
+    <string name="chats_write_to">Write to</string>
+    <plurals name="chats_unread">
+        <item quantity="one">%1$d unread</item>
+        <item quantity="other">%1$d unread</item>
+    </plurals>
+
+    <!-- The group pages: "Groups" and one group. -->
+    <string name="chats_group_called">Group %1$s</string>
+    <string name="chats_invitation_from">From %1$s</string>
+    <string name="chats_invitation_to">To %1$s</string>
+    <string name="chats_group_no_name">Group (name not available)</string>
+    <string name="chats_group_member">You are a member</string>
+    <string name="chats_group_not_member">You are not a member</string>
+    <plurals name="chats_key_changes">
+        <item quantity="one">%1$d key change needs your decision</item>
+        <item quantity="other">%1$d key changes need your decision</item>
+    </plurals>
+    <string name="chats_group_only_you">Only you so far</string>
+    <string name="chats_group_nobody_in_reach">Nobody in reach right now</string>
+    <string name="chats_member_you">You</string>
+    <string name="chats_member_admin">Admin</string>
+    <string name="chats_member_this_phone">This phone</string>
+    <string name="chats_member_blocked">Blocked by you. They still get your group messages.</string>
+    <string name="chats_member_in_reach">In reach</string>
+    <string name="chats_member_no_path">No path right now</string>
+    <string name="chats_member_introduced">Not a contact, introduced by %1$s</string>
+    <string name="chats_member_not_contact">Not a contact</string>
+    <string name="chats_member_introduced_by_you">Not a contact, introduced by you</string>
+    <string name="chats_member_key">Key change: %1$s</string>
+    <string name="chats_app_unknown">Not known</string>
+    <string name="chats_app_chat">Chat, built in (%1$s)</string>
+    <string name="chats_app_named">%1$s (%2$s)</string>
+</resources>

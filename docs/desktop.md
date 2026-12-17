@@ -88,7 +88,7 @@ The example starts a node without messaging contacts. Create separate identities
 | `contacts` | Array of endpoint public identities, each a 128-character hex string (two keys). An old 64-character key is rejected with "public keys are now 128 hex characters (two keys); re-add this contact from a new card". Exchange/verify these through a trusted channel. |
 | `routes` | Array of objects with `destination` (node ID) and `via` (next-hop IP address and nonzero port). |
 | `links` | Optional discovery links: objects with `address`, `kind` (`lan`, `ble` or `other`) and optional `expected_peer` public identity. A non-empty list turns [discovery](discovery.md) on. |
-| `discovery` | Turn discovery on even with no static links; links then arrive at run time. Defaults to false. |
+| `discovery` | Turn discovery on even with no static links; links then arrive at run time. Defaults to false. With it (and Protected Links), `pathweft lan on --socket S --interface 192.168.1.20/24` makes the node find the Pathweft devices on that Wi-Fi or Ethernet network by itself; the node must listen there (`"listen": "0.0.0.0:0"`), and `pathweft lan off --socket S` stops it ([E-18](discovery-spec.md#neighbours-on-the-local-network-e-18-step-1-17-december-2026)). Name a home or office network only, never a VPN. |
 | `powered` | Whether this node is on mains power (a path-cost hint for discovery); defaults to true. |
 | `mailbox` | Optional. Turns on offline storage (a [relay mailbox](relay-mailbox-spec.md)) on a loopback prototype relay. Off unless configured. |
 | `pickup` | Optional. Checks one pinned relay automatically, using a separate private mailbox identity. Off unless configured. |

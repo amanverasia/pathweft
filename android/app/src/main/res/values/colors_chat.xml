@@ -1,0 +1,6 @@
+<resources>
+    <!-- One chat (D-56, mine/app.html: the colours "mine", "theirs" and the time below an own message). Night ones in values-night. -->
+    <color name="pw_chat_mine">#D5E7E3</color>
+    <color name="pw_chat_theirs">#E7EEEE</color>
+    <color name="pw_chat_mine_soft">#3D5A60</color>
+</resources>

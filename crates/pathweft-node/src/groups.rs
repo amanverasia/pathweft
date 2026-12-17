@@ -35,7 +35,9 @@ mod tests_message_lifecycle;
 mod tests_repair;
 
 use admission::{Admission, Decision, Outcome, Reserved};
-pub(crate) use admission::{MAX_GROUP_FILES, MAX_INVITATIONS, Reconciled, saved_state};
+pub(crate) use admission::{
+    MAX_GROUP_FILES, MAX_GROUP_INVITATIONS, MAX_INVITATIONS, Reconciled, saved_state,
+};
 use keys::{KeyState, KeyView};
 pub(crate) use messages_api::saved_stores;
 
@@ -1019,8 +1021,9 @@ pub(crate) enum Operation {
     },
     /// The groups that have at least one owed mark. The first call reads the group files once.
     OwedGroups,
-    /// What this group still owes each peer, parents first. Marks for events that are gone and
-    /// for contacts that are no longer pinned are dropped.
+    /// What this group still owes each peer, parents first. Marks for events that are gone, for
+    /// contacts that are no longer pinned, and for a passed-on removal that no longer holds (the
+    /// removal is no longer accepted, or the member is one again; E-70) are dropped.
     Owed,
     /// A copy carrying these events (hex IDs) is queued for each of `peers`: they are no longer
     /// owed.
@@ -1063,10 +1066,22 @@ struct Known {
     /// The accepted event IDs of the resolved log; part of the membership identity for the
     /// revision below.
     resolved: BTreeSet<EventId>,
+    /// Nodes that an accepted, signature-checked remove event names and that are no current
+    /// members (E-70, D-65): such a node may still ask for the history up to its own removal.
+    /// Derived from `resolved` and `members`, so it needs no place in the revision check.
+    removed: BTreeSet<NodeId>,
     /// Monotonic in-memory membership revision, used to key catch-up historical-view caches
     /// (§4.2) and discard a projection built on stale evidence. Bumped only when the resolved
     /// event set or member map actually changes.
     revision: u64,
+}
+
+/// Who reads an app group ([`Groups::app_group_reader`]): whether the person is a current member
+/// (only then may anything be written or retracted) and an admin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GroupReader {
+    pub(crate) member: bool,
+    pub(crate) admin: bool,
 }
 
 /// How a current member entered a group, from an accepted create or add event.
@@ -1289,6 +1304,22 @@ impl Groups {
         self.group_lock(group).lock_owned().await
     }
 
+    /// Tests only: use up `sender`'s hourly allowance of event batches for `group` in memory, as a
+    /// long catch-up does (`used_up`), or give it back.
+    #[cfg(test)]
+    pub(crate) fn use_up_event_allowance(&self, group: NodeId, sender: NodeId, used_up: bool) {
+        let mut rows = self.gate.rows.lock().unwrap();
+        if used_up {
+            let now = Instant::now();
+            rows.insert(
+                (group, sender),
+                std::iter::repeat_n(now, BATCH_LIMIT).collect(),
+            );
+        } else {
+            rows.remove(&(group, sender));
+        }
+    }
+
     /// May the node announce `group` to `peer`? Only if both are current members. A group the
     /// memory knows nothing about is not announced: `warm` fills the memory first.
     pub(crate) fn may_announce(&self, group: NodeId, owner: NodeId, peer: NodeId) -> bool {
@@ -1452,6 +1483,45 @@ impl Groups {
                         .is_some_and(|(_, signed)| signed == channel)
             })
             .map(|entry| entry.admins.contains(&owner))
+            .context("group unavailable to this app")
+    }
+
+    /// What a read of an app group may show. Another app reads only a group it is a member of,
+    /// exactly as [`Self::app_group_admin`]. The person's own chat (`own_chat`, D-56) may also
+    /// read a group of its channel that the person left or was removed from, until the group is
+    /// forgotten (D-62): its history stays readable on this device, and nothing can be written.
+    pub(crate) async fn app_group_reader(
+        &self,
+        group: NodeId,
+        owner: NodeId,
+        channel: &pathweft_core::AppChannel,
+        own_chat: bool,
+    ) -> Result<GroupReader> {
+        if !own_chat {
+            let admin = self.app_group_admin(group, owner, channel).await?;
+            return Ok(GroupReader {
+                member: true,
+                admin,
+            });
+        }
+        if self.knows_group(group) && !self.known.lock().unwrap().contains_key(&group) {
+            self.warm(owner).await?;
+        }
+        ensure!(self.knows_group(group), "group unavailable to this app");
+        self.known
+            .lock()
+            .unwrap()
+            .get(&group)
+            .filter(|entry| {
+                entry
+                    .title
+                    .as_ref()
+                    .is_some_and(|(_, signed)| signed == channel)
+            })
+            .map(|entry| GroupReader {
+                member: entry.members.contains(&owner),
+                admin: entry.members.contains(&owner) && entry.admins.contains(&owner),
+            })
             .context("group unavailable to this app")
     }
 
@@ -1750,7 +1820,7 @@ impl Groups {
             let _operation_guard = operation_guard;
             let _state_lock = state_lock;
             ensure!(
-                !admission.invitation_groups().contains(&group),
+                !admission.holds_invitation(group),
                 "an invitation still holds this group’s place"
             );
             let path = directory.join(format!("{group}.json"));
@@ -1956,17 +2026,22 @@ impl Groups {
         // Pre-filter on the remembered membership, under the group's lock so that no change is
         // half done. A sender that cannot be known is dropped before the file is read; one that
         // might be goes on to the exact checks. A summary needs the owner and the peer to be
-        // current members, whether the peer asked or the node is about to announce.
+        // current members, whether the peer asked or the node is about to announce. The one
+        // exception is a summary from a peer whose removal the log holds (E-70, D-65): it is
+        // answered, by a current member only, with nothing but the history up to that removal.
         if let Some(group) = group {
             let owner = identity.id();
             let possible = match (&operation, self.known.lock().unwrap().get(&group)) {
                 (Operation::NetworkEvents { sender, .. }, Some(known)) => {
                     known.members.contains(sender) || known.introduced.contains(sender)
                 }
-                (
-                    Operation::NetworkHave { sender: peer, .. } | Operation::Summary { peer },
-                    Some(known),
-                ) => known.members.contains(peer) && known.members.contains(&owner),
+                (Operation::NetworkHave { sender: peer, .. }, Some(known)) => {
+                    known.members.contains(&owner)
+                        && (known.members.contains(peer) || known.removed.contains(peer))
+                }
+                (Operation::Summary { peer }, Some(known)) => {
+                    known.members.contains(peer) && known.members.contains(&owner)
+                }
                 _ => true,
             };
             if !possible {
@@ -2208,12 +2283,39 @@ impl Groups {
                 return Ok(json!({}));
             }
             if let Operation::Owed = operation {
+                // A removal passed on to the removed member (E-70) goes out only while it still
+                // holds: the removal is accepted and the member is not back in the group. If
+                // they were added again, or the removal lost a conflict, the lone copy would make
+                // them count themselves out of a group they belong to, with no way to ask for
+                // what put them back (as `check_removal_retry` for the admin's own notice).
+                let removing = |peer: &NodeId, id: &EventId, held: &BTreeMap<EventId, Held>| {
+                    held.get(id).is_some_and(|held| {
+                        matches!(held.event.body(), EventBody::Remove(target) if target == peer)
+                    })
+                };
+                let stale: BTreeSet<(NodeId, EventId)> = if log
+                    .owed
+                    .iter()
+                    .any(|(peer, ids)| ids.iter().any(|id| removing(peer, id, &log.held)))
+                {
+                    resolves.fetch_add(1, Ordering::Relaxed);
+                    log.recompute(*group.as_bytes());
+                    log.owed
+                        .iter()
+                        .flat_map(|(peer, ids)| ids.iter().map(move |id| (*peer, *id)))
+                        .filter(|(peer, id)| {
+                            removing(peer, id, &log.held) && !log.removals_of(*peer).contains(id)
+                        })
+                        .collect()
+                } else {
+                    BTreeSet::new()
+                };
                 let held = &log.held;
                 let before = log.owed.clone();
                 {
                     let pinned = contacts.read().unwrap();
                     log.owed.retain(|peer, ids| {
-                        ids.retain(|id| held.contains_key(id));
+                        ids.retain(|id| held.contains_key(id) && !stale.contains(&(*peer, *id)));
                         pinned.contains_key(peer) && !ids.is_empty()
                     });
                 }
@@ -2383,9 +2485,23 @@ impl Groups {
                     summary,
                     answer,
                 } => {
-                    if !log.current_pair(identity.id(), *sender) {
-                        return Ok(json!({"drop":"non_member"}));
-                    }
+                    // E-70 (D-65): a removed peer, still counting itself a member, asks with its
+                    // usual summary. A current member answers it only from its own removals and
+                    // what they cite, so it can check them and learns nothing written later, and
+                    // only when the peer is a pinned contact here (the node's own checks keep
+                    // others out today; this one does not rely on them).
+                    let removal = if log.current_pair(identity.id(), *sender) {
+                        None
+                    } else {
+                        let removals = log.removals_of(*sender);
+                        if removals.is_empty()
+                            || !log.resolution.members.contains_key(&identity.id())
+                            || !contacts.read().unwrap().contains_key(sender)
+                        {
+                            return Ok(json!({"drop":"non_member"}));
+                        }
+                        Some(log.removal_ancestry(&removals))
+                    };
                     let mut rate = log.rates.get(sender).cloned().unwrap_or_default();
                     rate.refresh(now);
                     if rate.ignored_since.is_some() {
@@ -2405,9 +2521,12 @@ impl Groups {
                         return Ok(json!({"drop":"bad_summary"}));
                     }
                     if *answer {
-                        return Ok(log.answer(group, summary));
+                        return Ok(log.answer(group, summary, removal.as_ref()));
                     }
-                    return Ok(json!({"equal":same_log(&log.summary(group), summary)}));
+                    // A removed peer is never "equal": an equal log would be acknowledged with
+                    // this node's own summary, whose tips can name events after the removal.
+                    return Ok(json!({"equal":removal.is_none()
+                        && same_log(&log.summary(group), summary)}));
                 }
                 Operation::NetworkEvents { sender, .. } if !log.knows_member(*sender) => {
                     return Ok(json!({"drop":"non_member"}));
@@ -2451,10 +2570,15 @@ impl Groups {
                     // page: the answer's page cursor moves on even though the log did not change.
                     let repeat = intake.verdicts.iter().any(|v| v.verdict == "duplicate");
                     let last = intake.verdicts.iter().rev().find_map(|v| v.id.clone());
+                    // E-70 (D-65): a removal this batch brought is owed to the removed member if
+                    // they are a contact here; the mark is saved with the log below.
+                    let pass_on =
+                        log.pass_on_removals(&before, identity.id(), sender, &contacts.read().unwrap());
                     (
                         json!({"drops": drops, "receipt": drops.is_empty(), "last": last,
                             "announce": log.current_pair(identity.id(), sender)
-                                && (progress || repeat || !log.gaps().is_empty())}),
+                                && (progress || repeat || !log.gaps().is_empty()),
+                            "pass_on": pass_on}),
                         intake.dropped,
                     )
                 }
@@ -2818,6 +2942,7 @@ fn known_for_with_missing(log: &Group, missing: usize, previous: Option<&Known>)
         })
         .collect();
     let resolved = log.resolution.accepted.clone();
+    let removed = log.removed_members();
     let admins = log.resolution.admins.clone();
     let unchanged = previous.is_some_and(|old| {
         old.title == title
@@ -2847,6 +2972,7 @@ fn known_for_with_missing(log: &Group, missing: usize, previous: Option<&Known>)
         created,
         peers,
         resolved,
+        removed,
     }
 }
 
@@ -2918,12 +3044,108 @@ impl Group {
         }
     }
 
-    fn answer(&self, group: NodeId, peer: &Payload) -> Value {
+    /// The accepted, signature-checked events that remove `peer` (E-70, D-65), when `peer` is no
+    /// current member. A remove names a member other than its author, so a leave is never one.
+    /// An accepted event passed RESOLVE: its author was an admin in what it cites and nothing
+    /// accepted attacks it.
+    fn removals_of(&self, peer: NodeId) -> Vec<EventId> {
+        if self.resolution.members.contains_key(&peer) {
+            return Vec::new();
+        }
+        self.held
+            .iter()
+            .filter(|(id, held)| {
+                held.signature_checked
+                    && self.resolution.accepted.contains(*id)
+                    && matches!(held.event.body(), EventBody::Remove(target) if *target == peer)
+            })
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Every node that `removals_of` gives an event for.
+    fn removed_members(&self) -> BTreeSet<NodeId> {
+        self.held
+            .iter()
+            .filter(|(id, held)| held.signature_checked && self.resolution.accepted.contains(*id))
+            .filter_map(|(_, held)| match held.event.body() {
+                EventBody::Remove(target) if !self.resolution.members.contains_key(target) => {
+                    Some(*target)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The removals and every held event they cite, directly or through other events: what a
+    /// removed member needs to check them, all written before them (E-70).
+    fn removal_ancestry(&self, removals: &[EventId]) -> BTreeSet<EventId> {
+        let mut closure = BTreeSet::new();
+        let mut stack = removals.to_vec();
+        while let Some(id) = stack.pop() {
+            if let Some(held) = self.held.get(&id)
+                && closure.insert(id)
+            {
+                stack.extend(held.event.parents());
+            }
+        }
+        closure
+    }
+
+    /// E-70 (D-65): owe each member that this intake removed (a member before it, none after),
+    /// and that is a pinned contact here, the signed removal that the intake newly accepted, so
+    /// that this node passes it on to them once (the owed mark is saved with the log, and
+    /// `retry_owed` queues it and clears it; `Owed` drops it if the removal stops holding first).
+    /// Only while this node is a member itself, never to the node that sent the batch (it holds
+    /// the removal) and never for the owner's own removal. Blocked contacts get a mark too: the
+    /// retry skips them while they are blocked, as for the owner's own changes. Returns the
+    /// members who were given a mark.
+    fn pass_on_removals(
+        &mut self,
+        before: &Resolution,
+        owner: NodeId,
+        sender: NodeId,
+        pinned: &HashMap<NodeId, PublicKey>,
+    ) -> Vec<NodeId> {
+        if !self.resolution.members.contains_key(&owner) {
+            return Vec::new();
+        }
+        let fresh: Vec<(NodeId, EventId)> = self
+            .resolution
+            .accepted
+            .difference(&before.accepted)
+            .filter_map(|id| {
+                let held = self.held.get(id)?;
+                match held.event.body() {
+                    EventBody::Remove(target) if held.signature_checked => Some((*target, *id)),
+                    _ => None,
+                }
+            })
+            .filter(|(target, _)| {
+                *target != owner
+                    && *target != sender
+                    && pinned.contains_key(target)
+                    && before.members.contains_key(target)
+                    && !self.resolution.members.contains_key(target)
+            })
+            .collect();
+        let mut peers = BTreeSet::new();
+        for (target, id) in fresh {
+            self.owe(target, id);
+            peers.insert(target);
+        }
+        peers.into_iter().collect()
+    }
+
+    /// The events `peer` misses, after its summary, in this node's order, one page at a time.
+    /// `only` limits the answer to a removed peer's removal ancestry (E-70): then this node's own
+    /// summary is never offered back, because its tips can name events after the removal.
+    fn answer(&self, group: NodeId, peer: &Payload, only: Option<&BTreeSet<EventId>>) -> Value {
         let Payload::GroupHave { tips, after, .. } = peer else {
             return json!({"drop":"bad_summary"});
         };
         let have = self.summary(group);
-        if same_log(&have, peer) {
+        if only.is_none() && same_log(&have, peer) {
             return json!({"equal":true});
         }
         let mut known = BTreeSet::new();
@@ -2954,7 +3176,10 @@ impl Group {
         let page = |range: &[&Event]| -> Vec<String> {
             range
                 .iter()
-                .filter(|event| !known.contains(&event.id()))
+                .filter(|event| {
+                    !known.contains(&event.id())
+                        && only.is_none_or(|only| only.contains(&event.id()))
+                })
                 .take(MAX_BATCH * crate::outbox::GROUP_LIVE_PER_PEER)
                 .map(|event| URL_SAFE_NO_PAD.encode(event.wire()))
                 .collect()
@@ -2963,7 +3188,8 @@ impl Group {
         if events.is_empty() && start > 0 {
             events = page(&order[..start]);
         }
-        json!({"events":events,"local":have,"have":unknown_tip.then_some(have.clone())})
+        let offer = unknown_tip && only.is_none();
+        json!({"events":events,"local":have,"have":offer.then_some(have.clone())})
     }
 }
 
@@ -3354,6 +3580,10 @@ fn show(
         .flat_map(|(index, row)| {
             let events = row["events"].as_array().unwrap();
             let accepted = &accepted;
+            // Every row of an author fork says whether the whole fork is accepted adds of new
+            // members (E-74, D-67), so a row read without the others of its fork still says it.
+            let adds_only = (row["kind"] == "author_fork")
+                .then(|| reports::accepted_adds_only(&log.held, &state.accepted, events));
             events.iter().map(move |event| {
                 let mut object: serde_json::Map<String, Value> = row
                     .as_object()
@@ -3374,6 +3604,9 @@ fn show(
                         "senior".into(),
                         json!(senior.as_array().unwrap().contains(event)),
                     );
+                }
+                if let Some(adds_only) = adds_only {
+                    object.insert("accepted_adds_only".into(), json!(adds_only));
                 }
                 Value::Object(object)
             })

@@ -139,6 +139,77 @@ impl EntryKind {
     }
 }
 
+/// D-56: how one of the person's own texts, or one copy of their group message, first left this
+/// device. It stays on this device, is never sent and holds no text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Left {
+    /// When the first write of it to a link began (the moment it counts as possibly sent).
+    pub at_ms: u64,
+    pub over: Over,
+    /// For a path that was found: the fewest and the most links it can have, the estimate of the
+    /// Network screen. A direct link to the contact is `[1, 1]`. None for a route set by hand and
+    /// for a mailbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hops: Option<[u8; 2]>,
+}
+
+/// The first link a text left over (D-56).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Over {
+    Bluetooth,
+    Lan,
+    Other,
+    /// A route set by hand: the owner's `route`, or their group route to a group-only member.
+    Fixed,
+    /// Left at the contact's mailbox on a relay.
+    Mailbox,
+}
+
+impl Left {
+    /// Over a link of this kind, along a path of this length if it is known.
+    pub(crate) fn found(
+        at_ms: u64,
+        kind: pathweft_core::discovery::LinkKind,
+        hops: Option<(u8, u8)>,
+    ) -> Self {
+        use pathweft_core::discovery::LinkKind;
+        let over = match kind {
+            LinkKind::Ble => Over::Bluetooth,
+            LinkKind::Lan | LinkKind::DirectWifi => Over::Lan,
+            LinkKind::Other => Over::Other,
+        };
+        Self {
+            at_ms,
+            over,
+            hops: hops.map(|(fewest, most)| [fewest, most]),
+        }
+    }
+
+    pub(crate) fn fixed(at_ms: u64) -> Self {
+        Self {
+            at_ms,
+            over: Over::Fixed,
+            hops: None,
+        }
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        match (self.over, self.hops) {
+            (Over::Fixed | Over::Mailbox, Some(_)) => {
+                bail!("a route set by hand or a mailbox has no hops")
+            }
+            (_, Some([fewest, most])) => ensure!(
+                fewest >= 1 && fewest <= most,
+                "invalid length of the path a message left on"
+            ),
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Failure {
@@ -231,6 +302,14 @@ pub(crate) struct Entry {
     /// and, after `CONTROL_RESEND_CAP_AFTER_MS`, resends use `CONTROL_RESEND_SLOW_MS`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     control_resend_started_ms: Option<u64>,
+    /// D-56, the person's own texts only: when and over what the text first left this device.
+    /// Written only once it did, so older files and every other entry keep the same JSON and the
+    /// file version stays unchanged (D-50). Never sent, never shown to an app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    left: Option<Left>,
+    /// D-56, the person's own texts only: when the receipt came. Written only then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confirmed_ms: Option<u64>,
 }
 
 fn is_zero(value: &u32) -> bool {
@@ -390,6 +469,19 @@ impl Entry {
             && self.group_scope.is_none()
     }
 
+    /// E-71: a text (the person's or an app's) that goes to its contact directly, not by a
+    /// mailbox. These leave in the order in which they were written, per contact and app channel
+    /// (see [`Outbox::turns`]).
+    fn is_direct_text(&self) -> bool {
+        self.kind == EntryKind::Message && self.group_scope.is_none() && self.mailbox.is_none()
+    }
+
+    /// E-71: the texts that keep their order among themselves: one contact, one app channel (or
+    /// none, for the person's own texts).
+    fn text_queue(&self) -> (NodeId, Option<&AppChannel>) {
+        (self.packet.destination, self.channel.as_ref())
+    }
+
     /// A receipt finishes this entry.
     fn confirmed(&mut self, receipt_id: Uuid, now: u64) {
         // One that was encrypted again counts its attempts from the start. It was sent before.
@@ -401,6 +493,17 @@ impl Entry {
         self.last_error = None;
         self.last_query_error = None;
         self.last_redelivery_error = None;
+        // D-56: the one place where the person's text is known to have arrived.
+        if self.is_own_text() {
+            self.confirmed_ms = Some(now);
+        }
+    }
+
+    /// D-56: the person's own text leaves this device for the first time now, over this way.
+    fn leaves(&mut self, left: Option<Left>) {
+        if self.is_own_text() && self.left.is_none() {
+            self.left = left;
+        }
     }
 
     /// A text the person wrote to one contact, not an app's and not a control entry.
@@ -511,6 +614,26 @@ impl Entry {
     }
 }
 
+/// The pause after a direct try or a deposit attempt: 1, 2, 4, 8, 16, then 30 seconds.
+fn retry_pause_ms(attempts: u32) -> u64 {
+    (1000_u64 << attempts.min(6).saturating_sub(1)).min(30_000)
+}
+
+/// E-71: where an entry stands in the order of the texts to its contact ([`Outbox::turns`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Turn {
+    /// Not a waiting direct text: its own schedule decides.
+    Own,
+    /// The oldest direct text of its queue that has not left yet. It is due as soon as any text
+    /// of its queue is due (`due_ms`): a text that is due takes the older ones along.
+    First { due_ms: u64 },
+    /// Waits until the older texts of its queue have left.
+    Behind,
+    /// Waits until an older text of its queue whose delivery is uncertain is confirmed or its
+    /// next redelivery was tried.
+    Held,
+}
+
 /// What the receipt query needs to know about one outbox entry (`Outbox::query_plan`).
 pub(crate) struct QueryPlan {
     /// The original is a `Secure` message (it keeps its sealed inner payload), so the query is a
@@ -552,6 +675,11 @@ struct Sent {
     state: DeliveryState,
     #[serde(with = "storage::base64_bytes")]
     inner: Vec<u8>,
+    /// D-56: as on the outbox entry, written only when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    left: Option<Left>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confirmed_ms: Option<u64>,
 }
 
 impl Row for Sent {
@@ -564,7 +692,36 @@ impl Row for Sent {
             !matches!(self.state, DeliveryState::Queued | DeliveryState::InFlight),
             "the saved outbox history holds an unsent message"
         );
+        ensure!(
+            self.confirmed_ms.is_none() || self.state == DeliveryState::Delivered,
+            "a message in the history that was not delivered has a confirmation time"
+        );
+        if let Some(left) = &self.left {
+            left.validate()?;
+        }
         storage::check_inner_size(&self.inner)
+    }
+}
+
+/// One of the person's own texts, as the chat lists it (E-49, D-56).
+pub(crate) struct OwnText {
+    pub contact: NodeId,
+    pub id: Uuid,
+    pub created_at_ms: u64,
+    pub state: DeliveryState,
+    pub left: Option<Left>,
+    pub confirmed_ms: Option<u64>,
+    /// The end of its lifetime while it is in the outbox; the history does not keep it.
+    pub expires_at_ms: Option<u64>,
+}
+
+impl OwnText {
+    /// The text was sent and its lifetime ended without a receipt, so nothing sends it again; a
+    /// late receipt can still confirm it. It stays `unconfirmed` (only a text that never left
+    /// becomes `expired`), and a history row that is still `unconfirmed` was moved there only after
+    /// its lifetime ended (`Entry::is_done`).
+    pub fn gave_up(&self, now: u64) -> bool {
+        self.state == DeliveryState::Unconfirmed && self.expires_at_ms.is_none_or(|end| now >= end)
     }
 }
 
@@ -743,6 +900,8 @@ impl Outbox {
                 created_at_ms: entry.created_at_ms,
                 state: entry.state,
                 inner,
+                left: entry.left,
+                confirmed_ms: entry.confirmed_ms,
             });
         }
         let (moved, result) = history.add(older, |_, _| Ok(()));
@@ -975,6 +1134,18 @@ impl Outbox {
                     || entry.channel.is_some(),
                 "an owner lifetime above 24 hours needs a version 11 file"
             );
+            if let Some(left) = &entry.left {
+                ensure!(
+                    entry.is_own_text(),
+                    "only the person's own text keeps when it left"
+                );
+                left.validate()?;
+            }
+            ensure!(
+                entry.confirmed_ms.is_none()
+                    || (entry.is_own_text() && entry.state == DeliveryState::Delivered),
+                "invalid outbox confirmation time"
+            );
             ensure!(entry.attempts <= 100_000, "invalid outbox attempts");
             ensure!(
                 entry.receipt_queries <= 100_000 && entry.redeliveries <= 100_000,
@@ -1146,12 +1317,54 @@ impl Outbox {
     }
 
     /// True when the live entry with envelope id `id` cannot be delivered directly (see
-    /// `Entry::direct_gave_up`).
+    /// `Entry::direct_gave_up`). The worker asks [`Outbox::drop_off_due`], which also waits for
+    /// the entry's own time (E-71).
+    #[cfg(test)]
     pub(crate) fn direct_gave_up(&self, id: Uuid, now: u64) -> bool {
         self.document
             .entries
             .iter()
             .any(|e| e.packet.id == id && e.direct_gave_up(now, self.give_up_tries))
+    }
+
+    /// The worker's check for an automatic drop-off: the entry `id` cannot be delivered directly
+    /// and its own next try is due. Every entry the worker takes is due, except the first text of
+    /// a queue that a newer text takes along (E-71); that one goes to the mailbox at its own
+    /// times, when it would alone.
+    pub(crate) fn drop_off_due(&self, id: Uuid, now: u64) -> bool {
+        self.document.entries.iter().any(|e| {
+            e.packet.id == id
+                && e.next_attempt_ms <= now
+                && e.direct_gave_up(now, self.give_up_tries)
+        })
+    }
+
+    /// E-71: the newer texts of the queue whose first text is `id` that cannot be delivered
+    /// directly and whose own next try is due, oldest first. They do not leave before the first
+    /// one by a direct path, but the worker may leave each at the contact's mailbox at its own
+    /// times, as it would without the first one: also when the first one cannot go to the mailbox
+    /// (it was there once, or it has a single hop). Empty when `id` is not the first of a queue.
+    pub(crate) fn given_up_behind(&self, id: Uuid, now: u64) -> Vec<Entry> {
+        let turns = self.turns(now);
+        let entries = &self.document.entries;
+        let Some(first) = entries.iter().position(|e| e.packet.id == id) else {
+            return Vec::new();
+        };
+        if !matches!(turns[first], Turn::First { .. }) {
+            return Vec::new();
+        }
+        let queue = entries[first].text_queue();
+        entries
+            .iter()
+            .zip(turns)
+            .filter(|(e, turn)| {
+                matches!(turn, Turn::Behind | Turn::Held)
+                    && e.text_queue() == queue
+                    && e.next_attempt_ms <= now
+                    && e.direct_gave_up(now, self.give_up_tries)
+            })
+            .map(|(e, _)| e.clone())
+            .collect()
     }
 
     /// Tests only: shorten the receipt wait so the real recovery (receipt query, then redelivery)
@@ -1166,29 +1379,35 @@ impl Outbox {
             "entries":self.document.entries.iter().map(Entry::summary).collect::<Vec<_>>()})
     }
 
-    /// The person's own texts, the older ones first: recipient, ID, time and state.
-    pub(crate) fn personal_index(
-        &self,
-    ) -> Result<impl Iterator<Item = (NodeId, Uuid, u64, DeliveryState)> + '_> {
+    /// The person's own texts, the older ones first: recipient, ID, time and state, and when and
+    /// how each left and was confirmed, where that is known (D-56).
+    pub(crate) fn personal_index(&self) -> Result<impl Iterator<Item = OwnText> + '_> {
         ensure!(
             !self.failed,
             "outbox storage failed; restart before reading saved messages"
         );
         let older = self.history.iter().flat_map(|history| {
             history.iter().flat_map(|(contact, rows)| {
-                rows.iter()
-                    .map(move |row| (contact, row.message_id, row.created_at_ms, row.state))
+                rows.iter().map(move |row| OwnText {
+                    contact,
+                    id: row.message_id,
+                    created_at_ms: row.created_at_ms,
+                    state: row.state,
+                    left: row.left,
+                    confirmed_ms: row.confirmed_ms,
+                    expires_at_ms: None,
+                })
             })
         });
         let entries = self.document.entries.iter().filter(|e| e.is_own_text());
-        Ok(older.chain(entries.map(|entry| {
-            let contact = entry.packet.destination;
-            (
-                contact,
-                entry.message_id(),
-                entry.created_at_ms,
-                entry.state,
-            )
+        Ok(older.chain(entries.map(|entry| OwnText {
+            contact: entry.packet.destination,
+            id: entry.message_id(),
+            created_at_ms: entry.created_at_ms,
+            state: entry.state,
+            left: entry.left,
+            confirmed_ms: entry.confirmed_ms,
+            expires_at_ms: Some(entry.expires_at_ms),
         })))
     }
 
@@ -1685,6 +1904,8 @@ impl Outbox {
             group_scope,
             scoped_rounds: 0,
             control_resend_started_ms: None,
+            left: None,
+            confirmed_ms: None,
         };
         let summary = entry.summary();
         let app_summary = entry.app_summary();
@@ -1783,10 +2004,11 @@ impl Outbox {
     }
 
     /// The `message` entries to `recipient` that keep a sealed inner payload and may still be
-    /// delivered (queued, in flight, or unconfirmed and not expired), oldest first.
+    /// delivered (queued, in flight, or unconfirmed and not expired), oldest first: in the order
+    /// of the file, which is the order of writing (E-71; the creation time can be the same for
+    /// two of them, and the envelope id is random).
     pub fn secure_entries(&self, recipient: NodeId, now: u64) -> Vec<SecureEntry> {
-        let mut entries: Vec<&Entry> = self
-            .document
+        self.document
             .entries
             .iter()
             .filter(|e| {
@@ -1797,10 +2019,6 @@ impl Outbox {
                     && e.is_live(now)
                     && now < e.expires_at_ms
             })
-            .collect();
-        entries.sort_by_key(|e| (e.created_at_ms, e.packet.id));
-        entries
-            .into_iter()
             .map(|e| SecureEntry {
                 packet: e.packet.clone(),
                 message_id: e.message_id(),
@@ -1972,6 +2190,31 @@ impl Outbox {
         Ok(cancelled)
     }
 
+    /// The owner deleted `contact` (D-62): cancel everything still waiting for them, of every kind
+    /// (an app's messages, hellos, resets and mailbox updates too), as a block cancels their
+    /// messages. The group's membership copies and group-only rows stay: the contact stays a
+    /// member, and the group sends to its members on their own path. A message already written
+    /// may still arrive. Returns how many entries were cancelled.
+    pub fn cancel_all_for_contact(&mut self, contact: NodeId, now: u64) -> Result<usize> {
+        let mut next = self.document.clone();
+        let mut cancelled = 0;
+        for entry in &mut next.entries {
+            if entry.packet.destination == contact
+                && entry.kind != EntryKind::GroupLog
+                && entry.group_scope.is_none()
+                && entry.is_waiting()
+            {
+                entry.state = DeliveryState::Cancelled;
+                entry.note_finished(now);
+                cancelled += 1;
+            }
+        }
+        if cancelled > 0 {
+            self.commit(next)?;
+        }
+        Ok(cancelled)
+    }
+
     /// Cancel every unfinished row of one group scope for one peer (E-7 part 2c, step 3). Called
     /// when the peer's authorisation in that group ends, so a later restart or unblock cannot send
     /// it. Rows of another scope for the same peer, and the peer's ordinary rows, stay.
@@ -2120,8 +2363,7 @@ impl Outbox {
         };
         entry.attempts = entry.attempts.saturating_add(1);
         entry.last_attempt_ms = Some(now);
-        entry.next_attempt_ms =
-            now.saturating_add((1000_u64 << entry.attempts.min(6).saturating_sub(1)).min(30_000));
+        entry.next_attempt_ms = now.saturating_add(retry_pause_ms(entry.attempts));
         entry.state = DeliveryState::InFlight;
         entry.last_error = None;
         self.commit(next)?;
@@ -2160,9 +2402,104 @@ impl Outbox {
             match result {
                 Some(DepositResult::Full) => entry.last_error = Some(Failure::MailboxFull),
                 None => entry.last_error = Some(Failure::MailboxUnavailable),
-                Some(accepted) => deposit.result = Some(accepted),
+                Some(accepted) => {
+                    deposit.result = Some(accepted);
+                    // D-56: the relay holds the copy, so the text has left this device.
+                    let at_ms = entry.last_attempt_ms.unwrap_or_default();
+                    entry.leaves(Some(Left {
+                        at_ms,
+                        over: Over::Mailbox,
+                        hops: None,
+                    }));
+                }
             }
             self.commit(next)?;
+        }
+        Ok(())
+    }
+
+    /// E-71: the texts to one contact leave in the order in which they were written, which is
+    /// their order in the outbox (an entry is only ever added at the end). Their own pauses would
+    /// let a newer text overtake an older one: one whose try found no path, or one that waits out a
+    /// longer pause. And a lost text that is sent again arrives after the texts that went out
+    /// meanwhile. So, per contact and app channel (the person's texts have none):
+    ///
+    /// - only the oldest direct text that has not left yet may go (`First`); the newer ones wait
+    ///   (`Behind`);
+    /// - the oldest is due as soon as any of them is due, so a text that is due takes the older
+    ///   ones along instead of waiting for their pauses. Such a try does not count for the oldest
+    ///   one, and a failed one counts for the newer ones that were due ([`Outbox::attempt`]), so
+    ///   every text counts the tries and pauses it would count alone and nothing is tried again
+    ///   at once;
+    /// - while an older text whose delivery is uncertain (`unconfirmed`, no redelivery tried yet)
+    ///   waits for its receipt query and its next redelivery attempt, the newer ones wait too
+    ///   (`Held`). A text in flight holds nothing, so normal sending never waits for a receipt.
+    ///
+    /// The newer texts still go to the contact's mailbox at their own times when they cannot be
+    /// delivered directly ([`Outbox::given_up_behind`]). Texts with a mailbox deposit, group
+    /// copies, hellos and other control entries keep their own schedule: they take another way or
+    /// carry no text.
+    fn turns(&self, now: u64) -> Vec<Turn> {
+        let entries = &self.document.entries;
+        let mut turns = vec![Turn::Own; entries.len()];
+        // Per queue: the index of its first waiting text, and whether an older text is uncertain.
+        let mut queues = HashMap::<_, (Option<usize>, bool)>::new();
+        for (index, entry) in entries.iter().enumerate() {
+            if !entry.is_direct_text() || now >= entry.expires_at_ms {
+                continue;
+            }
+            let (first, uncertain) = queues.entry(entry.text_queue()).or_default();
+            match entry.state {
+                DeliveryState::Queued if *uncertain => turns[index] = Turn::Held,
+                DeliveryState::Queued => match *first {
+                    Some(first) => {
+                        turns[index] = Turn::Behind;
+                        if let Turn::First { due_ms } = &mut turns[first] {
+                            *due_ms = (*due_ms).min(entry.next_attempt_ms);
+                        }
+                    }
+                    None => {
+                        *first = Some(index);
+                        turns[index] = Turn::First {
+                            due_ms: entry.next_attempt_ms,
+                        };
+                    }
+                },
+                DeliveryState::Unconfirmed if entry.redeliveries == 0 => *uncertain = true,
+                _ => {}
+            }
+        }
+        turns
+    }
+
+    /// E-71: a try of the first waiting text of a queue that failed before anything was written
+    /// counts for the texts behind it that were due, as if each had been tried at its own time
+    /// (they need the same path): one more attempt, the pause that follows it, the same error.
+    /// Without this they would take the first one along again at once. Texts that were not due
+    /// are not charged, and the first one counts only the tries of its own due times
+    /// ([`Outbox::attempt`]), so every text counts the tries it would count alone.
+    fn charge_behind(
+        next: &mut Document,
+        turns: &[Turn],
+        first: usize,
+        now: u64,
+        error: Failure,
+    ) -> Result<()> {
+        let queue = next.entries[first].text_queue();
+        let queue = (queue.0, queue.1.cloned());
+        let behind = next.entries.iter_mut().zip(turns).filter(|(entry, turn)| {
+            **turn == Turn::Behind
+                && entry.text_queue() == (queue.0, queue.1.as_ref())
+                && entry.next_attempt_ms <= now
+        });
+        for (entry, _) in behind {
+            entry.attempts = entry
+                .attempts
+                .checked_add(1)
+                .context("outbox attempt overflow")?;
+            entry.last_attempt_ms = Some(now);
+            entry.next_attempt_ms = now.saturating_add(retry_pause_ms(entry.attempts));
+            entry.last_error = Some(error);
         }
         Ok(())
     }
@@ -2191,27 +2528,38 @@ impl Outbox {
         if changed {
             self.commit(next)?;
         }
+        let turns = self.turns(now);
+        // Ties go to the older entry, never to the random envelope id (E-71).
         Ok(self
             .document
             .entries
             .iter()
-            .filter(|e| {
-                ((e.state == DeliveryState::Queued && !e.scoped_retries_exhausted())
+            .zip(turns)
+            .enumerate()
+            .filter_map(|(index, (e, turn))| {
+                let due_ms = match turn {
+                    Turn::Own => e.next_attempt_ms,
+                    Turn::First { due_ms } => due_ms,
+                    Turn::Behind | Turn::Held => return None,
+                };
+                let waiting = (e.state == DeliveryState::Queued && !e.scoped_retries_exhausted())
                     || (e.state == DeliveryState::Unconfirmed
                         && now < e.expires_at_ms
-                        && !e.scoped_retries_exhausted()))
-                    && e.next_attempt_ms <= now
+                        && !e.scoped_retries_exhausted());
+                (waiting && due_ms <= now).then_some((due_ms, index, e))
             })
-            .min_by_key(|e| (e.next_attempt_ms, e.created_at_ms, e.packet.id))
-            .cloned())
+            .min_by_key(|(due_ms, index, _)| (*due_ms, *index))
+            .map(|(_, _, e)| e.clone()))
     }
 
     pub fn attempt(&mut self, id: Uuid, now: u64, error: Option<Failure>) -> Result<()> {
+        let turns = self.turns(now);
         let mut next = self.document.clone();
-        let Some(entry) = next.entries.iter_mut().find(|e| e.packet.id == id) else {
+        let Some(index) = next.entries.iter().position(|e| e.packet.id == id) else {
             // Removed while the worker held it (a preempted Hello): nothing to record.
             return Ok(());
         };
+        let entry = &mut next.entries[index];
         if entry.state == DeliveryState::Delivered {
             // Its receipt arrived while the worker held it.
             return Ok(());
@@ -2220,41 +2568,65 @@ impl Outbox {
             entry.state == DeliveryState::Queued,
             "message is no longer queued"
         );
-        entry.attempts = entry
-            .attempts
-            .checked_add(1)
-            .context("outbox attempt overflow")?;
+        // E-71: a first text that a newer one takes along (the newer one is due, its own pause is
+        // not over) is tried, but the try is not counted: it keeps its own count and pause, as if
+        // it waited alone. So the newer texts add no tries to it, and it reaches the six tries for
+        // an automatic drop-off when it would alone. Only when and how it was tried is noted
+        // (`note_failure` reads the time). An entry tried for the first time is always counted.
+        let taken_along = matches!(turns[index], Turn::First { due_ms } if due_ms <= now)
+            && entry.attempts > 0
+            && entry.next_attempt_ms > now;
+        if !taken_along {
+            entry.attempts = entry
+                .attempts
+                .checked_add(1)
+                .context("outbox attempt overflow")?;
+            entry.next_attempt_ms = now.saturating_add(retry_pause_ms(entry.attempts));
+        }
         entry.last_attempt_ms = Some(now);
-        entry.next_attempt_ms =
-            now.saturating_add((1000_u64 << entry.attempts.min(6).saturating_sub(1)).min(30_000));
         entry.last_error = error;
+        if let (Some(error), Turn::First { .. }) = (error, turns[index]) {
+            Self::charge_behind(&mut next, &turns, index, now, error)?;
+        }
         self.note(next)
     }
 
     pub fn note_failure(&mut self, id: Uuid, reason: Failure) -> Result<()> {
-        let mut next = self.document.clone();
-        if let Some(entry) = next
+        let Some(index) = self
+            .document
             .entries
-            .iter_mut()
-            .find(|e| e.packet.id == id && e.state == DeliveryState::Queued)
-        {
-            entry.last_error = Some(reason);
-            self.note(next)?;
+            .iter()
+            .position(|e| e.packet.id == id && e.state == DeliveryState::Queued)
+        else {
+            return Ok(());
+        };
+        // The try was counted (`attempt`) just before; the texts behind it were due then.
+        let tried = self.document.entries[index].last_attempt_ms.unwrap_or(0);
+        let turns = self.turns(tried);
+        let mut next = self.document.clone();
+        next.entries[index].last_error = Some(reason);
+        if let Turn::First { .. } = turns[index] {
+            Self::charge_behind(&mut next, &turns, index, tried, reason)?;
         }
-        Ok(())
+        self.note(next)
     }
 
     pub fn wait_ms(&self, now: u64) -> Option<u64> {
         if self.failed {
             return None;
         }
+        let turns = self.turns(now);
         self.document
             .entries
             .iter()
-            .filter_map(|entry| match entry.state {
-                DeliveryState::Queued if !entry.scoped_retries_exhausted() => {
-                    Some(entry.next_attempt_ms.min(entry.expires_at_ms))
-                }
+            .zip(turns)
+            .filter_map(|(entry, turn)| match entry.state {
+                DeliveryState::Queued if !entry.scoped_retries_exhausted() => Some(match turn {
+                    Turn::Own => entry.next_attempt_ms.min(entry.expires_at_ms),
+                    Turn::First { due_ms } => due_ms.min(entry.expires_at_ms),
+                    // The first of the queue stands for it; only the end of a lifetime matters.
+                    Turn::Behind | Turn::Held => entry.expires_at_ms,
+                }),
                 DeliveryState::InFlight => Some(
                     entry
                         .last_attempt_ms
@@ -2279,6 +2651,17 @@ impl Outbox {
     /// Commit this state before writing even one byte. Cancellation/expiry can
     /// win while the worker is awaiting its connection; in that case do not send.
     pub fn begin_transmission(&mut self, id: Uuid, now: u64) -> Result<bool> {
+        self.begin_transmission_over(id, now, None)
+    }
+
+    /// [`Outbox::begin_transmission`], over the way `left` describes: for a text of the person
+    /// that leaves for the first time it is kept with the same save (D-56).
+    pub fn begin_transmission_over(
+        &mut self,
+        id: Uuid,
+        now: u64,
+        left: Option<Left>,
+    ) -> Result<bool> {
         let mut next = self.document.clone();
         let Some(entry) = next
             .entries
@@ -2296,6 +2679,7 @@ impl Outbox {
         entry.state = DeliveryState::InFlight;
         entry.last_attempt_ms = Some(now);
         entry.last_error = None;
+        entry.leaves(left);
         self.commit(next)?;
         Ok(true)
     }
@@ -2409,9 +2793,11 @@ impl Outbox {
         if !history.find(source, id).is_some_and(unconfirmed) {
             return Ok(false);
         }
+        let now = now_ms().ok();
         history.change(source, |rows| {
             for row in rows.iter_mut().filter(|row| row.message_id == id) {
                 row.state = DeliveryState::Delivered;
+                row.confirmed_ms = now;
             }
             Ok(true)
         })
@@ -2497,6 +2883,19 @@ impl Outbox {
         now: u64,
         error: Option<Failure>,
     ) -> Result<bool> {
+        self.redelivery_attempt_over(id, now, error, None)
+    }
+
+    /// [`Outbox::redelivery_attempt`] for a resend that starts now over this way. A text of the
+    /// person whose first send is a resend (for example after a mailbox copy that never got
+    /// through) gets its `left` here (D-56).
+    pub fn redelivery_attempt_over(
+        &mut self,
+        id: Uuid,
+        now: u64,
+        error: Option<Failure>,
+        left: Option<Left>,
+    ) -> Result<bool> {
         let mut next = self.document.clone();
         let Some(entry) = next.entries.iter_mut().find(|e| {
             e.packet.id == id
@@ -2515,6 +2914,9 @@ impl Outbox {
         }
         entry.schedule_recovery(now, self.recovery_step_ms);
         entry.last_redelivery_error = error;
+        if error.is_none() {
+            entry.leaves(left);
+        }
         if entry.was_tried_in_vain(error) {
             self.note(next)?;
         } else {
@@ -2765,6 +3167,11 @@ pub fn stopped_cancel_waiting_for_contact(
 
 #[cfg(test)]
 mod history_tests;
+#[cfg(test)]
+mod journey_tests;
+
+#[cfg(test)]
+mod order_tests;
 
 #[cfg(test)]
 mod tests {

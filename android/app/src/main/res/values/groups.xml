@@ -10,8 +10,6 @@
     <string name="group_invite_confirm">Invite %1$s to %2$s?</string>
     <string name="group_invite_action">Invite</string>
     <string name="group_invite_saved">Invitation saved.</string>
-    <string name="group_invite_waiting">Waiting to reach your contact. Keep both devices nearby with the network running and Bluetooth on.</string>
-    <string name="group_invite_delivered">Invitation delivered. Ask your contact to open Groups and refresh to review it. You can invite the next person after they respond.</string>
     <string name="group_invite_none">No other contacts to invite. Add a contact first.</string>
     <string name="group_chat_empty">No messages yet.</string>
     <string name="group_chat_older">Older messages</string>

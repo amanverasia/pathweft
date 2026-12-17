@@ -196,9 +196,10 @@ async fn group_add_rechecks_the_group_before_reserving_an_invitation() {
         Some(json!({"invited":true}))
     );
     let saved = request(&a, Request::GroupInvitations).await;
+    // E-74: the group may have several open, but one person only one.
     assert_eq!(
         app_call(&a, &query).await.error.as_deref(),
-        Some("group already has an outstanding invitation")
+        Some("this person already has an outstanding invitation to the group")
     );
     assert_eq!(request(&a, Request::GroupInvitations).await, saved);
 }

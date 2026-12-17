@@ -65,6 +65,7 @@ internal class BleRawPipeBridge(
     private val closed: (alsoOn: String?) -> Unit,
     private val localTimeoutMs: Long = LOCAL_TIMEOUT_MS,
     private val radioWriteTimeoutMs: Long = RADIO_WRITE_TIMEOUT_MS,
+    private val kind: String = "ble",
 ) : Closeable {
     companion object {
         const val ADAPTER_PROTOCOL_VERSION = 1
@@ -94,16 +95,20 @@ internal class BleRawPipeBridge(
             role: String,
             slot: String,
             expectedPeer: String? = null,
+            kind: String = "ble",
         ): ByteArray {
             require(role == "initiator" || role == "responder") {
                 "adapter role must be initiator or responder"
+            }
+            require(kind == "ble" || kind == "direct_wifi") {
+                "adapter link kind must be ble or direct_wifi"
             }
             validateSlot(slot)
             if (expectedPeer != null) validateExpectedPeer(expectedPeer)
             val json = JSONObject()
                 .put("adapter", ADAPTER_PROTOCOL_VERSION)
                 .put("role", role)
-                .put("kind", "ble")
+                .put("kind", kind)
                 .put("slot", slot)
             if (expectedPeer != null) {
                 json.put("expected_peer", expectedPeer)
@@ -129,7 +134,7 @@ internal class BleRawPipeBridge(
         }
     }
 
-    private val attachPacket = encodeAttachHeader(role, slot, expectedPeer)
+    private val attachPacket = encodeAttachHeader(role, slot, expectedPeer, kind)
     private val stopping = AtomicBoolean(false)
     private val localRef = AtomicReference<RawPipeStream?>(null)
     @Volatile private var alsoOn: String? = null

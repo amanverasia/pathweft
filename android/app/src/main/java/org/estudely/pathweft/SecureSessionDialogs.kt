@@ -11,15 +11,23 @@ import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.RejectedExecutionException
 
 /**
  * The Secure sessions screen (forward secrecy, slice 4b): per-contact strict mode, the approve/reject prompt for
  * a waiting restart request, `peer_silent`, unconfirmed restarts and the restart history. Everything shown is
  * read back from the node's `sessions` rows after each change; a switch never shows a value the node did not
  * report. With forward secrecy off it only says so.
+ *
+ * The page of one person uses the prompt and the strict choice on their own: with [changed], an answer or a change
+ * calls it, and the list of every contact does not open.
  */
-class SecureSessionDialogs(private val activity: Activity) {
+class SecureSessionDialogs(private val activity: Activity, private val changed: (() -> Unit)? = null) {
     private var dialog: AlertDialog? = null
+
+    private companion object {
+        const val BUSY = "Pathweft is busy. Try again."
+    }
 
     fun show() {
         if (!NodeController.running) {
@@ -28,11 +36,20 @@ class SecureSessionDialogs(private val activity: Activity) {
             else Toast.makeText(activity, "Start the network first", Toast.LENGTH_SHORT).show()
             return
         }
-        NodeController.submit("sessions") { response ->
-            activity.ifOpen {
-                if (response.optBoolean("ok")) render(SecureSessions.parse(response.optJSONObject("result")))
-                else Toast.makeText(activity, response.optString("error", "Operation failed"), Toast.LENGTH_LONG).show()
+        busyOr {
+            NodeController.submit("sessions") { response ->
+                activity.ifOpen {
+                    if (response.optBoolean("ok")) render(SecureSessions.parse(response.optJSONObject("result")))
+                    else Toast.makeText(activity, response.optString("error", "Operation failed"), Toast.LENGTH_LONG).show()
+                }
             }
+        }
+    }
+
+    /** A request that the worker refuses because [NodeController] has 16 waiting says so, instead of ending the app. */
+    private fun busyOr(request: () -> Unit) {
+        try { request() } catch (_: RejectedExecutionException) {
+            Toast.makeText(activity, BUSY, Toast.LENGTH_LONG).show()
         }
     }
 
@@ -56,7 +73,7 @@ class SecureSessionDialogs(private val activity: Activity) {
                 id = R.id.restart_notices_clear
                 text = "Clear notices"
                 setOnClickListener {
-                    NodeController.submit("dismiss_restart_notices") { activity.ifOpen { render(NodeController.sessions) } }
+                    busyOr { NodeController.submit("dismiss_restart_notices") { activity.ifOpen { render(NodeController.sessions) } } }
                 }
             })
         }
@@ -74,9 +91,7 @@ class SecureSessionDialogs(private val activity: Activity) {
                     val wanted = isChecked
                     // Show the node's value until the node confirms the change.
                     isChecked = row.strict
-                    if (!wanted && row.waitingForAnswer) confirm("Turn strict mode off?",
-                        RestartWording.STRICT_OFF_WITH_REQUEST, "Turn off") { setStrict(row.id, false) }
-                    else setStrict(row.id, wanted)
+                    setStrict(row, wanted)
                 }
             })
             if (row.waitingForAnswer) column.addView(Button(activity).apply {
@@ -96,16 +111,26 @@ class SecureSessionDialogs(private val activity: Activity) {
             .setNegativeButton("Close", null).show()
     }
 
-    private fun setStrict(contact: String, strict: Boolean) =
+    /**
+     * Asks the node to change the strict choice for [row]'s contact. Turning it off while a restart request waits lets
+     * that session in, so the owner is asked first (owner decision, 21 Nov 2026).
+     */
+    fun setStrict(row: SessionRow, wanted: Boolean) {
+        if (!wanted && row.waitingForAnswer) confirm("Turn strict mode off?", RestartWording.STRICT_OFF_WITH_REQUEST, "Turn off") {
+            askStrict(row.id, false)
+        } else askStrict(row.id, wanted)
+    }
+
+    private fun askStrict(contact: String, strict: Boolean) =
         act("set_strict_restart", JSONObject().put("contact", contact).put("strict", strict))
 
     /** Runs one restart operation, then redraws from the rows the node reports afterwards. */
-    private fun act(operation: String, payload: JSONObject) {
+    private fun act(operation: String, payload: JSONObject) = busyOr {
         NodeController.submit(operation, payload) { response ->
             activity.ifOpen {
                 if (response.optBoolean("ok")) Toast.makeText(activity, NodeController.lastMessage, Toast.LENGTH_LONG).show()
                 else Toast.makeText(activity, response.optString("error", "Operation failed"), Toast.LENGTH_LONG).show()
-                render(NodeController.sessions)
+                if (changed != null) changed.invoke() else render(NodeController.sessions)
             }
         }
     }
@@ -146,6 +171,10 @@ class SecureSessionDialogs(private val activity: Activity) {
     /** The contact's verification code, found through its pinned key (the rows carry only node ids). */
     private fun lookUpCode(contact: String, show: (String) -> Unit) {
         val keys = JSONObject(NodeController.settings()).optJSONArray("contacts") ?: JSONArray()
+        try { lookUpCode(contact, keys, show) } catch (_: RejectedExecutionException) { show("Verification code: $BUSY") }
+    }
+
+    private fun lookUpCode(contact: String, keys: JSONArray, show: (String) -> Unit) {
         NodeController.submit("contact_ids", JSONObject().put("keys", keys)) { response ->
             val list = response.optJSONObject("result")?.optJSONArray("contacts")
             val key = (0 until (list?.length() ?: 0)).mapNotNull { list?.optJSONObject(it) }
@@ -154,12 +183,14 @@ class SecureSessionDialogs(private val activity: Activity) {
                 activity.ifOpen { show("Verification code: not found (the contact is not pinned in settings).") }
                 return@submit
             }
-            NodeController.submit("verification_code", JSONObject().put("peer", key)) { code ->
-                activity.ifOpen {
-                    show(if (code.optBoolean("ok")) "Verification code\n${code.getJSONObject("result").optString("code")}"
-                        else "Verification code: ${code.optString("error", "unavailable")}")
+            try {
+                NodeController.submit("verification_code", JSONObject().put("peer", key)) { code ->
+                    activity.ifOpen {
+                        show(if (code.optBoolean("ok")) "Verification code\n${code.getJSONObject("result").optString("code")}"
+                            else "Verification code: ${code.optString("error", "unavailable")}")
+                    }
                 }
-            }
+            } catch (_: RejectedExecutionException) { activity.ifOpen { show("Verification code: $BUSY") } }
         }
     }
 

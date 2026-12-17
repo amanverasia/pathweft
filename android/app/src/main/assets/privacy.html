@@ -1,6 +1,6 @@
 <!-- Written by scripts/app_texts.py from website/privacy.html. -->
 <h2>Privacy policy</h2>
-<p>For the Android app Pathweft (com.pathweft.app) and the website pathweft.com.<br>Last changed on 16 December 2026.</p>
+<p>For the Android app Pathweft (com.pathweft.app) and the website pathweft.com.<br>Last changed on 17 December 2026.</p>
 <h4>In short</h4>
 <ul>
 <li>Your messages go from phone to phone. They do not pass through any server of ours. We never get them.</li>
@@ -29,21 +29,24 @@
 <p><b>The makers of Pathweft</b><br>Nothing. The app does not send us anything.</p>
 <h4>What someone nearby can notice</h4>
 <p>While Pathweft is on, your phone sends a short Bluetooth signal so that other phones can find it. The signal says that it comes from Pathweft and contains no name. It also carries a number that other phones use to connect, and that stays the same while Pathweft runs. Anyone with a Bluetooth scanner can tell from it that a device with Pathweft is near, and can recognise the same phone while it is in range, also after Android has changed its Bluetooth address.</p>
-<p>They can also see that data is being sent, when, and how much. They cannot see what it says or whom it is for. If you do not want to be noticed, switch Pathweft off.</p>
+<p>On Wi-Fi, Pathweft sends a local signal about every 20 seconds. Anyone on that network can see when your device is present, its network address and the port it offers for connections. The signal carries a fresh random number and no name or key. Android chooses a new port each time you join a network. A desktop can keep the same port across networks, which can help someone recognise it. Turn off “Find paths by itself” to stop these signals.</p>
+<p>On Android 13 and later phones that support Direct Wi-Fi (Wi-Fi Aware), when Pathweft, “Find paths by itself” and “Protect every link” are on, your phone also sends a short local Wi-Fi signal so nearby Pathweft phones can connect directly without a router. The signal carries a random number that stays the same while Wi-Fi Aware runs (rotating each time Wi-Fi Aware restarts) and no name, ID or key. A scanner nearby can recognise the same phone while it stays in range, even after Android changes its Wi-Fi address. Follow-up setup messages exchange only temporary random numbers, a local port and a temporary passphrase, and Pathweft’s own encryption protects everything sent over the connection. Turn off “Find paths by itself” to stop it.</p>
+<p>Anyone on the same Wi-Fi can join as a neighbour. A neighbour who already knows a public key can check whether a search is for that key and may be able to tell who started it. Neighbours can also infer how many devices you hear, whether your device reports external power and whether they see the same device over Bluetooth.</p>
+<p>The network operator can see which devices connect directly, when and how much data they exchange. Message contents remain encrypted. To stop participating, switch Pathweft off.</p>
 <h4>Wi-Fi and the internet</h4>
-<p>Pathweft works without both. While it is on, it also accepts connections from the local network that your phone is in. It uses the internet only in these two cases:</p>
+<p>Pathweft works without both. While it is on and your phone is on a Wi-Fi, it finds the other phones with Pathweft on that Wi-Fi by itself (see above), connects to them and accepts their connections, as it does over Bluetooth. The app sends discovery signals only on the selected local network. Direct connections follow Android’s routing rules and can use a VPN or mobile data. These two features also use the internet:</p>
 <ul>
 <li>You join a mailbox, or you enter the address of a relay or of another device yourself. A mailbox is a device that keeps sealed messages for someone who is away.</li>
 <li>Someone you added uses a mailbox. If your message cannot reach this person directly, your phone leaves a sealed copy there. Pathweft’s mailbox software deletes it once it has been collected, or after 7 days at the latest.</li>
 </ul>
 <p>The device at that address then sees the network address (IP address) of your phone, the time, the size of the message and a random label. It cannot read the message. Such devices are run by other people and not by us.</p>
 <h4>What the app may do, and why</h4>
-<p><b>Nearby devices (Bluetooth and, since Android 17, the local network)</b><br>To find other phones with Pathweft and to connect to them. The app declares to Android that it does not work out your location from this.</p>
+<p><b>Nearby devices (Bluetooth, Direct Wi-Fi on Android 13+, and since Android 17, the local network)</b><br>To find other phones with Pathweft and to connect to them over Bluetooth, Direct Wi-Fi (Wi-Fi Aware), or the local Wi-Fi network. Pathweft declares to Android that it does not work out your location from this and never asks for Location permission.</p>
 <p><b>Camera</b><br>Only while you scan a QR code. The app reads the code from the picture at once. No picture is saved or sent. You can also paste the text of a card and never allow the camera.</p>
 <p><b>Notifications</b><br>To show that Pathweft is running, and to tell you about a new message, a group invitation or an app that asks for access. The notice about a message contains neither its text nor a name.</p>
 <p><b>Running in the background</b><br>To keep the connections open while you use other apps, until you switch Pathweft off. Android calls this a foreground service.</p>
 <p><b>Starting with the phone</b><br>If you left Pathweft on, it starts again after you have restarted and unlocked your phone.</p>
-<p><b>Network access</b><br>For the connections in the section above.</p>
+<p><b>Network access</b><br>For the connections in the sections above, and to hear the signals of other phones with Pathweft on the same Wi-Fi.</p>
 <p>Pathweft does not ask for your location, your address book, your phone number, your files or your microphone.</p>
 <h4>Google Play</h4>
 <p>If you get Pathweft from Google Play, Google knows that you installed it. If you allow your phone to share usage and diagnostics data with Google, Google also gets a report when the app crashes or hangs. We can see these reports, with technical details such as the phone model and the Android version, but without your name. If you send us feedback through Google Play, we see it together with the name that Google shows us. For all of this, <a href="https://policies.google.com/privacy">Google’s own privacy policy</a> applies.</p>

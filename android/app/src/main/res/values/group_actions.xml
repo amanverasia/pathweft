@@ -1,0 +1,81 @@
+<resources>
+    <!-- What a person can do about a group and its members, and deleting a contact (D-62, E-66). The name of each text
+         is "group_actions_" and the name of its entry in GroupActionsModel.kt, in lower case. -->
+    <string name="group_actions_member_actions">show what you can do</string>
+    <string name="group_actions_promote">Make %1$s an admin</string>
+    <string name="group_actions_remove">Remove %1$s from the group</string>
+    <string name="group_actions_block">Block %1$s</string>
+    <string name="group_actions_unblock">Unblock %1$s</string>
+    <!-- What TalkBack calls a tap on a member who is a contact, and the three dots of a member. -->
+    <string name="group_actions_open_person">open their page</string>
+    <string name="group_actions_member_menu">What you can do about %1$s</string>
+
+    <!-- Only what the group's rules let an admin do: add (invite), remove, make admin and take it away, retract. -->
+    <string name="group_actions_promote_title">Make %1$s an admin?</string>
+    <string name="group_actions_promote_message">Admins can invite people, remove members, make others admins or take that away again, and retract anybody’s message in the group. %1$s could then also remove you.\n\nEveryone in the group, %1$s too, sees that %1$s is an admin. This app cannot take it back.</string>
+    <string name="group_actions_promote_action">Make admin</string>
+    <string name="group_actions_promoted">%1$s is an admin now.</string>
+
+    <string name="group_actions_remove_title">Remove %1$s from %2$s?</string>
+    <string name="group_actions_remove_message">%1$s and everyone else in the group see that you removed them. %1$s stops getting the group’s new messages and can’t write in it any more.\n\nWhat %1$s already has stays on their phone. An admin can invite them again later.</string>
+    <!-- This phone sends the group's copy of a removal only to a contact who is not blocked (a blocked contact gets it
+         after an unblock). Somebody who is no contact gets the node's one notice only over a group route set by hand,
+         which the app never sets (D-32, D-33). Since E-70 (D-65) every member who is the removed person's contact
+         passes the removal on to them when their phones meet (node tests in group_removal_notice.rs). -->
+    <string name="group_actions_remove_message_blocked">Everyone else in the group sees that you removed %1$s. %1$s stops getting the group’s new messages, and what %1$s writes there no longer reaches the group.\n\nYou blocked %1$s, so your phone does not tell them while they are blocked. A member who is their contact passes it on when their phones meet. Until then, or if no member is their contact, %1$s’s phone still shows them in the group.\n\nWhat %1$s already has stays on their phone. An admin can invite them again later.</string>
+    <string name="group_actions_remove_message_not_contact">Everyone else in the group sees that you removed %1$s. %1$s stops getting the group’s new messages, and what %1$s writes there no longer reaches the group.\n\n%1$s is not your contact, so your phone cannot tell them. A member who is their contact passes it on when their phones meet. Until then, or if no member is their contact, %1$s’s phone still shows them in the group.\n\nWhat %1$s already has stays on their phone. An admin can invite them again later.</string>
+    <string name="group_actions_remove_action">Remove</string>
+    <string name="group_actions_removed">%1$s was removed from the group.</string>
+
+    <string name="group_actions_block_title">Block %1$s?</string>
+    <string name="group_actions_block_message">%1$s’s messages in your groups are hidden on this phone while they are blocked, also the ones already here. What arrives while they are blocked stays hidden, also after you unblock them.\n\n%1$s is not told and stays in the group. Your messages in the group can still reach %1$s through the other members. To stop that, leave the group or ask an admin to remove %1$s.\n\nYou can unblock %1$s in Settings, under Blocked people.</string>
+    <string name="group_actions_block_action">Block</string>
+    <string name="group_actions_blocked">%1$s is blocked. Their messages are hidden here.</string>
+
+    <string name="group_actions_unblock_title">Unblock %1$s?</string>
+    <string name="group_actions_unblock_message">%1$s’s messages in your groups show here again, also the earlier ones. What arrived while %1$s was blocked stays hidden. %1$s is not told.</string>
+    <string name="group_actions_unblock_action">Unblock</string>
+    <string name="group_actions_unblocked">%1$s is unblocked.</string>
+
+    <string name="group_actions_leave">Leave group</string>
+    <string name="group_actions_leave_title">Leave %1$s?</string>
+    <string name="group_actions_leave_message">The others in the group see that you left. You stop getting the group’s messages and can’t write in it any more.\n\nThe chat stays on this phone, to read, until you forget the group. To come back, an admin has to invite you again.</string>
+    <string name="group_actions_leave_message_app">The others in the group see that you left. You stop getting the group’s messages, and %1$s can’t use the group any more.\n\nWhat is saved of it stays on this phone until you forget the group. To come back, an admin has to invite you again.</string>
+    <string name="group_actions_leave_action">Leave</string>
+    <string name="group_actions_left">You left %1$s.</string>
+    <string name="group_actions_only_admin_title">You can’t leave yet</string>
+    <string name="group_actions_only_admin_message">You are the only admin of %1$s, and a group always keeps one admin, so leaving is not possible now.\n\nMake another member an admin first: tap the three dots on their row and choose Make admin. Then you can leave.\n\nTo take the group off this phone only, forget it. The others are not told and still count you as a member.</string>
+    <string name="group_actions_not_member">You are no longer in this group. Its chat stays on this phone, to read, until you forget the group.</string>
+    <string name="group_actions_member_blocked">Blocked by you. Their messages are hidden here.</string>
+
+    <!-- One line for each invitation this phone sent for a group that waits (E-74: up to four in a group). -->
+    <string name="group_actions_invite_waits_to_meet">Your invitation to %1$s waits until your phone and %1$s’s phone meet. An invitation goes only straight from one phone to the other, not through other devices.</string>
+    <string name="group_actions_invite_on_its_way">Your invitation to %1$s waits to reach their phone. Keep both phones near each other with Pathweft on.</string>
+    <string name="group_actions_invite_waits">Your invitation waits to reach them. Keep both phones near each other with Pathweft on.</string>
+    <string name="group_actions_invite_reached">Your invitation to %1$s reached their phone. They see it in Chats and on the Network screen.</string>
+    <string name="group_actions_invite_reached_someone">Your invitation reached them. They see it in Chats and on the Network screen.</string>
+    <!-- Invite a person when the node would refuse one more invitation: the group's limit (group_limit), its places
+         (member_limit: members and waiting invitations together), or this phone's (pending_invitations, which also
+         counts invitations to this phone and those of other groups). -->
+    <string name="group_actions_invite_full_title">You can’t invite more yet</string>
+    <string name="group_actions_invite_group_full">Waiting invitations in this group: %1$d of %2$d, as many as one group can have at a time. You can invite the next person when someone answers or an invitation expires.</string>
+    <string name="group_actions_invite_members_full">Members and waiting invitations in this group: %1$d of %2$d, all the places a group has. You can invite the next person when an invitation is declined or expires.</string>
+    <string name="group_actions_invite_phone_full">Waiting invitations on this phone: %1$d of %2$d, as many as it keeps at a time. Invitations to you and those of your other groups count too. You can invite the next person when someone answers or an invitation expires.</string>
+    <!-- At the confirm, when an invitation to the same person came while the picker was open. -->
+    <string name="group_actions_invite_already_title">%1$s is invited already</string>
+    <string name="group_actions_invite_already">Your invitation to %1$s waits. You can invite them again once they decline it or it expires.</string>
+
+    <!-- On the row of a group the person left, in Chats: short, it shares the row with the name. -->
+    <string name="group_actions_chats_not_member">Not a member</string>
+    <string name="group_actions_chat_left">You are no longer in this group. You can read its messages here until you forget the group.</string>
+
+    <string name="group_actions_delete_contact_menu">Delete contact</string>
+    <string name="group_actions_delete_contact_title">Delete %1$s?</string>
+    <string name="group_actions_delete_contact_message">%1$s leaves your contacts. Your chat with %1$s and the messages that still wait for %1$s are deleted from this phone. %1$s is not told and keeps their copy of your chat.\n\nGroups you share keep %1$s as a member, and an invitation between you that still waits ends. Apps lose their access to %1$s.\n\nYou can add %1$s again later from their card.</string>
+    <string name="group_actions_delete_contact_action">Delete</string>
+    <string name="group_actions_delete_contact_done">%1$s was deleted.</string>
+    <string name="group_actions_delete_contact_off">Turn Pathweft on to delete a contact.</string>
+    <string name="group_actions_delete_contact_gone">This contact is not saved any more.</string>
+    <string name="group_actions_delete_contact_unsaved">This phone could not save the deletion. Try again.</string>
+    <string name="group_actions_busy">Pathweft is busy. Try again.</string>
+</resources>

@@ -27,6 +27,11 @@ struct Item {
     id: Uuid,
     at: u64,
     sent: Option<DeliveryState>,
+    /// D-56, the person's own texts: when and over what it first left, and when it was confirmed.
+    left: Option<outbox::Left>,
+    confirmed_ms: Option<u64>,
+    /// Sent, and its lifetime ended without a receipt (`OwnText::gave_up`).
+    gave_up: bool,
 }
 
 impl State {
@@ -95,7 +100,7 @@ impl Node {
         {
             let outbox = state.outbox.lock().unwrap();
             let sent = outbox.personal_index()?;
-            messages.extend(sent.filter(|row| row.0 == contact).map(|row| row.1));
+            messages.extend(sent.filter(|row| row.contact == contact).map(|row| row.id));
         }
         let owner = state.identity.id();
         let deletion = serde_json::to_vec(&Deletion {
@@ -133,19 +138,26 @@ impl Node {
                         id,
                         at,
                         sent: None,
+                        left: None,
+                        confirmed_ms: None,
+                        gave_up: false,
                     });
                 }
             }
         }
         {
+            let now = crate::outbox::now_ms()?;
             let outbox = state.outbox.lock().unwrap();
-            for (peer, id, at, state) in outbox.personal_index()? {
-                if include(&peer) {
+            for sent in outbox.personal_index()? {
+                if include(&sent.contact) {
                     items.push(Item {
-                        peer,
-                        id,
-                        at,
-                        sent: Some(state),
+                        peer: sent.contact,
+                        id: sent.id,
+                        at: sent.created_at_ms,
+                        sent: Some(sent.state),
+                        left: sent.left,
+                        confirmed_ms: sent.confirmed_ms,
+                        gave_up: sent.gave_up(now),
                     });
                 }
             }
@@ -159,8 +171,19 @@ impl Node {
                         .lock()
                         .unwrap()
                         .personal_text(owner, pins[&item.peer], item.id)?;
-                json!({"author":owner.id(), "state":status, "message_id":item.id,
-                       "received_at_ms":item.at, "text":text})
+                let mut row = json!({"author":owner.id(), "state":status, "message_id":item.id,
+                       "received_at_ms":item.at, "text":text});
+                if let Some(left) = item.left {
+                    row["left"] = json!(left);
+                }
+                if let Some(at) = item.confirmed_ms {
+                    row["confirmed_ms"] = json!(at);
+                }
+                // D-56: sent, its lifetime ended without a receipt, and nothing sends it again.
+                if item.gave_up {
+                    row["gave_up"] = json!(true);
+                }
+                row
             } else {
                 let mut received = state.inbox.lock().unwrap().read(
                     item.id,

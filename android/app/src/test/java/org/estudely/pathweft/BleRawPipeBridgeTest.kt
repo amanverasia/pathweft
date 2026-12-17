@@ -73,6 +73,14 @@ class BleRawPipeBridgeTest {
         assertEquals("127.0.0.1:47101", pinnedJson.getString("slot"))
         assertEquals(peer, pinnedJson.getString("expected_peer"))
 
+        val directWifi = BleRawPipeBridge.encodeAttachHeader("initiator", "aware:1", kind = "direct_wifi")
+        val directWifiJson = JSONObject(String(directWifi, 4, directWifi.size - 4, Charsets.UTF_8))
+        assertEquals("direct_wifi", directWifiJson.getString("kind"))
+        assertEquals("aware:1", directWifiJson.getString("slot"))
+
+        assertThrows(IllegalArgumentException::class.java) {
+            BleRawPipeBridge.encodeAttachHeader("initiator", "aware:1", kind = "lan")
+        }
         assertThrows(IllegalArgumentException::class.java) {
             BleRawPipeBridge.encodeAttachHeader("invalid", "ble-0")
         }

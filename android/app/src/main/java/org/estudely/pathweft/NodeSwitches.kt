@@ -27,6 +27,20 @@ object NodeSwitches {
     fun liveLinksEnabled(running: Boolean, settings: JSONObject): Boolean =
         running && discovery(settings) && !protectedLinks(settings)
 
+    /**
+     * Whether the node is told the phone's Wi-Fi, so that it finds the Pathweft devices there by itself (E-18). It
+     * follows "Find routes automatically", and only over Protected Links: a stranger on the Wi-Fi never gets a plain link.
+     */
+    fun lanEnabled(running: Boolean, settings: JSONObject): Boolean =
+        running && discovery(settings) && protectedLinks(settings)
+
+    /**
+     * Whether Android Wi-Fi Aware discovery runs (E-79, D-70): follows "Find paths by itself" and only
+     * over Protected Links, so an unauthenticated peer never attaches to the node.
+     */
+    fun wifiAwareEnabled(running: Boolean, settings: JSONObject): Boolean =
+        running && discovery(settings) && protectedLinks(settings)
+
     /** The settings keys a switch may change. */
     val KEYS = setOf(PROTECTED_LINKS, FORWARD_SECRECY, DISCOVERY)
 

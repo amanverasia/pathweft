@@ -9,7 +9,21 @@ internal data class ChatKey(val id: String, val group: Boolean) {
 }
 
 internal object ChatInbox {
-    data class Row(val key: ChatKey, val name: String?, val preview: String, val timeMs: Long, val unread: Int)
+    /**
+     * One conversation. [mine] says the last message is the owner's own; for a personal chat [state] is its delivery
+     * state (`queued`, `in_flight`, `unconfirmed`, `delivered`, `expired`, `cancelled`), [left] says the node reported
+     * that it left this phone and [confirmed] that its receipt came (D-56 engine fields; absent means not known).
+     * [author] is who wrote the last message of a group, when it is a text by someone else. [member] is false for a
+     * group the person left or was removed from: it stays, to read, until it is forgotten (E-66).
+     */
+    data class Row(
+        val key: ChatKey, val name: String?, val preview: String, val timeMs: Long, val unread: Int,
+        val mine: Boolean = false, val state: String? = null, val left: Boolean = false, val confirmed: Boolean = false,
+        val author: String? = null,
+        /** Sent, and its lifetime ended without a receipt: nothing sends it again (`gave_up`, D-56). */
+        val gaveUp: Boolean = false,
+        val member: Boolean = true,
+    )
     data class Snapshot(
         val rows: List<Row>, val contacts: List<String>, val invitations: Int, val incomplete: Boolean,
     ) {
@@ -38,7 +52,7 @@ internal object ChatInbox {
         return JSONArray(next.sortedBy { if (it in live) 2 else if (it in viewed) 1 else 0 }.takeLast(cap)).toString()
     }
 
-    fun row(key: ChatKey, name: String?, result: JSONObject, owner: String, seen: Set<String>): Row {
+    fun row(key: ChatKey, name: String?, result: JSONObject, owner: String, seen: Set<String>, member: Boolean = true): Row {
         val last = result.optJSONObject("last")
         val mine = last?.optString("author") == owner
         val preview = when {
@@ -52,8 +66,17 @@ internal object ChatInbox {
                 (if (mine) "You: " else "") + text.ifBlank { "Message" }
             }
         }
+        fun present(field: String) = last != null && last.has(field) && !last.isNull(field)
         return Row(key, name?.let { FeedText.clean(it, GroupsUse.NAME_CAP) }, preview,
-            last?.optLong("received_at_ms") ?: 0, ids(result.optJSONArray("incoming")).count { it !in seen })
+            last?.optLong("received_at_ms") ?: 0, ids(result.optJSONArray("incoming")).count { it !in seen },
+            mine = mine && last?.optString("kind") == "message",
+            state = last?.optString("state")?.takeIf { mine && !key.group && it.isNotEmpty() && it != "null" },
+            left = mine && !key.group && present("left"),
+            confirmed = mine && !key.group && present("confirmed_ms"),
+            gaveUp = mine && !key.group && last?.optBoolean("gave_up") == true,
+            author = last?.optString("author")?.takeIf { key.group && !mine && it.isNotEmpty() && last.optString("kind") == "message" &&
+                !last.optBoolean("plain_after_secure") && !last.optBoolean("unconfirmed") },
+            member = member || !key.group)
     }
 
     fun sorted(rows: List<Row>) = rows.sortedWith(compareByDescending<Row> { it.timeMs }

@@ -388,7 +388,8 @@ internal class LogRow(context: Context, private val look: Look) : LinearLayout(c
 }
 
 /** The four places. The Network screen is the one that is shown; the others open the screens that exist today. */
-internal class NavBar(context: Context, private val look: Look, private val open: (Place) -> Unit) : LinearLayout(context) {
+/** The four places at the bottom. [here] is the place that is shown; [open] goes to another one (see [Places]). */
+internal class NavBar(context: Context, private val look: Look, here: Place, private val open: (Place) -> Unit) : LinearLayout(context) {
     enum class Place { NETWORK, CHATS, APPS, SETTINGS }
 
     private class NavButton(context: Context, private val look: Look, val place: Place, label: Int, icon: Int) : FrameLayout(context) {
@@ -406,10 +407,9 @@ internal class NavBar(context: Context, private val look: Look, private val open
             column.addView(image, LinearLayout.LayoutParams(look.px(24f), look.px(24f)))
             name.setText(label)
             name.gravity = Gravity.CENTER
-            // With the largest text the label shrinks until it fits, rather than break in the middle of the word.
+            // With the largest text the labels shrink together until all four fit (see NavBar.onMeasure), rather than
+            // break in the middle of a word.
             name.maxLines = 1
-            name.setAutoSizeTextTypeUniformWithConfiguration(8, (13 * context.resources.configuration.fontScale.coerceAtLeast(1f)).toInt(), 1,
-                android.util.TypedValue.COMPLEX_UNIT_SP)
             column.addView(name, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = look.px(3f) })
             addView(column, LayoutParams(MATCH_PARENT, MATCH_PARENT, Gravity.CENTER))
             badge.gravity = Gravity.CENTER
@@ -419,6 +419,30 @@ internal class NavBar(context: Context, private val look: Look, private val open
             badge.visibility = GONE
             addView(badge, LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
             setHere(false)
+        }
+
+        private val normalPx = name.textSize
+        private val smallestPx = android.util.TypedValue.applyDimension(android.util.TypedValue.COMPLEX_UNIT_SP, 8f, resources.displayMetrics)
+
+        /** The largest size, at most the normal one, at which this label fits the width of the button. */
+        fun fittingSize(): Float {
+            val room = measuredWidth - paddingLeft - paddingRight
+            if (room <= 0) return normalPx
+            val paint = android.text.TextPaint(name.paint)
+            var size = normalPx
+            while (size > smallestPx) {
+                paint.textSize = size
+                if (paint.measureText(name.text.toString()) <= room) return size
+                size -= look.dp(0.5f)
+            }
+            return smallestPx
+        }
+
+        /** True when the size changed. */
+        fun labelSize(px: Float): Boolean {
+            if (name.textSize == px) return false
+            name.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, px)
+            return true
         }
 
         fun setHere(here: Boolean) {
@@ -468,11 +492,20 @@ internal class NavBar(context: Context, private val look: Look, private val open
             button.setOnClickListener { open(button.place) }
             addView(button, LayoutParams(0, WRAP_CONTENT, 1f))
         }
-        buttons[0].setHere(true)
+        buttons.first { it.place == here }.setHere(true)
     }
 
     /** Extra room at the bottom for the system's own navigation bar. */
     fun setBottomInset(inset: Int) = setPadding(paddingLeft, paddingTop, paddingRight, look.px(6f) + inset)
+
+    // The four labels share one size: the largest, at most the normal one, at which every label fits its button.
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        val size = buttons.minOf { it.fittingSize() }
+        var changed = false
+        for (button in buttons) changed = button.labelSize(size) || changed
+        if (changed) super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+    }
 
     fun show(chats: Int, apps: Int, chatsDescription: String, appsDescription: String) {
         val now = listOf(chats, apps, chatsDescription, appsDescription)
@@ -480,7 +513,6 @@ internal class NavBar(context: Context, private val look: Look, private val open
         shown = now
         buttons[1].setBadge(chats, ask = false)
         buttons[2].setBadge(apps, ask = true)
-        buttons[0].contentDescription = null
         buttons[1].contentDescription = chatsDescription
         buttons[2].contentDescription = appsDescription
     }

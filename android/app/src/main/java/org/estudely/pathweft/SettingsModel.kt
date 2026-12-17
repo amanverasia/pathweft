@@ -1,0 +1,195 @@
+package org.estudely.pathweft
+
+import org.json.JSONObject
+
+/*
+ * What the Settings place shows (D-56, mine/settings-*.png): four switches, the rows that lead on, and at the end what
+ * Google Play asks for and the version. Worked out from the saved settings, the node's status and what was read. No
+ * Android types: SettingsPlaceActivity only draws the result, and SettingsModelTest checks every state.
+ */
+
+/** The switches of the place. All but [START_BY_ITSELF] are node switches ([NodeSwitches]), saved with the settings. */
+internal enum class SettingsSwitch(val nodeKey: String?) {
+    START_BY_ITSELF(null),
+    FIND_PATHS(NodeSwitches.DISCOVERY),
+    PROTECT_LINKS(NodeSwitches.PROTECTED_LINKS),
+    CHANGE_KEYS(NodeSwitches.FORWARD_SECRECY),
+}
+
+/** Where a row leads. */
+internal enum class SettingsTarget { BLOCKED_PEOPLE, MAILBOX, FEEDS, YOUR_ID, RAW, REPORT, TERMS, PRIVACY, LICENCES }
+
+internal data class SettingsInput(
+    /** The node runs. */
+    val running: Boolean,
+    /** The saved settings of the node, as `NodeController.settings()` gives them. */
+    val settings: JSONObject,
+    /** The node's last `status` while it runs (`NodeController.snapshot`); null with the network off. */
+    val status: JSONObject? = null,
+    val startByItself: Boolean = true,
+    /** What the owner just switched, shown until the change is saved or failed. */
+    val pending: Map<SettingsSwitch, Boolean> = emptyMap(),
+    /** This phone's node ID; empty while it is not known (not read yet, or an older identity waits). */
+    val ownId: String = "",
+    /** How many people are blocked; null until the list was read. */
+    val blocked: Int? = null,
+    val version: String,
+)
+
+internal sealed interface SettingsItem {
+    val key: String
+
+    data class Toggle(override val key: String, val switch: SettingsSwitch, val title: String, val text: String, val on: Boolean) : SettingsItem
+
+    /**
+     * A row that leads on. [text] null: the row has its title only. Empty: not known yet, and the row keeps its room,
+     * so that nothing below moves when it comes. [description] is what TalkBack says for the whole row.
+     */
+    data class Link(override val key: String, val target: SettingsTarget, val title: String, val text: String?, val description: String) : SettingsItem
+
+    /** Room between the rows of the design and the rows about the app. */
+    data class Gap(override val key: String) : SettingsItem
+
+    data class Caption(override val key: String, val text: String) : SettingsItem
+}
+
+internal data class SettingsScreen(val title: String, val items: List<SettingsItem>)
+
+/** Every text of the place. The Android side reads them from `res/values/settings.xml`, and the few shared ones from their files. */
+internal enum class SettingsMsg(val resource: String) {
+    TITLE("settings_title"),
+    START_BY_ITSELF("settings_start_by_itself"),
+    START_BY_ITSELF_TEXT("settings_start_by_itself_text"),
+    FIND_PATHS("settings_find_paths"),
+    FIND_PATHS_TEXT("settings_find_paths_text"),
+    PROTECT_LINKS("settings_protect_links"),
+    PROTECT_LINKS_TEXT("settings_protect_links_text"),
+    CHANGE_KEYS("settings_change_keys"),
+    CHANGE_KEYS_TEXT("settings_change_keys_text"),
+    BLOCKED("settings_blocked"),
+    NONE("settings_none"),
+    MAILBOX("settings_mailbox"),
+    MAILBOX_NONE("settings_mailbox_none"),
+    MAILBOX_ON("settings_mailbox_on"),
+    MAILBOX_NO_LABELS("settings_mailbox_no_labels"),
+    MAILBOX_RAW("settings_mailbox_raw"),
+    FEEDS("settings_feeds"),
+    WHEN_ON("settings_when_on"),
+    YOUR_ID("settings_your_id"),
+    YOUR_ID_TEXT("settings_your_id_text"),
+    YOUR_ID_SPOKEN("settings_your_id_spoken"),
+    YOUR_ID_UNKNOWN("settings_your_id_unknown"),
+    RAW("settings_raw"),
+    RAW_TEXT("settings_raw_text"),
+    ROW_SPOKEN("settings_row_spoken"),
+    LOG_LINK_OPENED("settings_log_link_opened"),
+    LOG_LINK_CLOSED("settings_log_link_closed"),
+    LOG_OVER_BLUETOOTH("settings_log_over_bluetooth"),
+    LOG_OVER_LAN("settings_log_over_lan"),
+    LOG_OVER_DIRECT_WIFI("settings_log_over_direct_wifi"),
+    LOG_OVER_OTHER("settings_log_over_other"),
+    REPORT("report_button"),
+    TERMS("terms_title"),
+    PRIVACY("privacy_title"),
+    LICENCES("licenses"),
+    VERSION("app_version"),
+}
+
+/** The texts that have a number in them: the form follows the number. */
+internal enum class SettingsPlural(val resource: String) {
+    BLOCKED_PEOPLE("settings_blocked_people"),
+    FEEDS_FOLLOWED("settings_feeds_followed"),
+}
+
+internal interface SettingsTexts {
+    fun text(id: SettingsMsg, vararg args: Any): String
+    fun plural(id: SettingsPlural, count: Int, vararg args: Any): String
+}
+
+internal object SettingsModel {
+    /** So many characters of the ID are shown; the rest is copied. */
+    private const val ID_SHOWN = 12
+
+    fun build(input: SettingsInput, texts: SettingsTexts): SettingsScreen {
+        val items = mutableListOf<SettingsItem>()
+        items += toggles(input, texts)
+        items += link(SettingsTarget.BLOCKED_PEOPLE, texts.text(SettingsMsg.BLOCKED), blocked(input.blocked, texts), texts)
+        items += link(SettingsTarget.MAILBOX, texts.text(SettingsMsg.MAILBOX), mailbox(input, texts), texts)
+        items += link(SettingsTarget.FEEDS, texts.text(SettingsMsg.FEEDS), feeds(input, texts), texts)
+        items += yourId(input.ownId, texts)
+        items += link(SettingsTarget.RAW, texts.text(SettingsMsg.RAW), texts.text(SettingsMsg.RAW_TEXT), texts)
+        items += SettingsItem.Gap("gap")
+        items += link(SettingsTarget.REPORT, texts.text(SettingsMsg.REPORT), null, texts)
+        items += link(SettingsTarget.TERMS, texts.text(SettingsMsg.TERMS), null, texts)
+        items += link(SettingsTarget.PRIVACY, texts.text(SettingsMsg.PRIVACY), null, texts)
+        items += link(SettingsTarget.LICENCES, texts.text(SettingsMsg.LICENCES), null, texts)
+        items += SettingsItem.Caption("version", texts.text(SettingsMsg.VERSION, input.version))
+        return SettingsScreen(texts.text(SettingsMsg.TITLE), items)
+    }
+
+    /** What a switch shows: the owner's latest choice while it is being saved, otherwise what is saved. */
+    fun isOn(switch: SettingsSwitch, input: SettingsInput): Boolean = input.pending[switch] ?: when (switch) {
+        SettingsSwitch.START_BY_ITSELF -> input.startByItself
+        SettingsSwitch.FIND_PATHS -> NodeSwitches.discovery(input.settings)
+        SettingsSwitch.PROTECT_LINKS -> NodeSwitches.protectedLinks(input.settings)
+        SettingsSwitch.CHANGE_KEYS -> NodeSwitches.forwardSecrecy(input.settings)
+    }
+
+    /** Whether a change the owner made is saved now, so the switch can show the saved value again. */
+    fun settled(switch: SettingsSwitch, wanted: Boolean, input: SettingsInput): Boolean =
+        isOn(switch, input.copy(pending = emptyMap())) == wanted
+
+    private fun toggles(input: SettingsInput, texts: SettingsTexts): List<SettingsItem.Toggle> = listOf(
+        Triple(SettingsSwitch.START_BY_ITSELF, SettingsMsg.START_BY_ITSELF, SettingsMsg.START_BY_ITSELF_TEXT),
+        Triple(SettingsSwitch.FIND_PATHS, SettingsMsg.FIND_PATHS, SettingsMsg.FIND_PATHS_TEXT),
+        Triple(SettingsSwitch.PROTECT_LINKS, SettingsMsg.PROTECT_LINKS, SettingsMsg.PROTECT_LINKS_TEXT),
+        Triple(SettingsSwitch.CHANGE_KEYS, SettingsMsg.CHANGE_KEYS, SettingsMsg.CHANGE_KEYS_TEXT),
+    ).map { (switch, title, text) ->
+        SettingsItem.Toggle("switch:" + switch.name.lowercase(), switch, texts.text(title), texts.text(text), isOn(switch, input))
+    }
+
+    private fun link(target: SettingsTarget, title: String, text: String?, texts: SettingsTexts, spoken: String? = null) =
+        SettingsItem.Link("row:" + target.name.lowercase(), target, title, text,
+            spoken ?: if (text.isNullOrEmpty()) title else texts.text(SettingsMsg.ROW_SPOKEN, title, text))
+
+    private fun blocked(count: Int?, texts: SettingsTexts): String = when {
+        count == null -> ""
+        count <= 0 -> texts.text(SettingsMsg.NONE)
+        else -> texts.plural(SettingsPlural.BLOCKED_PEOPLE, count, count)
+    }
+
+    /**
+     * The mailbox lives in the running node, so with the network off only one set up by hand in the raw settings is
+     * known. A redeemed mailbox without deposit labels takes nothing for anybody yet, which the owner must know.
+     */
+    private fun mailbox(input: SettingsInput, texts: SettingsTexts): String {
+        val byHand = input.settings.optJSONObject("mailbox_client") != null
+        if (!input.running) return texts.text(if (byHand) SettingsMsg.MAILBOX_RAW else SettingsMsg.WHEN_ON)
+        // The node's status always names it; a status without it is no status yet (or a failed one).
+        val status = input.status?.takeIf { it.has("mailbox_client") } ?: return ""
+        val account = MailboxAccount.parse(status.optJSONObject("mailbox_client"))
+        return when {
+            !account.configured -> texts.text(SettingsMsg.MAILBOX_NONE)
+            !account.redeemed -> texts.text(SettingsMsg.MAILBOX_RAW)
+            account.labels.isEmpty() -> texts.text(SettingsMsg.MAILBOX_NO_LABELS)
+            else -> texts.text(SettingsMsg.MAILBOX_ON)
+        }
+    }
+
+    /** The node's status counts the feeds that are followed; without feeds (`"enabled": false`) none can be. */
+    private fun feeds(input: SettingsInput, texts: SettingsTexts): String {
+        if (!input.running) return texts.text(SettingsMsg.WHEN_ON)
+        val feeds = input.status?.optJSONObject("feeds") ?: return ""
+        val followed = feeds.optInt("followed")
+        return if (followed <= 0) texts.text(SettingsMsg.NONE) else texts.plural(SettingsPlural.FEEDS_FOLLOWED, followed, followed)
+    }
+
+    private fun yourId(id: String, texts: SettingsTexts): SettingsItem.Link {
+        val title = texts.text(SettingsMsg.YOUR_ID)
+        if (id.isEmpty()) return link(SettingsTarget.YOUR_ID, title, texts.text(SettingsMsg.YOUR_ID_UNKNOWN), texts)
+        val start = id.take(ID_SHOWN)
+        val shown = if (id.length > ID_SHOWN) "$start…" else start
+        return link(SettingsTarget.YOUR_ID, title, texts.text(SettingsMsg.YOUR_ID_TEXT, shown), texts,
+            texts.text(SettingsMsg.YOUR_ID_SPOKEN, start))
+    }
+}

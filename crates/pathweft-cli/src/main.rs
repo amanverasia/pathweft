@@ -156,6 +156,12 @@ enum Command {
         #[command(subcommand)]
         command: LinkCommand,
     },
+    /// Find neighbours on one local network by themselves (E-18; needs discovery and Protected
+    /// Links, and a node that listens on that network, for example on 0.0.0.0).
+    Lan {
+        #[command(subcommand)]
+        command: LanCommand,
+    },
     /// Add or replace a manually configured route.
     Route {
         #[arg(long)]
@@ -187,12 +193,34 @@ enum LinkCommand {
     },
 }
 
+#[derive(Subcommand)]
+enum LanCommand {
+    /// Announce this node on the network and list the Pathweft nodes heard there as links. Name a
+    /// Wi-Fi or Ethernet network only, never mobile data or a VPN.
+    On {
+        #[arg(long)]
+        socket: PathBuf,
+        /// This computer's IPv4 address on the network with its prefix, e.g. 192.168.1.20/24.
+        #[arg(long)]
+        interface: String,
+        /// The announcement port, the same on every device.
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// Stop announcing and drop the links found on the network.
+    Off {
+        #[arg(long)]
+        socket: PathBuf,
+    },
+}
+
 fn parse_link_kind(text: &str) -> Result<DiscoveryLinkKind, String> {
     match text {
         "lan" => Ok(DiscoveryLinkKind::Lan),
+        "direct_wifi" => Ok(DiscoveryLinkKind::DirectWifi),
         "ble" => Ok(DiscoveryLinkKind::Ble),
         "other" => Ok(DiscoveryLinkKind::Other),
-        _ => Err("kind must be lan, ble or other".into()),
+        _ => Err("kind must be lan, direct_wifi, ble or other".into()),
     }
 }
 
@@ -578,10 +606,13 @@ async fn main() -> Result<()> {
                     received_ms,
                 },
             };
-            println!(
-                "{}",
+            // A decision about a member of a group is a group request (D-61).
+            let answer = if matches!(request, Request::GroupRestartDecision { .. }) {
+                groups::ask(&socket, &request, groups::GROUP_WAIT).await?
+            } else {
                 exchange(&socket, &request, Duration::from_secs(3)).await?
-            );
+            };
+            println!("{answer}");
         }
         Command::Outbox { socket, command } => {
             let request = match command {
@@ -671,6 +702,32 @@ async fn main() -> Result<()> {
                     },
                 ),
                 LinkCommand::Down { socket, address } => (socket, Request::LinkDown { address }),
+            };
+            println!(
+                "{}",
+                exchange(&socket, &request, Duration::from_secs(3)).await?
+            );
+        }
+        Command::Lan { command } => {
+            let (socket, request) = match command {
+                LanCommand::On {
+                    socket,
+                    interface,
+                    port,
+                } => (
+                    socket,
+                    Request::Lan {
+                        interface: Some(interface),
+                        port,
+                    },
+                ),
+                LanCommand::Off { socket } => (
+                    socket,
+                    Request::Lan {
+                        interface: None,
+                        port: None,
+                    },
+                ),
             };
             println!(
                 "{}",

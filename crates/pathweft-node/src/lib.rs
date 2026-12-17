@@ -31,7 +31,7 @@ pub use mailbox::{
     DEFAULT_WAIT_MS, DropTarget, IDLE_REMOVAL_START_GRACE_MS, MAX_IDLE_REMOVAL_MS,
     MAX_INVITE_LABELS, MAX_INVITE_TTL_MS, MAX_WAIT_MS, MIN_IDLE_REMOVAL_MS, MIN_INVITE_TTL_MS,
     MailboxConfig, MailboxRelay, MailboxRoute, PickupConfig, stopped_contact_labels,
-    stopped_queue_label_removal,
+    stopped_prepare_ordering, stopped_queue_label_removal,
 };
 pub use node::{
     APP_NO_GROUPS_PERMISSION, Config, DiscoveryLink, DiscoveryLinkKind, Node, Route, run,
@@ -52,12 +52,21 @@ pub type EventSink = Arc<dyn Fn(Value) + Send + Sync>;
 pub enum Request {
     /// Everything about the network for one screen (D-56): who can be reached and how, since when,
     /// and what happened lately. While requests with `watching` come in, the node also looks for
-    /// contacts without a path. Long lists go on at `start`.
+    /// contacts without a path. Long lists go on at `start`. With `contact` the reply holds only
+    /// that person's row (none for a blocked person or somebody who is no contact), and with
+    /// `watching` the node looks only for that person: their chat or their page is open.
     Network {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        contact: Option<NodeId>,
         #[serde(default)]
         watching: bool,
         #[serde(default)]
         start: usize,
+    },
+    /// The other members of a group and whether each of them is in reach now (D-56), for a chat
+    /// that shows one dot per member. Nobody is looked for because of it. Owner only.
+    GroupReach {
+        group: NodeId,
     },
     GroupInvite {
         group: NodeId,
@@ -370,6 +379,14 @@ pub enum Request {
     },
     /// List blocked contact node IDs.
     ContactBlocks,
+    /// The owner deleted this contact (D-62): everything that still waits for them in the outbox is
+    /// cancelled, also an app's messages, hellos and resets (the group's own membership copies
+    /// stay with the group), and open invitations to or from them close. Once they are no contact
+    /// any more, the deposit label they had on this node's own mailbox is revoked as for a block.
+    /// Nothing is sent to them. Their chat is deleted separately (Android's `personal_forget`).
+    ContactForget {
+        contact: NodeId,
+    },
     /// Report a neighbour address as reachable (needs discovery enabled).
     LinkUp {
         address: SocketAddr,
@@ -380,6 +397,16 @@ pub enum Request {
     /// Report a neighbour address as gone.
     LinkDown {
         address: SocketAddr,
+    },
+    /// E-18: find neighbours on one local network (needs discovery and Protected Links). The host
+    /// names the network's IPv4 address with its prefix, such as `192.168.1.20/24`, and only a
+    /// Wi-Fi or Ethernet network, never mobile data or a VPN. Without `interface` it stops, and the
+    /// links it found go. `port` is the announcement port, the same on every device (default 47180).
+    Lan {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interface: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        port: Option<u16>,
     },
     /// Create a feed key and counter in this node's feed directory.
     FeedNew {

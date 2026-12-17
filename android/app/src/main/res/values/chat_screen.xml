@@ -1,0 +1,140 @@
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- One chat (D-56, mine/chat-light.png). The name of each text is "chat_screen_" and the name of its entry in
+         ChatModel.kt (ChatMsg, ChatPlural), in lower case. A few the chat shares with other screens keep their names
+         (CHAT_SHARED_TEXTS). The last ones are written by the activity itself. -->
+
+    <!-- Below the name: the path to the person, or the members in reach. -->
+    <string name="chat_screen_header_direct">Direct</string>
+    <string name="chat_screen_header_hops" tools:ignore="PluralsCandidate">%1$d hops</string>
+    <string name="chat_screen_header_through_others">Through other devices</string>
+    <string name="chat_screen_header_in_reach">In reach</string>
+    <string name="chat_screen_header_fixed">Fixed route</string>
+    <string name="chat_screen_header_looking">Looking…</string>
+    <string name="chat_screen_header_no_path">No path right now</string>
+    <string name="chat_screen_header_last_reached">No path, last reached %1$s</string>
+    <string name="chat_screen_header_off">Pathweft is off</string>
+    <string name="chat_screen_header_members" tools:ignore="PluralsCandidate">%1$d of %2$d in reach</string>
+    <string name="chat_screen_header_alone">No other members yet</string>
+    <string name="chat_screen_yesterday">yesterday</string>
+
+    <!-- What TalkBack says for the top. -->
+    <string name="chat_screen_desc_in_reach">%1$s, in reach</string>
+    <string name="chat_screen_desc_in_reach_path">%1$s, in reach, %2$s</string>
+    <string name="chat_screen_desc_away">%1$s, no path right now</string>
+    <string name="chat_screen_desc_away_looking">%1$s, no path right now, looking</string>
+    <string name="chat_screen_desc_away_reached">%1$s, no path right now, last reached %2$s</string>
+    <string name="chat_screen_desc_off">%1$s. Pathweft is off</string>
+    <string name="chat_screen_desc_group" tools:ignore="PluralsCandidate">%1$s, %2$d of %3$d members in reach</string>
+    <string name="chat_screen_desc_group_alone">%1$s, no other members yet</string>
+    <string name="chat_screen_path_direct">direct</string>
+    <string name="chat_screen_path_one_device" tools:ignore="PluralsCandidate">%1$d hops, through another device</string>
+    <string name="chat_screen_path_other_devices" tools:ignore="PluralsCandidate">%1$d hops, through other devices</string>
+    <string name="chat_screen_path_through_others">through other devices</string>
+    <string name="chat_screen_path_fixed">fixed route</string>
+
+    <!-- Below an own message. -->
+    <string name="chat_screen_status_waiting">waiting</string>
+    <string name="chat_screen_status_on_its_way">on its way</string>
+    <string name="chat_screen_status_delivered">delivered</string>
+    <string name="chat_screen_status_delivered_some" tools:ignore="PluralsCandidate">delivered to %1$d of %2$d</string>
+    <string name="chat_screen_status_not_delivered">not delivered</string>
+    <string name="chat_screen_status_not_confirmed">not confirmed</string>
+    <string name="chat_screen_status_cancelled">cancelled</string>
+    <string name="chat_screen_status_saved_here">saved here only</string>
+    <string name="chat_screen_time_and_status">%1$s, %2$s</string>
+    <string name="chat_screen_day_time">%1$s, %2$s</string>
+    <string name="chat_screen_day_today">Today</string>
+    <string name="chat_screen_day_yesterday">Yesterday</string>
+
+    <!-- What happened to an own message. "left" is the first send that may have happened: the copy that arrived may
+         have left later and another way, so it is "First sent", and the hops stay an estimate. -->
+    <string name="chat_screen_sent">First sent</string>
+    <string name="chat_screen_sent_bluetooth">First sent over Bluetooth</string>
+    <string name="chat_screen_sent_wifi">First sent over Wi-Fi</string>
+    <string name="chat_screen_sent_other">First sent over another connection</string>
+    <string name="chat_screen_sent_fixed">First sent over a fixed route</string>
+    <string name="chat_screen_sent_mailbox">First left at a mailbox</string>
+    <string name="chat_screen_through_direct">Direct</string>
+    <string name="chat_screen_through_one">Through another device</string>
+    <string name="chat_screen_through_many" tools:ignore="PluralsCandidate">Through %1$d other devices</string>
+    <string name="chat_screen_through_others">Through other devices</string>
+    <string name="chat_screen_through_unknown">Direct or through other devices</string>
+    <string name="chat_screen_confirmed">%1$s’s device confirmed it</string>
+    <string name="chat_screen_not_confirmed">Not confirmed yet</string>
+    <string name="chat_screen_waits_for_path">Waits on this phone for a path to %1$s</string>
+    <string name="chat_screen_about_to_go_out">About to go out</string>
+    <string name="chat_screen_expired">Not delivered in time, no longer sent</string>
+    <string name="chat_screen_gave_up">No confirmation in time, no longer sent</string>
+    <string name="chat_screen_cancelled">Cancelled, no longer sent</string>
+    <string name="chat_screen_state_unknown">Status unavailable</string>
+    <string name="chat_screen_member_on_its_way">%1$s: on its way</string>
+    <string name="chat_screen_member_waiting">%1$s: waiting for a path</string>
+    <string name="chat_screen_member_expired">%1$s: not delivered in time</string>
+    <string name="chat_screen_member_cancelled">%1$s: cancelled</string>
+    <string name="chat_screen_member_removed">%1$s: no longer a member</string>
+    <string name="chat_screen_member_skipped">%1$s: skipped</string>
+    <string name="chat_screen_member_unknown">%1$s: status unavailable</string>
+    <string name="chat_screen_detail_sent">First sent</string>
+    <string name="chat_screen_detail_sent_at">First sent %1$s</string>
+    <string name="chat_screen_detail_mailbox">First left at a mailbox</string>
+    <string name="chat_screen_detail_mailbox_at">First left at a mailbox %1$s</string>
+    <string name="chat_screen_detail_through">, %1$s</string>
+    <string name="chat_screen_detail_confirmed">Confirmed %1$s</string>
+    <string name="chat_screen_over_bluetooth">over Bluetooth</string>
+    <string name="chat_screen_over_wifi">over Wi-Fi</string>
+    <string name="chat_screen_over_other">over another connection</string>
+    <string name="chat_screen_over_fixed">over a fixed route</string>
+    <string name="chat_screen_sealed">Sealed %1$s</string>
+    <string name="chat_screen_sealed_unknown">Sealed at a time that is not known</string>
+    <string name="chat_screen_confirmed_after">Confirmed %1$s after it was first sent</string>
+    <string name="chat_screen_goes_out_by_itself">It goes out by itself as soon as there is a path</string>
+    <string name="chat_screen_received">Received %1$s</string>
+    <string name="chat_screen_history_unavailable">Delivery history unavailable</string>
+    <string name="chat_screen_saved_here_only">Saved here only. Nobody else was in the group when it was sent</string>
+    <plurals name="chat_screen_seconds">
+        <item quantity="one">%1$d second</item>
+        <item quantity="other">%1$d seconds</item>
+    </plurals>
+    <plurals name="chat_screen_minutes">
+        <item quantity="one">%1$d minute</item>
+        <item quantity="other">%1$d minutes</item>
+    </plurals>
+    <plurals name="chat_screen_hours">
+        <item quantity="one">%1$d hour</item>
+        <item quantity="other">%1$d hours</item>
+    </plurals>
+    <plurals name="chat_screen_days">
+        <item quantity="one">%1$d day</item>
+        <item quantity="other">%1$d days</item>
+    </plurals>
+
+    <!-- Below the newest message of a group (E-72): messages that arrived later but were written earlier, so they stand
+         above messages that were there already. A tap shows the first of them. -->
+    <plurals name="chat_screen_earlier">
+        <item quantity="one">%1$d earlier message arrived above</item>
+        <item quantity="other">%1$d earlier messages arrived above</item>
+    </plurals>
+
+    <string name="chat_screen_hint">Message %1$s</string>
+    <string name="chat_screen_desc_say">%1$s: %2$s</string>
+    <string name="chat_screen_tap_open">Show what happened to it</string>
+    <string name="chat_screen_tap_close">Hide what happened to it</string>
+    <string name="chat_screen_tap_open_received">Show more</string>
+    <string name="chat_screen_tap_close_received">Show less</string>
+
+    <!-- Written by the activity itself. -->
+    <string name="chat_screen_back">Back</string>
+    <string name="chat_screen_menu">More options</string>
+    <string name="chat_screen_group_details">Group details</string>
+    <string name="chat_screen_report">Report this message</string>
+    <!-- Holding a message (E-75): a menu with Copy, and Report for someone else's message. TalkBack reads the first
+         after "Double-tap and hold to". -->
+    <string name="chat_screen_options">Show message options</string>
+    <string name="chat_screen_copy">Copy</string>
+    <!-- The label of the copied text on the clipboard; Android shows it only to apps that read the clipboard. -->
+    <string name="chat_screen_copy_label">Message</string>
+    <!-- Shown up to Android 12L only: from Android 13 on, Android itself says that something was copied. -->
+    <string name="chat_screen_copied">Message copied</string>
+    <string name="chat_screen_bytes" tools:ignore="PluralsCandidate">%1$d / %2$d bytes</string>
+    <string name="chat_screen_busy">Pathweft is busy. Try again.</string>
+</resources>

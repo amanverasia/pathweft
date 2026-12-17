@@ -292,10 +292,10 @@ fn group_answer_carries_at_most_twelve_events_and_nothing_for_an_equal_log() {
         version_hint: 1,
         after: [0; 32],
     };
-    let answer = log.answer(group, &summary);
+    let answer = log.answer(group, &summary, None);
     assert_eq!(answer["events"].as_array().unwrap().len(), 12);
     assert_eq!(answer["local"], json!(log.summary(group)));
-    assert_eq!(log.answer(group, &log.summary(group))["equal"], true);
+    assert_eq!(log.answer(group, &log.summary(group), None)["equal"], true);
 }
 
 struct Directory(PathBuf);
@@ -1061,7 +1061,7 @@ fn group_page_cursor_reaches_an_event_beyond_the_first_answer_page() {
         let mut cursor = [0; 32];
         for round in 0..4_u64 {
             let summary = with_after(asker.summary(group), cursor);
-            let answer = sender.answer(group, &summary);
+            let answer = sender.answer(group, &summary, None);
             let page: Vec<Vec<u8>> = answer["events"]
                 .as_array()
                 .unwrap()
@@ -1122,12 +1122,12 @@ fn group_page_cursor_wraps_once_when_nothing_is_left_behind_it() {
         after: events.last().unwrap().id(),
     };
     // The cursor is on the last event: the answer starts again from the front, once.
-    let answer = log.answer(group, &summary);
+    let answer = log.answer(group, &summary, None);
     assert_eq!(answer["events"].as_array().unwrap().len(), 6);
     // An unknown cursor means the start as well.
     let unknown = with_after(summary, [7; 32]);
     assert_eq!(
-        log.answer(group, &unknown)["events"]
+        log.answer(group, &unknown, None)["events"]
             .as_array()
             .unwrap()
             .len(),
@@ -1438,4 +1438,444 @@ async fn group_a_block_while_waiting_for_the_lock_stops_the_payload() {
     });
     assert_eq!(value.unwrap(), json!({"drop":"blocked"}));
     assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+/// B's tips, as its next own event would cite them.
+fn tips(path: &Path, owner: NodeId, group: NodeId) -> Vec<EventId> {
+    let log = Group::open(path, owner, group).unwrap();
+    log.resolution
+        .next_parents(log.held.values().map(|held| &held.event))
+}
+
+/// E-70 (D-65): a removal that a network intake newly accepts is owed, once, to the removed member
+/// when they are a pinned contact here and this node is a member; a removed contact's summary is
+/// answered only from its removal and what that cites, never with this node's own summary.
+#[tokio::test]
+async fn group_a_removal_is_owed_to_the_removed_contact_and_answered_only_up_to_it() {
+    let directory = Directory::new();
+    // This node is identity 1 (B); identity 2 (R) is its pinned contact.
+    let (service, _state_lock, owner, contacts) = testing_service(&directory);
+    let (removed, admin, other, later, stranger) = (
+        identity(2),
+        identity(3),
+        identity(4),
+        identity(5),
+        identity(6),
+    );
+    let created = run_op(
+        &service,
+        &owner,
+        &contacts,
+        None,
+        Operation::Create {
+            name: "Test".into(),
+            channel: "example.team".parse().unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    let group: NodeId = serde_json::from_value(created["group"].clone()).unwrap();
+    let path = service.directory.join(format!("{group}.json"));
+    let op = |operation| run_op(&service, &owner, &contacts, Some(group), operation);
+    let add = |member: &Identity| {
+        Operation::Write(EventBody::Add {
+            identity: member.public_key(),
+            replaces: None,
+            label: "member".into(),
+        })
+    };
+    op(add(&admin)).await.unwrap();
+    op(Operation::Write(EventBody::Promote(admin.id())))
+        .await
+        .unwrap();
+    let added = op(add(&removed)).await.unwrap();
+    // This node's own add of R was owed to R until its copy was queued, as in the node.
+    op(Operation::Settle {
+        peers: vec![removed.id()],
+        events: vec![added["event"].as_str().unwrap().to_owned()],
+    })
+    .await
+    .unwrap();
+    // What R holds: everything so far.
+    let held_by_r: Vec<Vec<u8>> = {
+        let log = Group::open(&path, owner.id(), group).unwrap();
+        export_order(&log)
+            .iter()
+            .map(|event| event.wire().to_vec())
+            .collect()
+    };
+    let mut r_log = Group::default();
+    for wire in &held_by_r {
+        send(&mut r_log, group, owner.id(), now(0), wire).unwrap();
+    }
+    let from_admin = |event: &Event| Operation::NetworkEvents {
+        sender: admin.id(),
+        events: vec![URL_SAFE_NO_PAD.encode(event.wire())],
+    };
+    let sign = |body: EventBody| {
+        Event::sign(
+            &admin,
+            *group.as_bytes(),
+            &tips(&path, owner.id(), group),
+            body,
+        )
+        .unwrap()
+    };
+
+    // The admin adds D (no removal: nothing owed), then removes R, citing D's add.
+    let add_other = sign(EventBody::Add {
+        identity: other.public_key(),
+        replaces: None,
+        label: "d".into(),
+    });
+    assert_eq!(
+        op(from_admin(&add_other)).await.unwrap()["pass_on"],
+        json!([])
+    );
+    let removal = sign(EventBody::Remove(removed.id()));
+    assert!(removal.parents().contains(&add_other.id()));
+    let taken = op(from_admin(&removal)).await.unwrap();
+    assert_eq!(taken["pass_on"], json!([removed.id()]), "{taken}");
+    let owed = op(Operation::Owed).await.unwrap();
+    assert_eq!(
+        owed_rows(&owed, removed.id()),
+        vec![hex::encode(removal.id())]
+    );
+    // A repeat of the removal and a later event owe nothing new.
+    assert_eq!(
+        op(from_admin(&removal)).await.unwrap()["pass_on"],
+        json!([])
+    );
+    let add_later = sign(EventBody::Add {
+        identity: later.public_key(),
+        replaces: None,
+        label: "later".into(),
+    });
+    assert!(add_later.parents().contains(&removal.id()));
+    assert_eq!(
+        op(from_admin(&add_later)).await.unwrap()["pass_on"],
+        json!([])
+    );
+    let owed = op(Operation::Owed).await.unwrap();
+    assert_eq!(
+        owed_rows(&owed, removed.id()),
+        vec![hex::encode(removal.id())]
+    );
+    // D is no contact here: removing D owes nothing.
+    let remove_other = sign(EventBody::Remove(other.id()));
+    assert_eq!(
+        op(from_admin(&remove_other)).await.unwrap()["pass_on"],
+        json!([])
+    );
+
+    // R asks with its summary: never "equal", and the answer is D's add and R's removal only,
+    // without this node's own summary, also when R's summary names a tip unknown here.
+    let have = |summary: Payload| Operation::NetworkHave {
+        sender: removed.id(),
+        summary,
+        answer: false,
+    };
+    let answer = |summary: Payload| Operation::NetworkHave {
+        sender: removed.id(),
+        summary,
+        answer: true,
+    };
+    let summary = r_log.summary(group);
+    assert_eq!(
+        op(have(summary.clone())).await.unwrap(),
+        json!({"equal":false})
+    );
+    let expected = json!([
+        URL_SAFE_NO_PAD.encode(add_other.wire()),
+        URL_SAFE_NO_PAD.encode(removal.wire())
+    ]);
+    let answered = op(answer(summary.clone())).await.unwrap();
+    assert_eq!(answered["events"], expected, "{answered}");
+    assert!(answered["have"].is_null(), "{answered}");
+    let Payload::GroupHave {
+        group_id,
+        mut tips,
+        count,
+        digest,
+        version_hint,
+        after,
+    } = summary.clone()
+    else {
+        unreachable!()
+    };
+    tips.push(id([9; 32]));
+    tips.sort();
+    let unknown = Payload::GroupHave {
+        group_id,
+        tips,
+        count,
+        digest,
+        version_hint,
+        after,
+    };
+    let answered = op(answer(unknown)).await.unwrap();
+    assert_eq!(answered["events"], expected, "{answered}");
+    assert!(answered["have"].is_null(), "{answered}");
+    // A member's summary still gets the whole log, and this node's summary for an unknown tip.
+    let member = Operation::NetworkHave {
+        sender: admin.id(),
+        summary: summary.clone(),
+        answer: true,
+    };
+    let full = op(member).await.unwrap();
+    assert!(full["events"].as_array().unwrap().len() > 2, "{full}");
+    // This node never announces the group to R, and a stranger's summary is dropped.
+    assert_eq!(
+        op(Operation::Summary { peer: removed.id() }).await.unwrap(),
+        json!({"drop":"non_member"})
+    );
+    let stranger_have = Operation::NetworkHave {
+        sender: stranger.id(),
+        summary: summary.clone(),
+        answer: false,
+    };
+    assert_eq!(
+        op(stranger_have).await.unwrap(),
+        json!({"drop":"non_member"})
+    );
+    // D was removed too but is no contact here: its summary is dropped, not answered.
+    let other_have = Operation::NetworkHave {
+        sender: other.id(),
+        summary: summary.clone(),
+        answer: true,
+    };
+    assert_eq!(op(other_have).await.unwrap(), json!({"drop":"non_member"}));
+
+    // Once this node is no member itself, it neither owes nor answers a removed member.
+    let remove_owner = sign(EventBody::Remove(owner.id()));
+    op(from_admin(&remove_owner)).await.unwrap();
+    assert_eq!(
+        op(have(summary.clone())).await.unwrap(),
+        json!({"drop":"non_member"})
+    );
+    assert_eq!(
+        op(answer(summary)).await.unwrap(),
+        json!({"drop":"non_member"})
+    );
+}
+
+/// E-70 setup: this node (B, identity 1) created a group, made admins of A (3) and E (7), and
+/// added R (2, its pinned contact), whose add it has passed on. Returns the group and its file.
+async fn removal_rig(
+    service: &Groups,
+    owner: &Arc<Identity>,
+    contacts: &TestContacts,
+) -> (NodeId, PathBuf) {
+    let created = run_op(
+        service,
+        owner,
+        contacts,
+        None,
+        Operation::Create {
+            name: "Test".into(),
+            channel: "example.team".parse().unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    let group: NodeId = serde_json::from_value(created["group"].clone()).unwrap();
+    let op = |operation| run_op(service, owner, contacts, Some(group), operation);
+    let add = |member: &Identity| {
+        Operation::Write(EventBody::Add {
+            identity: member.public_key(),
+            replaces: None,
+            label: "member".into(),
+        })
+    };
+    for admin in [identity(3), identity(7)] {
+        op(add(&admin)).await.unwrap();
+        op(Operation::Write(EventBody::Promote(admin.id())))
+            .await
+            .unwrap();
+    }
+    let added = op(add(&identity(2))).await.unwrap();
+    op(Operation::Settle {
+        peers: vec![identity(2).id()],
+        events: vec![added["event"].as_str().unwrap().to_owned()],
+    })
+    .await
+    .unwrap();
+    let path = service.directory.join(format!("{group}.json"));
+    (group, path)
+}
+
+/// `author`'s event citing `parents`, as a network batch from `author`.
+fn batch_of(
+    author: &Identity,
+    group: NodeId,
+    parents: &[EventId],
+    body: EventBody,
+) -> (Event, Operation) {
+    let event = Event::sign(author, *group.as_bytes(), parents, body).unwrap();
+    let operation = Operation::NetworkEvents {
+        sender: author.id(),
+        events: vec![URL_SAFE_NO_PAD.encode(event.wire())],
+    };
+    (event, operation)
+}
+
+/// E-70 review M1: a passed-on removal still owed when R is added again is dropped, not sent:
+/// on its own it would make R count itself out of a group it belongs to. A later removal of R is
+/// owed again.
+#[tokio::test]
+async fn group_a_removal_owed_to_a_member_added_again_is_dropped() {
+    let directory = Directory::new();
+    let (service, _state_lock, owner, contacts) = testing_service(&directory);
+    let (removed, admin) = (identity(2), identity(3));
+    let (group, path) = removal_rig(&service, &owner, &contacts).await;
+    let op = |operation| run_op(&service, &owner, &contacts, Some(group), operation);
+    let (removal, intake) = batch_of(
+        &admin,
+        group,
+        &tips(&path, owner.id(), group),
+        EventBody::Remove(removed.id()),
+    );
+    assert_eq!(op(intake).await.unwrap()["pass_on"], json!([removed.id()]));
+    assert_eq!(
+        owed_rows(&op(Operation::Owed).await.unwrap(), removed.id()),
+        vec![hex::encode(removal.id())]
+    );
+    // The admin adds R again before the copy went out (R blocked here, or no room).
+    let (_, intake) = batch_of(
+        &admin,
+        group,
+        &tips(&path, owner.id(), group),
+        EventBody::Add {
+            identity: removed.public_key(),
+            replaces: None,
+            label: "again".into(),
+        },
+    );
+    assert_eq!(op(intake).await.unwrap()["pass_on"], json!([]));
+    assert!(
+        Group::open(&path, owner.id(), group)
+            .unwrap()
+            .resolution
+            .members
+            .contains_key(&removed.id())
+    );
+    let owed = op(Operation::Owed).await.unwrap();
+    assert_eq!(
+        owed_rows(&owed, removed.id()),
+        Vec::<String>::new(),
+        "{owed}"
+    );
+    assert!(
+        Group::open(&path, owner.id(), group)
+            .unwrap()
+            .owed
+            .is_empty(),
+        "the dropped mark was not saved"
+    );
+    // A new removal of R is owed as usual.
+    let (again, intake) = batch_of(
+        &admin,
+        group,
+        &tips(&path, owner.id(), group),
+        EventBody::Remove(removed.id()),
+    );
+    assert_eq!(op(intake).await.unwrap()["pass_on"], json!([removed.id()]));
+    assert_eq!(
+        owed_rows(&op(Operation::Owed).await.unwrap(), removed.id()),
+        vec![hex::encode(again.id())]
+    );
+}
+
+/// E-70 review M1: a passed-on removal still owed when it loses a conflict (admin E demotes A
+/// concurrently, which attacks A's removal) is dropped, not sent.
+#[tokio::test]
+async fn group_a_removal_owed_that_loses_a_conflict_is_dropped() {
+    let directory = Directory::new();
+    let (service, _state_lock, owner, contacts) = testing_service(&directory);
+    let (removed, admin, other_admin) = (identity(2), identity(3), identity(7));
+    let (group, path) = removal_rig(&service, &owner, &contacts).await;
+    let op = |operation| run_op(&service, &owner, &contacts, Some(group), operation);
+    let before = tips(&path, owner.id(), group);
+    let (removal, intake) = batch_of(&admin, group, &before, EventBody::Remove(removed.id()));
+    let (_, demotion) = batch_of(&other_admin, group, &before, EventBody::Demote(admin.id()));
+    assert_eq!(op(intake).await.unwrap()["pass_on"], json!([removed.id()]));
+    assert_eq!(
+        owed_rows(&op(Operation::Owed).await.unwrap(), removed.id()),
+        vec![hex::encode(removal.id())]
+    );
+    assert_eq!(op(demotion).await.unwrap()["pass_on"], json!([]));
+    let log = Group::open(&path, owner.id(), group).unwrap();
+    assert!(!log.resolution.accepted.contains(&removal.id()));
+    assert!(log.resolution.members.contains_key(&removed.id()));
+    let owed = op(Operation::Owed).await.unwrap();
+    assert_eq!(
+        owed_rows(&owed, removed.id()),
+        Vec::<String>::new(),
+        "{owed}"
+    );
+}
+
+/// E-70 review L3: two admins remove R at the same time and the removals arrive in two batches:
+/// only the one that took R out is owed, so R gets one copy.
+#[tokio::test]
+async fn group_a_second_concurrent_removal_owes_nothing_more() {
+    let directory = Directory::new();
+    let (service, _state_lock, owner, contacts) = testing_service(&directory);
+    let (removed, admin, other_admin) = (identity(2), identity(3), identity(7));
+    let (group, path) = removal_rig(&service, &owner, &contacts).await;
+    let op = |operation| run_op(&service, &owner, &contacts, Some(group), operation);
+    let before = tips(&path, owner.id(), group);
+    let (first, intake) = batch_of(&admin, group, &before, EventBody::Remove(removed.id()));
+    let (second, other) = batch_of(
+        &other_admin,
+        group,
+        &before,
+        EventBody::Remove(removed.id()),
+    );
+    assert_eq!(op(intake).await.unwrap()["pass_on"], json!([removed.id()]));
+    assert_eq!(op(other).await.unwrap()["pass_on"], json!([]));
+    assert!(
+        Group::open(&path, owner.id(), group)
+            .unwrap()
+            .resolution
+            .accepted
+            .contains(&second.id())
+    );
+    assert_eq!(
+        owed_rows(&op(Operation::Owed).await.unwrap(), removed.id()),
+        vec![hex::encode(first.id())]
+    );
+}
+
+/// E-70 review L4: R itself sends the batch that holds its own removal (it got it from the admin
+/// first): R holds the removal, so nothing is owed to it.
+#[tokio::test]
+async fn group_a_removal_from_the_removed_member_itself_is_not_owed_back() {
+    let directory = Directory::new();
+    let (service, _state_lock, owner, contacts) = testing_service(&directory);
+    let (removed, admin) = (identity(2), identity(3));
+    let (group, path) = removal_rig(&service, &owner, &contacts).await;
+    let op = |operation| run_op(&service, &owner, &contacts, Some(group), operation);
+    let (removal, _) = batch_of(
+        &admin,
+        group,
+        &tips(&path, owner.id(), group),
+        EventBody::Remove(removed.id()),
+    );
+    let taken = op(Operation::NetworkEvents {
+        sender: removed.id(),
+        events: vec![URL_SAFE_NO_PAD.encode(removal.wire())],
+    })
+    .await
+    .unwrap();
+    assert_eq!(taken["pass_on"], json!([]), "{taken}");
+    let log = Group::open(&path, owner.id(), group).unwrap();
+    assert!(log.resolution.accepted.contains(&removal.id()));
+    assert!(!log.resolution.members.contains_key(&removed.id()));
+    let owed = op(Operation::Owed).await.unwrap();
+    assert_eq!(
+        owed_rows(&owed, removed.id()),
+        Vec::<String>::new(),
+        "{owed}"
+    );
 }

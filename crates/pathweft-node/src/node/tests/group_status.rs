@@ -582,8 +582,8 @@ async fn app_status_with_no_grant_or_no_groups_gives_nothing_away() {
 }
 
 /// The invitation workflow is part of "invitation cleanup": blocking the inviter closes a waiting
-/// inbound offer, and an outbound offer to a blocked contact stays on file. Neither may show in
-/// the app status, and neither may be a way to learn about a block.
+/// inbound offer, and blocking an invited contact closes the outbound offer to them (E-74 review
+/// L3). Neither may show in the app status, and neither may be a way to learn about a block.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn app_status_is_the_same_through_invitations_and_the_cleanup_a_block_causes() {
     let (mut a, b, mut c) = (Peer::new("a"), Peer::new("b"), Peer::new("c"));
@@ -660,12 +660,13 @@ async fn app_status_is_the_same_through_invitations_and_the_cleanup_a_block_caus
     assert_eq!(counts(&a)["inbound"], 0, "{}", counts(&a));
     assert_eq!(counts(&a)["closed"], 1, "{}", counts(&a));
     assert_eq!(bytes(status_of(&a, &pass, 0).await), before);
-    // Blocking the invited contact leaves the same reply too, with the offer on file or not.
+    // Blocking the invited contact closes the offer to them; the reply stays the same too.
     request(&a, Request::ContactBlock { contact: b.id }).await;
+    assert_eq!(counts(&a)["outbound"], 0, "{}", counts(&a));
     assert_eq!(bytes(status_of(&a, &pass, 0).await), before);
     request(&a, Request::ContactUnblock { contact: b.id }).await;
     request(&a, Request::ContactUnblock { contact: c.id }).await;
     assert_eq!(bytes(status_of(&a, &pass, 0).await), before);
-    // The owner's own screen does show the closed invitation.
-    assert_eq!(counts(&a)["closed"], 1);
+    // The owner's own screen does show the closed invitations.
+    assert_eq!(counts(&a)["closed"], 2);
 }

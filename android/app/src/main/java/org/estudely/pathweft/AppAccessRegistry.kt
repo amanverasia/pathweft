@@ -344,6 +344,26 @@ internal class AppAccessRegistry {
         save(store, records, revoked - name)
     }
 
+    /**
+     * A contact was deleted (E-66, D-62): no app keeps access to it, so it leaves every grant, also the grant of an app
+     * that is not installed any more. Adding the contact again later does not give it back; the owner approves again.
+     * Returns how many apps lost it. Nothing is saved when no grant named it.
+     */
+    @Synchronized fun removeContact(store: KeyValueStore, contact: String): Int {
+        val records = load(store)
+        var changed = 0
+        for (name in records.keys().asSequence().toList()) {
+            val value = records.getJSONObject(name)
+            val contacts = value.optJSONArray("contacts") ?: continue
+            val kept = strings(contacts).filter { it != contact }
+            if (kept.size == contacts.length()) continue
+            value.put("contacts", JSONArray(kept))
+            changed++
+        }
+        if (changed > 0) save(store, records)
+        return changed
+    }
+
     private fun current(records: JSONObject, caller: AppCaller): JSONObject {
         val value = records.optJSONObject(caller.packageName)
         check(value != null && record(caller.packageName, value).caller == caller) {

@@ -267,7 +267,7 @@ class MailboxDialogs(private val activity: Activity, private val scan: () -> Uni
         val problem = text(column, message.orEmpty()).apply {
             id = R.id.mailbox_error
             visibility = if (message == null) View.GONE else View.VISIBLE
-            setTextColor(0xFFB00020.toInt())
+            setTextColor(activity.getColor(R.color.pw_wait))
         }
         val dialog = present(builder("Redeem mailbox invite", column)
             .setNegativeButton("Cancel", null)

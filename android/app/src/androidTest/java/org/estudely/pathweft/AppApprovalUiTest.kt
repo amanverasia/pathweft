@@ -109,24 +109,41 @@ class AppApprovalUiTest {
         assertTrue(device.wait(Until.hasObject(By.res(context.packageName, "start_network")), 5000))
     }
 
+    /** The Apps place: from the bar at the bottom of the Network screen, or as the notification of a request opens it. */
     private fun openApprovals(fromMainMenu: Boolean = false) {
         if (fromMainMenu) {
-            launchOwner()
-            view("app_access").click()
+            context.startActivity(Intent(context, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
+            settled(By.res(context.packageName, "nav_apps"), "Apps in the bar").click()
         } else {
-            // The private owner activity is also the notification's direct destination.
             context.startActivity(Intent(context, AppApprovalsActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
         }
-        assertTrue("Owner app access screen did not open",
-            device.wait(Until.hasObject(By.pkg(context.packageName).text("App access")), 7000))
+        assertTrue("The Apps place did not open",
+            device.wait(Until.hasObject(By.res(context.packageName, "app_access_list")), 7000))
     }
 
-    private fun contactRow(id: String) = By.text("Contact " + id.take(12))
+    /** The page of one app, as a tap on its row opens it. */
+    private fun openPage(pkg: String) {
+        // A page that is still open is left first, or the lookups below can find it while it closes.
+        if (device.hasObject(By.res(context.packageName, "apps_page"))) {
+            device.pressBack()
+            assertTrue("the open page closes", device.wait(Until.gone(By.res(context.packageName, "apps_page")), 5000))
+        }
+        context.startActivity(Intent(context, AppsPageActivity::class.java).putExtra(AppsPageActivity.EXTRA_APP, pkg)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
+        assertTrue("The page of $pkg did not open", device.wait(Until.hasObject(By.res(context.packageName, "apps_page")), 7000))
+    }
 
-    // E-15: the inbox-space rows also start with the package name; an approval row's parent is the list itself.
-    private fun approvalRow(pkg: String) =
-        By.textStartsWith(pkg + "\n").hasParent(By.res(context.packageName, "app_access_list"))
+    /** A person on the page of an app. Contacts without a name are shown by the start of their ID. */
+    private fun contactRow(id: String) =
+        By.res(context.packageName, "apps_page_person").hasDescendant(By.text(SavedMessages.shortId(id)))
+
+    // Both probes have the same name, so the row of each also shows its package (always while an app asks).
+    private fun approvalRow(pkg: String) = By.res(context.packageName, "apps_row")
+        .hasDescendant(By.res(context.packageName, "apps_row_package").desc(pkg))
+
+    private fun button(name: String) = By.res(context.packageName, name)
 
     @Test fun prepareSyntheticIdentity() {
         assumeTrue(args.getString("approval_phase") == "prepare")
@@ -186,9 +203,8 @@ class AppApprovalUiTest {
 
             openApprovals(fromMainMenu = true)
             tap(approvalRow(first))
-            tap(By.res("android", "button1"))
             tap(contactRow(alice))
-            tap(By.res("android", "button1"))
+            tap(button("apps_allow"))
             assertStatus("approved", probe(first, "access_status"))
             assertStatus("pending", probe(second, "access_status"))
             assertContacts(listOf(alice), probe(first, "contacts"))
@@ -215,10 +231,10 @@ class AppApprovalUiTest {
 
             openApprovals()
             tap(approvalRow(first))
-            tap(By.res("android", "button1"))
             tap(contactRow(alice))
             tap(contactRow(bob))
-            tap(By.res("android", "button1"))
+            tap(button("apps_save"))
+            assertTrue("saved", device.wait(Until.gone(button("apps_save")), 5000))
             assertContacts(listOf(bob), probe(first, "contacts"))
             assertDenied("unknown retained message", probe(first, "inbox_forget", "message_id" to id))
             val edited = probe(first, "inbox").getJSONObject("result").getJSONArray("entries")
@@ -229,7 +245,9 @@ class AppApprovalUiTest {
 
             openApprovals()
             tap(approvalRow(first))
-            tap(By.res("android", "button3"))
+            view("apps_page_end").click()
+            tap(By.res("android", "button1"))
+            assertTrue("back on the Apps place", device.wait(Until.hasObject(By.res(context.packageName, "app_access_list")), 5000))
             assertStatus("none", probe(first, "access_status"))
             assertDenied("not approved", probe(first, "contacts"))
             assertDenied("not approved", probe(first, "inbox"))
@@ -253,17 +271,14 @@ class AppApprovalUiTest {
         fun revokeProbe() = AppAccess.list(context).filter { it.caller.packageName == first }
             .forEach { AppAccess.revoke(context, it.caller) }
         fun row(id: String): UiObject2 {
-            val label = "Contact " + id.take(12)
+            val label = SavedMessages.shortId(id)
             if (!device.hasObject(By.text(label))) UiScrollable(UiSelector().scrollable(true)).scrollTextIntoView(label)
-            return settled(By.text(label), label)
+            return settled(contactRow(id), label)
         }
-        fun awaitChosen(count: Int) = assertTrue("$count of $limit chosen", device.wait(Until.hasObject(
-            By.text(context.getString(R.string.app_access_selected, count, limit))), 5000))
-        fun openPicker() {
-            openApprovals()
-            tap(approvalRow(first))
-            tap(By.res("android", "button1"))
-        }
+        // The button at the bottom counts the people chosen: "Allow for 3 people", or "Save for 3 people" after a change.
+        fun awaitChosen(count: Int, verb: Int = R.plurals.apps_allow_for) = assertTrue("$count of $limit chosen",
+            device.wait(Until.hasObject(By.text(context.resources.getQuantityString(verb, count, count))), 5000))
+        fun openPicker() = openPage(first)
         fun granted(): Set<String> {
             val reply = probe(first, "contacts")
             assertTrue(reply.toString(), reply.optBoolean("ok"))
@@ -290,17 +305,18 @@ class AppApprovalUiTest {
             device.waitForIdle(1500)
             awaitChosen(limit)
             assertFalse("one more stays off", row(ids.last()).isChecked)
-            tap(By.res("android", "button1"))
+            tap(button("apps_allow"))
             assertEquals(ids.take(limit).toSet(), granted())
 
             openPicker()
-            awaitChosen(limit)
             assertTrue(row(ids.first()).isChecked)
+            assertFalse("nothing to save before a change", device.hasObject(button("apps_save")))
             row(ids.first()).click()
-            awaitChosen(limit - 1)
+            awaitChosen(limit - 1, R.plurals.apps_save_for)
             row(ids.last()).click()
-            awaitChosen(limit)
-            tap(By.res("android", "button1"))
+            awaitChosen(limit, R.plurals.apps_save_for)
+            tap(button("apps_save"))
+            assertTrue("saved", device.wait(Until.gone(button("apps_save")), 5000))
             assertEquals(ids.drop(1).toSet(), granted())
         } finally {
             revokeProbe()

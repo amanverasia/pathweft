@@ -168,8 +168,18 @@ pub(super) fn publish(
         !log.resolution.members.contains_key(&recipient.node_id()),
         "recipient is already a member"
     );
+    let before: Vec<NodeId> = log.resolution.members.keys().copied().collect();
     log.append_local(*group.as_bytes(), &add)?;
     check_resolution(&log.resolution, inviter, recipient, add.id())?;
+    // E-74: the adds of offers that were open together are concurrent, and the resolver applies
+    // them in event-ID order. Near the member cap a later acceptance could take the last place
+    // from someone who already joined, whose add would then do nothing; it is refused instead.
+    ensure!(
+        before
+            .iter()
+            .all(|member| log.resolution.members.contains_key(member)),
+        "the add would push out a member; a new invitation is needed"
+    );
     Ok(Some(add))
 }
 

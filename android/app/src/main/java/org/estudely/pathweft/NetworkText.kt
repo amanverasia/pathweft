@@ -29,6 +29,9 @@ internal val NETWORK_STRINGS: Map<Msg, Int> = mapOf(
     Msg.WIFI to R.string.network_wifi,
     Msg.WIFI_CONNECTED to R.string.network_wifi_connected,
     Msg.WIFI_NOT_CONNECTED to R.string.network_wifi_not_connected,
+    Msg.WIFI_LOOKING to R.string.network_wifi_looking,
+    Msg.WIFI_DIRECT_LOOKING to R.string.network_wifi_direct_looking,
+    Msg.WIFI_DIRECT_NEEDS_PERMISSION to R.string.network_wifi_direct_needs_permission,
     Msg.FIXED_ROUTE to R.string.network_fixed_route,
     Msg.OTHER_TITLE to R.string.network_other_title,
     Msg.OTHER_TEXT to R.string.network_other_text,
@@ -78,6 +81,8 @@ internal val NETWORK_PLURALS: Map<Plural, Int> = mapOf(
     Plural.NEED_INVITATIONS to R.plurals.network_need_invitations,
     Plural.NAV_CHATS_UNREAD to R.plurals.network_nav_chats_unread,
     Plural.NAV_APPS_ASKING to R.plurals.network_nav_apps_asking,
+    Plural.WIFI_DEVICES to R.plurals.network_wifi_devices,
+    Plural.WIFI_DIRECT_DEVICES to R.plurals.network_wifi_direct_devices,
 )
 
 internal class ResourceTexts(private val resources: Resources) : NetworkTexts {

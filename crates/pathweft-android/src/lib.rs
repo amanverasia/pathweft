@@ -23,6 +23,8 @@ use tokio::runtime::{Builder, Runtime};
 use uuid::Uuid;
 
 const EVENT_CAPACITY: usize = 64;
+/// The channel of the built-in chat, `AppAccessProtocol.CHAT_CHANNEL` in Kotlin.
+const CHAT_CHANNEL: &str = "com.pathweft.app";
 const MAILBOX_KEY_FILE: &str = "mailbox.key";
 const ADAPTER_SOCKET_FILE: &str = "adapter.sock";
 const FEEDS_DIRECTORY: &str = "feeds";
@@ -448,12 +450,24 @@ impl Bridge {
                     request.contacts.len() <= pathweft_node::MAX_CONTACTS_PER_APP,
                     "too many app contacts"
                 );
-                Ok(host.runtime.block_on(host.node.request_for_app_grant(
-                    request.channel,
-                    &request.contacts,
-                    request.groups,
-                    request.request,
-                )))
+                // The built-in chat has this channel, and no other app can have it: Kotlin gives
+                // an app the name of its own package, never this app's (`isAppChannel`). Only the
+                // person's own chat learns how their messages travelled (D-56).
+                let own_chat = request.channel.as_str() == CHAT_CHANNEL;
+                let ScopedRequest {
+                    channel,
+                    contacts,
+                    request,
+                    groups,
+                } = request;
+                let node = &host.node;
+                Ok(if own_chat {
+                    let answer = node.request_for_own_chat(channel, &contacts, groups, request);
+                    host.runtime.block_on(answer)
+                } else {
+                    let answer = node.request_for_app_grant(channel, &contacts, groups, request);
+                    host.runtime.block_on(answer)
+                })
             }
             // Contact exchange: these use only the saved identity and work while stopped.
             "contact_card" => {
@@ -487,6 +501,9 @@ impl Bridge {
                 } else {
                     let own = identity(directory)?;
                     let control = directory.join("control.sock");
+                    // Before the node's first start, the block list would otherwise be the only
+                    // saved state, which the node takes for lost mailbox ordering state (E-68).
+                    pathweft_node::stopped_prepare_ordering(&control, own.id())?;
                     let mut list = BlockList::open(&control, own.id())?;
                     let added = list.block(request.contact)?;
                     let mut result =
@@ -2329,6 +2346,75 @@ mod tests {
         )
     }
 
+    /// E-18: the request the app's `LanWatch` sends names the phone's Wi-Fi, and an empty one stops.
+    #[test]
+    fn the_app_names_its_wifi_and_the_node_announces_there() {
+        // Kotlin's request has no port: the node takes the default one.
+        let request: Request =
+            serde_json::from_str(r#"{"command":"lan","interface":"192.168.1.20/24"}"#).unwrap();
+        assert!(matches!(
+            request,
+            Request::Lan { interface: Some(ref interface), port: None } if interface == "192.168.1.20/24"
+        ));
+        let directory = TestDirectory::new();
+        let mut bridge = Bridge::default();
+        // A port of this test only, held while it runs, so that nothing else on this computer
+        // is given it and hears the announcements.
+        let held = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = held.local_addr().unwrap().port();
+        invoke(
+            &mut bridge,
+            &directory.0,
+            "start",
+            json!({"listen": "127.0.0.1:0"}),
+        );
+        let lan = |bridge: &mut Bridge| {
+            invoke(
+                bridge,
+                &directory.0,
+                "request",
+                json!({"command": "status"}),
+            )["discovery"]["lan"]
+                .clone()
+        };
+        assert_eq!(lan(&mut bridge)["on"], false);
+        let named = invoke(
+            &mut bridge,
+            &directory.0,
+            "request",
+            json!({"command": "lan", "interface": "127.0.0.1/8", "port": port}),
+        );
+        assert_eq!(
+            named,
+            json!({"on": true, "interface": "127.0.0.1/8", "port": port})
+        );
+        wait_for("the node announces on the named network", || {
+            lan(&mut bridge)["announced"].as_u64().unwrap_or(0) >= 1
+        });
+        assert_eq!(lan(&mut bridge)["on"], true);
+        // A network the node does not listen on is refused.
+        let refused = bridge
+            .dispatch(
+                &directory.0,
+                "request",
+                &json!({"command": "lan", "interface": "192.168.1.20/24"}).to_string(),
+            )
+            .unwrap();
+        assert!(!refused.ok);
+        let stopped = invoke(
+            &mut bridge,
+            &directory.0,
+            "request",
+            json!({"command": "lan"}),
+        );
+        assert_eq!(stopped, json!({"on": false}));
+        wait_for("the node stops announcing", || {
+            lan(&mut bridge)["on"] == false
+        });
+        invoke(&mut bridge, &directory.0, "stop", json!({}));
+        drop(held);
+    }
+
     #[test]
     fn android_defaults_are_on_and_an_explicit_false_is_kept_and_injection_is_rejected() {
         let directory = TestDirectory::new();
@@ -2794,6 +2880,57 @@ mod tests {
         invoke(&mut phone, &dir, "stop", json!({}));
     }
 
+    /// E-68: a new owner blocks someone before Pathweft ever ran. The node must not take the
+    /// block list for saved state whose mailbox ordering files were lost, so drop-off stays
+    /// automatic at the first start and after it.
+    #[test]
+    fn a_block_before_the_first_start_keeps_mailbox_drop_off_automatic() {
+        let directory = TestDirectory::new();
+        let dir = directory.0.join("a");
+        let mut phone = Bridge::default();
+        let friend = Identity::generate().unwrap();
+        let stranger = Identity::generate().unwrap().id();
+        invoke(&mut phone, &dir, "identity", json!({}));
+        for operation in ["contact_block", "contact_unblock", "contact_block"] {
+            invoke(&mut phone, &dir, operation, json!({"contact": stranger}));
+        }
+        for file in [
+            "blocks.json",
+            "mailbox-drops.json",
+            "mailbox-advertisements.json",
+        ] {
+            assert!(dir.join(format!("control.sock.{file}")).exists(), "{file}");
+        }
+        for file in ["outbox.json", "mailbox-client.json", "sessions"] {
+            assert!(!dir.join(format!("control.sock.{file}")).exists(), "{file}");
+        }
+        let settings = json!({"listen": "127.0.0.1:0", "contacts": [friend.public_key()]});
+        for _ in 0..2 {
+            invoke(&mut phone, &dir, "start", settings.clone());
+            let status = invoke(
+                &mut phone,
+                &dir,
+                "request",
+                json!({"command": "mailbox_drop_status", "contact": friend.id()}),
+            );
+            assert_eq!(status["receive_ordering_lost"], false, "{status}");
+            assert_eq!(status["send_ordering_lost"], false, "{status}");
+            assert_ne!(status["state"], "manual_only", "{status}");
+            // Refused with "manual-only after ordering-state loss" before the fix.
+            invoke(
+                &mut phone,
+                &dir,
+                "request",
+                json!({"command": "mailbox_drop_automatic", "contact": friend.id()}),
+            );
+            assert_eq!(
+                invoke(&mut phone, &dir, "contact_blocks", json!({}))["blocked"],
+                json!([stranger])
+            );
+            invoke(&mut phone, &dir, "stop", json!({}));
+        }
+    }
+
     #[test]
     fn contact_blocking_works_stopped_and_running_and_drops_messages() {
         let directory = TestDirectory::new();
@@ -2950,6 +3087,330 @@ mod tests {
 
         invoke(&mut alice, &alice_dir, "stop", json!({}));
         invoke(&mut bob, &bob_dir, "stop", json!({}));
+    }
+
+    /// D-62 item 4 (E-66): deleting a contact in the order NodeController.deleteContact uses. What
+    /// waited for them, the chat (also a text that came between the two passes) and the pin go, and
+    /// nothing of the chat stays stored, also after they are added again. They are not told, and
+    /// what they send meanwhile is refused. Their forward-secrecy session file stays unused, so
+    /// adding them again from their card goes on.
+    #[test]
+    fn deleting_a_contact_as_the_app_does_leaves_nothing_stored_and_adding_them_again_goes_on() {
+        let directory = TestDirectory::new();
+        let (alice_dir, bob_dir) = (directory.0.join("a"), directory.0.join("b"));
+        let (mut alice, mut bob) = (Bridge::default(), Bridge::default());
+        let a = invoke(&mut alice, &alice_dir, "identity", json!({}));
+        let b = invoke(&mut bob, &bob_dir, "identity", json!({}));
+        let (a_id, a_key) = (a["id"].as_str().unwrap(), a["public_key"].as_str().unwrap());
+        let (b_id, b_key) = (b["id"].as_str().unwrap(), b["public_key"].as_str().unwrap());
+        let settings = |contacts: Vec<&str>, routes: Value| {
+            plain_mode(
+                json!({"listen": "127.0.0.1:0", "contacts": contacts, "routes": routes, "forward_secrecy": true}),
+            )
+        };
+        let bob_listen = invoke(
+            &mut bob,
+            &bob_dir,
+            "start",
+            settings(vec![a_key], json!([])),
+        )["listen"]
+            .clone();
+        let route_to_bob = json!([{"destination": b_id, "via": bob_listen}]);
+        let alice_listen = invoke(
+            &mut alice,
+            &alice_dir,
+            "start",
+            settings(vec![b_key], route_to_bob.clone()),
+        )["listen"]
+            .clone();
+        invoke(
+            &mut bob,
+            &bob_dir,
+            "request",
+            json!({"command": "route", "to": a_id, "via": alice_listen}),
+        );
+        let delivered = |bridge: &mut Bridge, dir: &Path, id: &Value| {
+            invoke(bridge, dir, "request", json!({"command": "outbox"}))["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["message_id"] == *id && entry["state"] == "delivered")
+        };
+        let queue = |bridge: &mut Bridge, dir: &Path, to: &str, text: &str| {
+            invoke(
+                bridge,
+                dir,
+                "request",
+                json!({"command": "queue", "to": to, "message": text, "ttl_ms": 600_000}),
+            )["message_id"]
+                .clone()
+        };
+        // The kinds of what waits in the outbox for `to`.
+        let waiting = |bridge: &mut Bridge, dir: &Path, to: &str| -> Vec<String> {
+            invoke(bridge, dir, "request", json!({"command": "outbox"}))["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|entry| {
+                    entry["recipient"] == to
+                        && ["queued", "in_flight", "unconfirmed"]
+                            .contains(&entry["state"].as_str().unwrap())
+                })
+                .map(|entry| entry["kind"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        // What the inbox stores from `from`, contact or not.
+        let stored_from = |bridge: &mut Bridge, dir: &Path, from: &str| {
+            invoke(bridge, dir, "request", json!({"command": "inbox"}))["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|entry| entry["source"] == from)
+                .count()
+        };
+        // A chat both ways.
+        let first = queue(&mut alice, &alice_dir, b_id, "hello Bob");
+        wait_for("Alice's text to arrive", || {
+            delivered(&mut alice, &alice_dir, &first)
+        });
+        let back = queue(&mut bob, &bob_dir, a_id, "hello Alice");
+        wait_for("Bob's text to arrive", || {
+            delivered(&mut bob, &bob_dir, &back)
+        });
+        // Let forward secrecy finish its opening hello before Bob goes away, so no stray hello stays
+        // waiting in Alice's outbox when the test checks the two queued texts below.
+        wait_for("Alice's session hello to finish", || {
+            let sessions = invoke(
+                &mut alice,
+                &alice_dir,
+                "request",
+                json!({"command": "sessions"}),
+            );
+            sessions["sessions"].as_array().unwrap().iter().any(|row| {
+                row["id"] == b_id && row["peer_hello_id"].is_u64() && row["hello_acked"] == true
+            }) && waiting(&mut alice, &alice_dir, b_id).is_empty()
+        });
+        // Bob goes away, and a text and an app's message wait for him.
+        invoke(&mut bob, &bob_dir, "stop", json!({}));
+        queue(&mut alice, &alice_dir, b_id, "while you are away");
+        invoke(
+            &mut alice,
+            &alice_dir,
+            "app_request",
+            json!({"channel": "org.example.chat", "contacts": [b_id],
+                   "request": {"command": "queue", "to": b_id, "message": "from an app"}}),
+        );
+        assert_eq!(
+            waiting(&mut alice, &alice_dir, b_id),
+            ["message", "message"]
+        );
+
+        // Delete Bob: what waits for him is cancelled, and the chat goes.
+        let forget = json!({"command": "contact_forget", "contact": b_id});
+        let cancelled = invoke(&mut alice, &alice_dir, "request", forget.clone());
+        assert_eq!(
+            cancelled,
+            json!({"contact": b_id, "cancelled_messages": 2, "closed_invitations": 0})
+        );
+        let deleted = invoke(
+            &mut alice,
+            &alice_dir,
+            "personal_forget",
+            json!({"contact": b_id}),
+        );
+        assert_eq!(deleted["deleted"], 3, "{deleted}");
+        // Bob is still a contact until the node starts again, and writes once more meanwhile.
+        let bob_listen = invoke(
+            &mut bob,
+            &bob_dir,
+            "start",
+            settings(vec![a_key], json!([])),
+        )["listen"]
+            .clone();
+        invoke(
+            &mut bob,
+            &bob_dir,
+            "request",
+            json!({"command": "route", "to": a_id, "via": alice_listen}),
+        );
+        invoke(
+            &mut alice,
+            &alice_dir,
+            "request",
+            json!({"command": "route", "to": b_id, "via": bob_listen}),
+        );
+        let between = queue(&mut bob, &bob_dir, a_id, "between the passes");
+        wait_for("Bob's text between the passes", || {
+            delivered(&mut bob, &bob_dir, &between)
+        });
+        assert_eq!(stored_from(&mut alice, &alice_dir, b_id), 1);
+        // The node starts without him, and the second pass deletes what came meanwhile.
+        invoke(&mut alice, &alice_dir, "stop", json!({}));
+        let alice_listen =
+            invoke(&mut alice, &alice_dir, "start", settings(vec![], json!([])))["listen"].clone();
+        let late = invoke(
+            &mut alice,
+            &alice_dir,
+            "personal_forget",
+            json!({"contact": b_id}),
+        );
+        assert_eq!(late["deleted"], 1, "{late}");
+        let again = invoke(&mut alice, &alice_dir, "request", forget);
+        assert_eq!(
+            again,
+            json!({"contact": b_id, "cancelled_messages": 0, "closed_invitations": 0})
+        );
+
+        // Nothing of Bob is stored: nothing from him in the inbox, nothing waits for him.
+        assert_eq!(stored_from(&mut alice, &alice_dir, b_id), 0);
+        assert_eq!(waiting(&mut alice, &alice_dir, b_id), Vec::<String>::new());
+        let sessions = invoke(
+            &mut alice,
+            &alice_dir,
+            "request",
+            json!({"command": "sessions"}),
+        );
+        assert!(
+            sessions["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["id"] != b_id),
+            "{sessions}"
+        );
+        let kept = alice_dir
+            .join("control.sock.sessions")
+            .join(format!("{b_id}.json"));
+        assert!(kept.exists(), "the session file stays, unused");
+
+        // Bob is not told. What he writes now is refused: no receipt, nothing stored.
+        invoke(
+            &mut bob,
+            &bob_dir,
+            "request",
+            json!({"command": "route", "to": a_id, "via": alice_listen}),
+        );
+        let rejected = |bridge: &mut Bridge, dir: &Path| {
+            invoke(bridge, dir, "request", json!({"command": "status"}))["rejected"]
+                .as_u64()
+                .unwrap()
+        };
+        let refused_before = rejected(&mut alice, &alice_dir);
+        let unseen = queue(&mut bob, &bob_dir, a_id, "after the delete");
+        wait_for("Alice to refuse Bob's text", || {
+            rejected(&mut alice, &alice_dir) > refused_before
+        });
+        assert!(!delivered(&mut bob, &bob_dir, &unseen));
+        assert_eq!(stored_from(&mut alice, &alice_dir, b_id), 0);
+
+        // Added again from his card: the kept session goes on, a text arrives, and the old chat
+        // stays gone.
+        invoke(
+            &mut alice,
+            &alice_dir,
+            "request",
+            json!({"command": "add_contact", "public_key": b_key}),
+        );
+        let bob_listen =
+            invoke(&mut bob, &bob_dir, "request", json!({"command": "status"}))["listen"].clone();
+        invoke(
+            &mut alice,
+            &alice_dir,
+            "request",
+            json!({"command": "route", "to": b_id, "via": bob_listen}),
+        );
+        let again = queue(&mut alice, &alice_dir, b_id, "hello again");
+        wait_for("the text after adding Bob again", || {
+            delivered(&mut alice, &alice_dir, &again)
+        });
+        let chat = invoke(
+            &mut alice,
+            &alice_dir,
+            "personal_messages",
+            json!({"contact": b_id}),
+        );
+        let mut texts: Vec<&str> = chat["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["text"].as_str().unwrap())
+            .collect();
+        // Bob's node keeps trying his text from after the delete, and may deliver it now.
+        texts.retain(|text| *text != "after the delete");
+        assert_eq!(texts, ["hello again"], "{chat}");
+        invoke(&mut alice, &alice_dir, "stop", json!({}));
+        invoke(&mut bob, &bob_dir, "stop", json!({}));
+    }
+
+    /// E-66 review: a delete whose restart fails, handled as NodeController.applySettings does:
+    /// the old settings start again and nothing is saved, so the person stays a contact. What the
+    /// first pass did stays done (their chat and what waited for them are gone), and the delete
+    /// can then be done again in full.
+    #[test]
+    fn deleting_a_contact_whose_restart_fails_leaves_a_contact_who_can_be_deleted_again() {
+        let directory = TestDirectory::new();
+        let dir = &directory.0;
+        let mut alice = Bridge::default();
+        invoke(&mut alice, dir, "identity", json!({}));
+        let bob = Identity::generate().unwrap();
+        let (b_id, b_key) = (bob.id().to_string(), bob.public_key().to_string());
+        let old = plain_mode(json!({"listen": "127.0.0.1:0", "contacts": [b_key], "routes": []}));
+        invoke(&mut alice, dir, "start", old.clone());
+        let waits = invoke(
+            &mut alice,
+            dir,
+            "request",
+            json!({"command": "queue", "to": b_id, "message": "waits", "ttl_ms": 600_000}),
+        )["message_id"]
+            .clone();
+        let forget = json!({"command": "contact_forget", "contact": b_id});
+        let first = invoke(&mut alice, dir, "request", forget.clone());
+        assert_eq!(first["cancelled_messages"], 1, "{first}");
+        assert_eq!(
+            invoke(&mut alice, dir, "personal_forget", json!({"contact": b_id}))["deleted"],
+            1
+        );
+        // The start without Bob fails (its port is taken), and the old settings run again.
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let next = plain_mode(json!({"listen": taken.local_addr().unwrap().to_string(),
+            "contacts": [], "routes": []}));
+        invoke(&mut alice, dir, "stop", json!({}));
+        let failed = alice.dispatch(dir, "start", &next.to_string());
+        assert!(
+            failed.is_err() || !failed.unwrap().ok,
+            "the start took a taken port"
+        );
+        invoke(&mut alice, dir, "start", old);
+        // Still a contact; the chat and what waited for him stay gone.
+        let chat = invoke(
+            &mut alice,
+            dir,
+            "personal_messages",
+            json!({"contact": b_id}),
+        );
+        assert_eq!(chat["messages"], json!([]), "{chat}");
+        // The cancelled text went with the chat.
+        let outbox = invoke(&mut alice, dir, "request", json!({"command": "outbox"}));
+        assert!(
+            outbox["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|entry| entry["message_id"] != waits),
+            "{outbox}"
+        );
+        // The delete again, in full this time.
+        let second = invoke(&mut alice, dir, "request", forget.clone());
+        assert_eq!(second["cancelled_messages"], 0, "{second}");
+        invoke(&mut alice, dir, "personal_forget", json!({"contact": b_id}));
+        invoke(&mut alice, dir, "stop", json!({}));
+        let without = plain_mode(json!({"listen": "127.0.0.1:0", "contacts": [], "routes": []}));
+        invoke(&mut alice, dir, "start", without);
+        invoke(&mut alice, dir, "personal_forget", json!({"contact": b_id}));
+        invoke(&mut alice, dir, "request", forget);
+        let chats = invoke(&mut alice, dir, "personal_messages", json!({}));
+        assert_eq!(chats["contacts"], json!([]), "{chats}");
+        invoke(&mut alice, dir, "stop", json!({}));
     }
 
     #[test]
@@ -3628,6 +4089,146 @@ mod tests {
         invoke(&mut bridge, dir, "stop", json!({}));
     }
 
+    /// A group of `channel` that A created with B in it, known on both sides.
+    fn shared_group(
+        (a, ad): (&mut Bridge, &Path),
+        (b, bd): (&mut Bridge, &Path),
+        (alice, bob): (&Value, &Value),
+        channel: &str,
+    ) -> Value {
+        let create = json!({"command":"group_create","name":"Walks","channel":channel});
+        let group = invoke(a, ad, "request", create)["group"].clone();
+        let add = json!({"command":"group_add","group":group,"contact":bob["id"],"label":""});
+        invoke(a, ad, "request", add);
+        let export = json!({"command":"group_export","group":group});
+        for event in invoke(a, ad, "request", export)["events"]
+            .as_array()
+            .unwrap()
+        {
+            let ingest = json!({"command":"group_ingest","group":group,"contact":alice["id"],
+                "events":[event]});
+            invoke(b, bd, "request", ingest);
+        }
+        group
+    }
+
+    /// One group message of A through the app path of `channel`, until its copy for B is
+    /// delivered. Returns that copy as the app reads it.
+    fn delivered_copy(a: &mut Bridge, ad: &Path, channel: &str, group: &Value) -> Value {
+        let mut ask = |request: Value| {
+            let payload = json!({"channel":channel,"groups":true,"contacts":[],"request":request});
+            let reply = a.dispatch(ad, "app_request", &payload.to_string()).unwrap();
+            assert!(reply.ok, "{:?}", reply.error);
+            reply.result.unwrap()
+        };
+        let sent = ask(json!({"command":"group_send","group":group,"text":"Hi all"}));
+        let read = json!({"command":"group_messages","group":group});
+        let mut copy = Value::Null;
+        wait_for("the copy for B is confirmed", || {
+            let rows = ask(read.clone());
+            let rows = rows["messages"].as_array().unwrap();
+            let row = rows.iter().find(|row| row["message_id"] == sent["msg_id"]);
+            copy = row.map_or(Value::Null, |row| row["deliveries"][0].clone());
+            copy["state"] == "delivered"
+        });
+        copy
+    }
+
+    /// D-56 step 2, as the screens of the app read it: own rows say when and over what they left
+    /// and when they were confirmed, a group copy says it only to the built-in chat, and only the
+    /// owner can ask for one person's row of the network or who of a group is in reach.
+    #[test]
+    fn chat_rows_say_how_own_messages_left_and_other_apps_never_learn_it() {
+        assert!(
+            KOTLIN_APP_PROTOCOL.contains(&format!("const val CHAT_CHANNEL = \"{CHAT_CHANNEL}\""))
+        );
+        let root = TestDirectory::new();
+        let (ad, bd) = (root.0.join("a"), root.0.join("b"));
+        let (mut a, mut b) = (Bridge::default(), Bridge::default());
+        let alice = invoke(&mut a, &ad, "identity", json!({}));
+        let bob = invoke(&mut b, &bd, "identity", json!({}));
+        let config = json!({"listen":"127.0.0.1:0","contacts":[alice["public_key"]]});
+        let bs = invoke(&mut b, &bd, "start", config);
+        let settings = json!({"listen":"127.0.0.1:0","contacts":[bob["public_key"]],
+            "routes":[{"destination":bob["id"], "via":bs["listen"]}]});
+        let a_status = invoke(&mut a, &ad, "start", settings.clone());
+        let back = json!({"command":"route","to":alice["id"],"via":a_status["listen"]});
+        invoke(&mut b, &bd, "request", back);
+
+        let queue = json!({"command":"queue","to":bob["id"],"message":"hello","ttl_ms":60000});
+        invoke(&mut a, &ad, "request", queue);
+        let to_bob = json!({"contact":bob["id"]});
+        let mut text = Value::Null;
+        wait_for("the text is confirmed", || {
+            text = invoke(&mut a, &ad, "personal_messages", to_bob.clone())["messages"][0].clone();
+            text["state"] == "delivered"
+        });
+        let left = text["left"].as_object().unwrap();
+        assert_eq!((left.len(), &left["over"]), (2, &json!("fixed")), "{text}");
+        assert!(
+            text["confirmed_ms"].as_u64() >= left["at_ms"].as_u64(),
+            "{text}"
+        );
+        let theirs = json!({"contact":alice["id"]});
+        let theirs = &invoke(&mut b, &bd, "personal_messages", theirs)["messages"][0];
+        assert!(theirs.get("left").is_none() && theirs.get("confirmed_ms").is_none());
+
+        let ends = ((&mut a, ad.as_path()), (&mut b, bd.as_path()));
+        let chat = shared_group(ends.0, ends.1, (&alice, &bob), CHAT_CHANNEL);
+        let ends = ((&mut a, ad.as_path()), (&mut b, bd.as_path()));
+        let other = shared_group(ends.0, ends.1, (&alice, &bob), "org.example.walks");
+        let own = delivered_copy(&mut a, &ad, CHAT_CHANNEL, &chat);
+        assert_eq!(own["left"]["over"], "fixed", "{own}");
+        assert!(
+            own["confirmed_ms"].as_u64() >= own["left"]["at_ms"].as_u64(),
+            "{own}"
+        );
+        let app = delivered_copy(&mut a, &ad, "org.example.walks", &other);
+        assert_eq!(app, json!({"member":bob["id"],"state":"delivered"}));
+
+        // One person's row, and who of a group is in reach: the owner may ask, no app.
+        let one = json!({"command":"network","contact":bob["id"],"watching":true});
+        let one = invoke(&mut a, &ad, "request", one);
+        assert_eq!(one["people"].as_array().unwrap().len(), 1, "{one}");
+        assert_eq!(one["people"][0]["id"], bob["id"]);
+        assert_eq!(one["people"][0]["path"], json!({"over":"fixed"}));
+        let reach = invoke(
+            &mut a,
+            &ad,
+            "request",
+            json!({"command":"group_reach","group":chat}),
+        );
+        let member = json!({"id":bob["id"],"contact":true,"in_reach":true,"over":"fixed"});
+        assert_eq!(reach, json!({"total":1,"in_reach":1,"members":[member]}));
+        for channel in [CHAT_CHANNEL, "org.example.walks"] {
+            for request in [
+                json!({"command":"group_reach","group":chat}),
+                json!({"command":"network","contact":bob["id"],"watching":true}),
+            ] {
+                let payload = json!({"channel":channel,"groups":true,"contacts":[bob["id"]],
+                    "request":request});
+                assert!(
+                    a.dispatch(&ad, "app_request", &payload.to_string())
+                        .is_err()
+                );
+            }
+        }
+
+        // All of it is still there after a restart.
+        invoke(&mut a, &ad, "stop", json!({}));
+        invoke(&mut a, &ad, "start", settings);
+        let again = invoke(&mut a, &ad, "personal_messages", to_bob)["messages"][0].clone();
+        assert_eq!(again, text);
+        let payload = json!({"channel":CHAT_CHANNEL,"groups":true,"contacts":[],
+            "request":{"command":"group_messages","group":chat}});
+        let read = a
+            .dispatch(&ad, "app_request", &payload.to_string())
+            .unwrap();
+        assert_eq!(read.result.unwrap()["messages"][0]["deliveries"][0], own);
+        invoke(&mut a, &ad, "stop", json!({}));
+        invoke(&mut b, &bd, "stop", json!({}));
+    }
+
     /// Three Android hosts with default settings and only in-process raw adapter pipes.
     /// No manual route, TCP connection between hosts, or direct owner membership write.
     #[test]
@@ -4002,9 +4603,20 @@ mod tests {
             rows.len() == 2
                 && [0, 2].into_iter().all(|i| {
                     rows.iter()
-                        .any(|row| row == &json!({"member":ids[i]["id"],"state":"delivered"}))
+                        .any(|row| row["member"] == ids[i]["id"] && row["state"] == "delivered")
                 })
         });
+        // D-56: the built-in chat also learns how each copy left, here to a neighbour over
+        // Bluetooth, and when it was confirmed.
+        let sender = app(&mut phones, 1, read.clone(), json!([])).result.unwrap();
+        for row in sender["messages"][0]["deliveries"].as_array().unwrap() {
+            assert_eq!(row["left"]["over"], "bluetooth", "{row}");
+            assert_eq!(row["left"]["hops"][0], 1, "{row}");
+            assert!(
+                row["confirmed_ms"].as_u64() >= row["left"]["at_ms"].as_u64(),
+                "{row}"
+            );
+        }
         let retract =
             json!({"command":"group_retract","group":group,"target_msg_id":sent["msg_id"]});
         assert_eq!(

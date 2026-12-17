@@ -26,7 +26,26 @@ internal object GroupChat {
         return if (name.isBlank()) short else "$name · $short"
     }
 
-    data class Copy(val member: String, val state: String)
+    /**
+     * When and how an own message was first sent (D-56): `left` of a personal row or of one entry of `deliveries`. It
+     * is the first send that may have happened; the copy that arrived may have left later and another way (a first
+     * write that failed, a text sealed again). [over] is "bluetooth", "lan", "other", "fixed" or "mailbox"; [fewest]
+     * and [most] are the hops of that path, an estimate, and missing for a fixed route and a mailbox. Every part can be
+     * missing: missing means "not known".
+     */
+    data class Left(val atMs: Long?, val over: String?, val fewest: Int?, val most: Int?)
+
+    /** One member's copy of an own group message. [left] and [confirmedMs] are null when the node does not say. */
+    data class Copy(val member: String, val state: String, val left: Left? = null, val confirmedMs: Long? = null)
+
+    private fun long(from: JSONObject, key: String): Long? = if (from.has(key) && !from.isNull(key)) from.optLong(key) else null
+
+    private fun left(row: JSONObject): Left? = row.optJSONObject("left")?.let { found ->
+        val hops = found.optJSONArray("hops")
+        fun hop(index: Int) = hops?.takeIf { it.length() > index && !it.isNull(index) }?.optInt(index, 0)?.takeIf { it >= 1 }
+        val over = if (found.has("over") && !found.isNull("over")) found.optString("over").ifEmpty { null } else null
+        Left(long(found, "at_ms"), over, hop(0), hop(1))
+    }
 
     fun stateLabel(state: String): String = when (state) {
         "queued" -> "Queued"
@@ -52,8 +71,25 @@ internal object GroupChat {
     data class Message(
         val id: String, val author: String, val timeMs: Long, val text: String?, val canRetract: Boolean,
         val deliveries: List<Copy>? = null, val state: String? = null, val warnings: List<String> = emptyList(),
+        /** Of an own personal message: when and how it left, and when the person's device confirmed it. */
+        val left: Left? = null, val confirmedMs: Long? = null,
+        /** Of an own personal message: sent, and its lifetime ended without a receipt (`gave_up`, D-56). */
+        val gaveUp: Boolean = false,
+        /** In a group: one of the [Page.earlier] messages (E-72). */
+        val earlier: Boolean = false,
     )
-    data class Page(val messages: List<Message>, val older: Int?)
+
+    /**
+     * One page, in the order of writing in a group (E-72). [lastArrived]: the message on the chat's pages that arrived
+     * last, which the next read passes as `since`. [earlier]: with `since`, how many messages of others arrived after
+     * it and stand above a message that was there already (a message fetched later stands just above the first
+     * message that had seen it); null when there was no `since` or it names no message any more. [earlierIds]: the IDs
+     * of those messages, on any page; null from a node that does not send them.
+     */
+    data class Page(
+        val messages: List<Message>, val older: Int?, val lastArrived: String? = null, val earlier: Int? = null,
+        val earlierIds: Set<String>? = null,
+    )
 
     fun page(result: JSONObject, start: Int): Page {
         val rows = result.getJSONArray("messages")
@@ -67,15 +103,74 @@ internal object GroupChat {
             val copies = if (text == null) null else row.optJSONArray("deliveries")?.let { entries ->
                 List(entries.length()) {
                     val copy = entries.getJSONObject(it)
-                    Copy(copy.getString("member"), copy.getString("state"))
+                    Copy(copy.getString("member"), copy.getString("state"), left(copy), long(copy, "confirmed_ms"))
                 }
             }
             Message(row.getString("message_id"), row.getString("author"), row.optLong("received_at_ms"),
                 text, text != null && row.optBoolean("can_retract"), copies, row.opt("state") as? String,
-                SavedMessages.markers(row.optBoolean("plain_after_secure"), row.optBoolean("unconfirmed")))
+                SavedMessages.markers(row.optBoolean("plain_after_secure"), row.optBoolean("unconfirmed")),
+                if (text == null) null else left(row), if (text == null) null else long(row, "confirmed_ms"),
+                text != null && row.optBoolean("gave_up"), text != null && row.optBoolean("earlier"))
         }
         val older = result.optInt("next_start", -1).takeIf { it > start }
-        return Page(messages, older)
+        val lastArrived = result.optString("last_arrived").takeIf { result.has("last_arrived") && it.isNotEmpty() }
+        val earlier = if (result.has("earlier") && !result.isNull("earlier")) result.optInt("earlier", 0).coerceAtLeast(0) else null
+        val earlierIds = if (earlier == null) null else result.optJSONArray("earlier_ids")?.let { ids ->
+            (0 until ids.length()).mapNotNull { ids.optString(it).ifEmpty { null } }.toSet()
+        }
+        return Page(messages, older, lastArrived, earlier, earlierIds)
+    }
+
+    /**
+     * "2 earlier messages arrived above" (E-72): messages of others that arrived while the chat was open and stand above
+     * messages that were there already, maybe out of sight. The node counts them from [since]; this keeps which of them
+     * were on screen. With none left to see, the count starts again from the message that arrived last, so that a later
+     * one is counted from what was there when it came.
+     */
+    class Earlier(since: String? = null, seen: Collection<String> = emptyList()) {
+        /** What a read passes as `since`; null until a page with messages was read. */
+        var since: String? = since
+            private set
+        private val seen = seen.toMutableSet()
+        private var counted = 0
+
+        /** The counted messages that were not on screen yet. */
+        val unseen: Int get() = (counted - seen.size).coerceAtLeast(0)
+
+        /** The counted messages that were on screen, to keep when Android builds the screen again. */
+        val seenIds: Set<String> get() = seen
+
+        /** After a page was read; [shown] holds the messages that were on screen. */
+        fun read(page: Page, shown: Set<String>) {
+            val count = page.earlier
+            if (since == null || count == null) {
+                restart(page)
+                return
+            }
+            counted = count
+            // One that is no longer counted (retracted, pruned, its author blocked) is no longer seen. The node lists
+            // every counted message, also on other pages; an older node only marks those on this page.
+            page.earlierIds?.let { seen.retainAll(it) }
+            seen.removeAll(page.messages.filter { !it.earlier }.map { it.id }.toSet())
+            seen += page.messages.filter { it.earlier && it.id in shown }.map { it.id }
+            if (unseen == 0) restart(page)
+        }
+
+        /** Messages of [page] came on screen. True when the number still to see changed. */
+        fun viewed(page: Page?, ids: Collection<String>): Boolean {
+            val before = unseen
+            page?.messages?.filter { it.earlier && it.id in ids }?.forEach { seen += it.id }
+            return unseen != before
+        }
+
+        /** The first counted message of [page] that was not on screen yet. */
+        fun next(page: Page?): Message? = page?.messages?.firstOrNull { it.earlier && it.id !in seen }
+
+        private fun restart(page: Page) {
+            since = page.lastArrived
+            seen.clear()
+            counted = 0
+        }
     }
 
     data class Outcome(val queued: Boolean, val note: String)

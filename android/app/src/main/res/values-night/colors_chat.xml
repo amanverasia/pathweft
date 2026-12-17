@@ -1,0 +1,5 @@
+<resources>
+    <color name="pw_chat_mine">#16474F</color>
+    <color name="pw_chat_theirs">#18305A</color>
+    <color name="pw_chat_mine_soft">#B9D6D8</color>
+</resources>

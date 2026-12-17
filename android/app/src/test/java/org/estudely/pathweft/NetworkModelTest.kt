@@ -211,6 +211,68 @@ class NetworkModelTest {
         assertEquals("Connected", screen(input(reply(person(ravi, "lan", 1 to 1)))).wifi().text)
     }
 
+    @Test fun wifiSaysWhatTheNodeFoundThereByItself() {
+        fun withLan(lan: LanInput, running: Boolean = true, wifi: Boolean = true) =
+            screen(input(reply(), running = running, wifi = wifi).copy(lan = lan)).wifi()
+        val looking = withLan(LanInput(on = true))
+        assertEquals("Looking for Pathweft devices on this Wi-Fi", looking.text)
+        assertEquals(Item.Connection.State.LIVE, looking.state)
+        assertEquals("1 Pathweft device on this Wi-Fi", withLan(LanInput(on = true, links = 1)).text)
+        assertEquals("3 Pathweft devices on this Wi-Fi", withLan(LanInput(on = true, links = 3)).text)
+        // The node announces itself: there is a Wi-Fi, whatever the check of the interface says.
+        assertEquals(Item.Connection.State.LIVE, withLan(LanInput(on = true), wifi = false).state)
+        assertEquals("Connected", withLan(LanInput()).text)
+        assertEquals("Off", withLan(LanInput(on = true, links = 2), running = false).text)
+    }
+
+    @Test fun theWifiPartOfTheStatusIsRead() {
+        val status = JSONObject("""{"discovery":{"lan":{"on":true,"links":2,"max_links":8}}}""")
+        assertEquals(LanInput(on = true, links = 2), LanInput.parse(status))
+        assertEquals(LanInput(), LanInput.parse(JSONObject("""{"discovery":{"enabled":false}}""")))
+        assertEquals(LanInput(), LanInput.parse(null))
+        assertEquals(LanInput(on = false, links = 0), LanInput.parse(JSONObject("""{"discovery":{"lan":{"links":-1}}}""")))
+    }
+
+    @Test fun wifiAwarePartOfStatusAndRowStatesRenderCleanly() {
+        val parsed = WifiAwareInput.parse(JSONObject("""{"wifi_aware":{"supported":true,"available":true,"missing_permission":false,"active":true,"links":2,"max_links":4,"error":null}}"""))
+        assertEquals(WifiAwareInput(supported = true, available = true, missingPermission = false, active = true, links = 2, maxLinks = 4, error = null), parsed)
+        assertEquals(WifiAwareInput(), WifiAwareInput.parse(null))
+
+        fun withAware(wa: WifiAwareInput, lan: LanInput = LanInput(), wifi: Boolean = false, running: Boolean = true, reply: NetworkReply = reply()) =
+            screen(input(reply, running = running, wifi = wifi).copy(lan = lan, wifiAware = wa)).wifi()
+
+        val lookingNoRouter = withAware(WifiAwareInput(supported = true, available = true, active = true))
+        assertEquals("Looking for Direct Wi-Fi devices nearby", lookingNoRouter.text)
+        assertEquals(Item.Connection.State.LIVE, lookingNoRouter.state)
+        assertNull(lookingNoRouter.button)
+
+        val linkedNoRouter = withAware(WifiAwareInput(supported = true, available = true, active = true, links = 1))
+        assertEquals("1 Direct Wi-Fi device nearby", linkedNoRouter.text)
+        assertEquals(Item.Connection.State.LIVE, linkedNoRouter.state)
+
+        val combined = withAware(
+            WifiAwareInput(supported = true, available = true, active = true, links = 2),
+            lan = LanInput(on = true, links = 1),
+            wifi = true,
+        )
+        assertEquals("1 Pathweft device on this Wi-Fi\n2 Direct Wi-Fi devices nearby", combined.text)
+        assertEquals(Item.Connection.State.LIVE, combined.state)
+
+        val needsPerm = withAware(WifiAwareInput(supported = true, available = true, missingPermission = true))
+        assertEquals("Direct Wi-Fi needs permission for Nearby devices.", needsPerm.text)
+        assertEquals(Item.Connection.State.BAD, needsPerm.state)
+        assertEquals(Offer("Allow", Action.ALLOW_NEARBY_WIFI), needsPerm.button)
+
+        val off = withAware(WifiAwareInput(supported = true, available = true, active = true, links = 1), running = false)
+        assertEquals("Off", off.text)
+        assertEquals(Item.Connection.State.IDLE, off.state)
+        assertNull(off.button)
+
+        val directPersonScreen = screen(input(reply(person(ravi, "direct_wifi", 1 to 1), person(jonas))))
+        assertEquals(listOf("ravi"), directPersonScreen.all<Item.Person>().filter { it.line is Line.Branch }.map { it.name.lowercase() })
+        assertEquals(listOf("bluetooth", "wifi", "person:$ravi", "no-path"), directPersonScreen.items.take(4).map { it.key })
+    }
+
     @Test fun peopleBranchOffBelowTheirConnection() {
         val shown = screen(input(reply(person(ravi, "bluetooth", 1 to 1), person(anna, "lan", 1 to 1), person(meera, "other", 1 to 1), person(jonas))))
         val order = shown.items.map { it.key }

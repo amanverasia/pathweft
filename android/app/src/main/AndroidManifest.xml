@@ -3,6 +3,14 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+    <!-- E-18: hear the announcements of other Pathweft devices on the Wi-Fi. Android grants this without asking. -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <!-- E-79 (D-70): Direct Wi-Fi without a router via Wi-Fi Aware on Android 13+, without Location. -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES"
+        android:usesPermissionFlags="neverForLocation" />
+    <uses-feature android:name="android.hardware.wifi.aware" android:required="false" />
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
@@ -29,21 +37,29 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <activity android:name=".SettingsActivity" android:exported="false"
+        <activity android:name=".SettingsPlaceActivity" android:exported="false" android:theme="@style/PathweftNetworkTheme"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
+        <!-- "Log, fixed routes and raw settings": today's main screen with all its controls, below the place Settings. -->
+        <activity android:name=".SettingsActivity" android:exported="false" android:theme="@style/PathweftNetworkTheme"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
         <activity android:name=".ScannerActivity" android:exported="false"
             android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen" />
-        <activity android:name=".ContactsActivity" android:exported="false"
+        <activity android:name=".ContactsActivity" android:exported="false" android:theme="@style/PathweftNetworkTheme"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
-        <activity android:name=".AppApprovalsActivity" android:exported="false"
+        <activity android:name=".PersonActivity" android:exported="false" android:theme="@style/PathweftNetworkTheme"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
-        <activity android:name=".InboxActivity" android:exported="false"
+        <activity android:name=".AppApprovalsActivity" android:exported="false" android:theme="@style/PathweftNetworkTheme"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
-        <activity android:name=".GroupsActivity" android:exported="false"
+        <activity android:name=".AppsPageActivity" android:exported="false" android:theme="@style/PathweftNetworkTheme"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
-        <activity android:name=".GroupDetailActivity" android:exported="false"
+        <activity android:name=".InboxActivity" android:exported="false" android:theme="@style/PathweftNetworkTheme"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
+        <activity android:name=".GroupsActivity" android:exported="false" android:theme="@style/PathweftNetworkTheme"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
+        <activity android:name=".GroupDetailActivity" android:exported="false" android:theme="@style/PathweftNetworkTheme"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
         <activity android:name=".GroupChatActivity" android:exported="false" android:windowSoftInputMode="adjustResize"
+            android:theme="@style/PathweftNetworkTheme"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
         <provider android:name=".AppAccessProvider" android:authorities="${applicationId}.apps"
             android:exported="true" android:grantUriPermissions="false" />

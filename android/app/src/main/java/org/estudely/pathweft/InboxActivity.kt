@@ -4,144 +4,253 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.app.NotificationManager
 import android.content.Intent
-import android.graphics.Typeface
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
-import android.text.SpannableStringBuilder
-import android.text.Spanned
-import android.text.style.ForegroundColorSpan
-import android.text.style.RelativeSizeSpan
-import android.text.style.StyleSpan
-import android.view.Gravity
-import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.text.format.DateFormat
+import android.view.View
 import android.widget.LinearLayout
-import java.text.DateFormat
-import java.util.Date
+import org.json.JSONObject
+import java.time.ZoneId
+import java.util.Locale
 
-/** The inbox is a view of saved chat, not a log of notifications or the last few live events. */
+/**
+ * The Chats place (D-56): the personal chats and the groups of the built-in chat, newest first, with who each one
+ * reaches now; invitations at the top; "New chat", "New group" and "Join a group". The inbox is a view of saved chat,
+ * not a log of notifications. Who is in reach comes from `network` without `watching` and from `group_reach`, so this
+ * list never makes the node look for anyone. [ChatsModel] decides what is shown.
+ */
 class InboxActivity : Activity() {
-    private lateinit var root: LinearLayout
+    private val handler = Handler(Looper.getMainLooper())
+    private val texts by lazy { ResourceChatsTexts(resources) }
+    private val networkTexts by lazy { ResourceTexts(resources) }
+    private val cards = CardScan(this)
+    private val contactDialogs by lazy { ContactDialogs(this) { cards.scan(ScannerActivity.KIND_CONTACT) } }
+    private lateinit var look: Look
+    private lateinit var nav: NavBar
+    private lateinit var rows: ChatRowList
+    private lateinit var newChat: HeaderButton
+    private var shown: ChatsScreen? = null
+
+    // What the screen was told last. Everything is read again where it lives; nothing here is a second memory.
+    private var snapshot: ChatInbox.Snapshot? = null
+    private var failed = false
     private var names = emptyMap<String, String>()
-    private var generation = 0
+    /** Unblocked contacts, also while the network is off; null until read. */
+    private var contacts: List<String>? = null
+    private var contactsKey: String? = null
+    /** "New chat" was tapped before the names were read: the list opens when they are. */
+    private var choosing = false
+    private var contactsRetryAt = 0L
+    private var people: Map<String, Boolean>? = null
+    private val reach = HashMap<String, GroupReach>()
+    /** When each group may be asked about again; a failed answer waits longer (an older node lacks the request). */
+    private val reachDue = HashMap<String, Long>()
+    private var appsAsking = 0
+    private var notificationsOff = false
     private var revision = -1L
-    private var refreshAt = 0L
-    private var displayed: ChatInbox.Snapshot? = null
-    private val stamp = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
-    private val refresh = Runnable { load(generation) }
+    private var inboxAt = 0L
+    private var networkAt = 0L
+    private var slowAt = 0L
+    private var loadingInbox = false
+    private var askingNetwork = false
+    private var askingReach = false
+    /** Grows whenever the screen comes to the front or leaves it; an answer that belongs to an earlier one is dropped. */
+    private var generation = 0
+
+    private val tick = object : Runnable {
+        override fun run() {
+            refresh()
+            show()
+            handler.postDelayed(this, TICK_MS)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         NodeController.initialize(this)
-        root = GroupsScreen.column(this, R.id.inbox_root)
+        look = Look(this)
+        val list = LinearLayout(this).apply {
+            id = R.id.inbox_root
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 0, 0, look.px(16f))
+        }
+        newChat = HeaderButton(this, look, R.string.chats_new_chat, R.drawable.ic_plus).apply {
+            id = R.id.inbox_new_chat
+            setOnClickListener { chooseContact() }
+        }
+        nav = placeScreen(look, NavBar.Place.CHATS, texts.text(ChatsMsg.TITLE), list, newChat)
+        rows = ChatRowList(list, look, actions)
+        fitHeader()
+        show()
+    }
+
+    /** On a narrow phone with large text the title and the label do not both fit: then the button keeps its plus. */
+    private fun fitHeader() {
+        val title = look.label(25f, look.ink, look.bold).paint.measureText(texts.text(ChatsMsg.TITLE))
+        newChat.iconOnly(false)
+        newChat.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
+        val room = resources.displayMetrics.widthPixels - look.px(20f + 12f + 12f) - title
+        newChat.iconOnly(newChat.measuredWidth > room)
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        fitHeader()
     }
 
     override fun onResume() {
         super.onResume()
-        val seq = ++generation
-        displayed = null
-        root.removeAllViews()
-        root.addView(GroupsScreen.note(this, getString(R.string.inbox_loading)))
-        GroupsScreen.loadPinned(this) { pinned ->
-            runOnUiThread {
-                if (seq != generation) return@runOnUiThread
-                names = pinned?.names.orEmpty()
-                load(seq)
-            }
-        }
+        generation++
+        contactsKey = null
+        inboxAt = 0; networkAt = 0; slowAt = 0
+        reachDue.clear()
+        handler.post(tick)
     }
 
     override fun onPause() {
-        ++generation
-        root.removeCallbacks(refresh)
+        generation++
+        choosing = false
+        loadingInbox = false
+        askingNetwork = false
+        askingReach = false
+        handler.removeCallbacks(tick)
         super.onPause()
     }
 
-    private fun load(seq: Int) {
-        if (!NodeController.running) {
-            show(null)
-            return
-        }
-        // Events invalidate the list promptly. An occasional full read also covers expiry,
-        // membership changes and arrivals that fell out of the bounded native event buffer.
+    // The data.
+
+    private fun refresh() {
+        val now = SystemClock.elapsedRealtime()
+        val seq = generation
+        val running = NodeController.running
+        if (!running) { snapshot = null; failed = false; people = null; reach.clear(); revision = -1 }
         val current = NodeController.chatRevision
-        if (displayed != null && revision == current && SystemClock.elapsedRealtime() < refreshAt) {
-            root.postDelayed(refresh, 1_000)
-            return
-        }
-        NodeController.loadInbox { snapshot ->
-            runOnUiThread {
-                if (generation != seq) return@runOnUiThread
-                revision = current
-                refreshAt = SystemClock.elapsedRealtime() + if (snapshot?.incomplete == false) 15_000 else 3_000
-                if (snapshot == null || snapshot != displayed) show(snapshot)
-                if (snapshot != null && !snapshot.incomplete && revision == NodeController.chatRevision) {
-                    ChatNotifications.clear(this, invitation = false)
+        // Events make the list current at once; an occasional full read also covers expiry, membership changes and
+        // arrivals that fell out of the bounded native event buffer.
+        val every = if (snapshot?.incomplete == false && !failed) INBOX_MS else INBOX_RETRY_MS
+        if (running && !loadingInbox && (current != revision || now - inboxAt >= every)) {
+            loadingInbox = true
+            inboxAt = now
+            NodeController.loadInbox { read ->
+                runOnUiThread {
+                    if (seq != generation) return@runOnUiThread
+                    loadingInbox = false
+                    revision = current
+                    failed = read == null
+                    if (read != null) snapshot = read
+                    if (read != null && !read.incomplete && revision == NodeController.chatRevision) {
+                        ChatNotifications.clear(this, invitation = false)
+                    }
+                    show()
                 }
-                root.postDelayed(refresh, if (snapshot == null) 3_000 else 1_000)
+            }
+        }
+        if (running && !askingNetwork && now - networkAt >= NETWORK_MS) {
+            askingNetwork = true
+            networkAt = now
+            // Never with "watching": opening the list must not make the node look for anyone (D-56, D-57).
+            NodeController.askAll("network", JSONObject(), "people") { reply ->
+                val found = if (reply.optBoolean("ok")) ChatsModel.people(reply.optJSONObject("result")) else null
+                runOnUiThread {
+                    if (seq != generation) return@runOnUiThread
+                    askingNetwork = false
+                    // A busy worker keeps what was known a moment ago rather than taking every dot away.
+                    if (found != null) people = found
+                    show()
+                }
+            }
+        }
+        if (running && !askingReach) askReach(seq, now)
+        if (now - slowAt >= SLOW_MS) {
+            slowAt = now
+            appsAsking = try { AppAccessRegistry.summarize(AppAccess.list(this)).pending } catch (_: Exception) { 0 }
+            notificationsOff = !getSystemService(NotificationManager::class.java).areNotificationsEnabled()
+        }
+        val key = NodeController.settings() + ContactNames.read(this) + running
+        if (key != contactsKey && now >= contactsRetryAt) { contactsKey = key; loadContacts(seq) }
+    }
+
+    /** One group at a time, so that this list never fills the worker's queue that sending also needs. */
+    private fun askReach(seq: Int, now: Long) {
+        // A group the person left has nobody to count (the node answers "not a member of this group").
+        val groups = snapshot?.rows?.filter { it.key.group && it.member }?.map { it.key.id }.orEmpty()
+        reach.keys.retainAll(groups.toSet())
+        val next = groups.firstOrNull { (reachDue[it] ?: 0L) <= now } ?: return
+        askingReach = true
+        reachDue[next] = now + REACH_MS
+        NodeController.ask("group_reach", JSONObject().put("group", next)) { reply ->
+            val answer = GroupReach.answer(reply)
+            runOnUiThread {
+                if (seq != generation) return@runOnUiThread
+                askingReach = false
+                when (answer) {
+                    is ChatsReachAnswer.Known -> reach[next] = answer.reach
+                    // Left, removed or forgotten: no dots, and no need to ask often.
+                    ChatsReachAnswer.Gone -> { reach.remove(next); reachDue[next] = SystemClock.elapsedRealtime() + REACH_GONE_MS }
+                    // Busy or starting: the dots of a moment ago stay, and the group is asked again at the usual time.
+                    ChatsReachAnswer.Unknown -> Unit
+                }
+                show()
             }
         }
     }
 
-    private fun show(snapshot: ChatInbox.Snapshot?) {
-        displayed = snapshot
-        root.removeAllViews()
-        root.addView(GroupsScreen.heading(this, R.string.inbox_title, size = 26f, top = 0))
-        if (!NodeController.running) {
-            root.addView(GroupsScreen.note(this, getString(R.string.inbox_stopped), R.id.inbox_status))
-            mainButton()
-            return
-        }
-        if (snapshot == null || snapshot.incomplete) {
-            root.addView(GroupsScreen.note(this, getString(R.string.inbox_partial), R.id.inbox_status))
-            if (snapshot == null) return
-        } else {
-            val note = when {
-                snapshot.rows.isEmpty() -> getString(R.string.inbox_empty)
-                snapshot.unread == 0 -> getString(R.string.inbox_all_read)
-                else -> getString(R.string.inbox_unread, snapshot.unread)
+    private fun loadContacts(seq: Int) {
+        fun failed() = runOnUiThread { if (seq == generation) { contactsKey = null; contactsRetryAt = SystemClock.elapsedRealtime() + SLOW_MS } }
+        try {
+            GroupsScreen.loadPinned(this) { pinned ->
+                if (pinned == null) return@loadPinned failed()
+                try {
+                    NodeController.submit("contact_blocks") { blocks ->
+                        if (!blocks.optBoolean("ok")) return@submit failed()
+                        val blocked = ContactBlocks.parseBlockedIds(blocks)
+                        runOnUiThread {
+                            if (seq != generation) return@runOnUiThread
+                            names = pinned.names
+                            contacts = pinned.ids.filter { it !in blocked }
+                            show()
+                            if (choosing) { choosing = false; chooseContact() }
+                        }
+                    }
+                } catch (_: java.util.concurrent.RejectedExecutionException) { failed() }
             }
-            root.addView(GroupsScreen.note(this, note, R.id.inbox_status))
-        }
-        val actions = LinearLayout(this)
-        actions.addView(GroupsScreen.button(this, getString(R.string.inbox_new_chat), R.id.inbox_new_chat) {
-            chooseContact(snapshot.contacts)
-        }.apply { isEnabled = snapshot.contacts.isNotEmpty() }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        actions.addView(GroupsScreen.button(this, getString(R.string.groups_title), R.id.inbox_groups) {
-            openGroups()
-        }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        root.addView(actions)
-        if (snapshot.invitations > 0) {
-            val label = resources.getQuantityString(R.plurals.inbox_review_count, snapshot.invitations, snapshot.invitations)
-            root.addView(GroupsScreen.button(this, label, R.id.inbox_invites) { openGroups() })
-        }
-        if (snapshot.contacts.isEmpty() && !snapshot.incomplete) {
-            root.addView(GroupsScreen.note(this, getString(R.string.inbox_no_contacts)))
-            mainButton()
-        }
-        for (row in snapshot.rows) addRow(row)
-        if (!getSystemService(NotificationManager::class.java).areNotificationsEnabled()) {
-            root.addView(GroupsScreen.button(this, getString(R.string.inbox_alerts_off)) {
-                startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
-            })
-        }
+        } catch (_: java.util.concurrent.RejectedExecutionException) { failed() }
     }
 
-    private fun mainButton() {
-        root.addView(GroupsScreen.button(this, getString(R.string.inbox_main)) {
-            startActivity(Intent(this, MainActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
-            finish()
-        })
+    private fun show() {
+        val screen = ChatsModel.build(ChatsInput(
+            running = NodeController.running,
+            snapshot = snapshot,
+            failed = failed,
+            names = names,
+            people = people,
+            reach = reach.toMap(),
+            contacts = contacts,
+            notificationsOff = notificationsOff,
+            notMember = getString(R.string.group_actions_chats_not_member),
+            nowMs = System.currentTimeMillis(),
+            times = NetworkTimes(ZoneId.systemDefault(), Locale.getDefault(), DateFormat.is24HourFormat(this)),
+        ), texts)
+        nav.showCounts(screen.unread, appsAsking, networkTexts)
+        if (screen == shown) return
+        shown = screen
+        rows.show(screen.items)
     }
 
-    private fun openGroups() = startActivity(Intent(this, GroupsActivity::class.java))
+    // What the owner does.
 
-    private fun chooseContact(contacts: List<String>) {
-        val choices = contacts.sortedBy { GroupChat.contact(it, names).lowercase() }
-        AlertDialog.Builder(this).setTitle(R.string.inbox_new_chat)
+    private fun chooseContact() {
+        // Without the names the list would show bare IDs: wait for them, they come within a moment.
+        if (contacts == null) { choosing = true; return }
+        val choices = (shown?.contacts ?: contacts.orEmpty()).distinct()
+            .sortedWith(compareBy({ GroupChat.contact(it, names).lowercase() }, { it }))
+        if (choices.isEmpty()) return contactDialogs.showAdd()
+        AlertDialog.Builder(this).setTitle(texts.text(ChatsMsg.WRITE_TO))
             .setItems(choices.map { GroupChat.contact(it, names) }.toTypedArray()) { _, index ->
-                open(ChatKey(choices[index], false), null)
+                open(ChatKey(choices[index], false), GroupChat.contact(choices[index], names))
             }.setNegativeButton(android.R.string.cancel, null).show()
     }
 
@@ -150,31 +259,47 @@ class InboxActivity : Activity() {
         startActivity(Intent(this, GroupChatActivity::class.java).putExtra(extra, key.id).putExtra("name", name))
     }
 
-    private fun addRow(row: ChatInbox.Row) {
-        val key = row.key
-        val label = if (key.group) row.name else names[key.id]?.let { FeedText.clean(it, GroupsUse.NAME_CAP) }
-        val kind = getString(if (key.group) R.string.inbox_group else R.string.inbox_personal, SavedMessages.shortId(key.id))
-        val title = label?.takeIf { it.isNotBlank() } ?: kind
-        val line = SpannableStringBuilder(title)
-        val flags = Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-        line.setSpan(RelativeSizeSpan(1.15f), 0, line.length, flags)
-        if (row.unread > 0) {
-            line.append("   ·   ").append(getString(R.string.inbox_unread, row.unread))
-            line.setSpan(StyleSpan(Typeface.BOLD), 0, line.length, flags)
-            line.setSpan(ForegroundColorSpan(0xff006759.toInt()), 0, line.length, flags)
+    private val actions = object : ChatsActions {
+        override fun open(chat: ChatKey, name: String) = this@InboxActivity.open(chat, name)
+
+        override fun run(action: ChatAction) {
+            when (action) {
+                ChatAction.REVIEW_INVITATIONS -> startActivity(Intent(this@InboxActivity, GroupsActivity::class.java)
+                    .putExtra(GroupsActivity.EXTRA_REVIEW, true))
+                ChatAction.OPEN_NETWORK -> Places.open(this@InboxActivity, NavBar.Place.NETWORK)
+                ChatAction.ADD_PERSON -> contactDialogs.showAdd()
+                ChatAction.NOTIFICATION_SETTINGS -> startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
+            }
         }
-        val meta = listOfNotNull(kind.takeUnless { title == kind },
-            stamp.format(Date(row.timeMs)).takeIf { row.timeMs > 0 }).joinToString("   ·   ")
-        if (meta.isNotEmpty()) {
-            line.append("\n")
-            val start = line.length
-            line.append(meta)
-            line.setSpan(RelativeSizeSpan(0.86f), start, line.length, flags)
+
+        override fun newGroup() = GroupCreate.ask(this@InboxActivity) { group ->
+            inboxAt = 0
+            startActivity(Intent(this@InboxActivity, GroupDetailActivity::class.java).putExtra(GroupDetailActivity.EXTRA_GROUP, group))
         }
-        line.append("\n").append(row.preview)
-        root.addView(GroupsScreen.button(this, line, R.id.inbox_row) { open(key, row.name) }.apply {
-            gravity = Gravity.START or Gravity.CENTER_VERTICAL
-            textSize = 15f
-        })
+
+        override fun joinGroup() = startActivity(Intent(this@InboxActivity, GroupsActivity::class.java))
+    }
+
+    @Deprecated("Plain Activity result API; this app has no AndroidX dependency.")
+    override fun onActivityResult(code: Int, resultCode: Int, data: Intent?) {
+        @Suppress("DEPRECATION") super.onActivityResult(code, resultCode, data)
+        cards.onActivityResult(code, resultCode, data) { _, card -> contactDialogs.check(card) }
+    }
+
+    override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
+        super.onRequestPermissionsResult(code, permissions, results)
+        cards.onPermissionResult(code, results)
+    }
+
+    private companion object {
+        const val TICK_MS = 1_000L
+        const val INBOX_MS = 15_000L
+        const val INBOX_RETRY_MS = 3_000L
+        /** Who has a path changes slowly; the list is not the place to follow it by the second. */
+        const val NETWORK_MS = 4_000L
+        const val REACH_MS = 10_000L
+        const val REACH_GONE_MS = 60_000L
+        const val SLOW_MS = 2_000L
     }
 }

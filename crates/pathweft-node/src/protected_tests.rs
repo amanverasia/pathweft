@@ -1865,3 +1865,135 @@ async fn s1_running_out_of_file_descriptors_does_not_stop_the_node() {
         .await
         .expect("B's main loop is still running and stops cleanly");
 }
+
+#[tokio::test]
+async fn direct_wifi_adapter_attaches_delivers_deduplicates_and_coexists_with_ble() {
+    let [mut x, mut y] = ["X_dw", "Y_dw"].map(TestPeer::new);
+    let [sock_x, sock_y] = [&x, &y].map(|peer| peer.dir.path("adapter.sock"));
+    let (key_x, key_y) = (x.key, y.key);
+    for (peer, contact, socket) in [(&mut x, key_y, &sock_x), (&mut y, key_x, &sock_y)] {
+        peer.start(|cfg| {
+            cfg.discovery = true;
+            cfg.adapter_socket = Some(socket.clone());
+            cfg.contacts = vec![contact];
+        })
+        .await;
+    }
+    let attach = |dials, kind: DiscoveryLinkKind, slot: String| AdapterAttach {
+        adapter: 1,
+        role: if dials {
+            AdapterRole::Initiator
+        } else {
+            AdapterRole::Responder
+        },
+        kind,
+        slot,
+        expected_peer: None,
+    };
+    let links = |peer: &TestPeer| peer.node().status()["adapter_links"].as_u64().unwrap();
+
+    // 1. Two DirectWifi links to the same neighbour deduplicate to one and report also_on.
+    let (_, dw_a) = spawn_tapped_raw_pipe(
+        sock_x.clone(),
+        attach(true, DiscoveryLinkKind::DirectWifi, "aware:1".into()),
+        sock_y.clone(),
+        attach(false, DiscoveryLinkKind::DirectWifi, "aware:1".into()),
+    )
+    .await;
+    wait_for("first direct_wifi link", || {
+        links(&x) == 1 && links(&y) == 1
+    })
+    .await;
+    let (_, dw_b) = spawn_tapped_raw_pipe(
+        sock_x.clone(),
+        attach(false, DiscoveryLinkKind::DirectWifi, "aware:2".into()),
+        sock_y.clone(),
+        attach(true, DiscoveryLinkKind::DirectWifi, "aware:2".into()),
+    )
+    .await;
+    wait_for("both direct_wifi links", || {
+        links(&x) == 2 && links(&y) == 2
+    })
+    .await;
+    wait_for("duplicate direct_wifi closed", || {
+        links(&x) == 1 && links(&y) == 1
+    })
+    .await;
+    let closed_idx = usize::from(!dw_a.is_finished());
+    let (gone_slot, kept_slot) = if closed_idx == 0 {
+        ("aware:1", "aware:2")
+    } else {
+        ("aware:2", "aware:1")
+    };
+    assert_eq!(
+        also_on(&sock_x, gone_slot).await.as_deref(),
+        Some(kept_slot)
+    );
+    assert_eq!(
+        also_on(&sock_y, gone_slot).await.as_deref(),
+        Some(kept_slot)
+    );
+    assert_eq!(also_on(&sock_x, kept_slot).await, None);
+    let (closed_dw, kept_dw) = if closed_idx == 0 {
+        (dw_a, dw_b)
+    } else {
+        (dw_b, dw_a)
+    };
+    drop(closed_dw);
+
+    // 2. Attach a BLE link alongside the surviving DirectWifi link: both stay open (cross-kind
+    //    links never deduplicate), and DirectWifi (cost 2) is preferred in network view.
+    let (_, ble_pipe) = spawn_tapped_raw_pipe(
+        sock_x.clone(),
+        attach(true, DiscoveryLinkKind::Ble, "127.0.0.1:47301".into()),
+        sock_y.clone(),
+        attach(false, DiscoveryLinkKind::Ble, "127.0.0.1:47302".into()),
+    )
+    .await;
+    wait_for("ble alongside direct_wifi", || {
+        links(&x) == 2 && links(&y) == 2
+    })
+    .await;
+    sleep(Duration::from_millis(1_500)).await;
+    assert_eq!(links(&x), 2);
+    assert_eq!(links(&y), 2);
+    assert_eq!(also_on(&sock_x, kept_slot).await, None);
+    assert_eq!(also_on(&sock_x, "127.0.0.1:47301").await, None);
+
+    // 3. Deliver a text end-to-end and verify network view reports "direct_wifi".
+    let sent = x
+        .node()
+        .request(Request::Send {
+            to: y.id,
+            message: "over wifi aware".into(),
+            timeout_ms: 4_000,
+            channel: None,
+        })
+        .await;
+    assert!(sent.ok, "{:?}", sent.error);
+    assert!(texts(&y).await.contains(&"over wifi aware".to_string()));
+    let net_view = x
+        .node()
+        .request(Request::Network {
+            contact: Some(y.id),
+            watching: false,
+            start: 0,
+        })
+        .await
+        .result
+        .unwrap();
+    let row = net_view["people"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == json!(y.id))
+        .unwrap()
+        .clone();
+    assert_eq!(row["path"]["over"], "direct_wifi");
+
+    ble_pipe.abort();
+    kept_dw.abort();
+    wait_for("adapters closed", || links(&x) == 0 && links(&y) == 0).await;
+    x.stop().await;
+    y.stop().await;
+}

@@ -555,7 +555,8 @@ async fn group_message_from_a_non_member_needs_a_witness_and_gets_no_receipt() {
     let (mut a, mut b) = (Peer::new("a"), Peer::new("b"));
     start(&mut a, &[&b]).await;
     start(&mut b, &[&a]).await;
-    let group = group_of(&a, &[&b]).await;
+    // Mute both before the group exists: once their readiness probes are answered, B's outbox
+    // would send its copy live, and A could keep it as a member's message before the removal.
     a.node()
         .state
         .groupmsg
@@ -566,6 +567,7 @@ async fn group_message_from_a_non_member_needs_a_witness_and_gets_no_receipt() {
         .groupmsg
         .mute
         .store(true, std::sync::atomic::Ordering::Relaxed);
+    let group = group_of(&a, &[&b]).await;
     send(&b, group, "written before the removal").await;
     let items = b
         .node()
@@ -616,7 +618,8 @@ async fn group_message_frame_gate_applies_before_membership_is_resolved() {
     let (mut a, mut b) = (Peer::new("a"), Peer::new("b"));
     start(&mut a, &[&b]).await;
     start(&mut b, &[&a]).await;
-    let group = group_of(&a, &[&b]).await;
+    // Mute both before the group exists: once their readiness probes are answered, B's outbox
+    // would send its copy live, and A could keep it as a member's message before the removal.
     b.node()
         .state
         .groupmsg
@@ -627,6 +630,7 @@ async fn group_message_frame_gate_applies_before_membership_is_resolved() {
         .groupmsg
         .mute
         .store(true, std::sync::atomic::Ordering::Relaxed);
+    let group = group_of(&a, &[&b]).await;
     send(&b, group, "once").await;
     let items = b
         .node()

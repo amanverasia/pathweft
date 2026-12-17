@@ -81,7 +81,9 @@ class PathweftService : Service() {
             // agreement to the current terms nothing runs; the wish stays, and agreeing starts it again (Terms.kt).
             !Terms.agreed(this) -> stopSelf()
             refused || (restoring && !NodeController.networkWanted(this)) -> {
-                if (refused) notifyOff(this)
+                // Not for a start by itself that is no longer wanted (the owner stopped it meanwhile): the notice's tap
+                // would open an app that starts nothing.
+                if (refused && (!restoring || NodeController.networkWanted(this))) notifyOff(this)
                 stopSelf()
             }
             else -> {

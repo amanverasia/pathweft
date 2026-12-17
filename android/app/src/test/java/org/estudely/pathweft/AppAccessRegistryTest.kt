@@ -636,4 +636,31 @@ class AppAccessRegistryTest {
             AppAccessRegistry.sortForDisplay(grants).map { it.caller.packageName },
         )
     }
+
+    /** E-66: a deleted contact leaves every grant at once, the groups switch and the other contacts stay. */
+    @Test fun aDeletedContactLeavesEveryGrant() {
+        val store = MemoryStore()
+        val registry = AppAccessRegistry()
+        val chat = caller()
+        val notes = caller("org.example.notes")
+        val pending = caller("org.example.pending")
+        registry.request(store, chat)
+        registry.approve(store, chat, listOf(contactId('a'), contactId('b'))) { chat }
+        registry.setGroups(store, chat, true)
+        registry.request(store, notes)
+        registry.approve(store, notes, listOf(contactId('b'))) { notes }
+        registry.request(store, pending)
+        val before = store.data.toMap()
+        assertEquals("nothing names it: nothing is saved", 0, registry.removeContact(store, contactId('c')))
+        assertEquals(before, store.data.toMap())
+        assertEquals(2, registry.removeContact(store, contactId('b')))
+        assertEquals(AppGrant(chat, listOf(contactId('a')), true), registry.grant(store, chat))
+        assertEquals(AppGrant(notes, emptyList()), registry.grant(store, notes))
+        assertEquals("a request still waits for the owner", AppGrant(pending, null), registry.grant(store, pending))
+        val visible = AppAccessProtocol.contactsResponse(registry.grant(store, notes)).getJSONObject("result").getJSONArray("contacts")
+        assertEquals(0, visible.length())
+        // A failed save is reported, as every other change of the registry.
+        store.failWrites = true
+        assertThrows(IllegalStateException::class.java) { registry.removeContact(store, contactId('a')) }
+    }
 }

@@ -2,10 +2,10 @@
 //! proof of the endpoints on this Protected Link.
 use super::*;
 use crate::groups::admission::ClosedInvitation;
-use crate::groups::{MAX_INVITATIONS, MAX_WAIT_MS, Operation};
+use crate::groups::{MAX_GROUP_INVITATIONS, MAX_INVITATIONS, MAX_WAIT_MS, Operation};
 use crate::sessions;
 use pathweft_core::MAX_GROUP_EVENTS;
-use pathweft_core::group::{Event, EventId, MAX_EVENT_WIRE, MAX_EVENTS};
+use pathweft_core::group::{Event, EventId, MAX_EVENT_WIRE, MAX_EVENTS, MAX_MEMBERS};
 use pathweft_core::group_invite::{
     Invitation, InvitationBinding, InvitationKind as Kind, InvitationPage, InvitationReference,
 };
@@ -194,7 +194,9 @@ fn pace(rates: &Mutex<BTreeMap<NodeId, PageRate>>, peer: NodeId) -> Result<()> {
 }
 
 pub(super) struct Invitations {
-    stages: Mutex<BTreeMap<NodeId, Stage>>,
+    /// Open invitations by group and offer (E-74): one inbound per group, or up to
+    /// `MAX_GROUP_INVITATIONS` outbound ones, each to another person.
+    stages: Mutex<BTreeMap<(NodeId, Uuid), Stage>>,
     closed: Mutex<BTreeMap<(NodeId, Uuid), Stage>>,
     unreadable: AtomicUsize,
     /// Unsolicited offers refused by the D-38 cutoff since this node started. A count only:
@@ -345,24 +347,69 @@ impl Invitations {
     }
 
     fn matching(&self, group: NodeId, offer: Uuid) -> Option<Stage> {
-        self.get(group)
-            .filter(|stage| stage.offer() == offer)
+        self.stages
+            .lock()
+            .unwrap()
+            .get(&(group, offer))
+            .cloned()
             .or_else(|| self.closed.lock().unwrap().get(&(group, offer)).cloned())
     }
 
-    fn get(&self, group: NodeId) -> Option<Stage> {
-        self.stages.lock().unwrap().get(&group).cloned()
+    /// The open invitations of `group`, in offer order.
+    fn in_group(&self, group: NodeId) -> Vec<Stage> {
+        self.stages
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|stage| stage.group() == group)
+            .cloned()
+            .collect()
     }
 
-    /// The invitations this group has had on this node, for `group show`: the open one and the
+    /// Tests: the first open invitation of `group`, for groups that have one.
+    #[cfg(test)]
+    fn get(&self, group: NodeId) -> Option<Stage> {
+        self.in_group(group).into_iter().next()
+    }
+
+    /// May this node offer `group`, which has `members` members, to `peer`? Not while an
+    /// invitation to this node for the group is open, not while one it sent to the same person
+    /// for the group is, not when the group has its share of open ones, and not when its members
+    /// and open ones would fill it if all were accepted (E-74). These say nothing about other
+    /// groups, so an app is told them as they are; the store still checks the share, and the
+    /// node's eight, when it reserves the place.
+    fn may_offer(&self, group: NodeId, peer: PublicKey, members: usize) -> Result<()> {
+        let open = self.in_group(group);
+        ensure!(
+            open.iter().all(|stage| stage.outbound),
+            "group already has an outstanding invitation"
+        );
+        ensure!(
+            !open.iter().any(|stage| stage.peer == peer),
+            "this person already has an outstanding invitation to the group"
+        );
+        ensure!(
+            open.len() < MAX_GROUP_INVITATIONS,
+            "group already has {MAX_GROUP_INVITATIONS} open invitations; invite the next person \
+             once one of them is accepted, declined or expired"
+        );
+        ensure!(
+            members + open.len() < MAX_MEMBERS,
+            "the group's members and open invitations already fill its {MAX_MEMBERS} places; \
+             invite the next person once an invitation is declined or expires"
+        );
+        Ok(())
+    }
+
+    /// The invitations this group has had on this node, for `group show`: the open ones and the
     /// closed ones still kept (at most eight). Each row names the offer, whether this node sent
     /// it, its phase and its signed expiry. No proof, preview or card is included.
     pub(super) fn phases(&self, group: NodeId) -> Vec<Value> {
         let stages = self.stages.lock().unwrap();
         let closed = self.closed.lock().unwrap();
         stages
-            .get(&group)
-            .into_iter()
+            .values()
+            .filter(|stage| stage.group() == group)
             .chain(closed.values().filter(|stage| stage.group() == group))
             .map(|stage| {
                 json!({"offer":stage.offer(),"outbound":stage.outbound,
@@ -380,6 +427,9 @@ impl Invitations {
             "unreadable":self.unreadable.load(Ordering::Relaxed),
             "refused":self.refused.load(Ordering::Relaxed),
             "limit":MAX_INVITATIONS,
+            "group_limit":MAX_GROUP_INVITATIONS,
+            // A group's members and its open offers stay within this (E-74 review M1).
+            "member_limit":MAX_MEMBERS,
         })
     }
 }
@@ -422,16 +472,47 @@ impl State {
         self.ensure_not_personal("keep group invitations")
     }
 
+    /// The current members of `group` in the checked log the node remembers (0 when unknown:
+    /// staging then refuses a group it does not hold).
+    fn group_member_count(&self, group: NodeId) -> usize {
+        self.groups
+            .group_members(group)
+            .map_or(0, |members| members.len())
+    }
+
+    /// The file of a group's first open invitation, as on older nodes.
     fn stage_path(&self, group: NodeId) -> Result<PathBuf> {
         storage::state_path(&self.control_socket, &format!(".group-invite-{group}.json"))
     }
 
+    /// The file of a further open invitation of a group (E-74).
+    fn further_stage_path(&self, group: NodeId, offer: Uuid) -> Result<PathBuf> {
+        storage::state_path(
+            &self.control_socket,
+            &format!(".group-offer-{group}-{offer}.json"),
+        )
+    }
+
+    /// Where the open invitation `offer` of `group` is kept: the store says which of the two.
+    fn open_stage_path(&self, group: NodeId, offer: Uuid) -> Result<PathBuf> {
+        if self.groups.admission.is_further_invitation(group, offer) {
+            self.further_stage_path(group, offer)
+        } else {
+            self.stage_path(group)
+        }
+    }
+
     fn save_stage(&self, stage: Stage) -> Result<()> {
-        self.write_stage(&self.stage_path(stage.group())?, &stage)?;
-        let ready = !stage.outbound && stage.phase == Phase::Ready;
         let offer = stage.offer();
         let group = stage.group();
-        let old = self.invitations.stages.lock().unwrap().insert(group, stage);
+        self.write_stage(&self.open_stage_path(group, offer)?, &stage)?;
+        let ready = !stage.outbound && stage.phase == Phase::Ready;
+        let old = self
+            .invitations
+            .stages
+            .lock()
+            .unwrap()
+            .insert((group, offer), stage);
         if ready && !old.is_some_and(|s| s.offer() == offer && s.phase == Phase::Ready) {
             self.emit(
                 "group_invitation_ready",
@@ -472,6 +553,8 @@ impl State {
         stage.signed_add = None;
         let marker = stage.marker();
         let was_closed = self.is_closed(marker.group, marker.offer);
+        // Asked before the store forgets which of the two files the open invitation has.
+        let open_path = self.open_stage_path(marker.group, marker.offer)?;
         if !was_closed {
             // A crash before the reservation is released must not revive saved consent.
             self.save_stage(stage.clone())?;
@@ -496,12 +579,8 @@ impl State {
                 .stages
                 .lock()
                 .unwrap()
-                .remove(&marker.group);
-            storage::remove_private_state(
-                &self.stage_path(marker.group)?,
-                self.identity.id(),
-                STAGE_BYTES,
-            )?;
+                .remove(&(marker.group, marker.offer));
+            storage::remove_private_state(&open_path, self.identity.id(), STAGE_BYTES)?;
         }
         if let Some(evicted) = evicted {
             storage::remove_private_state(
@@ -543,17 +622,29 @@ impl State {
                     .any(|pending| pending.unsolicited && pending.peer == stage.peer),
             "contact already has an unsolicited pending invitation"
         );
+        let offer = stage.offer();
         self.groups
             .admission
-            .reserve_invitation(group, stage.outbound, now)?;
+            .reserve_invitation(group, offer, stage.outbound, now)?;
         if let Err(error) = self.save_stage(stage) {
-            self.groups.admission.release_invitation(group)?;
+            self.groups.admission.release_invitation(group, offer)?;
             return Err(error);
         }
         Ok(())
     }
 
+    /// The owner blocked `peer`: one from them closes as declined; one to them closes as expired,
+    /// because no exchange with a blocked peer can complete it and it would hold one of its
+    /// group's places and one of the node's eight for up to its lifetime (E-74). Neither tells them.
     pub(super) async fn close_blocked_invitations(&self, peer: NodeId) -> Result<()> {
+        self.close_invitations_with(peer).await.map(|_| ())
+    }
+
+    /// The owner deleted `peer` as a contact (E-66): an invitation to them can never be sent any more
+    /// and one from them can never finish, and each would hold an invitation place for up to its
+    /// lifetime. One to them closes as expired, one from them as declined, without a word
+    /// to them, as a block closes it. Returns how many closed.
+    pub(super) async fn close_invitations_with(&self, peer: NodeId) -> Result<usize> {
         let _operation = self.invitations.operations.lock().await;
         let stages = self
             .invitations
@@ -561,15 +652,38 @@ impl State {
             .lock()
             .unwrap()
             .values()
-            .filter(|stage| !stage.outbound && stage.peer.node_id() == peer)
+            .filter(|stage| stage.peer.node_id() == peer)
             .cloned()
             .collect::<Vec<_>>();
-        for mut stage in stages {
-            stage.clear_proof(Phase::Declined);
+        let now = self.invite_now().unwrap_or_default();
+        for mut stage in stages.iter().cloned() {
+            let phase = if stage.outbound {
+                Phase::Expired
+            } else {
+                Phase::Declined
+            };
+            stage.clear_proof(phase);
             stage.decision = None;
-            self.close_stage(stage, self.invite_now().unwrap_or_default())?;
+            self.close_stage(stage, now)?;
         }
-        Ok(())
+        Ok(stages.len())
+    }
+
+    /// Close the open invitations this node sent for `group`, if there are any, as expired: they
+    /// cannot be completed without the group, and their reservations would refuse forgetting the
+    /// group until they expire (E-66, E-74). The caller holds `invitations.operations`. Returns
+    /// how many closed.
+    pub(super) fn close_own_invitations_locked(&self, group: NodeId) -> Result<usize> {
+        let stages = self.invitations.in_group(group);
+        let now = self.invite_now().unwrap_or_default();
+        let mut closed = 0;
+        for mut stage in stages.into_iter().filter(|stage| stage.outbound) {
+            stage.clear_proof(Phase::Expired);
+            stage.decision = None;
+            self.close_stage(stage, now)?;
+            closed += 1;
+        }
+        Ok(closed)
     }
 
     pub(super) fn open_invitations(&self) -> Result<()> {
@@ -600,15 +714,27 @@ impl State {
                 }
             }
         }
+        // A group's first open invitation has the old file; each further one (E-74) its own.
+        let mut open = Vec::new();
         for group in self.groups.admission.invitation_groups() {
-            let path = self.stage_path(group)?;
+            open.push((group, None, self.stage_path(group)?));
+        }
+        for further in self.groups.admission.further_invitations() {
+            let path = self.further_stage_path(further.group, further.offer)?;
+            open.push((further.group, Some(further.offer), path));
+        }
+        for (group, further, path) in open {
             let mut stage = match self.read_stage(&path, group) {
-                Ok(Some(stage)) => stage,
+                Ok(Some(stage)) if further.is_none_or(|offer| stage.offer() == offer) => stage,
                 Ok(None) => {
-                    self.groups.admission.release_invitation(group)?;
+                    // The reservation was saved, its stage never was: the place is free again.
+                    match further {
+                        Some(offer) => self.groups.admission.release_invitation(group, offer)?,
+                        None => self.groups.admission.release_first_invitation(group)?,
+                    }
                     continue;
                 }
-                Err(_) => {
+                _ => {
                     self.invitations.unreadable.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
@@ -623,7 +749,11 @@ impl State {
             } else if !stage.open() {
                 self.close_stage(stage, wall)?;
             } else {
-                self.invitations.stages.lock().unwrap().insert(group, stage);
+                self.invitations
+                    .stages
+                    .lock()
+                    .unwrap()
+                    .insert((group, stage.offer()), stage);
             }
         }
         self.reconcile_stage_files()
@@ -635,11 +765,36 @@ impl State {
             .file_name()
             .and_then(|name| name.to_str())
             .context("invalid invitation path")?;
+        let further_base = storage::state_path(&self.control_socket, ".group-offer-")?;
+        let further_prefix = further_base
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("invalid invitation path")?;
         let pending = self.groups.admission.invitation_groups();
+        let further = self.groups.admission.further_invitations();
         let closed = self.groups.admission.closed_invitations();
         for entry in fs::read_dir(base.parent().context("missing invitation folder")?)? {
             let entry = entry?;
             let name = entry.file_name();
+            // A further open invitation's file (E-74) is kept while the store lists it.
+            if let Some((group, offer)) = name
+                .to_str()
+                .and_then(|name| name.strip_prefix(further_prefix))
+                .and_then(|name| name.strip_suffix(".json"))
+                .and_then(|id| id.split_once('-'))
+            {
+                let (Ok(group), Ok(offer)) = (group.parse::<NodeId>(), offer.parse::<Uuid>())
+                else {
+                    continue;
+                };
+                let listed = further
+                    .iter()
+                    .any(|open| open.group == group && open.offer == offer);
+                if !listed && matches!(self.read_stage(&entry.path(), group), Ok(Some(_))) {
+                    storage::remove_private_state(&entry.path(), self.identity.id(), STAGE_BYTES)?;
+                }
+                continue;
+            }
             let Some(id) = name
                 .to_str()
                 .and_then(|name| name.strip_prefix(prefix))
@@ -782,10 +937,8 @@ impl State {
             "recipient is unavailable"
         );
         self.reap_stages(now)?;
-        ensure!(
-            self.invitations.get(group).is_none(),
-            "group already has an outstanding invitation"
-        );
+        self.invitations
+            .may_offer(group, peer, self.group_member_count(group))?;
         let stage = self
             .prepare_outgoing_stage(group, peer, label, via, lifetime, now)
             .await?;
@@ -915,11 +1068,10 @@ impl State {
                     self.require_live(stage.reference.expires_ms, now)?;
                     const UNSAVED: &str = "could not save group invitation";
                     self.reap_stages(now).context(UNSAVED)?;
-                    // The app's own group: this names nobody and says nothing about other groups.
-                    ensure!(
-                        self.invitations.get(group).is_none(),
-                        "group already has an outstanding invitation"
-                    );
+                    // The app's own group and the contact it chose: this says nothing about
+                    // other groups or other people.
+                    self.invitations
+                        .may_offer(group, peer, self.group_member_count(group))?;
                     self.reserve_unblocked_stage(stage, now).context(UNSAVED)
                 })
             })
@@ -1460,11 +1612,12 @@ impl State {
                 !self.is_closed(request.group, request.offer),
                 "invitation is closed"
             );
-            if let Some(stage) = self.invitations.get(request.group) {
+            let open = self.invitations.in_group(request.group);
+            if !open.is_empty() {
                 ensure!(
-                    stage.peer == peer
+                    open.iter().any(|stage| stage.peer == peer
                         && stage.offer() == request.offer
-                        && stage.signed_offer.as_ref() == Some(&request),
+                        && stage.signed_offer.as_ref() == Some(&request)),
                     "group already has an outstanding invitation"
                 );
                 return Ok(Vec::new());
@@ -1578,7 +1731,7 @@ impl State {
                 let confirmation = self.sign_invite(&stage, Kind::Published, &confirmation_body)?;
                 if stage.phase != Phase::Published {
                     stage.clear_proof(Phase::Published);
-                    // Release the one pending place for the next member. A duplicate Accept
+                    // Release this offer's pending place for the next member. A duplicate Accept
                     // or a later Decline still finds this exact offer in the closed history.
                     self.close_stage(stage, now)?;
                 }
@@ -1886,6 +2039,9 @@ impl State {
         }
     }
 }
+
+#[cfg(test)]
+mod several_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2496,7 +2652,7 @@ mod tests {
             .state
             .groups
             .admission
-            .reserve_invitation(group, false, 0)
+            .reserve_invitation(group, Uuid::new_v4(), false, 0)
             .unwrap();
         assert_eq!(
             peer.node().state.groups.admission.invitation_groups(),
@@ -2784,12 +2940,18 @@ mod tests {
         assert_eq!(recipient.node().status()["group_invitations"]["refused"], 2);
         let edge = candidate(cutoff + 1);
         let edge_group = edge.group();
+        let edge_offer = edge.offer();
         state.reserve_stage(edge, now).unwrap();
-        state.invitations.stages.lock().unwrap().remove(&edge_group);
+        state
+            .invitations
+            .stages
+            .lock()
+            .unwrap()
+            .remove(&(edge_group, edge_offer));
         state
             .groups
             .admission
-            .release_invitation(edge_group)
+            .release_invitation(edge_group, edge_offer)
             .unwrap();
         storage::remove_private_state(
             &state.stage_path(edge_group).unwrap(),
@@ -2855,7 +3017,8 @@ mod tests {
         assert_eq!(
             counts,
             json!({"inbound":0,"outbound":0,"closed":0,"unreadable":0,
-                "refused":2,"limit":MAX_INVITATIONS})
+                "refused":2,"limit":MAX_INVITATIONS,"group_limit":MAX_GROUP_INVITATIONS,
+                "member_limit":MAX_MEMBERS})
         );
         for sender in [&admin, &other] {
             assert!(!counts.to_string().contains(&sender.id.to_string()));

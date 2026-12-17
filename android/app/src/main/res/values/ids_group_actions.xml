@@ -1,0 +1,6 @@
+<resources>
+    <!-- View ids of the group actions and of deleting a contact (E-66, D-62). -->
+    <item name="group_actions_member_more" type="id" />
+    <item name="group_actions_leave" type="id" />
+    <item name="group_actions_delete_contact" type="id" />
+</resources>

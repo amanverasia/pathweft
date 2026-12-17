@@ -117,7 +117,7 @@ impl Net {
         self.nodes[b].links.push((lb, kind));
         self.peers.insert((a, la), (b, lb));
         self.peers.insert((b, lb), (a, la));
-        if kind == LinkKind::Ble {
+        if matches!(kind, LinkKind::Ble | LinkKind::DirectWifi) {
             let binding = LinkBinding::for_test(self.next_handshake);
             for (end, dialled) in [((a, la), true), ((b, lb), false)] {
                 self.handshakes.insert(end, Handshake { binding, dialled });
@@ -224,15 +224,18 @@ impl Net {
                 self.input(n, Input::LinkDown { link });
                 continue;
             };
-            // As in the node: only a Bluetooth link tells on which link a frame came in.
-            let bluetooth = self.handshakes.contains_key(&(n, link));
-            if bluetooth && !self.nodes[n].d.links.contains_key(&link) {
+            if !self.nodes[n].d.links.contains_key(&link) {
                 self.early.push((n, link, bytes));
                 continue;
             }
-            let link = bluetooth.then_some(link);
             match parse_network_frame(&bytes).unwrap() {
-                NetworkFrame::Discovery(frame) => self.input(n, Input::Frame { link, frame }),
+                NetworkFrame::Discovery(frame) => self.input(
+                    n,
+                    Input::Frame {
+                        link: Some(link),
+                        frame,
+                    },
+                ),
                 NetworkFrame::Legacy(_) => panic!("unexpected legacy frame"),
             }
         }
@@ -1324,6 +1327,37 @@ fn copied_hello_binds_nothing_to_the_copier() {
 }
 
 #[test]
+fn hello_binds_to_its_arrival_link_when_another_link_is_echoed() {
+    let mut net = Net::simple(3);
+    let (a_c, _) = net.connect(0, 2, LinkKind::Lan);
+    let (a_b, b_a) = net.connect(0, 1, LinkKind::Ble);
+    let (_, b_c) = net.connect(2, 1, LinkKind::Lan);
+    let other_code = net.nodes[0].d.links[&a_c].code;
+    let b_code = net.nodes[1].d.links[&b_a].code;
+    assert_eq!(net.nodes[0].d.resolve(net.now, &b_code), Some(a_b));
+
+    // B has heard the code from A's other link through its third neighbour.
+    net.input(
+        1,
+        Input::Frame {
+            link: Some(b_c),
+            frame: Frame::Hello {
+                link: other_code,
+                heard: vec![],
+                powered: true,
+            },
+        },
+    );
+    net.advance(1_000);
+    assert!(net.nodes[1].sent.iter().any(|(link, frame)| {
+        *link == b_a
+            && matches!(frame, Frame::Hello { heard, .. }
+            if heard.contains(&echo(&other_code, &b_code)))
+    }));
+    assert_eq!(net.nodes[0].d.resolve(net.now, &b_code), Some(a_b));
+}
+
+#[test]
 fn bindings_expire_without_hellos() {
     let mut net = Net::simple(2);
     net.connect(0, 1, LinkKind::Lan);
@@ -2392,4 +2426,164 @@ fn an_unanswered_look_does_not_hold_back_the_next_search() {
     net.advance(1_000);
     net.discover(0, 2);
     assert_eq!(net.path(0, 2).hops, (2, 2));
+}
+
+/// E-18: two phones on one Wi-Fi that also have a Bluetooth link use the Wi-Fi link, whichever
+/// came first. Both links bind and the search picks the cheaper path.
+#[test]
+fn wifi_is_preferred_over_bluetooth_to_the_same_neighbour() {
+    for wifi_first in [false, true] {
+        let mut net = Net::simple(2);
+        let (ble, lan) = if wifi_first {
+            let lan = net.connect(0, 1, LinkKind::Lan);
+            (net.connect(0, 1, LinkKind::Ble), lan)
+        } else {
+            let ble = net.connect(0, 1, LinkKind::Ble);
+            (ble, net.connect(0, 1, LinkKind::Lan))
+        };
+        // Both sides greet on every link before anyone searches.
+        net.advance(31_000);
+        for node in &net.nodes {
+            assert_eq!(node.d.bound_links(net.now).len(), 2);
+        }
+        net.pin(0, 1);
+        net.discover(0, 1);
+        let path = net.path(0, 1);
+        assert_eq!(path.kind, LinkKind::Lan, "wifi_first {wifi_first}");
+        assert_eq!(path.link, lan.0, "wifi_first {wifi_first}");
+        // The answer went back over Wi-Fi too, and a message goes over it.
+        let before = net.nodes[0].sent.len();
+        let env = net.send(0, 1);
+        assert_eq!(net.nodes[1].delivered, vec![env]);
+        assert!(
+            net.nodes[0].sent[before..]
+                .iter()
+                .all(|(link, _)| *link == lan.0 && *link != ble.0),
+            "wifi_first {wifi_first}"
+        );
+        // Without Wi-Fi the Bluetooth link carries it again.
+        net.disconnect(0, lan.0);
+        net.advance(31_000);
+        net.discover(0, 1);
+        assert_eq!(
+            net.path(0, 1).kind,
+            LinkKind::Ble,
+            "wifi_first {wifi_first}"
+        );
+    }
+}
+
+/// E-18: when the Wi-Fi link to a neighbour ends at both ends, the Bluetooth link to it carries
+/// the next search using the existing Bluetooth binding.
+#[test]
+fn bluetooth_takes_over_at_once_when_the_wifi_link_ends() {
+    let mut net = Net::simple(2);
+    net.connect(0, 1, LinkKind::Ble);
+    let (lan, _) = net.connect(0, 1, LinkKind::Lan);
+    net.advance(31_000);
+    net.pin(0, 1);
+    net.discover(0, 1);
+    assert_eq!(net.path(0, 1).kind, LinkKind::Lan);
+    let hellos = |net: &Net, n: usize| net.count_sent(n, |f| matches!(f, Frame::Hello { .. }));
+    let before = [hellos(&net, 0), hellos(&net, 1)];
+    net.disconnect(0, lan);
+    net.advance(1_000);
+    // Losing Wi-Fi needs no extra greetings on the remaining link.
+    assert_eq!([hellos(&net, 0), hellos(&net, 1)], before);
+    net.discover(0, 1);
+    assert_eq!(net.path(0, 1).kind, LinkKind::Ble);
+    let env = net.send(0, 1);
+    assert!(net.nodes[1].delivered.contains(&env));
+}
+
+#[test]
+fn direct_wifi_is_preferred_over_bluetooth_and_after_lan() {
+    for wifi_first in [false, true] {
+        let mut net = Net::simple(2);
+        let (ble, dw) = if wifi_first {
+            let dw = net.connect(0, 1, LinkKind::DirectWifi);
+            (net.connect(0, 1, LinkKind::Ble), dw)
+        } else {
+            let ble = net.connect(0, 1, LinkKind::Ble);
+            (ble, net.connect(0, 1, LinkKind::DirectWifi))
+        };
+        net.advance(31_000);
+        for node in &net.nodes {
+            assert_eq!(node.d.bound_links(net.now).len(), 2);
+        }
+        net.pin(0, 1);
+        net.discover(0, 1);
+        let path = net.path(0, 1);
+        assert_eq!(path.kind, LinkKind::DirectWifi, "wifi_first {wifi_first}");
+        assert_eq!(path.link, dw.0, "wifi_first {wifi_first}");
+        let before = net.nodes[0].sent.len();
+        let env = net.send(0, 1);
+        assert_eq!(net.nodes[1].delivered, vec![env]);
+        assert!(
+            net.nodes[0].sent[before..]
+                .iter()
+                .all(|(link, _)| *link == dw.0 && *link != ble.0),
+            "wifi_first {wifi_first}"
+        );
+        // Same-router LAN (cost 1) is preferred over DirectWifi (cost 2) when looking again,
+        // and failover steps cleanly down LAN -> DirectWifi -> Ble.
+        let (lan, _) = net.connect(0, 1, LinkKind::Lan);
+        net.advance(31_000);
+        net.look(0, 1);
+        net.advance(1_000);
+        assert_eq!(net.path(0, 1).kind, LinkKind::Lan);
+        assert_eq!(net.path(0, 1).link, lan);
+        // Drop LAN -> DirectWifi; drop DirectWifi -> Ble.
+        net.disconnect(0, lan);
+        net.advance(1_000);
+        net.discover(0, 1);
+        assert_eq!(net.path(0, 1).kind, LinkKind::DirectWifi);
+        net.disconnect(0, dw.0);
+        net.advance(1_000);
+        net.discover(0, 1);
+        assert_eq!(net.path(0, 1).kind, LinkKind::Ble);
+    }
+}
+
+#[test]
+fn two_direct_wifi_links_to_same_neighbour_deduplicate_to_one() {
+    let mut net = Net::simple(2);
+    let (a, _) = net.connect(0, 1, LinkKind::DirectWifi);
+    net.advance(50);
+    let (b, _) = net.connect(1, 0, LinkKind::DirectWifi);
+    net.advance(CLOSE_TWIN_MS + 50);
+    assert_eq!(net.nodes[0].same, [vec![a, b]]);
+    let closed = net.close_links();
+    assert_eq!(closed, 1);
+    net.advance(1_000);
+    assert_eq!(net.nodes[0].d.bound_links(net.now).len(), 1);
+    assert_eq!(net.nodes[1].d.bound_links(net.now).len(), 1);
+}
+
+#[test]
+fn ble_and_direct_wifi_to_same_neighbour_both_stay_and_direct_wifi_is_preferred() {
+    let mut net = Net::simple(2);
+    let (ble, _) = net.connect(0, 1, LinkKind::Ble);
+    let (dw, _) = net.connect(1, 0, LinkKind::DirectWifi);
+    net.advance(CLOSE_TWIN_MS * 3 + 31_000);
+    assert_eq!(net.close_links(), 0);
+    for node in &net.nodes {
+        assert!(node.same.is_empty());
+        assert!(node.closes.is_empty());
+        assert_eq!(node.d.bound_links(net.now).len(), 2);
+    }
+    net.pin(0, 1);
+    net.discover(0, 1);
+    assert_eq!(net.path(0, 1).kind, LinkKind::DirectWifi);
+    assert_eq!(net.path(0, 1).link, dw);
+    let env1 = net.send(0, 1);
+    assert_eq!(net.nodes[1].delivered, vec![env1.clone()]);
+    // Dropping DirectWifi leaves Ble intact and takes over cleanly.
+    net.disconnect(0, dw);
+    net.advance(1_000);
+    net.discover(0, 1);
+    assert_eq!(net.path(0, 1).kind, LinkKind::Ble);
+    assert_eq!(net.path(0, 1).link, ble);
+    let env2 = net.send(0, 1);
+    assert_eq!(net.nodes[1].delivered, vec![env1, env2]);
 }

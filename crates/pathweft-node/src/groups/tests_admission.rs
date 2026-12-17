@@ -1,7 +1,7 @@
 //! E-7 part 2c, steps 1 and 2: group-file admission, the private store, the public-relay refusal
 //! and the owner's key decisions.
 
-use super::admission::{ClosedInvitation, MAX_GROUP_FILES};
+use super::admission::{ClosedInvitation, MAX_GROUP_FILES, MAX_GROUP_INVITATIONS, store_path};
 use super::*;
 use pathweft_core::group::Role;
 
@@ -2404,9 +2404,12 @@ fn invitation_admission_serializes_the_last_place_with_retained_and_unreadable_f
     std::thread::scope(|scope| {
         let a = scope.spawn(|| {
             barrier.wait();
-            service
-                .admission
-                .reserve_invitation(hex::encode([60; 32]).parse().unwrap(), false, 0)
+            service.admission.reserve_invitation(
+                hex::encode([60; 32]).parse().unwrap(),
+                Uuid::new_v4(),
+                false,
+                0,
+            )
         });
         let b = scope.spawn(|| {
             barrier.wait();
@@ -2418,17 +2421,163 @@ fn invitation_admission_serializes_the_last_place_with_retained_and_unreadable_f
         let b = b.join().unwrap();
         assert_ne!(a.is_ok(), b.is_ok());
     });
+    // A kept group may have several open invitations of its own (E-74), up to its share.
     let existing: NodeId = hex::encode([1; 32]).parse().unwrap();
-    service
-        .admission
-        .reserve_invitation(existing, true, 0)
-        .unwrap();
+    for _ in 0..MAX_GROUP_INVITATIONS {
+        service
+            .admission
+            .reserve_invitation(existing, Uuid::new_v4(), true, 0)
+            .unwrap();
+    }
     assert!(
         service
             .admission
-            .reserve_invitation(existing, true, 0)
+            .reserve_invitation(existing, Uuid::new_v4(), true, 0)
             .is_err()
     );
+}
+
+/// E-74: a group's first open invitation keeps the old layout; each further one is an optional
+/// store entry, written only while it exists, released or closed by its own offer, and counted
+/// toward the node's eight.
+#[test]
+fn further_invitations_of_a_group_are_optional_entries_counted_and_released_by_offer() {
+    let dir = Dir::new();
+    let id = |index: usize| hex::encode([index as u8; 32]).parse::<NodeId>().unwrap();
+    let owner = identity(1).id();
+    let held = Arc::new(Mutex::new(HashSet::from([id(1), id(2)])));
+    let admission = Admission::open(&dir.control(), owner, Arc::clone(&held)).unwrap();
+    let path = store_path(&dir.control()).unwrap();
+    let saved = || serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap();
+    let offers: Vec<Uuid> = (0..MAX_GROUP_INVITATIONS).map(|_| Uuid::new_v4()).collect();
+
+    // One open invitation writes the store exactly as an older node does.
+    admission
+        .reserve_invitation(id(1), offers[0], true, 0)
+        .unwrap();
+    assert!(saved().get("more_invitations").is_none(), "{}", saved());
+    assert!(!admission.is_further_invitation(id(1), offers[0]));
+
+    // The further ones are entries of their own, and each counts as a pending invitation.
+    for offer in &offers[1..] {
+        admission
+            .reserve_invitation(id(1), *offer, true, 0)
+            .unwrap();
+        assert!(admission.is_further_invitation(id(1), *offer));
+    }
+    assert_eq!(
+        saved()["more_invitations"].as_array().unwrap().len(),
+        MAX_GROUP_INVITATIONS - 1
+    );
+    assert_eq!(
+        used(&admission.capacity(), "pending_invitations"),
+        MAX_GROUP_INVITATIONS as u64
+    );
+    assert_eq!(admission.invitation_groups(), vec![id(1)]);
+    let error = admission
+        .reserve_invitation(id(1), Uuid::new_v4(), true, 0)
+        .unwrap_err();
+    assert!(error.to_string().contains("open invitations"), "{error}");
+    // Nor can the group be forgotten while any of them is open.
+    assert!(admission.holds_invitation(id(1)) && admission.has_marks(id(1)));
+    assert!(admission.forget(id(1)).is_err());
+
+    // The node's eight count them all: another group fills the rest, then nothing more fits.
+    for _ in MAX_GROUP_INVITATIONS..MAX_INVITATIONS {
+        admission
+            .reserve_invitation(id(2), Uuid::new_v4(), true, 0)
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+    let error = admission
+        .reserve_invitation(id(50), Uuid::new_v4(), false, 0)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("pending invitation limit"),
+        "{error}"
+    );
+
+    // Closing the first one frees the group's entry; the further ones stay further, and the
+    // next new invitation takes the free entry.
+    admission
+        .close_invitation(
+            ClosedInvitation {
+                group: id(1),
+                offer: offers[0],
+                expires_ms: 9,
+            },
+            1,
+        )
+        .unwrap();
+    assert_eq!(admission.invitation_groups(), vec![id(2)]);
+    assert!(admission.holds_invitation(id(1)));
+    let next = Uuid::new_v4();
+    admission.reserve_invitation(id(1), next, true, 0).unwrap();
+    assert!(!admission.is_further_invitation(id(1), next));
+    assert!(admission.invitation_groups().contains(&id(1)));
+
+    // A further one is released by its own offer and leaves the group's entry alone.
+    admission.release_invitation(id(1), offers[1]).unwrap();
+    assert!(!admission.is_further_invitation(id(1), offers[1]));
+    assert!(admission.invitation_groups().contains(&id(1)));
+
+    // All of it survives a restart.
+    drop(admission);
+    let admission = Admission::open(&dir.control(), owner, held).unwrap();
+    assert_eq!(
+        admission.further_invitations().len(),
+        MAX_GROUP_INVITATIONS - 2 + (MAX_INVITATIONS - MAX_GROUP_INVITATIONS - 1)
+    );
+    assert_eq!(
+        used(&admission.capacity(), "pending_invitations"),
+        MAX_INVITATIONS as u64 - 1
+    );
+    for offer in &offers[2..] {
+        admission.release_invitation(id(1), *offer).unwrap();
+    }
+    admission.release_first_invitation(id(1)).unwrap();
+    assert!(!admission.holds_invitation(id(1)));
+    assert_eq!(admission.forget(id(1)).unwrap(), 0);
+}
+
+/// E-74: a store with further invitations is checked like the rest of it: a repeated entry or
+/// more than a group's share stops the node instead of being trusted.
+#[test]
+fn a_store_with_a_repeated_or_excess_further_invitation_is_refused() {
+    let dir = Dir::new();
+    let owner = identity(1).id();
+    let group = id_of([1; 32]);
+    let held = || Arc::new(Mutex::new(HashSet::from([group])));
+    let admission = Admission::open(&dir.control(), owner, held()).unwrap();
+    for _ in 0..3 {
+        admission
+            .reserve_invitation(group, Uuid::new_v4(), true, 0)
+            .unwrap();
+    }
+    drop(admission);
+    let path = store_path(&dir.control()).unwrap();
+    let good = std::fs::read(&path).unwrap();
+    let rewrite = |change: &dyn Fn(&mut Value)| {
+        let mut value: Value = serde_json::from_slice(&good).unwrap();
+        change(&mut value);
+        storage::write_private_state(&path, owner, &serde_json::to_vec(&value).unwrap(), 1 << 24)
+            .unwrap();
+    };
+    rewrite(&|value| {
+        let first = value["more_invitations"][0].clone();
+        value["more_invitations"][1] = first;
+    });
+    assert!(Admission::open(&dir.control(), owner, held()).is_err());
+    rewrite(&|value| {
+        for _ in 0..MAX_GROUP_INVITATIONS {
+            value["more_invitations"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"group": group, "offer": Uuid::new_v4()}));
+        }
+    });
+    assert!(Admission::open(&dir.control(), owner, held()).is_err());
+    rewrite(&|_| {});
+    assert!(Admission::open(&dir.control(), owner, held()).is_ok());
 }
 
 #[test]
@@ -2437,20 +2586,24 @@ fn invitation_cap_counts_inbound_and_outbound_in_the_same_store() {
     let id = |index: usize| hex::encode([index as u8; 32]).parse::<NodeId>().unwrap();
     let held = Arc::new(Mutex::new(HashSet::from([id(1)])));
     let admission = Admission::open(&dir.control(), identity(1).id(), held).unwrap();
-    admission.reserve_invitation(id(1), true, 5).unwrap();
+    admission
+        .reserve_invitation(id(1), Uuid::new_v4(), true, 5)
+        .unwrap();
     for index in 2..=MAX_INVITATIONS {
-        admission.reserve_invitation(id(index), false, 0).unwrap();
+        admission
+            .reserve_invitation(id(index), Uuid::new_v4(), false, 0)
+            .unwrap();
     }
     assert!(
         admission
-            .reserve_invitation(id(MAX_INVITATIONS + 1), false, 10)
+            .reserve_invitation(id(MAX_INVITATIONS + 1), Uuid::new_v4(), false, 10)
             .is_err()
     );
     assert_eq!(admission.invitation_groups().len(), MAX_INVITATIONS);
     assert_eq!(admission.invitation_clock_floor(), 5);
-    admission.release_invitation(id(1)).unwrap();
+    admission.release_first_invitation(id(1)).unwrap();
     admission
-        .reserve_invitation(id(MAX_INVITATIONS + 1), false, 0)
+        .reserve_invitation(id(MAX_INVITATIONS + 1), Uuid::new_v4(), false, 0)
         .unwrap();
 }
 
@@ -2483,14 +2636,14 @@ fn capacity_counts_each_group_id_once_and_shows_real_use_over_the_limit() {
     );
     // An outbound invitation for a group already held takes no second place.
     admission
-        .reserve_invitation(id_of([1; 32]), true, 10)
+        .reserve_invitation(id_of([1; 32]), Uuid::new_v4(), true, 10)
         .unwrap();
     let capacity = admission.capacity();
     assert_eq!(used(&capacity, "group_places"), 3);
     assert_eq!(used(&capacity, "pending_invitations"), 1);
     // An inbound invitation for an unknown group reserves one place of its own.
     admission
-        .reserve_invitation(id_of([50; 32]), false, 10)
+        .reserve_invitation(id_of([50; 32]), Uuid::new_v4(), false, 10)
         .unwrap();
     let capacity = admission.capacity();
     assert_eq!(used(&capacity, "group_places"), 4);

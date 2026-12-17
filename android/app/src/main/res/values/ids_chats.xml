@@ -1,0 +1,15 @@
+<resources>
+    <!-- View ids of the Chats place and its group pages (D-56). The ids that tests and scripts already used stay in ids.xml. -->
+    <item name="inbox_new_group" type="id" />
+    <item name="inbox_dots" type="id" />
+    <item name="inbox_state" type="id" />
+    <item name="inbox_unread" type="id" />
+    <item name="chats_list" type="id" />
+    <item name="page_back" type="id" />
+    <item name="group_member_row" type="id" />
+    <item name="group_detail_reach" type="id" />
+    <item name="group_detail_channel" type="id" />
+    <item name="group_detail_capacity" type="id" />
+    <item name="group_invite_status" type="id" />
+    <item name="group_detail_id" type="id" />
+</resources>

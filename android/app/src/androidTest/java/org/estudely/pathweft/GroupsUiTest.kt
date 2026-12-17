@@ -94,9 +94,29 @@ class GroupsUiTest {
     }
 
     private fun openGroups() {
-        // The main screen's own button, so the entry point is tested too.
-        view("groups").click()
+        // The way of the new design (D-56): the Chats place, then "Join a group", so the entry point is tested too.
+        context.startActivity(Intent(context, InboxActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
+        view("inbox_groups").click()
         assertTrue("Groups screen did not open", device.wait(Until.hasObject(By.res(packageName, "groups_screen_root")), 5000))
+    }
+
+    /** Whether a row of the new look is on the page, scrolled through when the page scrolls. */
+    private fun shown(name: String, start: String): Boolean {
+        if (device.hasObject(By.res(packageName, name).descStartsWith(start))) return true
+        if (!device.hasObject(By.scrollable(true))) return false
+        return UiScrollable(UiSelector().scrollable(true))
+            .scrollIntoView(UiSelector().resourceId("$packageName:id/$name").descriptionStartsWith(start))
+    }
+
+    /** A row of the new look: one spoken thing, found by the start of its description, scrolled to if needed. */
+    private fun row(name: String, start: String, what: String): UiObject2 {
+        val selector = By.res(packageName, name).descStartsWith(start)
+        if (!device.wait(Until.hasObject(selector), 2000) && device.hasObject(By.scrollable(true))) {
+            UiScrollable(UiSelector().scrollable(true))
+                .scrollIntoView(UiSelector().resourceId("$packageName:id/$name").descriptionStartsWith(start))
+        }
+        return settled(selector, what)
     }
 
     private fun submit(operation: String, payload: JSONObject = JSONObject()): JSONObject =
@@ -111,8 +131,12 @@ class GroupsUiTest {
     @Test fun a_stoppedNetworkShowsTheStartNotice() {
         wake()
         NodeController.initialize(context)
-        launchMain()
-        openGroups()
+        PathweftService.stopForGood(context)
+        await("network stopped") { !PathweftService.active && !NodeController.running }
+        // As the invitation notification opens it; Chats itself shows only the way to the switch while off.
+        context.startActivity(Intent(context, GroupsActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
+        assertTrue(device.wait(Until.hasObject(By.res(packageName, "groups_screen_root")), 5000))
         assertTrue(device.wait(Until.hasObject(By.res(packageName, "groups_stopped")), 5000))
         assertFalse(device.hasObject(By.res(packageName, "group_invite_import")))
     }
@@ -126,14 +150,15 @@ class GroupsUiTest {
         val created = submit("group_create", JSONObject().put("name", name).put("channel", "org.estudely.groupstest"))
         assertTrue(created.toString(), created.optBoolean("ok"))
         openGroups()
-        val row = settled(By.res(packageName, "group_row").textStartsWith(name), "group row")
-        assertTrue(row.text, row.text.contains("You are a member"))
-        assertTrue(device.hasObject(By.res(packageName, "groups_capacity").textContains("Group places used")))
-        row.click()
+        val row = row("group_row", name, "group row")
+        assertTrue(row.contentDescription, row.contentDescription.contains("You are a member"))
+        // The limits are the last line of the page: scrolled to, and then back to the row.
+        assertTrue(view("groups_capacity").text.contains("Group places used"))
+        row("group_row", name, "group row").click()
         assertTrue(device.wait(Until.hasObject(By.res(packageName, "group_detail_root")), 5000))
         assertTrue(device.wait(Until.hasObject(By.res(packageName, "group_detail_summary").textStartsWith(name)), 5000))
         assertFalse("another app's group must not open in chat", device.hasObject(By.res(packageName, "group_chat_open")))
-        assertTrue(device.hasObject(By.res(packageName, "group_detail_gaps").textContains("Known log gaps: 0")))
+        assertTrue(view("group_detail_gaps").text.contains("Known log gaps: 0"))
         // Cancel keeps the group.
         view("group_forget").click()
         assertTrue(device.wait(Until.hasObject(By.textContains("There is no undo")), 5000))
@@ -149,8 +174,11 @@ class GroupsUiTest {
         // The detail screen closes after the node confirms; wait for the list first, because the
         // detail screen has no group rows and "gone" would pass at once there.
         assertTrue(device.wait(Until.hasObject(By.res(packageName, "groups_screen_root")), 8000))
-        // Only this test's row must go: another group on the device would keep the empty line away.
-        assertTrue(device.wait(Until.gone(By.res(packageName, "group_row").textStartsWith(name)), 8000))
+        // Gone from the node, and then from the list, looked for through the whole page: a row out of view would
+        // make a plain "gone" pass at once. Only this test's row must go; other groups may stay.
+        val group = created.getJSONObject("result").getString("group")
+        await("the node forgot the group") { group !in groupIds() }
+        await("the row of the forgotten group left the list") { !shown("group_row", name) }
     }
 
     @Test fun e_builtinChatCreatesSavesAndRetracts() {
@@ -165,7 +193,7 @@ class GroupsUiTest {
         val summary = view("group_detail_summary").text
         assertTrue(summary, summary.startsWith(name))
         // Not this build's package name: the same in all builds, or the groups of two builds do not find each other.
-        assertTrue(summary, "App channel: com.pathweft.app" in summary.lines())
+        assertTrue(view("group_detail_channel").text.endsWith("(com.pathweft.app)"))
         view("group_invite_contact")
         view("group_chat_open").click()
         val message = "Message in $name"
@@ -173,28 +201,32 @@ class GroupsUiTest {
         view("group_chat_send").click()
         assertEquals(message, view("group_chat_row").text)
         assertTrue(view("group_chat_status").text.contains("here only"))
-        assertEquals("Saved here only", view("chat_delivery").text)
+        // D-56: the line below an own message is its time and how far it got.
+        assertTrue(view("chat_delivery").text, view("chat_delivery").text.endsWith(", saved here only"))
         device.pressBack()
         view("group_detail_summary")
         device.pressBack()
         view("groups_screen_root")
         device.pressBack()
-        view("chat_inbox").click()
-        val thread = settled(By.res(packageName, "inbox_row").textStartsWith(name), "built-in chat preview")
-        assertTrue(thread.text.contains("You: $message"))
-        assertFalse(thread.text.contains("unread"))
+        view("inbox_root")
+        val thread = row("inbox_row", name, "built-in chat preview")
+        assertTrue(thread.contentDescription, thread.contentDescription.contains("You: $message"))
+        assertFalse(thread.contentDescription, thread.contentDescription.contains("unread"))
         thread.click()
+        // D-56: Retract is in what happened to the message, which a tap on it opens.
+        view("group_chat_row").click()
         view("group_chat_retract").click()
         settled(By.res("android", "button1"), "Retract").click()
         assertTrue(device.wait(Until.hasObject(By.res(packageName, "group_chat_row")
             .text(context.getString(R.string.group_chat_retracted))), 5000))
         assertFalse(device.hasObject(By.text(message)))
         device.pressBack()
-        val retracted = settled(By.res(packageName, "inbox_row").textStartsWith(name), "updated preview")
-        assertTrue(retracted.text.contains(context.getString(R.string.group_chat_retracted)))
-        assertFalse(retracted.text.contains(message))
+        assertTrue(device.wait(Until.hasObject(By.res(packageName, "inbox_row").descContains(context.getString(R.string.group_chat_retracted))), 8000))
+        val retracted = row("inbox_row", name, "updated preview")
+        assertTrue(retracted.contentDescription, retracted.contentDescription.contains(context.getString(R.string.group_chat_retracted)))
+        assertFalse(retracted.contentDescription.contains(message))
         view("inbox_groups").click()
-        settled(By.res(packageName, "group_row").textStartsWith(name), "group row").click()
+        row("group_row", name, "group row").click()
         view("group_forget").click()
         settled(By.res("android", "button1"), "Forget group").click()
         assertTrue(device.wait(Until.hasObject(By.res(packageName, "groups_screen_root")), 8000))
@@ -224,9 +256,12 @@ class GroupsUiTest {
             view("group_chat_send").click()
             assertEquals("Never sent", view("group_chat_row").text)
             assertEquals(1, chats().size)
+            // D-56: Delete chat is in the menu at the top.
+            view("chat_menu").click()
             view("chat_delete").click()
             settled(By.res("android", "button2"), "Cancel").click()
             assertEquals(1, chats().size)
+            view("chat_menu").click()
             view("chat_delete").click()
             settled(By.res("android", "button1"), "Delete chat").click()
             await("chat deleted") { chats().isEmpty() }
@@ -266,25 +301,27 @@ class GroupsUiTest {
         return JSONObject(output.text.substringAfter('\n'))
     }
 
-    private fun approvalRow(app: String = probe) =
-        By.textStartsWith("$app\n").hasParent(By.res(packageName, "app_access_list"))
-
+    /** The page of [app] on the Apps place, as a tap on its row opens it. */
     private fun openApproval(app: String) {
-        context.startActivity(Intent(context, AppApprovalsActivity::class.java)
+        // A page that is still open is left first, or the lookups below can find it while it closes.
+        if (device.hasObject(By.res(packageName, "apps_page"))) {
+            device.pressBack()
+            assertTrue("the open page closes", device.wait(Until.gone(By.res(packageName, "apps_page")), 5000))
+        }
+        context.startActivity(Intent(context, AppsPageActivity::class.java).putExtra(AppsPageActivity.EXTRA_APP, app)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
-        settled(approvalRow(app), "approval row").click()
+        settled(By.res(packageName, "apps_page"), "page of $app")
     }
 
-    /** The owner approves [app] without contacts and turns Groups on. */
+    private fun grant(app: String = probe) = AppAccess.list(context).singleOrNull { it.caller.packageName == app }
+
+    /** The owner turns Groups on while [app] asks, and allows it without contacts: Allow approves first, then turns Groups on. */
     private fun approveWithGroups(app: String) {
         assertEquals("pending", probeCall("request_access", app = app).getJSONObject("result").getString("status"))
         openApproval(app)
-        settled(By.res("android", "button1"), "Choose contacts").click()
-        settled(By.res("android", "button1"), "Approve").click()
-        openApproval(app)
         settled(By.res(packageName, "app_groups_switch"), "Groups switch").click()
-        settled(By.res("android", "button2"), "Cancel").click()
-        await("Groups on for $app") { AppAccess.list(context).any { it.caller.packageName == app && it.groups } }
+        settled(By.res(packageName, "apps_allow"), "Allow").click()
+        await("Groups on for $app") { grant(app)?.let { it.contacts != null && it.groups } == true }
     }
 
     /**
@@ -318,23 +355,24 @@ class GroupsUiTest {
             assertTrue(made.toString(), made.optBoolean("ok"))
             switchGroup = made.getJSONObject("result").getString("group")
             assertEquals("pending", probeCall("request_access").getJSONObject("result").getString("status"))
-            context.startActivity(Intent(context, AppApprovalsActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
-            settled(approvalRow(), "approval row").click()
-            settled(By.res("android", "button1"), "Choose contacts").click()
-            settled(By.res("android", "button1"), "Approve").click()
-            assertFalse(device.hasObject(By.textContains("Groups on")))
+            // Allowed without contacts and with the switch left off.
+            openApproval(probe)
+            assertFalse(settled(By.res(packageName, "app_groups_switch"), "Groups switch").isChecked)
+            settled(By.res(packageName, "apps_allow"), "Allow").click()
+            await("approved") { grant()?.contacts != null }
+            assertFalse(grant()!!.groups)
             // Off by default: refused without naming any group.
             val refused = probeCall("group_status")
             assertFalse(refused.toString(), refused.optBoolean("ok"))
             assertTrue(refused.toString(), refused.optString("error").contains("no groups permission"))
-            // Turn it on from the review dialog.
-            context.startActivity(Intent(context, AppApprovalsActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
-            settled(approvalRow(), "approval row").click()
+            // Turn it on from the app's page: it changes at once.
+            openApproval(probe)
             settled(By.res(packageName, "app_groups_switch"), "Groups switch").click()
-            settled(By.res("android", "button2"), "Cancel").click()
-            assertTrue(device.wait(Until.hasObject(By.textContains("Groups on")), 5000))
+            await("Groups on") { grant()?.groups == true }
+            assertTrue(settled(By.res(packageName, "app_groups_switch"), "Groups switch").isChecked)
+            // The app's own groups are listed on its page: the one made in its channel.
+            assertTrue("the probe's group on its page", device.wait(Until.hasObject(By.res(packageName, "apps_page_group")
+                .hasDescendant(By.text("Switch test"))), 12000))
             val answered = probeCall("group_status")
             assertTrue(answered.toString(), answered.optBoolean("ok"))
             val rows = answered.getJSONObject("result").getJSONArray("groups")
@@ -356,23 +394,26 @@ class GroupsUiTest {
             try {
                 val foreign = probeCall("group_messages", "group" to own)
                 assertEquals("group unavailable to this app", foreign.optString("error"))
+                // The probe's page lists the group it made, and not the chat's.
+                openApproval(probe)
+                assertTrue("the group the probe made", device.wait(Until.hasObject(By.res(packageName, "apps_page_group")
+                    .hasDescendant(By.text("Made by the probe"))), 12000))
+                assertFalse(device.hasObject(By.res(packageName, "apps_page_group").hasDescendant(By.text("Private"))))
             } finally {
                 submit("group_forget", JSONObject().put("group", own))
             }
             // Off again: refused again.
-            context.startActivity(Intent(context, AppApprovalsActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
-            settled(approvalRow(), "approval row").click()
+            openApproval(probe)
             settled(By.res(packageName, "app_groups_switch"), "Groups switch").click()
-            settled(By.res("android", "button2"), "Cancel").click()
+            await("Groups off") { grant()?.groups == false }
             assertFalse(probeCall("group_status").optBoolean("ok"))
             val hidden = probeCall("group_messages", "group" to probeGroup)
             assertFalse(hidden.toString(), hidden.optBoolean("ok") || hidden.toString().contains(text))
-            // Revoke: the whole record goes, and the next request starts with the switch off.
-            context.startActivity(Intent(context, AppApprovalsActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
-            settled(approvalRow(), "approval row").click()
-            settled(By.res("android", "button3"), "Revoke").click()
+            // End the access: the whole record goes, and the next request starts with the switch off.
+            openApproval(probe)
+            view("apps_page_end").click()
+            settled(By.res("android", "button1"), "End access").click()
+            await("access ended") { grant() == null }
         } finally {
             // Leave nothing behind, so the test can run again: the group is forgotten and the probe is revoked.
             listOfNotNull(switchGroup, appGroup).forEach { submit("group_forget", JSONObject().put("group", it)) }

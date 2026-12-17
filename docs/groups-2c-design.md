@@ -462,6 +462,50 @@ the update gets it later by catch-up (group messages step 4, not built yet).
   existing link makes the waiting copy due at most once per `CONTROL_RESEND_SLOW_MS`; a new
   authenticated link or a usable direct route makes it due at once once, without resetting the
   slow spacing for the next try, so delivery when the contact returns is not delayed.
+- **A copy that comes before the member holds the group (E-64, fixed 16 December 2026).**
+  When a contact accepts an invitation, the admin saves the add and queues its copy for every
+  member, the new one included, before it answers with the confirmation. The copy for the new
+  member can arrive before that member has saved its join from the confirmation. That fits what
+  three virtual phones showed for both new members (inferred from their outboxes and events, not
+  traced on the phones). The member drops a batch for a group it does not hold
+  (`unknown_group`), with no receipt. Over a forward-secret session it used to use up the
+  message's key all the same, so the resends of that same sealed copy could never be read
+  again, the receipt request was answered `known: false`, and the copy was resent until its
+  expiry (on one phone 29 times in the 12.5 minutes watched). Now a direct batch for a group
+  that is not held is dropped before the session is saved, as a refused replacement key
+  already is: nothing is stored and nothing is answered, and the first resend that comes once
+  the group is held is taken in and receipted, normally just after the 10-second receipt wait.
+  Plain copies were never affected (each resend is read again), and nothing changes for the
+  sender, its resend bounds, the scoped path, blocks or replacement keys. A copy kept unread
+  this way costs the receiver one skipped message key when a later message of the session
+  arrives, within the existing skip limits. If the receiver forgot the group while still a member, or declined after the add was published, the copy is still sent again until it expires, as before; each resend is now decrypted again and its key is kept as a skipped key (at most 8 days) instead of being used up on arrival. After the fix the receiver still answers one receipt request `known: false` per new member, because that request comes before the first resend; the symptom of E-64 is a `group_log` entry that is still unconfirmed after a minute. Tests: `node::tests::group_invite_receipt` (a new session, and one that already carried messages).
+- **A copy that an hourly limit refuses (E-65, fixed 16 December 2026).** Found in the review
+  of E-64. A member takes at most 64 event batches an hour from one sender for one group
+  (counted in memory, and again in the group file), and a group file has a cap on senders with
+  recent activity. Nothing of a batch refused by one of these (`rate_limit`) is kept, so the
+  same batch is meant to be taken later, but over a forward-secret session the refusal used up
+  its key the same way as in E-64. The copy was then resent until it expired, and up
+  to four such copies fill the limit of waiting copies per contact, which stops the sender's
+  other group copies to that member for up to a day. It needs more than 64 batches from one
+  sender for one group within an hour (a long catch-up, or many membership changes, each of
+  which goes out as a batch of its own), so it is rare. Now such a batch is dropped before
+  the session is saved, as in E-64, and a resend that comes once the limit allows it is taken
+  in and receipted. While the limit holds, each resend is decrypted again and refused again; in
+  the first hour after its first resend a copy is resent every 30 seconds (E-43), up to about
+  120 times, and up to four copies wait per contact, where before each resend was dropped at once
+  as a duplicate. A resend that passes the allowance in memory but meets the file's count or the
+  cap is charged to the allowance in memory. So after a restart of the member's node, whose
+  allowance in memory starts empty while the file still counts the hour, the resends can fill that
+  allowance and keep this sender's batches for this group out for up to about an hour longer than
+  the file alone would; then they are read and confirmed. It is bounded and does not loop: once
+  the allowance is full its refusals cost nothing, and other senders and groups have counts of
+  their own. The cap on senders cannot bind in practice: it needs 256 rows of other senders with
+  recent activity, and a node keeps at most 256 contacts. A batch from a sender the file ignores after
+  malformed input (`contact_ignored`) still uses up its key: that refusal lasts and follows bad
+  input from that sender. Tests: `node::tests::group_invite_receipt` (the member's allowance for
+  the sender is used up when the copy arrives; it failed 3 times out of 3 without the fix) and
+  `group_network_rate_limits_and_malformed_penalty` (the allowance in memory and the file's
+  count both answer "later", an ignored sender does not).
 
 **The ratchet steps one silent group-only member can cost on one scoped session**
 (one session per peer and group; the limit is `MAX_SENDS_SINCE_RECEIVE` = 950):
@@ -538,7 +582,8 @@ new link, makes no outbox row and leaves no owed mark. Link proofs and the
 temporary removal authorization live only in memory. A member who cannot be
 reached this way misses the notice. Pinned contacts keep the owed mark of
 D-23. The route and key of a removed member are kept for the one notice before
-the sweep drops the route.
+the sweep drops the route. Since E-70 (D-65) other members who are the removed member's contacts pass
+the removal on; see [A removal reaches the removed person](#a-removal-reaches-the-removed-person-e-70-d-65).
 
 **Tests.** `for_test` for a link binding is compiled only for tests and for the
 `test-support` feature of the core, which only the node's tests turn on.
@@ -704,7 +749,8 @@ that another admin must help if the last-admin rule prevents the leave.
 
 The group-state file writes version 2 and reads version 1. The reservation
 is saved before a private stage file is written. The reservation names one
-group. Startup clears a reservation whose stage file never reached disk.
+group; a further outbound invitation of the same group names the group and
+its offer (E-74, below). Startup clears a reservation whose stage file never reached disk.
 The node saves a new clock floor with a successful reservation. It also saves
 the floor when releasing an expired slot. A clockless restart clears staged
 proof and releases its reservation. Normal group files keep version 1.
@@ -717,6 +763,130 @@ still an admin and that exact add still admits the recipient. The node keeps
 unreadable staging files for recovery and reports
 their count. An unreadable open stage keeps its reservation, as an unreadable
 group file keeps its group place.
+
+#### Several invitations in one group (E-74, 17 December 2026)
+
+Until E-74 a group had one open invitation at a time (D-36 step 4), so an
+admin could not invite the next person until the first answered (the
+owner's report of 17 December 2026). Now an admin can have up to four
+outbound invitations open in one group (`MAX_GROUP_INVITATIONS`), each to
+another person. An incoming invitation is still the only one of its group,
+and every open invitation, either way, counts toward the eight pending
+ones of the node.
+
+**Keys.** The node keeps open stages by group and offer. A group's first
+open invitation keeps the old layout: the group's `reservations` entry of
+kind `pending_invitation` and the file `.group-invite-<group>.json`. Each
+further outbound one is an entry `{group, offer}` of a new optional list
+`more_invitations` in the group-state store, with the file
+`.group-offer-<group>-<offer>.json`. The list is written only while it has
+entries, and the store keeps version 2 (D-44, D-50): a node that never has
+two open in one group writes exactly the files it wrote before, and an
+older build refuses a store that holds the list, as it does for the other
+optional fields. When the first one closes while further ones are open,
+the next new invitation takes the free group entry; the further ones keep
+theirs. A closed invitation keeps its file name by group and offer, as
+before. On start-up each listed entry is read like the group's first: a
+missing stage file releases its own entry, an unreadable one keeps its
+entry and is counted, and a `.group-offer-` file the store does not list
+is removed when it reads as a stage of that group (an unreadable one is
+kept, as the old files are). The store refuses to load when an entry
+repeats or a group has more than its four.
+
+**Per offer.** Acceptance, decline, expiry, publication, a repeat
+acceptance answered from closed history, deleting a contact and blocking
+already named the exact offer; they now find their own stage and free
+only its place. `group forget` closes every invitation the node sent for
+the group, and so does leaving it (Android review L2; test
+`leaving_a_group_closes_the_invitations_sent_for_it`). Blocking someone also closes, as expired, the offers sent to
+them, as deleting the contact does: no exchange with a blocked peer can
+complete one, and each would hold one of its group's four places and one
+of the node's eight for up to seven days (review L3; test
+`blocking_someone_closes_the_offers_sent_to_them`). `group show` lists
+every open invitation of the group with the closed ones, and the status
+counts each open one.
+
+**Branches.** Each staged add cites the accepted membership tips of the
+moment it was made. Adds accepted from offers that were open together
+therefore become concurrent branches of the log: three offers made one
+after another and accepted in any order give three adds that each cite
+the create, and the next membership change cites all three. The resolver
+takes these as ordinary concurrent adds by one admin. Two adds from this
+node can only both be open branches if their offers were open at the same
+time (an add staged after another was published cites it, while the group has at most eight), so this node's
+own invitations open at most four branches, and one more when this admin
+makes another membership change while offers wait, because that change
+cites the membership before the adds are published: five per admin. A
+group send cites at most eight open branches and defers above that
+(GM-Q3, D-41; `too_many_open_branches`), so one admin always fits. Two
+admins doing the same at once can reach ten; sends then wait on the nodes
+that hold all the branches until a later membership change joins them (one
+change joins at most eight tips). Without the limit of four the node's
+eight pending invitations alone could fill all eight.
+
+**Reported as a fork, not shown as a conflict (D-67).** These concurrent
+adds are reported as `author_fork`: the resolver reports any events of one
+author made at the same time, whatever they are, because in the spec that
+is how an author who signs two versions of the log shows up (one report per
+author, listing every such event). So several invitations open at once give
+an `author_fork` for the admin once two of them are accepted. Here it is
+harmless: every event of the fork is an add that the rules accepted and that
+replaces nobody, and adds unite, so no invited person is left out by the fork
+itself. An accepted add that found the group full or the person already in
+does nothing; it has its own `member_cap` row, which still shows (E-74 M2
+review L1). The report stays for good, also after a later change cites all
+the branches, because the adds stay concurrent. The resolver, the spec and
+the reports stay as they are. `group show` marks every row of such a fork
+`accepted_adds_only: true` (`false` on the rows of any other author fork;
+other kinds of conflict have no such field), and the Android app does not
+count those rows as conflicts on the group's page (owner decision D-67).
+Everything else still shows: a fork with a removal, a role change, a key
+replacement or a leave in it, adds that a concurrent removal or demotion of
+their author defeated (not accepted), and every other kind of conflict.
+Because there is one report per author, a change the admin makes while an
+invitation waits joins the fork (it cites the membership the waiting add
+was staged from), and then the whole fork shows, for good, also for that
+admin's later invitations, because the report is one per author over the
+whole log (E-74 M2 review L2; judging each row on its own would need the
+events' ancestry, a later option). Tests:
+`groups::reports::tests` for the field, and the last test of
+`node::invitations::several_tests` for three invitations accepted at once
+(the fork, marked on every member's node) and for a promotion made while a
+fourth waits (marked false).
+
+**Duplicates.** One person has at most one open invitation in a group: a
+second to the same person is refused (`this person already has an
+outstanding invitation to the group`) until the first is accepted,
+declined or expires, and then the person can be invited again with a new
+offer.
+
+**The member cap (review M1).** Concurrent adds are applied smallest event
+ID first, and an add that finds 25 members does nothing (`member_cap`).
+With 24 members and two offers made against the same membership, each fits
+alone; if the second to be published had the smaller ID it would take the
+last place, and the first person, already in the group, would be out on
+every node. So publishing an accepted add is refused, and the acceptance
+answered `stale`, when a member who was there before the add would be
+missing after it: the first to join keeps the place. And an offer is
+refused when the group's members and its open offers would fill its 25
+places (`the group's members and open invitations already fill its 25
+places; …`; the status reports `member_limit`). Offers of another admin
+are not counted there; the publication check covers adds already in this
+node's log, while two disconnected admins publishing for the last place can
+still displace one member when their logs sync (a pre-existing cap limit). Tests:
+`near_the_member_cap_a_later_acceptance_cannot_push_out_someone_who_joined`
+(both orders of the IDs) and `members_and_open_offers_never_exceed_the_member_cap`.
+
+**Tests.** `node::invitations::several_tests`: three offers accepted at
+the same moment (three branches, everyone a member, a repeat accept
+answered per offer, a promotion that joins the branches, messages before
+and after it reach everyone); four that end one by one in another order
+(accepted, declined, accepted, expired), with the per-person refusal and
+the group's limit; the node's eight across two groups and `group forget`;
+a restart with three open (a further reservation without a stage, a stray
+file, an unreadable further stage); and an offer saved in the old layout
+that still completes beside a new one. `groups::tests_admission` checks
+the store entries, their release and their limits.
 
 The three-event page test measured a 1,601-byte signed body. One sealed
 envelope took 9,974 bytes before record framing. The size varies because
@@ -838,3 +1008,118 @@ separate event and summary allowances, saved owed events including the removal
 notice, saved receipts, the oversized redelivery wrapper and the summary
 cursor), plus two added for step 5: a receipt closes only the copy it names,
 and the summary cursor starts again on a new session.
+
+## A removal reaches the removed person (E-70, D-65)
+
+Decided by the owner on 17 December 2026 (D-65, which changes D-32 and D-33). Built for the node
+(desktop and Android) on `t3/e70-relay-removal-notice`; no wire or file format changes.
+
+**The gap.** When an admin removed a member R who was not the admin's contact, R was never told
+on a phone. The admin's node sends its one notice to such a member only over an owner route
+(D-32, D-33), which the app never sets. The admin's outbox copy goes only to pinned contacts.
+Other members dropped R's summaries because R was no longer a member. So R's phone kept showing
+R in the group, and what R wrote there reached nobody: every member holds it back until a
+witness exists (`needs_witness`).
+
+**Passing it on.** A member B passes on a signed `remove(R)` once, when all of these hold:
+
+- B's network intake (an event batch from any member, including catch-up answers) newly accepts
+  the removal, R was a member before that intake, and R is not a member afterwards. So of two
+  concurrent removals of R that arrive in two batches, only the first is passed on.
+- B itself is still a member, and R is B's pinned contact.
+- R is not the node that sent the batch.
+
+B then saves a D-23 owed mark for R and that one event, in the same write as the log. The
+owed-copy worker queues it as an ordinary `group_log` copy, with the usual outbox limits: four
+live copies per peer, 32 places kept free, 24 hours, and the E-43/D-51 resend schedule. Then it
+clears the mark. An intake that owes such a copy wakes the worker at once; it does not wait for
+the one-minute tick. Because the mark is saved with the log, B passes each removal on once, also
+across a restart. A mark that could not be cleared costs at most one repeated copy, as for D-23.
+Only the removal itself travels. Later events and the rest of a key-change bundle never do.
+
+**A mark that no longer holds is dropped.** Before the worker sends a pass-on mark (R blocked, no
+room in the outbox, or a restart can keep it waiting), B checks again that the removal is still
+accepted and that R is still not a member, as the admin's own notice does before a retry. If R
+was added again, or the removal lost a conflict that arrived later, B drops the mark and sends
+nothing. On its own, the removal would make R count itself out of a group that every member
+still counts R in, and R could then never ask for the event that put it back.
+
+**What R needs to check it.** R takes the copy like any batch from someone it still counts as a
+member. It finds the admin's identity in the log, checks the signature, and runs RESOLVE to check
+the admin's authority. Then it applies the removal. If the removal cites an event R does not
+hold, the removal waits for that parent, and R asks the usual way: it sends its summary. A
+current member that holds an accepted removal of R answers a summary from R, a pinned contact
+who is no longer a member (the group log itself checks that R is pinned, besides the node's own
+checks on who may send). It answers only from that removal and the events it cites, directly
+or through other events, in pages of 12, under the existing pacing: one answer per 10 seconds and
+64 summaries an hour. It never sends its own summary back and never treats R's summary as equal,
+because its own tips can name events written after the removal. The in-memory filter lets such
+a summary through only when this node is a member and R has an accepted removal. Everything in a
+removal's ancestry was written before it, while R was a member or before R joined, and a member
+can read the whole log. So R learns nothing it could not have known as a member.
+
+**After it.** R no longer counts itself a member. Its own chat and the owner's `group send`
+refuse a new message (`not_a_member`). Copies of what R wrote before it knew stop, because R no
+longer counts as a member. R asks nothing more: a node announces a group only while it and the
+peer are both members. The members never announce the group to R, and they send it no group
+message or message catch-up once they know of the removal. That is unchanged.
+
+**Not abusable.** A mark is made only for an accepted removal: its signature checked, its author
+an admin in what it cites, and nothing accepted attacks it. The mark is only for the member it
+removes, and only at a member who pins that person. A removal R already holds changes nothing
+at R (a duplicate). Marks keep the D-23 bounds (12 events per peer, 256 peers), and copies keep
+the outbox's group limits. A blocked contact still gets a mark, but no copy while blocked: the
+owed retry and `queue_group` skip blocked contacts. Its summaries are dropped before any group
+work (`blocked`). After an unblock, the mark goes out at the next retry. A copy queued before a
+block is cancelled by the block and is not passed on again. R then learns of the removal when it
+next asks. A removed member's summaries count against the existing summary allowance.
+
+**Who tells R.** Each member who pins R does, once, if R also pins that member; R keeps the first
+copy and the others are duplicates. The admin's own phone tells R only if R is the admin's
+contact, as before. A member who is not R's contact passes nothing on. If no member is R's
+contact, R gets only the D-32/D-33 notice, which needs an owner route that the app never sets,
+so on a phone R is still not told.
+
+**Known limits.**
+
+1. A removal that a member's own change accepts (`group remove`), or that arrives by an owner
+   ingest, a repair import or an invitation's proof, is not passed on by this rule. The author's
+   own publication covers the first case, and R can still ask.
+2. A member who stops being a member through a late event other than a `remove`, for example
+   when the add that admitted them is rejected, is not told this way.
+3. R may hold events the answering member lacks, for example R's own concurrent removal of the
+   admin. Then R can resolve the log differently, and the answer still holds only the removal's
+   ancestry. R may count itself a member until that duel is settled the usual way.
+4. R learns of the removal only when a member who pins R has the removal and meets R. The
+   outbox copy lives 24 hours. After that, R learns when it next asks: a phone announces its
+   groups to a contact each time their link is confirmed, and a forward-secrecy session does so
+   when it starts.
+5. A node counts as removed while the log holds any accepted removal of it and it is no member.
+   So a node that was removed, added again and then left still has its summaries answered, with
+   the history up to its old removal. It held all of that already, and its summaries count
+   against the usual allowance, so this is allowed (E-70 review L2).
+6. The check before sending covers a mark that still waits, not a copy already in the outbox.
+   A copy queued at once can wait there up to 24 hours (limit 4), and nothing cancels it if R is
+   added again or the removal loses a conflict meanwhile; R then applies it when the copy
+   arrives. R usually counts itself a member again when its next summary is answered in full,
+   but if the copy arrives over a link that stayed up, before R's own summary, R can stay out
+   until it next asks (E-70 re-check Low 1, a probe test showed it). Fix later (E-76): keep the
+   envelope ID of a passed-on copy and cancel it when R comes back in or the removal is rejected.
+7. Once R has applied its removal, it drops members' summaries and asks for nothing. An undo of
+   the removal (R added again, or the removal losing a conflict) then reaches R only as a direct
+   copy from its author, who must be R's contact, with the parents R holds. E-70 makes R apply
+   removals by admins who are not its contacts, exactly the ones whose undo cannot reach R that
+   way (E-70 re-check Low 2; the admin's own notice had the same gap before). Design fix later
+   (E-76).
+
+Tests: `node::tests::group_removal_notice` (three nodes as on phones: B passes the removal on and
+C sees it; C, missing a parent, gets the history up to its removal and nothing after; a blocked
+contact gets nothing while blocked, B keeps the mark, and C gets it after the unblock; a mark
+still owed at a restart goes out after it; a removal is passed on once and repeats change
+nothing), the groups tests `group_a_removal_is_owed_to_the_removed_contact_and_answered_only_up_to_it`
+(also: a removed node that is no pinned contact gets no answer),
+`group_a_removal_owed_to_a_member_added_again_is_dropped`,
+`group_a_removal_owed_that_loses_a_conflict_is_dropped`,
+`group_a_second_concurrent_removal_owes_nothing_more` and
+`group_a_removal_from_the_removed_member_itself_is_not_owed_back`, and
+`group_network_removed_member_gets_only_its_removal_from_a_summary`.

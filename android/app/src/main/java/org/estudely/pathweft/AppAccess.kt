@@ -69,6 +69,9 @@ internal object AppAccess {
 
     fun revoke(context: Context, caller: AppCaller) = registry.revoke(store(context), caller)
 
+    /** A deleted contact leaves every app's grant (E-66). */
+    fun removeContact(context: Context, contact: String): Int = registry.removeContact(store(context), contact)
+
     fun forgetUninstalled(context: Context, name: String) {
         val installed = try { installedAppCaller(context, name) } catch (_: Exception) { null }
         registry.forgetUninstalled(store(context), name, installed) { noteRemoved(context, name) }

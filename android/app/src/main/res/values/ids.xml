@@ -94,6 +94,7 @@
     <item name="group_chat_root" type="id" />
     <item name="group_chat_older" type="id" />
     <item name="group_chat_newer" type="id" />
+    <item name="group_chat_earlier" type="id" />
     <item name="group_chat_history" type="id" />
     <item name="group_chat_row" type="id" />
     <item name="group_chat_retract" type="id" />

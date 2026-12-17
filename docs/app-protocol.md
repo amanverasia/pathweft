@@ -63,7 +63,7 @@ The **wake** permission of [decision 8](app-interface.md#decided) is not built. 
 |---|---|---|
 | `group_status` | optional `start` | `groups`: `group`, `name`, `owner_is_member` and `key_approval_needed` for each of the app's groups; `next_start` |
 | `group_create` | `name` | `group`: ID of the new group in the app's channel |
-| `group_add` | `group`, `contact` | `invited: true` after saving an invitation to a granted pinned contact; requires admin authority. The contact joins only after owner consent. |
+| `group_add` | `group`, `contact` | `invited: true` after saving an invitation to a granted pinned contact; requires admin authority. The contact joins only after owner consent. Up to four can wait in one group, one per contact (E-74). |
 | `group_messages` | `group`, optional `start` | `messages`, `next_start` |
 | `group_message_read` | `group`, `message_id` | One visible chat row or a retraction placeholder |
 | `group_outbox` | `group`, optional `start` | Text-free `records`, `next_start` |
@@ -74,6 +74,8 @@ The **wake** permission of [decision 8](app-interface.md#decided) is not built. 
 | `group_outbox_forget` | `group`, `message_id` | `forgotten: true` after removing the delivery record only |
 
 A desktop page holds up to 4 rows. On Android a page of `group_messages` holds up to 32. `start` defaults to 0, the newest page. Pass `next_start` for older rows until it is `null`. Offsets refer to the live list. If `group_messages` reports that history changed, restart at 0. Neither the signed channel nor the permission can be supplied by the caller.
+
+Since 17 December 2026 (E-72, owner decision D-66; a change while the protocol is preview) the rows of `group_messages` are in the order of writing, not in the order they arrived: a message never stands above one it had seen, one author's messages go by `seq`, and the rest go as they arrived, a message fetched later just above the first message that had seen it. The fields and the paging are unchanged; every page is a slice of one order ([app interface](app-interface.md#desktop-group-history-and-delivery)). An app that kept rows by arrival should match them by `message_id` and take the order of each new read.
 
 ### Permission needed
 

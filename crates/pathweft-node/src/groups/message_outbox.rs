@@ -15,6 +15,7 @@
 //! Limits (D-17): 16 records per group, 64 per node, 1 MiB per group file. The module has no
 //! locks and does no network work: the node keeps the manager behind one mutex and never holds
 //! it across an await (see `node/groupmsg.rs`).
+use crate::outbox::Left;
 use crate::storage;
 use anyhow::{Context, Result, bail, ensure};
 use pathweft_core::{Envelope, Identity, NodeId};
@@ -342,6 +343,13 @@ pub(crate) struct Delivery {
     pub(crate) next_attempt_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) last_attempt_ms: Option<u64>,
+    /// D-56, copies of a message only: when and over what this copy first left this device.
+    /// Written only once it did, so the file version stays the same (D-50). Never sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) left: Option<Left>,
+    /// D-56, copies of a message only: when the member's receipt came. Written only then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) confirmed_ms: Option<u64>,
     /// A write of this copy is running right now (set when it starts, cleared when it ends). Kept
     /// in memory only, so the file does not change; after a restart no write is running. An
     /// in-flight row where this is false was written and waits out the receipt wait.
@@ -370,6 +378,8 @@ impl Delivery {
             reseals: 0,
             next_attempt_ms: 0,
             last_attempt_ms: None,
+            left: None,
+            confirmed_ms: None,
             writing: false,
             preparing_first_write: false,
         }
@@ -689,6 +699,18 @@ impl GroupOutbox {
                     row.packet.is_none() || !row.state.terminal(),
                     "a finished delivery keeps no packet"
                 );
+                ensure!(
+                    record.kind == Kind::Message
+                        || (row.left.is_none() && row.confirmed_ms.is_none()),
+                    "only the copy of a message keeps when it left and was confirmed"
+                );
+                ensure!(
+                    row.confirmed_ms.is_none() || row.state == State::Delivered,
+                    "a copy that was not delivered has a confirmation time"
+                );
+                if let Some(left) = &row.left {
+                    left.validate()?;
+                }
             }
         }
         Ok(Self {
@@ -1440,7 +1462,7 @@ impl GroupOutboxes {
             return Ok(false);
         };
         Ok(self
-            .with_row(group, &message, recipient, |row, _| {
+            .with_row(group, &message, recipient, |row, record| {
                 if !matches!(
                     row.state,
                     State::InFlight | State::Unconfirmed | State::Queued
@@ -1450,9 +1472,38 @@ impl GroupOutboxes {
                     return Ok(None);
                 }
                 row.finish(State::Delivered, None);
+                // D-56: the one place where a copy of the person's message is known to have
+                // arrived.
+                if record.kind == Kind::Message {
+                    row.confirmed_ms = crate::outbox::now_ms().ok();
+                }
                 Ok(Some(()))
             })?
             .is_some())
+    }
+
+    /// D-56: a copy of a message may have left this device, over the way `left` says. Kept only
+    /// the first time, and saved with the next save of the row.
+    pub(crate) fn note_left(
+        &mut self,
+        group: NodeId,
+        message: &[u8; 32],
+        recipient: NodeId,
+        left: Left,
+    ) -> Result<()> {
+        // In memory only, as `write_done`: the next save of the row (its receipt, a failed write
+        // or the recovery) keeps it. A save for each copy would cost every group message one more
+        // rewrite of the file per member; a crash in between loses only this hint.
+        if let Some(row) = self
+            .groups
+            .get_mut(&group)
+            .and_then(|outbox| outbox.record_mut(message))
+            .filter(|record| record.kind == Kind::Message)
+            .and_then(|record| record.row_mut(recipient))
+        {
+            row.left.get_or_insert(left);
+        }
+        Ok(())
     }
 
     /// Tests only: put an unconfirmed row back to "no recovery round yet", due at `due_ms`, so a
@@ -2505,6 +2556,70 @@ mod tests {
                 .unwrap()
                 .finished()
         );
+    }
+
+    /// D-56: a copy of a message keeps when and over what it first left and when its receipt
+    /// came, with no new file version; the copies of a retraction keep neither.
+    #[test]
+    fn a_copy_of_a_message_keeps_when_it_left_and_when_it_was_confirmed() {
+        let dir = Dir::new("journey");
+        let (me, to) = (identity(), identity());
+        let group = me.id();
+        let mut boxes = GroupOutboxes::open(&dir.control(), me.id()).unwrap();
+        let message = queue(&mut boxes, &me, group, 1, &[to.id()]);
+        let retract = [9; 32];
+        let kind = Kind::Retract;
+        let lifetime = DEFAULT_LIFETIME_MS;
+        let recipients = [to.id()];
+        boxes
+            .enqueue(
+                &me,
+                group,
+                retract,
+                9,
+                kind,
+                &[1],
+                &recipients,
+                Vec::new(),
+                8,
+                lifetime,
+                1_000,
+            )
+            .unwrap();
+        let first = Left::fixed(2_000);
+        let before = crate::outbox::now_ms().unwrap();
+        for record in [message, retract] {
+            let packet = envelope(&me, &to);
+            boxes
+                .sealed(group, &record, to.id(), packet, None, Via::Contact)
+                .unwrap();
+            boxes.begin_write(group, &record, to.id(), 2_000).unwrap();
+            boxes.note_left(group, &record, to.id(), first).unwrap();
+            // Only the first way out counts.
+            let later = Left::fixed(3_000);
+            boxes.note_left(group, &record, to.id(), later).unwrap();
+            let id = delivery_id(&record, to.id());
+            assert!(boxes.confirm(group, to.id(), id, Via::Contact).unwrap());
+        }
+        let row = |boxes: &GroupOutboxes, record: &[u8; 32]| {
+            let outbox = boxes.get(group).unwrap();
+            outbox.record(record).unwrap().row(to.id()).unwrap().clone()
+        };
+        let again = GroupOutboxes::open(&dir.control(), me.id()).unwrap();
+        for boxes in [&boxes, &again] {
+            let copy = row(boxes, &message);
+            assert_eq!(copy.left, Some(first));
+            assert!(copy.confirmed_ms.is_some_and(|at| at >= before));
+            let copy = row(boxes, &retract);
+            assert_eq!(
+                (copy.state, copy.left, copy.confirmed_ms),
+                (State::Delivered, None, None)
+            );
+        }
+        let file = std::fs::read_to_string(boxes.path(group)).unwrap();
+        assert!(file.contains("\"version\":1"));
+        assert!(file.contains("\"left\":{\"at_ms\":2000,\"over\":\"fixed\"}"));
+        assert_eq!(file.matches("\"confirmed_ms\"").count(), 1);
     }
 
     #[test]

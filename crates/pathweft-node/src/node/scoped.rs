@@ -1790,6 +1790,7 @@ impl State {
                 if self
                     .receive_group_payload(peer, packet, id, payload, Some(group))
                     .await?
+                    .receipt()
                 {
                     let receipt = Payload::Receipt { message_id: id };
                     // A receipt that cannot go out is asked for again by the sender.

@@ -31,7 +31,9 @@ internal object ChatNotifications {
         manager.createNotificationChannel(NotificationChannel(channel, context.getString(category),
             NotificationManager.IMPORTANCE_DEFAULT))
         val target = if (invitation) GroupsActivity::class.java else InboxActivity::class.java
-        val open = PendingIntent.getActivity(context, id, Intent(context, target), PendingIntent.FLAG_IMMUTABLE)
+        // An invitation opens its review at once when it is the only one waiting, as from Chats.
+        val intent = Intent(context, target).apply { if (invitation) putExtra(GroupsActivity.EXTRA_REVIEW, true) }
+        val open = PendingIntent.getActivity(context, id, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val notification = Notification.Builder(context, channel)
             .setSmallIcon(R.drawable.ic_pathweft)
             .setContentTitle(context.getString(if (invitation) R.string.inbox_new_invite else R.string.inbox_new_message))

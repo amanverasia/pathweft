@@ -102,18 +102,24 @@ class GroupsUseTest {
         assertEquals(1, GroupsUse.describeGroup(row).lines().filter { it.startsWith("Fake") }.size)
     }
 
-    @Test fun onlyAnOutstandingInviteHoldsTheNextPlaceInGroupDetails() {
-        val history = JSONArray().put(JSONObject().put("outbound", true).put("phase", "published"))
-            .put(JSONObject().put("outbound", false).put("phase", "joined"))
+    /** E-74: every invitation this device sent that still waits is listed, with its offer; closed ones and received ones are not. */
+    @Test fun everyOutstandingInviteIsListedInGroupDetails() {
+        val history = JSONArray().put(JSONObject().put("offer", "o0").put("outbound", true).put("phase", "published"))
+            .put(JSONObject().put("offer", "o1").put("outbound", false).put("phase", "joined"))
         val show = showJson().put("invitations", history)
-        assertNull(GroupsUse.parseDetail(show, null).pendingInvite)
-        val active = JSONObject().put("outbound", true).put("phase", "outbound")
-        history.put(active)
-        assertEquals("outbound", GroupsUse.parseDetail(show, null).pendingInvite)
-        active.put("phase", "delivered")
-        assertEquals("delivered", GroupsUse.parseDetail(show, null).pendingInvite)
-        active.put("phase", "declined")
-        assertNull(GroupsUse.parseDetail(show, null).pendingInvite)
+        assertEquals(emptyList<GroupsUse.PendingInvite>(), GroupsUse.parseDetail(show, null).pendingInvites)
+        val first = JSONObject().put("offer", "o2").put("outbound", true).put("phase", "outbound")
+        history.put(first)
+        assertEquals(listOf(GroupsUse.PendingInvite("o2", "outbound")), GroupsUse.parseDetail(show, null).pendingInvites)
+        val second = JSONObject().put("offer", "o3").put("outbound", true).put("phase", "delivered")
+        history.put(second).put(JSONObject().put("offer", "o4").put("outbound", false).put("phase", "ready"))
+        assertEquals(listOf(GroupsUse.PendingInvite("o2", "outbound"), GroupsUse.PendingInvite("o3", "delivered")),
+            GroupsUse.parseDetail(show, null).pendingInvites)
+        first.put("phase", "declined")
+        second.put("phase", "expired")
+        assertEquals(emptyList<GroupsUse.PendingInvite>(), GroupsUse.parseDetail(show, null).pendingInvites)
+        assertEquals("an older answer without the list", emptyList<GroupsUse.PendingInvite>(),
+            GroupsUse.parseDetail(showJson(), null).pendingInvites)
     }
 
     @Test fun theDetailReadsMembersGapsAndKeyChangesAndSaysZeroGapsProveNothing() {

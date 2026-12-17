@@ -1,6 +1,7 @@
 use super::*;
 use crate::groups::Operation;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use groupnet::Taken;
 use pathweft_core::group::{Event, EventBody};
 use pathweft_core::link::LinkBinding;
 
@@ -426,13 +427,15 @@ async fn group_network_add_and_remove_publish_to_eligible_members() {
     add(&a, &c, group).await;
     wait_log(&c, group, &events(&a, group).await).await;
     assert_eq!(events(&b, group).await, removed);
-    assert_eq!(
+    // The add and the removal. Since E-70 a summary B sent before it learnt of its removal is
+    // answered with the removal once more (and nothing later: B's log is as at its removal).
+    assert!(
         a.events_named("queued")
             .iter()
             .filter(|row| row["details"]["kind"] == "group_log"
                 && row["details"]["recipient"] == json!(b.id))
-            .count(),
-        2
+            .count()
+            >= 2
     );
     assert!(!b.events_named("member_removed").is_empty());
 }
@@ -540,6 +543,12 @@ async fn group_network_rate_limits_and_malformed_penalty() {
     let rejected = raw(&a, &b, batch(group, &root)).await;
     received(&b, "contact_ignored", 1).await;
     assert!(!b.node().state.group_network.knows_receipt(a.id, rejected));
+    // E-65: that refusal lasts, so a forward-secret copy uses up its key as before.
+    assert_eq!(
+        direct(&a, &b, batch(group, &root)).await,
+        Taken::Done(false)
+    );
+    received(&b, "contact_ignored", 2).await;
 
     let other = create(&a).await;
     seed(&a, &b, other).await;
@@ -568,6 +577,32 @@ async fn group_network_rate_limits_and_malformed_penalty() {
     let refused = raw(&a, &b, batch(other, &root)).await;
     received(&b, "rate_limit", 1).await;
     assert!(!b.node().state.group_network.knows_receipt(a.id, refused));
+    // E-65: an hourly refusal is for now, so a forward-secret copy must keep its key.
+    assert_eq!(direct(&a, &b, batch(other, &root)).await, Taken::Later);
+    // The group file's own count refuses as well, also once the count in memory is gone, as
+    // after a restart of the node.
+    b.node()
+        .state
+        .groups
+        .use_up_event_allowance(other, a.id, false);
+    assert_eq!(direct(&a, &b, batch(other, &root)).await, Taken::Later);
+    received(&b, "rate_limit", 3).await;
+}
+
+/// `payload` from `sender` handed straight to the recipient's receive path, as a direct copy.
+async fn direct(sender: &Peer, recipient: &Peer, payload: Payload) -> Taken {
+    let packet = sender
+        .node()
+        .state
+        .identity
+        .seal(recipient.key, payload.clone())
+        .unwrap();
+    recipient
+        .node()
+        .state
+        .receive_group(sender.id, &packet, packet.id, payload, true)
+        .await
+        .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1072,8 +1107,12 @@ async fn group_network_summaries_have_their_own_intake_allowance() {
     );
 }
 
+/// E-70 (D-65): a removed member's summary is answered only from its removal and what that cites,
+/// so a member who asks before it learnt of its removal gets it. This node never sends it its own
+/// summary, whose tips can name events written after the removal (`group_removal_notice.rs` shows
+/// that nothing later arrives).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn group_network_removed_member_gets_nothing_from_a_summary() {
+async fn group_network_removed_member_gets_only_its_removal_from_a_summary() {
     let (a, b, group) = converged_pair().await;
     request(
         &a,
@@ -1090,13 +1129,49 @@ async fn group_network_removed_member_gets_nothing_from_a_summary() {
     })
     .await
     .unwrap();
+    let to_b = || {
+        a.events_named("queued")
+            .iter()
+            .filter(|row| {
+                row["details"]["kind"] == "group_log" && row["details"]["recipient"] == json!(b.id)
+            })
+            .count()
+    };
+    let queued = to_b();
     let status = a.node().status()["group_network"].clone();
+    // B claims to hold only the create event.
     raw(&b, &a, crafted_summary(group, 3)).await;
-    received(&a, "non_member", 1).await;
+    timeout(Duration::from_secs(8), async {
+        while to_b() == queued {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("A never answered B's summary");
+    // The answer is B's add and B's removal: the whole history up to the removal.
+    let answer = a
+        .node()
+        .state
+        .group_operation_raw(
+            Some(group),
+            Operation::NetworkHave {
+                sender: b.id,
+                summary: crafted_summary(group, 3),
+                answer: true,
+            },
+        )
+        .await
+        .unwrap();
+    let after_create: Vec<String> = events(&a, group).await[1..]
+        .iter()
+        .map(|wire| URL_SAFE_NO_PAD.encode(hex::decode(wire).unwrap()))
+        .collect();
+    assert_eq!(answer["events"], json!(after_create), "{answer}");
+    assert!(answer["have"].is_null(), "{answer}");
     sleep(Duration::from_millis(300)).await;
     let after = a.node().status()["group_network"].clone();
-    assert_eq!(after["sent"], status["sent"]);
     assert_eq!(after["summaries_sent"], status["summaries_sent"]);
+    assert_eq!(to_b(), queued + 1);
     assert!(!a.node().state.group_network.pending_summary(b.id, group));
 }
 
@@ -1121,7 +1196,7 @@ async fn group_network_refuses_non_direct_unpinned_and_blocked_secure_payloads()
         .receive_group(stranger.id(), &packet, packet.id, batch(group, &wire), true)
         .await
         .unwrap();
-    assert!(!accepted);
+    assert_eq!(accepted, Taken::Done(false));
     assert_eq!(
         a.node().status()["group_network"]["dropped"]["not_pinned"],
         1
@@ -1417,7 +1492,7 @@ async fn group_network_a_batch_of_copies_already_held_asks_for_the_next_page() {
         .receive_group(b.id, &packet, packet.id, batch(group, wire), true)
         .await
         .unwrap();
-    assert!(accepted);
+    assert!(accepted.receipt());
     assert_eq!(
         a.node().state.group_network.exchange_cursor(b.id, group),
         last
@@ -1512,6 +1587,7 @@ async fn group_network_the_summary_cursor_starts_again_on_a_new_session() {
             .receive_group(b.id, &packet, packet.id, batch(group, wire), true)
             .await
             .unwrap()
+            .receipt()
     );
     let network = &a.node().state.group_network;
     assert_eq!(network.exchange_cursor(b.id, group), last);

@@ -87,7 +87,10 @@ class NetworkUiTest {
         launch()
         for (place in listOf("nav_network", "nav_chats", "nav_apps", "nav_settings")) find(res(place), place)
         find(res("nav_settings"), "Settings").click()
-        find(res("start_network"), "today's main screen, now Settings")
+        find(res("settings_raw"), "the place Settings").click()
+        find(res("start_network"), "today's main screen, now \"Log, fixed routes and raw settings\" below Settings")
+        device.pressBack()
+        find(res("settings_list"), "back in Settings")
         device.pressBack()
         assertTrue(device.wait(Until.hasObject(res("network_switch")), 5000))
         find(res("nav_chats"), "Chats").click()
@@ -158,7 +161,8 @@ class NetworkUiTest {
         device.pressBack()
         assertTrue(device.wait(Until.hasObject(res("network_switch")), 5000))
         find(By.descStartsWith("Anna, no path right now"), "the row").click()
-        find(res("contacts_screen_list"), "the contacts")
+        find(res("person_screen"), "the page of the person")
+        assertEquals("Anna", find(res("person_title"), "the name at the top").text)
     }
 
     @Test fun f_passingMessagesOnCanBeSwitchedOffAndOn() {
@@ -222,7 +226,10 @@ class NetworkUiTest {
         names.edit().putString("names", JSONObject().put(KEY, "Anna").toString()).commit()
         launch()
         find(By.descStartsWith("Anna, no path right now"), "the row").click()
-        find(By.descStartsWith("Report for Anna"), "Report").click()
+        // On the page of the person, Report is in the menu at the top; the page is read first.
+        find(res("person_block"), "the page, read")
+        find(res("person_more"), "the menu").click()
+        find(res("contact_report"), "Report").click()
         assertTrue(find(By.textContains(Terms.CONTACT), "where the report goes").text.contains("Call the police first"))
         find(By.res("android", "button2"), "Cancel").click()
     }

@@ -1,0 +1,21 @@
+<resources>
+    <!-- The Settings place (SettingsPlaceActivity) and the header of the page "Log, fixed routes and raw settings". -->
+    <item name="settings_list" type="id" />
+    <item name="settings_start_by_itself" type="id" />
+    <item name="settings_find_paths" type="id" />
+    <item name="settings_protect_links" type="id" />
+    <item name="settings_change_keys" type="id" />
+    <item name="settings_blocked_people" type="id" />
+    <item name="settings_mailbox" type="id" />
+    <item name="settings_feeds" type="id" />
+    <item name="settings_your_id" type="id" />
+    <item name="settings_raw" type="id" />
+    <item name="settings_report" type="id" />
+    <item name="settings_terms" type="id" />
+    <item name="settings_privacy" type="id" />
+    <item name="settings_licences" type="id" />
+    <item name="settings_version" type="id" />
+    <item name="raw_settings_back" type="id" />
+    <item name="raw_settings_title" type="id" />
+    <item name="raw_log" type="id" />
+</resources>

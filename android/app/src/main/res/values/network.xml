@@ -31,6 +31,17 @@
     <string name="network_wifi">Wi-Fi</string>
     <string name="network_wifi_connected">Connected</string>
     <string name="network_wifi_not_connected">Not connected</string>
+    <string name="network_wifi_looking">Looking for Pathweft devices on this Wi-Fi</string>
+    <plurals name="network_wifi_devices">
+        <item quantity="one">%1$d Pathweft device on this Wi-Fi</item>
+        <item quantity="other">%1$d Pathweft devices on this Wi-Fi</item>
+    </plurals>
+    <string name="network_wifi_direct_looking">Looking for Direct Wi-Fi devices nearby</string>
+    <string name="network_wifi_direct_needs_permission">Direct Wi-Fi needs permission for Nearby devices.</string>
+    <plurals name="network_wifi_direct_devices">
+        <item quantity="one">%1$d Direct Wi-Fi device nearby</item>
+        <item quantity="other">%1$d Direct Wi-Fi devices nearby</item>
+    </plurals>
     <string name="network_fixed_route">Fixed route</string>
     <string name="network_other_title">Other connections</string>
     <string name="network_other_text">In use</string>

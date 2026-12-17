@@ -34,11 +34,16 @@ internal object ContactBlocks {
         return out
     }
 
+    /**
+     * [blockedNames] names a blocked node ID that is not a contact: the name they had in the group where the person
+     * blocked them (E-66; kept by [GroupActionsNames]). Without one such a person is shown by the start of the ID.
+     */
     fun buildSections(
         pinned: List<ContactChoices.Entry>,
         blockedIds: Set<String>,
         names: Map<String, String>,
         mailboxLabels: Map<String, String>,
+        blockedNames: Map<String, String> = GroupActionsNames.known,
     ): Sections {
         val active = ArrayList<Entry>()
         val blocked = ArrayList<Entry>()
@@ -63,7 +68,7 @@ internal object ContactBlocks {
                     Entry(
                         id = blockedId,
                         key = null,
-                        name = null,
+                        name = blockedNames[blockedId]?.let { FeedText.clean(it, FeedText.MAX_NAME) }?.takeIf { it.isNotEmpty() },
                         blocked = true,
                         hasMailboxLabel = false,
                     ),
@@ -77,9 +82,12 @@ internal object ContactBlocks {
         )
     }
 
-    fun displayName(entry: Entry): String =
-        if (entry.name != null) "${entry.name} · ${SavedMessages.shortId(entry.id)}"
-        else "Contact ${SavedMessages.shortId(entry.id)}"
+    /** Somebody who is not a contact (a blocked group member, or a contact who was deleted) is never called "Contact". */
+    fun displayName(entry: Entry): String = when {
+        entry.name != null -> "${entry.name} · ${SavedMessages.shortId(entry.id)}"
+        entry.key == null -> SavedMessages.shortId(entry.id)
+        else -> "Contact ${SavedMessages.shortId(entry.id)}"
+    }
 
     fun describeActive(entry: Entry): String {
         val hint = if (entry.hasMailboxLabel) "Tap to block · mailbox label active" else "Tap to block"
@@ -89,7 +97,8 @@ internal object ContactBlocks {
     fun describeBlocked(entry: Entry): String {
         val lines = mutableListOf(
             displayName(entry),
-            "Blocked · messages dropped with no receipt",
+            if (entry.key == null) "Not a contact · blocked: their messages in groups you share are hidden here"
+            else "Blocked · messages dropped with no receipt",
         )
         if (entry.hasMailboxLabel) {
             lines += "Mailbox label is being removed at your relay; the node keeps trying until it answers"
@@ -98,7 +107,12 @@ internal object ContactBlocks {
         return lines.joinToString("\n")
     }
 
-    fun blockConfirmMessage(entry: Entry): String = buildString {
+    fun blockConfirmMessage(entry: Entry): String = if (entry.key == null) {
+        // Not a contact: only their messages in groups reach this phone (E-66, tested in the node).
+        "Messages of ${displayName(entry)} in your groups are hidden on this phone while they are blocked, also the ones " +
+            "already here. What arrives while they are blocked stays hidden, also after you unblock them. They are not told " +
+            "and stay in the group."
+    } else buildString {
         append("Future messages from ${displayName(entry)} will be dropped before any app sees them, with no receipt.")
         if (entry.hasMailboxLabel) {
             append("\n\nTheir mailbox deposit label will also be removed at your relay so it stops holding copies from them.")
@@ -110,7 +124,8 @@ internal object ContactBlocks {
     fun unblockConfirmMessage(entry: Entry): String = buildString {
         append("Allow messages from ${displayName(entry)} again?")
         if (entry.key == null) {
-            append("\n\nThis contact is not in your pinned contacts, so messages will still be dropped until you add their contact card.")
+            append("\n\nThey are not your contact. If you share a group, their messages there show here again, also the ")
+            append("earlier ones; what arrived while they were blocked stays hidden. Messages to you alone still need their contact card.")
         } else if (entry.hasMailboxLabel) {
             append("\n\nTheir old mailbox deposit label is being removed and is never used again. Sync mailbox labels after unblocking to give them a new one.")
         }

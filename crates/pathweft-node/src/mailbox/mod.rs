@@ -293,6 +293,14 @@ mod encoded_bytes {
     }
 }
 
+/// Whether this identity keeps state that is not created before its two ordering files exist
+/// (E-33 review). A running node writes the ordering files in `State::new` before it can create
+/// any of these. A host that writes one while the node is stopped calls
+/// [`stopped_prepare_ordering`] first (the Android bridge blocks a contact with the network off;
+/// E-68). So a missing ordering file beside one of these was lost, or rolled back to a time
+/// before it existed. One exception is known: a process killed after the first save of the drops
+/// file and before that of the advertisements file, then a block while stopped (see
+/// [`stopped_prepare_ordering`]).
 fn ordering_siblings_exist(control: &std::path::Path) -> Result<bool> {
     for suffix in [
         ".sessions",
@@ -300,12 +308,189 @@ fn ordering_siblings_exist(control: &std::path::Path) -> Result<bool> {
         ".mailbox-client.json",
         ".blocks.json",
     ] {
-        let path = crate::storage::state_path(control, suffix)?;
-        match std::fs::symlink_metadata(path) {
-            Ok(_) => return Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-            Err(error) => return Err(error.into()),
+        if state_exists(&crate::storage::state_path(control, suffix)?)? {
+            return Ok(true);
         }
     }
     Ok(false)
+}
+
+fn state_exists(path: &std::path::Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Call before writing node state while the node is stopped (E-68). If this identity has no
+/// ordering file and none of the files `ordering_siblings_exist` looks for, its node never
+/// started (or kept nothing at all, which looks the same). The two ordering files are then
+/// created empty, as the node's first start would create them, so the state written next is not
+/// taken for lost ordering state at that start. In every other case nothing is written and the
+/// next start judges the files as it always did. Returns whether the files were created.
+///
+/// A leftover temporary copy of an ordering file comes from a first save cut off by a crash; the
+/// stores ignore and delete it when they open, so it does not stop this (review of E-68). A
+/// process killed after the first save of the drops file and before that of the advertisements
+/// file leaves the drops file alone: then nothing is created here, and a block made next while
+/// stopped makes the next start take the advertisements file for lost (manual-only for sending).
+/// That needs a kill within milliseconds of the very first start or block, and it cannot be
+/// told apart from a lost advertisements file, so it stays.
+pub fn stopped_prepare_ordering(
+    control: &std::path::Path,
+    owner: pathweft_core::NodeId,
+) -> Result<bool> {
+    let drops_path = crate::storage::state_path(control, ".mailbox-drops.json")?;
+    let advertisements_path = crate::storage::state_path(control, ".mailbox-advertisements.json")?;
+    for path in [&drops_path, &advertisements_path] {
+        if state_exists(path)? {
+            return Ok(false);
+        }
+    }
+    if ordering_siblings_exist(control)? {
+        return Ok(false);
+    }
+    let created = (|| -> Result<()> {
+        drops::DropStore::open(control, owner)?.initialize()?;
+        advertisements::Advertisements::open(control, owner)?.initialize()
+    })();
+    if let Err(error) = created {
+        // All or nothing when a save fails: with one file left, a retry would skip this and the
+        // next start would take the other for lost. Neither existed before this call (both have
+        // the same limit). A process killed between the two saves is the case described above.
+        for path in [&advertisements_path, &drops_path] {
+            let _ = crate::storage::remove_private_state(path, owner, drops::MAX_DROPS_FILE_BYTES);
+        }
+        return Err(error);
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    struct Dir(PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn new_control() -> (Dir, PathBuf) {
+        let dir = Dir(std::env::temp_dir().join(format!("pw-ordering-{}", Uuid::new_v4())));
+        storage::private_directory(&dir.0).unwrap();
+        let control = dir.0.join("c.sock");
+        (dir, control)
+    }
+
+    fn ordering_paths(control: &std::path::Path) -> [PathBuf; 2] {
+        [".mailbox-drops.json", ".mailbox-advertisements.json"]
+            .map(|suffix| storage::state_path(control, suffix).unwrap())
+    }
+
+    #[test]
+    fn stopped_prepare_ordering_creates_both_files_only_where_no_node_ever_ran() {
+        let owner = Identity::generate().unwrap().id();
+        let (_dir, control) = new_control();
+        assert!(stopped_prepare_ordering(&control, owner).unwrap());
+        assert!(
+            !drops::DropStore::open(&control, owner)
+                .unwrap()
+                .ordering_lost()
+        );
+        assert!(
+            !advertisements::Advertisements::open(&control, owner)
+                .unwrap()
+                .ordering_lost()
+        );
+        let saved = ordering_paths(&control).map(|path| fs::read(path).unwrap());
+        assert!(!stopped_prepare_ordering(&control, owner).unwrap());
+        assert_eq!(
+            ordering_paths(&control).map(|path| fs::read(path).unwrap()),
+            saved
+        );
+
+        // A file that counts, or one ordering file: nothing is written, and the next start judges
+        // what it finds as before.
+        let [drops_path, advertisements_path] = ordering_paths(&control);
+        let mut found = [
+            ".sessions",
+            ".outbox.json",
+            ".mailbox-client.json",
+            ".blocks.json",
+        ]
+        .map(|suffix| storage::state_path(&control, suffix).unwrap())
+        .to_vec();
+        found.extend([drops_path.clone(), advertisements_path.clone()]);
+        for existing in found {
+            let (dir, control) = new_control();
+            let existing = dir.0.join(existing.file_name().unwrap());
+            fs::write(&existing, b"{}").unwrap();
+            assert!(
+                !stopped_prepare_ordering(&control, owner).unwrap(),
+                "{}",
+                existing.display()
+            );
+            for path in ordering_paths(&control) {
+                assert!(path == existing || !path.exists(), "{}", path.display());
+            }
+        }
+
+        // A leftover temporary copy of an ordering file comes from a first save cut off by a
+        // crash. It does not stop the files being created (review of E-68): the stores ignore
+        // it when they open, and nothing is taken for lost.
+        for leftover in [
+            storage::temporary_path(&drops_path, owner),
+            storage::temporary_path(&advertisements_path, owner),
+        ] {
+            let (dir, control) = new_control();
+            let leftover = dir.0.join(leftover.file_name().unwrap());
+            // Private, as the storage layer writes it.
+            {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&leftover)
+                    .unwrap();
+                file.write_all(b"{\"version\":").unwrap();
+            }
+            assert!(
+                stopped_prepare_ordering(&control, owner).unwrap(),
+                "{}",
+                leftover.display()
+            );
+            assert!(ordering_paths(&control).iter().all(|path| path.exists()));
+            assert!(
+                !drops::DropStore::open(&control, owner)
+                    .unwrap()
+                    .ordering_lost()
+            );
+            assert!(
+                !advertisements::Advertisements::open(&control, owner)
+                    .unwrap()
+                    .ordering_lost()
+            );
+        }
+    }
+
+    #[test]
+    fn stopped_prepare_ordering_leaves_no_file_when_one_cannot_be_saved() {
+        let owner = Identity::generate().unwrap().id();
+        let (_dir, control) = new_control();
+        let [drops_path, advertisements_path] = ordering_paths(&control);
+        // The second file is renamed into place, then its folder sync fails.
+        storage::fail_after_rename::arm(&advertisements_path);
+        let failed = stopped_prepare_ordering(&control, owner);
+        storage::fail_after_rename::disarm(&advertisements_path);
+        assert!(failed.is_err());
+        assert!(!drops_path.exists() && !advertisements_path.exists());
+        assert!(stopped_prepare_ordering(&control, owner).unwrap());
+        assert!(drops_path.exists() && advertisements_path.exists());
+    }
 }

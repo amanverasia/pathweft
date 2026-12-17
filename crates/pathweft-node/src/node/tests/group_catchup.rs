@@ -1345,11 +1345,12 @@ async fn catchup_scoped_supplier_hides_a_blocked_author_but_applies_their_admin_
         && row["by_admin"] == true));
     assert_eq!(t.c.events_named("group_message_received").len(), events);
     request(&t.c, Request::ContactUnblock { contact: t.a.id }).await;
-    let (chat, _) = reader
+    let chat = reader
         .groups
-        .chat_page(Arc::clone(&reader.identity), group, vec![], 0, 20)
+        .chat_page(Arc::clone(&reader.identity), group, vec![], 0, 20, None)
         .await
-        .unwrap();
+        .unwrap()
+        .rows;
     assert_eq!(chat.len(), 1);
     assert_eq!(chat[0].id, target);
     assert!(chat[0].text.is_none());

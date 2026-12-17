@@ -29,6 +29,87 @@ class GroupChatTest {
         assertEquals(32, page.older)
     }
 
+    @Test fun aGroupPageSaysWhichMessageArrivedLastAndWhatArrivedAboveOlderOnes() {
+        val page = GroupChat.page(JSONObject("""{"messages":[
+            {"kind":"message","message_id":"a","author":"p","text":"fetched later","earlier":true},
+            {"kind":"retracted","message_id":"b","author":"p","earlier":true},
+            {"kind":"message","message_id":"c","author":"p","text":"there before"}],
+            "next_start":null,"last_arrived":"a","earlier":2,"earlier_ids":["a","z"]}"""), 0)
+        assertEquals(listOf(true, false, false), page.messages.map { it.earlier })
+        assertEquals("a", page.lastArrived)
+        assertEquals(2, page.earlier)
+        assertEquals(setOf("a", "z"), page.earlierIds)
+        // A node from before the IDs only counts.
+        assertNull(GroupChat.page(JSONObject("""{"messages":[],"earlier":1}"""), 0).earlierIds)
+        // A node that was not asked with `since`, or one from before E-72, says neither.
+        val plain = GroupChat.page(JSONObject("""{"messages":[]}"""), 0)
+        assertNull(plain.lastArrived)
+        assertNull(plain.earlier)
+        assertNull(plain.earlierIds)
+    }
+
+    private fun row(id: String, earlier: Boolean = false) = GroupChat.Message(id, "p", 0, "text", false, earlier = earlier)
+
+    @Test fun earlierMessagesCountOnlyWhatWasNotOnScreen() {
+        val above = GroupChat.Earlier()
+        assertNull(above.since)
+        // The first page only says what arrived last: the count starts from there.
+        above.read(GroupChat.Page(listOf(row("old")), null, lastArrived = "old"), emptySet())
+        assertEquals("old", above.since)
+        assertEquals(0, above.unseen)
+        // Two arrived above older messages: one on this page, one on an older page.
+        val newest = GroupChat.Page(listOf(row("m1", earlier = true), row("old"), row("new")), 32, lastArrived = "m1", earlier = 2)
+        above.read(newest, emptySet())
+        assertEquals(2, above.unseen)
+        assertEquals("old", above.since)
+        assertEquals("m1", above.next(newest)?.id)
+        assertTrue(above.viewed(newest, listOf("m1", "new")))
+        assertEquals(1, above.unseen)
+        assertNull("the other one is on an older page", above.next(newest))
+        assertFalse(above.viewed(newest, listOf("new")))
+        val older = GroupChat.Page(listOf(row("m0", earlier = true)), null, lastArrived = "m1", earlier = 2)
+        above.read(older, setOf("m1"))
+        assertEquals(1, above.unseen)
+        assertEquals("m0", above.next(older)?.id)
+        above.viewed(older, listOf("m0"))
+        assertEquals(0, above.unseen)
+        // With nothing left to see, the next read counts again from the message that arrived last.
+        above.read(newest, setOf("m0", "m1"))
+        assertEquals("m1", above.since)
+        assertEquals(0, above.unseen)
+        // What was seen is kept when Android builds the screen again.
+        val kept = GroupChat.Earlier("old", listOf("m1"))
+        kept.read(newest, emptySet())
+        assertEquals(1, kept.unseen)
+        assertEquals(setOf("m1"), kept.seenIds)
+    }
+
+    @Test fun aSinceThatNamesNothingStartsTheCountAgainAndARetractedOneIsNoLongerCounted() {
+        val above = GroupChat.Earlier("gone", listOf("x"))
+        above.read(GroupChat.Page(listOf(row("a")), null, lastArrived = "a", earlier = null), setOf("x"))
+        assertEquals("the count goes on from the same message", "a", above.since)
+        assertEquals(0, above.unseen)
+        assertTrue(above.seenIds.isEmpty())
+        // Two were counted and one was seen; then the seen one is retracted and the node counts only the other.
+        above.read(GroupChat.Page(listOf(row("x", earlier = true), row("y", earlier = true), row("a")), null, "a", 2), setOf("x"))
+        assertEquals(1, above.unseen)
+        above.read(GroupChat.Page(listOf(row("x"), row("y", earlier = true), row("a")), null, "a", 1), setOf("x"))
+        assertEquals("the retracted one does not hide the one still to see", 1, above.unseen)
+    }
+
+    @Test fun aSeenOneRetractedWhileOnAnotherPageIsNoLongerCounted() {
+        val above = GroupChat.Earlier("a")
+        // x is on an older page and was seen there; y is on the newest page and not seen yet.
+        val ids = setOf("x", "y")
+        above.read(GroupChat.Page(listOf(row("x", earlier = true)), null, "y", 2, ids), setOf("x"))
+        assertEquals(1, above.unseen)
+        // x is retracted while the newest page is on screen: the node counts only y, and x is not on this page.
+        above.read(GroupChat.Page(listOf(row("y", earlier = true), row("a")), 32, "y", 1, setOf("y")), setOf("a"))
+        assertEquals("y is still to see", 1, above.unseen)
+        assertEquals("the count goes on from the same message", "a", above.since)
+        assertTrue(above.seenIds.isEmpty())
+    }
+
     @Test fun onlyAQueuedWriteClearsTheDraftAndQueueingDoesNotClaimDelivery() {
         fun result(body: String) = GroupChat.outcome(JSONObject().put("ok", true).put("result", JSONObject(body)), false)
         assertFalse(result("""{"queued":false,"deferred":"no_history"}""").queued)

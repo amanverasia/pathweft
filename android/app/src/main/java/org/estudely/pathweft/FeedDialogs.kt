@@ -110,7 +110,7 @@ class FeedDialogs(private val activity: Activity, private val scan: () -> Unit) 
         val problem = text(column, message.orEmpty()).apply {
             id = R.id.feeds_error
             visibility = if (message == null) View.GONE else View.VISIBLE
-            setTextColor(0xFFB00020.toInt())
+            setTextColor(activity.getColor(R.color.pw_wait))
         }
         val dialog = present(builder("Follow a feed", column)
             .setNegativeButton("Cancel", null)

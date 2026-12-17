@@ -93,7 +93,28 @@ class ContactBlocksTest {
 
         val blockedUnpinned = ContactBlocks.Entry(strangerId, null, null, blocked = true, hasMailboxLabel = false)
         assertFalse(ContactBlocks.describeBlocked(blockedUnpinned).contains("Mailbox label is being removed"))
-        assertTrue(ContactBlocks.unblockConfirmMessage(blockedUnpinned).contains("not in your pinned contacts"))
+        assertTrue(ContactBlocks.unblockConfirmMessage(blockedUnpinned).contains("They are not your contact"))
+    }
+
+    /** E-66: a blocked group member who is not a contact has the name from the group, and is never called a contact. */
+    @Test fun aBlockedGroupMemberWhoIsNotAContactIsNamedFromTheGroup() {
+        val sections = ContactBlocks.buildSections(emptyList(), setOf(strangerId, carolId), emptyMap(), emptyMap(),
+            blockedNames = mapOf(strangerId to "Ravi\u202E"))
+        val ravi = sections.blocked.single { it.id == strangerId }
+        assertEquals("Ravi", ravi.name)
+        assertEquals("Ravi · ${"4".repeat(12)}…", ContactBlocks.displayName(ravi))
+        val unnamed = sections.blocked.single { it.id == carolId }
+        assertEquals("${"3".repeat(12)}…", ContactBlocks.displayName(unnamed))
+        // Not said to be a group member: a contact who was deleted may share no group (E-66 review L4).
+        assertTrue(ContactBlocks.describeBlocked(ravi).contains("Not a contact · blocked: their messages in groups you share are hidden here"))
+        assertFalse(ContactBlocks.describeBlocked(ravi).contains("Group member"))
+        assertFalse(ContactBlocks.describeBlocked(ravi).contains("dropped with no receipt"))
+        val block = ContactBlocks.blockConfirmMessage(ravi)
+        assertTrue(block, block.contains("in your groups are hidden") && block.contains("not told"))
+        assertFalse(block.contains("Contact "))
+        val unblock = ContactBlocks.unblockConfirmMessage(ravi)
+        assertTrue(unblock, unblock.contains("If you share a group, their messages there show here again, also the earlier ones")
+            && unblock.contains("stays hidden"))
     }
 
     @Test fun resultSummariesAndMailboxKeyFilteringWork() {

@@ -1,0 +1,22 @@
+<resources>
+    <!-- The page of one person and the list of people (PersonActivity, ContactsActivity). The ids of functions that
+         moved here from the old Contacts screen (contact_rename, contact_mailbox_drop, contact_report and the lists)
+         stay in ids.xml. -->
+    <item name="person_screen" type="id" />
+    <item name="person_back" type="id" />
+    <item name="person_title" type="id" />
+    <item name="person_more" type="id" />
+    <item name="person_scroll" type="id" />
+    <item name="person_list" type="id" />
+    <item name="person_status" type="id" />
+    <item name="person_route" type="id" />
+    <item name="person_write" type="id" />
+    <item name="person_code" type="id" />
+    <item name="person_keys" type="id" />
+    <item name="person_strict" type="id" />
+    <item name="person_restart_answer" type="id" />
+    <item name="person_apps" type="id" />
+    <item name="person_block" type="id" />
+    <item name="person_menu" type="id" />
+    <item name="person_list_row" type="id" />
+</resources>

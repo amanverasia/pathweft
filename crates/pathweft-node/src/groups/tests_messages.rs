@@ -1207,14 +1207,18 @@ fn chat_pages_count_only_visible_rows_and_keep_retractions_in_place() {
     let retract = saved(w.send_retract(&mut store, middle.id));
 
     let blocks = [node(3)];
-    let (page, older) = store.chat_page(&w.me, &blocks, 0, 2).unwrap();
-    assert_eq!(older, Some(2));
+    let ChatPage {
+        rows: page, next, ..
+    } = store.chat_page(&w.me, &blocks, 0, 2, None).unwrap();
+    assert_eq!(next, Some(2));
     assert_eq!(page.len(), 2);
     assert_eq!(page[0].id, middle.id);
     assert_eq!(page[0].text, None);
     assert_eq!(page[1].text.as_deref(), Some("last"));
-    let (page, older) = store.chat_page(&w.me, &blocks, 2, 2).unwrap();
-    assert_eq!(older, None);
+    let ChatPage {
+        rows: page, next, ..
+    } = store.chat_page(&w.me, &blocks, 2, 2, None).unwrap();
+    assert_eq!(next, None);
     assert_eq!(page.len(), 1);
     assert_eq!(page[0].id, first.id);
     assert!(store.visible_target(last.id, &blocks));
@@ -1230,6 +1234,209 @@ fn chat_pages_count_only_visible_rows_and_keep_retractions_in_place() {
         store.chat_activity(&w.me, &[]).unwrap().1,
         vec![blocked.id()]
     );
+}
+
+// ---- chat order (E-72) ----
+
+/// A message by `signer` that had seen `seen`.
+fn reply(w: &World, signer: u8, seq: u64, seen: &[&GroupMessage], text: &str) -> GroupMessage {
+    let mut cited: Vec<MessageFingerprint> = seen
+        .iter()
+        .map(|message| message.signed().fingerprint())
+        .collect();
+    cited.sort_unstable();
+    w.message(signer, seq, &cited, &w.tips(), text)
+}
+
+fn chat(store: &MessageStore, w: &World, blocked: &[NodeId], since: Option<MessageId>) -> ChatPage {
+    store.chat_page(&w.me, blocked, 0, 256, since).unwrap()
+}
+
+fn ids(page: &ChatPage) -> Vec<MessageId> {
+    page.rows.iter().map(|row| row.id).collect()
+}
+
+#[test]
+fn a_message_fetched_later_stands_above_the_reply_that_had_seen_it() {
+    let w = world_with_members();
+    let mut store = w.store();
+    let first = w.say(2, 1, "where shall we meet?");
+    let answer = reply(&w, 3, 1, &[&first], "at the station");
+    stored(w.take(&mut store, answer.wire()));
+    let before = chat(&store, &w, &[], None);
+    assert_eq!(ids(&before), vec![answer.id()]);
+    assert_eq!(before.last_arrived, Some(answer.id()));
+    assert_eq!(before.earlier, None, "no since, no count");
+    // Catch-up brings the message the answer had seen.
+    let outcomes = sync(&w, &mut store, &[SyncInput::Message(first.wire().to_vec())]);
+    assert!(matches!(outcomes[0], Intake::Stored(_)), "{outcomes:?}");
+    let after = chat(&store, &w, &[], before.last_arrived);
+    assert_eq!(ids(&after), vec![first.id(), answer.id()]);
+    assert_eq!(after.earlier, Some(vec![first.id()]));
+    assert_eq!(
+        after.rows.iter().map(|row| row.earlier).collect::<Vec<_>>(),
+        vec![true, false]
+    );
+    assert_eq!(after.last_arrived, Some(first.id()), "it arrived last");
+    // From the new mark nothing is earlier; an unknown mark gives no count at all.
+    assert_eq!(
+        chat(&store, &w, &[], after.last_arrived).earlier,
+        Some(vec![])
+    );
+    assert_eq!(chat(&store, &w, &[], Some([9; 32])).earlier, None);
+    // The preview is the bottom row; the owner's own listing stays in arrival order.
+    let (preview, incoming) = store.chat_activity(&w.me, &[]).unwrap();
+    assert_eq!(preview.unwrap().id, answer.id());
+    assert_eq!(incoming.len(), 2);
+    let arrival: Vec<_> = w.entries(&store).iter().map(|entry| entry.id).collect();
+    assert_eq!(arrival, vec![answer.id(), first.id()]);
+}
+
+#[test]
+fn a_reply_goes_after_what_it_answers_and_one_authors_messages_by_number() {
+    let w = world_with_members();
+    let mut store = w.store();
+    let question = w.say(2, 1, "question");
+    let second = w.say(2, 2, "and a second thought");
+    let answer = reply(&w, 3, 1, &[&question], "answer");
+    // Arrival: the answer, then the author's second message, then the question.
+    for message in [&answer, &second, &question] {
+        stored(w.take(&mut store, message.wire()));
+    }
+    let page = chat(&store, &w, &[], None);
+    assert_eq!(ids(&page), vec![question.id(), answer.id(), second.id()]);
+    // A new message that nothing had seen goes to the bottom and nothing moves.
+    let mine = saved(w.send(&mut store, "mine"));
+    let page = chat(&store, &w, &[], None);
+    assert_eq!(
+        ids(&page),
+        vec![question.id(), answer.id(), second.id(), mine.id]
+    );
+}
+
+#[test]
+fn hidden_retract_and_blocked_records_still_link_what_the_chat_shows() {
+    let w = world_with_members();
+    // A blocked author's stub (hidden at intake) links its own author's later message.
+    let mut store = w.store();
+    let root = w.say(2, 1, "root");
+    let hidden = reply(&w, 3, 1, &[&root], "hidden at intake");
+    let next = w.say(3, 2, "after the hidden one");
+    stored(w.take(&mut store, next.wire()));
+    assert_eq!(
+        stored(w.take_with(&mut store, hidden.wire(), true, Clock::default())).kind,
+        StoredKind::Hidden
+    );
+    stored(w.take(&mut store, root.wire()));
+    assert_eq!(
+        ids(&chat(&store, &w, &[], None)),
+        vec![root.id(), next.id()]
+    );
+
+    // A retract the chat does not show links what it had seen to what had seen it.
+    let w = world_with_members();
+    let mut store = w.store();
+    let target = w.say(2, 1, "taken back");
+    let retract = Retract::sign(
+        &identity(2),
+        w.gid(),
+        2,
+        &[target.signed().fingerprint()],
+        &w.tips(),
+        target.id(),
+    )
+    .unwrap();
+    let mut seen = vec![retract.signed().fingerprint()];
+    seen.sort_unstable();
+    let later = w.message(3, 1, &seen, &w.tips(), "written after the retract");
+    stored(w.take(&mut store, later.wire()));
+    stored(w.take(&mut store, retract.wire()));
+    stored(w.take(&mut store, target.wire()));
+    let page = chat(&store, &w, &[], None);
+    assert_eq!(ids(&page), vec![target.id(), later.id()]);
+    assert_eq!(page.rows[0].text, None, "a retracted placeholder");
+
+    // A message by an author blocked after it arrived is not shown and still links.
+    let mut w = world_with_members();
+    w.add(4);
+    let mut store = w.store();
+    let base = w.say(2, 1, "base");
+    let blocked = reply(&w, 3, 1, &[&base], "by an author blocked later");
+    let after = reply(&w, 4, 1, &[&blocked], "after the blocked one");
+    for message in [&after, &blocked, &base] {
+        stored(w.take(&mut store, message.wire()));
+    }
+    let page = chat(&store, &w, &[node(3)], None);
+    assert_eq!(
+        ids(&page),
+        vec![base.id(), after.id()],
+        "base and after keep their link through the blocked message"
+    );
+}
+
+#[test]
+fn every_page_is_a_slice_of_one_order() {
+    let w = world_with_members();
+    let mut store = w.store();
+    // Twelve messages of two authors, each answering the one before, taken in out of order.
+    let mut written: Vec<GroupMessage> = Vec::new();
+    for index in 0..12_u64 {
+        let signer = 2 + (index % 2) as u8;
+        let seq = index / 2 + 1;
+        let seen: Vec<&GroupMessage> = written.last().into_iter().collect();
+        written.push(reply(&w, signer, seq, &seen, &format!("text {index}")));
+    }
+    for index in [5, 0, 11, 2, 3, 9, 1, 4, 10, 6, 8, 7] {
+        stored(w.take(&mut store, written[index].wire()));
+    }
+    let whole = ids(&chat(&store, &w, &[], None));
+    let expected: Vec<_> = written.iter().map(GroupMessage::id).collect();
+    assert_eq!(whole, expected, "the order of writing");
+    for limit in 1..=5 {
+        let mut pages = Vec::new();
+        let mut start = Some(0);
+        while let Some(at) = start {
+            let page = store.chat_page(&w.me, &[], at, limit, None).unwrap();
+            pages.push(ids(&page));
+            start = page.next;
+        }
+        let joined: Vec<_> = pages.into_iter().rev().flatten().collect();
+        assert_eq!(joined, whole, "pages of {limit}");
+    }
+}
+
+#[test]
+fn only_incoming_texts_above_older_rows_count_as_earlier() {
+    let w = world_with_members();
+    let mut store = w.store();
+    let base = w.say(2, 1, "base");
+    let missed = reply(&w, 3, 1, &[&base], "missed");
+    let answer = reply(&w, 2, 2, &[&missed], "answer");
+    stored(w.take(&mut store, base.wire()));
+    stored(w.take(&mut store, answer.wire()));
+    let mark = chat(&store, &w, &[], None).last_arrived;
+    assert_eq!(mark, Some(answer.id()));
+    // A new message at the bottom is not earlier, the missed one above the answer is.
+    let bottom = reply(&w, 3, 2, &[&answer], "at the bottom");
+    stored(w.take(&mut store, bottom.wire()));
+    stored(w.take(&mut store, missed.wire()));
+    let page = chat(&store, &w, &[], mark);
+    assert_eq!(
+        ids(&page),
+        vec![base.id(), missed.id(), answer.id(), bottom.id()]
+    );
+    assert_eq!(page.earlier, Some(vec![missed.id()]));
+    assert!(page.rows[1].earlier && !page.rows[3].earlier);
+    // Once it is retracted it has nothing to read and is not counted.
+    let retract = Retract::sign(&identity(3), w.gid(), 3, &[], &w.tips(), missed.id()).unwrap();
+    stored(w.take(&mut store, retract.wire()));
+    assert_eq!(chat(&store, &w, &[], mark).earlier, Some(vec![]));
+    // A mark whose author is now blocked is not a row any more: no count.
+    assert_eq!(chat(&store, &w, &[node(2)], mark).earlier, None);
+    // Own messages never count: they are written here and go to the bottom.
+    let mark = chat(&store, &w, &[], None).last_arrived;
+    saved(w.send(&mut store, "mine"));
+    assert_eq!(chat(&store, &w, &[], mark).earlier, Some(vec![]));
 }
 
 #[test]
@@ -2430,7 +2637,7 @@ fn rejected_and_invalid_leaves_are_held_and_forwarded_but_never_block_a_send() {
             version_hint: 1,
             after,
         };
-        let answer = w.log.answer(w.group, &summary);
+        let answer = w.log.answer(w.group, &summary, None);
         for wire in answer["events"].as_array().unwrap() {
             let bytes = URL_SAFE_NO_PAD.decode(wire.as_str().unwrap()).unwrap();
             let event = Event::decode(&bytes).unwrap();

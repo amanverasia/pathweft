@@ -72,6 +72,9 @@ internal object GroupsUse {
         val newBlocked: Boolean,
     )
 
+    /** An invitation this device sent for the group that waits for an answer: its offer and phase (`outbound`, `delivered`). */
+    data class PendingInvite(val offer: String, val phase: String)
+
     data class Detail(
         val id: String,
         val name: String?,
@@ -85,7 +88,8 @@ internal object GroupsUse {
         val rejected: Int,
         val membersWithoutRoute: Int,
         val capacity: Capacity?,
-        val pendingInvite: String?,
+        /** Every invitation this device sent for the group that waits; a group can have several (E-74). */
+        val pendingInvites: List<PendingInvite> = emptyList(),
     )
 
     private fun clean(value: String?): String? =
@@ -187,8 +191,9 @@ internal object GroupsUse {
         var conflicts = 0
         var rejected = 0
         for (index in 0 until reports.length()) {
-            when (reports.getJSONObject(index).optString("report")) {
-                "conflict" -> conflicts++
+            val row = reports.getJSONObject(index)
+            when (row.optString("report")) {
+                "conflict" -> if (showsAsConflict(row)) conflicts++
                 "rejected_event" -> rejected++
             }
         }
@@ -196,7 +201,8 @@ internal object GroupsUse {
         val changes = keys ?: JSONArray()
         val invitations = show.optJSONArray("invitations") ?: JSONArray()
         val pending = (0 until invitations.length()).map { invitations.getJSONObject(it) }
-            .firstOrNull { it.optBoolean("outbound") && it.optString("phase") in setOf("outbound", "delivered") }
+            .filter { it.optBoolean("outbound") && it.optString("phase") in WAITING_PHASES }
+            .map { PendingInvite(it.optString("offer"), it.optString("phase")) }
         return Detail(
             id = show.getString("group"),
             name = clean(text(show, "name")),
@@ -231,9 +237,22 @@ internal object GroupsUse {
             rejected = rejected,
             membersWithoutRoute = show.optInt("members_without_route"),
             capacity = parseCapacity(show.optJSONObject("capacity")),
-            pendingInvite = pending?.optString("phase"),
+            pendingInvites = pending,
         )
     }
+
+    /** The phases of an invitation this device sent that still waits: not on the other device yet, or delivered there. */
+    val WAITING_PHASES = setOf("outbound", "delivered")
+
+    /**
+     * Whether a `conflict` row of `group show` counts as a conflict on the group's page. Not a row of a fork made only of
+     * accepted adds by one admin (D-67, E-74): several invitations open at once in one group give such adds, each citing
+     * the membership of the moment it was offered. The node reports them as `author_fork`, as the spec does for any two
+     * events of one author made at the same time, and marks every row of that fork `accepted_adds_only`. Adds unite, so
+     * nothing is lost. Every other conflict row counts as before, also every row from a node without the field.
+     */
+    fun showsAsConflict(row: JSONObject): Boolean =
+        !(row.optString("kind") == "author_fork" && row.opt("accepted_adds_only") == true)
 
     /** A person in the group: the label they were added with, or the short form of the node ID. */
     fun who(id: String, members: List<Member>, pinnedNames: Map<String, String>): String {
@@ -302,7 +321,8 @@ internal object GroupsUse {
         return lines.joinToString("\n")
     }
 
-    fun describeKeyChange(change: KeyChange, members: List<Member>, pinnedNames: Map<String, String>): String {
+    /** [hint] adds "Tap to approve or reject", for a row that is itself the button. */
+    fun describeKeyChange(change: KeyChange, members: List<Member>, pinnedNames: Map<String, String>, hint: Boolean = true): String {
         val lines = mutableListOf(
             "Key change: ${SavedMessages.shortId(change.old)} → ${SavedMessages.shortId(change.new)}",
             "State: ${keyStateText(change.state)}",
@@ -312,7 +332,7 @@ internal object GroupsUse {
         change.oldCode?.let { lines += "Verification code of the old identity: $it" }
         if (change.oldBlocked) lines += "You blocked the old identity."
         if (change.newBlocked) lines += "You blocked the new identity."
-        lines += "Tap to approve or reject"
+        if (hint) lines += "Tap to approve or reject"
         return lines.joinToString("\n")
     }
 

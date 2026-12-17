@@ -4,9 +4,9 @@
 
 [Try the lake simulation](https://pathweft.com/) · [Website source](website/) · [Logos and branding](branding/)
 
-Pathweft lets devices send each other encrypted messages directly, over Bluetooth LE or a local network, and pass messages on for each other. It needs no server, no account and no internet connection. Relaying is on by default and can be turned off. Other apps can use the network through an app interface.
+Pathweft lets devices send each other encrypted messages directly, over Bluetooth LE, a shared Wi-Fi network or, on Android 13 and later, Wi-Fi without a router, and pass messages on for each other. It needs no server, no account and no internet connection. Relaying is on by default and can be turned off. Other apps can use the network through an app interface.
 
-This is the source of Pathweft 0.2.0: the Android app (`com.pathweft.app`), the desktop node and command-line tool `pathweft` for macOS and Linux, their Bluetooth LE adapters, and the Rust libraries they share.
+This is the source of Pathweft 0.3.4: the Android app (`com.pathweft.app`), the desktop node and command-line tool `pathweft` for macOS and Linux, their Bluetooth LE adapters, and the Rust libraries they share.
 
 ## Status
 
@@ -14,7 +14,9 @@ Pathweft is an early version.
 
 - Messages are encrypted from device to device with standard methods from libsodium. Links between neighbours are encrypted too (Protected Links), and forward secrecy is on by default but experimental. The [documents](#documents) describe how.
 - **No outside security review has taken place yet.** Do not use Pathweft for anything that would hurt you if someone read it or if it got lost.
-- Android phones find each other and exchange one-to-one and group messages over Bluetooth, with no computer in between. This passed the automated checks on two and three virtual Android phones. It has not been run on real phones yet.
+- Android phones find each other and exchange one-to-one and group messages over Bluetooth, with no computer in between. This passed the automated checks on two and three virtual Android phones.
+- Phones on the same Wi-Fi network find each other by themselves and prefer that link ([discovery](docs/discovery-spec.md)). This worked on three real phones in version 0.3.3.
+- New in 0.3.4: **Direct Wi-Fi** links phones over Wi-Fi Aware without a router, on Android 13 and later phones whose Wi-Fi supports it, with no Location permission ([design](docs/android-wifi-aware-design.md)). Android emulators have no Wi-Fi Aware, so it has not been tested on real phones yet.
 - No LoRa, iOS, range or battery results yet.
 
 ## Run the local demos
@@ -56,7 +58,7 @@ How Pathweft works on the wire and on disk, and what it protects:
 - [Identities](docs/identity-v2-spec.md) and [contacts](docs/contacts.md): two-key identities, contact cards and the 30-digit verification code.
 - [Protected Links](docs/protected-links-spec.md): encrypted links between neighbours.
 - [Sessions](docs/sessions.md) and the [forward secrecy specification](docs/forward-secrecy-spec.md): the Double Ratchet inside Pathweft's envelope.
-- [Discovery](docs/discovery.md) and its [specification](docs/discovery-spec.md): how devices find routes.
+- [Discovery](docs/discovery.md) and its [specification](docs/discovery-spec.md): how devices find routes. [Direct Wi-Fi on Android](docs/android-wifi-aware-design.md): links over Wi-Fi Aware without a router.
 - [Outbox](docs/outbox.md) and [inbox](docs/inbox.md): saved messages, receipts and their recovery.
 - [Relays and storage](docs/relays-and-storage.md), the [relay mailbox](docs/relay-mailbox-spec.md), [mailbox invites](docs/mailbox-invites-spec.md) and [contact mailbox updates](docs/contact-mailbox-spec.md): messages for someone who is away.
 - [Groups](docs/groups.md): the [membership log](docs/groups-membership-spec.md), [group messages](docs/group-messages-spec.md), [group-only members and invitations](docs/groups-2c-design.md) and [membership in the desktop node](docs/groups-node.md).

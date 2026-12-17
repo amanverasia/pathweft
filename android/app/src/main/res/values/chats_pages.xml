@@ -1,0 +1,10 @@
+<resources>
+    <!-- The pages above the Chats place: "Groups" and one group (D-56). Texts that only the activities use. -->
+    <string name="group_page_back">Back</string>
+    <string name="group_page_on_this_phone">Groups on this phone</string>
+    <string name="group_page_join_intro">Paste an invitation reference (it starts with PGI1) or scan its QR code. Pathweft then asks the inviter for the proof.</string>
+    <string name="group_page_invite">Invite a person</string>
+    <string name="group_page_id">Group ID</string>
+    <string name="group_page_app">App</string>
+    <string name="group_page_places">Group places on this phone</string>
+</resources>

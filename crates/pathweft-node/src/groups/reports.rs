@@ -80,6 +80,35 @@ fn conflict_row(conflict: &Conflict) -> Value {
     }
 }
 
+/// Whether every event that an `author_fork` row lists is an accepted `add` that replaces nobody.
+/// (An accepted add can still do nothing when it found the group full or the person already in;
+/// its own `member_cap` row then still shows.) `group show` gives this as `accepted_adds_only` on every row of
+/// that fork (E-74, D-67). Only an admin may add, and an add is accepted only while its author's
+/// admin rights hold, so such a fork is the concurrent adds of one admin. Several invitations
+/// open at once in one group make exactly that, because each add cites the membership of the
+/// moment it was offered. Adds unite, so the fork is harmless, and the app does not show it as a
+/// conflict. An add that a concurrent removal or demotion of its author defeated is not accepted,
+/// so that fork still shows. The report itself is unchanged (the spec's `author_fork`). A listed
+/// event the log does not hold counts as no such add.
+pub(super) fn accepted_adds_only(
+    held: &BTreeMap<EventId, Held>,
+    accepted: &BTreeSet<EventId>,
+    events: &[Value],
+) -> bool {
+    !events.is_empty()
+        && events.iter().all(|event| {
+            event
+                .as_str()
+                .and_then(|id| hex::decode(id).ok())
+                .and_then(|id| EventId::try_from(id).ok())
+                .filter(|id| accepted.contains(id))
+                .and_then(|id| held.get(&id))
+                .is_some_and(|held| {
+                    matches!(held.event.body(), EventBody::Add { replaces: None, .. })
+                })
+        })
+}
+
 pub(super) fn role(role: Role) -> &'static str {
     match role {
         Role::Admin => "admin",
@@ -289,4 +318,253 @@ fn new_member_effect(previous: &Reports, current: &Reports, kind: &str, member: 
     current.get(kind).into_iter().flatten().any(|row| {
         row["member"] == json!(member) && !previous.get(kind).is_some_and(|rows| rows.contains(row))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    //! E-74, D-67: `group show` says which author forks are only accepted adds of new members (the
+    //! forks that several invitations open at once make), so the app can leave them out of its
+    //! conflicts. The reports themselves and every other row stay as they were.
+    use super::*;
+
+    fn identity(seed: u8) -> Identity {
+        Identity::from_seed([seed; 32]).unwrap()
+    }
+
+    fn create(owner: &Identity) -> Event {
+        Event::sign(
+            owner,
+            [0; 32],
+            &[],
+            EventBody::Create {
+                name: "Forks".into(),
+                channel: "example.team".parse().unwrap(),
+                creator_identity: owner.public_key(),
+                nonce: [1; 16],
+            },
+        )
+        .unwrap()
+    }
+
+    /// An event of `author` in the group of `root` that cites `parents`.
+    fn event(author: &Identity, root: &Event, parents: &[&Event], body: EventBody) -> Event {
+        let mut parents: Vec<EventId> = parents.iter().map(|parent| parent.id()).collect();
+        parents.sort_unstable();
+        Event::sign(author, root.id(), &parents, body).unwrap()
+    }
+
+    fn add(author: &Identity, root: &Event, parents: &[&Event], member: &Identity) -> Event {
+        let body = EventBody::Add {
+            identity: member.public_key(),
+            replaces: None,
+            label: String::new(),
+        };
+        event(author, root, parents, body)
+    }
+
+    /// The conflict rows of `group show` on `owner`'s node after `events` arrived one by one.
+    fn conflicts(owner: &Identity, events: &[&Event]) -> Vec<Value> {
+        let group: NodeId = hex::encode(events[0].id()).parse().unwrap();
+        let mut log = Group::default();
+        for (index, event) in events.iter().enumerate() {
+            let batch = GroupEvents {
+                group_id: group,
+                events: vec![URL_SAFE_NO_PAD.encode(event.wire())],
+            };
+            let now = Now {
+                wall: None,
+                start: Uuid::nil(),
+                elapsed: index as u64,
+            };
+            log.intake(group, owner.id(), now, &serde_json::to_vec(&batch).unwrap())
+                .unwrap();
+        }
+        let (decisions, contacts) = (Vec::new(), HashMap::new());
+        let view = KeyView {
+            owner: owner.id(),
+            owner_key: owner.public_key(),
+            decisions: &decisions,
+            contacts: &contacts,
+        };
+        let rows = diagnostics(&log.resolution, &BTreeSet::new());
+        let shown = show(group, owner.id(), &log, &rows, &view, None, 0).unwrap();
+        finish_page(shown, "reports").unwrap()["reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["report"] == "conflict")
+            .cloned()
+            .collect()
+    }
+
+    fn forks(rows: &[Value]) -> Vec<&Value> {
+        rows.iter()
+            .filter(|row| row["kind"] == "author_fork")
+            .collect()
+    }
+
+    fn ids(events: &[&Event]) -> BTreeSet<String> {
+        events.iter().map(|event| hex::encode(event.id())).collect()
+    }
+
+    fn listed(rows: &[&Value]) -> BTreeSet<String> {
+        rows.iter()
+            .map(|row| row["event"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// Three invitations open at once: three adds by the admin that each cite the create. The
+    /// resolver reports the spec's `author_fork`, one row per add, and each row says
+    /// `accepted_adds_only`. A later change that cites all three joins the branches and leaves
+    /// the fork as it was.
+    #[test]
+    fn group_show_marks_a_fork_of_accepted_adds_by_one_admin() {
+        let [admin, b, c, d] = [1, 2, 3, 4].map(identity);
+        let root = create(&admin);
+        let [to_b, to_c, to_d] = [&b, &c, &d].map(|member| add(&admin, &root, &[&root], member));
+        let rows = conflicts(&admin, &[&root, &to_b, &to_c, &to_d]);
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        for row in &rows {
+            assert_eq!(row["kind"], "author_fork");
+            assert_eq!(row["member"], json!(admin.id()));
+            assert_eq!(row["accepted"], true);
+            assert_eq!(row["conflict_index"], 0);
+            assert_eq!(row["accepted_adds_only"], true, "{row}");
+        }
+        assert_eq!(
+            listed(&rows.iter().collect::<Vec<_>>()),
+            ids(&[&to_b, &to_c, &to_d])
+        );
+        let promote = event(
+            &admin,
+            &root,
+            &[&to_b, &to_c, &to_d],
+            EventBody::Promote(c.id()),
+        );
+        assert_eq!(
+            conflicts(&admin, &[&root, &to_b, &to_c, &to_d, &promote]),
+            rows
+        );
+    }
+
+    /// Every other author fork says `accepted_adds_only: false`, and every other kind of conflict
+    /// has no such field: the app still shows them all.
+    #[test]
+    fn group_show_marks_every_other_fork_as_not_only_accepted_adds() {
+        let [admin, b, c, d, b_new] = [1, 2, 3, 4, 5].map(identity);
+        let root = create(&admin);
+        let to_b = add(&admin, &root, &[&root], &b);
+        let to_c_after_b = add(&admin, &root, &[&to_b], &c);
+        let remove_b = event(&admin, &root, &[&to_b], EventBody::Remove(b.id()));
+        let promote_b = event(&admin, &root, &[&to_b], EventBody::Promote(b.id()));
+
+        // An add and a removal by one admin at the same time.
+        let rows = conflicts(&admin, &[&root, &to_b, &to_c_after_b, &remove_b]);
+        let mixed = forks(&rows);
+        assert_eq!(listed(&mixed), ids(&[&to_c_after_b, &remove_b]));
+
+        // An add and a role change by one admin at the same time.
+        let rows = conflicts(&admin, &[&root, &to_b, &to_c_after_b, &promote_b]);
+        let role_and_add = forks(&rows);
+        assert_eq!(listed(&role_and_add), ids(&[&to_c_after_b, &promote_b]));
+
+        // Two role changes by one admin at the same time.
+        let promote_b_late = event(&admin, &root, &[&to_c_after_b], EventBody::Promote(b.id()));
+        let promote_c = event(&admin, &root, &[&to_c_after_b], EventBody::Promote(c.id()));
+        let rows = conflicts(
+            &admin,
+            &[&root, &to_b, &to_c_after_b, &promote_b_late, &promote_c],
+        );
+        let roles = forks(&rows);
+        assert_eq!(listed(&roles), ids(&[&promote_b_late, &promote_c]));
+
+        // A member who is no admin: two leaves at the same time fork; their adds are refused and
+        // fork nothing.
+        let leave = event(&b, &root, &[&to_b], EventBody::Leave);
+        let leave_later = event(&b, &root, &[&to_c_after_b], EventBody::Leave);
+        let rows = conflicts(&admin, &[&root, &to_b, &to_c_after_b, &leave, &leave_later]);
+        let not_admin = forks(&rows);
+        assert_eq!(listed(&not_admin), ids(&[&leave, &leave_later]));
+        assert!(not_admin.iter().all(|row| row["member"] == json!(b.id())));
+        let b_adds_c = add(&b, &root, &[&to_b], &c);
+        let b_adds_d = add(&b, &root, &[&to_b], &d);
+        assert!(conflicts(&admin, &[&root, &to_b, &b_adds_c, &b_adds_d]).is_empty());
+
+        // Adds from the same membership that a concurrent removal of their author defeats: the
+        // second admin removes the first while the first adds two people.
+        let to_c_late = add(&admin, &root, &[&promote_b], &c);
+        let to_d_late = add(&admin, &root, &[&promote_b], &d);
+        let remove_admin = event(&b, &root, &[&promote_b], EventBody::Remove(admin.id()));
+        let rows = conflicts(
+            &admin,
+            &[
+                &root,
+                &to_b,
+                &promote_b,
+                &to_c_late,
+                &to_d_late,
+                &remove_admin,
+            ],
+        );
+        let defeated = forks(&rows);
+        assert_eq!(listed(&defeated), ids(&[&to_c_late, &to_d_late]));
+        assert!(defeated.iter().all(|row| row["accepted"] == false));
+
+        // An add beside a replacement of a removed member's key: both are adds, one replaces.
+        let replace_b = event(
+            &admin,
+            &root,
+            &[&remove_b],
+            EventBody::Add {
+                identity: b_new.public_key(),
+                replaces: Some(b.id()),
+                label: String::new(),
+            },
+        );
+        let to_c_after_removal = add(&admin, &root, &[&remove_b], &c);
+        let rows = conflicts(
+            &admin,
+            &[&root, &to_b, &remove_b, &replace_b, &to_c_after_removal],
+        );
+        let replacement = forks(&rows);
+        assert_eq!(
+            listed(&replacement),
+            ids(&[&replace_b, &to_c_after_removal])
+        );
+        assert!(replacement.iter().all(|row| row["accepted"] == true));
+
+        // One report per author: a change made from the old membership joins a fork of adds, and
+        // the whole fork shows.
+        let to_c = add(&admin, &root, &[&root], &c);
+        let rows = conflicts(&admin, &[&root, &to_b, &to_c, &promote_b]);
+        let joined = forks(&rows);
+        assert_eq!(listed(&joined), ids(&[&to_b, &to_c, &promote_b]));
+
+        for (case, fork) in [
+            ("an add and a removal", mixed),
+            ("an add and a role change", role_and_add),
+            ("two role changes", roles),
+            ("not an admin", not_admin),
+            ("defeated adds", defeated),
+            ("a replacement", replacement),
+            ("joined by a change", joined),
+        ] {
+            assert!(!fork.is_empty(), "{case}");
+            for row in fork {
+                assert_eq!(row["accepted_adds_only"], false, "{case}: {row}");
+            }
+        }
+
+        // Both admins remove each other: a `mutual_removal`, with no such field.
+        let remove_b_admin = event(&admin, &root, &[&promote_b], EventBody::Remove(b.id()));
+        let rows = conflicts(
+            &admin,
+            &[&root, &to_b, &promote_b, &remove_b_admin, &remove_admin],
+        );
+        assert!(!rows.is_empty());
+        for row in &rows {
+            assert_eq!(row["kind"], "mutual_removal", "{row}");
+            assert!(row.get("accepted_adds_only").is_none(), "{row}");
+        }
+    }
 }

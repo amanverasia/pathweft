@@ -53,6 +53,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
+#[path = "chat_order.rs"]
+mod chat_order;
+
 const STORE_VERSION: u8 = 1;
 pub(crate) const MAX_MESSAGES: usize = 256; // §8, D-17
 pub(crate) const MAX_STUBS: usize = 256; // §8, D-17
@@ -487,6 +490,22 @@ pub(crate) struct ChatRow {
     pub(crate) seq: u64,
     pub(crate) received_at_ms: u64,
     pub(crate) text: Option<String>,
+    /// Counted in [`ChatPage::earlier`].
+    pub(crate) earlier: bool,
+}
+
+/// One page of the chat in chat order (E-72, `chat_order.rs`).
+pub(crate) struct ChatPage {
+    pub(crate) rows: Vec<ChatRow>,
+    /// The `start` of the next, older page.
+    pub(crate) next: Option<usize>,
+    /// The visible row that arrived last, which a chat passes back as `since`.
+    pub(crate) last_arrived: Option<MessageId>,
+    /// Only when `since` names a visible row: the IDs of the incoming texts (not the owner's,
+    /// not retracted) that arrived after it and stand above a visible row that arrived no later
+    /// than it, in ID order (at most every held message). Those on the page are marked `earlier`.
+    /// A row that was there already and moved up is not one of them.
+    pub(crate) earlier: Option<Vec<MessageId>>,
 }
 
 /// One of the owner's own signed items, for the group outbox.
@@ -999,7 +1018,29 @@ impl MessageStore {
             seq: record.signed.seq(),
             received_at_ms: record.received_at_ms,
             text,
+            earlier: false,
         })
+    }
+
+    /// Every held record in chat order (E-72): never above an item it had seen, one author's
+    /// items by number, and the rest as they arrived, a late one just above the first item that
+    /// had seen it (`chat_order.rs`). Records the chat does not show still link the others.
+    fn in_chat_order(&self) -> Vec<&Record> {
+        let records: Vec<&Record> = self.records.values().collect();
+        let items: Vec<chat_order::Item> = records
+            .iter()
+            .map(|record| chat_order::Item {
+                author: record.author(),
+                seq: record.signed.seq(),
+                fingerprint: fingerprint_of(record),
+                seen: &record.signed.header().seen,
+                arrival: record.arrival,
+            })
+            .collect();
+        chat_order::order(&items)
+            .into_iter()
+            .map(|index| records[index])
+            .collect()
     }
 
     /// An ID from a different group, a control row and a hidden message all look absent.
@@ -1019,37 +1060,75 @@ impl MessageStore {
 
     /// Count only chat rows when paging. Neither hidden stubs nor control records can create
     /// a hole in an app page. Read just this page's text, with the latest page at offset zero.
+    /// Every page is a slice of one order of the whole store (E-72), so for one state of the
+    /// store no row is on two pages or on none.
     pub(super) fn chat_page(
         &self,
         identity: &Identity,
         blocked: &[NodeId],
         start: usize,
         limit: usize,
-    ) -> Result<(Vec<ChatRow>, Option<usize>)> {
-        let mut rows: Vec<_> = self
-            .records
-            .values()
+        since: Option<MessageId>,
+    ) -> Result<ChatPage> {
+        let rows: Vec<&Record> = self
+            .in_chat_order()
+            .into_iter()
             .filter(|record| record.visible_in_chat(blocked))
             .collect();
-        rows.sort_by_key(|record| record.arrival);
+        let last_arrived = rows
+            .iter()
+            .max_by_key(|record| record.arrival)
+            .map(|record| record.id());
+        let earlier: Option<BTreeSet<MessageId>> = since
+            .and_then(|since| rows.iter().find(|record| record.id() == since))
+            .map(|anchor| {
+                let mark = anchor.arrival;
+                // The lowest row that was there already; the anchor itself is one.
+                let bottom = rows
+                    .iter()
+                    .rposition(|record| record.arrival <= mark)
+                    .unwrap_or(0);
+                rows[..bottom]
+                    .iter()
+                    .filter(|record| {
+                        record.arrival > mark
+                            && record.kind == Kind::Message
+                            && record.retracted.is_none()
+                            && record.author() != identity.id()
+                    })
+                    .map(|record| record.id())
+                    .collect()
+            });
         let end = rows.len().saturating_sub(start);
         let first = end.saturating_sub(limit);
         let next = (first > 0).then(|| start + limit);
         let page = rows[first..end]
             .iter()
-            .map(|record| self.chat_row(identity, record))
+            .map(|record| {
+                let mut row = self.chat_row(identity, record)?;
+                row.earlier = earlier
+                    .as_ref()
+                    .is_some_and(|earlier| earlier.contains(&row.id));
+                Ok(row)
+            })
             .collect::<Result<_>>()?;
-        Ok((page, next))
+        Ok(ChatPage {
+            rows: page,
+            next,
+            last_arrived,
+            earlier: earlier.map(|earlier| earlier.into_iter().collect()),
+        })
     }
 
     /// Read markers are local to the app. Include the whole retained set (at most 256
-    /// messages), so a page boundary, clock change or retraction cannot skew its count.
+    /// messages), so a page boundary, clock change or retraction cannot skew its count. The
+    /// preview is the last row in chat order, the one the chat shows at its bottom.
     pub(super) fn chat_activity(
         &self,
         identity: &Identity,
         blocked: &[NodeId],
     ) -> Result<(Option<ChatRow>, Vec<MessageId>)> {
-        let (mut latest, _) = self.chat_page(identity, blocked, 0, 1)?;
+        let mut latest = self.chat_page(identity, blocked, 0, 1, None)?.rows;
         let incoming = self
             .records
             .values()

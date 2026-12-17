@@ -1,0 +1,12 @@
+<resources>
+    <!-- One chat (D-56). The ids it shares with today's tests (group_chat_*, chat_delete, chat_delivery) are in ids.xml. -->
+    <item name="chat_back" type="id" />
+    <item name="chat_menu" type="id" />
+    <item name="chat_header" type="id" />
+    <item name="chat_group_details" type="id" />
+    <item name="chat_trace" type="id" />
+    <item name="chat_count" type="id" />
+    <item name="chat_write" type="id" />
+    <item name="chat_copy" type="id" />
+    <item name="chat_report" type="id" />
+</resources>

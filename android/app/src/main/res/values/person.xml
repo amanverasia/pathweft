@@ -1,0 +1,108 @@
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- The page of one person and the list of people (D-56, "Person"). The name of each text is "person_" and the name
+         of its entry in PersonModel.kt, in lower case. The person's gender is not known, so no text says "he" or "she". -->
+    <string name="person_status_path_open">Path open</string>
+    <string name="person_status_path_direct">Path open, direct</string>
+    <string name="person_status_path_hops" tools:ignore="PluralsCandidate">Path open, %1$d hops</string>
+    <string name="person_status_path_through_others">Path open, through other devices</string>
+    <string name="person_status_fixed">Fixed route</string>
+    <string name="person_status_fixed_text">Set by hand in Settings. Messages go that way.</string>
+    <string name="person_status_no_path">No path right now</string>
+    <string name="person_status_looking">Looking for a path…</string>
+    <string name="person_status_off">Pathweft is off</string>
+    <string name="person_status_off_text">Messages wait on this phone.</string>
+    <string name="person_status_starting">Starting…</string>
+    <string name="person_status_blocked">Blocked</string>
+    <string name="person_status_blocked_text">Messages from %1$s are dropped before any app sees them, with no receipt. Nothing can be sent to them.</string>
+    <string name="person_status_not_contact">Not among your contacts</string>
+    <string name="person_status_not_contact_text">Their card has to be added before you can write to them.</string>
+    <string name="person_blocked_member">Their messages in your groups are hidden here. They are not told.</string>
+
+    <string name="person_found_and_answer">Found %1$s, last answer %2$s</string>
+    <string name="person_found">Found %1$s</string>
+    <string name="person_last_answer">Last answer %1$s</string>
+    <string name="person_last_reached">Last reached %1$s</string>
+    <string name="person_not_reached_yet">Not reached yet</string>
+    <string name="person_looking">Looking…</string>
+    <plurals name="person_messages_waiting">
+        <item quantity="one">%1$d message waiting</item>
+        <item quantity="other">%1$d messages waiting</item>
+    </plurals>
+    <string name="person_waiting_go_out">Waiting messages go out by themselves as soon as there is a path.</string>
+    <string name="person_finding_off">Finding paths is switched off, so %1$s is not looked for out of direct reach.</string>
+    <string name="person_yesterday">yesterday</string>
+
+    <string name="person_this_phone">This phone</string>
+    <string name="person_link_bluetooth">Bluetooth</string>
+    <string name="person_link_wifi">Wi-Fi</string>
+    <string name="person_link_direct_wifi">Direct Wi-Fi</string>
+    <string name="person_link_other">Another connection</string>
+    <string name="person_link_fixed">Fixed route</string>
+    <string name="person_another_device">Another device</string>
+    <plurals name="person_other_devices">
+        <item quantity="one">%1$d other device</item>
+        <item quantity="other">%1$d other devices</item>
+    </plurals>
+    <string name="person_some_devices">Other devices</string>
+    <string name="person_device_note">Passes your sealed messages on and can’t read them. Pathweft doesn’t know whose it is.</string>
+    <string name="person_devices_note">They pass your sealed messages on and can’t read them. Pathweft doesn’t know whose they are.</string>
+    <string name="person_maybe_devices">Other devices may be in between</string>
+
+    <string name="person_write_to">Write to %1$s</string>
+
+    <string name="person_code_title">Safety code</string>
+    <string name="person_code_note">Compare it when you meet. If %1$s sees the same digits, you are really writing to %1$s.</string>
+    <string name="person_code_looking_up">Looking it up…</string>
+    <string name="person_code_unknown">There is none, because %1$s is not among your contacts.</string>
+    <string name="person_code_failed">It could not be read: %1$s</string>
+    <string name="person_code_description">Safety code: %1$s</string>
+
+    <string name="person_encryption_title">Encryption</string>
+    <string name="person_keys_change">Keys change as you write (experimental)</string>
+    <string name="person_keys_starting">Keys change as you write (experimental). The new keys count once %1$s answers.</string>
+    <string name="person_keys_next">Keys change as you write (experimental). New keys start with the next message.</string>
+    <string name="person_keys_not_yet">Keys start to change once messages have gone both ways (experimental).</string>
+    <string name="person_keys_stay">Keys stay the same. Changing them as you write is off in Settings.</string>
+    <string name="person_strict_title">Ask me before new keys are used</string>
+    <string name="person_strict_on">If %1$s’s phone starts new keys, for example after a reinstall, its messages wait for your answer.</string>
+    <string name="person_strict_off">New keys from %1$s’s phone are accepted by themselves.</string>
+    <string name="person_strict_state_on">On</string>
+    <string name="person_strict_state_off">Off</string>
+    <string name="person_need_restart">%1$s’s phone asks to start new keys. Compare the safety code before you answer.</string>
+    <string name="person_answer">Answer</string>
+    <string name="person_request_approved">You approved new keys (asked %1$s). Their messages arrive when %2$s’s phone sends again.</string>
+    <string name="person_restart_pending">%1$s’s phone started new keys %2$s. Not confirmed yet.</string>
+    <string name="person_peer_silent">Your last 20 messages on these keys had no answer. %1$s’s phone may be off, or may not change keys any more. Nothing switches back by itself.</string>
+    <string name="person_restarted">New keys %1$s, after %2$s’s phone proved it holds them.</string>
+    <string name="person_lost">Keys lost %1$s. New ones start with the next message.</string>
+    <string name="person_fallback_note">The first messages on the new keys were protected only like ordinary sealed messages.</string>
+    <string name="person_unexpected">If you did not expect new keys, check with %1$s in person or by a voice call.</string>
+
+    <string name="person_apps_title">Apps that may reach %1$s</string>
+    <string name="person_apps_chat">Chat</string>
+    <string name="person_apps_blocked">None while %1$s is blocked</string>
+    <string name="person_apps_none">None</string>
+    <string name="person_mailbox_active">Mailbox label active: %1$s can leave messages for you at your relay. Blocking removes it.</string>
+    <string name="person_mailbox_removing">Their mailbox label is being removed at your relay; the node keeps trying until it answers.</string>
+
+    <string name="person_block">Block %1$s</string>
+    <string name="person_unblock">Unblock %1$s</string>
+    <string name="person_menu_rename">Rename</string>
+    <string name="person_menu_mailbox">Mailbox drop-off</string>
+    <string name="person_menu_report">Report</string>
+
+    <string name="person_people_blocked">Blocked</string>
+    <string name="person_people_blocked_note">Messages from blocked contacts are dropped before any app sees them, with no receipt.</string>
+    <string name="person_people_empty">Nobody added yet. Meet in person and scan each other’s card.</string>
+    <string name="person_people_all_blocked">Everybody you added is blocked.</string>
+    <string name="person_people_not_contact">Not among your contacts</string>
+    <string name="person_people_blocked_description">%1$s, blocked</string>
+
+    <!-- Written by the activities themselves. -->
+    <string name="person_back">Back</string>
+    <string name="person_more">More options</string>
+    <string name="person_people_title">People</string>
+    <string name="person_people_failed">Your people could not be read: %1$s</string>
+    <string name="person_block_title">Block %1$s?</string>
+    <string name="person_unblock_title">Unblock %1$s?</string>
+</resources>

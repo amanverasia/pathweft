@@ -78,6 +78,7 @@ pub struct LinkId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkKind {
     Lan,
+    DirectWifi,
     Ble,
     Other,
 }
@@ -85,6 +86,7 @@ impl LinkKind {
     pub fn cost(self) -> u32 {
         match self {
             Self::Lan => 1,
+            Self::DirectWifi => 2,
             Self::Ble | Self::Other => 4,
         }
     }
@@ -1206,17 +1208,21 @@ impl Discovery {
         });
     }
 
-    /// Tells the neighbour on `link` at which other Bluetooth links we are its other end, too. We
-    /// do not know which of them lead to it, so there is an entry for each, the known ones first.
+    /// Tells the neighbour on `link` at which other adapter links of the same kind we are its other
+    /// end, too. We do not know which of them lead to it, so there is an entry for each, the known ones first.
     fn same_ends(&self, link: LinkId) -> Vec<Code> {
-        let Some((on, twins)) = self
+        let Some((on, this_kind, twins)) = self
             .links
             .get(&link)
-            .and_then(|l| Some((l.handshake?, &l.twins)))
+            .and_then(|l| Some((l.handshake?, l.kind, &l.twins)))
         else {
             return Vec::new();
         };
-        let mut others: Vec<_> = self.links.iter().filter(|(k, _)| **k != link).collect();
+        let mut others: Vec<_> = self
+            .links
+            .iter()
+            .filter(|(k, l)| **k != link && l.kind == this_kind)
+            .collect();
         others.sort_by_key(|(k, _)| !twins.contains(k));
         let entry = |l: &LinkState| {
             let other = l.handshake?;
@@ -1226,10 +1232,11 @@ impl Discovery {
         entries.take(MAX_SAME_END).collect()
     }
 
-    /// Two phones that dial each other have two links, and a phone that changed its Bluetooth
-    /// address is dialled once more (E-40). Each link takes one of the few seats on both sides,
-    /// so one is enough. A greeting that came in on `link` shows which of our other links have the
-    /// same neighbour. Returns whether it has any, and those that deserve a greeting now.
+    /// Two phones that dial each other have two links of the same kind, and a phone that changed
+    /// its Bluetooth address is dialled once more (E-40). Each link takes one of the few seats on
+    /// both sides, so one per link kind is enough. A greeting that came in on `link` shows which
+    /// of our other same-kind links have the same neighbour. Returns whether it has any, and those
+    /// that deserve a greeting now.
     fn on_twins(
         &mut self,
         now: u64,
@@ -1239,9 +1246,9 @@ impl Discovery {
         outs: &mut Vec<Output>,
     ) -> (bool, BTreeSet<LinkId>) {
         let none = (false, BTreeSet::new());
-        let Some(on) = self.links.get_mut(&link).and_then(|l| {
+        let Some((on, this_kind)) = self.links.get_mut(&link).and_then(|l| {
             l.theirs = Some(code);
-            l.handshake
+            Some((l.handshake?, l.kind))
         }) else {
             return none;
         };
@@ -1250,6 +1257,7 @@ impl Discovery {
             .iter()
             .filter(|(k, l)| {
                 **k != link
+                    && l.kind == this_kind
                     && l.handshake.is_some_and(|other| {
                         heard.contains(&same_end(&l.code, &on.binding, &other.binding))
                     })
@@ -1345,19 +1353,27 @@ impl Discovery {
             self.heard.push_back((code, now));
             true
         };
-        // Bind only where the sender echoed *our* code for that link.
-        let matched: Vec<LinkId> = self
-            .links
-            .iter()
-            .filter(|(_, l)| heard.contains(&echo(&l.code, &code)))
-            .map(|(k, _)| *k)
-            .collect();
+        // A greeting can echo codes heard through other neighbours. When the transport identifies
+        // the arrival link, require its echo. Keep an existing binding when an unattributed
+        // greeting echoes it, and use link order only for a new unattributed binding.
+        let matched = |link: &LinkState| heard.contains(&echo(&link.code, &code));
+        let chosen = match arrived {
+            Some(link) => self.links.get(&link).filter(|l| matched(l)).map(|_| link),
+            None => match self.resolve(now, &code) {
+                Some(link) => matched(&self.links[&link]).then_some(link),
+                None => self
+                    .links
+                    .iter()
+                    .find(|(_, l)| matched(l))
+                    .map(|(id, _)| *id),
+            },
+        };
         let (twins, mut greet) = match arrived {
             Some(link) => self.on_twins(now, link, code, heard, outs),
             None => (false, BTreeSet::new()),
         };
         let mut new_neighbour = false;
-        if let Some(p) = matched.first().map(|p| self.stays(*p))
+        if let Some(p) = chosen.map(|p| self.stays(p))
             && (self.bindings.contains_key(&code) || self.bindings.len() < MAX_BINDINGS)
         {
             let known = |b: &Binding| b.link == p && b.expires > now;

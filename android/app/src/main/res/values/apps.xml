@@ -1,0 +1,109 @@
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- The Apps place and the page of one app. The name of each text is "apps_" and the name of its entry in AppsText.kt, in lower case. -->
+    <string name="apps_title">Apps</string>
+    <string name="apps_intro">Other apps can use your Pathweft network. Each one reaches only the people you pick.</string>
+    <string name="apps_asking_title">Asks for access</string>
+    <string name="apps_allowed_title">Allowed</string>
+    <string name="apps_no_access_title">Without access</string>
+    <string name="apps_nobody_yet">Can’t reach anyone yet</string>
+    <string name="apps_nobody">Can’t reach anyone</string>
+    <string name="apps_review">Review</string>
+    <string name="apps_review_description">Review %1$s</string>
+    <string name="apps_asks_description">%1$s asks for access</string>
+    <string name="apps_no_access_description">%1$s, without access</string>
+    <string name="apps_chat">Chat</string>
+    <string name="apps_built_in">Built in.</string>
+    <string name="apps_built_in_with">Built in. %1$s</string>
+    <string name="apps_names_more" tools:ignore="PluralsCandidate">%1$s and %2$d more</string>
+    <string name="apps_name_with_id">%1$s (%2$s)</string>
+    <string name="apps_kept_side" tools:ignore="PluralsCandidate">%1$d of %2$d\nmessages kept</string>
+    <string name="apps_no_other_apps">No other app has asked for access yet.</string>
+    <string name="apps_stopped_note">Turn on the network to see the messages and groups kept for each app.</string>
+    <string name="apps_full">The space for app messages is full. New ones are refused until some are read or deleted.</string>
+    <string name="apps_list_error">The list of apps could not be read. %1$s</string>
+
+    <string name="apps_back">Back</string>
+    <string name="apps_page_asks">This app asks to use your Pathweft network.</string>
+    <string name="apps_page_allowed">This app may use your Pathweft network.</string>
+    <string name="apps_page_no_access">This app may not use your Pathweft network. What is still kept for it is below.</string>
+    <string name="apps_page_gone">Nothing is kept for this app here.</string>
+    <string name="apps_page_chat_kept">These messages came for the name of the built-in chat, the way messages come for other apps. Nothing on this phone reads them.</string>
+    <string name="apps_changed">This request changed. Open it again.</string>
+    <string name="apps_origin_installed">%1$s, installed %2$s</string>
+    <string name="apps_reach_title">Whom may it reach?</string>
+    <string name="apps_reach_text">It can write to them, and they to it, only inside %1$s.</string>
+    <string name="apps_reach_nobody_added">You have not added anyone yet. Add people on the Network screen first.</string>
+    <string name="apps_reach_reading">Reading your people…</string>
+    <string name="apps_people_problem">One of your saved people cannot be chosen: %1$s</string>
+    <string name="apps_person_blocked">Blocked. It can’t reach them.</string>
+    <string name="apps_person_gone">No longer one of your people</string>
+    <string name="apps_person_chosen">Chosen</string>
+    <string name="apps_person_not_chosen">Not chosen</string>
+    <string name="apps_limit" tools:ignore="PluralsCandidate">Choose up to %1$d people. Take one away to choose another.</string>
+    <string name="apps_groups_title">Groups</string>
+    <string name="apps_groups_text">It may make groups with these people</string>
+    <string name="apps_groups_list_title">Its groups</string>
+    <string name="apps_groups_stopped">Turn on the network to see its groups.</string>
+    <string name="apps_group_member">You are a member</string>
+    <string name="apps_group_not_member">You are not a member</string>
+    <string name="apps_group_no_name">Group, name not known</string>
+    <string name="apps_messages_title">Messages kept for it</string>
+    <string name="apps_messages_use" tools:ignore="PluralsCandidate">%1$d of %2$d messages, %3$s of %4$s. Each one is deleted 7 days after it arrives.</string>
+    <string name="apps_messages_none">None right now.</string>
+    <string name="apps_messages_full">Full: new messages for it are refused.</string>
+    <string name="apps_messages_stopped">Turn on the network to see the messages kept for it.</string>
+    <string name="apps_delete_messages">Delete them</string>
+    <string name="apps_delete_messages_title">Delete the messages kept for %1$s?</string>
+    <string name="apps_delete">Delete</string>
+    <string name="apps_end">End access</string>
+    <string name="apps_end_title">End access for %1$s?</string>
+    <string name="apps_end_text">It can no longer reach anyone through Pathweft, and its waiting messages to people are cancelled. Group messages it already wrote still go out. The messages kept for it stay until they expire or you delete them.</string>
+    <string name="apps_footnote">It never sees your chats, your other people or the messages of other apps. You can change or end this at any time.</string>
+    <string name="apps_refuse">Refuse</string>
+    <string name="apps_allow">Allow</string>
+    <string name="apps_undo">Undo</string>
+    <string name="apps_save">Save</string>
+    <string name="apps_kib">%1$d KiB</string>
+    <string name="apps_busy">Pathweft is busy. Try again.</string>
+
+    <plurals name="apps_people">
+        <item quantity="one">%1$d person</item>
+        <item quantity="other">%1$d people</item>
+    </plurals>
+    <plurals name="apps_groups">
+        <item quantity="one">%1$d group</item>
+        <item quantity="other">%1$d groups</item>
+    </plurals>
+    <plurals name="apps_messages_kept">
+        <item quantity="one">%1$d message kept</item>
+        <item quantity="other">%1$d messages kept</item>
+    </plurals>
+    <plurals name="apps_allow_for">
+        <item quantity="one">Allow for %1$d person</item>
+        <item quantity="other">Allow for %1$d people</item>
+    </plurals>
+    <plurals name="apps_save_for">
+        <item quantity="one">Save for %1$d person</item>
+        <item quantity="other">Save for %1$d people</item>
+    </plurals>
+    <plurals name="apps_waiting">
+        <item quantity="one">%1$d of its messages waits to go out.</item>
+        <item quantity="other">%1$d of its messages wait to go out.</item>
+    </plurals>
+    <plurals name="apps_expired">
+        <item quantity="one">%1$d was deleted 7 days after it arrived.</item>
+        <item quantity="other">%1$d were deleted 7 days after they arrived.</item>
+    </plurals>
+    <plurals name="apps_key_changes">
+        <item quantity="one">%1$d key change waits for you</item>
+        <item quantity="other">%1$d key changes wait for you</item>
+    </plurals>
+    <plurals name="apps_space">
+        <item quantity="one">All apps together keep %2$s of %3$s here, with room for %1$d more message.</item>
+        <item quantity="other">All apps together keep %2$s of %3$s here, with room for %1$d more messages.</item>
+    </plurals>
+    <plurals name="apps_delete_messages_text">
+        <item quantity="one">The message kept for it is deleted. It cannot get it back.</item>
+        <item quantity="other">All %1$d messages kept for it are deleted. It cannot get them back.</item>
+    </plurals>
+</resources>

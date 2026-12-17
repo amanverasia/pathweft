@@ -230,7 +230,7 @@ impl AdapterHello {
         ensure!(
             matches!(
                 attach.kind,
-                DiscoveryLinkKind::Ble | DiscoveryLinkKind::Other
+                DiscoveryLinkKind::Ble | DiscoveryLinkKind::DirectWifi | DiscoveryLinkKind::Other
             ),
             "unsupported adapter link kind {:?}",
             attach.kind
@@ -1094,6 +1094,19 @@ impl LinkPool {
         self.live_tcp(addr, None)
     }
 
+    /// End the pooled link to `addr` that was dialled without an expected peer, in good order,
+    /// because its neighbour left (E-18). The next send to `addr` dials again.
+    pub(crate) fn close_tcp(&self, addr: SocketAddr) {
+        let key = PoolKey {
+            addr,
+            expected_peer: None,
+        };
+        let removed = self.pool.lock().unwrap().remove(&key);
+        if let Some(handle) = removed {
+            tokio::spawn(async move { handle.close().await });
+        }
+    }
+
     pub(crate) fn live_tcp(
         &self,
         addr: SocketAddr,
@@ -1140,6 +1153,7 @@ impl LinkPool {
                 expected_peer,
             },
             allow,
+            |_| {},
         )
         .await
     }
@@ -1189,13 +1203,24 @@ impl LinkPool {
         self: &Arc<Self>,
         key: PoolKey,
     ) -> std::result::Result<OutboundHandle, HandshakeError> {
-        self.ensure_tcp_if(key, &|| true).await
+        self.ensure_tcp_if(key, &|| true, |_| {}).await
+    }
+
+    /// Reports the result only when a socket dial or handshake was actually attempted.
+    pub(crate) async fn ensure_lan(
+        self: &Arc<Self>,
+        key: PoolKey,
+        allow: &(dyn Fn() -> bool + Send + Sync),
+        report: impl FnOnce(bool) + Send,
+    ) -> std::result::Result<OutboundHandle, HandshakeError> {
+        self.ensure_tcp_if(key, allow, report).await
     }
 
     async fn ensure_tcp_if(
         self: &Arc<Self>,
         key: PoolKey,
         allow: &(dyn Fn() -> bool + Send + Sync),
+        report: impl FnOnce(bool) + Send,
     ) -> std::result::Result<OutboundHandle, HandshakeError> {
         if self.is_shutting_down() {
             return Err(HandshakeError::Io(std::io::Error::new(
@@ -1254,6 +1279,7 @@ impl LinkPool {
         })
         .await;
         drop(hs_permit);
+        report(matches!(stream_res, Ok(Ok(_))));
 
         let protected = match stream_res {
             Ok(Ok(p)) => p,
@@ -1309,7 +1335,11 @@ impl LinkPool {
                     Box::pin(async move {
                         if let Some(state) = state_weak.upgrade()
                             && let Err(err) = state
-                                .dispatch_network_frame_on(&frame, Some(&context))
+                                .dispatch_network_frame_from(
+                                    &frame,
+                                    Some(&context),
+                                    Some(crate::node::DiscoveryTcpArrival::Dialled(key.addr)),
+                                )
                                 .await
                         {
                             state.record_rejected(&err);

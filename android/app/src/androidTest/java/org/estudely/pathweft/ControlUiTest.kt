@@ -488,11 +488,15 @@ class ControlUiTest {
             assertTrue(NodeController.running)
             assertEquals(listener, NodeController.snapshot.getString("listen"))
             await("name saved") { name() == "Tess" }
+            // The list of people, then the page of the person, where Rename is in the menu at the top.
             view("contacts").click()
+            view("person_list_row").click()
+            view("person_block") // The menu offers Rename once the person was read.
+            view("person_more").click()
             view("contact_rename").click()
             settled(By.res(packageName, "contact_name"), "new name").text = "Tessa"
             settled(By.res("android", "button1"), "Save").click()
-            assertTrue(device.wait(Until.hasObject(By.textStartsWith("Tessa · ")), 5000))
+            assertTrue(device.wait(Until.hasObject(By.res(packageName, "person_title").text("Tessa")), 5000))
             assertEquals("Tessa", name())
         } finally {
             device.setOrientationNatural()
@@ -987,11 +991,20 @@ class ControlUiTest {
         }
     }
 
-    @Test fun n_contactMailboxDropNeedsRunningNetwork() = withMailboxDropContact {
+    /** The list of people, the page of the person, and Mailbox drop-off in its menu at the top. */
+    private fun openMailboxDrop() {
         view("contacts").click()
+        view("person_list_row").click()
+        view("person_block") // The menu offers Mailbox drop-off once the person was read.
+        view("person_more").click()
         view("contact_mailbox_drop").click()
+    }
+
+    @Test fun n_contactMailboxDropNeedsRunningNetwork() = withMailboxDropContact {
+        openMailboxDrop()
         assertTrue(view("contact_mailbox_drop_status").text.contains("Start the network first"))
         assertFalse(device.hasObject(By.text("Set manual target")))
+        device.pressBack()
         device.pressBack()
         device.pressBack()
     }
@@ -1004,8 +1017,7 @@ class ControlUiTest {
         val initial = mailboxDropRequest("mailbox_drop_status", contact)
         assertEquals("unset", initial.getString("source"))
         try {
-            view("contacts").click()
-            view("contact_mailbox_drop").click()
+            openMailboxDrop()
             fun statusHas(words: String) {
                 // The dialog is rebuilt after each action, so its scroll view can go away between
                 // the check and the scroll; that is not a failure.
@@ -1040,6 +1052,7 @@ class ControlUiTest {
             statusHas("You paused automatic drop-off")
             assertTrue(view("contact_mailbox_drop_status").text.contains("Usable target: none"))
             assertFalse(action("Retry last update").isEnabled)
+            device.pressBack()
             device.pressBack()
             device.pressBack()
         } finally {

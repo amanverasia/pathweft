@@ -73,10 +73,12 @@ impl Fixture {
     fn texts(&self, to: &Identity) -> Vec<(String, DeliveryState)> {
         let rows: Vec<_> = self.outbox.personal_index().unwrap().collect();
         rows.into_iter()
-            .filter(|(contact, ..)| *contact == to.id())
-            .map(|(_, id, _, state)| {
-                let text = self.outbox.personal_text(&self.owner, to.public_key(), id);
-                (text.unwrap(), state)
+            .filter(|row| row.contact == to.id())
+            .map(|row| {
+                let text = self
+                    .outbox
+                    .personal_text(&self.owner, to.public_key(), row.id);
+                (text.unwrap(), row.state)
             })
             .collect()
     }
@@ -289,7 +291,7 @@ fn a_deleted_message_or_conversation_leaves_no_text_behind() {
     assert!(!history.contains(&ids[0].to_string()));
     assert_eq!(f.texts(&ann).len(), 20);
     let rows = f.outbox.personal_index().unwrap();
-    let ids: HashSet<_> = rows.map(|(_, id, ..)| id).collect();
+    let ids: HashSet<_> = rows.map(|row| row.id).collect();
     assert_eq!(f.outbox.forget_texts(ann.id(), &ids).unwrap(), 20);
     for _ in 0..2 {
         assert!(f.texts(&ann).is_empty());

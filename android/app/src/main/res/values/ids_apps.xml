@@ -1,0 +1,24 @@
+<resources>
+    <!-- The Apps place and the page of one app (D-56 step 2). The list keeps app_access_list, the switch app_groups_switch. -->
+    <item name="apps_row" type="id" />
+    <item name="apps_row_title" type="id" />
+    <item name="apps_row_package" type="id" />
+    <item name="apps_row_text" type="id" />
+    <item name="apps_row_side" type="id" />
+    <item name="apps_review" type="id" />
+    <item name="apps_note" type="id" />
+    <item name="apps_page" type="id" />
+    <item name="apps_page_back" type="id" />
+    <item name="apps_page_title" type="id" />
+    <item name="apps_page_origin" type="id" />
+    <item name="apps_page_list" type="id" />
+    <item name="apps_page_person" type="id" />
+    <item name="apps_page_group" type="id" />
+    <item name="apps_page_messages" type="id" />
+    <item name="apps_page_delete_messages" type="id" />
+    <item name="apps_page_end" type="id" />
+    <item name="apps_refuse" type="id" />
+    <item name="apps_allow" type="id" />
+    <item name="apps_undo" type="id" />
+    <item name="apps_save" type="id" />
+</resources>

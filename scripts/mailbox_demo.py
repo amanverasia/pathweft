@@ -82,7 +82,10 @@ class MailboxNetwork(Network):
         self.temp = tempfile.TemporaryDirectory(prefix="pw-", dir="/tmp")
         self.root = Path(self.temp.name)
         self.processes, self.logs, self.identities = {}, {}, {}
-        self.addresses = {node: f"127.0.0.1:{port}" for node, port in zip("ABC", free_ports(3))}
+        self.addresses = {node: f"127.0.0.1:{port}" for node, port in zip("AB", free_ports(2))}
+        # C only dials out here. Let the OS pick its port at each start so another
+        # process cannot claim a preselected port while C is offline.
+        self.addresses["C"] = "127.0.0.1:0"
         try:
             for name in ("A", "B", "C", "pickup", "wrong"):
                 self.identities[name] = self.cli("identity", "new", "--out", self.root / f"{name}.key")

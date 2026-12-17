@@ -110,7 +110,7 @@ class MainActivity : Activity() {
             setPadding(0, look.px(4f), 0, look.px(16f))
         }
         scroll = ScrollView(this).apply { id = R.id.network_scroll; addView(list) }
-        nav = NavBar(this, look) { open(it) }
+        nav = NavBar(this, look, NavBar.Place.NETWORK) { open(it) }
         rows = RowList(list, look, actions)
         val root = LinearLayout(this).apply {
             id = R.id.network_screen
@@ -137,6 +137,9 @@ class MainActivity : Activity() {
         // E-54: what the owner wanted and is not running (a refused or failed start) comes back when the app opens.
         if (!PathweftService.active && NodeController.networkWanted(this) && Terms.agreed(this)) {
             try { startForegroundService(Intent(this, PathweftService::class.java)) } catch (_: Exception) { }
+        }
+        if (NodeController.running && start.missingWifiAwarePermissions().isEmpty()) {
+            NodeController.refreshWifiAware()
         }
         contactsKey = null
         networkAt = 0; inboxAt = 0; slowAt = 0
@@ -270,6 +273,8 @@ class MainActivity : Activity() {
             appsAsking = appsAsking,
             nowMs = System.currentTimeMillis(),
             times = NetworkTimes(ZoneId.systemDefault(), Locale.getDefault(), DateFormat.is24HourFormat(this)),
+            lan = if (running) LanInput.parse(NodeController.snapshot) else LanInput(),
+            wifiAware = if (running) WifiAwareInput.parse(NodeController.snapshot) else WifiAwareInput(),
         ), texts)
         if (screen == shownScreen) return
         val before = shownScreen
@@ -295,9 +300,7 @@ class MainActivity : Activity() {
     private fun open(place: NavBar.Place) {
         when (place) {
             NavBar.Place.NETWORK -> scroll.smoothScrollTo(0, 0)
-            NavBar.Place.CHATS -> startActivity(Intent(this, InboxActivity::class.java))
-            NavBar.Place.APPS -> startActivity(Intent(this, AppApprovalsActivity::class.java))
-            NavBar.Place.SETTINGS -> startActivity(Intent(this, SettingsActivity::class.java))
+            else -> Places.open(this, place, fromBar = true)
         }
     }
 
@@ -307,15 +310,19 @@ class MainActivity : Activity() {
                 Action.TURN_ON_BLUETOOTH -> turnOnBluetooth()
                 Action.ALLOW_BLUETOOTH -> start.allowBluetooth()
                 Action.START_BLUETOOTH -> start.startBluetooth(wait = true)
-                Action.OPEN_SETTINGS -> startActivity(Intent(this@MainActivity, SettingsActivity::class.java))
+                Action.OPEN_SETTINGS -> Places.open(this@MainActivity, NavBar.Place.SETTINGS)
                 Action.OLDER_IDENTITY -> start.showOldIdentityDialog()
                 Action.ANSWER_RESTART -> secureSessionDialogs.show()
-                Action.REVIEW_INVITATIONS -> startActivity(Intent(this@MainActivity, GroupsActivity::class.java))
+                // With exactly one waiting, its review opens at once, as from Chats.
+                Action.REVIEW_INVITATIONS -> startActivity(Intent(this@MainActivity, GroupsActivity::class.java)
+                    .putExtra(GroupsActivity.EXTRA_REVIEW, true))
                 Action.ALLOW_LOCAL_NETWORK -> start.startNetwork(bluetooth = true)
+                Action.ALLOW_NEARBY_WIFI -> start.allowNearbyWifi()
             }
         }
 
-        override fun openPerson(id: String) = startActivity(Intent(this@MainActivity, ContactsActivity::class.java))
+        override fun openPerson(id: String) = startActivity(Intent(this@MainActivity, PersonActivity::class.java)
+            .putExtra(PersonActivity.EXTRA_CONTACT, id).putExtra(PersonActivity.EXTRA_NAME, contacts?.firstOrNull { it.id == id }?.name))
 
         override fun writeTo(id: String, name: String) = startActivity(Intent(this@MainActivity, GroupChatActivity::class.java)
             .putExtra(GroupChatActivity.EXTRA_CONTACT, id).putExtra("name", name))

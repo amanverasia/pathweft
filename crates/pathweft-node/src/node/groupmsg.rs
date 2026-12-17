@@ -25,9 +25,11 @@ use crate::groups::message_outbox::{
 use crate::groups::messages::{
     Deferral, Entry, EntryKind, Intake, Refusal, Saved, Sent, StoredKind,
 };
+use crate::outbox::Left;
 use pathweft_core::group::{Item, MessageId};
 use pathweft_core::{GroupMessageCapability, GroupMessageCopy, GroupMessageReceipt};
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 mod catchup;
@@ -90,7 +92,13 @@ pub(super) const MESSAGE_PAGE: usize = 32;
 pub(super) const APP_MESSAGE_PAGE: usize = 4;
 
 pub(super) enum ChatRead {
-    Page { start: usize, limit: usize },
+    /// `since` (the person's own chat only, E-72): a message ID from an earlier page's
+    /// `last_arrived`, to count the messages that arrived after it above older ones.
+    Page {
+        start: usize,
+        limit: usize,
+        since: Option<String>,
+    },
     Message(String),
     Outbox(usize),
 }
@@ -1107,19 +1115,25 @@ impl State {
         Ok(repaired)
     }
 
+    /// `own_chat`: the person's own chat, which also reads a group the person left (D-62).
     pub(super) async fn app_group_activity(
         &self,
         channel: &AppChannel,
         group: NodeId,
+        own_chat: bool,
     ) -> Result<Value> {
         let owner = self.identity.id();
-        self.groups.app_group_admin(group, owner, channel).await?;
+        let reader = || {
+            self.groups
+                .app_group_reader(group, owner, channel, own_chat)
+        };
+        reader().await?;
         let blocked = self.blocks.lock().unwrap().list();
         let (last, incoming) = self
             .groups
             .chat_activity(Arc::clone(&self.identity), group, blocked.clone())
             .await?;
-        self.groups.app_group_admin(group, owner, channel).await?;
+        reader().await?;
         ensure!(
             self.blocks.lock().unwrap().list() == blocked,
             "contacts changed; refresh the inbox"
@@ -1137,23 +1151,49 @@ impl State {
         Ok(json!({"last": last, "incoming":incoming.iter().map(hex::encode).collect::<Vec<_>>()}))
     }
 
+    /// `own_chat`: the caller is the person's own chat on the host (D-56), see `app_deliveries`.
+    /// It may also read a group that the person left or was removed from (D-62); nothing there
+    /// can be retracted.
     pub(super) async fn app_chat_read(
         &self,
         channel: &AppChannel,
         group: NodeId,
         query: ChatRead,
+        own_chat: bool,
     ) -> Result<Value> {
         let owner = self.identity.id();
-        self.groups.app_group_admin(group, owner, channel).await?;
+        let reader = || {
+            self.groups
+                .app_group_reader(group, owner, channel, own_chat)
+        };
+        reader().await?;
         let blocked = self.blocks.lock().unwrap().list();
         let identity = Arc::clone(&self.identity);
         let single = matches!(query, ChatRead::Message(_));
+        // Only the person's own chat learns which row arrived last and what arrived above older
+        // rows (E-72); another app gets the rows in the same order without them.
+        let mut arrivals = None;
         let (entries, next) = match query {
-            ChatRead::Page { start, limit } => self
-                .groups
-                .chat_page(identity, group, blocked.clone(), start, limit)
-                .await
-                .context("group history unavailable")?,
+            ChatRead::Page {
+                start,
+                limit,
+                since,
+            } => {
+                ensure!(
+                    since.is_none() || own_chat,
+                    "since is only for the built-in chat"
+                );
+                let since = since.as_deref().map(parse_message_id).transpose()?;
+                let page = self
+                    .groups
+                    .chat_page(identity, group, blocked.clone(), start, limit, since)
+                    .await
+                    .context("group history unavailable")?;
+                if own_chat {
+                    arrivals = Some((page.last_arrived, page.earlier));
+                }
+                (page.rows, page.next)
+            }
             ChatRead::Message(id) => {
                 let entry = self
                     .groups
@@ -1164,7 +1204,7 @@ impl State {
             }
             ChatRead::Outbox(start) => {
                 let page = self.app_chat_outbox(group, start);
-                self.groups.app_group_admin(group, owner, channel).await?;
+                reader().await?;
                 return Ok(page);
             }
         };
@@ -1180,12 +1220,12 @@ impl State {
                         && let Some(record) = outbox.record(&entry.id)
                         && record.kind == OutKind::Message
                     {
-                        delivery.insert(entry.id, app_deliveries(record));
+                        delivery.insert(entry.id, app_deliveries(record, own_chat));
                     }
                 }
             }
         }
-        let admin = self.groups.app_group_admin(group, owner, channel).await?;
+        let reader = reader().await?;
         let blocks = self.blocks.lock().unwrap();
         // A page and its offset must count the same visible rows. Filtering
         // only the returned page could make the next request skip older text.
@@ -1206,7 +1246,8 @@ impl State {
             if let Some(text) = entry.text {
                 row["kind"] = json!("message");
                 row["text"] = json!(text);
-                row["can_retract"] = json!(admin || entry.author == owner);
+                row["can_retract"] =
+                    json!(reader.member && (reader.admin || entry.author == owner));
                 // Absent means history was pruned or is not available, never "all delivered".
                 if let Some(members) = delivery.remove(&entry.id) {
                     row["deliveries"] = members;
@@ -1214,12 +1255,27 @@ impl State {
             } else {
                 row["kind"] = json!("retracted");
             }
+            if own_chat && entry.earlier {
+                row["earlier"] = json!(true);
+            }
             rows.push(row);
         }
         if single {
             return rows.pop().context("message unavailable");
         }
-        Ok(json!({"messages": rows, "next_start": next}))
+        let mut reply = json!({"messages": rows, "next_start": next});
+        if let Some((last_arrived, earlier)) = arrivals {
+            if let Some(id) = last_arrived {
+                reply["last_arrived"] = json!(hex::encode(id));
+            }
+            if let Some(ids) = earlier {
+                reply["earlier"] = json!(ids.len());
+                // So that the chat can tell which of them it showed are still counted.
+                let ids: Vec<String> = ids.iter().map(hex::encode).collect();
+                reply["earlier_ids"] = json!(ids);
+            }
+        }
+        Ok(reply)
     }
 
     /// Keep the same page direction as chat history. The owner projection includes
@@ -1247,7 +1303,7 @@ impl State {
                     "message_id":hex::encode(record.message), "kind":record.kind,
                     "seq":record.seq, "created_at_ms":record.created_at_ms,
                     "expires_at_ms":record.expires_at_ms, "fanout_copies":record.deliveries.len(),
-                    "deliveries":app_deliveries(record), "first_flight_members":first_flight,
+                    "deliveries":app_deliveries(record, false), "first_flight_members":first_flight,
                 })
             })
             .collect();
@@ -2189,11 +2245,13 @@ impl State {
         };
         let _ = key;
         let written = AtomicBool::new(false);
+        let way = OnceLock::new();
         let result = self
-            .transmit_group_packet(&packet, &written, Some((work, packet.id)))
+            .transmit_group_packet_over(&packet, &written, Some((work, packet.id)), Some(&way))
             .await;
         // The clock again: the write may have taken a while (a connect timeout).
         let after = outbox::now_ms().unwrap_or(now);
+        self.copy_left(work, &written, way.get().copied());
         match result {
             Ok(()) => {
                 self.with_boxes(|boxes| boxes.write_done(group, &message, recipient));
@@ -2209,6 +2267,15 @@ impl State {
             Err(_) => {
                 self.with_boxes(|boxes| boxes.failed_write(group, &message, recipient, after))
             }
+        }
+    }
+
+    /// D-56: once a write of a copy may have sent a byte, remember how it left, the first time.
+    /// Only a hint for the person: a save that fails here changes nothing else.
+    pub(super) fn copy_left(&self, work: Work, written: &AtomicBool, left: Option<Left>) {
+        if let Some(left) = left.filter(|_| written.load(Ordering::SeqCst)) {
+            let (group, message, recipient) = (work.group, work.message, work.recipient);
+            let _ = self.with_boxes(|boxes| boxes.note_left(group, &message, recipient, left));
         }
     }
 
@@ -2375,6 +2442,25 @@ impl State {
         written: &AtomicBool,
         delivery: Option<(Work, Uuid)>,
     ) -> std::result::Result<(), Reason> {
+        self.transmit_group_packet_over(packet, written, delivery, None)
+            .await
+    }
+
+    /// [`State::transmit_group_packet`], and `way` says how the packet left (D-56): set just
+    /// before `written`, when the first link of the way is known.
+    async fn transmit_group_packet_over(
+        &self,
+        packet: &Envelope,
+        written: &AtomicBool,
+        delivery: Option<(Work, Uuid)>,
+        way: Option<&OnceLock<Left>>,
+    ) -> std::result::Result<(), Reason> {
+        let at_ms = outbox::now_ms().unwrap_or_default();
+        let note = |left: Option<Left>| {
+            if let (Some(way), Some(left)) = (way, left) {
+                let _ = way.set(left);
+            }
+        };
         let admit = async || {
             if let Some((work, held)) = delivery {
                 self.admit_group_write(work, held)
@@ -2399,6 +2485,7 @@ impl State {
             && let Some((via, handle)) = self.links.group_adapter(routed.destination)
         {
             routed.remaining_hops = 0;
+            note(Some(self.left_on_neighbour(&handle, at_ms)));
             admit().await?;
             return self
                 .transmit_protected_handle_as(&routed, via, false, handle, true)
@@ -2408,6 +2495,7 @@ impl State {
         if self.discovery_applies(&action, &routed.destination) {
             return match self.open_discovered(&routed).await {
                 Ok(Opened::Ready(prepared)) => {
+                    note(self.left_on_path(routed.destination, prepared.link, at_ms));
                     admit().await?;
                     self.finish_discovered_as(&routed, prepared, true)
                         .await
@@ -2426,6 +2514,7 @@ impl State {
         let Action::Forward(hop) = action else {
             return Err(Reason::NoRoute);
         };
+        note(Some(Left::fixed(at_ms)));
         if self.protected_links {
             let handle = match timeout(
                 IO_TIMEOUT,
@@ -3244,12 +3333,24 @@ pub(super) fn is_group_family_inner(inner: &Inner) -> bool {
     )
 }
 
-fn app_deliveries(record: &gob::Record) -> Value {
+/// The member copies of one record as an app sees them: member and state. The person's own chat
+/// also gets when and over what each copy first left and when it was confirmed (D-56). Another
+/// app never does: that is about the person's network, not about the app's messages.
+fn app_deliveries(record: &gob::Record, own_chat: bool) -> Value {
     Value::Array(
         record
             .deliveries
             .iter()
-            .map(|copy| json!({"member":copy.recipient,"state":copy.state.name()}))
+            .map(|copy| {
+                let mut row = json!({"member":copy.recipient,"state":copy.state.name()});
+                if let Some(left) = copy.left.filter(|_| own_chat) {
+                    row["left"] = json!(left);
+                }
+                if let Some(at) = copy.confirmed_ms.filter(|_| own_chat) {
+                    row["confirmed_ms"] = json!(at);
+                }
+                row
+            })
             .chain(
                 record
                     .skipped

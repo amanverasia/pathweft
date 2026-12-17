@@ -540,6 +540,8 @@ impl State {
             .scoped_live_transmit(work, packet.id, &packet, Some(&written))
             .await;
         let after = outbox::now_ms().unwrap_or(now);
+        // D-56: a group-only member is reached only over the route the person set by hand.
+        self.copy_left(work, &written, Some(crate::outbox::Left::fixed(now)));
         match result {
             Ok(()) => {
                 self.with_boxes(|boxes| boxes.write_done(group, &message, recipient));

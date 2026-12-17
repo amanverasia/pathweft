@@ -43,7 +43,11 @@ fn on_group(group: NodeId, contact: NodeId, id: &str) -> Vec<Op> {
             lifetime_ms: None,
             hops: None,
         },
-        Op::GroupMessages { group, start: 0 },
+        Op::GroupMessages {
+            group,
+            start: 0,
+            since: None,
+        },
         Op::GroupMessageRead {
             group,
             message_id: message_id(),
@@ -164,10 +168,11 @@ async fn host_group_replies_match_the_desktop_app_socket() {
         json!({"invited": true}),
         "no proof, reference or route"
     );
-    // The built-in chat shows this reason to the owner.
+    // A second invitation of the same person waits for the first (E-74); the built-in chat shows
+    // this reason to the owner.
     assert_eq!(
         ask(&a, APP, &granted, invite()).await.error.as_deref(),
-        Some("group already has an outstanding invitation")
+        Some("this person already has an outstanding invitation to the group")
     );
     // Only the invited person can accept, so the membership is unchanged.
     assert_eq!(show(&a, new).await["members"].as_array().unwrap().len(), 1);
@@ -207,7 +212,16 @@ async fn host_group_replies_match_the_desktop_app_socket() {
         read(&a, message(&pass, group, &id)).await
     );
     assert_eq!(
-        answer(&a, &granted, Op::GroupMessages { group, start: 0 }).await,
+        answer(
+            &a,
+            &granted,
+            Op::GroupMessages {
+                group,
+                start: 0,
+                since: None
+            }
+        )
+        .await,
         read(&a, history(&pass, group, 0)).await
     );
     let outbox = answer(&a, &granted, Op::GroupOutbox { group, start: 0 }).await;

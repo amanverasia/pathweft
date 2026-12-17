@@ -124,6 +124,9 @@ pub(super) struct Network {
     exchanges: Mutex<HashMap<(NodeId, NodeId), Exchange>>,
     peers: Mutex<HashSet<NodeId>>,
     wake: Notify,
+    /// Wake the owed-copy worker before its next tick: an intake has just owed a removed contact
+    /// their removal (E-70, D-65).
+    owed_wake: Notify,
     /// Wake anonymous adapter links when their neighbour might now share a group.
     pub(super) membership_updates: Notify,
     pub(super) sent: AtomicU64,
@@ -328,6 +331,27 @@ struct Intake {
     announce: bool,
     /// The ID (hex) of the last event of the batch, for the page cursor.
     last: Option<String>,
+    /// Removed members this batch's removals are now owed to (E-70, D-65).
+    #[serde(default)]
+    pass_on: Vec<NodeId>,
+}
+
+/// What became of a group payload from a contact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Taken {
+    /// Taken in, or dropped for good; `true` when a receipt is due for it.
+    Done(bool),
+    /// A batch of events refused by an hourly limit for its sender or for the group's senders (a
+    /// long catch-up): nothing of it was kept, and the same batch is taken in once the limit allows
+    /// it. A forward-secret copy must then not use up its key, because the sender resends that same
+    /// sealed copy until it is receipted (E-43), and no resend could be read again (E-65).
+    Later,
+}
+
+impl Taken {
+    pub(super) fn receipt(self) -> bool {
+        self == Taken::Done(true)
+    }
 }
 
 #[derive(Deserialize)]
@@ -388,6 +412,7 @@ impl Network {
             exchanges: Mutex::default(),
             peers: Mutex::default(),
             wake: Notify::new(),
+            owed_wake: Notify::new(),
             membership_updates: Notify::new(),
             sent: AtomicU64::default(),
             received: AtomicU64::default(),
@@ -1099,10 +1124,15 @@ impl State {
         let mut ticks = interval(APP_EXPIRY_TICK);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
-            // The first tick is immediate: what was owed when the node stopped goes out now.
-            ticks.tick().await;
-            self.retry_removal_notices().await;
-            self.sweep_scopes().await;
+            // The first tick is immediate: what was owed when the node stopped goes out now. A
+            // removal owed to a removed contact (E-70) wakes the worker for the owed copies only.
+            tokio::select! {
+                _ = ticks.tick() => {
+                    self.retry_removal_notices().await;
+                    self.sweep_scopes().await;
+                }
+                () = self.group_network.owed_wake.notified() => {}
+            }
             self.retry_owed().await;
         }
     }
@@ -1433,7 +1463,7 @@ impl State {
         id: Uuid,
         payload: Payload,
         direct: bool,
-    ) -> Result<bool> {
+    ) -> Result<Taken> {
         self.group_network.received.fetch_add(1, Ordering::Relaxed);
         if self.group_contact(peer).is_err() {
             self.group_network.drop(if self.is_blocked(&peer) {
@@ -1441,16 +1471,16 @@ impl State {
             } else {
                 "not_pinned"
             });
-            return Ok(false);
+            return Ok(Taken::Done(false));
         }
         if !direct || self.public_relay {
             self.group_network.drop("non_direct");
-            return Ok(false);
+            return Ok(Taken::Done(false));
         }
         let group = group_id(&payload).context("group payload required")?;
         if self.group_exchange_contact(group, peer).is_err() {
             self.group_network.drop("replacement_key");
-            return Ok(false);
+            return Ok(Taken::Done(false));
         }
         self.receive_group_payload(peer, packet, id, payload, None)
             .await
@@ -1481,11 +1511,11 @@ impl State {
         id: Uuid,
         payload: Payload,
         scope: Option<NodeId>,
-    ) -> Result<bool> {
+    ) -> Result<Taken> {
         match payload {
             Payload::GroupEvents { group_id, events } => {
                 if self.group_network.receipt_for_scope(peer, packet.id, scope) == Some(id) {
-                    return Ok(true);
+                    return Ok(Taken::Done(true));
                 }
                 let result: Intake = self
                     .group_operation(
@@ -1515,18 +1545,26 @@ impl State {
                 if result.announce {
                     self.group_network.announce(peer, group_id);
                 }
+                if !result.pass_on.is_empty() {
+                    // The marks are saved: pass the removals on now, not at the next tick.
+                    self.group_network.owed_wake.notify_one();
+                }
                 self.groupmsg.catchup_wake.notify_one();
                 if result.receipt {
                     // A block that landed while the batch was handled stops the receipt too.
                     if self.group_access(scope, group_id, peer).is_err() {
                         self.group_network.drop("authorization_changed");
-                        return Ok(false);
+                        return Ok(Taken::Done(false));
                     }
                     self.group_network
                         .remember_receipt_in_scope(peer, packet.id, id, scope)
                         .await?;
                 }
-                Ok(result.receipt)
+                // E-65: refused by an hourly limit, nothing of the batch was kept.
+                if result.drop.as_deref() == Some("rate_limit") {
+                    return Ok(Taken::Later);
+                }
+                Ok(Taken::Done(result.receipt))
             }
             summary @ Payload::GroupHave { group_id, .. } => {
                 self.group_network
@@ -1577,7 +1615,7 @@ impl State {
                 self.group_network
                     .have_processed
                     .fetch_add(1, Ordering::Release);
-                Ok(false)
+                Ok(Taken::Done(false))
             }
             _ => bail!("group payload required"),
         }

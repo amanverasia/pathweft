@@ -42,12 +42,22 @@ pub(crate) const MAX_MESSAGE_NOTES: usize = 256;
 const NOTE_BYTES: usize = 256;
 const STORE_BYTES: usize = MAX_DECISIONS * DECISION_BYTES
     + MAX_GROUP_FILES * RESERVATION_BYTES
+    + MAX_INVITATIONS * OFFER_BYTES
     + MAX_MESSAGE_NOTES * NOTE_BYTES
     + 4096;
 const STORE_VERSION: u8 = 2;
 pub(crate) const MAX_INVITATIONS: usize = 8;
+/// E-74: open invitations one node may have sent for one group at a time, each to another person.
+/// Every invitation that is accepted becomes an add citing the membership tips of the moment it
+/// was made, so the adds of offers open together become that many open branches until the next
+/// membership change joins them. A group send cites at most eight open branches (`MAX_PARENTS`,
+/// GM-Q3, D-41) and defers above that. Four per node leaves the other four for a second admin
+/// inviting at the same time, or for other changes made concurrently.
+pub(crate) const MAX_GROUP_INVITATIONS: usize = 4;
+/// One further open offer as JSON: a 64-digit group ID, a UUID and the field names.
+const OFFER_BYTES: usize = 160;
 
-/// Why a group ID was reserved. Invitation staging adds a kind later (and a store version).
+/// Why a group ID was reserved. A further open invitation of a group is not a kind: see `OpenOffer`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Reserved {
@@ -173,6 +183,17 @@ pub(super) fn rejoins(resolution: &Resolution) -> BTreeMap<NodeId, EventId> {
         .collect()
 }
 
+/// E-74: an outbound invitation that is open while another one for the same group holds the
+/// group's `reservations` entry. The first open invitation of a group keeps the layout of older
+/// nodes (that entry and the file `.group-invite-<group>.json`); each further one is one of these
+/// and has the file `.group-offer-<group>-<offer>.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OpenOffer {
+    pub(crate) group: NodeId,
+    pub(crate) offer: Uuid,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ClosedInvitation {
@@ -199,6 +220,11 @@ struct StoreFile {
     /// Oldest first; at most `MAX_MESSAGE_NOTES`. Older files have none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     message_notes: Vec<MessageNote>,
+    /// E-74: outbound invitations open beside the one in `reservations` for their group. Written
+    /// only while there are some, so a node that never has two open in one group writes the same
+    /// file as before; an older node refuses a file that holds them (D-44, D-50).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    more_invitations: Vec<OpenOffer>,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -216,17 +242,32 @@ impl StoreFile {
             closed_invitations: Vec::new(),
             closed_cutoff_ms: 0,
             message_notes: Vec::new(),
+            more_invitations: Vec::new(),
         }
+    }
+
+    /// Open invitations: the `reservations` entries of pending invitations and the further ones.
+    fn pending(&self) -> usize {
+        self.reservations
+            .values()
+            .filter(|kind| **kind == Reserved::PendingInvitation)
+            .count()
+            + self.more_invitations.len()
+    }
+
+    /// Open invitations this node holds for `group`.
+    fn pending_in(&self, group: NodeId) -> usize {
+        usize::from(self.reservations.get(&group) == Some(&Reserved::PendingInvitation))
+            + self
+                .more_invitations
+                .iter()
+                .filter(|open| open.group == group)
+                .count()
     }
 
     fn check(&self, owner: NodeId) -> Result<()> {
         ensure!(
-            matches!(self.version, 1 | STORE_VERSION)
-                && (self.version != 1
-                    || !self
-                        .reservations
-                        .values()
-                        .any(|kind| *kind == Reserved::PendingInvitation)),
+            matches!(self.version, 1 | STORE_VERSION) && (self.version != 1 || self.pending() == 0),
             "unsupported group store version"
         );
         ensure!(
@@ -238,14 +279,20 @@ impl StoreFile {
                 && self.decisions.len() <= MAX_DECISIONS
                 && self.closed_invitations.len() <= MAX_INVITATIONS
                 && self.message_notes.len() <= MAX_MESSAGE_NOTES
-                && self
-                    .reservations
-                    .values()
-                    .filter(|kind| **kind == Reserved::PendingInvitation)
-                    .count()
-                    <= MAX_INVITATIONS,
+                && self.more_invitations.len() <= MAX_INVITATIONS
+                && self.pending() <= MAX_INVITATIONS,
             "group store exceeds its limit"
         );
+        // Each further offer is listed once, and no group has more than its share open.
+        let mut offers = HashSet::new();
+        for open in &self.more_invitations {
+            ensure!(
+                !open.offer.is_nil()
+                    && self.pending_in(open.group) <= MAX_GROUP_INVITATIONS
+                    && offers.insert(*open),
+                "invalid open invitation in group store"
+            );
+        }
         let mut noted = HashSet::new();
         for note in &self.message_notes {
             ensure!(
@@ -429,7 +476,7 @@ pub(crate) fn saved_state(control: &Path, groups: &Path) -> Result<SavedGroupSta
     }
     if let Some(file) = read_store(&store_path(control)?, None)? {
         state.decisions = file.decisions.len();
-        state.reservations = file.reservations.len();
+        state.reservations = file.reservations.len() + file.more_invitations.len();
     }
     Ok(state)
 }
@@ -474,12 +521,7 @@ impl Admission {
                 })
                 .map(|(id, _)| *id)
                 .collect(),
-            pending: guarded
-                .file
-                .reservations
-                .values()
-                .filter(|kind| **kind == Reserved::PendingInvitation)
-                .count(),
+            pending: guarded.file.pending(),
             closed: guarded.file.closed_invitations.len(),
         };
         // A reservation in flight whose mark is not in the file yet still holds its place.
@@ -617,36 +659,86 @@ impl Admission {
         Ok(())
     }
 
-    pub(crate) fn reserve_invitation(&self, group: NodeId, outbound: bool, now: u64) -> Result<()> {
+    /// Reserve a pending place for the invitation `offer` of `group` (E-74). The group's first
+    /// open invitation takes its `reservations` entry, as on older nodes; a further outbound one,
+    /// for a group this node keeps, is listed in `more_invitations`, up to
+    /// `MAX_GROUP_INVITATIONS` in one group. An inbound invitation is still the only one of its
+    /// group. Every open invitation counts toward `MAX_INVITATIONS`.
+    pub(crate) fn reserve_invitation(
+        &self,
+        group: NodeId,
+        offer: Uuid,
+        outbound: bool,
+        now: u64,
+    ) -> Result<()> {
         let mut guarded = self.guarded.lock().unwrap();
         ensure!(
-            !guarded.inflight.contains(&group)
-                && guarded.file.reservations.get(&group) != Some(&Reserved::PendingInvitation),
+            !guarded.inflight.contains(&group),
             "group already has an outstanding invitation or operation"
         );
         let held = self.held.lock().unwrap().contains(&group);
         ensure!(held == outbound, "invitation group admission changed");
+        let open = guarded.file.pending_in(group);
+        ensure!(
+            open == 0 || outbound,
+            "group already has an outstanding invitation or operation"
+        );
+        ensure!(
+            open < MAX_GROUP_INVITATIONS,
+            "group already has {MAX_GROUP_INVITATIONS} open invitations; invite the next person \
+             once one of them is accepted, declined or expired"
+        );
         ensure!(
             held || self.occupied(&guarded) < MAX_GROUP_FILES,
             "group limit reached"
         );
         ensure!(
-            guarded
-                .file
-                .reservations
-                .values()
-                .filter(|kind| **kind == Reserved::PendingInvitation)
-                .count()
-                < MAX_INVITATIONS,
+            guarded.file.pending() < MAX_INVITATIONS,
             "pending invitation limit reached"
         );
         let mut next = guarded.file.clone();
         next.reservations.retain(|id, kind| {
             *kind == Reserved::PendingInvitation || guarded.inflight.contains(id)
         });
-        next.reservations.insert(group, Reserved::PendingInvitation);
+        if next.reservations.get(&group) == Some(&Reserved::PendingInvitation) {
+            next.more_invitations.push(OpenOffer { group, offer });
+            next.more_invitations.sort();
+        } else {
+            next.reservations.insert(group, Reserved::PendingInvitation);
+        }
         next.invitation_clock_floor = next.invitation_clock_floor.max(now);
         self.commit(&mut guarded, next)
+    }
+
+    /// Is `offer` of `group` one of the further open invitations, with its own stage file?
+    pub(crate) fn is_further_invitation(&self, group: NodeId, offer: Uuid) -> bool {
+        self.guarded
+            .lock()
+            .unwrap()
+            .file
+            .more_invitations
+            .contains(&OpenOffer { group, offer })
+    }
+
+    /// The further open invitations (E-74), each with its own stage file.
+    pub(crate) fn further_invitations(&self) -> Vec<OpenOffer> {
+        self.guarded.lock().unwrap().file.more_invitations.clone()
+    }
+
+    /// Does any open invitation hold `group`, its first or a further one?
+    pub(crate) fn holds_invitation(&self, group: NodeId) -> bool {
+        self.guarded.lock().unwrap().file.pending_in(group) > 0
+    }
+
+    /// Drop the pending place of `offer` in `group` from `next`: its further entry if it has one,
+    /// otherwise the group's `reservations` entry.
+    fn drop_pending(next: &mut StoreFile, group: NodeId, offer: Uuid) {
+        let further = OpenOffer { group, offer };
+        if next.more_invitations.contains(&further) {
+            next.more_invitations.retain(|open| *open != further);
+        } else if next.reservations.get(&group) == Some(&Reserved::PendingInvitation) {
+            next.reservations.remove(&group);
+        }
     }
 
     pub(crate) fn closed_invitations(&self) -> Vec<ClosedInvitation> {
@@ -667,7 +759,7 @@ impl Admission {
     ) -> Result<Option<ClosedInvitation>> {
         let mut guarded = self.guarded.lock().unwrap();
         let mut next = guarded.file.clone();
-        next.reservations.remove(&marker.group);
+        Self::drop_pending(&mut next, marker.group, marker.offer);
         next.invitation_clock_floor = next.invitation_clock_floor.max(now);
         next.closed_invitations
             .retain(|row| row.offer != marker.offer || row.group != marker.group);
@@ -694,7 +786,17 @@ impl Admission {
             .collect()
     }
 
-    pub(crate) fn release_invitation(&self, group: NodeId) -> Result<()> {
+    /// Release the pending place of `offer` in `group` (its stage was never saved, or is gone).
+    pub(crate) fn release_invitation(&self, group: NodeId, offer: Uuid) -> Result<()> {
+        let mut guarded = self.guarded.lock().unwrap();
+        let mut next = guarded.file.clone();
+        Self::drop_pending(&mut next, group, offer);
+        self.commit(&mut guarded, next)
+    }
+
+    /// Release the `reservations` entry of a group's first open invitation, whose stage file is
+    /// missing at start-up; the group's further ones keep theirs.
+    pub(crate) fn release_first_invitation(&self, group: NodeId) -> Result<()> {
         let mut guarded = self.guarded.lock().unwrap();
         if guarded.file.reservations.get(&group) == Some(&Reserved::PendingInvitation) {
             let mut next = guarded.file.clone();
@@ -792,6 +894,7 @@ impl Admission {
     pub(crate) fn has_marks(&self, group: NodeId) -> bool {
         let guarded = self.guarded.lock().unwrap();
         guarded.file.reservations.contains_key(&group)
+            || guarded.file.pending_in(group) > 0
             || guarded
                 .file
                 .decisions
@@ -807,8 +910,7 @@ impl Admission {
     pub(crate) fn forget(&self, group: NodeId) -> Result<usize> {
         let mut guarded = self.guarded.lock().unwrap();
         ensure!(
-            !guarded.inflight.contains(&group)
-                && guarded.file.reservations.get(&group) != Some(&Reserved::PendingInvitation),
+            !guarded.inflight.contains(&group) && guarded.file.pending_in(group) == 0,
             "an operation on this group is running"
         );
         self.held.lock().unwrap().remove(&group);

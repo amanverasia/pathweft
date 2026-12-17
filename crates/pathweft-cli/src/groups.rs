@@ -4,6 +4,51 @@ use pathweft_core::{AppChannel, NodeId};
 use pathweft_node::Request;
 use std::{path::Path, time::Duration};
 
+/// How long a group request may take on the local node (owner, 16 Dec 2026, D-61; 3 s before). A busy computer took
+/// longer than 3 s to create a group (E-32).
+pub(crate) const GROUP_WAIT: Duration = Duration::from_secs(10);
+
+/// Requests that only read. Without an answer in time they can simply be asked again.
+fn only_reads(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::GroupList { .. }
+            | Request::GroupShow { .. }
+            | Request::GroupExport { .. }
+            | Request::GroupKeys { .. }
+            | Request::GroupInvitations
+            | Request::GroupRouteStatus { .. }
+            | Request::GroupMessages { .. }
+            | Request::GroupMessageOutbox { .. }
+    )
+}
+
+/// A group request to the local node. No answer in time does not mean that nothing happened: the node may still carry
+/// out a request that changes something, and then the error says so.
+pub(crate) async fn ask(
+    socket: &Path,
+    request: &Request,
+    wait: Duration,
+) -> Result<serde_json::Value> {
+    let answer = super::exchange(socket, request, wait).await;
+    if only_reads(request) {
+        return answer;
+    }
+    answer.map_err(|error| {
+        if error.downcast_ref::<tokio::time::error::Elapsed>().is_none() {
+            return error;
+        }
+        let waited = if wait >= Duration::from_secs(1) {
+            format!("{} s", wait.as_secs())
+        } else {
+            format!("{} ms", wait.as_millis())
+        };
+        error.context(format!(
+            "The node gave no answer within {waited}, but it may still carry this out. Look at the group before you try again."
+        ))
+    })
+}
+
 #[derive(Subcommand)]
 pub(crate) enum GroupCommand {
     /// Stage a signed invitation for a pinned contact or an exact recipient card.
@@ -346,8 +391,12 @@ impl GroupCommand {
 }
 
 pub(crate) async fn run(socket: &Path, command: GroupCommand) -> Result<()> {
+    run_within(socket, command, GROUP_WAIT).await
+}
+
+async fn run_within(socket: &Path, command: GroupCommand, wait: Duration) -> Result<()> {
     let mut request = command.request();
-    let mut result = super::exchange(socket, &request, Duration::from_secs(3)).await?;
+    let mut result = ask(socket, &request, wait).await?;
     let field = match &request {
         Request::GroupInvite { .. } => {
             println!(
@@ -380,7 +429,8 @@ pub(crate) async fn run(socket: &Path, command: GroupCommand) -> Result<()> {
             | Request::GroupKeys { start, .. } => *start = usize::try_from(index)?,
             _ => unreachable!(),
         }
-        let mut page = super::exchange(socket, &request, Duration::from_secs(3)).await?;
+        // Only lists come in pages, so another page can simply be asked again.
+        let mut page = super::exchange(socket, &request, wait).await?;
         let entries = page[field].as_array_mut().unwrap();
         result[field].as_array_mut().unwrap().append(entries);
         next = page.as_object_mut().unwrap().remove("next_start");
@@ -392,6 +442,49 @@ pub(crate) async fn run(socket: &Path, command: GroupCommand) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
+
+    /// A node that takes a request and never answers, with its socket in a private folder as a real node keeps it.
+    #[tokio::test]
+    async fn a_change_without_an_answer_says_that_it_may_still_happen() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder =
+            std::env::temp_dir().join(format!("pw-cli-wait-{}-{}", std::process::id(), line!()));
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = folder.join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let silent = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let wait = std::time::Duration::from_millis(100);
+        let channel = "com.pathweft.app".parse().unwrap();
+        let create = super::GroupCommand::Create {
+            name: "Lake trip".into(),
+            channel,
+        };
+        let error = super::run_within(&socket, create, wait).await.unwrap_err();
+        let shown = format!("{error:?}");
+        assert!(
+            shown.starts_with(
+                "The node gave no answer within 100 ms, but it may still carry this out."
+            ),
+            "{shown}"
+        );
+        assert!(shown.contains("local node request timed out"), "{shown}");
+        // A list can simply be asked again.
+        let list = super::run_within(&socket, super::GroupCommand::List, wait)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            format!("{list:#}"),
+            "local node request timed out: deadline has elapsed"
+        );
+        silent.abort();
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 
     #[test]
     fn group_commands_map_to_owner_requests() {

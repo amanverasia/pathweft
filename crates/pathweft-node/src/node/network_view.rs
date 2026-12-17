@@ -2,10 +2,12 @@
 //! Everything here is a hint for the person in front of the screen. Nothing is sent or refused
 //! because of it.
 use super::*;
+use crate::outbox::Left;
 use pathweft_core::discovery::{Code, LABEL_IDLE_MS, Path as FoundPath};
 use std::collections::BTreeMap;
 
-/// Whoever shows the screen asks again within this time. After that nobody is watching.
+/// Whoever shows the screen, or the chat or page of one person, asks again within this time.
+/// After that nobody is watching.
 const WATCHED: Duration = Duration::from_secs(15);
 /// A contact without a path is looked for this often while somebody watches.
 const LOOK_AGAIN: Duration = Duration::from_secs(60);
@@ -58,6 +60,9 @@ struct View {
     found: HashMap<NodeId, u64>,
     lately: VecDeque<Entry>,
     watched_until: Option<Instant>,
+    /// The people whose chat or page is open, each until the requests for them stop. Only
+    /// contacts who are not blocked get here, so it is never longer than the list of contacts.
+    persons: HashMap<NodeId, Instant>,
     /// When each contact was looked for, and whether that was the first time for this screen.
     looked_for: HashMap<NodeId, (Instant, bool)>,
 }
@@ -88,6 +93,13 @@ impl View {
             .is_some_and(|until| Instant::now() < until)
     }
 
+    /// The people whose chat or page is open now.
+    fn watched_persons(&self) -> HashSet<NodeId> {
+        let now = Instant::now();
+        let open = self.persons.iter().filter(|(_, until)| now < **until);
+        open.map(|(id, _)| *id).collect()
+    }
+
     /// Whether this contact gave a sign of life in the last `within` milliseconds.
     fn was_there(&self, contact: &NodeId, now: u64, within: u64) -> bool {
         let last = self.reached.get(contact);
@@ -105,6 +117,7 @@ pub(super) struct NetworkView {
 fn over(kind: LinkKind) -> &'static str {
     match kind {
         LinkKind::Ble => "bluetooth",
+        LinkKind::DirectWifi => "direct_wifi",
         LinkKind::Lan => "lan",
         LinkKind::Other => "other",
     }
@@ -204,8 +217,10 @@ impl NetworkView {
         self.view.lock().unwrap().looked_for.clear();
     }
 
-    fn is_watched(&self) -> bool {
-        self.view.lock().unwrap().is_watched()
+    /// Whether somebody looks at the Network screen, and whose chat or page is open.
+    fn watched(&self) -> (bool, HashSet<NodeId>) {
+        let view = self.view.lock().unwrap();
+        (view.is_watched(), view.watched_persons())
     }
 
     /// Somebody looks at the screen now. If nobody did before, everything begins anew.
@@ -216,9 +231,53 @@ impl NetworkView {
         }
         view.watched_until = Some(Instant::now() + WATCHED);
     }
+
+    /// Somebody looks at one person now: their chat or their page is open. If nobody looked at
+    /// them before, it begins anew for them.
+    fn watch_person(&self, contact: NodeId) {
+        let mut view = self.view.lock().unwrap();
+        let now = Instant::now();
+        view.persons.retain(|_, until| now < *until);
+        if !view.persons.contains_key(&contact) {
+            view.looked_for.remove(&contact);
+        }
+        view.persons.insert(contact, now + WATCHED);
+    }
 }
 
 impl State {
+    /// D-56: how a text leaves on a path that was found: its first link and its length, the
+    /// estimate of the Network screen.
+    pub(super) fn left_on_path(
+        &self,
+        destination: NodeId,
+        link: LinkId,
+        at_ms: u64,
+    ) -> Option<Left> {
+        let rt = self.discovery.as_ref()?;
+        let engine = rt.engine.lock().unwrap();
+        if let Some(path) = engine.path(destination).filter(|path| path.link == link) {
+            return Some(Left::found(at_ms, path.kind, Some(path.hops)));
+        }
+        engine
+            .link_kind(link)
+            .map(|kind| Left::found(at_ms, kind, None))
+    }
+
+    /// D-56: how a group copy leaves on the link of a neighbour who proved to be the contact.
+    pub(super) fn left_on_neighbour(&self, handle: &OutboundHandle, at_ms: u64) -> Left {
+        let kind = handle.context().discovery_link().and_then(|link| {
+            let rt = self.discovery.as_ref()?;
+            rt.engine.lock().unwrap().link_kind(link)
+        });
+        let left = kind.map(|kind| Left::found(at_ms, kind, Some((1, 1))));
+        left.unwrap_or(Left {
+            at_ms,
+            over: outbox::Over::Other,
+            hops: Some([1, 1]),
+        })
+    }
+
     /// What one step of the engine did to the paths, from [`Discovery::routes`] before and after it.
     /// Those to a mailbox relay or a group member are not for the screen.
     pub(super) fn paths_changed(
@@ -290,14 +349,22 @@ impl State {
 
     /// Whom a search is worth for, apart from those that something waits for (see
     /// `waiting_contacts`). **This is the only place that decides it.** For now: while somebody
-    /// watches, everybody without a path, those whose distance is not known, and those who gave no
-    /// sign of life for long. The owner wants a path to everybody all the time and has not decided
-    /// how (D-57).
+    /// watches the Network screen, everybody without a path, those whose distance is not known,
+    /// and those who gave no sign of life for long. While the chat or the page of one person is
+    /// open, that person by the same rules, and nobody else. The owner wants a path to everybody
+    /// all the time and has decided to keep one only to the people they pick, later (D-57).
     fn whom_to_look_for(&self) -> Vec<NodeId> {
-        let Some(rt) = self.discovery.as_ref().filter(|_| self.view.is_watched()) else {
+        let Some(rt) = self.discovery.as_ref() else {
             return Vec::new();
         };
+        let (screen, persons) = self.view.watched();
+        if !screen && persons.is_empty() {
+            return Vec::new();
+        }
         let mut people = self.people();
+        if !screen {
+            people.retain(|id| persons.contains(id));
+        }
         {
             let router = self.router.lock().unwrap();
             people.retain(|id| router.next_hop(id).is_none());
@@ -334,15 +401,50 @@ impl State {
         Some(due)
     }
 
+    /// What a screen shows about the path to one person: a route set by hand, or a path that was
+    /// found and is `certain` (see `CERTAIN_MS`), with since when there is one. Also whether a
+    /// search for them runs now.
+    fn shown_path(
+        &self,
+        id: &NodeId,
+        certain: bool,
+        since_ms: Option<u64>,
+    ) -> (Option<Value>, bool) {
+        if self.router.lock().unwrap().next_hop(id).is_some() {
+            return (Some(json!({"over": "fixed"})), false);
+        }
+        let Some(rt) = &self.discovery else {
+            return (None, false);
+        };
+        let engine = rt.engine.lock().unwrap();
+        let path = engine
+            .path(*id)
+            .filter(|_| certain)
+            .map(|path| json!({"over": over(path.kind), "hops": path.hops, "since_ms": since_ms}));
+        (path, engine.is_searching(*id))
+    }
+
     /// Everything about the network for one screen. With `watching` somebody looks at it, and the
-    /// node looks for people without a path until the requests stop.
-    pub(super) fn network_view(&self, watching: bool, start: usize) -> Value {
-        if watching {
+    /// node looks for people without a path until the requests stop. With `contact` only that
+    /// person's row: their chat or their page is open, and with `watching` the node looks only
+    /// for them, by the same rules.
+    pub(super) fn network_view(
+        &self,
+        contact: Option<NodeId>,
+        watching: bool,
+        start: usize,
+    ) -> Value {
+        let mut people = self.people();
+        if let Some(contact) = contact {
+            people.retain(|id| *id == contact);
+            if watching && !people.is_empty() {
+                self.view.watch_person(contact);
+            }
+        } else if watching {
             self.view.watch();
         }
         let now = outbox::now_ms().unwrap_or(0);
         let wanted: HashSet<_> = self.whom_to_look_for().into_iter().collect();
-        let people = self.people();
         let next_start = (people.len() > start.saturating_add(PAGE)).then(|| start + PAGE);
         let waiting = self.outbox.lock().unwrap().waiting_texts(now);
         let (reached, certain, found, looked_for, lately) = {
@@ -359,17 +461,10 @@ impl State {
             .take(PAGE)
             .map(|id| {
                 let mut row = json!({"id": id});
-                let fixed = self.router.lock().unwrap().next_hop(id).is_some();
-                let mut searching = false;
-                if fixed {
-                    row["path"] = json!({"over": "fixed"});
-                } else if let Some(rt) = &self.discovery {
-                    let engine = rt.engine.lock().unwrap();
-                    searching = engine.is_searching(*id);
-                    if let Some(path) = engine.path(*id).filter(|_| certain.contains(id)) {
-                        row["path"] = json!({"over": over(path.kind), "hops": path.hops,
-                            "since_ms": found.get(id)});
-                    }
+                let since = found.get(id).copied();
+                let (path, searching) = self.shown_path(id, certain.contains(id), since);
+                if let Some(path) = path {
+                    row["path"] = path;
                 }
                 // Only the first search for this screen. The later ones are nothing to wait for.
                 let first = looked_for
@@ -396,5 +491,48 @@ impl State {
             view["next_start"] = json!(next);
         }
         view
+    }
+
+    /// The other members of `group` and whether each of them is in reach now, for a chat that
+    /// shows one dot per member. A contact is in reach by the rule of the Network screen: a route
+    /// set by hand, or a path that was found and that gave a sign of life in the last 10 minutes.
+    /// A member who is no contact (group-only) is in reach while the person's route for them in
+    /// this group is set and a link that is open now carries their proof of this group: the only
+    /// way the node sends them anything. A blocked member never counts. Nobody is looked for
+    /// because of this request.
+    pub(super) fn group_reach(&self, group: NodeId) -> Result<Value> {
+        self.ensure_not_personal("keep personal groups")?;
+        let owner = self.identity.id();
+        let members = self.groups.group_members(group).context("unknown group")?;
+        // A group that the person left still lists the others, but nothing can be sent there.
+        ensure!(members.contains(&owner), "not a member of this group");
+        let pinned: HashSet<NodeId> = self.contacts.read().unwrap().keys().copied().collect();
+        let now = outbox::now_ms().unwrap_or(0);
+        let mut rows = Vec::new();
+        for id in members.into_iter().filter(|id| *id != owner) {
+            let contact = pinned.contains(&id);
+            let over = if self.is_blocked(&id) {
+                None
+            } else if contact {
+                let certain = self
+                    .view
+                    .view
+                    .lock()
+                    .unwrap()
+                    .was_there(&id, now, CERTAIN_MS);
+                let (path, _) = self.shown_path(&id, certain, None);
+                path.and_then(|path| path["over"].as_str().map(str::to_owned))
+            } else {
+                let live = self.has_scoped_route(group, id) && self.scoped_proven(group, id);
+                live.then(|| "fixed".to_owned())
+            };
+            let mut row = json!({"id": id, "contact": contact, "in_reach": over.is_some()});
+            if let Some(over) = over {
+                row["over"] = json!(over);
+            }
+            rows.push(row);
+        }
+        let in_reach = rows.iter().filter(|row| row["in_reach"] == true).count();
+        Ok(json!({"total": rows.len(), "in_reach": in_reach, "members": rows}))
     }
 }

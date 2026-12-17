@@ -49,9 +49,16 @@ internal class StartFlow(private val activity: Activity, private val changed: ()
             code == LOCAL_NETWORK_ASKED && results.firstOrNull() == PackageManager.PERMISSION_GRANTED -> startNetwork(withBluetooth)
             // An empty result means the prompt was interrupted, not refused.
             code == LOCAL_NETWORK_ASKED -> if (results.isNotEmpty()) refused()
-            code == NEARBY_WITH_START -> startService(withBluetooth && missingBluetoothPermissions(central = false).isEmpty())
+            code == NEARBY_WITH_START -> {
+                if (missingWifiAwarePermissions().isEmpty()) NodeController.refreshWifiAware()
+                startService(withBluetooth && missingBluetoothPermissions(central = false).isEmpty())
+            }
             code == NEARBY && results.isNotEmpty() -> startBluetoothAfterPermission(permissions, results)
             code == NEARBY -> { notice = NEARBY_REFUSED; changed() }
+            code == NEARBY_WIFI -> {
+                if (missingWifiAwarePermissions().isEmpty()) NodeController.refreshWifiAware()
+                changed()
+            }
             else -> return false
         }
         return true
@@ -122,10 +129,24 @@ internal class StartFlow(private val activity: Activity, private val changed: ()
             preferences.edit().putBoolean("notificationsAsked", true).apply()
             activity.requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFICATIONS); return
         }
-        val nearby = if (bluetooth) missingBluetoothPermissions() else emptyList()
-        if (nearby.isNotEmpty() && !preferences.getBoolean("nearbyAsked", false)) {
-            preferences.edit().putBoolean("nearbyAsked", true).apply()
-            activity.requestPermissions(nearby.toTypedArray(), NEARBY_WITH_START); return
+        val missingBt = if (bluetooth && !preferences.getBoolean("nearbyAsked", false)) {
+            missingBluetoothPermissions()
+        } else {
+            emptyList()
+        }
+        val missingWifi = if (!preferences.getBoolean("nearbyWifiAsked", false)) {
+            missingWifiAwarePermissions()
+        } else {
+            emptyList()
+        }
+        val combined = (missingBt + missingWifi).distinct()
+        if (combined.isNotEmpty()) {
+            preferences.edit().apply {
+                if (missingBt.isNotEmpty()) putBoolean("nearbyAsked", true)
+                if (missingWifi.isNotEmpty()) putBoolean("nearbyWifiAsked", true)
+            }.apply()
+            activity.requestPermissions(combined.toTypedArray(), NEARBY_WITH_START)
+            return
         }
         startService(bluetooth && missingBluetoothPermissions(central = false).isEmpty())
     }
@@ -174,6 +195,30 @@ internal class StartFlow(private val activity: Activity, private val changed: ()
     /** The Bluetooth permissions a start needs and the phone has not granted ([central]: also the one for looking for others). */
     fun missingBluetoothPermissions(central: Boolean = true): List<String> =
         BlePermissions.transport(Build.VERSION.SDK_INT, central && centralWanted()).filter { !isGranted(it) }
+
+    /** Missing Nearby Wi-Fi permission for Direct Wi-Fi on Android 13+ when supported (empty otherwise). */
+    fun missingWifiAwarePermissions(): List<String> =
+        WifiAwarePermissions.required(
+            Build.VERSION.SDK_INT,
+            activity.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_AWARE),
+        ).filter { !isGranted(it) }
+
+    /** Asks for `NEARBY_WIFI_DEVICES`, or opens App Settings when Android suppresses the prompt. */
+    fun allowNearbyWifi() {
+        val missing = missingWifiAwarePermissions()
+        if (missing.isEmpty()) {
+            NodeController.refreshWifiAware()
+            changed()
+            return
+        }
+        val asked = preferences().getBoolean("nearbyWifiAsked", false)
+        if (asked && missing.none { activity.shouldShowRequestPermissionRationale(it) }) {
+            openAppSettings()
+            return
+        }
+        preferences().edit().putBoolean("nearbyWifiAsked", true).apply()
+        activity.requestPermissions(missing.toTypedArray(), NEARBY_WIFI)
+    }
 
     private fun bluetoothPreconditionsMet(): Boolean {
         if (!NodeController.running || !PathweftService.active) {
@@ -242,6 +287,7 @@ internal class StartFlow(private val activity: Activity, private val changed: ()
         private const val NOTIFICATIONS = 41
         private const val NEARBY = 42
         private const val NEARBY_WITH_START = 44
+        private const val NEARBY_WIFI = 45
         private const val NEARBY_REFUSED = "Bluetooth not started: allow Nearby devices in app permissions."
     }
 }

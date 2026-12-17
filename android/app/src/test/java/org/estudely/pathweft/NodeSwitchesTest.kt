@@ -51,6 +51,20 @@ class NodeSwitchesTest {
         assertFalse("discovery off", NodeSwitches.liveLinksEnabled(true, legacy.put("discovery", false)))
     }
 
+    @Test fun theWifiIsWatchedOnlyWithDiscoveryAndProtectedLinksOn() {
+        assertTrue("defaults: both on", NodeSwitches.lanEnabled(true, fresh))
+        assertFalse("node stopped", NodeSwitches.lanEnabled(false, fresh))
+        assertFalse("discovery off", NodeSwitches.lanEnabled(true, JSONObject(fresh.toString()).put("discovery", false)))
+        assertFalse("never a plain link", NodeSwitches.lanEnabled(true, JSONObject(fresh.toString()).put("protected_links", false)))
+    }
+
+    @Test fun wifiAwareRunsOnlyWithDiscoveryAndProtectedLinksOn() {
+        assertTrue("defaults: both on", NodeSwitches.wifiAwareEnabled(true, fresh))
+        assertFalse("node stopped", NodeSwitches.wifiAwareEnabled(false, fresh))
+        assertFalse("discovery off", NodeSwitches.wifiAwareEnabled(true, JSONObject(fresh.toString()).put("discovery", false)))
+        assertFalse("never a plain link", NodeSwitches.wifiAwareEnabled(true, JSONObject(fresh.toString()).put("protected_links", false)))
+    }
+
     @Test fun aSwitchChangeIsMergedOntoTheLatestSavedSettings() {
         // Two quick toggles: the second one is merged onto what the first saved, not onto the stale copy
         // the screen captured, so the first explicit false survives.

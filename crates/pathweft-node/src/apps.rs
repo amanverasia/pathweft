@@ -284,6 +284,10 @@ pub enum AppOperation {
         group: NodeId,
         #[serde(default)]
         start: usize,
+        /// The person's own chat only (E-72): the `last_arrived` of an earlier page, so that the
+        /// reply counts what arrived since above older rows (`earlier`). Refused for other apps.
+        #[serde(default)]
+        since: Option<String>,
     },
     GroupMessageRead {
         group: NodeId,

@@ -6,12 +6,15 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Typeface
+import android.graphics.drawable.RippleDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.text.InputType
+import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.widget.*
@@ -19,7 +22,11 @@ import org.json.JSONObject
 import java.net.Inet4Address
 import java.net.NetworkInterface
 
-/** Today's main screen with every control it had, now behind the place "Settings" of the Network screen. */
+/**
+ * "Log, fixed routes and raw settings", below the place Settings ([SettingsPlaceActivity]): today's main screen with
+ * every control and id it had, for finding faults and for developers. The instrumented tests and the phone scripts
+ * open it by this name and use its ids.
+ */
 class SettingsActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var status: TextView
@@ -37,6 +44,12 @@ class SettingsActivity : Activity() {
     private lateinit var appAccessButton: Button
     private lateinit var secureSessionsButton: Button
     private lateinit var restartNotice: TextView
+    private lateinit var log: TextView
+    /** The names the owner gave, by node ID, for the log; read again each time the page comes back. */
+    private var names: Map<String, String> = emptyMap()
+    private var logAt = 0L
+    private var askingLog = false
+    private var generation = 0
     private val start = StartFlow(this) { render() }
     private val savedDialogs by lazy { SavedMessageDialogs(this) }
     private val contactDialogs by lazy { ContactDialogs(this) { cards.scan(ScannerActivity.KIND_CONTACT) } }
@@ -53,8 +66,14 @@ class SettingsActivity : Activity() {
         super.onCreate(state)
         if (BuildConfig.DEBUG) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         NodeController.initialize(this)
+        val look = Look(this)
         val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(32, 24, 32, 40) }
-        setScreen(ScrollView(this).apply { addView(column) })
+        setScreen(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(header(look), LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            addView(ScrollView(this@SettingsActivity).apply { addView(column) },
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        })
         fun text(value: String, size: Float = 16f): TextView = TextView(this).apply {
             text = value; textSize = size; setPadding(0, 12, 0, 12); column.addView(this)
         }
@@ -66,14 +85,12 @@ class SettingsActivity : Activity() {
                 }
             }
         }
-        text("Pathweft", 28f)
-        text("Every path. One network.")
         button(getString(R.string.inbox_title)) {
             startActivity(Intent(this, InboxActivity::class.java))
         }.id = R.id.chat_inbox
         // Shown only while an older single-key identity is waiting to be set aside.
         oldIdentityStatus = text(getString(R.string.old_identity_status)).apply {
-            id = R.id.old_identity_status; visibility = View.GONE; setTextColor(0xFFB00020.toInt()) }
+            id = R.id.old_identity_status; visibility = View.GONE; setTextColor(look.wait) }
         oldIdentityReview = button(getString(R.string.old_identity_review)) { start.showOldIdentityDialog() }.apply {
             id = R.id.old_identity_review; visibility = View.GONE }
         // Running status uses up to four lines; reserve them so the buttons never move.
@@ -168,12 +185,15 @@ class SettingsActivity : Activity() {
         }.apply { id = R.id.app_access }
         // Forward-secrecy restarts: nothing to show while forward secrecy is off.
         secureSessionsButton = button("Secure sessions") { secureSessionDialogs.show() }.apply { id = R.id.secure_sessions }
-        restartNotice = text("").apply { id = R.id.restart_notice; visibility = View.GONE; setTextColor(0xFFB00020.toInt()) }
+        restartNotice = text("").apply { id = R.id.restart_notice; visibility = View.GONE; setTextColor(look.wait) }
         text(getString(R.string.app_version, BuildConfig.VERSION_NAME), 14f)
         button(getString(R.string.terms_title)) { terms.showTerms() }.id = R.id.terms_of_use
         button(getString(R.string.privacy_title)) { terms.showPrivacy() }.id = R.id.privacy_policy
         button(getString(R.string.report_button)) { terms.report() }.id = R.id.report_open
-        button(getString(R.string.licenses)) { showLicenses() }.id = R.id.licenses
+        button(getString(R.string.licenses)) { showLicences() }.id = R.id.licenses
+        text(getString(R.string.settings_log_title), 20f)
+        log = text(getString(R.string.settings_log_off), 14f).apply {
+            id = R.id.raw_log; typeface = look.text; fontFeatureSettings = "tnum"; setTextIsSelectable(true) }
         text("Received messages", 20f)
         received = text("No messages yet.")
     }
@@ -197,7 +217,7 @@ class SettingsActivity : Activity() {
         }
         label("Relays you choose here will learn which feeds you follow.").id = R.id.catchup_relays_help
         val problem = label("").apply {
-            id = R.id.catchup_relays_error; visibility = View.GONE; setTextColor(0xFFB00020.toInt())
+            id = R.id.catchup_relays_error; visibility = View.GONE; setTextColor(getColor(R.color.pw_wait))
         }
         label("Settings (JSON)")
         val input = EditText(this).apply { id = R.id.settings_json; setText(CatchupRelays.withRelays(saved, emptyList()).toString());
@@ -223,17 +243,27 @@ class SettingsActivity : Activity() {
         }
     }
 
-    /** The notices of the software inside this app, written by `scripts/third_party_licenses.py`. */
-    private fun showLicenses() {
-        val padding = (16 * resources.displayMetrics.density).toInt()
-        val notices = TextView(this).apply {
-            id = R.id.licenses_text
-            text = assets.open("licenses.txt").bufferedReader().use { it.readText() }
-            textSize = 12f
-            setPadding(padding, padding, padding, padding)
-        }
-        AlertDialog.Builder(this).setTitle(R.string.licenses).setView(ScrollView(this).apply { addView(notices) })
-            .setPositiveButton("Close", null).show()
+    /** Back to the place Settings, and the name of this page, as on the pages of the design below a place. */
+    private fun header(look: Look) = LinearLayout(this).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        minimumHeight = look.px(60f)
+        setPadding(look.px(4f), look.px(4f), look.px(20f), look.px(4f))
+        addView(ImageView(this@SettingsActivity).apply {
+            id = R.id.raw_settings_back
+            setImageResource(R.drawable.ic_settings_back)
+            imageTintList = ColorStateList.valueOf(look.ink)
+            scaleType = ImageView.ScaleType.CENTER
+            contentDescription = getString(R.string.settings_back)
+            background = RippleDrawable(ColorStateList.valueOf((look.ink and 0x00FFFFFF) or 0x22000000), null, null)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { finish() }
+        }, LinearLayout.LayoutParams(look.px(48f), look.px(48f)))
+        addView(look.label(23f, look.ink, look.bold).apply {
+            id = R.id.raw_settings_title
+            setText(R.string.settings_raw)
+            look.heading(this)
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = look.px(4f) })
     }
 
     private fun showMailboxKey() {
@@ -353,6 +383,31 @@ class SettingsActivity : Activity() {
         restartNotice.show(noticeText)
         restartNotice.visibility = if (noticeText.isEmpty()) View.GONE else View.VISIBLE
         received.show(NodeController.formattedReceivedTexts())
+        showLog()
+    }
+
+    /**
+     * The node's whole short log. It is asked without `watching`, so nobody is looked for because this page is open.
+     * The first page of the answer has all of it: the pages are of people.
+     */
+    private fun showLog() {
+        if (!NodeController.running) { log.show(getString(R.string.settings_log_off)); return }
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (askingLog || now - logAt < LOG_MS) return
+        askingLog = true
+        logAt = now
+        val seq = generation
+        NodeController.ask("network") { reply ->
+            runOnUiThread {
+                if (seq != generation) return@runOnUiThread
+                askingLog = false
+                val answer = reply.optJSONObject("result")?.takeIf { reply.optBoolean("ok") } ?: return@runOnUiThread
+                val lines = RawLog.lines(answer, names, NetworkTimes(java.time.ZoneId.systemDefault(), java.util.Locale.getDefault(),
+                    android.text.format.DateFormat.is24HourFormat(this)), System.currentTimeMillis(), ResourceTexts(resources),
+                    ResourceSettingsTexts(resources))
+                log.show(if (lines.isEmpty()) getString(R.string.settings_log_empty) else lines.joinToString("\n") { it.time + "  " + it.text })
+            }
+        }
     }
     /** Polling runs every 500 ms; only touch views whose text changed, so selections and UI inspection are not disrupted. */
     private fun TextView.show(value: String) { if (text.toString() != value) text = value }
@@ -382,7 +437,20 @@ class SettingsActivity : Activity() {
         if (!PathweftService.active && NodeController.networkWanted(this) && Terms.agreed(this)) {
             try { startForegroundService(Intent(this, PathweftService::class.java)) } catch (_: Exception) { }
         }
+        generation++
+        logAt = 0
+        try { GroupsScreen.loadPinned(this) { pinned -> runOnUiThread { if (pinned != null) { names = pinned.names; logAt = 0 } } } }
+        catch (_: java.util.concurrent.RejectedExecutionException) { }
         handler.post(poll)
     }
-    override fun onPause() { handler.removeCallbacks(poll); super.onPause() }
+    override fun onPause() {
+        generation++
+        askingLog = false
+        handler.removeCallbacks(poll)
+        super.onPause()
+    }
+    private companion object {
+        /** The log is asked for this often while the page is in front. */
+        const val LOG_MS = 2_000L
+    }
 }

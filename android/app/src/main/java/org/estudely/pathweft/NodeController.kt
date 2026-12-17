@@ -35,6 +35,10 @@ object NodeController {
             .put("address", request.address).also { json -> request.kind?.let { json.put("kind", it) } }) } }
         catch (_: RejectedExecutionException) { }
     }
+    /** E-18: the phone's Wi-Fi, for the node to find the Pathweft devices there. Requests go with the link reports. */
+    private lateinit var lan: LanWatch
+    /** E-79: Direct Wi-Fi without a router (Android 13+ Wi-Fi Aware). */
+    private lateinit var wifiAware: WifiAwareTransport
     private var nativeFailure: String? = null
     private val history = EventHistory()
     private val chats by lazy {
@@ -67,12 +71,19 @@ object NodeController {
         app = context.applicationContext as Application
         directory = File(app.filesDir, "pathweft").absolutePath
         bluetooth = BleTransport(app, liveLinks)
+        lan = LanWatch(app, LanRequests { request ->
+            try { linkWorker.execute { native("request", request) } } catch (_: RejectedExecutionException) { }
+        })
+        wifiAware = WifiAwareTransport(app)
+        GroupActionsNames.load(app)
         worker.submit {
             val prefs = securePrefs()
             // Until E-1 the app kept the ids of unconfirmed messages itself; the node's inbox row has the flag now.
             prefs.edit().remove("unconfirmed_ids").apply()
             restartState = RestartUiState.fromJson(prefs.getString("restart_ui", null))
             loadIdentity()
+            // A deletion that a stop of the app cut short: the app's own part now, the node's at the next start.
+            runCatching { finishDeletions() }
         }
     }
 
@@ -115,13 +126,24 @@ object NodeController {
 
     private fun centralPrefs() = app.getSharedPreferences("central", 0)
 
-    private val wish by lazy { StartWish(readWanted(app), ::saveWanted) }
+    private val wishes = lazy { StartWish(readWanted(app), ::saveWanted) }
+    private val wish by wishes
 
-    /** Whether the owner wants the network to run (E-54). Read where no node exists yet: the boot receiver and the service. */
+    /**
+     * Whether the owner wants the network to run (E-54). With "Start by itself" off, a restart of the phone has
+     * forgotten it ([StartByItself]). Read where no node exists yet: the boot receiver and the service.
+     */
     fun networkWanted(context: Context): Boolean = readWanted(context).network
 
-    private fun readWanted(context: Context) = context.getSharedPreferences("starts_again", 0).let {
-        Wanted(it.getBoolean("network", false), it.getBoolean("bluetooth", false))
+    private fun readWanted(context: Context): Wanted {
+        StartByItself.forgetAfterRestart(context) {
+            // Read for the first time in this process: nothing holds it in memory yet, except in a test.
+            if (wishes.isInitialized()) wish.networkStopped()
+            else context.getSharedPreferences("starts_again", 0).edit().clear().commit()
+        }
+        return context.getSharedPreferences("starts_again", 0).let {
+            Wanted(it.getBoolean("network", false), it.getBoolean("bluetooth", false))
+        }
     }
 
     @android.annotation.SuppressLint("ApplySharedPref")
@@ -158,6 +180,9 @@ object NodeController {
     private val removedApps by lazy { RemovedApps(appRemovalStore()) }
 
     private val outboxCancels by lazy { PendingOutboxCancels(appRemovalStore()) }
+
+    /** Deleted contacts whose last steps have not all run yet (E-66 review L2): see [finishDeletions]. */
+    private val deletions by lazy { GroupActionsDeletions(groupActionsStore(app)) }
 
     /**
      * Android reported `name` uninstalled (E-15, D-16, D-17): save it first, then delete its inbox messages, erase
@@ -371,10 +396,13 @@ object NodeController {
         return events()
     }
 
-    private fun saveRestartState(state: RestartUiState) {
+    /** [now]: written before this returns, as the end of a delete needs it (E-66 review); otherwise in the background. */
+    @android.annotation.SuppressLint("ApplySharedPref")
+    private fun saveRestartState(state: RestartUiState, now: Boolean = false) {
         if (state == restartState) return
         restartState = state
-        securePrefs().edit().putString("restart_ui", state.toJson().toString()).apply()
+        val edit = securePrefs().edit().putString("restart_ui", state.toJson().toString())
+        if (now) edit.commit() else edit.apply()
     }
 
     /**
@@ -420,6 +448,14 @@ object NodeController {
             JSONObject().put("listening", false).put("advertising", false)
                 .put("error", failure.message ?: "Bluetooth status failed")
         })
+        snapshot.put("wifi_aware", try {
+            wifiAware.status()
+        } catch (failure: Exception) {
+            JSONObject().put("supported", false).put("available", false)
+                .put("missing_permission", false).put("active", false)
+                .put("links", 0).put("max_links", WifiAwarePolicy.MAX_TOTAL_LINKS)
+                .put("error", failure.message ?: "Direct Wi-Fi status failed")
+        })
         collectEvents()
         refreshSessions()
     }
@@ -431,9 +467,13 @@ object NodeController {
         } catch (_: RejectedExecutionException) { polling.set(false) }
     }
 
-    private fun updateSettings(settings: JSONObject) {
-        app.getSharedPreferences("node", 0).edit().putString("settings", settings.toString()).apply()
-    }
+    /**
+     * Written before this returns (it runs on the worker), so that nothing that follows a settings change, such as the
+     * mailbox label sync taking back the label of a deleted contact, comes before the settings on disk (E-66 review).
+     * False when they could not be written.
+     */
+    private fun updateSettings(settings: JSONObject): Boolean =
+        app.getSharedPreferences("node", 0).edit().putString("settings", settings.toString()).commit()
 
     /** Runs on the worker, which takes one request at a time: see [AppGroups.answer] for when the grant is checked. */
     internal fun submitForApp(caller: AppCaller, request: JSONObject): Future<JSONObject> = worker().submit<JSONObject> {
@@ -481,6 +521,44 @@ object NodeController {
         } catch (_: RejectedExecutionException) { done(null) }
     }
 
+    /**
+     * Any owner request to the node, run on the worker, for the screens of this app only (never for other apps). Use
+     * [submit] instead where it has a case of its own: those also keep the saved settings in step. [done] runs on the
+     * worker; a stopped network, a busy worker or a refusal give `{"ok":false,"error":…}`.
+     */
+    internal fun ask(command: String, payload: JSONObject = JSONObject(), done: (JSONObject) -> Unit) {
+        try {
+            worker().execute {
+                val reply = try {
+                    if (!running) JSONObject().put("ok", false).put("error", "Start the network first")
+                    else native("request", JSONObject(payload.toString()).put("command", command))
+                } catch (error: Exception) {
+                    JSONObject().put("ok", false).put("error", error.message ?: "The request failed")
+                }
+                done(reply)
+            }
+        } catch (_: RejectedExecutionException) {
+            done(JSONObject().put("ok", false).put("error", "Pathweft is busy. Try again."))
+        }
+    }
+
+    /** [ask] for an answer in pages: every page, with the rows of all pages in [field] (see [allPages]). */
+    internal fun askAll(command: String, payload: JSONObject, field: String, done: (JSONObject) -> Unit) {
+        try {
+            worker().execute {
+                val reply = try {
+                    if (!running) JSONObject().put("ok", false).put("error", "Start the network first")
+                    else allPages(command, payload, field)
+                } catch (error: Exception) {
+                    JSONObject().put("ok", false).put("error", error.message ?: "The request failed")
+                }
+                done(reply)
+            }
+        } catch (_: RejectedExecutionException) {
+            done(JSONObject().put("ok", false).put("error", "Pathweft is busy. Try again."))
+        }
+    }
+
     internal fun markRead(key: ChatKey, ids: Set<String>): Boolean {
         val owner = publicIdentity.optString("id")
         return try {
@@ -491,13 +569,18 @@ object NodeController {
         } catch (_: RejectedExecutionException) { false }
     }
 
-    internal fun readChat(key: ChatKey, start: Int, done: (JSONObject) -> Unit) {
+    /** One page of a chat. [since] (a group, E-72): the `last_arrived` of an earlier page, so that the node counts the
+     * messages that arrived above older ones since then (`earlier`). */
+    internal fun readChat(key: ChatKey, start: Int, since: String? = null, done: (JSONObject) -> Unit) {
         try {
             worker().execute {
                 val reply = try {
                     check(running) { "Start the network first" }
                     val page = JSONObject().put("start", start)
-                    if (key.group) chatRequest(page.put("command", "group_messages").put("group", key.id))
+                    if (key.group) {
+                        if (since != null) page.put("since", since)
+                        chatRequest(page.put("command", "group_messages").put("group", key.id))
+                    }
                     else native("personal_messages", page.put("contact", key.id))
                 } catch (error: Exception) {
                     JSONObject().put("ok", false).put("error", error.message ?: "Conversation unavailable")
@@ -619,8 +702,14 @@ object NodeController {
         return JSONObject().put("ok", true).put("result", result)
     }
 
-    /** One group for its detail screen: every page of `group show` and of `group keys`, in one worker task. */
+    /**
+     * One group for its detail screen: every page of `group show` and of `group keys`, the invitations this phone sent
+     * for it that wait, how many may wait in one group (`group_invitation_limit`, the node's `group_limit`, E-74) and how
+     * many members and waiting invitations a group may have together (`group_member_limit`), in one worker task.
+     */
     private fun groupDetail(group: String): JSONObject {
+        // Asked first: the node then closes the invitations that ran out, so `group show` below no longer lists them.
+        val sent = native("request", JSONObject().put("command", "group_invitations"))
         val show = allPages("group_show", JSONObject().put("group", group), "reports")
         if (!show.optBoolean("ok")) return show
         val keys = allPages("group_keys", JSONObject().put("group", group), "keys")
@@ -629,13 +718,43 @@ object NodeController {
                 (keys.optBoolean("ok") && keys.getJSONObject("result").optBoolean("more_not_shown")))
             .put("keys", if (keys.optBoolean("ok")) keys.getJSONObject("result").getJSONArray("keys") else JSONArray())
         if (!keys.optBoolean("ok")) result.put("keys_error", keys.optString("error"))
+        runCatching { sentInvitations(group, sent) }.getOrNull()?.let { result.put("invitations", it) }
+        runCatching {
+            native("request", JSONObject().put("command", "status")).optJSONObject("result")?.optJSONObject("group_invitations")
+        }.getOrNull()?.let { limits ->
+            if (limits.has("group_limit")) result.put("group_invitation_limit", limits.optInt("group_limit"))
+            if (limits.has("member_limit")) result.put("group_member_limit", limits.optInt("member_limit"))
+        }
         return JSONObject().put("ok", true).put("result", result)
+    }
+
+    /**
+     * E-66, D-62 item 5, E-74: the invitations this phone sent for [group] that wait, from the `group_invitations`
+     * answer [listed]: each with its offer, whom it invites, its phase, and, while it has not reached them, whether
+     * their phone is next to this one now: membership goes only straight between two phones. Asked with `network` for
+     * that one contact and without `watching`, so nobody is looked for because of it. Null when the list is unreadable.
+     */
+    private fun sentInvitations(group: String, listed: JSONObject): JSONArray? {
+        val rows = listed.optJSONObject("result")?.optJSONArray("invitations") ?: return null
+        val out = JSONArray()
+        for (row in GroupActionsModel.waitingSent(group, rows)) {
+            val phase = row.optString("phase")
+            val id = native("contact_parse", JSONObject().put("peer", row.optString("peer")))
+                .optJSONObject("result")?.optString("id")?.takeIf { it.isNotEmpty() } ?: continue
+            val invitation = JSONObject().put("offer", row.optString("offer")).put("contact", id).put("phase", phase)
+            if (phase == "outbound") {
+                val network = native("request", JSONObject().put("command", "network").put("contact", id))
+                GroupActionsModel.directPath(network.optJSONObject("result"), id)?.let { invitation.put("direct", it) }
+            }
+            out.put(invitation)
+        }
+        return out
     }
 
     /** Operations after which the cached contact-to-label map is read from the node again. */
     private val LABEL_OPERATIONS = setOf("start", "stop", "configure", "add_contact", "contact_block",
         "contact_unblock", "mailbox_redeem", "mailbox_add_label", "mailbox_remove_label", "mailbox_leave",
-        "mailbox_sync_labels", "archive_old_identity")
+        "mailbox_sync_labels", "archive_old_identity", "delete_contact")
 
     fun submit(operation: String, payload: JSONObject = JSONObject(), completion: ((JSONObject) -> Unit)? = null): Future<JSONObject> {
         if (operation == "ble_stop") wish.bluetoothStopped() // At once, as in [stopWanted].
@@ -650,6 +769,142 @@ object NodeController {
     fun setSwitch(key: String, value: Boolean, completion: ((JSONObject) -> Unit)? = null): Future<JSONObject> {
         require(key in NodeSwitches.KEYS) { "not a switch: $key" }
         return submitWith("configure", JSONObject(), { latest -> NodeSwitches.withSwitch(latest, key, value) }, completion)
+    }
+
+    /**
+     * Deletes the contact [id] (D-62 item 4, E-66), on the worker and only while the network runs: (1) the node cancels
+     * everything that still waits for them, also apps' messages and the update about this phone's mailbox, and closes
+     * open invitations to and from them (`contact_forget`); (2) the chat with them goes, as Delete chat does
+     * (`personal_forget`); (3) their key, and a fixed route to them, leave the saved settings and the node starts again
+     * without them, as other settings changes do; (4) [finishDeletion]: no app keeps access to them, their name, their
+     * open restart question and the chat's read marks go, what came from them meanwhile goes the same way, and the node,
+     * now that they are no contact, takes back their mailbox label. Step 4 is saved before step 3 and runs again on the
+     * next start if the app stops in between (review L2).
+     *
+     * A delete that fails, or that the app's stop cuts short, before step 3 is saved leaves a contact who can be deleted
+     * again, but steps 1 and 2 stay done: their chat is gone, what waited for them is cancelled, invitations to and from
+     * them are closed, and the update about this phone's mailbox is marked unconfirmed (only Mailbox drop-off → Retry
+     * sends it again). They are not told. Groups keep them as a member (now a member who is not a contact). Their block,
+     * their forward-secrecy session and where mail for them is left stay unused while they are no contact, so adding
+     * them again from their card goes on as before.
+     */
+    fun deleteContact(id: String, completion: ((JSONObject) -> Unit)? = null): Future<JSONObject> =
+        submitWith("delete_contact", JSONObject().put("contact", id), null, completion)
+
+    private fun deleteContactNow(id: String): JSONObject {
+        check(running) { app.getString(R.string.group_actions_delete_contact_off) }
+        val key = resolveKeys(JSONArray(settingsContacts())).firstOrNull { it.id == id }?.key
+            ?: error(app.getString(R.string.group_actions_delete_contact_gone))
+        val forget = JSONObject().put("command", "contact_forget").put("contact", id)
+        val cancelled = native("request", forget)
+        if (!cancelled.optBoolean("ok")) return cancelled
+        val chat = native("personal_forget", JSONObject().put("contact", id))
+        if (!chat.optBoolean("ok")) return chat
+        val next = GroupActionsModel.settingsWithoutContact(JSONObject(settings()), key, id)
+        val validation = native("validate", next)
+        if (!validation.optBoolean("ok")) return validation
+        check(deletions.begin(id, key)) { app.getString(R.string.group_actions_delete_contact_unsaved) }
+        val restarted = applySettings(next)
+        if (!restarted.optBoolean("ok")) { deletions.done(id); return restarted }
+        // The node's part (their mailbox label) only once the settings without them are on disk; if they could not be
+        // written, the saved deletion stays and the next start decides by what is on disk then.
+        val last = finishDeletion(id, key, node = restarted.optBoolean("settings_saved", true))
+        fun count(reply: JSONObject?, field: String) = reply?.optJSONObject("result")?.optInt(field) ?: 0
+        val result = JSONObject().put("contact", id)
+            .put("deleted_messages", count(chat, "deleted") + count(last.chat, "deleted"))
+            .put("cancelled_messages", count(cancelled, "cancelled_messages") + count(last.node, "cancelled_messages"))
+            .put("closed_invitations", count(cancelled, "closed_invitations") + count(last.node, "closed_invitations"))
+            .put("apps", last.apps)
+        last.node?.optJSONObject("result")?.let { second ->
+            if (second.has("mailbox_label")) result.put("mailbox_label_removed", second.optBoolean("mailbox_label_removed"))
+        }
+        return JSONObject().put("ok", true).put("result", result)
+    }
+
+    /** What the last steps of a deletion did; [chat] and [node] are null when the node's part did not run. */
+    private class DeletionEnd(val apps: Int, val chat: JSONObject?, val node: JSONObject?)
+
+    /**
+     * The last steps of deleting [id] (key [key]), after it left the settings; they can run again (E-66 review L2). No
+     * app keeps access to them, and their name, their open restart question and the chat's read marks go. With [node]
+     * and while the network runs, what came from them meanwhile is deleted and the node is asked once more
+     * (`contact_forget`): now that they are no contact, it also takes back their mailbox label. The saved deletion
+     * ends when all of it was done.
+     */
+    private fun finishDeletion(id: String, key: String, node: Boolean = true): DeletionEnd {
+        val apps = try { AppAccess.removeContact(app, id) } catch (_: Exception) { -1 }
+        ContactNames.save(app, key, null, now = true)
+        saveRestartState(restartState.answered(id), now = true)
+        runCatching { chats.forget(ChatKey(id, false)) }
+        if (!node || !running) return DeletionEnd(apps, null, null)
+        val chat = native("personal_forget", JSONObject().put("contact", id))
+        val again = native("request", JSONObject().put("command", "contact_forget").put("contact", id))
+        if (apps >= 0 && chat.optBoolean("ok") && again.optBoolean("ok")) deletions.done(id)
+        return DeletionEnd(apps, chat, again)
+    }
+
+    /**
+     * Finishes the deletions that a stop of the app cut short after their settings change (E-66 review L2): when the
+     * app starts, its own part, and after each start of the network, the node's part too. A saved deletion whose
+     * contact is in the settings again never got that far, or they were added again since: it is dropped, and they
+     * stay a contact.
+     */
+    private fun finishDeletions() {
+        if (deletions.pending().isEmpty()) return
+        val keys = settingsContacts()
+        val (finish, drop) = deletions.split(resolveKeys(JSONArray(keys)).mapNotNull { it.id }.toSet(), keys.toSet())
+        drop.forEach { deletions.done(it) }
+        finish.forEach { (id, key) -> finishDeletion(id, key) }
+    }
+
+    /**
+     * Saves [payload] as the node settings. A running node stops and starts again with them, as the owner's switches
+     * do, and Bluetooth comes back as it was; when they cannot start, the old settings run again and nothing is saved.
+     */
+    private fun applySettings(payload: JSONObject): JSONObject {
+        val old = JSONObject(settings())
+        val wasRunning = running
+        val bluetoothWanted = bluetooth.wanted()
+        if (wasRunning) {
+            liveLinks.setEnabled(false)
+            lan.setEnabled(false)
+            wifiAware.setEnabled(false, null)
+            bluetooth.stop()
+            native("stop")
+            running = false
+        }
+        collectEvents()
+        val result = if (wasRunning) native("start", payload) else
+            JSONObject().put("ok", true).put("result", JSONObject().put("saved", true))
+        if (result.optBoolean("ok")) {
+            val saved = updateSettings(payload); running = wasRunning
+            result.put("settings_saved", saved)
+            if (running) {
+                synchronized(history) { history.clear() }
+                sessionsDirty = true
+                handOverLegacyLabelMap()
+                // The sync may take back the label of a contact who left the settings: only once they are on disk.
+                if (saved) syncMailboxLabelsIfActive()
+            }
+        }
+        else if (wasRunning) { running = native("start", old).optBoolean("ok") }
+        if (running && bluetoothWanted) runCatching { listenAgain() }
+        return result
+    }
+
+    private fun syncWifiAware(savedSettings: JSONObject, force: Boolean = false) {
+        val on = NodeSwitches.wifiAwareEnabled(running, savedSettings)
+        wifiAware.setEnabled(on, if (on) File(directory, "adapter.sock").absolutePath else null, force = force)
+    }
+
+    /** Re-evaluates Wi-Fi Aware after permissions or screen resume change while running. */
+    internal fun refreshWifiAware() {
+        try {
+            worker().submit {
+                if (::wifiAware.isInitialized) syncWifiAware(JSONObject(settings()), force = true)
+            }
+        } catch (_: RejectedExecutionException) {
+        }
     }
 
     /** The Bluetooth start that fits the running node. Only protected links may dial other phones (E-40, D-49). */
@@ -718,11 +973,13 @@ object NodeController {
                         if (running) asked?.let(wish::networkStarted)
                         if (running) { synchronized(history) { history.clear() }; sessionsDirty = true }
                         // Apps uninstalled while the network was stopped (or before the process started).
-                        if (running) { applyRemovedApps(); handOverLegacyLabelMap() }
+                        if (running) { applyRemovedApps(); handOverLegacyLabelMap(); runCatching { finishDeletions() } }
                     }).also { if (running) asked?.let(::comeBack) }
                 "apply_removed_apps" -> applyRemovedApps()
                 "stop" -> {
                     liveLinks.setEnabled(false)
+                    lan.setEnabled(false)
+                    wifiAware.setEnabled(false, null)
                     bluetooth.stop()
                     native("stop").also { if (it.optBoolean("ok")) running = false }
                 }
@@ -759,26 +1016,9 @@ object NodeController {
                         lastMessage = it.optString("error", "Invalid settings")
                         completion?.invoke(it)
                     }
-                    val old = JSONObject(settings())
-                    val wasRunning = running
-                    val bluetoothWanted = bluetooth.wanted()
-                    if (wasRunning) { liveLinks.setEnabled(false); bluetooth.stop(); native("stop"); running = false }
-                    collectEvents()
-                    val result = if (wasRunning) native("start", payload) else
-                        JSONObject().put("ok", true).put("result", JSONObject().put("saved", true))
-                    if (result.optBoolean("ok")) {
-                        updateSettings(payload); running = wasRunning
-                        if (running) {
-                            synchronized(history) { history.clear() }
-                            sessionsDirty = true
-                            handOverLegacyLabelMap()
-                            syncMailboxLabelsIfActive()
-                        }
-                    }
-                    else if (wasRunning) { running = native("start", old).optBoolean("ok") }
-                    if (running && bluetoothWanted) runCatching { listenAgain() }
-                    result
+                    applySettings(payload)
                 }
+                "delete_contact" -> deleteContactNow(payload.getString("contact"))
                 "relay" -> {
                     val enabled = payload.getBoolean("enabled")
                     val result = if (running) native("request", JSONObject().put("command", "relay").put("enabled", enabled))
@@ -866,6 +1106,8 @@ object NodeController {
                 "contact_unblock" -> {
                     val contact = payload.getString("contact")
                     val res = native("contact_unblock", JSONObject().put("contact", contact))
+                    // The name kept from a group for a blocked member who is no contact is not needed any more (E-66).
+                    if (res.optBoolean("ok")) runCatching { GroupActionsNames.remember(app, contact, null) }
                     if (res.optBoolean("ok") && running) {
                         val sync = syncMailboxLabelsIfActive()
                         val result = res.optJSONObject("result")
@@ -890,7 +1132,7 @@ object NodeController {
                 "groups_overview" -> { check(running) { "Start the network first" }; groupsOverview() }
                 "group_detail" -> { check(running) { "Start the network first" }; groupDetail(payload.getString("group")) }
                 "group_key_approve", "group_key_reject", "group_forget", "group_invite_import",
-                "group_invite_accept", "group_invite_decline", "group_create" -> {
+                "group_invite_accept", "group_invite_decline", "group_create", "group_leave", "group_remove", "group_promote" -> {
                     check(running) { "Start the network first" }
                     native("request", JSONObject(payload.toString()).put("command", operation))
                 }
@@ -924,6 +1166,8 @@ object NodeController {
             }
             val savedSettings = JSONObject(settings())
             liveLinks.setEnabled(NodeSwitches.liveLinksEnabled(running, savedSettings))
+            lan.setEnabled(NodeSwitches.lanEnabled(running, savedSettings))
+            syncWifiAware(savedSettings)
             if (operation !in setOf("events", "status", "identity", "outbox", "inbox", "inbox_read",
                     "contact_card", "contact_parse", "verification_code", "mailbox_identity",
                     "mailbox_invite_parse", "mailbox_list_labels",
@@ -955,6 +1199,10 @@ object NodeController {
                         "group_key_approve" -> "Key change approved for this group."
                         "group_key_reject" -> "Key change rejected for this group."
                         "group_forget" -> "Group forgotten."
+                        "group_leave" -> "You left the group."
+                        "group_remove" -> "Member removed from the group."
+                        "group_promote" -> "Member made an admin."
+                        "delete_contact" -> "Contact deleted."
                         "personal_forget" -> "Chat deleted."
                         "group_invite_import" -> GroupsUse.importResultText(response.getJSONObject("result"))
                         "group_invite_accept" -> "Invitation accepted. This device joins when the inviter confirms."
@@ -977,6 +1225,8 @@ object NodeController {
             // turn a completed operation into a failure (which would stop PathweftService on start).
             if (response.optBoolean("ok")) when (operation) {
                 "group_forget" -> runCatching { chats.forget(ChatKey(payload.getString("group"), true)) }
+                // Chats and the chat read the group again: the person is no member any more, or one fewer is.
+                "group_leave", "group_remove" -> runCatching { chats.changed() }
                 "personal_forget" -> runCatching { chats.forget(ChatKey(payload.getString("contact"), false)) }
             }
             runCatching { refresh() }
