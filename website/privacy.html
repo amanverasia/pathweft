@@ -101,6 +101,7 @@
       <h2 id="nearby">What someone nearby can notice</h2>
       <p>While Pathweft is on, your phone sends a short Bluetooth signal so that other phones can find it. The signal says that it comes from Pathweft and contains no name. It also carries a number that other phones use to connect, and that stays the same while Pathweft runs. Anyone with a Bluetooth scanner can tell from it that a device with Pathweft is near, and can recognise the same phone while it is in range, also after Android has changed its Bluetooth address.</p>
       <p>On Wi-Fi, Pathweft sends a local signal about every 20 seconds. Anyone on that network can see when your device is present, its network address and the port it offers for connections. The signal carries a fresh random number and no name or key. Android chooses a new port each time you join a network. A desktop can keep the same port across networks, which can help someone recognise it. Turn off “Find paths by itself” to stop these signals.</p>
+      <p>On Android 13 and later phones that support Direct Wi-Fi (Wi-Fi Aware), when Pathweft, “Find paths by itself” and “Protect every link” are on, your phone also sends a short local Wi-Fi signal so nearby Pathweft phones can connect directly without a router. The signal carries a random number that stays the same while Wi-Fi Aware runs (rotating each time Wi-Fi Aware restarts) and no name, ID or key. A scanner nearby can recognise the same phone while it stays in range, even after Android changes its Wi-Fi address. Follow-up setup messages exchange only temporary random numbers, a local port and a temporary passphrase, and Pathweft’s own encryption protects everything sent over the connection. Turn off “Find paths by itself” to stop it.</p>
       <p>Anyone on the same Wi-Fi can join as a neighbour. A neighbour who already knows a public key can check whether a search is for that key and may be able to tell who started it. Neighbours can also infer how many devices you hear, whether your device reports external power and whether they see the same device over Bluetooth.</p>
       <p>The network operator can see which devices connect directly, when and how much data they exchange. Message contents remain encrypted. To stop participating, switch Pathweft off.</p>
     </section>
@@ -118,8 +119,8 @@
     <section aria-labelledby="permissions">
       <h2 id="permissions">What the app may do, and why</h2>
       <dl>
-        <dt>Nearby devices (Bluetooth and, since Android 17, the local network)</dt>
-        <dd>To find other phones with Pathweft and to connect to them. The app declares to Android that it does not work out your location from this.</dd>
+        <dt>Nearby devices (Bluetooth, Direct Wi-Fi on Android 13+, and since Android 17, the local network)</dt>
+        <dd>To find other phones with Pathweft and to connect to them over Bluetooth, Direct Wi-Fi (Wi-Fi Aware), or the local Wi-Fi network. Pathweft declares to Android that it does not work out your location from this and never asks for Location permission.</dd>
         <dt>Camera</dt>
         <dd>Only while you scan a QR code. The app reads the code from the picture at once. No picture is saved or sent. You can also paste the text of a card and never allow the camera.</dd>
         <dt>Notifications</dt>
