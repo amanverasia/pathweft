@@ -17,8 +17,8 @@ android {
         applicationId = "com.pathweft.app"
         minSdk = 26
         targetSdk = 37
-        versionCode = 7
-        versionName = "0.3.4"
+        versionCode = 8
+        versionName = "0.3.5"
         ndk { abiFilters += pathweftAbis }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         manifestPlaceholders["pathweftLabel"] = "Pathweft"

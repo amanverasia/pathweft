@@ -65,6 +65,13 @@ class NodeSwitchesTest {
         assertFalse("never a plain link", NodeSwitches.wifiAwareEnabled(true, JSONObject(fresh.toString()).put("protected_links", false)))
     }
 
+    @Test fun wifiDirectRunsOnlyWithDiscoveryAndProtectedLinksOn() {
+        assertTrue("defaults: both on", NodeSwitches.wifiDirectEnabled(true, fresh))
+        assertFalse("node stopped", NodeSwitches.wifiDirectEnabled(false, fresh))
+        assertFalse("discovery off", NodeSwitches.wifiDirectEnabled(true, JSONObject(fresh.toString()).put("discovery", false)))
+        assertFalse("never a plain link", NodeSwitches.wifiDirectEnabled(true, JSONObject(fresh.toString()).put("protected_links", false)))
+    }
+
     @Test fun aSwitchChangeIsMergedOntoTheLatestSavedSettings() {
         // Two quick toggles: the second one is merged onto what the first saved, not onto the stale copy
         // the screen captured, so the first explicit false survives.

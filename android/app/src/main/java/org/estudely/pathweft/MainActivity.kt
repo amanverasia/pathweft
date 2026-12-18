@@ -138,8 +138,8 @@ class MainActivity : Activity() {
         if (!PathweftService.active && NodeController.networkWanted(this) && Terms.agreed(this)) {
             try { startForegroundService(Intent(this, PathweftService::class.java)) } catch (_: Exception) { }
         }
-        if (NodeController.running && start.missingWifiAwarePermissions().isEmpty()) {
-            NodeController.refreshWifiAware()
+        if (NodeController.running && start.missingDirectWifiPermissions().isEmpty()) {
+            NodeController.refreshDirectWifi()
         }
         contactsKey = null
         networkAt = 0; inboxAt = 0; slowAt = 0
@@ -275,6 +275,7 @@ class MainActivity : Activity() {
             times = NetworkTimes(ZoneId.systemDefault(), Locale.getDefault(), DateFormat.is24HourFormat(this)),
             lan = if (running) LanInput.parse(NodeController.snapshot) else LanInput(),
             wifiAware = if (running) WifiAwareInput.parse(NodeController.snapshot) else WifiAwareInput(),
+            wifiDirect = if (running) WifiDirectInput.parse(NodeController.snapshot) else WifiDirectInput(),
         ), texts)
         if (screen == shownScreen) return
         val before = shownScreen

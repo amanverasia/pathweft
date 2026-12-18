@@ -85,12 +85,17 @@ internal data class BluetoothInput(
 internal data class LanInput(
     val on: Boolean = false,
     val links: Int = 0,
+    val unreachable: Int = 0,
 ) {
     companion object {
         /** From the node's `status` (`discovery.lan`); missing parts read as nothing found. */
         fun parse(status: JSONObject?): LanInput {
             val lan = status?.optJSONObject("discovery")?.optJSONObject("lan") ?: return LanInput()
-            return LanInput(lan.optBoolean("on"), lan.optInt("links").coerceAtLeast(0))
+            return LanInput(
+                lan.optBoolean("on"),
+                lan.optInt("links").coerceAtLeast(0),
+                lan.optInt("unreachable").coerceAtLeast(0),
+            )
         }
     }
 }
@@ -98,6 +103,7 @@ internal data class LanInput(
 /** What the phone says about router-free Direct Wi-Fi over Wi-Fi Aware (E-79, D-70). */
 internal data class WifiAwareInput(
     val supported: Boolean = false,
+    val tooOld: Boolean = false,
     val available: Boolean = false,
     val missingPermission: Boolean = false,
     val active: Boolean = false,
@@ -113,12 +119,50 @@ internal data class WifiAwareInput(
                 .coerceIn(1, WifiAwarePolicy.MAX_TOTAL_LINKS)
             return WifiAwareInput(
                 supported = wa.optBoolean("supported"),
+                tooOld = wa.optBoolean("too_old"),
                 available = wa.optBoolean("available"),
                 missingPermission = wa.optBoolean("missing_permission"),
                 active = wa.optBoolean("active"),
                 links = wa.optInt("links").coerceAtLeast(0),
                 maxLinks = max,
                 error = wa.optString("error").takeIf { it != "null" && it.isNotEmpty() },
+            )
+        }
+    }
+}
+
+/** What the phone says about router-free Direct Wi-Fi over Wi-Fi Direct (E-80, D-71). */
+internal data class WifiDirectInput(
+    val supported: Boolean = false,
+    val tooOld: Boolean = false,
+    val available: Boolean = false,
+    val missingPermission: Boolean = false,
+    val blocked: Boolean = false,
+    val active: Boolean = false,
+    val links: Int = 0,
+    val maxLinks: Int = WifiDirectPolicy.MAX_CLIENTS,
+    val role: String = "idle",
+    val window: Boolean = false,
+    val error: String? = null,
+) {
+    companion object {
+        /** From `NodeController.snapshot` (`wifi_direct`); missing parts read as unsupported. */
+        fun parse(status: JSONObject?): WifiDirectInput {
+            val wd = status?.optJSONObject("wifi_direct") ?: return WifiDirectInput()
+            val max = wd.optInt("max_links", WifiDirectPolicy.MAX_CLIENTS)
+                .coerceIn(1, WifiDirectPolicy.MAX_CLIENTS)
+            return WifiDirectInput(
+                supported = wd.optBoolean("supported"),
+                tooOld = wd.optBoolean("too_old"),
+                available = wd.optBoolean("available"),
+                missingPermission = wd.optBoolean("missing_permission"),
+                blocked = wd.optBoolean("blocked"),
+                active = wd.optBoolean("active"),
+                links = wd.optInt("links").coerceAtLeast(0),
+                maxLinks = max,
+                role = wd.optString("role", "idle").ifEmpty { "idle" },
+                window = wd.optBoolean("window"),
+                error = wd.optString("error").takeIf { it != "null" && it.isNotEmpty() },
             )
         }
     }
@@ -156,6 +200,7 @@ internal data class NetworkInput(
     val times: NetworkTimes,
     val lan: LanInput = LanInput(),
     val wifiAware: WifiAwareInput = WifiAwareInput(),
+    val wifiDirect: WifiDirectInput = WifiDirectInput(),
 )
 
 internal enum class Action {
@@ -215,7 +260,8 @@ internal enum class Msg {
     BLUETOOTH, BLUETOOTH_OFF_TITLE, BLUETOOTH_OFF_TEXT, BLUETOOTH_TURN_ON, ALLOW, BLUETOOTH_NEEDS_PERMISSION,
     BLUETOOTH_LINKS, BLUETOOTH_LOOKING, BLUETOOTH_FOUND_ONLY, BLUETOOTH_NO_SCAN, BLUETOOTH_IDLE, BLUETOOTH_START,
     BLUETOOTH_TOO_OLD, BLUETOOTH_MISSING, CONNECTION_OFF, WIFI, WIFI_CONNECTED, WIFI_NOT_CONNECTED, WIFI_LOOKING,
-    WIFI_DIRECT_LOOKING, WIFI_DIRECT_NEEDS_PERMISSION, FIXED_ROUTE,
+    WIFI_ROUTER_BLOCKED, WIFI_DIRECT_LOOKING_AWARE, WIFI_DIRECT_LOOKING_P2P, WIFI_DIRECT_LOOKING_BOTH,
+    WIFI_DIRECT_NEEDS_PERMISSION, WIFI_DIRECT_TOO_OLD, WIFI_DIRECT_UNAVAILABLE, FIXED_ROUTE,
     OTHER_TITLE, OTHER_TEXT,
     PATH_DIRECT, PATH_HOPS_ONE_DEVICE, PATH_HOPS_OTHER_DEVICES, PATH_THROUGH_OTHERS, PATH_IN_REACH,
     NO_PATH_TITLE, LAST_REACHED, NOT_REACHED_YET, YESTERDAY, LOOKING, WAITING_GO_OUT, FINDING_OFF, SETTINGS,
@@ -229,7 +275,8 @@ internal enum class Msg {
 /** The texts that have a number in them: the form follows the number. */
 internal enum class Plural {
     PEOPLE_IN_REACH, MESSAGES_WAITING, RELAY_COUNT, RELAY_COUNT_UNKNOWN, LATELY_PASSED_ON, NEED_RESTART,
-    NEED_INVITATIONS, NAV_CHATS_UNREAD, NAV_APPS_ASKING, WIFI_DEVICES, WIFI_DIRECT_DEVICES,
+    NEED_INVITATIONS, NAV_CHATS_UNREAD, NAV_APPS_ASKING, WIFI_DEVICES,
+    WIFI_DIRECT_DEVICES_AWARE, WIFI_DIRECT_DEVICES_P2P, WIFI_DIRECT_DEVICES_BOTH,
 }
 
 internal interface NetworkTexts {
@@ -379,43 +426,69 @@ internal object NetworkModel {
             Item.Connection("wifi", Item.Connection.Kind.WIFI, title, text, state, button, hasPeople)
         if (!input.running) return row(texts.text(Msg.CONNECTION_OFF), Item.Connection.State.IDLE)
 
-        val wa = input.wifiAware
-        if (!wa.supported) {
-            val wifiOn = input.wifiConnected || input.lan.on || hasPeople
-            val text = when {
-                // E-18: the Pathweft devices that the phone found on this Wi-Fi by itself, people or not.
-                input.lan.links > 0 -> texts.plural(Plural.WIFI_DEVICES, input.lan.links, input.lan.links)
-                input.lan.on -> texts.text(Msg.WIFI_LOOKING)
-                wifiOn -> texts.text(Msg.WIFI_CONNECTED)
-                else -> texts.text(Msg.WIFI_NOT_CONNECTED)
-            }
-            return row(text, if (wifiOn) Item.Connection.State.LIVE else Item.Connection.State.IDLE)
-        }
-
         val lanLine = when {
+            // E-18: the Pathweft devices that the phone found on this Wi-Fi by itself, people or not.
             input.lan.links > 0 -> texts.plural(Plural.WIFI_DEVICES, input.lan.links, input.lan.links)
+            input.lan.on && input.lan.unreachable > 0 -> texts.text(Msg.WIFI_ROUTER_BLOCKED)
             input.lan.on -> texts.text(Msg.WIFI_LOOKING)
             input.wifiConnected -> texts.text(Msg.WIFI_CONNECTED)
             else -> null
         }
+
+        val wa = input.wifiAware
+        val wd = input.wifiDirect
+        val anySupported = wa.supported || wd.supported
+        val anyTooOld = !anySupported && (wa.tooOld || wd.tooOld)
+        val directLinks = wa.links + wd.links
+        val missingPerm = (wa.supported && wa.missingPermission) || (wd.supported && wd.missingPermission)
+        val waError = wa.error?.takeIf { it.isNotEmpty() }
+        val wdError = wd.error?.takeIf { it.isNotEmpty() }
+        val directError = waError ?: wdError
+        val waActive = wa.active && waError == null
+        val wdActive = wd.active && wdError == null && !wd.blocked
+
         var button: Offer? = null
         val directLine = when {
-            wa.missingPermission -> {
+            missingPerm -> {
                 button = Offer(texts.text(Msg.ALLOW), Action.ALLOW_NEARBY_WIFI)
                 texts.text(Msg.WIFI_DIRECT_NEEDS_PERMISSION)
             }
-            wa.links > 0 -> texts.plural(Plural.WIFI_DIRECT_DEVICES, wa.links, wa.links)
-            wa.active -> texts.text(Msg.WIFI_DIRECT_LOOKING)
-            !wa.error.isNullOrEmpty() -> wa.error
+            directLinks > 0 -> {
+                val plural = when {
+                    wa.links > 0 && wd.links > 0 -> Plural.WIFI_DIRECT_DEVICES_BOTH
+                    wa.links > 0 -> Plural.WIFI_DIRECT_DEVICES_AWARE
+                    else -> Plural.WIFI_DIRECT_DEVICES_P2P
+                }
+                texts.plural(plural, directLinks, directLinks)
+            }
+            waActive || wdActive -> {
+                val msg = when {
+                    waActive && wdActive -> Msg.WIFI_DIRECT_LOOKING_BOTH
+                    waActive -> Msg.WIFI_DIRECT_LOOKING_AWARE
+                    else -> Msg.WIFI_DIRECT_LOOKING_P2P
+                }
+                texts.text(msg)
+            }
+            directError != null -> directError
+            anyTooOld -> texts.text(Msg.WIFI_DIRECT_TOO_OLD)
+            !anySupported -> texts.text(Msg.WIFI_DIRECT_UNAVAILABLE)
             else -> null
         }
-        val text = listOfNotNull(lanLine, directLine).ifEmpty {
-            listOf(texts.text(if (hasPeople) Msg.WIFI_CONNECTED else Msg.WIFI_NOT_CONNECTED))
-        }.joinToString("\n")
-        val live = input.wifiConnected || input.lan.on || wa.active || wa.links > 0 || hasPeople
+
+        val directSayingActive = missingPerm || directLinks > 0 || waActive || wdActive || directError != null
+        val topLine = lanLine ?: if (!directSayingActive) {
+            texts.text(if (hasPeople) Msg.WIFI_CONNECTED else Msg.WIFI_NOT_CONNECTED)
+        } else {
+            null
+        }
+        val text = listOfNotNull(topLine, directLine).joinToString("\n")
+        val routerBlockedOnly =
+            input.lan.on && input.lan.links == 0 && input.lan.unreachable > 0 && directLinks == 0 && !waActive && !wdActive
+        val live = input.wifiConnected || input.lan.on || waActive || wdActive || directLinks > 0 || hasPeople
         val state = when {
+            routerBlockedOnly -> Item.Connection.State.BAD
             live -> Item.Connection.State.LIVE
-            wa.missingPermission || !wa.error.isNullOrEmpty() -> Item.Connection.State.BAD
+            missingPerm || directError != null -> Item.Connection.State.BAD
             else -> Item.Connection.State.IDLE
         }
         return row(text, state, button)

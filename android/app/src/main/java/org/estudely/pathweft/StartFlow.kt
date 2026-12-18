@@ -50,13 +50,13 @@ internal class StartFlow(private val activity: Activity, private val changed: ()
             // An empty result means the prompt was interrupted, not refused.
             code == LOCAL_NETWORK_ASKED -> if (results.isNotEmpty()) refused()
             code == NEARBY_WITH_START -> {
-                if (missingWifiAwarePermissions().isEmpty()) NodeController.refreshWifiAware()
+                if (missingDirectWifiPermissions().isEmpty()) NodeController.refreshDirectWifi()
                 startService(withBluetooth && missingBluetoothPermissions(central = false).isEmpty())
             }
             code == NEARBY && results.isNotEmpty() -> startBluetoothAfterPermission(permissions, results)
             code == NEARBY -> { notice = NEARBY_REFUSED; changed() }
             code == NEARBY_WIFI -> {
-                if (missingWifiAwarePermissions().isEmpty()) NodeController.refreshWifiAware()
+                if (missingDirectWifiPermissions().isEmpty()) NodeController.refreshDirectWifi()
                 changed()
             }
             else -> return false
@@ -135,7 +135,7 @@ internal class StartFlow(private val activity: Activity, private val changed: ()
             emptyList()
         }
         val missingWifi = if (!preferences.getBoolean("nearbyWifiAsked", false)) {
-            missingWifiAwarePermissions()
+            missingDirectWifiPermissions()
         } else {
             emptyList()
         }
@@ -197,17 +197,20 @@ internal class StartFlow(private val activity: Activity, private val changed: ()
         BlePermissions.transport(Build.VERSION.SDK_INT, central && centralWanted()).filter { !isGranted(it) }
 
     /** Missing Nearby Wi-Fi permission for Direct Wi-Fi on Android 13+ when supported (empty otherwise). */
-    fun missingWifiAwarePermissions(): List<String> =
-        WifiAwarePermissions.required(
+    fun missingDirectWifiPermissions(): List<String> {
+        val pm = activity.packageManager
+        return WifiDirectPermissions.nearbyWifi(
             Build.VERSION.SDK_INT,
-            activity.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_AWARE),
+            pm.hasSystemFeature(PackageManager.FEATURE_WIFI_AWARE),
+            pm.hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT),
         ).filter { !isGranted(it) }
+    }
 
     /** Asks for `NEARBY_WIFI_DEVICES`, or opens App Settings when Android suppresses the prompt. */
     fun allowNearbyWifi() {
-        val missing = missingWifiAwarePermissions()
+        val missing = missingDirectWifiPermissions()
         if (missing.isEmpty()) {
-            NodeController.refreshWifiAware()
+            NodeController.refreshDirectWifi()
             changed()
             return
         }

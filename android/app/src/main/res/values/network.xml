@@ -32,15 +32,28 @@
     <string name="network_wifi_connected">Connected</string>
     <string name="network_wifi_not_connected">Not connected</string>
     <string name="network_wifi_looking">Looking for Pathweft devices on this Wi-Fi</string>
+    <string name="network_wifi_router_blocked">Pathweft devices are on this Wi-Fi, but the router may not let them connect</string>
     <plurals name="network_wifi_devices">
         <item quantity="one">%1$d Pathweft device on this Wi-Fi</item>
         <item quantity="other">%1$d Pathweft devices on this Wi-Fi</item>
     </plurals>
-    <string name="network_wifi_direct_looking">Looking for Direct Wi-Fi devices nearby</string>
+    <string name="network_wifi_direct_looking_aware">Looking for Direct Wi-Fi devices nearby, using Wi-Fi Aware</string>
+    <string name="network_wifi_direct_looking_p2p">Looking for Direct Wi-Fi devices nearby, using Wi-Fi Direct</string>
+    <string name="network_wifi_direct_looking_both">Looking for Direct Wi-Fi devices nearby, using Wi-Fi Aware and Wi-Fi Direct</string>
     <string name="network_wifi_direct_needs_permission">Direct Wi-Fi needs permission for Nearby devices.</string>
-    <plurals name="network_wifi_direct_devices">
-        <item quantity="one">%1$d Direct Wi-Fi device nearby</item>
-        <item quantity="other">%1$d Direct Wi-Fi devices nearby</item>
+    <string name="network_wifi_direct_too_old">Direct Wi-Fi needs Android 13 or later.</string>
+    <string name="network_wifi_direct_unavailable">Direct Wi-Fi isn’t available on this phone.</string>
+    <plurals name="network_wifi_direct_devices_aware">
+        <item quantity="one">%1$d Direct Wi-Fi device nearby, over Wi-Fi Aware</item>
+        <item quantity="other">%1$d Direct Wi-Fi devices nearby, over Wi-Fi Aware</item>
+    </plurals>
+    <plurals name="network_wifi_direct_devices_p2p">
+        <item quantity="one">%1$d Direct Wi-Fi device nearby, over Wi-Fi Direct</item>
+        <item quantity="other">%1$d Direct Wi-Fi devices nearby, over Wi-Fi Direct</item>
+    </plurals>
+    <plurals name="network_wifi_direct_devices_both">
+        <item quantity="one">%1$d Direct Wi-Fi device nearby, over Wi-Fi Aware and Wi-Fi Direct</item>
+        <item quantity="other">%1$d Direct Wi-Fi devices nearby, over Wi-Fi Aware and Wi-Fi Direct</item>
     </plurals>
     <string name="network_fixed_route">Fixed route</string>
     <string name="network_other_title">Other connections</string>

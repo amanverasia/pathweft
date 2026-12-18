@@ -30,8 +30,13 @@ internal val NETWORK_STRINGS: Map<Msg, Int> = mapOf(
     Msg.WIFI_CONNECTED to R.string.network_wifi_connected,
     Msg.WIFI_NOT_CONNECTED to R.string.network_wifi_not_connected,
     Msg.WIFI_LOOKING to R.string.network_wifi_looking,
-    Msg.WIFI_DIRECT_LOOKING to R.string.network_wifi_direct_looking,
+    Msg.WIFI_ROUTER_BLOCKED to R.string.network_wifi_router_blocked,
+    Msg.WIFI_DIRECT_LOOKING_AWARE to R.string.network_wifi_direct_looking_aware,
+    Msg.WIFI_DIRECT_LOOKING_P2P to R.string.network_wifi_direct_looking_p2p,
+    Msg.WIFI_DIRECT_LOOKING_BOTH to R.string.network_wifi_direct_looking_both,
     Msg.WIFI_DIRECT_NEEDS_PERMISSION to R.string.network_wifi_direct_needs_permission,
+    Msg.WIFI_DIRECT_TOO_OLD to R.string.network_wifi_direct_too_old,
+    Msg.WIFI_DIRECT_UNAVAILABLE to R.string.network_wifi_direct_unavailable,
     Msg.FIXED_ROUTE to R.string.network_fixed_route,
     Msg.OTHER_TITLE to R.string.network_other_title,
     Msg.OTHER_TEXT to R.string.network_other_text,
@@ -82,7 +87,9 @@ internal val NETWORK_PLURALS: Map<Plural, Int> = mapOf(
     Plural.NAV_CHATS_UNREAD to R.plurals.network_nav_chats_unread,
     Plural.NAV_APPS_ASKING to R.plurals.network_nav_apps_asking,
     Plural.WIFI_DEVICES to R.plurals.network_wifi_devices,
-    Plural.WIFI_DIRECT_DEVICES to R.plurals.network_wifi_direct_devices,
+    Plural.WIFI_DIRECT_DEVICES_AWARE to R.plurals.network_wifi_direct_devices_aware,
+    Plural.WIFI_DIRECT_DEVICES_P2P to R.plurals.network_wifi_direct_devices_p2p,
+    Plural.WIFI_DIRECT_DEVICES_BOTH to R.plurals.network_wifi_direct_devices_both,
 )
 
 internal class ResourceTexts(private val resources: Resources) : NetworkTexts {

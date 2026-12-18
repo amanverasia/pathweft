@@ -287,6 +287,8 @@ pub(crate) struct Peers {
     peers: HashMap<SocketAddr, Peer>,
     /// Addresses whose link never worked, until when they are not listed again.
     cooldown: HashMap<SocketAddr, Instant>,
+    /// Cooldown addresses still announcing recently, never reported individually.
+    unreachable: HashMap<SocketAddr, Instant>,
     own: VecDeque<[u8; 8]>,
     receive: Bucket,
     new_peers: Bucket,
@@ -301,6 +303,7 @@ impl Peers {
             own_port,
             peers: HashMap::new(),
             cooldown: HashMap::new(),
+            unreachable: HashMap::new(),
             own: VecDeque::new(),
             receive: Bucket::new(RECEIVE_RATE, now),
             new_peers: Bucket::new(NEW_PEER_RATE, now),
@@ -352,6 +355,7 @@ impl Peers {
         }
         let address = SocketAddr::V4(SocketAddrV4::new(ip, announcement.port));
         if announcement.leaving {
+            self.unreachable.remove(&address);
             return match self.peers.remove(&address) {
                 Some(Peer {
                     link: Some(link), ..
@@ -363,6 +367,9 @@ impl Peers {
                 }
                 None => Heard::Ignored("unknown"),
             };
+        }
+        if let Some(heard) = self.unreachable.get_mut(&address) {
+            *heard = now;
         }
         if let Some(peer) = self.peers.get_mut(&address) {
             peer.heard = now;
@@ -433,9 +440,11 @@ impl Peers {
     ) -> Vec<(SocketAddr, LinkId)> {
         let mut gone = Vec::new();
         let mut cool = Vec::new();
+        let mut dead_heard = Vec::new();
         self.peers.retain(|address, peer| {
             if peer.link.is_some_and(|link| bound.contains(&link)) {
                 peer.bound = true;
+                self.unreachable.remove(address);
             }
             // A current binding requires recent discovery traffic on the protected link.
             // A historical binding alone must never keep a silent peer alive.
@@ -448,6 +457,7 @@ impl Peers {
                 && now.saturating_duration_since(peer.added) >= BIND_WITHIN;
             if dead {
                 cool.push(*address);
+                dead_heard.push((*address, peer.heard));
             }
             // Repeated announcements alone cannot reserve a slot indefinitely.
             // A successful dial with no reply gets another chance without cooldown.
@@ -460,6 +470,8 @@ impl Peers {
             !(quiet || dead || unconfirmed)
         });
         self.cooldown.retain(|_, until| now < *until);
+        self.unreachable
+            .retain(|_, heard| now.saturating_duration_since(*heard) < PEER_TTL);
         for address in cool {
             if self.cooldown.len() >= COOLDOWN_ADDRESSES
                 && let Some(oldest) = self
@@ -472,12 +484,29 @@ impl Peers {
             }
             self.cooldown.insert(address, now + COOLDOWN);
         }
+        for (address, heard) in dead_heard {
+            if now.saturating_duration_since(heard) >= PEER_TTL {
+                continue;
+            }
+            if self.unreachable.len() >= COOLDOWN_ADDRESSES
+                && !self.unreachable.contains_key(&address)
+                && let Some(oldest) = self
+                    .unreachable
+                    .iter()
+                    .min_by_key(|(_, at)| **at)
+                    .map(|(addr, _)| *addr)
+            {
+                self.unreachable.remove(&oldest);
+            }
+            self.unreachable.insert(address, heard);
+        }
         gone.sort();
         gone
     }
 
     /// The network goes: every link listed from here.
     pub(crate) fn take_all(&mut self) -> Vec<(SocketAddr, LinkId)> {
+        self.unreachable.clear();
         let mut all: Vec<_> = self
             .peers
             .drain()
@@ -485,6 +514,10 @@ impl Peers {
             .collect();
         all.sort();
         all
+    }
+
+    pub(crate) fn unreachable_count(&self) -> usize {
+        self.unreachable.len()
     }
 
     #[cfg(test)]
@@ -540,6 +573,7 @@ pub(crate) struct Setting {
 #[derive(Default)]
 struct Shown {
     on: bool,
+    unreachable: usize,
     error: Option<String>,
 }
 
@@ -573,6 +607,7 @@ impl Lan {
             "max_links": MAX_LAN_LINKS,
             "announced": self.announced.load(Ordering::Relaxed),
             "heard": self.heard.load(Ordering::Relaxed),
+            "unreachable": shown.unreachable,
             "inbound_refused": self.inbound_refused.load(Ordering::Relaxed)});
         if let Some(setting) = setting {
             status["interface"] = json!(setting.interface.to_string());
@@ -749,6 +784,7 @@ impl State {
                     Ok(socket) => {
                         rt.lan.show(|shown| {
                             shown.on = true;
+                            shown.unreachable = 0;
                             shown.error = None;
                         });
                         self.emit(
@@ -758,7 +794,10 @@ impl State {
                         let result = self
                             .serve_lan(rt, &mut setting, socket, current, &incoming)
                             .await;
-                        rt.lan.show(|shown| shown.on = false);
+                        rt.lan.show(|shown| {
+                            shown.on = false;
+                            shown.unreachable = 0;
+                        });
                         self.emit("lan_off", json!({}));
                         match result {
                             // The host named another network, or none: take it now.
@@ -779,7 +818,10 @@ impl State {
                     }
                 }
             } else {
-                rt.lan.show(|shown| shown.error = None);
+                rt.lan.show(|shown| {
+                    shown.unreachable = 0;
+                    shown.error = None;
+                });
             }
             if retry {
                 tokio::select! {
@@ -854,11 +896,12 @@ impl State {
                         Heard::Left(address, link) => self.lan_link_down(rt, address, link),
                         Heard::Known | Heard::Ignored(_) => {}
                     }
-                    if heard != Heard::Ignored("rate")
-                        && peers.overdue(crate::outbox::now_ms().unwrap_or(0))
-                    {
-                        // Awake for a moment after a sleep: announce now (E-53).
-                        next = tokio::time::Instant::now();
+                    if heard != Heard::Ignored("rate") {
+                        rt.lan.show(|shown| shown.unreachable = peers.unreachable_count());
+                        if peers.overdue(crate::outbox::now_ms().unwrap_or(0)) {
+                            // Awake for a moment after a sleep: announce now (E-53).
+                            next = tokio::time::Instant::now();
+                        }
                     }
                 }
                 _ = ticks.tick() => {
@@ -870,6 +913,7 @@ impl State {
                     for (address, link) in peers.expire(Instant::now(), &bound, &failed) {
                         self.lan_link_down(rt, address, link);
                     }
+                    rt.lan.show(|shown| shown.unreachable = peers.unreachable_count());
                 }
                 _ = setting.changed() => break Ok(()),
             }
@@ -1560,5 +1604,197 @@ mod tests {
             Some("192.168.9.9".parse().unwrap()),
             now + Duration::from_secs(10)
         ));
+    }
+
+    #[test]
+    fn unreachable_tracks_announcing_peers_whose_dial_failed_and_clears() {
+        let start = Instant::now();
+        let mut peers = Peers::new(interface("192.168.1.20/24"), 39_000, start);
+        let blocked = addr("192.168.1.66:4000");
+        assert_eq!(peers.unreachable_count(), 0);
+        assert_eq!(
+            peers.heard(start, from("192.168.1.66"), &bytes(4000, 1, false)),
+            Heard::New(blocked)
+        );
+        peers.listed(blocked, LinkId(1));
+
+        // Fail for BIND_WITHIN while continuing to announce -> counted as unreachable.
+        let mut now = start;
+        while now < start + BIND_WITHIN {
+            now += Duration::from_secs(1);
+            assert_eq!(
+                peers.heard(now, from("192.168.1.66"), &bytes(4000, 2, false)),
+                Heard::Known
+            );
+            peers.expire(now, &[], &[LinkId(1)]);
+        }
+        assert_eq!(peers.unreachable_count(), 1);
+
+        // Announcements while in cooldown refresh its TTL so it keeps counting.
+        now += PEER_TTL - Duration::from_secs(5);
+        assert_eq!(
+            peers.heard(now, from("192.168.1.66"), &bytes(4000, 3, false)),
+            Heard::Ignored("cooldown")
+        );
+        assert!(
+            peers
+                .expire(now + Duration::from_secs(4), &[], &[])
+                .is_empty()
+        );
+        assert_eq!(peers.unreachable_count(), 1);
+
+        // A leaving announcement while in cooldown clears unreachable at once.
+        assert_eq!(
+            peers.heard(
+                now + Duration::from_secs(5),
+                from("192.168.1.66"),
+                &bytes(4000, 4, true)
+            ),
+            Heard::Ignored("unknown")
+        );
+        assert_eq!(peers.unreachable_count(), 0);
+
+        // Quiet for PEER_TTL drops unreachable.
+        let start2 = now + COOLDOWN + Duration::from_secs(10);
+        assert_eq!(
+            peers.heard(start2, from("192.168.1.66"), &bytes(4000, 5, false)),
+            Heard::New(blocked)
+        );
+        peers.listed(blocked, LinkId(2));
+        peers.heard(
+            start2 + BIND_WITHIN - Duration::from_secs(1),
+            from("192.168.1.66"),
+            &bytes(4000, 6, false),
+        );
+        peers.expire(start2 + BIND_WITHIN, &[], &[LinkId(2)]);
+        assert_eq!(peers.unreachable_count(), 1);
+        peers.expire(
+            start2 + BIND_WITHIN - Duration::from_secs(1) + PEER_TTL,
+            &[],
+            &[],
+        );
+        assert_eq!(peers.unreachable_count(), 0);
+
+        // Later successful bind removes it, and take_all clears on network change.
+        let start3 = start2 + COOLDOWN + PEER_TTL + Duration::from_secs(10);
+        let b2 = addr("192.168.1.67:4000");
+        assert_eq!(
+            peers.heard(start3, from("192.168.1.66"), &bytes(4000, 7, false)),
+            Heard::New(blocked)
+        );
+        peers.listed(blocked, LinkId(3));
+        assert_eq!(
+            peers.heard(start3, from("192.168.1.67"), &bytes(4000, 8, false)),
+            Heard::New(b2)
+        );
+        peers.listed(b2, LinkId(4));
+        peers.heard(
+            start3 + BIND_WITHIN - Duration::from_secs(1),
+            from("192.168.1.66"),
+            &bytes(4000, 8, false),
+        );
+        peers.heard(
+            start3 + BIND_WITHIN - Duration::from_secs(1),
+            from("192.168.1.67"),
+            &bytes(4000, 8, false),
+        );
+        peers.expire(start3 + BIND_WITHIN, &[], &[LinkId(3), LinkId(4)]);
+        assert_eq!(peers.unreachable_count(), 2);
+
+        // Keep both alive with periodic announcements across COOLDOWN.
+        let mut t = start3 + BIND_WITHIN;
+        for _ in 0..7 {
+            t += Duration::from_secs(40);
+            assert_eq!(
+                peers.heard(t, from("192.168.1.66"), &bytes(4000, 9, false)),
+                Heard::Ignored("cooldown")
+            );
+            assert_eq!(
+                peers.heard(t, from("192.168.1.67"), &bytes(4000, 9, false)),
+                Heard::Ignored("cooldown")
+            );
+            peers.expire(t, &[], &[]);
+        }
+        assert_eq!(peers.unreachable_count(), 2);
+
+        // Cooldown ended: blocked answers cleanly so only b2 stays unreachable.
+        let after_cool = start3 + BIND_WITHIN + COOLDOWN + Duration::from_secs(1);
+        assert_eq!(
+            peers.heard(after_cool, from("192.168.1.66"), &bytes(4000, 10, false)),
+            Heard::New(blocked)
+        );
+        peers.listed(blocked, LinkId(5));
+        assert_eq!(
+            peers.heard(after_cool, from("192.168.1.67"), &bytes(4000, 10, false)),
+            Heard::New(b2)
+        );
+        peers.expire(after_cool, &[LinkId(5)], &[]);
+        assert_eq!(peers.unreachable_count(), 1);
+
+        peers.take_all();
+        assert_eq!(peers.unreachable_count(), 0);
+    }
+
+    #[test]
+    fn unreachable_is_bounded_and_evicts_oldest() {
+        let mut now = Instant::now();
+        let mut peers = Peers::new(interface("10.0.0.1/8"), 39_000, now);
+        let mut unreachable_addrs: Vec<SocketAddr> = Vec::new();
+        let mut next_n = 0_usize;
+        while unreachable_addrs.len() < COOLDOWN_ADDRESSES + 4 {
+            let mut batch = Vec::new();
+            for _ in 0..MAX_LAN_LINKS {
+                let ip = format!("10.0.{}.{}", next_n / 250 + 1, (next_n % 250) + 1);
+                let address = addr(&format!("{ip}:4000"));
+                now += Duration::from_secs(2);
+                assert_eq!(
+                    peers.heard(now, from(&ip), &bytes(4000, 1, false)),
+                    Heard::New(address)
+                );
+                let link = LinkId(next_n as u32);
+                peers.listed(address, link);
+                batch.push((address, ip, link));
+                next_n += 1;
+            }
+            // Wait long enough for the newest batch entry to reach BIND_WITHIN, while pacing
+            // refresh announcements inside RECEIVE_RATE and well under PEER_TTL.
+            now += Duration::from_secs(15);
+            for address in &unreachable_addrs {
+                now += Duration::from_millis(60);
+                let ip = address.ip().to_string();
+                let heard = peers.heard(now, from(&ip), &bytes(4000, 2, false));
+                assert_ne!(heard, Heard::Ignored("rate"));
+            }
+            now += Duration::from_secs(15);
+            for (_, ip, _) in &batch {
+                now += Duration::from_millis(60);
+                assert_eq!(
+                    peers.heard(now, from(ip), &bytes(4000, 2, false)),
+                    Heard::Known
+                );
+            }
+            peers.expire(
+                now,
+                &[],
+                &batch.iter().map(|(_, _, id)| *id).collect::<Vec<_>>(),
+            );
+            for (address, _, _) in batch {
+                unreachable_addrs.push(address);
+            }
+        }
+        let excess = unreachable_addrs.len() - COOLDOWN_ADDRESSES;
+        assert_eq!(peers.unreachable_count(), COOLDOWN_ADDRESSES);
+        for old in &unreachable_addrs[..excess] {
+            assert!(
+                !peers.unreachable.contains_key(old),
+                "expected {old} evicted"
+            );
+        }
+        for recent in &unreachable_addrs[excess..] {
+            assert!(
+                peers.unreachable.contains_key(recent),
+                "expected {recent} kept"
+            );
+        }
     }
 }

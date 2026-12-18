@@ -52,15 +52,17 @@ import kotlin.concurrent.thread
  * NAN data path to `pathweft-node`'s private `adapter_socket` via [BleRawPipeBridge] with
  * `kind = "direct_wifi"`, so Protected Links encrypts and authenticates every peer inside Rust.
  */
-internal class WifiAwareTransport(private val app: Application) {
-    private val supported: Boolean = try {
-        WifiAwarePermissions.supported(
-            Build.VERSION.SDK_INT,
-            app.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_AWARE),
-        )
+internal class WifiAwareTransport(
+    private val app: Application,
+    private val budget: DirectWifiBudget = DirectWifiBudget(),
+) {
+    private val hasFeature: Boolean = try {
+        app.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_AWARE)
     } catch (_: Exception) {
         false
     }
+    private val supported: Boolean = WifiAwarePermissions.supported(Build.VERSION.SDK_INT, hasFeature)
+    private val tooOld: Boolean = WifiAwarePermissions.tooOld(Build.VERSION.SDK_INT, hasFeature)
 
     private val random = SecureRandom()
     private val messageIds = AtomicInteger(1)
@@ -223,10 +225,22 @@ internal class WifiAwareTransport(private val app: Application) {
         ensureStarted(force = force)
     }
 
+    fun activeLinks(): Int = synchronized(lock) { activeBridges.size }
+
+    fun hasActiveSlot(slot: String): Boolean = synchronized(lock) { activeBridges.containsKey(slot) }
+
+    /** Whether Wi-Fi Aware is configured, permitted and running for Direct Wi-Fi (`a=1` in Wi-Fi Direct ads). */
+    fun inUse(): Boolean {
+        if (!supported || Build.VERSION.SDK_INT < 33) return false
+        val on = synchronized(lock) { enabled }
+        return on && hasNearbyWifiPermission()
+    }
+
     fun status(): JSONObject {
         if (!supported || Build.VERSION.SDK_INT < 33) {
             return JSONObject()
                 .put("supported", false)
+                .put("too_old", tooOld)
                 .put("available", false)
                 .put("missing_permission", false)
                 .put("active", false)
@@ -243,6 +257,7 @@ internal class WifiAwareTransport(private val app: Application) {
             val currentPolicy = policy
             return JSONObject()
                 .put("supported", true)
+                .put("too_old", tooOld)
                 .put("available", available)
                 .put("missing_permission", missingPermission)
                 .put("active", active)
@@ -690,6 +705,10 @@ internal class WifiAwareTransport(private val app: Application) {
             subSession = subscribeSession ?: return
             nonce = localNonce ?: return
             if (!currentPolicy.onPeerDiscovered(peer.remoteNonce, attemptId)) return
+            if (!budget.tryReserve("aware:out:$attemptHex", DirectWifiBudget.Kind.AWARE)) {
+                currentPolicy.onPendingFailed(attemptId, peer.remoteNonce)
+                return
+            }
             remoteNonce = peer.remoteNonce
             peerHandle = peer.peerHandle
             pendingOutbound[attemptHex] = PendingOutbound(attemptHex, attemptId, remoteNonce, peerHandle, now)
@@ -720,6 +739,10 @@ internal class WifiAwareTransport(private val app: Application) {
             nonce = localNonce ?: return
             if (!currentPolicy.onReqReceived(req.initiatorNonce, req.expectedResponderNonce, req.attemptId)) return
             val reserved = currentPolicy.reservedSlot(req.attemptId) ?: return
+            if (!budget.tryReserve("aware:in:$attemptHex", DirectWifiBudget.Kind.AWARE)) {
+                currentPolicy.onPendingFailed(req.attemptId, req.initiatorNonce)
+                return
+            }
             slot = reserved
             pending = PendingInbound(attemptHex, req.attemptId, req.initiatorNonce, slot, now)
             pendingInbound[attemptHex] = pending
@@ -931,12 +954,14 @@ internal class WifiAwareTransport(private val app: Application) {
             if (existing.networkRequested || existing.cancelled.get()) return
             if (!currentPolicy.onAckReceived(ack.attemptId, ack.responderNonce)) {
                 pendingOutbound.remove(attemptHex)
+                budget.release("aware:out:$attemptHex")
                 currentPolicy.onPendingFailed(ack.attemptId, existing.remoteNonce)
                 return
             }
             val reserved = currentPolicy.reservedSlot(ack.attemptId)
             if (reserved == null) {
                 pendingOutbound.remove(attemptHex)
+                budget.release("aware:out:$attemptHex")
                 currentPolicy.onPendingFailed(ack.attemptId, existing.remoteNonce)
                 return
             }
@@ -1059,22 +1084,29 @@ internal class WifiAwareTransport(private val app: Application) {
                 !activeBridges.containsKey(pending.slot) &&
                 policy?.onLinkOpened(pending.slot, pending.initiatorNonce, WifiAwarePolicy.Origin.ACCEPTED) == true
             ) {
-                pendingInbound.remove(pending.attemptHex)
-                val created = BleRawPipeBridge(
-                    radioInput = client.inputStream,
-                    radioOutput = client.outputStream,
-                    radio = client,
-                    connectLocal = { connectLocalSocketPipe(path) },
-                    slot = pending.slot,
-                    role = "responder",
-                    expectedPeer = null,
-                    event = {},
-                    closed = { alsoOn -> onBridgeClosed(gen, pending.slot, alsoOn) },
-                    kind = "direct_wifi",
-                )
-                activeBridges[pending.slot] = ActiveBridge(pending.slot, peerHex, created, handle)
-                discoveredPeers[peerHex]?.lastSeenMs = SystemClock.elapsedRealtime()
-                bridge = created
+                val slotToken = "aware:slot:${pending.slot}"
+                val created = runCatching {
+                    BleRawPipeBridge(
+                        radioInput = client.inputStream,
+                        radioOutput = client.outputStream,
+                        radio = client,
+                        connectLocal = { connectLocalSocketPipe(path) },
+                        slot = pending.slot,
+                        role = "responder",
+                        expectedPeer = null,
+                        event = {},
+                        closed = { alsoOn -> onBridgeClosed(gen, pending.slot, alsoOn) },
+                        kind = "direct_wifi",
+                    )
+                }.getOrNull()
+                if (created == null || !budget.promote("aware:in:${pending.attemptHex}", slotToken, DirectWifiBudget.Kind.AWARE)) {
+                    policy?.onLinkClosed(pending.slot, null)
+                } else {
+                    pendingInbound.remove(pending.attemptHex)
+                    activeBridges[pending.slot] = ActiveBridge(pending.slot, peerHex, created, handle)
+                    discoveredPeers[peerHex]?.lastSeenMs = SystemClock.elapsedRealtime()
+                    bridge = created
+                }
             }
         }
         if (bridge == null) {
@@ -1105,25 +1137,32 @@ internal class WifiAwareTransport(private val app: Application) {
                 !activeBridges.containsKey(slot) &&
                 policy?.onLinkOpened(slot, pending.remoteNonce, WifiAwarePolicy.Origin.DIALLED) == true
             ) {
-                pendingOutbound.remove(pending.attemptHex)
-                val created = BleRawPipeBridge(
-                    radioInput = socket.inputStream,
-                    radioOutput = socket.outputStream,
-                    radio = socket,
-                    connectLocal = { connectLocalSocketPipe(path) },
-                    slot = slot,
-                    role = "initiator",
-                    expectedPeer = null,
-                    event = {},
-                    closed = { alsoOn -> onBridgeClosed(gen, slot, alsoOn) },
-                    kind = "direct_wifi",
-                )
-                activeBridges[slot] = ActiveBridge(slot, peerHex, created, handle)
-                discoveredPeers[peerHex]?.let { cached ->
-                    cached.consecutiveFailures = 0
-                    cached.lastSeenMs = SystemClock.elapsedRealtime()
+                val slotToken = "aware:slot:$slot"
+                val created = runCatching {
+                    BleRawPipeBridge(
+                        radioInput = socket.inputStream,
+                        radioOutput = socket.outputStream,
+                        radio = socket,
+                        connectLocal = { connectLocalSocketPipe(path) },
+                        slot = slot,
+                        role = "initiator",
+                        expectedPeer = null,
+                        event = {},
+                        closed = { alsoOn -> onBridgeClosed(gen, slot, alsoOn) },
+                        kind = "direct_wifi",
+                    )
+                }.getOrNull()
+                if (created == null || !budget.promote("aware:out:${pending.attemptHex}", slotToken, DirectWifiBudget.Kind.AWARE)) {
+                    policy?.onLinkClosed(slot, null)
+                } else {
+                    pendingOutbound.remove(pending.attemptHex)
+                    activeBridges[slot] = ActiveBridge(slot, peerHex, created, handle)
+                    discoveredPeers[peerHex]?.let { cached ->
+                        cached.consecutiveFailures = 0
+                        cached.lastSeenMs = SystemClock.elapsedRealtime()
+                    }
+                    bridge = created
                 }
-                bridge = created
             }
         }
         if (bridge == null) {
@@ -1157,6 +1196,7 @@ internal class WifiAwareTransport(private val app: Application) {
         synchronized(lock) {
             removed = if (generation == gen) activeBridges.remove(slot) else null
             if (generation == gen) {
+                budget.release("aware:slot:$slot")
                 policy?.onLinkClosed(slot, alsoOn)
                 removed?.let {
                     discoveredPeers[it.peerHex]?.lastSeenMs = SystemClock.elapsedRealtime()
@@ -1173,6 +1213,7 @@ internal class WifiAwareTransport(private val app: Application) {
                 it.cancelled.set(true)
                 it.peerInfoReady.countDown()
                 if (generation == gen) {
+                    budget.release("aware:in:$attemptHex")
                     policy?.onPendingFailed(it.attemptId, it.initiatorNonce)
                 }
             }
@@ -1189,6 +1230,7 @@ internal class WifiAwareTransport(private val app: Application) {
             removed = pendingOutbound.remove(attemptHex)?.also {
                 it.cancelled.set(true)
                 if (generation == gen) {
+                    budget.release("aware:out:$attemptHex")
                     policy?.onPendingFailed(it.attemptId, it.remoteNonce)
                     val peerHex = WifiAwareProtocol.toHex(it.remoteNonce)
                     discoveredPeers[peerHex]?.let { cached ->
@@ -1227,11 +1269,13 @@ internal class WifiAwareTransport(private val app: Application) {
                 pendingInbound.remove(hex)?.let {
                     it.cancelled.set(true)
                     it.peerInfoReady.countDown()
+                    budget.release("aware:in:$hex")
                     currentPolicy.onPendingFailed(it.attemptId, it.initiatorNonce)
                     removedIn.add(it)
                 }
                 pendingOutbound.remove(hex)?.let {
                     it.cancelled.set(true)
+                    budget.release("aware:out:$hex")
                     currentPolicy.onPendingFailed(it.attemptId, it.remoteNonce)
                     val peerHex = WifiAwareProtocol.toHex(it.remoteNonce)
                     discoveredPeers[peerHex]?.let { cached ->
@@ -1300,6 +1344,7 @@ internal class WifiAwareTransport(private val app: Application) {
             bridges = activeBridges.values.toList().also { activeBridges.clear() }
             inbounds = pendingInbound.values.toList().also { pendingInbound.clear() }
             outbounds = pendingOutbound.values.toList().also { pendingOutbound.clear() }
+            budget.releaseAll(DirectWifiBudget.Kind.AWARE)
             discoveredPeers.clear()
             inflightMessages.clear()
             sweepScheduled = false

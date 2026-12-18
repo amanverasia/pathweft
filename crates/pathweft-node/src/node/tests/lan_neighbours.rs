@@ -477,6 +477,7 @@ async fn a_node_ignores_its_own_announcements() {
     assert_eq!(status["announced"], 1, "{status}");
     assert_eq!(status["heard"], 0, "{status}");
     assert_eq!(status["links"], 0, "{status}");
+    assert_eq!(status["unreachable"], 0, "{status}");
     assert_eq!(a.node().status()["discovery"]["links"], 0);
     a.stop().await;
 }

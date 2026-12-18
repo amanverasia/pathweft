@@ -12,7 +12,7 @@ Wi-Fi Aware (`android.net.wifi.aware`) lets nearby phones discover each other an
 
 ## Decisions (D-70, 17 December 2026)
 
-1. **Wi-Fi Aware first (Step 1):** build Android Wi-Fi Aware first; Wi-Fi Direct remains an optional later Step 2 only if hardware compatibility requires it.
+1. **Wi-Fi Aware first (Step 1):** build Android Wi-Fi Aware first; Wi-Fi Direct (`E-80`, `D-71`) was subsequently built as the fallback for phones without `FEATURE_WIFI_AWARE` ([Wi-Fi Direct design](android-wifi-direct-design.md)), sharing the 4-link `direct_wifi` budget (`aware:1..4` + `p2p:1..3` <= 4) and giving Wi-Fi Aware priority whenever both phones support it.
 2. **Android 13+ (API 33+) only, zero Location permission:** use `ACCESS_WIFI_STATE`, `CHANGE_WIFI_STATE`, and `NEARBY_WIFI_DEVICES` with `android:usesPermissionFlags="neverForLocation"`. Never add `ACCESS_FINE_LOCATION` or `ACCESS_COARSE_LOCATION`. Older Android versions and phones without `FEATURE_WIFI_AWARE` stay cleanly on same-router LAN and Bluetooth.
 3. **Policy & privacy controls:** run only while both **"Find paths by itself"** (`discovery`) and **"Protect every link"** (`protected_links`) are enabled (both on by default). Update the privacy policy and Play Console declarations to match.
 4. **Path selection & UI:** `LinkKind::DirectWifi` has discovery cost **2**, placing link priority at:

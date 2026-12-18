@@ -201,69 +201,118 @@ class NetworkModelTest {
     // Wi-Fi.
 
     @Test fun wifiIsNotConnectedOrConnectedWithItsPeople() {
-        assertEquals("Not connected", screen(input(reply())).wifi().text)
+        val noDirect = "Direct Wi-Fi isn’t available on this phone."
+        assertEquals("Not connected\n$noDirect", screen(input(reply())).wifi().text)
         val connected = screen(input(reply(person(ravi, "lan", 1 to 1), person(anna, "fixed")), wifi = true))
-        assertEquals("Connected", connected.wifi().text)
+        assertEquals("Connected\n$noDirect", connected.wifi().text)
         assertEquals(Item.Connection.State.LIVE, connected.wifi().state)
         assertEquals("Direct", connected.person(ravi).text)
         assertEquals("Fixed route", connected.person(anna).text)
         // Somebody over a LAN link means that there is a connection, whatever else Android says.
-        assertEquals("Connected", screen(input(reply(person(ravi, "lan", 1 to 1)))).wifi().text)
+        assertEquals("Connected\n$noDirect", screen(input(reply(person(ravi, "lan", 1 to 1)))).wifi().text)
     }
 
     @Test fun wifiSaysWhatTheNodeFoundThereByItself() {
+        val noDirect = "Direct Wi-Fi isn’t available on this phone."
         fun withLan(lan: LanInput, running: Boolean = true, wifi: Boolean = true) =
             screen(input(reply(), running = running, wifi = wifi).copy(lan = lan)).wifi()
         val looking = withLan(LanInput(on = true))
-        assertEquals("Looking for Pathweft devices on this Wi-Fi", looking.text)
+        assertEquals("Looking for Pathweft devices on this Wi-Fi\n$noDirect", looking.text)
         assertEquals(Item.Connection.State.LIVE, looking.state)
-        assertEquals("1 Pathweft device on this Wi-Fi", withLan(LanInput(on = true, links = 1)).text)
-        assertEquals("3 Pathweft devices on this Wi-Fi", withLan(LanInput(on = true, links = 3)).text)
+        assertEquals("1 Pathweft device on this Wi-Fi\n$noDirect", withLan(LanInput(on = true, links = 1)).text)
+        assertEquals("3 Pathweft devices on this Wi-Fi\n$noDirect", withLan(LanInput(on = true, links = 3)).text)
+        // Router isolation hint when peers announce on this Wi-Fi but none connect.
+        val blocked = withLan(LanInput(on = true, links = 0, unreachable = 2))
+        assertEquals("Pathweft devices are on this Wi-Fi, but the router may not let them connect\n$noDirect", blocked.text)
+        assertEquals(Item.Connection.State.BAD, blocked.state)
         // The node announces itself: there is a Wi-Fi, whatever the check of the interface says.
         assertEquals(Item.Connection.State.LIVE, withLan(LanInput(on = true), wifi = false).state)
-        assertEquals("Connected", withLan(LanInput()).text)
+        assertEquals("Connected\n$noDirect", withLan(LanInput()).text)
         assertEquals("Off", withLan(LanInput(on = true, links = 2), running = false).text)
     }
 
     @Test fun theWifiPartOfTheStatusIsRead() {
-        val status = JSONObject("""{"discovery":{"lan":{"on":true,"links":2,"max_links":8}}}""")
-        assertEquals(LanInput(on = true, links = 2), LanInput.parse(status))
+        val status = JSONObject("""{"discovery":{"lan":{"on":true,"links":2,"unreachable":3,"max_links":8}}}""")
+        assertEquals(LanInput(on = true, links = 2, unreachable = 3), LanInput.parse(status))
         assertEquals(LanInput(), LanInput.parse(JSONObject("""{"discovery":{"enabled":false}}""")))
         assertEquals(LanInput(), LanInput.parse(null))
-        assertEquals(LanInput(on = false, links = 0), LanInput.parse(JSONObject("""{"discovery":{"lan":{"links":-1}}}""")))
+        assertEquals(LanInput(on = false, links = 0, unreachable = 0), LanInput.parse(JSONObject("""{"discovery":{"lan":{"links":-1,"unreachable":-2}}}""")))
     }
 
-    @Test fun wifiAwarePartOfStatusAndRowStatesRenderCleanly() {
-        val parsed = WifiAwareInput.parse(JSONObject("""{"wifi_aware":{"supported":true,"available":true,"missing_permission":false,"active":true,"links":2,"max_links":4,"error":null}}"""))
-        assertEquals(WifiAwareInput(supported = true, available = true, missingPermission = false, active = true, links = 2, maxLinks = 4, error = null), parsed)
+    @Test fun directWifiStatusAndAllWifiRowStatesRenderCleanly() {
+        val parsedAware = WifiAwareInput.parse(JSONObject("""{"wifi_aware":{"supported":true,"too_old":false,"available":true,"missing_permission":false,"active":true,"links":2,"max_links":4,"error":null}}"""))
+        assertEquals(WifiAwareInput(supported = true, tooOld = false, available = true, missingPermission = false, active = true, links = 2, maxLinks = 4, error = null), parsedAware)
         assertEquals(WifiAwareInput(), WifiAwareInput.parse(null))
 
-        fun withAware(wa: WifiAwareInput, lan: LanInput = LanInput(), wifi: Boolean = false, running: Boolean = true, reply: NetworkReply = reply()) =
-            screen(input(reply, running = running, wifi = wifi).copy(lan = lan, wifiAware = wa)).wifi()
+        val parsedDirect = WifiDirectInput.parse(JSONObject("""{"wifi_direct":{"supported":true,"too_old":false,"available":true,"missing_permission":false,"blocked":true,"active":false,"links":1,"max_links":3,"role":"owner","window":true,"error":null}}"""))
+        assertEquals(WifiDirectInput(supported = true, tooOld = false, available = true, missingPermission = false, blocked = true, active = false, links = 1, maxLinks = 3, role = "owner", window = true, error = null), parsedDirect)
+        assertEquals(WifiDirectInput(), WifiDirectInput.parse(null))
 
-        val lookingNoRouter = withAware(WifiAwareInput(supported = true, available = true, active = true))
-        assertEquals("Looking for Direct Wi-Fi devices nearby", lookingNoRouter.text)
-        assertEquals(Item.Connection.State.LIVE, lookingNoRouter.state)
-        assertNull(lookingNoRouter.button)
+        fun withDirect(
+            wa: WifiAwareInput = WifiAwareInput(),
+            wd: WifiDirectInput = WifiDirectInput(),
+            lan: LanInput = LanInput(),
+            wifi: Boolean = false,
+            running: Boolean = true,
+            reply: NetworkReply = reply(),
+        ) = screen(input(reply, running = running, wifi = wifi).copy(lan = lan, wifiAware = wa, wifiDirect = wd)).wifi()
 
-        val linkedNoRouter = withAware(WifiAwareInput(supported = true, available = true, active = true, links = 1))
-        assertEquals("1 Direct Wi-Fi device nearby", linkedNoRouter.text)
-        assertEquals(Item.Connection.State.LIVE, linkedNoRouter.state)
+        val awareOnly = WifiAwareInput(supported = true, available = true, active = true)
+        val p2pOnly = WifiDirectInput(supported = true, available = true, active = true)
 
-        val combined = withAware(
-            WifiAwareInput(supported = true, available = true, active = true, links = 2),
-            lan = LanInput(on = true, links = 1),
-            wifi = true,
-        )
-        assertEquals("1 Pathweft device on this Wi-Fi\n2 Direct Wi-Fi devices nearby", combined.text)
+        val lookingAware = withDirect(wa = awareOnly)
+        assertEquals("Looking for Direct Wi-Fi devices nearby, using Wi-Fi Aware", lookingAware.text)
+        assertEquals(Item.Connection.State.LIVE, lookingAware.state)
+        assertNull(lookingAware.button)
+
+        val lookingP2p = withDirect(wd = p2pOnly)
+        assertEquals("Looking for Direct Wi-Fi devices nearby, using Wi-Fi Direct", lookingP2p.text)
+        assertEquals(Item.Connection.State.LIVE, lookingP2p.state)
+
+        val lookingBoth = withDirect(wa = awareOnly, wd = p2pOnly)
+        assertEquals("Looking for Direct Wi-Fi devices nearby, using Wi-Fi Aware and Wi-Fi Direct", lookingBoth.text)
+        assertEquals(Item.Connection.State.LIVE, lookingBoth.state)
+
+        assertEquals("1 Direct Wi-Fi device nearby, over Wi-Fi Aware", withDirect(wa = awareOnly.copy(links = 1)).text)
+        assertEquals("2 Direct Wi-Fi devices nearby, over Wi-Fi Aware", withDirect(wa = awareOnly.copy(links = 2)).text)
+        assertEquals("1 Direct Wi-Fi device nearby, over Wi-Fi Direct", withDirect(wd = p2pOnly.copy(links = 1)).text)
+        assertEquals("2 Direct Wi-Fi devices nearby, over Wi-Fi Direct", withDirect(wd = p2pOnly.copy(links = 2)).text)
+        assertEquals("2 Direct Wi-Fi devices nearby, over Wi-Fi Aware and Wi-Fi Direct", withDirect(wa = awareOnly.copy(links = 1), wd = p2pOnly.copy(links = 1)).text)
+
+        val blockedWithP2p = withDirect(wd = p2pOnly, lan = LanInput(on = true, links = 0, unreachable = 1), wifi = true)
+        assertEquals("Pathweft devices are on this Wi-Fi, but the router may not let them connect\nLooking for Direct Wi-Fi devices nearby, using Wi-Fi Direct", blockedWithP2p.text)
+        assertEquals(Item.Connection.State.LIVE, blockedWithP2p.state)
+
+        val combined = withDirect(wa = awareOnly.copy(links = 2), wd = p2pOnly, lan = LanInput(on = true, links = 1), wifi = true)
+        assertEquals("1 Pathweft device on this Wi-Fi\n2 Direct Wi-Fi devices nearby, over Wi-Fi Aware", combined.text)
         assertEquals(Item.Connection.State.LIVE, combined.state)
 
-        val needsPerm = withAware(WifiAwareInput(supported = true, available = true, missingPermission = true))
+        val needsPerm = withDirect(wd = WifiDirectInput(supported = true, available = true, missingPermission = true))
         assertEquals("Direct Wi-Fi needs permission for Nearby devices.", needsPerm.text)
         assertEquals(Item.Connection.State.BAD, needsPerm.state)
         assertEquals(Offer("Allow", Action.ALLOW_NEARBY_WIFI), needsPerm.button)
 
-        val off = withAware(WifiAwareInput(supported = true, available = true, active = true, links = 1), running = false)
+        val tooOld = withDirect(wd = WifiDirectInput(supported = false, tooOld = true))
+        assertEquals("Not connected\nDirect Wi-Fi needs Android 13 or later.", tooOld.text)
+        assertEquals(Item.Connection.State.IDLE, tooOld.state)
+
+        val directErr = withDirect(wd = WifiDirectInput(supported = true, active = true, error = "Wi-Fi Direct could not start."))
+        assertEquals("Wi-Fi Direct could not start.", directErr.text)
+        assertEquals(Item.Connection.State.BAD, directErr.state)
+
+        val blockedWithAware = withDirect(wa = awareOnly, wd = WifiDirectInput(supported = true, blocked = true, active = true))
+        assertEquals("Looking for Direct Wi-Fi devices nearby, using Wi-Fi Aware", blockedWithAware.text)
+        assertEquals(Item.Connection.State.LIVE, blockedWithAware.state)
+
+        val blockedP2pOnly = withDirect(wd = WifiDirectInput(supported = true, blocked = true, active = false))
+        assertEquals("Not connected", blockedP2pOnly.text)
+        assertEquals(Item.Connection.State.IDLE, blockedP2pOnly.state)
+
+        val supportedButWifiOff = withDirect(wa = WifiAwareInput(supported = true), wd = WifiDirectInput(supported = true))
+        assertEquals("Not connected", supportedButWifiOff.text)
+        assertEquals(Item.Connection.State.IDLE, supportedButWifiOff.state)
+
+        val off = withDirect(wa = awareOnly.copy(links = 1), running = false)
         assertEquals("Off", off.text)
         assertEquals(Item.Connection.State.IDLE, off.state)
         assertNull(off.button)

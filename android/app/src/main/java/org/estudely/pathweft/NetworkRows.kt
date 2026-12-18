@@ -159,7 +159,10 @@ internal class ConnectionRow(context: Context, private val look: Look, private v
         icon.imageTintList = ColorStateList.valueOf(tint)
         title.show(item.title)
         text.show(item.text)
-        head.contentDescription = item.title + ". " + item.text.replace("\n", " ")
+        head.contentDescription = (listOf(item.title) + item.text.split("\n"))
+            .map { it.trim().trimEnd('.') }
+            .filter { it.isNotEmpty() }
+            .joinToString(". ")
         button.show(item.button?.label)
         invalidate()
     }

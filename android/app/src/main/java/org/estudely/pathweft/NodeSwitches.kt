@@ -41,6 +41,12 @@ object NodeSwitches {
     fun wifiAwareEnabled(running: Boolean, settings: JSONObject): Boolean =
         running && discovery(settings) && protectedLinks(settings)
 
+    /**
+     * Whether Android Wi-Fi Direct fallback runs (E-80, D-71): follows the same switches as [wifiAwareEnabled].
+     */
+    fun wifiDirectEnabled(running: Boolean, settings: JSONObject): Boolean =
+        running && discovery(settings) && protectedLinks(settings)
+
     /** The settings keys a switch may change. */
     val KEYS = setOf(PROTECTED_LINKS, FORWARD_SECRECY, DISCOVERY)
 

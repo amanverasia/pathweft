@@ -6,7 +6,7 @@
 
 Pathweft lets devices send each other encrypted messages directly, over Bluetooth LE, a shared Wi-Fi network or, on Android 13 and later, Wi-Fi without a router, and pass messages on for each other. It needs no server, no account and no internet connection. Relaying is on by default and can be turned off. Other apps can use the network through an app interface.
 
-This is the source of Pathweft 0.3.4: the Android app (`com.pathweft.app`), the desktop node and command-line tool `pathweft` for macOS and Linux, their Bluetooth LE adapters, and the Rust libraries they share.
+This is the source of Pathweft 0.3.5: the Android app (`com.pathweft.app`), the desktop node and command-line tool `pathweft` for macOS and Linux, their Bluetooth LE adapters, and the Rust libraries they share.
 
 ## Status
 
@@ -16,7 +16,8 @@ Pathweft is an early version.
 - **No outside security review has taken place yet.** Do not use Pathweft for anything that would hurt you if someone read it or if it got lost.
 - Android phones find each other and exchange one-to-one and group messages over Bluetooth, with no computer in between. This passed the automated checks on two and three virtual Android phones.
 - Phones on the same Wi-Fi network find each other by themselves and prefer that link ([discovery](docs/discovery-spec.md)). This worked on three real phones in version 0.3.3.
-- New in 0.3.4: **Direct Wi-Fi** links phones over Wi-Fi Aware without a router, on Android 13 and later phones whose Wi-Fi supports it, with no Location permission ([design](docs/android-wifi-aware-design.md)). Android emulators have no Wi-Fi Aware, so it has not been tested on real phones yet.
+- In 0.3.4: **Direct Wi-Fi** links phones over Wi-Fi Aware without a router, on Android 13 and later phones whose Wi-Fi supports it, with no Location permission ([design](docs/android-wifi-aware-design.md)). Android emulators have no Wi-Fi Aware, so two-phone Wi-Fi Aware has not been tested on real phones yet.
+- New in 0.3.5: **Wi-Fi Direct fallback and clearer Wi-Fi messages** — on Android 13 and later phones without Wi-Fi Aware, Direct Wi-Fi now falls back to Wi-Fi Direct in periodic 30-second windows with Nearby devices permission only ([Wi-Fi Direct design](docs/android-wifi-direct-design.md)), and the Network Wi-Fi row reports active/unsupported states and suspected router client isolation more clearly. Neither Wi-Fi Direct nor Wi-Fi Aware has been tested between real phones yet.
 - No LoRa, iOS, range or battery results yet.
 
 ## Run the local demos
@@ -58,7 +59,7 @@ How Pathweft works on the wire and on disk, and what it protects:
 - [Identities](docs/identity-v2-spec.md) and [contacts](docs/contacts.md): two-key identities, contact cards and the 30-digit verification code.
 - [Protected Links](docs/protected-links-spec.md): encrypted links between neighbours.
 - [Sessions](docs/sessions.md) and the [forward secrecy specification](docs/forward-secrecy-spec.md): the Double Ratchet inside Pathweft's envelope.
-- [Discovery](docs/discovery.md) and its [specification](docs/discovery-spec.md): how devices find routes. [Direct Wi-Fi on Android](docs/android-wifi-aware-design.md): links over Wi-Fi Aware without a router.
+- [Discovery](docs/discovery.md) and its [specification](docs/discovery-spec.md): how devices find routes. [Direct Wi-Fi on Android (Wi-Fi Aware)](docs/android-wifi-aware-design.md) and [Wi-Fi Direct fallback](docs/android-wifi-direct-design.md): links over Wi-Fi without a router.
 - [Outbox](docs/outbox.md) and [inbox](docs/inbox.md): saved messages, receipts and their recovery.
 - [Relays and storage](docs/relays-and-storage.md), the [relay mailbox](docs/relay-mailbox-spec.md), [mailbox invites](docs/mailbox-invites-spec.md) and [contact mailbox updates](docs/contact-mailbox-spec.md): messages for someone who is away.
 - [Groups](docs/groups.md): the [membership log](docs/groups-membership-spec.md), [group messages](docs/group-messages-spec.md), [group-only members and invitations](docs/groups-2c-design.md) and [membership in the desktop node](docs/groups-node.md).

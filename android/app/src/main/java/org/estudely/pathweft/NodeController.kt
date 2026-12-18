@@ -37,8 +37,12 @@ object NodeController {
     }
     /** E-18: the phone's Wi-Fi, for the node to find the Pathweft devices there. Requests go with the link reports. */
     private lateinit var lan: LanWatch
+    /** E-79 / E-80: shared atomic 4-link reservation budget across Wi-Fi Aware and Wi-Fi Direct. */
+    private val directWifiBudget = DirectWifiBudget()
     /** E-79: Direct Wi-Fi without a router (Android 13+ Wi-Fi Aware). */
     private lateinit var wifiAware: WifiAwareTransport
+    /** E-80: Direct Wi-Fi fallback over Android 13+ Wi-Fi Direct when Wi-Fi Aware cannot connect. */
+    private lateinit var wifiDirect: WifiDirectTransport
     private var nativeFailure: String? = null
     private val history = EventHistory()
     private val chats by lazy {
@@ -74,7 +78,15 @@ object NodeController {
         lan = LanWatch(app, LanRequests { request ->
             try { linkWorker.execute { native("request", request) } } catch (_: RejectedExecutionException) { }
         })
-        wifiAware = WifiAwareTransport(app)
+        wifiAware = WifiAwareTransport(app, directWifiBudget)
+        wifiDirect = WifiDirectTransport(
+            app = app,
+            budget = directWifiBudget,
+            awareLinks = { directWifiBudget.count(DirectWifiBudget.Kind.AWARE) },
+            awareInUse = { wifiAware.inUse() },
+            awareSlotActive = { slot -> wifiAware.hasActiveSlot(slot) },
+            lanLinked = { LanInput.parse(snapshot).links > 0 },
+        )
         GroupActionsNames.load(app)
         worker.submit {
             val prefs = securePrefs()
@@ -434,28 +446,38 @@ object NodeController {
         synchronized(history) { history.formatReceived(limit) }
 
     private fun refresh() {
-        snapshot = if (running) {
+        val next = if (running) {
             val response = native("request", JSONObject().put("command", "status"))
             if (response.optBoolean("ok")) response.getJSONObject("result").put("running", true)
             else identitySnapshot().put("error", response.optString("error"))
         } else identitySnapshot()
         // A Bluetooth status problem must never break the node's refresh (and must never make a
         // successful start look failed to PathweftService).
-        snapshot.put("bluetooth", try {
+        next.put("bluetooth", try {
             // "wanted": the owner started it, and it may be waiting for the phone's Bluetooth.
             bluetooth.status().put("wanted", bluetooth.wanted())
         } catch (failure: Exception) {
             JSONObject().put("listening", false).put("advertising", false)
                 .put("error", failure.message ?: "Bluetooth status failed")
         })
-        snapshot.put("wifi_aware", try {
+        next.put("wifi_aware", try {
             wifiAware.status()
         } catch (failure: Exception) {
-            JSONObject().put("supported", false).put("available", false)
+            JSONObject().put("supported", false).put("too_old", false).put("available", false)
                 .put("missing_permission", false).put("active", false)
                 .put("links", 0).put("max_links", WifiAwarePolicy.MAX_TOTAL_LINKS)
                 .put("error", failure.message ?: "Direct Wi-Fi status failed")
         })
+        next.put("wifi_direct", try {
+            wifiDirect.status()
+        } catch (failure: Exception) {
+            JSONObject().put("supported", false).put("too_old", false).put("available", false)
+                .put("missing_permission", false).put("blocked", false).put("active", false)
+                .put("links", 0).put("max_links", WifiDirectPolicy.MAX_CLIENTS)
+                .put("role", "idle").put("window", false)
+                .put("error", failure.message ?: "Direct Wi-Fi status failed")
+        })
+        snapshot = next
         collectEvents()
         refreshSessions()
     }
@@ -869,6 +891,7 @@ object NodeController {
             liveLinks.setEnabled(false)
             lan.setEnabled(false)
             wifiAware.setEnabled(false, null)
+            wifiDirect.setEnabled(false, null)
             bluetooth.stop()
             native("stop")
             running = false
@@ -897,11 +920,18 @@ object NodeController {
         wifiAware.setEnabled(on, if (on) File(directory, "adapter.sock").absolutePath else null, force = force)
     }
 
-    /** Re-evaluates Wi-Fi Aware after permissions or screen resume change while running. */
-    internal fun refreshWifiAware() {
+    private fun syncWifiDirect(savedSettings: JSONObject, force: Boolean = false) {
+        val on = NodeSwitches.wifiDirectEnabled(running, savedSettings)
+        wifiDirect.setEnabled(on, if (on) File(directory, "adapter.sock").absolutePath else null, force = force)
+    }
+
+    /** Re-evaluates Direct Wi-Fi (Wi-Fi Aware and Wi-Fi Direct) after permissions or screen resume change while running. */
+    internal fun refreshDirectWifi() {
         try {
             worker().submit {
-                if (::wifiAware.isInitialized) syncWifiAware(JSONObject(settings()), force = true)
+                val saved = JSONObject(settings())
+                if (::wifiAware.isInitialized) syncWifiAware(saved, force = true)
+                if (::wifiDirect.isInitialized) syncWifiDirect(saved, force = true)
             }
         } catch (_: RejectedExecutionException) {
         }
@@ -980,6 +1010,7 @@ object NodeController {
                     liveLinks.setEnabled(false)
                     lan.setEnabled(false)
                     wifiAware.setEnabled(false, null)
+                    wifiDirect.setEnabled(false, null)
                     bluetooth.stop()
                     native("stop").also { if (it.optBoolean("ok")) running = false }
                 }
@@ -1168,6 +1199,7 @@ object NodeController {
             liveLinks.setEnabled(NodeSwitches.liveLinksEnabled(running, savedSettings))
             lan.setEnabled(NodeSwitches.lanEnabled(running, savedSettings))
             syncWifiAware(savedSettings)
+            syncWifiDirect(savedSettings)
             if (operation !in setOf("events", "status", "identity", "outbox", "inbox", "inbox_read",
                     "contact_card", "contact_parse", "verification_code", "mailbox_identity",
                     "mailbox_invite_parse", "mailbox_list_labels",
