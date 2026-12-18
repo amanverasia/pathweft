@@ -54,8 +54,8 @@ class NetworkModelTest {
     private val jonas = id(4)
     private val contacts = listOf(Contact(anna, "Anna"), Contact(ravi, "Ravi"), Contact(meera, "Meera"), Contact(jonas, "Jonas"))
 
-    private fun person(id: String, over: String? = null, hops: Pair<Int, Int>? = null, reached: Long? = null, waiting: Int = 0, looking: Boolean = false) =
-        NetworkReply.Person(id, over?.let { NetworkReply.Path(it, hops?.first, hops?.second) }, looking, reached, waiting)
+    private fun person(id: String, over: String? = null, hops: Pair<Int, Int>? = null, reached: Long? = null, waiting: Int = 0, looking: Boolean = false, transport: String? = null) =
+        NetworkReply.Person(id, over?.let { NetworkReply.Path(it, hops?.first, hops?.second, transport) }, looking, reached, waiting)
 
     private fun reply(vararg people: NetworkReply.Person, lately: List<NetworkReply.Event> = emptyList(), findsPaths: Boolean = true,
                       relay: Boolean? = true, passedOn: Long? = 24, sinceMs: Long? = since) =
@@ -206,7 +206,7 @@ class NetworkModelTest {
         val connected = screen(input(reply(person(ravi, "lan", 1 to 1), person(anna, "fixed")), wifi = true))
         assertEquals("Connected\n$noDirect", connected.wifi().text)
         assertEquals(Item.Connection.State.LIVE, connected.wifi().state)
-        assertEquals("Direct", connected.person(ravi).text)
+        assertEquals("Direct · Same Wi-Fi", connected.person(ravi).text)
         assertEquals("Fixed route", connected.person(anna).text)
         // Somebody over a LAN link means that there is a connection, whatever else Android says.
         assertEquals("Connected\n$noDirect", screen(input(reply(person(ravi, "lan", 1 to 1)))).wifi().text)
@@ -347,28 +347,37 @@ class NetworkModelTest {
 
     // Paths.
 
-    private fun text(hops: Pair<Int, Int>?, over: String = "bluetooth") =
-        NetworkModel.pathText(NetworkReply.Path(over, hops?.first, hops?.second), XmlTexts)
+    private fun text(hops: Pair<Int, Int>?, over: String = "bluetooth", transport: String? = null) =
+        NetworkModel.pathText(NetworkReply.Path(over, hops?.first, hops?.second, transport), XmlTexts)
 
     @Test fun pathTextsFollowTheHops() {
-        assertEquals("Direct", text(1 to 1))
-        assertEquals("2 hops, through another device", text(2 to 2))
-        assertEquals("3 hops, through other devices", text(3 to 3))
-        assertEquals("7 hops, through other devices", text(7 to 7))
-        assertEquals("Through other devices", text(2 to 4))
-        assertEquals("Through other devices", text(3 to 5))
-        assertEquals("In reach", text(1 to 3))
-        assertEquals("In reach", text(1 to 2))
+        assertEquals("Direct · Bluetooth", text(1 to 1))
+        assertEquals("2 hops, through another device · Bluetooth", text(2 to 2))
+        assertEquals("3 hops, through other devices · Bluetooth", text(3 to 3))
+        assertEquals("7 hops, through other devices · Bluetooth", text(7 to 7))
+        assertEquals("Through other devices · Bluetooth", text(2 to 4))
+        assertEquals("Through other devices · Bluetooth", text(3 to 5))
+        assertEquals("In reach · Bluetooth", text(1 to 3))
+        assertEquals("In reach · Bluetooth", text(1 to 2))
         assertEquals("Fixed route", text(null, "fixed"))
     }
 
     @Test fun pathTextsWithMissingOrOddHops() {
-        assertEquals("In reach", text(null))
-        assertEquals("In reach", text(0 to 0))
-        assertEquals("Direct", NetworkModel.pathText(NetworkReply.Path("lan", 1, null), XmlTexts))
-        assertEquals("2 hops, through another device", NetworkModel.pathText(NetworkReply.Path("lan", 2, null), XmlTexts))
+        assertEquals("In reach · Bluetooth", text(null))
+        assertEquals("In reach · Bluetooth", text(0 to 0))
+        assertEquals("Direct · Same Wi-Fi", NetworkModel.pathText(NetworkReply.Path("lan", 1, null), XmlTexts))
+        assertEquals("2 hops, through another device · Same Wi-Fi", NetworkModel.pathText(NetworkReply.Path("lan", 2, null), XmlTexts))
         // A most below the fewest is read as equal to it.
-        assertEquals("4 hops, through other devices", text(4 to 3))
+        assertEquals("4 hops, through other devices · Bluetooth", text(4 to 3))
+    }
+
+    @Test fun pathTextsNameEveryConnectionType() {
+        assertEquals("Direct · Same Wi-Fi", text(1 to 1, "lan"))
+        assertEquals("Direct · Wi-Fi Aware", text(1 to 1, "direct_wifi", "wifi_aware"))
+        assertEquals("Direct · Wi-Fi Direct", text(1 to 1, "direct_wifi", "wifi_direct"))
+        assertEquals("Direct · Direct Wi-Fi", text(1 to 1, "direct_wifi"))
+        assertEquals("Direct · Bluetooth", text(1 to 1, "bluetooth"))
+        assertEquals("In reach · Another connection", text(null, "other"))
     }
 
     @Test fun ringsAreDrawnOnlyForWhatIsCertain() {
@@ -634,8 +643,8 @@ class NetworkModelTest {
 
     @Test fun everyPersonIsOneSpokenThing() {
         val shown = screen(input(reply(person(ravi, "bluetooth", 1 to 1), person(anna, "bluetooth", 2 to 2), person(meera, reached = ms("2026-12-16T09:40:00Z")))))
-        assertEquals("Ravi, in reach, Direct", shown.person(ravi).description)
-        assertEquals("Anna, in reach, 2 hops, through another device", shown.person(anna).description)
+        assertEquals("Ravi, in reach, Direct · Bluetooth", shown.person(ravi).description)
+        assertEquals("Anna, in reach, 2 hops, through another device · Bluetooth", shown.person(anna).description)
         assertEquals("Meera, no path right now. Last reached 9:40", shown.person(meera).description)
         assertEquals("Write to Anna", shown.person(anna).writeDescription)
     }
@@ -713,6 +722,19 @@ class NetworkModelTest {
         assertNull(parsed.people.single().path)
         assertNull(parsed.lately.single().hops)
         assertNull(parsed.lately.single().contact)
+    }
+
+    @Test fun parsingReadsPathTransport() {
+        val parsed = NetworkReply.parse(JSONObject("""{"people":[
+            {"id":"a1","path":{"over":"direct_wifi","hops":[1,1],"transport":"wifi_aware"}},
+            {"id":"a2","path":{"over":"direct_wifi","hops":[1,1],"transport":"wifi_direct"}},
+            {"id":"a3","path":{"over":"direct_wifi","hops":[1,1],"transport":null}},
+            {"id":"a4","path":{"over":"lan","hops":[1,1]}}
+        ]}"""))
+        assertEquals(NetworkReply.Path("direct_wifi", 1, 1, "wifi_aware"), parsed.people[0].path)
+        assertEquals(NetworkReply.Path("direct_wifi", 1, 1, "wifi_direct"), parsed.people[1].path)
+        assertEquals(NetworkReply.Path("direct_wifi", 1, 1, null), parsed.people[2].path)
+        assertEquals(NetworkReply.Path("lan", 1, 1, null), parsed.people[3].path)
     }
 
     // The texts.

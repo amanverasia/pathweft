@@ -64,6 +64,13 @@
     <string name="chats_member_not_contact">Not a contact</string>
     <string name="chats_member_introduced_by_you">Not a contact, introduced by you</string>
     <string name="chats_member_key">Key change: %1$s</string>
+    <string name="chats_link_bluetooth">Bluetooth</string>
+    <string name="chats_link_same_wifi">Same Wi-Fi</string>
+    <string name="chats_link_wifi_aware">Wi-Fi Aware</string>
+    <string name="chats_link_wifi_direct">Wi-Fi Direct</string>
+    <string name="chats_link_direct_wifi">Direct Wi-Fi</string>
+    <string name="chats_link_fixed">Fixed route</string>
+    <string name="chats_link_other">Another connection</string>
     <string name="chats_app_unknown">Not known</string>
     <string name="chats_app_chat">Chat, built in (%1$s)</string>
     <string name="chats_app_named">%1$s (%2$s)</string>

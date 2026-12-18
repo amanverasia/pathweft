@@ -569,6 +569,7 @@ async fn bluetooth_pipe(a: &Peer, b: &Peer) -> tokio::task::JoinHandle<()> {
             kind: DiscoveryLinkKind::Ble,
             slot: "test-ble".to_owned(),
             expected_peer: None,
+            transport: None,
         })
         .unwrap();
         stream.write_u32(body.len() as u32).await.unwrap();

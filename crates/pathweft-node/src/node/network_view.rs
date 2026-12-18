@@ -50,6 +50,9 @@ struct Entry {
     /// For a link to a device nearby.
     #[serde(skip_serializing_if = "Option::is_none")]
     over: Option<&'static str>,
+    /// Specific Direct Wi-Fi transport (`wifi_aware` / `wifi_direct`) when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transport: Option<AdapterTransport>,
 }
 
 #[derive(Default)]
@@ -65,6 +68,9 @@ struct View {
     persons: HashMap<NodeId, Instant>,
     /// When each contact was looked for, and whether that was the first time for this screen.
     looked_for: HashMap<NodeId, (Instant, bool)>,
+    /// Direct Wi-Fi sub-transport per active discovery link, retained until LinkDown so
+    /// `link_closed` keeps the same label after the adapter entry is removed from `rt.links`.
+    link_transports: HashMap<LinkId, AdapterTransport>,
 }
 
 impl View {
@@ -153,12 +159,12 @@ impl NetworkView {
 
     /// A receipt for a text of the person came from a contact.
     pub(super) fn confirmed(&self, contact: NodeId) {
-        self.log("confirmed", Some(contact), None, None);
+        self.log("confirmed", Some(contact), None, None, None);
     }
 
     /// This node passed a packet on for others.
     pub(super) fn passed_on(&self) {
-        self.log("passed_on", None, Some(1), None);
+        self.log("passed_on", None, Some(1), None, None);
     }
 
     fn log(
@@ -167,6 +173,7 @@ impl NetworkView {
         contact: Option<NodeId>,
         count: Option<u64>,
         over: Option<&'static str>,
+        transport: Option<AdapterTransport>,
     ) {
         if let Ok(at_ms) = outbox::now_ms() {
             self.view.lock().unwrap().log(Entry {
@@ -176,6 +183,7 @@ impl NetworkView {
                 hops: None,
                 count,
                 over,
+                transport,
             });
         }
     }
@@ -194,6 +202,7 @@ impl NetworkView {
             hops,
             count: None,
             over: None,
+            transport: None,
         };
         for (contact, broke) in ended {
             view.found.remove(contact);
@@ -207,9 +216,39 @@ impl NetworkView {
         }
     }
 
-    pub(super) fn link_changed(&self, kind: LinkKind, opened: bool) {
-        let what = if opened { "link_opened" } else { "link_closed" };
-        self.log(what, None, None, Some(over(kind)));
+    pub(super) fn link_changed(
+        &self,
+        link: LinkId,
+        kind: LinkKind,
+        transport: Option<AdapterTransport>,
+        opened: bool,
+        log: bool,
+    ) {
+        let mut view = self.view.lock().unwrap();
+        let transport = if opened {
+            let transport = transport.filter(|_| kind == LinkKind::DirectWifi);
+            if let Some(transport) = transport {
+                view.link_transports.insert(link, transport);
+            } else {
+                view.link_transports.remove(&link);
+            }
+            transport
+        } else {
+            view.link_transports
+                .remove(&link)
+                .filter(|_| kind == LinkKind::DirectWifi)
+        };
+        if log && let Ok(at_ms) = outbox::now_ms() {
+            view.log(Entry {
+                at_ms,
+                what: if opened { "link_opened" } else { "link_closed" },
+                contact: None,
+                hops: None,
+                count: None,
+                over: Some(over(kind)),
+                transport,
+            });
+        }
     }
 
     /// A new neighbour may be the way to anybody.
@@ -416,12 +455,24 @@ impl State {
         let Some(rt) = &self.discovery else {
             return (None, false);
         };
-        let engine = rt.engine.lock().unwrap();
-        let path = engine
-            .path(*id)
-            .filter(|_| certain)
-            .map(|path| json!({"over": over(path.kind), "hops": path.hops, "since_ms": since_ms}));
-        (path, engine.is_searching(*id))
+        let (found, searching) = {
+            let engine = rt.engine.lock().unwrap();
+            (
+                engine.path(*id).filter(|_| certain),
+                engine.is_searching(*id),
+            )
+        };
+        let path = found.map(|path| {
+            let mut value =
+                json!({"over": over(path.kind), "hops": path.hops, "since_ms": since_ms});
+            if path.kind == LinkKind::DirectWifi
+                && let Some(transport) = rt.link_transport(path.link)
+            {
+                value["transport"] = json!(transport);
+            }
+            value
+        });
+        (path, searching)
     }
 
     /// Everything about the network for one screen. With `watching` somebody looks at it, and the
@@ -511,7 +562,7 @@ impl State {
         let mut rows = Vec::new();
         for id in members.into_iter().filter(|id| *id != owner) {
             let contact = pinned.contains(&id);
-            let over = if self.is_blocked(&id) {
+            let path_info = if self.is_blocked(&id) {
                 None
             } else if contact {
                 let certain = self
@@ -521,14 +572,21 @@ impl State {
                     .unwrap()
                     .was_there(&id, now, CERTAIN_MS);
                 let (path, _) = self.shown_path(&id, certain, None);
-                path.and_then(|path| path["over"].as_str().map(str::to_owned))
+                path.and_then(|path| {
+                    let over = path["over"].as_str().map(str::to_owned)?;
+                    let transport = path["transport"].as_str().map(str::to_owned);
+                    Some((over, transport))
+                })
             } else {
                 let live = self.has_scoped_route(group, id) && self.scoped_proven(group, id);
-                live.then(|| "fixed".to_owned())
+                live.then(|| ("fixed".to_owned(), None))
             };
-            let mut row = json!({"id": id, "contact": contact, "in_reach": over.is_some()});
-            if let Some(over) = over {
+            let mut row = json!({"id": id, "contact": contact, "in_reach": path_info.is_some()});
+            if let Some((over, transport)) = path_info {
                 row["over"] = json!(over);
+                if let Some(transport) = transport {
+                    row["transport"] = json!(transport);
+                }
             }
             rows.push(row);
         }

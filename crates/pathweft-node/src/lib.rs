@@ -39,7 +39,7 @@ pub use node::{
 };
 pub use outbox::stopped_cancel_waiting_for_contact;
 use pathweft_core::{AppChannel, NodeId, PublicKey};
-pub use protected::{AdapterAttach, AdapterRole};
+pub use protected::{AdapterAttach, AdapterRole, AdapterTransport};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};

@@ -17,13 +17,21 @@ class RawLogTest {
     private val stranger = "%064x".format(2)
     private val times = NetworkTimes(ZoneId.of("UTC"), Locale.ENGLISH, is24Hour = true)
 
-    private fun event(at: String, what: String, contact: String? = null, hops: Int? = null, count: Long? = null, over: String? = null) =
-        JSONObject().put("at_ms", ms(at)).put("what", what).also { row ->
-            contact?.let { row.put("contact", it) }
-            hops?.let { row.put("hops", it) }
-            count?.let { row.put("count", it) }
-            over?.let { row.put("over", it) }
-        }
+    private fun event(
+        at: String,
+        what: String,
+        contact: String? = null,
+        hops: Int? = null,
+        count: Long? = null,
+        over: String? = null,
+        transport: String? = null,
+    ) = JSONObject().put("at_ms", ms(at)).put("what", what).also { row ->
+        contact?.let { row.put("contact", it) }
+        hops?.let { row.put("hops", it) }
+        count?.let { row.put("count", it) }
+        over?.let { row.put("over", it) }
+        transport?.let { row.put("transport", it) }
+    }
 
     private fun lines(vararg events: JSONObject, at: NetworkTimes = times) =
         RawLog.lines(JSONObject().put("people", JSONArray()).put("lately", JSONArray(events.toList())), mapOf(anna to "Anna"), at, now,
@@ -39,7 +47,9 @@ class RawLogTest {
             "12:20:00  Passed on 3 packets",
             "12:19:00  Passed on 1 packet",
             "12:10:00  Link opened over Bluetooth",
-            "12:09:00  Link closed over the local network",
+            "12:09:00  Link closed over Same Wi-Fi",
+            "12:08:50  Link opened over Wi-Fi Aware",
+            "12:08:40  Link closed over Wi-Fi Direct",
             "12:08:30  Link opened over Direct Wi-Fi",
             "12:08:00  Link opened over another connection",
         ), lines(
@@ -52,6 +62,8 @@ class RawLogTest {
             event("2026-12-16T12:19:00Z", "passed_on"),
             event("2026-12-16T12:10:00Z", "link_opened", over = "bluetooth"),
             event("2026-12-16T12:09:00Z", "link_closed", over = "lan"),
+            event("2026-12-16T12:08:50Z", "link_opened", over = "direct_wifi", transport = "wifi_aware"),
+            event("2026-12-16T12:08:40Z", "link_closed", over = "direct_wifi", transport = "wifi_direct"),
             event("2026-12-16T12:08:30Z", "link_opened", over = "direct_wifi"),
             event("2026-12-16T12:08:00Z", "link_opened", over = "other"),
         ))

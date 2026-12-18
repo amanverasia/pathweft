@@ -56,6 +56,13 @@
         <item quantity="other">%1$d Direct Wi-Fi devices nearby, over Wi-Fi Aware and Wi-Fi Direct</item>
     </plurals>
     <string name="network_fixed_route">Fixed route</string>
+    <string name="network_link_bluetooth">Bluetooth</string>
+    <string name="network_link_same_wifi">Same Wi-Fi</string>
+    <string name="network_link_wifi_aware">Wi-Fi Aware</string>
+    <string name="network_link_wifi_direct">Wi-Fi Direct</string>
+    <string name="network_link_direct_wifi">Direct Wi-Fi</string>
+    <string name="network_link_other">Another connection</string>
+    <string name="network_path_with_link">%1$s · %2$s</string>
     <string name="network_other_title">Other connections</string>
     <string name="network_other_text">In use</string>
 

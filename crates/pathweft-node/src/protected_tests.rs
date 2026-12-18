@@ -900,6 +900,7 @@ async fn adapter_socket_raw_pipe_manual_and_discovery_drop_and_reconnect() {
         kind: DiscoveryLinkKind::Ble,
         slot: slot_ab.to_string(),
         expected_peer: Some(b.key),
+        transport: None,
     };
     let attach_b_for_a = AdapterAttach {
         adapter: 1,
@@ -907,6 +908,7 @@ async fn adapter_socket_raw_pipe_manual_and_discovery_drop_and_reconnect() {
         kind: DiscoveryLinkKind::Ble,
         slot: slot_ba.to_string(),
         expected_peer: None,
+        transport: None,
     };
     let attach_c = AdapterAttach {
         adapter: 1,
@@ -914,6 +916,7 @@ async fn adapter_socket_raw_pipe_manual_and_discovery_drop_and_reconnect() {
         kind: DiscoveryLinkKind::Ble,
         slot: slot_cb.to_string(),
         expected_peer: Some(b.key),
+        transport: None,
     };
     let attach_b_for_c = AdapterAttach {
         adapter: 1,
@@ -921,6 +924,7 @@ async fn adapter_socket_raw_pipe_manual_and_discovery_drop_and_reconnect() {
         kind: DiscoveryLinkKind::Ble,
         slot: slot_bc.to_string(),
         expected_peer: None,
+        transport: None,
     };
     let (wire_tap_a, pipe_a) = spawn_tapped_raw_pipe(
         sock_a.clone(),
@@ -1043,6 +1047,7 @@ async fn adapter_socket_raw_pipe_manual_and_discovery_drop_and_reconnect() {
         kind: DiscoveryLinkKind::Ble,
         slot: slot.into(),
         expected_peer,
+        transport: None,
     };
     let (_dtap1, dpipe1) = spawn_tapped_raw_pipe(
         ds1,
@@ -1112,6 +1117,7 @@ async fn adapter_socket_anonymous_pair_discovery_roles_swapped() {
         kind: DiscoveryLinkKind::Ble,
         slot: slot.into(),
         expected_peer: None,
+        transport: None,
     };
 
     // Round 1: X dials (initiator), Y accepts (responder). Neither pins a key.
@@ -1235,6 +1241,7 @@ async fn a_second_bluetooth_link_to_one_neighbour_is_closed() {
         kind: DiscoveryLinkKind::Ble,
         slot,
         expected_peer: None,
+        transport: None,
     };
     let links = |peer: &TestPeer| peer.node().status()["adapter_links"].as_u64().unwrap();
     let count = |peer: &TestPeer, event: &str| {
@@ -1355,6 +1362,7 @@ async fn messages_on_a_fresh_link_arrive_at_once() {
         kind: DiscoveryLinkKind::Ble,
         slot: slot.to_owned(),
         expected_peer: None,
+        transport: None,
     };
     let links = |peer: &TestPeer| peer.node().status()["adapter_links"].as_u64().unwrap();
     for round in 0..6 {
@@ -1889,6 +1897,7 @@ async fn direct_wifi_adapter_attaches_delivers_deduplicates_and_coexists_with_bl
         kind,
         slot,
         expected_peer: None,
+        transport: None,
     };
     let links = |peer: &TestPeer| peer.node().status()["adapter_links"].as_u64().unwrap();
 
@@ -1996,4 +2005,80 @@ async fn direct_wifi_adapter_attaches_delivers_deduplicates_and_coexists_with_bl
     wait_for("adapters closed", || links(&x) == 0 && links(&y) == 0).await;
     x.stop().await;
     y.stop().await;
+}
+
+#[tokio::test]
+async fn adapter_hello_validates_direct_wifi_transport() {
+    let own = Identity::generate().unwrap().id();
+    let parse = |body: Value| async move {
+        let raw = serde_json::to_vec(&body).unwrap();
+        let mut frame = (raw.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(&raw);
+        let mut cursor = std::io::Cursor::new(frame);
+        AdapterHello::read_from(&mut cursor, own).await
+    };
+
+    match parse(json!({
+        "adapter": 1,
+        "role": "initiator",
+        "kind": "direct_wifi",
+        "slot": "aware:1",
+        "transport": "wifi_aware",
+    }))
+    .await
+    .unwrap()
+    {
+        AdapterHello::Attach(a) => assert_eq!(a.transport, Some(AdapterTransport::WifiAware)),
+        AdapterHello::Ended(_) => panic!("expected Attach"),
+    }
+
+    match parse(json!({
+        "adapter": 1,
+        "role": "responder",
+        "kind": "direct_wifi",
+        "slot": "p2p:1",
+        "transport": "wifi_direct",
+    }))
+    .await
+    .unwrap()
+    {
+        AdapterHello::Attach(a) => assert_eq!(a.transport, Some(AdapterTransport::WifiDirect)),
+        AdapterHello::Ended(_) => panic!("expected Attach"),
+    }
+
+    match parse(json!({
+        "adapter": 1,
+        "role": "initiator",
+        "kind": "direct_wifi",
+        "slot": "aware:2",
+    }))
+    .await
+    .unwrap()
+    {
+        AdapterHello::Attach(a) => assert_eq!(a.transport, None),
+        AdapterHello::Ended(_) => panic!("expected Attach"),
+    }
+
+    assert!(
+        parse(json!({
+            "adapter": 1,
+            "role": "initiator",
+            "kind": "ble",
+            "slot": "ble:1",
+            "transport": "wifi_aware",
+        }))
+        .await
+        .is_err()
+    );
+    assert!(
+        parse(json!({
+            "adapter": 1,
+            "role": "initiator",
+            "kind": "direct_wifi",
+            "slot": "aware:1",
+            "transport": "ethernet",
+        }))
+        .await
+        .is_err()
+    );
 }

@@ -677,6 +677,202 @@ async fn network_view_reports_direct_wifi_over() {
     })
     .await;
     assert_eq!(row(&found, &b)["path"]["over"], json!("direct_wifi"));
+    assert!(row(&found, &b)["path"].get("transport").is_none());
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn network_view_group_reach_and_lately_report_direct_wifi_transport() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::UnixStream;
+
+    async fn start_adapter_peer(peer: &mut Peer, contacts: &[&Peer]) {
+        let keys: Vec<PublicKey> = contacts.iter().map(|c| c.key).collect();
+        let config: Config = serde_json::from_value(json!({
+            "name": peer.name,
+            "identity": peer.dir.0.join("identity.json"),
+            "control_socket": peer.dir.0.join("control.sock"),
+            "listen": peer.addr,
+            "adapter_socket": peer.dir.0.join("adapter.sock"),
+            "contacts": keys,
+            "discovery": true,
+            "forward_secrecy": false,
+            "protected_links": true,
+        }))
+        .unwrap();
+        let events = peer.events.clone();
+        peer.node = Some(
+            Node::start(config, Arc::new(move |v| events.lock().unwrap().push(v)))
+                .await
+                .unwrap(),
+        );
+    }
+
+    async fn pipe_slots(
+        a: &Peer,
+        b: &Peer,
+        kind: DiscoveryLinkKind,
+        transport: Option<AdapterTransport>,
+        slot_a: &str,
+        slot_b: &str,
+    ) -> tokio::task::JoinHandle<()> {
+        let connect = async |peer: &Peer, role, slot: &str| {
+            let mut stream = UnixStream::connect(peer.dir.0.join("adapter.sock"))
+                .await
+                .unwrap();
+            let body = serde_json::to_vec(&crate::AdapterAttach {
+                adapter: 1,
+                role,
+                kind,
+                slot: slot.to_owned(),
+                expected_peer: None,
+                transport,
+            })
+            .unwrap();
+            stream.write_u32(body.len() as u32).await.unwrap();
+            stream.write_all(&body).await.unwrap();
+            stream
+        };
+        let mut left = connect(a, AdapterRole::Initiator, slot_a).await;
+        let mut right = connect(b, AdapterRole::Responder, slot_b).await;
+        tokio::spawn(async move {
+            let _ = tokio::io::copy_bidirectional(&mut left, &mut right).await;
+        })
+    }
+
+    async fn pipe(
+        a: &Peer,
+        b: &Peer,
+        kind: DiscoveryLinkKind,
+        transport: Option<AdapterTransport>,
+        slot: &str,
+    ) -> tokio::task::JoinHandle<()> {
+        pipe_slots(a, b, kind, transport, slot, slot).await
+    }
+
+    // Same-node Aware -> Direct handoff keeps opening/closing labels, event details, and group_reach.
+    let (mut a, mut b) = (Peer::new("A"), Peer::new("B"));
+    start_adapter_peer(&mut b, &[&a]).await;
+    start_adapter_peer(&mut a, &[&b]).await;
+    let group = new_group(&a, &[&b]).await;
+    let mut prev_opened = 0usize;
+    let mut prev_closed = 0usize;
+    for (transport, label, slot) in [
+        (Some(AdapterTransport::WifiAware), "wifi_aware", "aware:1"),
+        (Some(AdapterTransport::WifiDirect), "wifi_direct", "p2p:1"),
+    ] {
+        let link_task = pipe(&a, &b, DiscoveryLinkKind::DirectWifi, transport, slot).await;
+        a.wait_bound(1).await;
+        b.wait_bound(1).await;
+
+        let found = watch(&a, "direct_wifi transport path to B", |v| {
+            row(v, &b)["path"]["transport"] == json!(label)
+                && lately(v, "link_opened").len() > prev_opened
+        })
+        .await;
+        assert_eq!(row(&found, &b)["path"]["over"], json!("direct_wifi"));
+        assert_eq!(row(&found, &b)["path"]["transport"], json!(label));
+        let adapter_up = a.events_named("adapter_link_up");
+        assert_eq!(
+            adapter_up.last().unwrap()["details"]["transport"],
+            json!(label)
+        );
+        let opened = lately(&found, "link_opened");
+        assert_eq!(opened[0]["over"], json!("direct_wifi"));
+        assert_eq!(opened[0]["transport"], json!(label));
+        prev_opened = opened.len();
+
+        let reach = group_reach(&a, group).await;
+        let b_member = member(&reach, &b);
+        assert_eq!(b_member["over"], json!("direct_wifi"));
+        assert_eq!(b_member["transport"], json!(label));
+
+        link_task.abort();
+        let _ = link_task.await;
+        let closed_view = until(&a, false, "link_closed keeps transport", |v| {
+            lately(v, "link_closed").len() > prev_closed
+        })
+        .await;
+        let closed = lately(&closed_view, "link_closed");
+        assert_eq!(closed[0]["over"], json!("direct_wifi"));
+        assert_eq!(closed[0]["transport"], json!(label));
+        prev_closed = closed.len();
+    }
+    a.stop().await;
+    b.stop().await;
+
+    // Reused address-backed discovery link (Lan -> DirectWifi adapter on the same slot) refreshes transport.
+    let (mut a, mut b) = (Peer::new("A_reused"), Peer::new("B_reused"));
+    start_adapter_peer(&mut b, &[&a]).await;
+    start_adapter_peer(&mut a, &[&b]).await;
+    for (node, peer) in [(&a, &b), (&b, &a)] {
+        let up = Request::LinkUp {
+            address: peer.addr,
+            kind: DiscoveryLinkKind::Lan,
+            expected_peer: None,
+        };
+        assert!(node.node().request(up).await.ok);
+    }
+    a.wait_bound(1).await;
+    b.wait_bound(1).await;
+    let lan_view = watch(&a, "initial lan path before adapter reuses link", |v| {
+        row(v, &b)["path"]["over"] == json!("lan")
+    })
+    .await;
+    let closed_before = lately(&lan_view, "link_closed").len();
+
+    let reused_task = pipe_slots(
+        &a,
+        &b,
+        DiscoveryLinkKind::DirectWifi,
+        Some(AdapterTransport::WifiAware),
+        &b.addr.to_string(),
+        &a.addr.to_string(),
+    )
+    .await;
+    let reused_view = watch(&a, "reused discovery link reports wifi_aware", |v| {
+        row(v, &b)["path"]["over"] == json!("direct_wifi")
+            && row(v, &b)["path"]["transport"] == json!("wifi_aware")
+    })
+    .await;
+    assert_eq!(row(&reused_view, &b)["path"]["over"], json!("direct_wifi"));
+    assert_eq!(
+        row(&reused_view, &b)["path"]["transport"],
+        json!("wifi_aware")
+    );
+    reused_task.abort();
+    let _ = reused_task.await;
+    let reused_closed = until(&a, false, "reused link_closed keeps wifi_aware", |v| {
+        lately(v, "link_closed").len() > closed_before
+    })
+    .await;
+    let closed = lately(&reused_closed, "link_closed");
+    assert_eq!(closed[0]["over"], json!("direct_wifi"));
+    assert_eq!(closed[0]["transport"], json!("wifi_aware"));
+    a.stop().await;
+    b.stop().await;
+
+    // BLE adapter link omits `transport`.
+    let (mut a, mut b) = (Peer::new("A_ble"), Peer::new("B_ble"));
+    start_adapter_peer(&mut b, &[&a]).await;
+    start_adapter_peer(&mut a, &[&b]).await;
+    let ble_task = pipe(&a, &b, DiscoveryLinkKind::Ble, None, "ble:1").await;
+    a.wait_bound(1).await;
+    b.wait_bound(1).await;
+    let ble_view = watch(&a, "ble adapter omits transport", |v| {
+        row(v, &b)["path"].is_object()
+    })
+    .await;
+    assert_eq!(row(&ble_view, &b)["path"]["over"], json!("bluetooth"));
+    assert!(row(&ble_view, &b)["path"].get("transport").is_none());
+    assert!(
+        lately(&ble_view, "link_opened")[0]
+            .get("transport")
+            .is_none()
+    );
+    ble_task.abort();
+    let _ = ble_task.await;
     a.stop().await;
     b.stop().await;
 }

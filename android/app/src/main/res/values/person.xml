@@ -34,7 +34,9 @@
 
     <string name="person_this_phone">This phone</string>
     <string name="person_link_bluetooth">Bluetooth</string>
-    <string name="person_link_wifi">Wi-Fi</string>
+    <string name="person_link_wifi">Same Wi-Fi</string>
+    <string name="person_link_wifi_aware">Wi-Fi Aware</string>
+    <string name="person_link_wifi_direct">Wi-Fi Direct</string>
     <string name="person_link_direct_wifi">Direct Wi-Fi</string>
     <string name="person_link_other">Another connection</string>
     <string name="person_link_fixed">Fixed route</string>

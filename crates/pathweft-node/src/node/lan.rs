@@ -723,6 +723,7 @@ impl State {
             links.push(DiscoveryLinkEntry {
                 id,
                 kind: DiscoveryLinkKind::Lan,
+                transport: None,
                 target: DiscoveryTarget::Tcp {
                     address,
                     expected_peer: None,

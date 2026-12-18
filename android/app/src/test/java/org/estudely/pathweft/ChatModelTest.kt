@@ -76,7 +76,8 @@ class ChatModelTest {
         members = members, opened = opened, alone = alone, nowMs = now, times = times, earlier = earlier, older = older,
         newer = newer), ChatXmlTexts)
 
-    private fun path(over: String, fewest: Int? = null, most: Int? = null) = ChatPersonReach(ChatPersonReach.Path(over, fewest, most), false, null)
+    private fun path(over: String, fewest: Int? = null, most: Int? = null, transport: String? = null) =
+        ChatPersonReach(ChatPersonReach.Path(over, fewest, most, transport), false, null)
 
     private fun message(
         id: String, author: String = me, at: String = "2026-12-16T12:31:04Z", text: String? = "Bring the big torch, it gets dark early.",
@@ -95,39 +96,54 @@ class ChatModelTest {
         fun header(person: ChatPersonReach?) = personal(person = person).header
         with(header(path("bluetooth", 1, 1))) {
             assertEquals("Anna", title)
-            assertEquals("Direct", text)
+            assertEquals("Direct · Bluetooth", text)
             assertEquals(ChatHeaderLine.Path(0), line)
-            assertEquals("Anna, in reach, direct", description)
+            assertEquals("Anna, in reach, direct, Bluetooth", description)
         }
         with(header(path("bluetooth", 2, 2))) {
-            assertEquals("2 hops", text)
+            assertEquals("2 hops · Bluetooth", text)
             assertEquals(ChatHeaderLine.Path(1), line)
-            assertEquals("Anna, in reach, 2 hops, through another device", description)
+            assertEquals("Anna, in reach, 2 hops, through another device, Bluetooth", description)
         }
         with(header(path("lan", 3, 3))) {
-            assertEquals("3 hops", text)
+            assertEquals("3 hops · Same Wi-Fi", text)
             assertEquals(ChatHeaderLine.Path(2), line)
-            assertEquals("Anna, in reach, 3 hops, through other devices", description)
+            assertEquals("Anna, in reach, 3 hops, through other devices, Same Wi-Fi", description)
         }
         with(header(path("bluetooth", 2, 4))) {
-            assertEquals("Through other devices", text)
+            assertEquals("Through other devices · Bluetooth", text)
             assertEquals(ChatHeaderLine.Path(1), line)
-            assertEquals("Anna, in reach, through other devices", description)
+            assertEquals("Anna, in reach, through other devices, Bluetooth", description)
         }
-        // One link or more: nothing is drawn in between, and nothing more than "in reach" is said.
+        // One link or more: nothing is drawn in between, and only the connection type follows "in reach".
         with(header(path("bluetooth", 1, 3))) {
-            assertEquals("In reach", text)
+            assertEquals("In reach · Bluetooth", text)
             assertEquals(ChatHeaderLine.Path(0), line)
-            assertEquals("Anna, in reach", description)
+            assertEquals("Anna, in reach, Bluetooth", description)
         }
-        assertEquals("In reach", header(path("other")).text)
+        assertEquals("In reach · Another connection", header(path("other")).text)
         with(header(path("fixed"))) {
             assertEquals("Fixed route", text)
             assertEquals(ChatHeaderLine.Path(0), line)
             assertEquals("Anna, in reach, fixed route", description)
         }
         assertEquals("More devices than fit on the line are said in words", ChatHeaderLine.Path(3), header(path("bluetooth", 6, 6)).line)
-        assertEquals("6 hops", header(path("bluetooth", 6, 6)).text)
+        assertEquals("6 hops · Bluetooth", header(path("bluetooth", 6, 6)).text)
+    }
+
+    @Test fun theHeaderNamesEveryConnectionType() {
+        fun header(over: String, fewest: Int? = 1, most: Int? = 1, transport: String? = null) =
+            personal(person = path(over, fewest, most, transport)).header
+        assertEquals("Direct · Same Wi-Fi", header("lan").text)
+        assertEquals("Anna, in reach, direct, Same Wi-Fi", header("lan").description)
+        assertEquals("Direct · Wi-Fi Aware", header("direct_wifi", 1, 1, "wifi_aware").text)
+        assertEquals("Anna, in reach, direct, Wi-Fi Aware", header("direct_wifi", 1, 1, "wifi_aware").description)
+        assertEquals("Direct · Wi-Fi Direct", header("direct_wifi", 1, 1, "wifi_direct").text)
+        assertEquals("Anna, in reach, direct, Wi-Fi Direct", header("direct_wifi", 1, 1, "wifi_direct").description)
+        assertEquals("Direct · Direct Wi-Fi", header("direct_wifi").text)
+        assertEquals("In reach · Wi-Fi Aware", header("direct_wifi", null, null, "wifi_aware").text)
+        assertEquals("Anna, in reach, Wi-Fi Aware", header("direct_wifi", null, null, "wifi_aware").description)
+        assertEquals("Direct · Another connection", header("other").text)
     }
 
     @Test fun withoutAPathTheTopSaysWhatIsKnown() {
@@ -214,6 +230,12 @@ class ChatModelTest {
             ChatPersonReach.parse(JSONObject("""{"people":[{"id":"$anna","path":{"over":"bluetooth","hops":[2]}}]}"""), anna))
         assertEquals(ChatPersonReach.Path("fixed", null, null),
             ChatPersonReach.parse(JSONObject("""{"people":[{"id":"$anna","path":{"over":"fixed"}}]}"""), anna)!!.path)
+        assertEquals(ChatPersonReach.Path("direct_wifi", 1, 1, "wifi_aware"),
+            ChatPersonReach.parse(JSONObject("""{"people":[{"id":"$anna","path":{"over":"direct_wifi","hops":[1,1],"transport":"wifi_aware"}}]}"""), anna)!!.path)
+        assertEquals(ChatPersonReach.Path("direct_wifi", 1, 1, "wifi_direct"),
+            ChatPersonReach.parse(JSONObject("""{"people":[{"id":"$anna","path":{"over":"direct_wifi","hops":[1,1],"transport":"wifi_direct"}}]}"""), anna)!!.path)
+        assertEquals(ChatPersonReach.Path("direct_wifi", 1, 1, null),
+            ChatPersonReach.parse(JSONObject("""{"people":[{"id":"$anna","path":{"over":"direct_wifi","hops":[1,1],"transport":null}}]}"""), anna)!!.path)
     }
 
     @Test fun groupReachWithAndWithoutTheNumbers() {

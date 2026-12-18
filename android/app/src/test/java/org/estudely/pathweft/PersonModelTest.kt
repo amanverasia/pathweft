@@ -53,8 +53,8 @@ class PersonModelTest {
     private val key = "ab".repeat(64)
     private val annaKnown = PersonInput.Known(key, "Anna", blocked = false)
 
-    private fun path(over: String = "bluetooth", hops: Pair<Int?, Int?>? = 2 to 2, since: Long? = ms("2026-12-16T12:29:00Z")) =
-        PersonReply.Path(over, hops?.first, hops?.second, since)
+    private fun path(over: String = "bluetooth", hops: Pair<Int?, Int?>? = 2 to 2, since: Long? = ms("2026-12-16T12:29:00Z"), transport: String? = null) =
+        PersonReply.Path(over, hops?.first, hops?.second, since, transport)
 
     private fun row(path: PersonReply.Path? = null, looking: Boolean = false, reached: Long? = ms("2026-12-16T12:31:00Z"), waiting: Int = 0) =
         PersonReply.Row(path, looking, reached, waiting)
@@ -113,6 +113,12 @@ class PersonModelTest {
         val parsed = PersonReply.parse(answer, anna)
         assertNull(parsed.nowMs)
         assertEquals(PersonReply.Row(PersonReply.Path("bluetooth", null, 3, null), false, null, 0), parsed.row)
+        val aware = PersonReply.parse(json(JSONObject().put("id", anna)
+            .put("path", JSONObject().put("over", "direct_wifi").put("hops", JSONArray().put(1).put(1)).put("transport", "wifi_aware"))), anna)
+        assertEquals(PersonReply.Path("direct_wifi", 1, 1, null, "wifi_aware"), aware.row?.path)
+        val directNull = PersonReply.parse(json(JSONObject().put("id", anna)
+            .put("path", JSONObject().put("over", "direct_wifi").put("hops", JSONArray().put(1).put(1)).put("transport", JSONObject.NULL))), anna)
+        assertEquals(PersonReply.Path("direct_wifi", 1, 1, null, null), directNull.row?.path)
     }
 
     @Test fun aNodeWithoutTheFieldContactIsRecognised() {
@@ -240,7 +246,11 @@ class PersonModelTest {
 
     @Test fun aDirectPathHasNothingInBetween() {
         val legs = screen(input(reply(row(path("lan", 1 to 1))))).legs()
-        assertEquals(listOf(PersonLeg(PersonLeg.Kind.PHONE, "This phone", PersonLeg.Link.WIFI, "Wi-Fi"), PersonLeg(PersonLeg.Kind.PERSON, "Anna")), legs)
+        assertEquals(listOf(PersonLeg(PersonLeg.Kind.PHONE, "This phone", PersonLeg.Link.WIFI, "Same Wi-Fi"), PersonLeg(PersonLeg.Kind.PERSON, "Anna")), legs)
+        val awareLegs = screen(input(reply(row(path("direct_wifi", 1 to 1, transport = "wifi_aware"))))).legs()
+        assertEquals(listOf(PersonLeg(PersonLeg.Kind.PHONE, "This phone", PersonLeg.Link.WIFI, "Wi-Fi Aware"), PersonLeg(PersonLeg.Kind.PERSON, "Anna")), awareLegs)
+        val directLegs = screen(input(reply(row(path("direct_wifi", 1 to 1, transport = "wifi_direct"))))).legs()
+        assertEquals(listOf(PersonLeg(PersonLeg.Kind.PHONE, "This phone", PersonLeg.Link.WIFI, "Wi-Fi Direct"), PersonLeg(PersonLeg.Kind.PERSON, "Anna")), directLegs)
         val directWifiLegs = screen(input(reply(row(path("direct_wifi", 1 to 1))))).legs()
         assertEquals(listOf(PersonLeg(PersonLeg.Kind.PHONE, "This phone", PersonLeg.Link.WIFI, "Direct Wi-Fi"), PersonLeg(PersonLeg.Kind.PERSON, "Anna")), directWifiLegs)
         assertEquals(PersonLeg(PersonLeg.Kind.PHONE, "This phone", PersonLeg.Link.OTHER, "Another connection"),

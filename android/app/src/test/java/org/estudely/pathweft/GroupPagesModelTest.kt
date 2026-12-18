@@ -91,9 +91,9 @@ class GroupPagesModelTest {
         assertTrue(you.self)
         assertNull("no dot for this phone", you.dot)
         assertEquals("Admin · This phone", you.text)
-        assertEquals("Admin · In reach", lines[1].text)
+        assertEquals("Admin · In reach · Bluetooth", lines[1].text)
         assertEquals(true, lines[1].dot)
-        assertEquals(ChatsModel.sentences(bobName, "Admin", "In reach"), lines[1].description)
+        assertEquals(ChatsModel.sentences(bobName, "Admin", "In reach", "Bluetooth"), lines[1].description)
         // Blocked: said as it is; the answer had no row for Carol, so no dot.
         assertEquals("Blocked by you. They still get your group messages. · Key change: pending: needs your decision", lines[2].text)
         assertNull(lines[2].dot)
@@ -144,8 +144,42 @@ class GroupPagesModelTest {
         assertNull("no dot beside words that are not about reach", lines.getValue(bob).dot)
         assertEquals("Waiting for your decision on their new key", lines.getValue(carol).text)
         assertNull(lines.getValue(carol).dot)
-        assertEquals("In reach", lines.getValue(dave).text)
+        assertEquals("In reach · Bluetooth", lines.getValue(dave).text)
         assertEquals(true, lines.getValue(dave).dot)
+    }
+
+    @Test fun reachedMembersNameEveryConnectionType() {
+        val e = "e".repeat(64)
+        val f = "f".repeat(64)
+        val g = "0".repeat(64)
+        val h = "2".repeat(64)
+        val shown = detailOf(
+            member(me, "self"),
+            member(bob, "routed"),
+            member(carol, "routed"),
+            member(dave, "routed"),
+            member(e, "routed"),
+            member(f, "routed"),
+            member(g, "routed"),
+            member(h, "routed"),
+        )
+        val reach = GroupReach(7, 7, listOf(
+            GroupReach.Member(bob, true, true, "lan"),
+            GroupReach.Member(carol, true, true, "direct_wifi", "wifi_aware"),
+            GroupReach.Member(dave, true, true, "direct_wifi", "wifi_direct"),
+            GroupReach.Member(e, true, true, "direct_wifi"),
+            GroupReach.Member(f, false, true, "fixed"),
+            GroupReach.Member(g, true, true, "other"),
+            GroupReach.Member(h, true, true, null),
+        ))
+        val lines = GroupPagesModel.members(shown, me, reach, setOf(bob, carol, dave, e, g, h), emptyMap(), texts).associateBy { it.id }
+        assertEquals("In reach · Same Wi-Fi", lines.getValue(bob).text)
+        assertEquals("In reach · Wi-Fi Aware", lines.getValue(carol).text)
+        assertEquals("In reach · Wi-Fi Direct", lines.getValue(dave).text)
+        assertEquals("In reach · Direct Wi-Fi", lines.getValue(e).text)
+        assertEquals("In reach · Fixed route · Not a contact, introduced by you", lines.getValue(f).text)
+        assertEquals("In reach · Another connection", lines.getValue(g).text)
+        assertEquals("In reach", lines.getValue(h).text)
     }
 
     /** Item 2: after leaving, the node reports `inactive` for everybody, and no reach answer can give a dot. */

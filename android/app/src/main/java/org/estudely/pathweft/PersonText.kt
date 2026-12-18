@@ -32,6 +32,8 @@ internal val PERSON_STRINGS: Map<PersonMsg, Int> = mapOf(
     PersonMsg.THIS_PHONE to R.string.person_this_phone,
     PersonMsg.LINK_BLUETOOTH to R.string.person_link_bluetooth,
     PersonMsg.LINK_WIFI to R.string.person_link_wifi,
+    PersonMsg.LINK_WIFI_AWARE to R.string.person_link_wifi_aware,
+    PersonMsg.LINK_WIFI_DIRECT to R.string.person_link_wifi_direct,
     PersonMsg.LINK_DIRECT_WIFI to R.string.person_link_direct_wifi,
     PersonMsg.LINK_OTHER to R.string.person_link_other,
     PersonMsg.LINK_FIXED to R.string.person_link_fixed,

@@ -151,6 +151,14 @@ pub enum AdapterRole {
     Responder,
 }
 
+/// Specific Android/desktop transport feeding a `direct_wifi` raw-pipe adapter link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdapterTransport {
+    WifiAware,
+    WifiDirect,
+}
+
 /// Single JSON control header written once by a local raw-pipe adapter upon
 /// connecting to `adapter_socket`, before raw stream bytes flow.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -162,6 +170,8 @@ pub struct AdapterAttach {
     pub slot: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_peer: Option<PublicKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<AdapterTransport>,
 }
 
 /// The other thing that an adapter may say first (E-40): its link on slot `ended` is over. Is its
@@ -234,6 +244,11 @@ impl AdapterHello {
             ),
             "unsupported adapter link kind {:?}",
             attach.kind
+        );
+        ensure!(
+            attach.transport.is_none() || attach.kind == DiscoveryLinkKind::DirectWifi,
+            "adapter transport {:?} is only valid for direct_wifi links",
+            attach.transport
         );
         ensure!(
             (1..=64).contains(&attach.slot.len())

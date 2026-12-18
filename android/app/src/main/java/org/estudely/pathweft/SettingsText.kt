@@ -33,6 +33,8 @@ internal val SETTINGS_STRINGS: Map<SettingsMsg, Int> = mapOf(
     SettingsMsg.LOG_LINK_CLOSED to R.string.settings_log_link_closed,
     SettingsMsg.LOG_OVER_BLUETOOTH to R.string.settings_log_over_bluetooth,
     SettingsMsg.LOG_OVER_LAN to R.string.settings_log_over_lan,
+    SettingsMsg.LOG_OVER_WIFI_AWARE to R.string.settings_log_over_wifi_aware,
+    SettingsMsg.LOG_OVER_WIFI_DIRECT to R.string.settings_log_over_wifi_direct,
     SettingsMsg.LOG_OVER_DIRECT_WIFI to R.string.settings_log_over_direct_wifi,
     SettingsMsg.LOG_OVER_OTHER to R.string.settings_log_over_other,
     SettingsMsg.REPORT to R.string.report_button,

@@ -73,17 +73,21 @@ internal object GroupPagesModel {
         val self = member.id == owner || member.exchange == "self"
         val name = if (self) texts.text(ChatsMsg.MEMBER_YOU) else memberName(member, pinned, pinnedNames)
         val aboutReach = !self && member.exchange in REACH_STATES
-        val reached = if (aboutReach) reach?.member(member.id)?.inReach else null
+        val memberReach = if (aboutReach) reach?.member(member.id) else null
+        val reached = memberReach?.inReach
         val isBlocked = !self && (member.exchange == "blocked" || member.id in blocked)
         val parts = mutableListOf<String>()
         if (member.role == "admin") parts += texts.text(ChatsMsg.MEMBER_ADMIN)
-        parts += when {
-            self -> texts.text(ChatsMsg.MEMBER_THIS_PHONE)
-            isBlocked && member.id !in pinned && actionsTexts != null -> actionsTexts.text(GroupActionsMsg.MEMBER_BLOCKED)
-            isBlocked -> texts.text(ChatsMsg.MEMBER_BLOCKED)
-            reached == true -> texts.text(ChatsMsg.MEMBER_IN_REACH)
-            reached == false -> texts.text(ChatsMsg.MEMBER_NO_PATH)
-            else -> GroupsUse.exchangeText(member.exchange)
+        when {
+            self -> parts += texts.text(ChatsMsg.MEMBER_THIS_PHONE)
+            isBlocked && member.id !in pinned && actionsTexts != null -> parts += actionsTexts.text(GroupActionsMsg.MEMBER_BLOCKED)
+            isBlocked -> parts += texts.text(ChatsMsg.MEMBER_BLOCKED)
+            reached == true -> {
+                parts += texts.text(ChatsMsg.MEMBER_IN_REACH)
+                memberReach.over?.let { parts += linkLabel(it, memberReach.transport, texts) }
+            }
+            reached == false -> parts += texts.text(ChatsMsg.MEMBER_NO_PATH)
+            else -> parts += GroupsUse.exchangeText(member.exchange)
         }
         if (!self && member.id !in pinned) {
             val by = member.introducedBy?.takeIf { it != owner }?.let { GroupsUse.who(it, detail.members, pinnedNames) }
@@ -101,6 +105,16 @@ internal object GroupPagesModel {
 
     /** The exchange states that are about reaching a member, which the words of `group_reach` replace. */
     private val REACH_STATES = setOf(null, "routed", "no_route")
+
+    private fun linkLabel(over: String, transport: String?, texts: ChatsTexts): String = when (connectionLink(over, transport)) {
+        ConnectionLink.BLUETOOTH -> texts.text(ChatsMsg.LINK_BLUETOOTH)
+        ConnectionLink.SAME_WIFI -> texts.text(ChatsMsg.LINK_SAME_WIFI)
+        ConnectionLink.WIFI_AWARE -> texts.text(ChatsMsg.LINK_WIFI_AWARE)
+        ConnectionLink.WIFI_DIRECT -> texts.text(ChatsMsg.LINK_WIFI_DIRECT)
+        ConnectionLink.DIRECT_WIFI -> texts.text(ChatsMsg.LINK_DIRECT_WIFI)
+        ConnectionLink.FIXED -> texts.text(ChatsMsg.LINK_FIXED)
+        ConnectionLink.OTHER -> texts.text(ChatsMsg.LINK_OTHER)
+    }
 
     /**
      * A member's name on the group's page: the name the person gave a contact, otherwise the label the member was added

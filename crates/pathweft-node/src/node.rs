@@ -8,9 +8,9 @@ use crate::mailbox::{
 };
 use crate::outbox::{self, DeliveryState, Failure, Outbox};
 use crate::protected::{
-    AdapterEnded, AdapterHello, AdapterNeighbour, AdapterRole, BLE_HANDSHAKE_TIMEOUT,
-    DuplexOutcome, LINK_SEND_QUEUE, LinkClass, LinkContext, LinkPool, OutboundHandle, PoolKey,
-    ProtectedStream, TCP_HANDSHAKE_TIMEOUT, run_duplex_link,
+    AdapterEnded, AdapterHello, AdapterNeighbour, AdapterRole, AdapterTransport,
+    BLE_HANDSHAKE_TIMEOUT, DuplexOutcome, LINK_SEND_QUEUE, LinkClass, LinkContext, LinkPool,
+    OutboundHandle, PoolKey, ProtectedStream, TCP_HANDSHAKE_TIMEOUT, run_duplex_link,
 };
 use crate::sessions::{
     ContactGuard, FirstFlight, Label, MAX_SESSIONS, PEER_SILENT_AFTER, PendingCreated,
@@ -611,6 +611,7 @@ struct Sending {
 struct DiscoveryLinkEntry {
     id: LinkId,
     kind: DiscoveryLinkKind,
+    transport: Option<AdapterTransport>,
     target: DiscoveryTarget,
     /// Listed because its neighbour was heard on the local network (E-18), so it goes when the
     /// neighbour or the network goes. A `link_up` for the same address takes it over.
@@ -681,6 +682,7 @@ impl DiscoveryRuntime {
                     .map(|(i, link)| DiscoveryLinkEntry {
                         id: LinkId(i as u32),
                         kind: link.kind,
+                        transport: None,
                         target: DiscoveryTarget::Tcp {
                             address: link.address,
                             expected_peer: link.expected_peer,
@@ -710,6 +712,15 @@ impl DiscoveryRuntime {
             .iter()
             .find(|entry| entry.id == link)
             .cloned()
+    }
+
+    fn link_transport(&self, link: LinkId) -> Option<AdapterTransport> {
+        self.links
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|entry| entry.id == link)
+            .and_then(|entry| entry.transport)
     }
 
     fn target(&self, link: LinkId) -> Option<(DiscoveryTarget, String)> {
@@ -2101,6 +2112,7 @@ impl State {
                 matches!(&entry.target, DiscoveryTarget::Tcp { address: existing, .. } if *existing == address)
             }) {
                 entry.kind = kind;
+                entry.transport = None;
                 entry.lan_dial = None;
                 if let DiscoveryTarget::Tcp { expected_peer: pinned, .. } = &mut entry.target {
                     *pinned = expected_peer;
@@ -2115,6 +2127,7 @@ impl State {
                 links.push(DiscoveryLinkEntry {
                     id,
                     kind,
+                    transport: None,
                     target: DiscoveryTarget::Tcp {
                         address,
                         expected_peer,
@@ -2161,6 +2174,7 @@ impl State {
         &self,
         slot: &str,
         kind: DiscoveryLinkKind,
+        transport: Option<AdapterTransport>,
         link_id: u64,
     ) -> Option<(LinkId, bool)> {
         let rt = self.discovery.as_ref()?;
@@ -2172,6 +2186,7 @@ impl State {
             })
         {
             existing.kind = kind;
+            existing.transport = transport;
             existing.lan_dial = None;
             Some((existing.id, false))
         } else if links.len() < MAX_DISCOVERY_LINKS {
@@ -2180,6 +2195,7 @@ impl State {
             links.push(DiscoveryLinkEntry {
                 id,
                 kind,
+                transport,
                 target: DiscoveryTarget::Adapter {
                     slot: slot.to_owned(),
                     link_id,
@@ -2563,10 +2579,12 @@ impl State {
         let now = rt.now();
         let (bound, before) = (engine.bound_links(now), engine.routes(now));
         let link_changed = match &input {
-            Input::LinkUp { link, kind, .. } if engine.link_kind(*link).is_none() => {
-                Some((*kind, true))
+            Input::LinkUp { link, kind, .. } => {
+                Some((*link, *kind, true, engine.link_kind(*link).is_none()))
             }
-            Input::LinkDown { link } => engine.link_kind(*link).map(|kind| (kind, false)),
+            Input::LinkDown { link } => engine
+                .link_kind(*link)
+                .map(|kind| (*link, kind, false, true)),
             _ => None,
         };
         let mut outputs = engine.handle(now, input);
@@ -2618,8 +2636,9 @@ impl State {
             rt.changed.notify_waiters();
         }
         self.contacts_reached(&found.keys().copied().collect::<Vec<_>>());
-        if let Some((kind, opened)) = link_changed {
-            self.view.link_changed(kind, opened);
+        if let Some((link, kind, opened, log)) = link_changed {
+            let transport = opened.then(|| rt.link_transport(link)).flatten();
+            self.view.link_changed(link, kind, transport, opened, log);
         }
         self.paths_changed(&before, &after, &found);
         stepped
@@ -10470,7 +10489,8 @@ async fn handle_adapter_conn(
         return;
     }
 
-    let disc_entry = state.register_adapter_discovery_link(&attach.slot, attach.kind, id);
+    let disc_entry =
+        state.register_adapter_discovery_link(&attach.slot, attach.kind, attach.transport, id);
     if let Some((link, _)) = disc_entry {
         context.set_discovery_link(link);
         let kind = LinkKind::from(attach.kind);
@@ -10494,15 +10514,16 @@ async fn handle_adapter_conn(
             state_up.discover_queue(&mut queue, &mut summary).await;
         });
     }
-    state.emit(
-        "adapter_link_up",
-        json!({
-            "slot": attach.slot,
-            "kind": attach.kind,
-            "role": attach.role,
-            "peer_identity": peer_identity,
-        }),
-    );
+    let mut link_event = json!({
+        "slot": attach.slot,
+        "kind": attach.kind,
+        "role": attach.role,
+        "peer_identity": peer_identity,
+    });
+    if let Some(transport) = attach.transport {
+        link_event["transport"] = json!(transport);
+    }
+    state.emit("adapter_link_up", link_event);
     let state_reader = state.clone();
     let greeting_handle = handle.clone();
     let link = run_duplex_link(

@@ -1252,6 +1252,7 @@ internal class WifiAwareTransport(
                         event = {},
                         closed = { alsoOn -> onBridgeClosed(gen, pending.slot, alsoOn) },
                         kind = "direct_wifi",
+                        transport = "wifi_aware",
                     )
                 }.getOrNull()
                 if (created == null || !budget.promote("aware:in:${pending.attemptHex}", slotToken, DirectWifiBudget.Kind.AWARE)) {
@@ -1305,6 +1306,7 @@ internal class WifiAwareTransport(
                         event = {},
                         closed = { alsoOn -> onBridgeClosed(gen, slot, alsoOn) },
                         kind = "direct_wifi",
+                        transport = "wifi_aware",
                     )
                 }.getOrNull()
                 if (created == null || !budget.promote("aware:out:${pending.attemptHex}", slotToken, DirectWifiBudget.Kind.AWARE)) {

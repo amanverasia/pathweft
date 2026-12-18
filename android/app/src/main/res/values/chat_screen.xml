@@ -9,6 +9,7 @@
     <string name="chat_screen_header_through_others">Through other devices</string>
     <string name="chat_screen_header_in_reach">In reach</string>
     <string name="chat_screen_header_fixed">Fixed route</string>
+    <string name="chat_screen_header_with_link">%1$s · %2$s</string>
     <string name="chat_screen_header_looking">Looking…</string>
     <string name="chat_screen_header_no_path">No path right now</string>
     <string name="chat_screen_header_last_reached">No path, last reached %1$s</string>
@@ -18,7 +19,6 @@
     <string name="chat_screen_yesterday">yesterday</string>
 
     <!-- What TalkBack says for the top. -->
-    <string name="chat_screen_desc_in_reach">%1$s, in reach</string>
     <string name="chat_screen_desc_in_reach_path">%1$s, in reach, %2$s</string>
     <string name="chat_screen_desc_away">%1$s, no path right now</string>
     <string name="chat_screen_desc_away_looking">%1$s, no path right now, looking</string>
@@ -31,6 +31,13 @@
     <string name="chat_screen_path_other_devices" tools:ignore="PluralsCandidate">%1$d hops, through other devices</string>
     <string name="chat_screen_path_through_others">through other devices</string>
     <string name="chat_screen_path_fixed">fixed route</string>
+    <string name="chat_screen_path_with_link">%1$s, %2$s</string>
+    <string name="chat_screen_link_bluetooth">Bluetooth</string>
+    <string name="chat_screen_link_same_wifi">Same Wi-Fi</string>
+    <string name="chat_screen_link_wifi_aware">Wi-Fi Aware</string>
+    <string name="chat_screen_link_wifi_direct">Wi-Fi Direct</string>
+    <string name="chat_screen_link_direct_wifi">Direct Wi-Fi</string>
+    <string name="chat_screen_link_other">Another connection</string>
 
     <!-- Below an own message. -->
     <string name="chat_screen_status_waiting">waiting</string>

@@ -17,7 +17,7 @@ import java.time.format.TextStyle
  * reach now by the same rule as the Network screen. [total] counts the other members, not this phone.
  */
 internal data class GroupReach(val total: Int, val inReach: Int, val members: List<Member>) {
-    data class Member(val id: String, val contact: Boolean, val inReach: Boolean, val over: String?)
+    data class Member(val id: String, val contact: Boolean, val inReach: Boolean, val over: String?, val transport: String? = null)
 
     fun member(id: String): Member? = members.firstOrNull { it.id == id }
 
@@ -30,7 +30,7 @@ internal data class GroupReach(val total: Int, val inReach: Int, val members: Li
                 val id = row?.optString("id").orEmpty()
                 if (row == null || id.isEmpty()) null
                 else Member(id, row.optBoolean("contact"), row.optBoolean("in_reach"),
-                    row.optString("over").takeIf { it.isNotEmpty() && it != "null" })
+                    row.optNonEmptyString("over"), row.optNonEmptyString("transport"))
             }
             val total = if (result.has("total")) result.optInt("total") else members.size
             val inReach = if (result.has("in_reach")) result.optInt("in_reach") else members.count { it.inReach }
@@ -146,7 +146,9 @@ internal enum class ChatsMsg {
     // The group pages (GroupPagesModel).
     GROUP_CALLED, INVITATION_FROM, INVITATION_TO, GROUP_NO_NAME, GROUP_MEMBER, GROUP_NOT_MEMBER, GROUP_ONLY_YOU, GROUP_NOBODY_IN_REACH,
     MEMBER_YOU, MEMBER_ADMIN, MEMBER_THIS_PHONE, MEMBER_BLOCKED, MEMBER_IN_REACH, MEMBER_NO_PATH, MEMBER_INTRODUCED,
-    MEMBER_NOT_CONTACT, MEMBER_INTRODUCED_BY_YOU, MEMBER_KEY, APP_UNKNOWN, APP_CHAT, APP_NAMED,
+    MEMBER_NOT_CONTACT, MEMBER_INTRODUCED_BY_YOU, MEMBER_KEY,
+    LINK_BLUETOOTH, LINK_SAME_WIFI, LINK_WIFI_AWARE, LINK_WIFI_DIRECT, LINK_DIRECT_WIFI, LINK_FIXED, LINK_OTHER,
+    APP_UNKNOWN, APP_CHAT, APP_NAMED,
 }
 
 internal enum class ChatsPlural { NEED_INVITATIONS, MEMBERS_IN_REACH, UNREAD, KEY_CHANGES }

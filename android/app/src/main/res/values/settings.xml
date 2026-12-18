@@ -39,7 +39,9 @@
     <string name="settings_log_link_opened">Link opened over %1$s</string>
     <string name="settings_log_link_closed">Link closed over %1$s</string>
     <string name="settings_log_over_bluetooth">Bluetooth</string>
-    <string name="settings_log_over_lan">the local network</string>
+    <string name="settings_log_over_lan">Same Wi-Fi</string>
+    <string name="settings_log_over_wifi_aware">Wi-Fi Aware</string>
+    <string name="settings_log_over_wifi_direct">Wi-Fi Direct</string>
     <string name="settings_log_over_direct_wifi">Direct Wi-Fi</string>
     <string name="settings_log_over_other">another connection</string>
     <string name="settings_log_title">Log of the network</string>

@@ -146,7 +146,7 @@ async fn frames_queue_in_the_order_of_the_decisions() {
         .unwrap();
     let kind = DiscoveryLinkKind::Ble;
     let (link, _) = state
-        .register_adapter_discovery_link(slot, kind, handle.id())
+        .register_adapter_discovery_link(slot, kind, None, handle.id())
         .unwrap();
     let kind = LinkKind::Ble;
     let handshake = None;

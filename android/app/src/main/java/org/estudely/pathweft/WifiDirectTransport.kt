@@ -1349,6 +1349,7 @@ internal class WifiDirectTransport(
                     post { onBridgeClosed(gen, slot, closing, alsoOn) }
                 },
                 kind = "direct_wifi",
+                transport = "wifi_direct",
             )
             made.set(bridge)
             bridges[slot] = bridge

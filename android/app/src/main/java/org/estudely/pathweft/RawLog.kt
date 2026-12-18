@@ -26,11 +26,13 @@ internal object RawLog {
             val time = if (at.toLocalDate() == today) clock.format(at) else day.format(at) + ", " + clock.format(at)
             val who = row.optString("contact").takeIf { it.isNotEmpty() }?.let(::name)
             val hops = if (row.has("hops") && !row.isNull("hops")) row.optInt("hops") else null
-            val over = when (row.optString("over")) {
-                "bluetooth" -> texts.text(SettingsMsg.LOG_OVER_BLUETOOTH)
-                "lan" -> texts.text(SettingsMsg.LOG_OVER_LAN)
-                "direct_wifi" -> texts.text(SettingsMsg.LOG_OVER_DIRECT_WIFI)
-                else -> texts.text(SettingsMsg.LOG_OVER_OTHER)
+            val over = when (connectionLink(row.optNonEmptyString("over"), row.optNonEmptyString("transport"))) {
+                ConnectionLink.BLUETOOTH -> texts.text(SettingsMsg.LOG_OVER_BLUETOOTH)
+                ConnectionLink.SAME_WIFI -> texts.text(SettingsMsg.LOG_OVER_LAN)
+                ConnectionLink.WIFI_AWARE -> texts.text(SettingsMsg.LOG_OVER_WIFI_AWARE)
+                ConnectionLink.WIFI_DIRECT -> texts.text(SettingsMsg.LOG_OVER_WIFI_DIRECT)
+                ConnectionLink.DIRECT_WIFI -> texts.text(SettingsMsg.LOG_OVER_DIRECT_WIFI)
+                ConnectionLink.FIXED, ConnectionLink.OTHER -> texts.text(SettingsMsg.LOG_OVER_OTHER)
             }
             val text = when {
                 what == "confirmed" && who != null -> network.text(Msg.LATELY_CONFIRMED, who)

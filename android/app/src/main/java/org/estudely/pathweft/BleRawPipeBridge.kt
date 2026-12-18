@@ -66,6 +66,7 @@ internal class BleRawPipeBridge(
     private val localTimeoutMs: Long = LOCAL_TIMEOUT_MS,
     private val radioWriteTimeoutMs: Long = RADIO_WRITE_TIMEOUT_MS,
     private val kind: String = "ble",
+    private val transport: String? = null,
 ) : Closeable {
     companion object {
         const val ADAPTER_PROTOCOL_VERSION = 1
@@ -96,12 +97,21 @@ internal class BleRawPipeBridge(
             slot: String,
             expectedPeer: String? = null,
             kind: String = "ble",
+            transport: String? = null,
         ): ByteArray {
             require(role == "initiator" || role == "responder") {
                 "adapter role must be initiator or responder"
             }
             require(kind == "ble" || kind == "direct_wifi") {
                 "adapter link kind must be ble or direct_wifi"
+            }
+            if (transport != null) {
+                require(kind == "direct_wifi") {
+                    "adapter transport is only valid for direct_wifi links"
+                }
+                require(transport == "wifi_aware" || transport == "wifi_direct") {
+                    "adapter transport must be wifi_aware or wifi_direct"
+                }
             }
             validateSlot(slot)
             if (expectedPeer != null) validateExpectedPeer(expectedPeer)
@@ -112,6 +122,9 @@ internal class BleRawPipeBridge(
                 .put("slot", slot)
             if (expectedPeer != null) {
                 json.put("expected_peer", expectedPeer)
+            }
+            if (transport != null) {
+                json.put("transport", transport)
             }
             return encode(json)
         }
@@ -134,7 +147,7 @@ internal class BleRawPipeBridge(
         }
     }
 
-    private val attachPacket = encodeAttachHeader(role, slot, expectedPeer, kind)
+    private val attachPacket = encodeAttachHeader(role, slot, expectedPeer, kind, transport)
     private val stopping = AtomicBoolean(false)
     private val localRef = AtomicReference<RawPipeStream?>(null)
     @Volatile private var alsoOn: String? = null

@@ -14,6 +14,24 @@ import java.util.Locale
  * owner gave and the time. No Android types: the screen only draws the result, and JVM tests check every state.
  */
 
+/** Connection link labels shared across Network, Chat, Person, Group details, and Raw Log. */
+internal enum class ConnectionLink { BLUETOOTH, SAME_WIFI, WIFI_AWARE, WIFI_DIRECT, DIRECT_WIFI, FIXED, OTHER }
+
+internal fun connectionLink(over: String?, transport: String?): ConnectionLink = when (over) {
+    "bluetooth" -> ConnectionLink.BLUETOOTH
+    "lan" -> ConnectionLink.SAME_WIFI
+    "direct_wifi" -> when (transport) {
+        "wifi_aware" -> ConnectionLink.WIFI_AWARE
+        "wifi_direct" -> ConnectionLink.WIFI_DIRECT
+        else -> ConnectionLink.DIRECT_WIFI
+    }
+    "fixed" -> ConnectionLink.FIXED
+    else -> ConnectionLink.OTHER
+}
+
+internal fun JSONObject.optNonEmptyString(name: String): String? =
+    if (has(name) && !isNull(name)) optString(name).takeIf { it.isNotEmpty() } else null
+
 /** The node's answer to `{"command":"network"}`. Everything but `id`, `at_ms` and `what` can be missing. */
 internal data class NetworkReply(
     val sinceMs: Long?,
@@ -25,7 +43,7 @@ internal data class NetworkReply(
     val lately: List<Event>,
 ) {
     /** [over] is "bluetooth", "lan", "direct_wifi", "other" or "fixed"; a fixed route has no hops. */
-    data class Path(val over: String, val fewest: Int?, val most: Int?)
+    data class Path(val over: String, val fewest: Int?, val most: Int?, val transport: String? = null)
     data class Person(val id: String, val path: Path?, val looking: Boolean, val reachedMs: Long?, val waiting: Int)
     data class Event(val atMs: Long, val what: String, val contact: String?, val hops: Int?, val count: Long?)
 
@@ -44,8 +62,9 @@ internal data class NetworkReply(
                     if (row == null || id.isEmpty()) return@mapNotNull null
                     val path = row.optJSONObject("path")?.let { found ->
                         val hops = found.optJSONArray("hops")
+                        val transport = found.optNonEmptyString("transport")
                         Path(found.optString("over", "other"), if (hops != null && hops.length() > 0) hops.optInt(0) else null,
-                            if (hops != null && hops.length() > 1) hops.optInt(1) else null)
+                            if (hops != null && hops.length() > 1) hops.optInt(1) else null, transport)
                     }
                     Person(id, path, row.optBoolean("looking"), long(row, "reached_ms"), row.optInt("waiting"))
                 },
@@ -262,6 +281,7 @@ internal enum class Msg {
     BLUETOOTH_TOO_OLD, BLUETOOTH_MISSING, CONNECTION_OFF, WIFI, WIFI_CONNECTED, WIFI_NOT_CONNECTED, WIFI_LOOKING,
     WIFI_ROUTER_BLOCKED, WIFI_DIRECT_LOOKING_AWARE, WIFI_DIRECT_LOOKING_P2P, WIFI_DIRECT_LOOKING_BOTH,
     WIFI_DIRECT_NEEDS_PERMISSION, WIFI_DIRECT_TOO_OLD, WIFI_DIRECT_UNAVAILABLE, FIXED_ROUTE,
+    LINK_BLUETOOTH, LINK_SAME_WIFI, LINK_WIFI_AWARE, LINK_WIFI_DIRECT, LINK_DIRECT_WIFI, LINK_OTHER, PATH_WITH_LINK,
     OTHER_TITLE, OTHER_TEXT,
     PATH_DIRECT, PATH_HOPS_ONE_DEVICE, PATH_HOPS_OTHER_DEVICES, PATH_THROUGH_OTHERS, PATH_IN_REACH,
     NO_PATH_TITLE, LAST_REACHED, NOT_REACHED_YET, YESTERDAY, LOOKING, WAITING_GO_OUT, FINDING_OFF, SETTINGS,
@@ -494,16 +514,28 @@ internal object NetworkModel {
         return row(text, state, button)
     }
 
+    private fun linkText(over: String, transport: String?, texts: NetworkTexts): String = when (connectionLink(over, transport)) {
+        ConnectionLink.BLUETOOTH -> texts.text(Msg.LINK_BLUETOOTH)
+        ConnectionLink.SAME_WIFI -> texts.text(Msg.LINK_SAME_WIFI)
+        ConnectionLink.WIFI_AWARE -> texts.text(Msg.LINK_WIFI_AWARE)
+        ConnectionLink.WIFI_DIRECT -> texts.text(Msg.LINK_WIFI_DIRECT)
+        ConnectionLink.DIRECT_WIFI -> texts.text(Msg.LINK_DIRECT_WIFI)
+        ConnectionLink.FIXED -> texts.text(Msg.FIXED_ROUTE)
+        ConnectionLink.OTHER -> texts.text(Msg.LINK_OTHER)
+    }
+
     /** What the hops, fewest and most, allow to say. Nobody proves them, and a relay could lie, so the text stays careful. */
     fun pathText(path: NetworkReply.Path, texts: NetworkTexts): String {
         if (path.over == "fixed") return texts.text(Msg.FIXED_ROUTE)
-        val (fewest, most) = hops(path) ?: return texts.text(Msg.PATH_IN_REACH)
-        return when {
+        val link = linkText(path.over, path.transport, texts)
+        val (fewest, most) = hops(path) ?: return texts.text(Msg.PATH_WITH_LINK, texts.text(Msg.PATH_IN_REACH), link)
+        val base = when {
             fewest == 1 && most == 1 -> texts.text(Msg.PATH_DIRECT)
             fewest == most -> texts.text(if (fewest == 2) Msg.PATH_HOPS_ONE_DEVICE else Msg.PATH_HOPS_OTHER_DEVICES, fewest)
             fewest >= 2 -> texts.text(Msg.PATH_THROUGH_OTHERS)
             else -> texts.text(Msg.PATH_IN_REACH) // The length is not known yet: one device or several are possible.
         }
+        return texts.text(Msg.PATH_WITH_LINK, base, link)
     }
 
     private fun hops(path: NetworkReply.Path): Pair<Int, Int>? {

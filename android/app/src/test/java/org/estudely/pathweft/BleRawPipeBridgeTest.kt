@@ -77,6 +77,24 @@ class BleRawPipeBridgeTest {
         val directWifiJson = JSONObject(String(directWifi, 4, directWifi.size - 4, Charsets.UTF_8))
         assertEquals("direct_wifi", directWifiJson.getString("kind"))
         assertEquals("aware:1", directWifiJson.getString("slot"))
+        assertFalse(directWifiJson.has("transport"))
+
+        val aware = BleRawPipeBridge.encodeAttachHeader("initiator", "aware:1", kind = "direct_wifi", transport = "wifi_aware")
+        val awareJson = JSONObject(String(aware, 4, aware.size - 4, Charsets.UTF_8))
+        assertEquals("direct_wifi", awareJson.getString("kind"))
+        assertEquals("wifi_aware", awareJson.getString("transport"))
+
+        val p2p = BleRawPipeBridge.encodeAttachHeader("responder", "p2p:1", kind = "direct_wifi", transport = "wifi_direct")
+        val p2pJson = JSONObject(String(p2p, 4, p2p.size - 4, Charsets.UTF_8))
+        assertEquals("direct_wifi", p2pJson.getString("kind"))
+        assertEquals("wifi_direct", p2pJson.getString("transport"))
+
+        assertThrows(IllegalArgumentException::class.java) {
+            BleRawPipeBridge.encodeAttachHeader("initiator", "ble-0", kind = "ble", transport = "wifi_aware")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            BleRawPipeBridge.encodeAttachHeader("initiator", "aware:1", kind = "direct_wifi", transport = "lan")
+        }
 
         assertThrows(IllegalArgumentException::class.java) {
             BleRawPipeBridge.encodeAttachHeader("initiator", "aware:1", kind = "lan")

@@ -402,8 +402,16 @@ class ChatsModelTest {
         assertEquals(2, full.inReach)
         assertEquals(listOf(ravi, anna, meera), full.members.map { it.id })
         assertEquals("lan", full.member(anna)!!.over)
+        assertNull(full.member(anna)!!.transport)
         assertNull(full.member(meera)!!.over)
         assertFalse(full.member(meera)!!.contact)
+        val transports = GroupReach.parse(JSONObject("""{"total":3,"in_reach":3,"members":[
+            {"id":"$ravi","contact":true,"in_reach":true,"over":"direct_wifi","transport":"wifi_aware"},
+            {"id":"$anna","contact":true,"in_reach":true,"over":"direct_wifi","transport":"wifi_direct"},
+            {"id":"$meera","contact":true,"in_reach":true,"over":"direct_wifi","transport":null}]}"""))!!
+        assertEquals("wifi_aware", transports.member(ravi)!!.transport)
+        assertEquals("wifi_direct", transports.member(anna)!!.transport)
+        assertNull(transports.member(meera)!!.transport)
         // Counts without members, members without counts.
         assertEquals(GroupReach(12, 3, emptyList()), GroupReach.parse(JSONObject("""{"total":12,"in_reach":3}""")))
         assertEquals(1, GroupReach.parse(JSONObject("""{"members":[{"id":"$ravi","in_reach":true},{"id":"$anna"}]}"""))!!.inReach)

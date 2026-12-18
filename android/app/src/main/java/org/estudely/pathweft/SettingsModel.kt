@@ -86,6 +86,8 @@ internal enum class SettingsMsg(val resource: String) {
     LOG_LINK_CLOSED("settings_log_link_closed"),
     LOG_OVER_BLUETOOTH("settings_log_over_bluetooth"),
     LOG_OVER_LAN("settings_log_over_lan"),
+    LOG_OVER_WIFI_AWARE("settings_log_over_wifi_aware"),
+    LOG_OVER_WIFI_DIRECT("settings_log_over_wifi_direct"),
     LOG_OVER_DIRECT_WIFI("settings_log_over_direct_wifi"),
     LOG_OVER_OTHER("settings_log_over_other"),
     REPORT("report_button"),

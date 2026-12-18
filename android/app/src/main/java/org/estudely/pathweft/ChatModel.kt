@@ -24,7 +24,7 @@ private fun hop(hops: JSONArray?, index: Int): Int? =
 /** The path to the one person of a personal chat: their row in the node's `network` reply. */
 internal data class ChatPersonReach(val path: Path?, val looking: Boolean, val reachedMs: Long?) {
     /** [over] is "bluetooth", "lan", "direct_wifi", "other" or "fixed"; [fewest] and [most] are the hops, an estimate. */
-    data class Path(val over: String, val fewest: Int?, val most: Int?)
+    data class Path(val over: String, val fewest: Int?, val most: Int?, val transport: String? = null)
 
     companion object {
         /**
@@ -38,8 +38,9 @@ internal data class ChatPersonReach(val path: Path?, val looking: Boolean, val r
                 if (row.optString("id") != contact) continue
                 val path = row.optJSONObject("path")?.let { found ->
                     val hops = found.optJSONArray("hops")
-                    val over = if (found.has("over") && !found.isNull("over")) found.optString("over") else ""
-                    Path(over.ifEmpty { "other" }, hop(hops, 0), hop(hops, 1))
+                    val over = found.optNonEmptyString("over") ?: ""
+                    val transport = found.optNonEmptyString("transport")
+                    Path(over.ifEmpty { "other" }, hop(hops, 0), hop(hops, 1), transport)
                 }
                 return ChatPersonReach(path, row.optBoolean("looking"), long(row, "reached_ms"))
             }
@@ -176,10 +177,11 @@ internal data class ChatScreen(val header: ChatHeader, val items: List<ChatItem>
 
 /** Every text of the chat. The Android side reads them from `res/values/chat_screen.xml` (see ChatText.kt). */
 internal enum class ChatMsg {
-    HEADER_DIRECT, HEADER_HOPS, HEADER_THROUGH_OTHERS, HEADER_IN_REACH, HEADER_FIXED, HEADER_LOOKING, HEADER_NO_PATH,
+    HEADER_DIRECT, HEADER_HOPS, HEADER_THROUGH_OTHERS, HEADER_IN_REACH, HEADER_FIXED, HEADER_WITH_LINK, HEADER_LOOKING, HEADER_NO_PATH,
     HEADER_LAST_REACHED, HEADER_OFF, HEADER_MEMBERS, HEADER_ALONE, YESTERDAY,
-    DESC_IN_REACH, DESC_IN_REACH_PATH, DESC_AWAY, DESC_AWAY_LOOKING, DESC_AWAY_REACHED, DESC_OFF, DESC_GROUP, DESC_GROUP_ALONE,
-    PATH_DIRECT, PATH_ONE_DEVICE, PATH_OTHER_DEVICES, PATH_THROUGH_OTHERS, PATH_FIXED,
+    DESC_IN_REACH_PATH, DESC_AWAY, DESC_AWAY_LOOKING, DESC_AWAY_REACHED, DESC_OFF, DESC_GROUP, DESC_GROUP_ALONE,
+    PATH_DIRECT, PATH_ONE_DEVICE, PATH_OTHER_DEVICES, PATH_THROUGH_OTHERS, PATH_FIXED, PATH_WITH_LINK,
+    LINK_BLUETOOTH, LINK_SAME_WIFI, LINK_WIFI_AWARE, LINK_WIFI_DIRECT, LINK_DIRECT_WIFI, LINK_OTHER,
     STATUS_WAITING, STATUS_ON_ITS_WAY, STATUS_DELIVERED, STATUS_DELIVERED_SOME, STATUS_NOT_DELIVERED, STATUS_NOT_CONFIRMED, STATUS_CANCELLED,
     STATUS_SAVED_HERE, TIME_AND_STATUS, DAY_TIME, DAY_TODAY, DAY_YESTERDAY,
     SENT, SENT_BLUETOOTH, SENT_WIFI, SENT_OTHER, SENT_FIXED, SENT_MAILBOX,
@@ -263,9 +265,8 @@ internal object ChatModel {
                 else -> ChatHeader(title, ChatHeaderLine.Away, texts.text(ChatMsg.HEADER_NO_PATH), texts.text(ChatMsg.DESC_AWAY, title))
             }
         }
-        val spoken = pathDescription(path, texts)
         return ChatHeader(title, ChatHeaderLine.Path(rings(path)), pathText(path, texts),
-            if (spoken == null) texts.text(ChatMsg.DESC_IN_REACH, title) else texts.text(ChatMsg.DESC_IN_REACH_PATH, title, spoken))
+            texts.text(ChatMsg.DESC_IN_REACH_PATH, title, pathDescription(path, texts)))
     }
 
     private fun hops(fewest: Int?, most: Int?): Pair<Int, Int>? {
@@ -273,28 +274,42 @@ internal object ChatModel {
         return low to maxOf(most ?: low, low)
     }
 
+    private fun linkText(over: String, transport: String?, texts: ChatTexts): String = when (connectionLink(over, transport)) {
+        ConnectionLink.BLUETOOTH -> texts.text(ChatMsg.LINK_BLUETOOTH)
+        ConnectionLink.SAME_WIFI -> texts.text(ChatMsg.LINK_SAME_WIFI)
+        ConnectionLink.WIFI_AWARE -> texts.text(ChatMsg.LINK_WIFI_AWARE)
+        ConnectionLink.WIFI_DIRECT -> texts.text(ChatMsg.LINK_WIFI_DIRECT)
+        ConnectionLink.DIRECT_WIFI -> texts.text(ChatMsg.LINK_DIRECT_WIFI)
+        ConnectionLink.FIXED -> texts.text(ChatMsg.HEADER_FIXED)
+        ConnectionLink.OTHER -> texts.text(ChatMsg.LINK_OTHER)
+    }
+
     /** What the hops allow to say (as on the Network screen): nobody proves them, and a relay could lie. */
     private fun pathText(path: ChatPersonReach.Path, texts: ChatTexts): String {
         if (path.over == "fixed") return texts.text(ChatMsg.HEADER_FIXED)
-        val (fewest, most) = hops(path.fewest, path.most) ?: return texts.text(ChatMsg.HEADER_IN_REACH)
-        return when {
+        val link = linkText(path.over, path.transport, texts)
+        val (fewest, most) = hops(path.fewest, path.most) ?: return texts.text(ChatMsg.HEADER_WITH_LINK, texts.text(ChatMsg.HEADER_IN_REACH), link)
+        val base = when {
             fewest == 1 && most == 1 -> texts.text(ChatMsg.HEADER_DIRECT)
             fewest == most -> texts.text(ChatMsg.HEADER_HOPS, fewest)
             fewest >= 2 -> texts.text(ChatMsg.HEADER_THROUGH_OTHERS)
             else -> texts.text(ChatMsg.HEADER_IN_REACH)
         }
+        return texts.text(ChatMsg.HEADER_WITH_LINK, base, link)
     }
 
-    /** The same, in full words for TalkBack; null when nothing more than "in reach" can be said. */
-    private fun pathDescription(path: ChatPersonReach.Path, texts: ChatTexts): String? {
+    /** The same, in full words for TalkBack. */
+    private fun pathDescription(path: ChatPersonReach.Path, texts: ChatTexts): String {
         if (path.over == "fixed") return texts.text(ChatMsg.PATH_FIXED)
-        val (fewest, most) = hops(path.fewest, path.most) ?: return null
-        return when {
+        val link = linkText(path.over, path.transport, texts)
+        val (fewest, most) = hops(path.fewest, path.most) ?: return link
+        val base = when {
             fewest == 1 && most == 1 -> texts.text(ChatMsg.PATH_DIRECT)
             fewest == most -> texts.text(if (fewest == 2) ChatMsg.PATH_ONE_DEVICE else ChatMsg.PATH_OTHER_DEVICES, fewest)
             fewest >= 2 -> texts.text(ChatMsg.PATH_THROUGH_OTHERS)
             else -> null
         }
+        return if (base != null) texts.text(ChatMsg.PATH_WITH_LINK, base, link) else link
     }
 
     /** Only what is certain is drawn: the devices that every path of this length has to cross. */

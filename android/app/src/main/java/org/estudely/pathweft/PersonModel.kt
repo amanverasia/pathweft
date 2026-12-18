@@ -19,7 +19,7 @@ import java.time.format.TextStyle
  */
 internal data class PersonReply(val nowMs: Long?, val findsPaths: Boolean, val row: Row?) {
     /** [over] is "bluetooth", "lan", "direct_wifi", "other" or "fixed"; a fixed route has no hops. [sinceMs]: when the path was found. */
-    data class Path(val over: String, val fewest: Int?, val most: Int?, val sinceMs: Long?)
+    data class Path(val over: String, val fewest: Int?, val most: Int?, val sinceMs: Long?, val transport: String? = null)
     data class Row(val path: Path?, val looking: Boolean, val reachedMs: Long?, val waiting: Int)
 
     companion object {
@@ -31,7 +31,8 @@ internal data class PersonReply(val nowMs: Long?, val findsPaths: Boolean, val r
                 val path = row.optJSONObject("path")?.let { open ->
                     val hops = open.optJSONArray("hops")
                     fun hop(index: Int) = if (hops != null && hops.length() > index && !hops.isNull(index)) hops.optInt(index) else null
-                    Path(open.optString("over").ifEmpty { "other" }, hop(0), hop(1), long(open, "since_ms"))
+                    val transport = open.optNonEmptyString("transport")
+                    Path(open.optString("over").ifEmpty { "other" }, hop(0), hop(1), long(open, "since_ms"), transport)
                 }
                 Row(path, row.optBoolean("looking"), long(row, "reached_ms"), row.optInt("waiting"))
             })
@@ -130,7 +131,7 @@ internal enum class PersonMsg {
     STATUS_NO_PATH, STATUS_LOOKING, STATUS_OFF, STATUS_OFF_TEXT, STATUS_STARTING, STATUS_BLOCKED, STATUS_BLOCKED_TEXT,
     STATUS_NOT_CONTACT, STATUS_NOT_CONTACT_TEXT, BLOCKED_MEMBER,
     FOUND_AND_ANSWER, FOUND, LAST_ANSWER, LAST_REACHED, NOT_REACHED_YET, LOOKING, WAITING_GO_OUT, FINDING_OFF, YESTERDAY,
-    THIS_PHONE, LINK_BLUETOOTH, LINK_WIFI, LINK_DIRECT_WIFI, LINK_OTHER, LINK_FIXED, ANOTHER_DEVICE, SOME_DEVICES, DEVICE_NOTE, DEVICES_NOTE,
+    THIS_PHONE, LINK_BLUETOOTH, LINK_WIFI, LINK_WIFI_AWARE, LINK_WIFI_DIRECT, LINK_DIRECT_WIFI, LINK_OTHER, LINK_FIXED, ANOTHER_DEVICE, SOME_DEVICES, DEVICE_NOTE, DEVICES_NOTE,
     MAYBE_DEVICES,
     WRITE_TO,
     CODE_TITLE, CODE_NOTE, CODE_LOOKING_UP, CODE_UNKNOWN, CODE_FAILED, CODE_DESCRIPTION,
@@ -284,11 +285,13 @@ internal object PersonModel {
 
     /** Only what is certain is drawn: the devices that every path of this length has to cross. Never whose they are. */
     private fun legs(path: PersonReply.Path, name: String, texts: PersonTexts): List<PersonLeg> {
-        val (link, linkText) = when (path.over) {
-            "bluetooth" -> PersonLeg.Link.BLUETOOTH to texts.text(PersonMsg.LINK_BLUETOOTH)
-            "lan" -> PersonLeg.Link.WIFI to texts.text(PersonMsg.LINK_WIFI)
-            "direct_wifi" -> PersonLeg.Link.WIFI to texts.text(PersonMsg.LINK_DIRECT_WIFI)
-            else -> PersonLeg.Link.OTHER to texts.text(PersonMsg.LINK_OTHER)
+        val (link, linkText) = when (connectionLink(path.over, path.transport)) {
+            ConnectionLink.BLUETOOTH -> PersonLeg.Link.BLUETOOTH to texts.text(PersonMsg.LINK_BLUETOOTH)
+            ConnectionLink.SAME_WIFI -> PersonLeg.Link.WIFI to texts.text(PersonMsg.LINK_WIFI)
+            ConnectionLink.WIFI_AWARE -> PersonLeg.Link.WIFI to texts.text(PersonMsg.LINK_WIFI_AWARE)
+            ConnectionLink.WIFI_DIRECT -> PersonLeg.Link.WIFI to texts.text(PersonMsg.LINK_WIFI_DIRECT)
+            ConnectionLink.DIRECT_WIFI -> PersonLeg.Link.WIFI to texts.text(PersonMsg.LINK_DIRECT_WIFI)
+            ConnectionLink.FIXED, ConnectionLink.OTHER -> PersonLeg.Link.OTHER to texts.text(PersonMsg.LINK_OTHER)
         }
         val phone = PersonLeg(PersonLeg.Kind.PHONE, texts.text(PersonMsg.THIS_PHONE), link, linkText)
         val person = PersonLeg(PersonLeg.Kind.PERSON, name)
