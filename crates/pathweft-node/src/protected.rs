@@ -1062,6 +1062,22 @@ impl LinkPool {
         }
     }
 
+    pub(crate) fn direct_contacts_by_link(&self) -> HashMap<LinkId, NodeId> {
+        self.adapters
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|handle| !handle.is_closed())
+            .filter_map(|handle| {
+                let context = handle.context();
+                Some((
+                    context.discovery_link()?,
+                    context.direct_contact()?.node_id(),
+                ))
+            })
+            .collect()
+    }
+
     pub(crate) fn group_adapter(&self, peer: NodeId) -> Option<(SocketAddr, OutboundHandle)> {
         self.adapters
             .lock()

@@ -1,0 +1,41 @@
+<resources>
+    <string name="network_map_title">Map</string>
+    <string name="network_map_phone">This phone</string>
+    <string name="network_map_nearby">Nearby device</string>
+    <string name="network_map_connecting">Connecting…</string>
+    <string name="network_map_looking">Looking for Pathweft devices nearby</string>
+    <string name="network_map_estimated">Direct (estimated)</string>
+    <string name="network_map_tray">Not in reach now · %1$d</string>
+    <string name="network_map_write">Write</string>
+    <string name="network_map_page">Open page</string>
+    <string name="network_map_since">Path found %1$s</string>
+    <string name="network_map_explain">A Pathweft device nearby over %1$s. Pathweft does not show who it is. It may also be a contact reached another way.</string>
+    <string name="network_map_range">%1$d–%2$d hops</string>
+    <string name="network_map_far">4+ hops</string>
+    <string name="network_map_relay_on">Relay on</string>
+    <string name="network_map_relay_off">Relay off</string>
+    <string name="network_map_close">Close</string>
+    <string name="network_map_summary">%1$s · %2$s</string>
+    <string name="network_map_via">Via %1$s</string>
+    <string name="network_map_via_estimated">Via %1$s (estimated)</string>
+    <string name="network_map_estimated_caption">%1$s (est.)</string>
+    <string name="network_map_recenter">Center map</string>
+    <string name="network_map_multiple">×%1$d</string>
+    <string name="network_map_cluster">+%1$d</string>
+    <plurals name="network_map_through">
+        <item quantity="one">1 contact reached through this device</item>
+        <item quantity="other">%1$d contacts reached through this device</item>
+    </plurals>
+    <plurals name="network_map_hops">
+        <item quantity="one">1 hop</item>
+        <item quantity="other">%1$d hops</item>
+    </plurals>
+    <plurals name="network_map_group">
+        <item quantity="one">1 contact</item>
+        <item quantity="other">%1$d contacts</item>
+    </plurals>
+    <plurals name="network_map_passed">
+        <item quantity="one">1 packet passed on</item>
+        <item quantity="other">%1$d packets passed on</item>
+    </plurals>
+</resources>

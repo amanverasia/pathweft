@@ -773,6 +773,24 @@ async fn network_view_group_reach_and_lately_report_direct_wifi_transport() {
         .await;
         assert_eq!(row(&found, &b)["path"]["over"], json!("direct_wifi"));
         assert_eq!(row(&found, &b)["path"]["transport"], json!(label));
+        let key = row(&found, &b)["path"]["link"].as_u64().unwrap();
+        let link = &found["links"][0];
+        assert_eq!(link["key"], key);
+        assert_eq!(link["neighbour"], true);
+        assert_eq!(link["over"], "direct_wifi");
+        assert_eq!(link["transport"], label);
+        let rt = a.node().state.discovery.as_ref().unwrap();
+        let code = rt
+            .engine
+            .lock()
+            .unwrap()
+            .link_code(LinkId(key as u32))
+            .unwrap();
+        let serialized = found.to_string();
+        assert!(!serialized.contains(&hex::encode(code.0)));
+        assert!(!serialized.contains(slot));
+        assert!(!serialized.contains(&b.addr.to_string()));
+        assert!(person(&a, &b, false).await.get("links").is_none());
         let adapter_up = a.events_named("adapter_link_up");
         assert_eq!(
             adapter_up.last().unwrap()["details"]["transport"],
@@ -871,8 +889,50 @@ async fn network_view_group_reach_and_lately_report_direct_wifi_transport() {
             .get("transport")
             .is_none()
     );
+    let state = &a.node().state;
+    let handle = state.links.lookup_adapter("ble:1", None).unwrap().unwrap();
+    let peer = state.contacts.read().unwrap()[&b.id];
+    handle.context().confirm_contact(peer).unwrap();
+    assert_eq!(view(&a, false).await["links"][0]["contact"], json!(b.id));
+    state.contacts.write().unwrap().remove(&b.id);
+    assert!(view(&a, false).await["links"][0].get("contact").is_none());
+    state.contacts.write().unwrap().insert(b.id, peer);
+    state.contact_block(b.id).await.unwrap();
+    assert!(view(&a, false).await["links"][0].get("contact").is_none());
     ble_task.abort();
     let _ = ble_task.await;
     a.stop().await;
     b.stop().await;
+}
+
+#[tokio::test]
+async fn map_folds_only_older_open_links_of_the_same_kind() {
+    let mut a = Peer::new("A");
+    a.start_with(&[], &[], true).await;
+    let rt = a.node().state.discovery.as_ref().unwrap();
+    for id in 2..=4 {
+        rt.links.lock().unwrap().push(DiscoveryLinkEntry {
+            id: LinkId(id),
+            kind: if id == 2 {
+                DiscoveryLinkKind::DirectWifi
+            } else {
+                DiscoveryLinkKind::Ble
+            },
+            transport: None,
+            lan_dial: None,
+            target: DiscoveryTarget::Adapter {
+                slot: format!("private-{id}"),
+                link_id: id.into(),
+            },
+        });
+    }
+    rt.note_same_neighbour(&[LinkId(1), LinkId(2), LinkId(3), LinkId(4)]);
+    let seen = view(&a, false).await;
+    assert_eq!(
+        seen["links"][1],
+        json!({"key":3,"neighbour":false,"over":"bluetooth"})
+    );
+    assert_eq!(seen["links"][2]["same"], 3);
+    assert!(!seen.to_string().contains("private-"));
+    a.stop().await;
 }

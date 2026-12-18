@@ -9,6 +9,8 @@ import androidx.test.uiautomator.By
 import androidx.test.uiautomator.BySelector
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.UiObject2
+import androidx.test.uiautomator.UiScrollable
+import androidx.test.uiautomator.UiSelector
 import androidx.test.uiautomator.Until
 import org.json.JSONArray
 import org.json.JSONObject
@@ -80,6 +82,14 @@ class NetworkUiTest {
 
     private fun find(selector: BySelector, what: String): UiObject2 =
         device.wait(Until.findObject(selector), 10_000) ?: error("Missing $what")
+
+    private fun scrollTo(name: String, what: String): UiObject2 {
+        val selector = res(name)
+        if (!device.wait(Until.hasObject(selector), 2000) && device.hasObject(By.scrollable(true))) {
+            UiScrollable(UiSelector().scrollable(true)).scrollIntoView(UiSelector().resourceId("$packageName:id/$name"))
+        }
+        return find(selector, what)
+    }
 
     private fun line() = find(res("network_line"), "the line under the name").text
 
@@ -169,12 +179,13 @@ class NetworkUiTest {
         launch()
         find(res("network_switch"), "the switch").click()
         await("the network runs") { NodeController.running }
+        val relay = scrollTo("network_relay", "the relay switch")
         assertTrue(device.wait(Until.hasObject(By.textContains("packets since")), 10_000) ||
             device.hasObject(By.textContains("packet")))
-        find(res("network_relay"), "the relay switch").click()
+        relay.click()
         await("relay off") { !NodeController.snapshot.optBoolean("relay", true) && !JSONObject(NodeController.settings()).getBoolean("relay") }
         assertTrue(device.wait(Until.hasObject(By.text("Off. Messages for others are not passed on.")), 10_000))
-        find(res("network_relay"), "the relay switch").click()
+        scrollTo("network_relay", "the relay switch").click()
         await("relay on") { NodeController.snapshot.optBoolean("relay", false) }
         assertTrue(device.wait(Until.hasObject(By.textContains("packet")), 10_000))
     }
@@ -232,6 +243,15 @@ class NetworkUiTest {
         find(res("contact_report"), "Report").click()
         assertTrue(find(By.textContains(Terms.CONTACT), "where the report goes").text.contains("Call the police first"))
         find(By.res("android", "button2"), "Cancel").click()
+    }
+
+    @Test fun j_mapOpensFromNetworkAndReturns() {
+        launch()
+        scrollTo("network_map", "the map entry").click()
+        find(res("network_map_screen"), "the map screen")
+        find(res("network_map_view"), "the map view")
+        device.pressBack()
+        assertTrue(device.wait(Until.hasObject(res("network_switch")), 5000))
     }
 
     private companion object {

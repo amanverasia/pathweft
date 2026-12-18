@@ -143,4 +143,11 @@
     <item name="report_open" type="id" />
     <item name="contact_report" type="id" />
     <item name="group_report" type="id" />
+    <item name="network_map" type="id" />
+    <item name="network_map_screen" type="id" />
+    <item name="network_map_view" type="id" />
+    <item name="network_map_recenter" type="id" />
+    <item name="network_map_tray" type="id" />
+    <item name="network_map_tray_toggle" type="id" />
+    <item name="network_map_card" type="id" />
 </resources>

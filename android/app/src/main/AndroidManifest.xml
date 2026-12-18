@@ -47,6 +47,8 @@
             android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen" />
         <activity android:name=".ContactsActivity" android:exported="false" android:theme="@style/PathweftNetworkTheme"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
+        <activity android:name=".NetworkMapActivity" android:exported="false" android:theme="@style/PathweftNetworkTheme"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
         <activity android:name=".PersonActivity" android:exported="false" android:theme="@style/PathweftNetworkTheme"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
         <activity android:name=".AppApprovalsActivity" android:exported="false" android:theme="@style/PathweftNetworkTheme"

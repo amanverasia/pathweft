@@ -140,4 +140,5 @@
         <item quantity="one">Apps, %1$d app asks for access</item>
         <item quantity="other">Apps, %1$d apps ask for access</item>
     </plurals>
+    <string name="network_see_map">See the map</string>
 </resources>

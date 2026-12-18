@@ -4,6 +4,7 @@ import android.content.res.Resources
 
 /** The texts of the Network screen, from `res/values/network.xml`. A JVM test checks that every entry has its text. */
 internal val NETWORK_STRINGS: Map<Msg, Int> = mapOf(
+    Msg.SEE_MAP to R.string.network_see_map,
     Msg.STATUS_OFF to R.string.network_status_off,
     Msg.STARTING to R.string.network_starting,
     Msg.STATUS_ON to R.string.network_status_on,
@@ -103,4 +104,43 @@ internal class ResourceTexts(private val resources: Resources) : NetworkTexts {
     override fun text(id: Msg, vararg args: Any): String = resources.getString(NETWORK_STRINGS.getValue(id), *args)
     override fun plural(id: Plural, count: Int, vararg args: Any): String =
         resources.getQuantityString(NETWORK_PLURALS.getValue(id), count, *args)
+}
+
+internal val MAP_STRINGS: Map<MapMsg, Int> = mapOf(
+    MapMsg.TITLE to R.string.network_map_title,
+    MapMsg.PHONE to R.string.network_map_phone,
+    MapMsg.NEARBY to R.string.network_map_nearby,
+    MapMsg.CONNECTING to R.string.network_map_connecting,
+    MapMsg.LOOKING to R.string.network_map_looking,
+    MapMsg.ESTIMATED to R.string.network_map_estimated,
+    MapMsg.TRAY to R.string.network_map_tray,
+    MapMsg.WRITE to R.string.network_map_write,
+    MapMsg.PAGE to R.string.network_map_page,
+    MapMsg.SINCE to R.string.network_map_since,
+    MapMsg.EXPLAIN to R.string.network_map_explain,
+    MapMsg.RANGE to R.string.network_map_range,
+    MapMsg.FAR to R.string.network_map_far,
+    MapMsg.RELAY_ON to R.string.network_map_relay_on,
+    MapMsg.RELAY_OFF to R.string.network_map_relay_off,
+    MapMsg.CLOSE to R.string.network_map_close,
+    MapMsg.SUMMARY to R.string.network_map_summary,
+    MapMsg.VIA to R.string.network_map_via,
+    MapMsg.VIA_ESTIMATED to R.string.network_map_via_estimated,
+    MapMsg.ESTIMATED_CAPTION to R.string.network_map_estimated_caption,
+    MapMsg.RECENTER to R.string.network_map_recenter,
+    MapMsg.MULTIPLE to R.string.network_map_multiple,
+    MapMsg.CLUSTER to R.string.network_map_cluster,
+)
+
+internal val MAP_PLURALS: Map<MapPlural, Int> = mapOf(
+    MapPlural.THROUGH to R.plurals.network_map_through,
+    MapPlural.HOPS to R.plurals.network_map_hops,
+    MapPlural.GROUP to R.plurals.network_map_group,
+    MapPlural.PASSED to R.plurals.network_map_passed,
+)
+
+internal class MapResourceTexts(private val resources: Resources) : MapTexts {
+    override fun text(id: MapMsg, vararg args: Any) = resources.getString(MAP_STRINGS.getValue(id), *args)
+    override fun plural(id: MapPlural, count: Int) =
+        resources.getQuantityString(MAP_PLURALS.getValue(id), count, count)
 }

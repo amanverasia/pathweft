@@ -6,7 +6,7 @@
 
 Pathweft lets devices send each other encrypted messages directly, over Bluetooth LE, a shared Wi-Fi network or, on Android 13 and later, Wi-Fi without a router, and pass messages on for each other. It needs no server, no account and no internet connection. Relaying is on by default and can be turned off. Other apps can use the network through an app interface.
 
-This is the source of Pathweft 0.3.7: the Android app (`com.pathweft.app`), the desktop node and command-line tool `pathweft` for macOS and Linux, their Bluetooth LE adapters, and the Rust libraries they share.
+This is the source of Pathweft 0.3.8: the Android app (`com.pathweft.app`), the desktop node and command-line tool `pathweft` for macOS and Linux, their Bluetooth LE adapters, and the Rust libraries they share.
 
 ## Status
 
@@ -19,7 +19,8 @@ Pathweft is an early version.
 - In 0.3.4: **Direct Wi-Fi** links phones over Wi-Fi Aware without a router, on Android 13 and later phones whose Wi-Fi supports it, with no Location permission ([design](docs/android-wifi-aware-design.md)). Android emulators have no Wi-Fi Aware, so two-phone Wi-Fi Aware has not been tested on real phones yet.
 - In 0.3.5: **Wi-Fi Direct fallback and clearer Wi-Fi messages** — on Android 13 and later phones without Wi-Fi Aware, Direct Wi-Fi falls back to Wi-Fi Direct in periodic 30-second windows with Nearby devices permission only ([Wi-Fi Direct design](docs/android-wifi-direct-design.md)), and the Network Wi-Fi row reports active/unsupported states and suspected router client isolation more clearly.
 - In 0.3.6: **Wi-Fi Aware ↔ Wi-Fi Direct radio-slot handoff** — on Android 13 and later phones with Wi-Fi Aware, Pathweft now pauses idle Wi-Fi Aware during Wi-Fi Direct windows and connections and resumes Wi-Fi Aware afterward, so Aware-capable phones can connect directly without a router to Android 13 and later phones that only support Wi-Fi Direct. Real-phone verification of both Wi-Fi Direct and two-phone Wi-Fi Aware is still pending.
-- New in 0.3.7: **Exact connection visibility** — each person in reach (and each network event) now shows the exact connection in use (**Same Wi-Fi**, **Wi-Fi Aware**, **Wi-Fi Direct**, or **Bluetooth**) on the Network screen, in 1-to-1 chat headers, on person pages, in group member lists, and in the raw network log.
+- In 0.3.7: **Exact connection visibility** — each person in reach (and each network event) now shows the exact connection in use (**Same Wi-Fi**, **Wi-Fi Aware**, **Wi-Fi Direct**, or **Bluetooth**) on the Network screen, in 1-to-1 chat headers, on person pages, in group member lists, and in the raw network log.
+- New in 0.3.8: **Node Map** — "See the map" on the Network screen opens a radial map showing how your phone connects to contacts and nearby Pathweft devices over Same Wi-Fi, Wi-Fi Aware, Wi-Fi Direct, Bluetooth, or fixed routes, with tap-to-inspect cards and a collapsible tray for contacts out of reach (local-only view; no over-the-air protocol changes).
 - No LoRa, iOS, range or battery results yet.
 
 ## Run the local demos

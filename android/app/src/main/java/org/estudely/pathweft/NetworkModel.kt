@@ -41,16 +41,27 @@ internal data class NetworkReply(
     val passedOn: Long?,
     val people: List<Person>,
     val lately: List<Event>,
+    val links: List<Link> = emptyList(),
 ) {
     /** [over] is "bluetooth", "lan", "direct_wifi", "other" or "fixed"; a fixed route has no hops. */
-    data class Path(val over: String, val fewest: Int?, val most: Int?, val transport: String? = null)
+    data class Path(val over: String, val fewest: Int?, val most: Int?, val transport: String? = null,
+        val link: Long? = null, val sinceMs: Long? = null)
+    data class Link(val key: Long, val over: String, val transport: String? = null, val neighbour: Boolean = false,
+        val same: Long? = null, val contact: String? = null)
     data class Person(val id: String, val path: Path?, val looking: Boolean, val reachedMs: Long?, val waiting: Int)
     data class Event(val atMs: Long, val what: String, val contact: String?, val hops: Int?, val count: Long?)
 
     companion object {
         /** A row that cannot be read is left out; a missing field is no reason to show nothing. */
         fun parse(json: JSONObject): NetworkReply {
-            fun long(from: JSONObject, key: String) = if (from.has(key) && !from.isNull(key)) from.optLong(key) else null
+            fun long(from: JSONObject, key: String) = (from.opt(key) as? Number)
+                ?.takeIf { it is Int || it is Long }?.toLong()?.takeIf { it >= 0L }
+            fun key(row: JSONObject, field: String) = (row.opt(field) as? Number)
+                ?.takeIf { it is Int || it is Long }?.toLong()?.takeIf { it in 0..0xffffffffL }
+            fun hop(hops: org.json.JSONArray?, index: Int) = (hops?.opt(index) as? Number)
+                ?.takeIf { it is Int || it is Long }?.toLong()?.takeIf { it in 0L..255L }?.toInt()
+            fun string(row: JSONObject, field: String) = (row.opt(field) as? String)?.takeIf { it.isNotBlank() }
+            val links = json.optJSONArray("links")
             val people = json.optJSONArray("people")
             val lately = json.optJSONArray("lately")
             return NetworkReply(
@@ -63,17 +74,23 @@ internal data class NetworkReply(
                     val path = row.optJSONObject("path")?.let { found ->
                         val hops = found.optJSONArray("hops")
                         val transport = found.optNonEmptyString("transport")
-                        Path(found.optString("over", "other"), if (hops != null && hops.length() > 0) hops.optInt(0) else null,
-                            if (hops != null && hops.length() > 1) hops.optInt(1) else null, transport)
+                        Path(found.optString("over", "other"), hop(hops, 0), hop(hops, 1),
+                            transport, key(found, "link"), long(found, "since_ms"))
                     }
                     Person(id, path, row.optBoolean("looking"), long(row, "reached_ms"), row.optInt("waiting"))
                 },
                 List(lately?.length() ?: 0) { lately?.optJSONObject(it) }.mapNotNull { row ->
                     val what = row?.optString("what").orEmpty()
-                    if (row == null || what.isEmpty() || !row.has("at_ms")) return@mapNotNull null
-                    Event(row.optLong("at_ms"), what, row.optString("contact").ifEmpty { null },
+                    val atMs = if (row != null && what.isNotEmpty()) long(row, "at_ms") else null
+                    if (row == null || atMs == null) return@mapNotNull null
+                    Event(atMs, what, row.optString("contact").ifEmpty { null },
                         if (row.has("hops") && !row.isNull("hops")) row.optInt("hops") else null, long(row, "count"))
                 },
+                List(links?.length() ?: 0) { links?.optJSONObject(it) }.mapNotNull { row ->
+                    if (row == null) return@mapNotNull null
+                    Link(key(row, "key") ?: return@mapNotNull null, string(row, "over") ?: return@mapNotNull null,
+                        string(row, "transport"), row.opt("neighbour") == true, key(row, "same"), string(row, "contact"))
+                }.distinctBy { it.key },
             )
         }
     }
@@ -241,6 +258,7 @@ internal sealed interface Line {
 internal sealed interface Item {
     val key: String
 
+    data class MapLink(override val key: String, val label: String) : Item
     data class Need(override val key: String, val text: String, val button: Offer) : Item
     data class Connection(
         override val key: String, val kind: Kind, val title: String, val text: String, val state: State,
@@ -275,7 +293,7 @@ internal data class NetworkScreen(
 
 /** Every text of the screen. The Android side reads them from `res/values/network.xml`. */
 internal enum class Msg {
-    STATUS_OFF, STARTING, STATUS_ON, STATUS_ON_SINCE, STATUS_NOBODY, STATUS_LOOKING, SWITCH_DESCRIPTION,
+    SEE_MAP, STATUS_OFF, STARTING, STATUS_ON, STATUS_ON_SINCE, STATUS_NOBODY, STATUS_LOOKING, SWITCH_DESCRIPTION,
     BLUETOOTH, BLUETOOTH_OFF_TITLE, BLUETOOTH_OFF_TEXT, BLUETOOTH_TURN_ON, ALLOW, BLUETOOTH_NEEDS_PERMISSION,
     BLUETOOTH_LINKS, BLUETOOTH_LOOKING, BLUETOOTH_FOUND_ONLY, BLUETOOTH_NO_SCAN, BLUETOOTH_IDLE, BLUETOOTH_START,
     BLUETOOTH_TOO_OLD, BLUETOOTH_MISSING, CONNECTION_OFF, WIFI, WIFI_CONNECTED, WIFI_NOT_CONNECTED, WIFI_LOOKING,
@@ -339,11 +357,11 @@ internal object NetworkModel {
             items += otherPeople
         }
 
+        items += Item.MapLink("map", texts.text(Msg.SEE_MAP))
         val findingOff = reply != null && !reply.findsPaths
         if (away.isNotEmpty()) {
             items += Item.Heading("no-path", texts.text(Msg.NO_PATH_TITLE))
-            items += away.sortedWith(compareBy<NetworkReply.Person>({ it.reachedMs == null }, { -(it.reachedMs ?: 0) }, { name(it.id).lowercase() }, { it.id }))
-                .map { awayRow(it, name(it.id), reply != null, clock, texts) }
+            items += awayRows(away, ::name, reply != null, clock, texts)
             if (findingOff) items += Item.Note("finding-off", texts.text(Msg.FINDING_OFF), Offer(texts.text(Msg.SETTINGS), Action.OPEN_SETTINGS))
             if (away.any { it.waiting > 0 }) items += Item.Note("waiting-go-out", texts.text(Msg.WAITING_GO_OUT))
         }
@@ -364,7 +382,7 @@ internal object NetworkModel {
             if (input.appsAsking > 0) texts.plural(Plural.NAV_APPS_ASKING, input.appsAsking, input.appsAsking) else texts.text(Msg.NAV_APPS))
     }
 
-    private fun people(input: NetworkInput, reply: NetworkReply?): List<NetworkReply.Person> = when {
+    internal fun people(input: NetworkInput, reply: NetworkReply?): List<NetworkReply.Person> = when {
         input.contacts == null -> emptyList()
         reply != null -> reply.people
         // No answer yet: the first search is about to begin, so nobody is called out of reach yet.
@@ -377,7 +395,7 @@ internal object NetworkModel {
         else -> Item.Connection.Kind.OTHER
     }
 
-    private fun status(
+    internal fun status(
         input: NetworkInput, reply: NetworkReply?, people: List<NetworkReply.Person>, reached: Int, clock: Clock, texts: NetworkTexts,
     ): Pair<String, Tone> {
         if (!input.running) return (if (input.starting) texts.text(Msg.STARTING) else texts.text(Msg.STATUS_OFF)) to Tone.NORMAL
@@ -514,7 +532,7 @@ internal object NetworkModel {
         return row(text, state, button)
     }
 
-    private fun linkText(over: String, transport: String?, texts: NetworkTexts): String = when (connectionLink(over, transport)) {
+    internal fun linkText(over: String, transport: String?, texts: NetworkTexts): String = when (connectionLink(over, transport)) {
         ConnectionLink.BLUETOOTH -> texts.text(Msg.LINK_BLUETOOTH)
         ConnectionLink.SAME_WIFI -> texts.text(Msg.LINK_SAME_WIFI)
         ConnectionLink.WIFI_AWARE -> texts.text(Msg.LINK_WIFI_AWARE)
@@ -538,12 +556,12 @@ internal object NetworkModel {
         return texts.text(Msg.PATH_WITH_LINK, base, link)
     }
 
-    private fun hops(path: NetworkReply.Path): Pair<Int, Int>? {
+    internal fun hops(path: NetworkReply.Path): Pair<Int, Int>? {
         val fewest = path.fewest?.takeIf { it >= 1 } ?: return null
         return fewest to maxOf(path.most ?: fewest, fewest)
     }
 
-    private fun rings(path: NetworkReply.Path): Int {
+    internal fun rings(path: NetworkReply.Path): Int {
         val (fewest, most) = hops(path) ?: return 0
         // Only what is certain is drawn: the devices that every path of this length has to cross.
         return if (fewest == 1 && most != 1) 0 else (fewest - 1).coerceIn(0, MOST_RINGS)
@@ -555,6 +573,11 @@ internal object NetworkModel {
         return Item.Person("person:${person.id}", person.id, name, text, null, null, Line.Branch(rings(path), last),
             texts.text(Msg.PERSON_IN_REACH, name, text), texts.text(Msg.WRITE_TO, name))
     }
+
+    internal fun awayRows(away: List<NetworkReply.Person>, name: (String) -> String, known: Boolean,
+        clock: Clock, texts: NetworkTexts): List<Item.Person> =
+        away.sortedWith(compareBy({ it.reachedMs == null }, { -(it.reachedMs ?: 0) }, { name(it.id).lowercase() }, { it.id }))
+            .map { awayRow(it, name(it.id), known, clock, texts) }
 
     private fun awayRow(person: NetworkReply.Person, name: String, known: Boolean, clock: Clock, texts: NetworkTexts): Item.Person {
         // With the network off nothing is known, so no time is shown.
@@ -598,7 +621,7 @@ internal object NetworkModel {
         text?.let { event to it }
     }.take(LATELY_LINES).mapIndexed { index, (event, text) -> Item.Log("log:$index", clock.short(event.atMs), text, clock.widest) }
 
-    private class Clock(private val times: NetworkTimes, private val now: Long, private val texts: NetworkTexts) {
+    internal class Clock(private val times: NetworkTimes, private val now: Long, private val texts: NetworkTexts) {
         private val clock = DateTimeFormatter.ofPattern(if (times.is24Hour) "H:mm" else "h:mm a", times.locale)
         private val date = DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM).withLocale(times.locale)
         private val short = DateTimeFormatter.ofPattern("d MMM", times.locale)

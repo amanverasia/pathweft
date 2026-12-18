@@ -322,6 +322,8 @@ class MainActivity : Activity() {
             }
         }
 
+        override fun openMap() = startActivity(Intent(this@MainActivity, NetworkMapActivity::class.java))
+
         override fun openPerson(id: String) = startActivity(Intent(this@MainActivity, PersonActivity::class.java)
             .putExtra(PersonActivity.EXTRA_CONTACT, id).putExtra(PersonActivity.EXTRA_NAME, contacts?.firstOrNull { it.id == id }?.name))
 

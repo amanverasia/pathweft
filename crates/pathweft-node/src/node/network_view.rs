@@ -440,6 +440,38 @@ impl State {
         Some(due)
     }
 
+    fn map_links(&self, allowed: &HashSet<NodeId>) -> Vec<Value> {
+        let Some(rt) = &self.discovery else {
+            return Vec::new();
+        };
+        // Independent snapshots. Never acquire the engine under either link lock.
+        let open = rt.map_open_links();
+        let bound: HashSet<_> = rt
+            .engine
+            .lock()
+            .unwrap()
+            .bound_links(rt.now())
+            .into_iter()
+            .collect();
+        let direct = self.links.direct_contacts_by_link();
+        open.into_iter()
+            .map(|(link, kind, transport, same)| {
+                let mut row =
+                    json!({"key":link.0, "over":over(kind), "neighbour":bound.contains(&link)});
+                if let Some(transport) = transport {
+                    row["transport"] = json!(transport);
+                }
+                if let Some(same) = same {
+                    row["same"] = json!(same.0);
+                }
+                if let Some(id) = direct.get(&link).filter(|id| allowed.contains(*id)) {
+                    row["contact"] = json!(id);
+                }
+                row
+            })
+            .collect()
+    }
+
     /// What a screen shows about the path to one person: a route set by hand, or a path that was
     /// found and is `certain` (see `CERTAIN_MS`), with since when there is one. Also whether a
     /// search for them runs now.
@@ -464,7 +496,7 @@ impl State {
         };
         let path = found.map(|path| {
             let mut value =
-                json!({"over": over(path.kind), "hops": path.hops, "since_ms": since_ms});
+                json!({"link": path.link.0, "over": over(path.kind), "hops": path.hops, "since_ms": since_ms});
             if path.kind == LinkKind::DirectWifi
                 && let Some(transport) = rt.link_transport(path.link)
             {
@@ -538,6 +570,10 @@ impl State {
             "relay": self.router.lock().unwrap().relay_enabled(),
             "passed_on": self.counters.forwarded.load(Ordering::Relaxed),
             "people": rows, "lately": lately});
+        if contact.is_none() {
+            let allowed = people.iter().copied().collect();
+            view["links"] = json!(self.map_links(&allowed));
+        }
         if let Some(next) = next_start {
             view["next_start"] = json!(next);
         }

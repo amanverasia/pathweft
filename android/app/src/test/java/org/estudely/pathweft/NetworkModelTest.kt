@@ -334,14 +334,25 @@ class NetworkModelTest {
 
         val directPersonScreen = screen(input(reply(person(ravi, "direct_wifi", 1 to 1), person(jonas))))
         assertEquals(listOf("ravi"), directPersonScreen.all<Item.Person>().filter { it.line is Line.Branch }.map { it.name.lowercase() })
-        assertEquals(listOf("bluetooth", "wifi", "person:$ravi", "no-path"), directPersonScreen.items.take(4).map { it.key })
+        assertEquals(listOf("bluetooth", "wifi", "person:$ravi", "map", "no-path"), directPersonScreen.items.take(5).map { it.key })
+    }
+
+    @Test fun mapLinkAndOptionalFields() {
+        assertEquals("See the map", screen(input(reply())).all<Item.MapLink>().single().label)
+        val parsed = NetworkReply.parse(JSONObject("""{"links":[null,{},{"key":"oops","over":"lan"},
+            {"key":4,"over":"lan","neighbour":true,"same":null,"contact":"a"}],
+            "people":[{"id":"a","path":{"link":4}},{"id":"b","path":{"link":false}}]}"""))
+        assertEquals(NetworkReply.Link(4, "lan", neighbour = true, contact = "a"), parsed.links.single())
+        assertEquals(4L, parsed.people.first().path?.link)
+        assertNull(parsed.people.last().path?.link)
+        assertTrue(NetworkReply.parse(JSONObject("""{"links":null}""")).links.isEmpty())
     }
 
     @Test fun peopleBranchOffBelowTheirConnection() {
         val shown = screen(input(reply(person(ravi, "bluetooth", 1 to 1), person(anna, "lan", 1 to 1), person(meera, "other", 1 to 1), person(jonas))))
         val order = shown.items.map { it.key }
-        assertEquals(listOf("bluetooth", "person:$ravi", "wifi", "person:$anna", "other", "person:$meera", "no-path"),
-            order.take(7))
+        assertEquals(listOf("bluetooth", "person:$ravi", "wifi", "person:$anna", "other", "person:$meera", "map", "no-path"),
+            order.take(8))
         assertEquals("Other connections", shown.all<Item.Connection>().last().title)
     }
 
@@ -704,7 +715,7 @@ class NetworkModelTest {
         assertEquals(false, parsed.relay)
         assertEquals(24L, parsed.passedOn)
         val person = parsed.people.single()
-        assertEquals(NetworkReply.Path("lan", 1, 3), person.path)
+        assertEquals(NetworkReply.Path("lan", 1, 3, sinceMs = 4), person.path)
         assertTrue(person.looking)
         assertEquals(7L, person.reachedMs)
         assertEquals(2, person.waiting)
@@ -735,6 +746,32 @@ class NetworkModelTest {
         assertEquals(NetworkReply.Path("direct_wifi", 1, 1, "wifi_direct"), parsed.people[1].path)
         assertEquals(NetworkReply.Path("direct_wifi", 1, 1, null), parsed.people[2].path)
         assertEquals(NetworkReply.Path("lan", 1, 1, null), parsed.people[3].path)
+    }
+
+    @Test fun parsingRejectsMalformedTimestampsAndPartialNullHops() {
+        val parsed = NetworkReply.parse(JSONObject("""{
+            "since_ms":"bad","now_ms":true,"passed_on":-5,
+            "people":[{"id":"a","reached_ms":"nope","path":{"over":"lan","hops":[1,null],"since_ms":-1}},
+                      {"id":"b","reached_ms":1.5,"path":{"over":"lan","hops":[2,2],"since_ms":true}},
+                      {"id":"c","path":{"over":"lan","hops":[4294967297,4294967297]}},
+                      {"id":"d","path":{"over":"lan","hops":[-1,256]}}],
+            "lately":[{"at_ms":"bad","what":"confirmed"},{"at_ms":10,"what":"confirmed","count":false}]
+        }"""))
+        assertNull(parsed.sinceMs)
+        assertNull(parsed.nowMs)
+        assertNull(parsed.passedOn)
+        assertNull(parsed.people[0].reachedMs)
+        assertEquals(1, parsed.people[0].path?.fewest)
+        assertNull(parsed.people[0].path?.most)
+        assertNull(parsed.people[0].path?.sinceMs)
+        assertNull(parsed.people[1].reachedMs)
+        assertNull(parsed.people[1].path?.sinceMs)
+        assertNull(parsed.people[2].path?.fewest)
+        assertNull(parsed.people[2].path?.most)
+        assertNull(parsed.people[3].path?.fewest)
+        assertNull(parsed.people[3].path?.most)
+        assertEquals(1, parsed.lately.size)
+        assertNull(parsed.lately.single().count)
     }
 
     // The texts.

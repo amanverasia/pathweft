@@ -756,6 +756,28 @@ impl DiscoveryRuntime {
         })
     }
 
+    // Keep the same lock order as note_same_neighbour. A group may outlive its oldest link.
+    #[allow(clippy::type_complexity)]
+    fn map_open_links(&self) -> Vec<(LinkId, LinkKind, Option<AdapterTransport>, Option<LinkId>)> {
+        let open = self.links.lock().unwrap();
+        let rows = self.same_neighbour.lock().unwrap();
+        let kinds: HashMap<_, _> = open.iter().map(|e| (e.id, e.kind)).collect();
+        open.iter()
+            .map(|entry| {
+                let kind = LinkKind::from(entry.kind);
+                let transport = entry.transport.filter(|_| kind == LinkKind::DirectWifi);
+                let same = rows
+                    .values()
+                    .filter(|group| group.contains(&entry.id))
+                    .flatten()
+                    .copied()
+                    .filter(|id| *id < entry.id && kinds.get(id) == Some(&entry.kind))
+                    .min();
+                (entry.id, kind, transport, same)
+            })
+            .collect()
+    }
+
     fn note_same_neighbour(&self, links: &[LinkId]) {
         let open = self.links.lock().unwrap();
         let mut rows = self.same_neighbour.lock().unwrap();

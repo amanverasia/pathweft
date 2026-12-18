@@ -23,6 +23,7 @@ import android.widget.TextView
 /** What a tap on the Network screen asks for. */
 internal interface NetworkActions {
     fun run(action: Action)
+    fun openMap()
     fun openPerson(id: String)
     fun writeTo(id: String, name: String)
     fun addPerson()
@@ -38,12 +39,12 @@ internal interface RowView {
 
 internal enum class ButtonStyle { QUIET, GO, FIX }
 
-private fun Look.shape(color: Int, radius: Float = 12f) = GradientDrawable().apply { cornerRadius = dp(radius); setColor(color) }
+internal fun Look.shape(color: Int, radius: Float = 12f) = GradientDrawable().apply { cornerRadius = dp(radius); setColor(color) }
 
-private fun Look.ripple(content: android.graphics.drawable.Drawable?) =
+internal fun Look.ripple(content: android.graphics.drawable.Drawable?) =
     RippleDrawable(ColorStateList.valueOf((ink and 0x00FFFFFF) or 0x22000000), content, if (content == null) ColorDrawable(0xFFFFFFFF.toInt()) else null)
 
-private fun Look.button(context: Context, style: ButtonStyle): Button = Button(context).apply {
+internal fun Look.button(context: Context, style: ButtonStyle): Button = Button(context).apply {
     val (fill, ink) = when (style) {
         ButtonStyle.QUIET -> bar to this@button.ink
         ButtonStyle.GO -> live to onLive
@@ -63,7 +64,7 @@ private fun Look.button(context: Context, style: ButtonStyle): Button = Button(c
     gravity = Gravity.CENTER
 }
 
-private fun Look.divider(context: Context) = View(context).apply {
+internal fun Look.divider(context: Context) = View(context).apply {
     setBackgroundColor(line)
     layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, 1.coerceAtLeast(px(1f)))
 }
@@ -78,6 +79,31 @@ private fun Button.show(label: String?) {
     if (label == null) { visibility = View.GONE; return }
     if (text.toString() != label) text = label
     visibility = View.VISIBLE
+}
+
+internal class MapLinkRow(context: Context, look: Look, actions: NetworkActions) : LinearLayout(context), RowView {
+    private val label = look.label(16f, look.ink, look.semibold)
+
+    init {
+        id = R.id.network_map
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(look.px(20f), look.px(6f), look.px(20f), look.px(6f))
+        minimumHeight = look.px(48f)
+        background = look.ripple(null)
+        addView(ImageView(context).apply {
+            setImageResource(R.drawable.ic_map)
+            setColorFilter(look.live)
+            background = look.shape(look.tint)
+            val inset = look.px(6f)
+            setPadding(inset, inset, inset, inset)
+        }, LayoutParams(look.px(36f), look.px(36f)).apply { marginEnd = look.px(12f) })
+        addView(label)
+        setOnClickListener { actions.openMap() }
+    }
+
+    override fun getAccessibilityClassName() = Button::class.java.name
+    override fun accepts(item: Item) = item is Item.MapLink
+    override fun bind(item: Item) { label.text = (item as Item.MapLink).label }
 }
 
 /** Something that waits for the owner: one sentence and one button. */
@@ -531,6 +557,7 @@ internal class RowList(private val container: ViewGroup, private val look: Look,
         is Item.Person -> PersonRow(container.context, look, actions)
         is Item.Heading -> HeadingRow(container.context, look)
         is Item.Note -> NoteRow(container.context, look, actions)
+        is Item.MapLink -> MapLinkRow(container.context, look, actions)
         is Item.Actions -> ActionsRow(container.context, look, actions)
         is Item.Relay -> RelayRow(container.context, look, actions)
         is Item.Log -> LogRow(container.context, look)
