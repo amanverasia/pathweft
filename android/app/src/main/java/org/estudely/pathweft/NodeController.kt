@@ -86,6 +86,8 @@ object NodeController {
             awareInUse = { wifiAware.inUse() },
             awareSlotActive = { slot -> wifiAware.hasActiveSlot(slot) },
             lanLinked = { LanInput.parse(snapshot).links > 0 },
+            pauseAware = { onPaused -> wifiAware.pauseForWifiDirect(onPaused) },
+            resumeAware = { wifiAware.resumeFromWifiDirect() },
         )
         GroupActionsNames.load(app)
         worker.submit {

@@ -56,6 +56,10 @@ internal class WifiDirectTransport(
     private val awareSlotActive: (String) -> Boolean,
     /** This phone has a working same-router Wi-Fi link (advertised as `l=1`). */
     private val lanLinked: () -> Boolean,
+    /** Pauses idle Wi-Fi Aware before Wi-Fi Direct opens a window on single-slot radios. */
+    private val pauseAware: ((WifiAwareTransport.PauseResult) -> Unit) -> Unit = { it(WifiAwareTransport.PauseResult.ALREADY_FREE) },
+    /** Resumes Wi-Fi Aware once Wi-Fi Direct returns to idle. */
+    private val resumeAware: () -> Unit = {},
 ) {
     private val hasFeature: Boolean = try {
         app.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT)
@@ -92,14 +96,16 @@ internal class WifiDirectTransport(
     private var ticking = false
     private var tickingSlow = false
     private var windowsScheduled = false
+    private val lifecycle = DirectRadioLifecycle()
+    private var awareReleaseTask: Runnable? = null
     /** Incremented whenever leaving discovery so late DNS-SD callbacks are ignored. */
     private var discoveryEpoch = 0L
     /** Only TXT callbacks bound to the active [discoveryEpoch] after `addServiceRequest` succeeds are accepted. */
     private var txtAcceptingEpoch = -1L
     /** Whether current Android P2P group state has been observed or probed for this session. */
     private var groupStateKnown = false
-    private var probeInFlight = false
-    private var probeGeneration = 0L
+    private var probeTimeoutTask: Runnable? = null
+    private val removalTimeoutTasks = HashMap<GroupKey, Runnable>()
     private var pendingProbeOpen: Boolean? = null
     private var pendingPostRemoveOpen: Boolean? = null
     /** A group that is not ours exists (another app, or the system): no window opens, and it is never touched. */
@@ -110,11 +116,6 @@ internal class WifiDirectTransport(
     private val bridges = HashMap<String, BleRawPipeBridge>()
     /** Confirmed Pathweft groups (created or joined by us) kept for removal or post-loss reconciliation. */
     private val confirmedGroups = LinkedHashSet<GroupKey>()
-    /** Unconfirmed own `createGroup` requests ended before Android formed them: removed only if formed as owner. */
-    private val pendingOwnerCreates = ArrayDeque<String>()
-    /** Verified removals currently in flight so the channel stays open until Android finishes them. */
-    private val pendingRemovals = HashSet<GroupKey>()
-    private val cleanup = CleanupReconciler()
     /** Bumped whenever a group ends or everything stops: late results of sockets and Android are dropped. */
     private val generation = AtomicLong(0)
     private val pendingLock = Any()
@@ -126,7 +127,7 @@ internal class WifiDirectTransport(
         var groupInterface: String? = null
     }
 
-    private data class GroupKey(val name: String, val owner: Boolean)
+    internal data class GroupKey(val name: String, val owner: Boolean)
 
     private class OwnerListener(val server: ServerSocket, val address: Inet4Address, val prefix: Int)
 
@@ -152,9 +153,11 @@ internal class WifiDirectTransport(
     private val closeTask = Runnable { closeChannelWhenIdle() }
     private var giveUpTask: Runnable? = null
     private val reconcileTask = Runnable {
-        cleanup.onScheduledRun()
-        if (hasPermission() && (enabled || (!cleanup.exhausted && hasCleanupWork()))) {
+        lifecycle.cleanup.onScheduledRun()
+        if (hasPermission() && (enabled || (!lifecycle.cleanup.exhausted && hasCleanupWork()))) {
             probeGroupState(openAfter = null)
+        } else {
+            abandonPendingCleanup()
         }
     }
     /** The last Wi-Fi P2P state Android reported; only true after an off transition from an active state. */
@@ -293,12 +296,14 @@ internal class WifiDirectTransport(
         if (changed && enabled) stopSession()
         enabled = true
         adapterPath = path
-        pendingRemovals.clear()
-        cleanup.startNewSession()
+        lifecycle.clearPendingRemovals()
+        cancelAllRemovalTimeouts()
+        lifecycle.cleanup.startNewSession()
         cancelGiveUp()
         cancelReconcile()
         if (!hasPermission()) {
             stopSession()
+            abandonPendingCleanup()
             return
         }
         registerReceiver()
@@ -311,33 +316,43 @@ internal class WifiDirectTransport(
         enabled = false
         adapterPath = null
         clearErrors()
-        probeInFlight = false
-        probeGeneration += 1
+        invalidateProbeAndTimeout()
+        cancelAwareReleaseWait()
         pendingProbeOpen = null
         pendingPostRemoveOpen = null
         groupStateKnown = false
         setBlocked(false)
         p2pEnabled = null
         setP2pOff(false)
-        cancelReconcile()
         stopSession()
         handler?.removeCallbacks(windowTask)
         handler?.removeCallbacks(tickTask)
         windowsScheduled = false
         ticking = false
         tickingSlow = false
+        if (!wifiOn() || !hasPermission()) {
+            abandonPendingCleanup()
+            return
+        }
+        if (confirmedGroups.isNotEmpty() &&
+            lifecycle.pendingRemovals.isEmpty() &&
+            !lifecycle.cleanup.scheduled &&
+            !lifecycle.cleanup.exhausted
+        ) {
+            scheduleReconcile()
+        }
         // A forming owner group or pending cleanup must still be observed for a bounded time.
-        if (pendingOwnerCreates.isEmpty() && pendingRemovals.isEmpty() && !cleanup.scheduled) {
+        if (!lifecycle.hasActiveDisabledCleanup(confirmedGroups.isNotEmpty())) {
             cancelGiveUp()
             unregisterReceiver()
-        } else {
-            scheduleGiveUp(cleanup.generation)
+        } else if (giveUpTask == null) {
+            scheduleGiveUp(lifecycle.cleanup.generation)
         }
     }
 
     private fun cancelReconcile() {
         handler?.removeCallbacks(reconcileTask)
-        cleanup.onScheduledRun()
+        lifecycle.cleanup.onScheduledRun()
     }
 
     private fun cancelGiveUp() {
@@ -357,21 +372,105 @@ internal class WifiDirectTransport(
 
     /**
      * An unconfirmed owner group creation that ended before forming has not shown up: make give-up terminal for
-     * [cGen] only while retaining confirmed ownership on disk for future enabled sessions.
+     * [cGen] while canceling any outstanding probe and retaining confirmed ownership on disk for future enabled sessions.
      */
     @TargetApi(33)
     private fun giveUpStale(cGen: Long) {
-        if (!cleanup.tryGiveUp(cGen)) return
-        pendingOwnerCreates.clear()
-        pendingRemovals.clear()
+        if (!lifecycle.onGiveUp(cGen)) return
+        cancelGiveUp()
         cancelReconcile()
+        cancelProbeTimeout()
+        cancelAllRemovalTimeouts()
+        pendingProbeOpen = null
         closeChannelWhenIdle()
         if (!enabled) unregisterReceiver()
+    }
+
+    @TargetApi(33)
+    private fun abandonPendingCleanup() {
+        cancelGiveUp()
+        cancelReconcile()
+        cancelProbeTimeout()
+        cancelAllRemovalTimeouts()
+        pendingProbeOpen = null
+        lifecycle.abandonPendingCleanup()
+        closeChannelWhenIdle()
+        if (!enabled) unregisterReceiver()
+    }
+
+    private fun cancelRemovalTimeout(key: GroupKey) {
+        removalTimeoutTasks.remove(key)?.let { handler?.removeCallbacks(it) }
+    }
+
+    private fun cancelAllRemovalTimeouts() {
+        for (task in removalTimeoutTasks.values) handler?.removeCallbacks(task)
+        removalTimeoutTasks.clear()
+    }
+
+    @TargetApi(33)
+    private fun scheduleRemovalTimeout(key: GroupKey, cGen: Long, token: Long) {
+        cancelRemovalTimeout(key)
+        lateinit var task: Runnable
+        task = Runnable {
+            if (removalTimeoutTasks[key] === task) removalTimeoutTasks.remove(key)
+            onRemovalTimeout(key, cGen, token)
+        }
+        removalTimeoutTasks[key] = task
+        if (handler?.postDelayed(task, REMOVAL_CALLBACK_TIMEOUT_MS) != true) {
+            removalTimeoutTasks.remove(key)
+            onRemovalTimeout(key, cGen, token)
+        }
+    }
+
+    @TargetApi(33)
+    private fun onRemovalTimeout(key: GroupKey, cGen: Long, token: Long) {
+        if (!lifecycle.onRemovalCallbackTimeout(key, cGen, token)) return
+        finishRemoval(key, succeeded = false, cGen = cGen)
+    }
+
+    private fun cancelProbeTimeout() {
+        probeTimeoutTask?.let { handler?.removeCallbacks(it) }
+        probeTimeoutTask = null
+    }
+
+    private fun invalidateProbeAndTimeout() {
+        cancelProbeTimeout()
+        lifecycle.invalidateProbe()
+    }
+
+    @TargetApi(33)
+    private fun scheduleProbeTimeout(pGen: Long) {
+        cancelProbeTimeout()
+        val task = Runnable {
+            probeTimeoutTask = null
+            onProbeTimeout(pGen)
+        }
+        probeTimeoutTask = task
+        if (handler?.postDelayed(task, PROBE_TIMEOUT_MS) != true) {
+            probeTimeoutTask = null
+        }
+    }
+
+    @TargetApi(33)
+    private fun onProbeTimeout(pGen: Long) {
+        if (!lifecycle.onProbeTimeout(pGen)) return
+        pendingProbeOpen = null
+        finishFailedProbe()
+    }
+
+    @TargetApi(33)
+    private fun finishFailedProbe() {
+        if (!lifecycle.cleanup.exhausted && hasCleanupWork() && hasPermission() && wifiOn()) {
+            scheduleReconcile()
+        } else {
+            abandonPendingCleanup()
+        }
     }
 
     /** Ends the group, the window and the channel, and forgets the window (but not the backoff). */
     @TargetApi(33)
     private fun stopSession() {
+        cancelAwareReleaseWait()
         handler?.removeCallbacks(tickTask)
         ticking = false
         tickingSlow = false
@@ -422,6 +521,7 @@ internal class WifiDirectTransport(
         }
         if (!hasPermission()) {
             stopSession()
+            abandonPendingCleanup()
             return
         }
         if (!wifiOn() || p2pOff) {
@@ -442,14 +542,106 @@ internal class WifiDirectTransport(
             return
         }
         if (wasIdle) {
-            if (ensureChannel() == null) {
-                policy.stop()
-                setChannelError("Wi-Fi Direct could not start.")
+            val pauseGen = lifecycle.awareYield.beginAcquire()
+            if (pauseGen != null) {
+                clearErrors()
+                pauseAware { result ->
+                    if (!post { onAwarePauseAcknowledged(pauseGen, result) } &&
+                        result != WifiAwareTransport.PauseResult.BUSY
+                    ) {
+                        resumeAware()
+                    }
+                }
                 return
             }
-            clearErrors()
-            startLooking()
+            if (!lifecycle.awareYield.waitingForRelease) {
+                startWindowDiscovery()
+            }
+            return
         }
+        if (!lifecycle.awareYield.waitingForRelease) ensureTicking()
+    }
+
+    @TargetApi(33)
+    private fun onAwarePauseAcknowledged(pauseGen: Long, result: WifiAwareTransport.PauseResult) {
+        val outcome = lifecycle.awareYield.onPauseAcknowledged(pauseGen, result) ?: return
+        val eligible = enabled &&
+            !adapterPath.isNullOrBlank() &&
+            hasPermission() &&
+            wifiOn() &&
+            !p2pOff &&
+            !foreignGroup &&
+            policy.phase() == Phase.LOOKING
+        when (outcome) {
+            AwareYieldState.AcquireOutcome.BUSY -> {
+                if (policy.phase() != Phase.IDLE) policy.stop()
+                closeChannelWhenIdle()
+            }
+            AwareYieldState.AcquireOutcome.WAIT_FOR_RELEASE -> {
+                if (!eligible) {
+                    cancelAwareReleaseWait()
+                    if (policy.phase() != Phase.IDLE) policy.stop()
+                    closeChannelWhenIdle()
+                } else {
+                    scheduleAwareReleaseStart(pauseGen)
+                }
+            }
+            AwareYieldState.AcquireOutcome.READY_NOW -> {
+                if (!eligible) {
+                    if (policy.phase() != Phase.IDLE) policy.stop()
+                    closeChannelWhenIdle()
+                } else {
+                    startWindowDiscovery()
+                }
+            }
+        }
+    }
+
+    private fun cancelAwareReleaseWait() {
+        awareReleaseTask?.let { handler?.removeCallbacks(it) }
+        awareReleaseTask = null
+        lifecycle.awareYield.cancelReleaseWait()
+    }
+
+    @TargetApi(33)
+    private fun scheduleAwareReleaseStart(waitGen: Long) {
+        awareReleaseTask?.let { handler?.removeCallbacks(it) }
+        val task = Runnable {
+            awareReleaseTask = null
+            onAwareReleased(waitGen)
+        }
+        awareReleaseTask = task
+        if (handler?.postDelayed(task, AWARE_RELEASE_DELAY_MS) != true) {
+            awareReleaseTask = null
+            onAwareReleased(waitGen)
+        }
+    }
+
+    @TargetApi(33)
+    private fun onAwareReleased(waitGen: Long) {
+        if (!lifecycle.awareYield.finishReleaseWait(waitGen)) return
+        if (!enabled || adapterPath.isNullOrBlank() || !hasPermission() || !wifiOn() || p2pOff || foreignGroup) {
+            if (policy.phase() != Phase.IDLE) policy.stop()
+            closeChannelWhenIdle()
+            return
+        }
+        if (policy.phase() != Phase.LOOKING) {
+            closeChannelWhenIdle()
+            return
+        }
+        startWindowDiscovery()
+    }
+
+    @TargetApi(33)
+    private fun startWindowDiscovery() {
+        if (ensureChannel() == null) {
+            policy.stop()
+            setChannelError("Wi-Fi Direct could not start.")
+            closeChannelWhenIdle()
+            return
+        }
+        clearErrors()
+        startLooking()
         ensureTicking()
     }
 
@@ -488,14 +680,17 @@ internal class WifiDirectTransport(
         val self = readSelf()
         handle(policy.tick(self))
         val phase = policy.phase()
-        if (channel != null && phase in ADVERTISING && !foreignGroup) syncAd(self)
+        val waitingForAware = lifecycle.awareYield.waitingForRelease
+        if (channel != null && phase in ADVERTISING && !foreignGroup && !waitingForAware) syncAd(self)
+        val discoverInterval = if (requestAdded) REDISCOVER_MS else REQUEST_RETRY_MS
         if ((phase == Phase.LOOKING || phase == Phase.LISTED) &&
             !foreignGroup &&
-            SystemClock.elapsedRealtime() - lastDiscoverMs >= REDISCOVER_MS
+            !waitingForAware &&
+            SystemClock.elapsedRealtime() - lastDiscoverMs >= discoverInterval
         ) {
             if (requestAdded) discover() else addRequest()
         }
-        ensureTicking()
+        if (!waitingForAware) ensureTicking()
     }
 
     @TargetApi(33)
@@ -534,28 +729,44 @@ internal class WifiDirectTransport(
         if (lost == null || lost !== channel) return
         val former = request
         channel = null
-        probeInFlight = false
-        probeGeneration += 1
+        cancelProbeTimeout()
+        cancelAllRemovalTimeouts()
+        awareReleaseTask?.let { handler?.removeCallbacks(it) }
+        awareReleaseTask = null
         discoveryEpoch += 1
         txtAcceptingEpoch = -1L
         generation.incrementAndGet()
         closeLinks()
         request = null
-        if (former != null) {
+        val formerOwnerCreate = if (former != null) {
             if (former.formed) {
                 addConfirmedGroup(GroupKey(former.networkName, former.owner))
+                null
             } else if (former.owner) {
-                addPendingOwnerCreate(former.networkName)
+                former.networkName
+            } else {
+                null
             }
+        } else {
+            null
         }
-        pendingRemovals.clear()
         publishedAd = null
         requestAdded = false
         groupStateKnown = false
         setBlocked(false)
         policy.stop()
-        if (!cleanup.exhausted && hasCleanupWork() && hasPermission() && wifiOn()) {
+        val act = lifecycle.onChannelLost(
+            formerOwnerCreate = formerOwnerCreate,
+            hasOtherCleanupWork = confirmedGroups.isNotEmpty() || storedOwnedGroupName() != null,
+            canReconcile = hasPermission() && wifiOn(),
+        )
+        if (act.armGiveUp && giveUpTask == null) scheduleGiveUp(lifecycle.cleanup.generation)
+        if (act.reconcile) {
             scheduleReconcile()
+        } else if (act.abandon) {
+            abandonPendingCleanup()
+        } else {
+            closeChannelWhenIdle()
         }
     }
 
@@ -725,9 +936,9 @@ internal class WifiDirectTransport(
     private fun endDiscovery(closeChannel: Boolean) {
         discoveryEpoch += 1
         txtAcceptingEpoch = -1L
-        val ch = channel ?: return
+        val ch = channel
         val p2p = manager
-        if (p2p != null) {
+        if (ch != null && p2p != null) {
             runCatching { p2p.stopPeerDiscovery(ch, null) }
             runCatching { p2p.clearServiceRequests(ch, null) }
             runCatching { p2p.clearLocalServices(ch, null) }
@@ -742,12 +953,8 @@ internal class WifiDirectTransport(
     private fun closeChannelWhenIdle() {
         handler?.removeCallbacks(closeTask)
         val ch = channel
-        if (request != null ||
-            pendingOwnerCreates.isNotEmpty() ||
-            pendingRemovals.isNotEmpty() ||
-            probeInFlight ||
-            policy.phase() != Phase.IDLE
-        ) {
+        val phaseIsIdle = policy.phase() == Phase.IDLE
+        if (!lifecycle.canCloseIdleChannel(hasRequest = request != null, phaseIsIdle = phaseIsIdle)) {
             return
         }
         val wait = removingUntilMs - SystemClock.elapsedRealtime()
@@ -758,10 +965,10 @@ internal class WifiDirectTransport(
         if (ch != null) {
             runCatching { ch.close() }
             channel = null
-            probeInFlight = false
-            probeGeneration += 1
+            invalidateProbeAndTimeout()
         }
-        if (!enabled && pendingOwnerCreates.isEmpty() && pendingRemovals.isEmpty() && !cleanup.scheduled) {
+        lifecycle.tryReleaseAwareIfIdle(hasRequest = request != null, phaseIsIdle = phaseIsIdle, resumeAware = resumeAware)
+        if (!enabled && !lifecycle.hasActiveDisabledCleanup(confirmedGroups.isNotEmpty())) {
             cancelGiveUp()
             unregisterReceiver()
         }
@@ -1215,13 +1422,16 @@ internal class WifiDirectTransport(
             wantedName = wanted?.networkName,
             wantedOwner = wanted?.owner,
             confirmed = confirmedGroups.map { it.name to it.owner },
-            pendingOwnerCreates = pendingOwnerCreates,
+            pendingOwnerCreates = lifecycle.pendingOwnerCreates,
             storedOwnedName = storedOwnedGroupName(),
         )
     }
 
     private fun hasCleanupWork(): Boolean =
-        confirmedGroups.isNotEmpty() || pendingOwnerCreates.isNotEmpty() || pendingRemovals.isNotEmpty() || storedOwnedGroupName() != null
+        confirmedGroups.isNotEmpty() ||
+            lifecycle.pendingOwnerCreates.isNotEmpty() ||
+            lifecycle.pendingRemovals.isNotEmpty() ||
+            storedOwnedGroupName() != null
 
     private fun addConfirmedGroup(key: GroupKey) {
         if (confirmedGroups.contains(key)) return
@@ -1233,20 +1443,23 @@ internal class WifiDirectTransport(
     }
 
     private fun addPendingOwnerCreate(name: String) {
-        if (name in pendingOwnerCreates) return
-        while (pendingOwnerCreates.size >= MAX_STALE_NAMES) pendingOwnerCreates.removeFirst()
-        pendingOwnerCreates.addLast(name)
+        lifecycle.addPendingOwnerCreate(name, MAX_STALE_NAMES)
     }
 
     private fun scheduleReconcile() {
-        if (!hasPermission() || !wifiOn()) return
-        if (!cleanup.trySchedule()) return
-        handler?.removeCallbacks(reconcileTask)
-        handler?.postDelayed(reconcileTask, RECONCILE_AFTER_LOSS_MS)
+        when (lifecycle.onReconcileRequested(hasPermission() && wifiOn())) {
+            DirectRadioLifecycle.ReconcileOutcome.SCHEDULED -> {
+                handler?.removeCallbacks(reconcileTask)
+                handler?.postDelayed(reconcileTask, RECONCILE_AFTER_LOSS_MS)
+            }
+            DirectRadioLifecycle.ReconcileOutcome.ALREADY_SCHEDULED -> {}
+            DirectRadioLifecycle.ReconcileOutcome.ABANDONED -> abandonPendingCleanup()
+        }
     }
 
     @TargetApi(33)
     private fun onForeignGroupDetected() {
+        cancelAwareReleaseWait()
         setBlocked(true)
         if (request != null) invalidateLostRequest()
         if (policy.phase() != Phase.IDLE) {
@@ -1263,11 +1476,22 @@ internal class WifiDirectTransport(
     @TargetApi(33)
     @SuppressLint("MissingPermission")
     private fun probeGroupState(openAfter: Boolean?) {
-        if (!enabled && (cleanup.exhausted || !hasCleanupWork())) return
-        if (enabled && adapterPath.isNullOrBlank()) return
-        if (!hasPermission()) return
+        if (!enabled && (lifecycle.cleanup.exhausted || !hasCleanupWork())) {
+            abandonPendingCleanup()
+            return
+        }
+        if (enabled && adapterPath.isNullOrBlank()) {
+            closeChannelWhenIdle()
+            return
+        }
+        if (!hasPermission()) {
+            pendingProbeOpen = null
+            abandonPendingCleanup()
+            return
+        }
         if (!wifiOn() || p2pOff) {
             pendingProbeOpen = null
+            abandonPendingCleanup()
             return
         }
         if (enabled && openAfter != null) {
@@ -1275,19 +1499,29 @@ internal class WifiDirectTransport(
         } else if (!enabled) {
             pendingProbeOpen = null
         }
-        val p2p = manager ?: return
+        val p2p = manager ?: run {
+            pendingProbeOpen = null
+            finishFailedProbe()
+            return
+        }
         val ch = ensureChannel() ?: run {
             if (enabled) setChannelError("Wi-Fi Direct could not start.")
+            pendingProbeOpen = null
+            finishFailedProbe()
             return
         }
         if (enabled) setChannelError(null)
-        if (probeInFlight) return
-        probeInFlight = true
-        val pGen = probeGeneration
+        val pGen = lifecycle.beginProbe() ?: return
+        scheduleProbeTimeout(pGen)
         val requested = runCatching {
             p2p.requestGroupInfo(ch) { current ->
-                if (pGen == probeGeneration) probeInFlight = false
-                if (channel !== ch || pGen != probeGeneration || (!enabled && (cleanup.exhausted || !hasCleanupWork()))) {
+                val currentProbe = lifecycle.completeProbe(pGen)
+                if (currentProbe) cancelProbeTimeout()
+                if (channel !== ch ||
+                    !currentProbe ||
+                    (!enabled && (lifecycle.cleanup.exhausted || !hasCleanupWork()))
+                ) {
+                    closeChannelWhenIdle()
                     return@requestGroupInfo
                 }
                 val openWanted = if (enabled) pendingProbeOpen else null
@@ -1296,14 +1530,21 @@ internal class WifiDirectTransport(
                     setBlocked(false)
                     groupStateKnown = true
                     confirmedGroups.clear()
-                    pendingOwnerCreates.clear()
+                    lifecycle.pendingOwnerCreates.clear()
                     if (request != null && request?.formed == true) {
                         invalidateLostRequest()
                     }
-                    if (request == null && pendingRemovals.isEmpty()) {
+                    if (request == null && lifecycle.pendingRemovals.isEmpty()) {
                         forgetOwnedGroupName()
                     }
-                    cleanup.onCleanupComplete()
+                    if (confirmedGroups.isEmpty() &&
+                        lifecycle.pendingOwnerCreates.isEmpty() &&
+                        lifecycle.pendingRemovals.isEmpty() &&
+                        !lifecycle.cleanup.scheduled
+                    ) {
+                        lifecycle.cleanup.onCleanupComplete()
+                        cancelGiveUp()
+                    }
                     if (enabled && openWanted != null && policy.phase() == Phase.IDLE) {
                         openWindow(forced = openWanted)
                     } else {
@@ -1323,9 +1564,12 @@ internal class WifiDirectTransport(
                     GroupMatch.FOREIGN, GroupMatch.ROLE_MISMATCH_WANTED -> {
                         groupStateKnown = true
                         confirmedGroups.clear()
-                        pendingOwnerCreates.clear()
+                        lifecycle.pendingOwnerCreates.clear()
                         forgetOwnedGroupName()
-                        cleanup.onCleanupComplete()
+                        if (lifecycle.pendingRemovals.isEmpty() && !lifecycle.cleanup.scheduled) {
+                            lifecycle.cleanup.onCleanupComplete()
+                            cancelGiveUp()
+                        }
                         if (!enabled) {
                             setBlocked(true)
                             closeChannelWhenIdle()
@@ -1341,9 +1585,10 @@ internal class WifiDirectTransport(
             }
         }.isSuccess
         if (!requested) {
-            probeInFlight = false
+            invalidateProbeAndTimeout()
+            pendingProbeOpen = null
             if (enabled) setChannelError("Wi-Fi Direct could not start.")
-            closeChannelWhenIdle()
+            finishFailedProbe()
         }
     }
 
@@ -1359,7 +1604,7 @@ internal class WifiDirectTransport(
         closeLinks()
         confirmedGroups.remove(GroupKey(had.networkName, had.owner))
         if (had.owner) {
-            pendingOwnerCreates.remove(had.networkName)
+            lifecycle.pendingOwnerCreates.remove(had.networkName)
             if (storedOwnedGroupName() == had.networkName) forgetOwnedGroupName()
         }
         val action = when {
@@ -1378,11 +1623,15 @@ internal class WifiDirectTransport(
             setBlocked(false)
             groupStateKnown = true
             if (wanted != null && wanted.formed) handle(policy.onGroupGone())
-            if (request == null && pendingOwnerCreates.isEmpty() && pendingRemovals.isEmpty()) {
+            if (request == null && lifecycle.pendingOwnerCreates.isEmpty() && lifecycle.pendingRemovals.isEmpty()) {
                 confirmedGroups.clear()
                 forgetOwnedGroupName()
             }
-            if (!enabled) closeChannelWhenIdle()
+            if (!enabled ||
+                (policy.phase() == Phase.IDLE && !lifecycle.probeInFlight && !lifecycle.awareYield.waitingForRelease)
+            ) {
+                closeChannelWhenIdle()
+            }
             return
         }
         if (group == null) {
@@ -1444,20 +1693,24 @@ internal class WifiDirectTransport(
         if (wanted.formed) {
             val key = GroupKey(wanted.networkName, wanted.owner)
             addConfirmedGroup(key)
-            pendingRemovals.clear()
-            cleanup.startNewCleanup()
+            lifecycle.clearPendingRemovals()
+            cancelAllRemovalTimeouts()
+            lifecycle.cleanup.startNewCleanup()
             cancelGiveUp()
             cancelReconcile()
+            if (hasPermission() && wifiOn()) {
+                scheduleGiveUp(lifecycle.cleanup.generation)
+            }
             if (ch == null || p2p == null || !hasPermission()) {
-                if (hasPermission() && wifiOn()) scheduleReconcile()
+                if (hasPermission() && wifiOn()) scheduleReconcile() else abandonPendingCleanup()
                 return
             }
-            pendingRemovals.add(key)
-            removeVerifiedGroup(ch, key, attempt = 1, cGen = cleanup.generation)
+            lifecycle.pendingRemovals.add(key)
+            removeVerifiedGroup(ch, key, attempt = 1, cGen = lifecycle.cleanup.generation)
         } else if (wanted.owner) {
             // Own unconfirmed createGroup: only remove later if Android actually forms it with owner role.
             addPendingOwnerCreate(wanted.networkName)
-            scheduleGiveUp(cleanup.generation)
+            scheduleGiveUp(lifecycle.cleanup.generation)
         } else if (ch != null && p2p != null && hasPermission()) {
             // Never record an unconfirmed client target name as removal evidence; only cancel the pending connect.
             runCatching { p2p.cancelConnect(ch, null) }
@@ -1467,32 +1720,46 @@ internal class WifiDirectTransport(
     @TargetApi(33)
     @SuppressLint("MissingPermission")
     private fun removeStaleGroup(name: String, isOwner: Boolean) {
-        if (!cleanup.canStartRemoval() || !hasPermission()) {
-            closeChannelWhenIdle()
+        if (!lifecycle.cleanup.canStartRemoval() || !hasPermission()) {
+            abandonPendingCleanup()
             return
         }
-        val p2p = manager ?: return
-        val ch = ensureChannel() ?: return
+        val p2p = manager ?: run {
+            finishFailedProbe()
+            return
+        }
+        val ch = ensureChannel() ?: run {
+            finishFailedProbe()
+            return
+        }
         val key = GroupKey(name, isOwner)
-        if (key in pendingRemovals) return
-        pendingRemovals.add(key)
-        removeVerifiedGroup(ch, key, attempt = 1, cGen = cleanup.generation)
+        if (key in lifecycle.pendingRemovals) return
+        if (giveUpTask == null && wifiOn()) scheduleGiveUp(lifecycle.cleanup.generation)
+        lifecycle.pendingRemovals.add(key)
+        removeVerifiedGroup(ch, key, attempt = 1, cGen = lifecycle.cleanup.generation)
     }
 
     @TargetApi(33)
     @SuppressLint("MissingPermission")
     private fun removeVerifiedGroup(ch: WifiP2pManager.Channel, key: GroupKey, attempt: Int, cGen: Long) {
-        if (!cleanup.isCurrent(cGen)) return
+        if (!lifecycle.cleanup.isCurrent(cGen)) return
         val p2p = manager
         if (channel !== ch || p2p == null || !hasPermission()) {
             finishRemoval(key, succeeded = false, cGen = cGen)
             return
         }
+        val infoToken = lifecycle.beginRemovalAttempt(key, cGen) ?: return
+        scheduleRemovalTimeout(key, cGen, infoToken)
         val asked = runCatching {
             p2p.requestGroupInfo(ch) { current ->
-                if (!cleanup.isCurrent(cGen)) return@requestGroupInfo
+                if (!lifecycle.isCurrentRemovalAttempt(key, cGen, infoToken)) {
+                    closeChannelWhenIdle()
+                    return@requestGroupInfo
+                }
+                cancelRemovalTimeout(key)
                 if (channel !== ch) {
-                    pendingRemovals.remove(key)
+                    lifecycle.removePendingRemoval(key)
+                    closeChannelWhenIdle()
                     return@requestGroupInfo
                 }
                 if (current == null) {
@@ -1509,17 +1776,51 @@ internal class WifiDirectTransport(
                     }
                     return@requestGroupInfo
                 }
+                val removeToken = lifecycle.beginRemovalAttempt(key, cGen) ?: run {
+                    closeChannelWhenIdle()
+                    return@requestGroupInfo
+                }
+                scheduleRemovalTimeout(key, cGen, removeToken)
                 removingUntilMs = SystemClock.elapsedRealtime() + REMOVE_GRACE_MS
                 val removed = runCatching {
                     p2p.removeGroup(ch, listener(
-                        onSuccess = { if (channel === ch && cleanup.isCurrent(cGen)) finishRemoval(key, succeeded = true, cGen = cGen) },
+                        onSuccess = {
+                            if (!lifecycle.isCurrentRemovalAttempt(key, cGen, removeToken)) {
+                                closeChannelWhenIdle()
+                                return@listener
+                            }
+                            cancelRemovalTimeout(key)
+                            if (channel === ch) {
+                                finishRemoval(key, succeeded = true, cGen = cGen)
+                            } else {
+                                lifecycle.removePendingRemoval(key)
+                                closeChannelWhenIdle()
+                            }
+                        },
                         onFailure = {
-                            if (channel !== ch || !cleanup.isCurrent(cGen)) return@listener
+                            if (!lifecycle.isCurrentRemovalAttempt(key, cGen, removeToken)) {
+                                closeChannelWhenIdle()
+                                return@listener
+                            }
+                            cancelRemovalTimeout(key)
+                            if (channel !== ch) {
+                                lifecycle.removePendingRemoval(key)
+                                closeChannelWhenIdle()
+                                return@listener
+                            }
                             if (attempt < MAX_REMOVE_RETRIES && hasPermission() && wifiOn()) {
                                 handler?.postDelayed(
                                     {
-                                        if (!cleanup.isCurrent(cGen)) return@postDelayed
-                                        if (channel === ch) removeVerifiedGroup(ch, key, attempt + 1, cGen) else pendingRemovals.remove(key)
+                                        if (!lifecycle.isCurrentRemovalAttempt(key, cGen, removeToken)) {
+                                            closeChannelWhenIdle()
+                                            return@postDelayed
+                                        }
+                                        if (channel === ch) {
+                                            removeVerifiedGroup(ch, key, attempt + 1, cGen)
+                                        } else {
+                                            lifecycle.removePendingRemoval(key)
+                                            closeChannelWhenIdle()
+                                        }
                                     },
                                     REMOVE_RETRY_MS,
                                 )
@@ -1529,27 +1830,41 @@ internal class WifiDirectTransport(
                         },
                     ))
                 }.isSuccess
-                if (!removed) finishRemoval(key, succeeded = false, cGen = cGen)
+                if (!removed) {
+                    cancelRemovalTimeout(key)
+                    finishRemoval(key, succeeded = false, cGen = cGen)
+                }
             }
         }.isSuccess
-        if (!asked) finishRemoval(key, succeeded = false, cGen = cGen)
+        if (!asked) {
+            cancelRemovalTimeout(key)
+            finishRemoval(key, succeeded = false, cGen = cGen)
+        }
     }
 
     @TargetApi(33)
     private fun finishRemoval(key: GroupKey, succeeded: Boolean, cGen: Long) {
-        if (!cleanup.isCurrent(cGen)) return
-        pendingRemovals.remove(key)
+        if (!lifecycle.cleanup.isCurrent(cGen)) return
+        cancelRemovalTimeout(key)
+        lifecycle.removePendingRemoval(key)
         if (succeeded) {
             confirmedGroups.remove(key)
             if (key.owner) {
-                pendingOwnerCreates.remove(key.name)
+                lifecycle.pendingOwnerCreates.remove(key.name)
                 if (storedOwnedGroupName() == key.name) forgetOwnedGroupName()
             }
-            if (confirmedGroups.isEmpty() && pendingOwnerCreates.isEmpty() && pendingRemovals.isEmpty()) {
-                cleanup.onCleanupComplete()
+            if (confirmedGroups.isEmpty() &&
+                lifecycle.pendingOwnerCreates.isEmpty() &&
+                lifecycle.pendingRemovals.isEmpty() &&
+                !lifecycle.cleanup.scheduled
+            ) {
+                lifecycle.cleanup.onCleanupComplete()
+                cancelGiveUp()
             }
         } else if (hasPermission() && wifiOn()) {
             scheduleReconcile()
+        } else {
+            abandonPendingCleanup()
         }
         closeChannelWhenIdle()
         val reopen = pendingPostRemoveOpen
@@ -1559,8 +1874,8 @@ internal class WifiDirectTransport(
                 enabled &&
                 request == null &&
                 confirmedGroups.isEmpty() &&
-                pendingOwnerCreates.isEmpty() &&
-                pendingRemovals.isEmpty()
+                lifecycle.pendingOwnerCreates.isEmpty() &&
+                lifecycle.pendingRemovals.isEmpty()
             ) {
                 openWindow(forced = reopen)
             }
@@ -1587,6 +1902,208 @@ internal class WifiDirectTransport(
     }
 
     internal enum class GroupMatch { MATCHES_WANTED, ROLE_MISMATCH_WANTED, STALE_OURS, FOREIGN }
+
+    /**
+     * Tracks this transport's async-acknowledged lease on pausing idle Wi-Fi Aware (`aware_nmi0`) so a single-slot
+     * Wi-Fi chip can run Wi-Fi Direct windows and groups, then resumes Wi-Fi Aware once Wi-Fi Direct returns to idle.
+     */
+    internal class AwareYieldState {
+        enum class Phase { IDLE, PAUSING, SETTLING, READY }
+        enum class AcquireOutcome { READY_NOW, WAIT_FOR_RELEASE, BUSY }
+
+        var phase: Phase = Phase.IDLE
+            private set
+        val holding: Boolean get() = phase != Phase.IDLE
+        val waitingForRelease: Boolean get() = phase == Phase.PAUSING || phase == Phase.SETTLING
+        var waitGeneration: Long = 0L
+            private set
+
+        fun beginAcquire(): Long? {
+            if (holding) return null
+            phase = Phase.PAUSING
+            waitGeneration += 1L
+            return waitGeneration
+        }
+
+        fun onPauseAcknowledged(gen: Long, result: WifiAwareTransport.PauseResult): AcquireOutcome? {
+            if (phase != Phase.PAUSING || gen != waitGeneration) return null
+            return when (result) {
+                WifiAwareTransport.PauseResult.BUSY -> {
+                    phase = Phase.IDLE
+                    waitGeneration += 1L
+                    AcquireOutcome.BUSY
+                }
+                WifiAwareTransport.PauseResult.ALREADY_FREE -> {
+                    phase = Phase.READY
+                    AcquireOutcome.READY_NOW
+                }
+                WifiAwareTransport.PauseResult.PAUSED_WAIT -> {
+                    phase = Phase.SETTLING
+                    AcquireOutcome.WAIT_FOR_RELEASE
+                }
+            }
+        }
+
+        fun finishReleaseWait(gen: Long): Boolean {
+            if (phase != Phase.SETTLING || gen != waitGeneration) return false
+            phase = Phase.READY
+            return true
+        }
+
+        fun cancelReleaseWait() {
+            if (phase == Phase.PAUSING || phase == Phase.SETTLING) {
+                phase = Phase.READY
+                waitGeneration += 1L
+            }
+        }
+
+        fun releaseIfHeld(resumeAware: () -> Unit): Boolean {
+            if (phase == Phase.IDLE) return false
+            phase = Phase.IDLE
+            waitGeneration += 1L
+            resumeAware()
+            return true
+        }
+    }
+
+    /** Single source of truth for P2P cleanup, probe, reconciliation, and Wi-Fi Aware pause coordination. */
+    internal class DirectRadioLifecycle(maxReconcileAttempts: Int = MAX_RECONCILE_AFTER_LOSS) {
+        data class ChannelLostAction(val armGiveUp: Boolean, val reconcile: Boolean, val abandon: Boolean)
+        enum class ReconcileOutcome { SCHEDULED, ALREADY_SCHEDULED, ABANDONED }
+
+        val cleanup = CleanupReconciler(maxReconcileAttempts)
+        val awareYield = AwareYieldState()
+        var probeInFlight: Boolean = false
+            private set
+        var probeGeneration: Long = 0L
+            private set
+        val pendingOwnerCreates = ArrayDeque<String>()
+        val pendingRemovals = HashSet<GroupKey>()
+        private var nextRemovalToken = 0L
+        private val removalTokens = HashMap<GroupKey, Long>()
+
+        fun beginRemovalAttempt(key: GroupKey, cGen: Long): Long? {
+            if (!cleanup.isCurrent(cGen)) return null
+            pendingRemovals.add(key)
+            nextRemovalToken += 1L
+            removalTokens[key] = nextRemovalToken
+            return nextRemovalToken
+        }
+
+        fun isCurrentRemovalAttempt(key: GroupKey, cGen: Long, token: Long): Boolean =
+            cleanup.isCurrent(cGen) && removalTokens[key] == token
+
+        fun removePendingRemoval(key: GroupKey) {
+            pendingRemovals.remove(key)
+            removalTokens.remove(key)
+        }
+
+        fun clearPendingRemovals() {
+            pendingRemovals.clear()
+            removalTokens.clear()
+        }
+
+        fun onRemovalCallbackTimeout(key: GroupKey, cGen: Long, token: Long): Boolean {
+            if (!isCurrentRemovalAttempt(key, cGen, token)) return false
+            removePendingRemoval(key)
+            return true
+        }
+
+        fun beginProbe(): Long? {
+            if (probeInFlight) return null
+            probeInFlight = true
+            return probeGeneration
+        }
+
+        fun completeProbe(pGen: Long): Boolean {
+            if (pGen != probeGeneration) return false
+            probeInFlight = false
+            return true
+        }
+
+        fun invalidateProbe() {
+            probeInFlight = false
+            probeGeneration += 1L
+        }
+
+        fun onProbeTimeout(pGen: Long): Boolean {
+            if (!probeInFlight || pGen != probeGeneration) return false
+            invalidateProbe()
+            return true
+        }
+
+        fun addPendingOwnerCreate(name: String, maxNames: Int = MAX_STALE_NAMES) {
+            if (name in pendingOwnerCreates) return
+            while (pendingOwnerCreates.size >= maxNames) pendingOwnerCreates.removeFirst()
+            pendingOwnerCreates.addLast(name)
+        }
+
+        fun abandonPendingCleanup() {
+            cleanup.onScheduledRun()
+            invalidateProbe()
+            pendingOwnerCreates.clear()
+            clearPendingRemovals()
+        }
+
+        fun onGiveUp(cGen: Long): Boolean {
+            if (!cleanup.tryGiveUp(cGen)) return false
+            abandonPendingCleanup()
+            return true
+        }
+
+        fun onChannelLost(
+            formerOwnerCreate: String?,
+            hasOtherCleanupWork: Boolean,
+            canReconcile: Boolean,
+        ): ChannelLostAction {
+            invalidateProbe()
+            awareYield.cancelReleaseWait()
+            clearPendingRemovals()
+            if (formerOwnerCreate != null) addPendingOwnerCreate(formerOwnerCreate)
+            if (!canReconcile || cleanup.exhausted) {
+                abandonPendingCleanup()
+                return ChannelLostAction(armGiveUp = false, reconcile = false, abandon = true)
+            }
+            if (hasOtherCleanupWork || pendingOwnerCreates.isNotEmpty()) {
+                return ChannelLostAction(armGiveUp = pendingOwnerCreates.isNotEmpty(), reconcile = true, abandon = false)
+            }
+            return ChannelLostAction(armGiveUp = false, reconcile = false, abandon = false)
+        }
+
+        fun onReconcileRequested(canReconcile: Boolean): ReconcileOutcome {
+            if (!canReconcile) {
+                abandonPendingCleanup()
+                return ReconcileOutcome.ABANDONED
+            }
+            if (!cleanup.trySchedule()) {
+                if (cleanup.exhausted) {
+                    abandonPendingCleanup()
+                    return ReconcileOutcome.ABANDONED
+                }
+                return ReconcileOutcome.ALREADY_SCHEDULED
+            }
+            return ReconcileOutcome.SCHEDULED
+        }
+
+        fun canCloseIdleChannel(hasRequest: Boolean, phaseIsIdle: Boolean): Boolean =
+            !hasRequest &&
+                pendingOwnerCreates.isEmpty() &&
+                pendingRemovals.isEmpty() &&
+                !probeInFlight &&
+                !awareYield.waitingForRelease &&
+                phaseIsIdle
+
+        fun tryReleaseAwareIfIdle(hasRequest: Boolean, phaseIsIdle: Boolean, resumeAware: () -> Unit): Boolean {
+            if (!canCloseIdleChannel(hasRequest, phaseIsIdle) || cleanup.scheduled) return false
+            return awareYield.releaseIfHeld(resumeAware)
+        }
+
+        fun hasActiveDisabledCleanup(hasConfirmedGroups: Boolean): Boolean =
+            pendingOwnerCreates.isNotEmpty() ||
+                pendingRemovals.isNotEmpty() ||
+                cleanup.scheduled ||
+                (hasConfirmedGroups && !cleanup.exhausted)
+    }
 
     internal class CleanupReconciler(private val maxAttempts: Int = MAX_RECONCILE_AFTER_LOSS) {
         var generation: Long = 0L
@@ -1652,9 +2169,11 @@ internal class WifiDirectTransport(
     companion object {
         private const val PREFERENCES = "wifi_direct"
         private const val KEY_GROUP = "group"
+        private const val AWARE_RELEASE_DELAY_MS = 600L
         private const val TICK_MS = 1_000L
         private const val SLOW_TICK_MS = 5_000L
         private const val REDISCOVER_MS = 5_000L
+        private const val REQUEST_RETRY_MS = 2_000L
         private const val ADDRESS_WAIT_MS = 5_000L
         private const val ADDRESS_POLL_MS = 200L
         private const val OWNER_ADDRESS_TRIES = 10
@@ -1673,6 +2192,8 @@ internal class WifiDirectTransport(
         private const val MAX_REMOVE_RETRIES = 3
         private const val RECONCILE_AFTER_LOSS_MS = 2_000L
         private const val MAX_RECONCILE_AFTER_LOSS = 3
+        private const val PROBE_TIMEOUT_MS = 10_000L
+        private const val REMOVAL_CALLBACK_TIMEOUT_MS = 10_000L
         private val ADVERTISING = setOf(Phase.LOOKING, Phase.LISTED, Phase.CREATING, Phase.OWNER)
 
         internal fun classifyGroup(

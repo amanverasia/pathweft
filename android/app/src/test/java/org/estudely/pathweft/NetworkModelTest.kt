@@ -304,6 +304,21 @@ class NetworkModelTest {
         assertEquals("Looking for Direct Wi-Fi devices nearby, using Wi-Fi Aware", blockedWithAware.text)
         assertEquals(Item.Connection.State.LIVE, blockedWithAware.state)
 
+        // Dual-capable phone during a 30 s Direct window while Wi-Fi Aware is paused: shows Wi-Fi Direct cleanly.
+        val pausedAwareForWindow = withDirect(
+            wa = WifiAwareInput(supported = true, available = true, active = false, error = null),
+            wd = WifiDirectInput(supported = true, available = true, active = true, window = true),
+        )
+        assertEquals("Looking for Direct Wi-Fi devices nearby, using Wi-Fi Direct", pausedAwareForWindow.text)
+        assertEquals(Item.Connection.State.LIVE, pausedAwareForWindow.state)
+
+        val linkedOverDirectWhileDual = withDirect(
+            wa = WifiAwareInput(supported = true, available = true, active = false, error = null),
+            wd = WifiDirectInput(supported = true, available = true, active = true, links = 1, role = "client"),
+        )
+        assertEquals("1 Direct Wi-Fi device nearby, over Wi-Fi Direct", linkedOverDirectWhileDual.text)
+        assertEquals(Item.Connection.State.LIVE, linkedOverDirectWhileDual.state)
+
         val blockedP2pOnly = withDirect(wd = WifiDirectInput(supported = true, blocked = true, active = false))
         assertEquals("Not connected", blockedP2pOnly.text)
         assertEquals(Item.Connection.State.IDLE, blockedP2pOnly.state)

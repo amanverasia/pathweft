@@ -56,6 +56,7 @@ internal class WifiAwareTransport(
     private val app: Application,
     private val budget: DirectWifiBudget = DirectWifiBudget(),
 ) {
+    internal enum class PauseResult { ALREADY_FREE, PAUSED_WAIT, BUSY }
     private val hasFeature: Boolean = try {
         app.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_AWARE)
     } catch (_: Exception) {
@@ -76,12 +77,13 @@ internal class WifiAwareTransport(
     private var generation = 0L
     private var available = false
     private var missingPermission = false
-    private var attaching = false
     private var active = false
+    private val attachGate = AwareAttachGate()
     private var lastError: String? = null
     private var hardwareMaxLinks = WifiAwarePolicy.MAX_TOTAL_LINKS
     private var attachBackoffUntilMs = 0L
     private var attachBackoffStepMs = 0L
+    private var attachRetryTask: Runnable? = null
     private var initializedOnce = false
 
     private var localNonce: ByteArray? = null
@@ -148,6 +150,17 @@ internal class WifiAwareTransport(
         val sentAtMs: Long,
     )
 
+    private class TeardownHandles(
+        val inbounds: List<PendingInbound>,
+        val outbounds: List<PendingOutbound>,
+        val bridges: List<ActiveBridge>,
+        val pub: PublishDiscoverySession?,
+        val sub: SubscribeDiscoverySession?,
+        val sess: WifiAwareSession?,
+        val handler: Handler?,
+        val retryTask: Runnable?,
+    )
+
     private val pendingInbound = HashMap<String, PendingInbound>()
     private val pendingOutbound = HashMap<String, PendingOutbound>()
     private val activeBridges = HashMap<String, ActiveBridge>()
@@ -212,17 +225,82 @@ internal class WifiAwareTransport(
                 attachBackoffStepMs = 0L
             }
             needRegister = !receiverRegistered
-            skipStart = !force && samePath && initializedOnce && (
-                attaching ||
-                    session != null ||
-                    !available ||
-                    missingPermission ||
-                    now < attachBackoffUntilMs
+            skipStart = attachGate.pausedForDirect || (
+                !force && samePath && initializedOnce && (
+                    attachGate.attaching ||
+                        session != null ||
+                        !available ||
+                        missingPermission ||
+                        now < attachBackoffUntilMs
+                    )
                 )
         }
         if (needRegister) registerStateReceiver()
         if (skipStart) return
         ensureStarted(force = force)
+    }
+
+    /**
+     * Releases any idle Wi-Fi Aware session and fences any queued attach submission through [awareHandler],
+     * invoking [onResult] strictly outside [lock] once the radio handoff is complete (or immediately with [PauseResult.BUSY]).
+     */
+    fun pauseForWifiDirect(onResult: (PauseResult) -> Unit) {
+        if (!supported || Build.VERSION.SDK_INT < 33) {
+            onResult(PauseResult.ALREADY_FREE)
+            return
+        }
+        var handlesToClose: TeardownHandles? = null
+        var oldRetry: Runnable? = null
+        var handler: Handler? = null
+        val result: PauseResult
+        synchronized(lock) {
+            val isBusy = activeBridges.isNotEmpty() ||
+                pendingInbound.isNotEmpty() ||
+                pendingOutbound.isNotEmpty() ||
+                budget.count(DirectWifiBudget.Kind.AWARE) > 0
+            val hasRadioSession = session != null || publishSession != null || subscribeSession != null
+            result = attachGate.pause(isBusy, hasRadioSession)
+            when (result) {
+                PauseResult.BUSY -> {}
+                PauseResult.PAUSED_WAIT -> {
+                    handlesToClose = teardownLocked(clearError = true)
+                    handler = handlesToClose?.handler ?: awareHandler
+                }
+                PauseResult.ALREADY_FREE -> {
+                    generation += 1
+                    active = false
+                    lastError = null
+                    oldRetry = attachRetryTask.also { attachRetryTask = null }
+                    handler = awareHandler
+                }
+            }
+        }
+        if (result == PauseResult.BUSY) {
+            onResult(PauseResult.BUSY)
+            return
+        }
+        val finish = Runnable {
+            handlesToClose?.let(::closeHandles)
+            oldRetry?.let { handler?.removeCallbacks(it) }
+            onResult(result)
+        }
+        if (handler == null || !handler!!.post(finish)) {
+            finish.run()
+        }
+    }
+
+    /** Resumes Wi-Fi Aware once Wi-Fi Direct returns to idle. */
+    fun resumeFromWifiDirect() {
+        if (!supported || Build.VERSION.SDK_INT < 33) return
+        val shouldStart: Boolean
+        synchronized(lock) {
+            if (!attachGate.resume()) return
+            attachBackoffUntilMs = 0L
+            attachBackoffStepMs = 0L
+            lastError = null
+            shouldStart = enabled && !adapterSocketPath.isNullOrBlank()
+        }
+        if (shouldStart) ensureStarted(force = true)
     }
 
     fun activeLinks(): Int = synchronized(lock) { activeBridges.size }
@@ -300,11 +378,14 @@ internal class WifiAwareTransport(
             teardownSession(clearError = false)
             return
         }
+        val shouldStart: Boolean
         synchronized(lock) {
+            available = true
             attachBackoffUntilMs = 0L
             attachBackoffStepMs = 0L
+            shouldStart = !attachGate.pausedForDirect
         }
-        ensureStarted(force = true)
+        if (shouldStart) ensureStarted(force = true)
     }
 
     @TargetApi(33)
@@ -334,36 +415,51 @@ internal class WifiAwareTransport(
 
         val now = SystemClock.elapsedRealtime()
         val gen: Long
+        val attachEpoch: Long
         val handler: Handler
+        val oldRetry: Runnable?
         synchronized(lock) {
             initializedOnce = true
             missingPermission = false
             available = isAvail
             hardwareMaxLinks = hwMax
-            if (!enabled || !isAvail || adapterSocketPath.isNullOrBlank()) return
+            if (!enabled || attachGate.pausedForDirect || !isAvail || adapterSocketPath.isNullOrBlank()) return
             if (!force && now < attachBackoffUntilMs) return
-            if (attaching || session != null) return
-            attaching = true
+            attachEpoch = attachGate.beginAttach(enabled = true, hasSession = session != null) ?: return
             lastError = null
             generation += 1
             gen = generation
+            oldRetry = attachRetryTask.also { attachRetryTask = null }
             handler = ensureHandlerLocked()
         }
+        oldRetry?.let { handler.removeCallbacks(it) }
+        if (!handler.post { performAttachOnHandler(manager, handler, gen, attachEpoch) }) {
+            synchronized(lock) {
+                if (generation == gen && attachGate.attachEpoch == attachEpoch) {
+                    attachGate.invalidateAttach()
+                }
+            }
+        }
+    }
 
+    @TargetApi(33)
+    private fun performAttachOnHandler(
+        manager: WifiAwareManager,
+        handler: Handler,
+        gen: Long,
+        attachEpoch: Long,
+    ) {
+        val allow = synchronized(lock) {
+            generation == gen && attachGate.shouldSubmitAttach(attachEpoch, enabled = enabled, hasSession = session != null)
+        }
+        if (!allow) return
         val callback = object : AttachCallback() {
             override fun onAttached(session: WifiAwareSession) {
                 onSessionAttached(gen, session)
             }
 
             override fun onAttachFailed() {
-                synchronized(lock) {
-                    if (generation != gen) return
-                    attaching = false
-                    active = false
-                    lastError = "Could not start Direct Wi-Fi."
-                    recordAttachFailureLocked()
-                }
-                teardownSession(clearError = false)
+                failAttachAndScheduleRetry(gen, "Could not start Direct Wi-Fi.")
             }
         }
         attachSafely(manager, callback, handler, gen)
@@ -380,7 +476,7 @@ internal class WifiAwareTransport(
         if (!hasNearbyWifiPermission()) {
             synchronized(lock) {
                 if (generation == gen) {
-                    attaching = false
+                    attachGate.onAttachSettled()
                     missingPermission = true
                 }
             }
@@ -392,20 +488,85 @@ internal class WifiAwareTransport(
         } catch (_: SecurityException) {
             synchronized(lock) {
                 if (generation == gen) {
-                    attaching = false
+                    attachGate.onAttachSettled()
                     missingPermission = true
                     lastError = null
                 }
             }
         } catch (_: Exception) {
-            synchronized(lock) {
-                if (generation == gen) {
-                    attaching = false
-                    lastError = "Could not start Direct Wi-Fi."
-                    recordAttachFailureLocked()
-                }
+            failAttachAndScheduleRetry(gen, "Could not start Direct Wi-Fi.")
+        }
+    }
+
+    @TargetApi(33)
+    private fun failAttachAndScheduleRetry(gen: Long, message: String) {
+        val handles: TeardownHandles
+        var retryTask: Runnable? = null
+        var retryHandler: Handler? = null
+        var retryDelay = 0L
+        synchronized(lock) {
+            if (generation != gen) return
+            val stillUsable = enabled && !attachGate.pausedForDirect && available
+            active = false
+            lastError = message
+            recordAttachFailureLocked()
+            val delay = attachBackoffStepMs
+            handles = teardownLocked(clearError = false)
+            if (stillUsable && delay > 0L) {
+                val retryGen = generation
+                val task = Runnable { onAttachRetry(retryGen) }
+                attachRetryTask = task
+                retryTask = task
+                retryHandler = ensureHandlerLocked()
+                retryDelay = delay
             }
         }
+        closeHandles(handles)
+        if (retryHandler != null && retryTask != null && retryDelay > 0L) {
+            val shouldPost = synchronized(lock) {
+                attachRetryTask === retryTask && enabled && !attachGate.pausedForDirect
+            }
+            if (shouldPost) retryHandler!!.postDelayed(retryTask!!, retryDelay)
+        }
+    }
+
+    @TargetApi(33)
+    private fun onAttachRetry(retryGen: Long) {
+        var repostDelay = 0L
+        var repostTask: Runnable? = null
+        var repostHandler: Handler? = null
+        var shouldStart = false
+        synchronized(lock) {
+            if (generation != retryGen) return
+            attachRetryTask = null
+            if (!enabled ||
+                attachGate.pausedForDirect ||
+                !available ||
+                attachGate.attaching ||
+                session != null ||
+                adapterSocketPath.isNullOrBlank()
+            ) {
+                return
+            }
+            val remaining = attachBackoffUntilMs - SystemClock.elapsedRealtime()
+            if (remaining > 0L) {
+                val task = Runnable { onAttachRetry(retryGen) }
+                attachRetryTask = task
+                repostTask = task
+                repostDelay = remaining
+                repostHandler = ensureHandlerLocked()
+            } else {
+                shouldStart = true
+            }
+        }
+        if (repostTask != null && repostHandler != null && repostDelay > 0L) {
+            val stillCurrent = synchronized(lock) {
+                attachRetryTask === repostTask && enabled && !attachGate.pausedForDirect
+            }
+            if (stillCurrent) repostHandler!!.postDelayed(repostTask!!, repostDelay)
+            return
+        }
+        if (shouldStart) ensureStarted(force = false)
     }
 
     private fun recordAttachFailureLocked() {
@@ -438,8 +599,8 @@ internal class WifiAwareTransport(
         val nonce = ByteArray(WifiAwareProtocol.NONCE_LEN).also { random.nextBytes(it) }
         var handler: Handler? = null
         synchronized(lock) {
-            if (enabled && generation == gen) {
-                attaching = false
+            if (enabled && !attachGate.pausedForDirect && generation == gen) {
+                attachGate.onAttachSettled()
                 session = attachedSession
                 localNonce = nonce
                 policy = WifiAwarePolicy(nonce, hardwareMaxLinks)
@@ -483,7 +644,7 @@ internal class WifiAwareTransport(
             override fun onPublishStarted(session: PublishDiscoverySession) {
                 val closeStale: Boolean
                 synchronized(lock) {
-                    closeStale = !enabled || generation != gen
+                    closeStale = !enabled || attachGate.pausedForDirect || generation != gen
                     if (!closeStale) {
                         publishSession = session
                         active = true
@@ -539,7 +700,7 @@ internal class WifiAwareTransport(
             override fun onSubscribeStarted(session: SubscribeDiscoverySession) {
                 val closeStale: Boolean
                 synchronized(lock) {
-                    closeStale = !enabled || generation != gen
+                    closeStale = !enabled || attachGate.pausedForDirect || generation != gen
                     if (!closeStale) {
                         subscribeSession = session
                         active = true
@@ -596,13 +757,7 @@ internal class WifiAwareTransport(
 
     @TargetApi(33)
     private fun onDiscoveryFailed(gen: Long, message: String) {
-        synchronized(lock) {
-            if (generation != gen) return
-            active = false
-            lastError = message
-            recordAttachFailureLocked()
-        }
-        teardownSession(clearError = false)
+        failAttachAndScheduleRetry(gen, message)
     }
 
     @TargetApi(33)
@@ -614,7 +769,7 @@ internal class WifiAwareTransport(
             if (isPublish) publishSession = null else subscribeSession = null
             if (publishSession == null && subscribeSession == null) {
                 active = false
-                shouldRestart = enabled && available && permitted
+                shouldRestart = enabled && !attachGate.pausedForDirect && available && permitted
             }
         }
         if (shouldRestart) {
@@ -1302,7 +1457,7 @@ internal class WifiAwareTransport(
                 }
             }
             val nonce = localNonce
-            if (enabled && active && nonce != null && subscribeSession != null) {
+            if (enabled && !attachGate.pausedForDirect && active && nonce != null && subscribeSession != null) {
                 for (peer in discoveredPeers.values) {
                     if (WifiAwareProtocol.shouldInitiate(nonce, peer.remoteNonce)) {
                         candidatePeers.add(peer.peerHex)
@@ -1323,57 +1478,109 @@ internal class WifiAwareTransport(
         }
     }
 
-    private fun teardownSession(clearError: Boolean) {
-        val bridges: List<ActiveBridge>
-        val inbounds: List<PendingInbound>
-        val outbounds: List<PendingOutbound>
-        val pub: PublishDiscoverySession?
-        val sub: SubscribeDiscoverySession?
-        val sess: WifiAwareSession?
-        val handler: Handler?
-        synchronized(lock) {
-            generation += 1
-            attaching = false
-            active = false
-            if (clearError) lastError = null
-            localNonce = null
-            policy = null
-            pub = publishSession.also { publishSession = null }
-            sub = subscribeSession.also { subscribeSession = null }
-            sess = session.also { session = null }
-            bridges = activeBridges.values.toList().also { activeBridges.clear() }
-            inbounds = pendingInbound.values.toList().also { pendingInbound.clear() }
-            outbounds = pendingOutbound.values.toList().also { pendingOutbound.clear() }
-            budget.releaseAll(DirectWifiBudget.Kind.AWARE)
-            discoveredPeers.clear()
-            inflightMessages.clear()
-            sweepScheduled = false
-            handler = awareHandler
-        }
-        handler?.removeCallbacks(sweepTask)
+    private fun teardownLocked(clearError: Boolean): TeardownHandles {
+        generation += 1
+        attachGate.invalidateAttach()
+        active = false
+        if (clearError) lastError = null
+        localNonce = null
+        policy = null
+        val pub = publishSession.also { publishSession = null }
+        val sub = subscribeSession.also { subscribeSession = null }
+        val sess = session.also { session = null }
+        val bridges = activeBridges.values.toList().also { activeBridges.clear() }
+        val inbounds = pendingInbound.values.toList().also { pendingInbound.clear() }
+        val outbounds = pendingOutbound.values.toList().also { pendingOutbound.clear() }
+        budget.releaseAll(DirectWifiBudget.Kind.AWARE)
+        discoveredPeers.clear()
+        inflightMessages.clear()
+        sweepScheduled = false
+        val retry = attachRetryTask.also { attachRetryTask = null }
         for (item in inbounds) {
+            item.cancelled.set(true)
+            item.peerInfoReady.countDown()
+        }
+        for (item in outbounds) {
+            item.cancelled.set(true)
+        }
+        return TeardownHandles(inbounds, outbounds, bridges, pub, sub, sess, awareHandler, retry)
+    }
+
+    private fun closeHandles(handles: TeardownHandles) {
+        handles.handler?.removeCallbacks(sweepTask)
+        handles.retryTask?.let { handles.handler?.removeCallbacks(it) }
+        for (item in handles.inbounds) {
             item.cancelled.set(true)
             item.peerInfoReady.countDown()
             item.serverSocket.getAndSet(null)?.let { runCatching { it.close() } }
             item.callbackHandle?.let(::unregisterCallback)
         }
-        for (item in outbounds) {
+        for (item in handles.outbounds) {
             item.cancelled.set(true)
             item.socket.getAndSet(null)?.let { runCatching { it.close() } }
             item.callbackHandle?.let(::unregisterCallback)
         }
-        for (activeBridge in bridges) {
+        for (activeBridge in handles.bridges) {
             runCatching { activeBridge.bridge.close() }
             unregisterCallback(activeBridge.callbackHandle)
         }
-        runCatching { pub?.close() }
-        runCatching { sub?.close() }
-        runCatching { sess?.close() }
+        runCatching { handles.pub?.close() }
+        runCatching { handles.sub?.close() }
+        runCatching { handles.sess?.close() }
+    }
+
+    private fun teardownSession(clearError: Boolean) {
+        val handles = synchronized(lock) { teardownLocked(clearError) }
+        closeHandles(handles)
     }
 
     private fun unregisterCallback(handle: CallbackHandle) {
         if (handle.unregistered.compareAndSet(false, true)) {
             runCatching { connectivity?.unregisterNetworkCallback(handle.callback) }
+        }
+    }
+
+    /** Serializes attach submission and Wi-Fi Direct pause leases so obsolete attaches cannot reach Android after pause. */
+    internal class AwareAttachGate {
+        var pausedForDirect: Boolean = false
+            private set
+        var attachEpoch: Long = 0L
+            private set
+        var attaching: Boolean = false
+            private set
+
+        fun beginAttach(enabled: Boolean, hasSession: Boolean): Long? {
+            if (!enabled || pausedForDirect || attaching || hasSession) return null
+            attaching = true
+            attachEpoch += 1L
+            return attachEpoch
+        }
+
+        fun shouldSubmitAttach(epoch: Long, enabled: Boolean, hasSession: Boolean): Boolean =
+            enabled && !pausedForDirect && attaching && epoch == attachEpoch && !hasSession
+
+        fun onAttachSettled() {
+            attaching = false
+        }
+
+        fun invalidateAttach() {
+            attaching = false
+            attachEpoch += 1L
+        }
+
+        fun pause(isBusy: Boolean, hasRadioSession: Boolean): PauseResult {
+            if (isBusy) return PauseResult.BUSY
+            val hadRadio = attaching || hasRadioSession
+            pausedForDirect = true
+            attaching = false
+            attachEpoch += 1L
+            return if (hadRadio) PauseResult.PAUSED_WAIT else PauseResult.ALREADY_FREE
+        }
+
+        fun resume(): Boolean {
+            if (!pausedForDirect) return false
+            pausedForDirect = false
+            return true
         }
     }
 

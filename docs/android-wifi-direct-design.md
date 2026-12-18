@@ -1,6 +1,6 @@
 # Android Wi-Fi Direct — Direct Wi-Fi for Phones Without Wi-Fi Aware (E-80, D-71)
 
-**Status:** designed and built on 17 December 2026 (owner decision D-71), in version 0.3.5. Checked by Android JVM tests, Android Lint, a release/debug build and Rust workspace tests (for the router hint). **Not run on real phones yet**: Wi-Fi Direct needs two Android 13+ phones, and the virtual phones were not used for it (see [Known limits](#known-limits)).
+**Status:** designed and built on 17 December 2026 (owner decision D-71), shipped in `0.3.5` (code `8`), and extended for `0.3.6` (code `9`) after real-phone `0.3.5` testing (18 December 2026, Pixel 9a ↔ Moto g52) showed that Pixel 9a's Wi-Fi HAL limits secondary interfaces (`[P2P, NAN, AP]`) to `maxIfaces=1` and kept `WifiP2pService` in `P2pDisabledState` while Pathweft held `aware_nmi0` open. Checked by Android JVM tests and Lint; real-phone verification of the Aware ↔ Direct radio handoff is pending.
 
 ## Why Wi-Fi Direct
 
@@ -125,13 +125,13 @@ The row is a list of lines; TalkBack reads the title and the lines as one item, 
 ## Concurrency with normal Wi-Fi and other apps
 
 - **Normal Wi-Fi stays connected.** Android runs Wi-Fi Direct alongside the router connection. On single-radio chips the group shares the router's channel (or time-shares), so Wi-Fi throughput may dip while a group exists.
-- **Wi-Fi Aware:** most phones cannot run Wi-Fi Aware and Wi-Fi Direct at the same time. On such phones, opening a Wi-Fi Direct channel can make Android stop Wi-Fi Aware until the window or group ends; E-79's transport starts again when Android reports Aware available. This is why a phone with a Wi-Fi Aware link opens no window.
+- **Wi-Fi Aware:** most phones cannot run Wi-Fi Aware and Wi-Fi Direct at the same time (Pixel 9a's HAL allows only `maxIfaces=1` across `[NAN, P2P, AP]` alongside `wlan0`, and Moto g52's HAL likewise disallows simultaneous `STA + NAN + P2P`), and Android does not auto-evict Pathweft's own `aware_nmi0` interface when Pathweft tries to open P2P. Therefore, before opening a Wi-Fi Direct window when Wi-Fi Aware has 0 active or pending links, Pathweft serializes an explicit Wi-Fi Aware pause through Aware's handler thread (fencing out any in-flight `attach()` and closing `aware_nmi0` while keeping `a=1` in Wi-Fi Direct ads so two Aware phones still skip pairing over P2P), waits 600 ms after pause acknowledgement for the HAL interface to settle before starting Wi-Fi Direct discovery, and resumes Wi-Fi Aware automatically (with generation-bound attach retry backoff if `p2p0` takes longer to tear down) once Wi-Fi Direct returns to idle. Group probes and post-channel-loss cleanup use bounded deadlines so failed cleanup never leaves Wi-Fi Aware paused. Phones with an active or pending Wi-Fi Aware link still open no Wi-Fi Direct window.
 - **Other apps:** Pathweft opens no window while another app's group exists and never removes it. `stopPeerDiscovery` at the end of a window is device-wide in Android, so it can end another app's peer search early.
 - Wi-Fi Direct needs Wi-Fi switched on, not connected.
 
 ## Known limits
 
-- **Not tested on real phones.** Service discovery between Android phones is known to be slow or flaky on some builds; whether a group owner still answers service discovery after its group formed differs between chips (the design does not need it for the first pairing, only for late joiners).
+- **Aware/Direct handoff and P2P pairing not yet end-to-end verified on real phones.** On `0.3.5`, Moto g52 ran P2P discovery scans cleanly and both phones showed the router isolation hint, while Pixel 9a stayed in `P2pDisabledState` because `aware_nmi0` held the chip's single secondary slot; the Aware-pause handoff and end-to-end Pixel ↔ Moto P2P pairing remain to be verified live. Service discovery between Android phones is also known to be slow or flaky on some builds, and whether a group owner still answers service discovery after its group formed differs between chips (the design does not need it for the first pairing, only for late joiners).
 - The virtual phones (Android emulator 37.3) were not used: Google's notes say Wi-Fi Direct works between emulators since emulator 36.5, but service discovery and group credentials there are undocumented, and E-18 found that the virtual phones do not share a network. Only JVM tests, Lint and a build checked this code.
 - The first link can take up to one window period (5 minutes) unless both owners open the Network screen at about the same time.
 - A phone with a Wi-Fi Aware link does not look for Wi-Fi Direct devices, so a Wi-Fi Direct-only phone cannot join two Pixels that are linked over Wi-Fi Aware; it reaches them over Bluetooth.
