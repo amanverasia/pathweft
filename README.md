@@ -4,9 +4,9 @@
 
 [Try the lake simulation](https://pathweft.com/) · [Website source](website/) · [Logos and branding](branding/)
 
-Pathweft lets devices send each other encrypted messages directly, over Bluetooth LE, a shared Wi-Fi network or, on Android 13 and later, Wi-Fi without a router, and pass messages on for each other. It needs no server, no account and no internet connection. Relaying is on by default and can be turned off. Other apps can use the network through an app interface.
+Pathweft is a private chat app. Devices send each other encrypted messages directly, over Bluetooth LE, a shared Wi-Fi network or, on Android 13 and later, Wi-Fi without a router, and pass messages on for each other. Nearby, it needs no server, no account and no internet connection. For people far away, optional internet chat carries the same encrypted messages through free public relays. Relaying is on by default and can be turned off. Other apps can use the network through an app interface.
 
-This is the source of Pathweft 0.3.8: the Android app (`com.pathweft.app`), the desktop node and command-line tool `pathweft` for macOS and Linux, their Bluetooth LE adapters, and the Rust libraries they share.
+The Android app is in Google Play internal testing. This is the source of Pathweft 0.3.8: the Android app (`com.pathweft.app`), the desktop node and command-line tool `pathweft` for macOS and Linux, their Bluetooth LE adapters, and the Rust libraries they share.
 
 ## Status
 
@@ -20,7 +20,9 @@ Pathweft is an early version.
 - In 0.3.5: **Wi-Fi Direct fallback and clearer Wi-Fi messages** — on Android 13 and later phones without Wi-Fi Aware, Direct Wi-Fi falls back to Wi-Fi Direct in periodic 30-second windows with Nearby devices permission only ([Wi-Fi Direct design](docs/android-wifi-direct-design.md)), and the Network Wi-Fi row reports active/unsupported states and suspected router client isolation more clearly.
 - In 0.3.6: **Wi-Fi Aware ↔ Wi-Fi Direct radio-slot handoff** — on Android 13 and later phones with Wi-Fi Aware, Pathweft now pauses idle Wi-Fi Aware during Wi-Fi Direct windows and connections and resumes Wi-Fi Aware afterward, so Aware-capable phones can connect directly without a router to Android 13 and later phones that only support Wi-Fi Direct. Real-phone verification of both Wi-Fi Direct and two-phone Wi-Fi Aware is still pending.
 - In 0.3.7: **Exact connection visibility** — each person in reach (and each network event) now shows the exact connection in use (**Same Wi-Fi**, **Wi-Fi Aware**, **Wi-Fi Direct**, or **Bluetooth**) on the Network screen, in 1-to-1 chat headers, on person pages, in group member lists, and in the raw network log.
-- New in 0.3.8: **Node Map** — "See the map" on the Network screen opens a radial map showing how your phone connects to contacts and nearby Pathweft devices over Same Wi-Fi, Wi-Fi Aware, Wi-Fi Direct, Bluetooth, or fixed routes, with tap-to-inspect cards and a collapsible tray for contacts out of reach (local-only view; no over-the-air protocol changes).
+- In 0.3.8: **Node Map** — "See the map" on the Network screen opens a radial map showing how your phone connects to contacts and nearby Pathweft devices over Same Wi-Fi, Wi-Fi Aware, Wi-Fi Direct, Bluetooth, or fixed routes, with tap-to-inspect cards and a collapsible tray for contacts out of reach (local-only view; no over-the-air protocol changes).
+- In 0.3.9: **optional internet chat** — off until you turn it on. One-to-one messages to people far away go through free public relays, which can see your IP address, when you send or check for messages, how much data you exchange and the inbox keys you use, but cannot read what you write. Nearby paths are tried first.
+- New in 0.3.11: **chatting over the internet made simple, and a first-run guide** — a short guide on first launch shows how to add people, chat nearby and turn on internet chat. **Add a person → Invite someone** turns on internet chat in the same step and shares an invite as a normal message; the other person pastes the whole message under **Paste a card or invite**. In person, you still scan each other's QR code. People you connect with over the internet are saved as contacts, and groups move up in Chats when a message arrives. The source of 0.3.9 to 0.3.11 is not published here yet.
 - No LoRa, iOS, range or battery results yet.
 
 ## Run the local demos
