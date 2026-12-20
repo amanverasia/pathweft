@@ -5,7 +5,7 @@
 
 use crate::{
     PSM_CHARACTERISTIC_UUID, SERVICE_UUID, advertised_name, bridge,
-    cooldown::{COOLDOWN, Cooldowns},
+    cooldown::{COOLDOWN, Cooldowns, RECHECK, other_link},
 };
 use anyhow::{Context, Result, ensure};
 use bluer::{
@@ -99,7 +99,12 @@ pub async fn connect(
             );
         }
         // A link that ended within 15 s pauses its advertiser (review B-3, S-20).
-        if cooldowns.link_ended(&selected, Some(opened), std_now()) {
+        if cooldowns.finished(
+            &selected,
+            opened,
+            std_now(),
+            other_link(&target, || {}).await,
+        ) {
             events(
                 "peer_paused",
                 serde_json::json!({"seconds": COOLDOWN.as_secs()}),
@@ -231,6 +236,9 @@ impl<T: Clone + Eq + std::hash::Hash> Candidates<T> {
     fn best(&self, cooldowns: &mut Cooldowns<T>, now: std::time::Instant) -> Option<T> {
         let mut soonest: Option<(std::time::Duration, &T)> = None;
         for value in self.seen.iter().rev() {
+            if cooldowns.connected(value) {
+                continue;
+            }
             match cooldowns.remaining(value, now) {
                 None => return Some(value.clone()),
                 Some(left) => {
@@ -296,8 +304,12 @@ where
                     retry_at = Instant::now();
                 }
             }
-            _ = sleep_until(retry_at), if candidates.current.is_some() => {
-                let Some(target) = candidates.current.clone() else { continue };
+            // BlueZ may never repeat the advertisement after serve disconnects.
+            _ = sleep_until(retry_at), if !candidates.seen.is_empty() => {
+                let Some(target) = candidates.best(cooldowns, std_now()) else {
+                    retry_at = Instant::now() + RECHECK;
+                    continue;
+                };
                 if let Ok(link) = dial(target.clone()).await {
                     return Ok((link, target));
                 }
@@ -357,7 +369,7 @@ where
                 if let Err(error) = result {
                     events("link_failed", serde_json::json!({"error": format!("{error:#}")}));
                 }
-                if cooldowns.link_ended(&selected, Some(opened), std_now()) {
+                if cooldowns.finished(&selected, opened, std_now(), other_link(&link_target, || {}).await) {
                     events("peer_paused", serde_json::json!({"seconds": COOLDOWN.as_secs()}));
                 }
             }
@@ -554,6 +566,37 @@ mod tests {
     fn recording(seen: &Arc<std::sync::Mutex<Vec<String>>>) -> bridge::Events {
         let seen = seen.clone();
         Arc::new(move |event, _| seen.lock().unwrap().push(event.to_owned()))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn even_a_lone_connected_advertiser_waits_until_serve_disconnects() {
+        let (stop, other) = tokio::sync::oneshot::channel();
+        let mut pauses = Cooldowns::default();
+        let now = std_now();
+        assert!(!pauses.finished(&128, now, now, Some(other)));
+        let mut candidates = Candidates::default();
+        candidates.saw(129);
+        candidates.saw(128);
+        assert_eq!(candidates.best(&mut pauses, now), Some(129));
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(128).await.unwrap();
+        let events = no_events();
+        let mut scan = Candidates::default();
+        let dial = dial_while_discovering(
+            updates(rx, Discovery(Arc::new(AtomicBool::new(false)))),
+            &mut scan,
+            &mut pauses,
+            |peer| async move { Ok(peer) },
+            Duration::from_secs(1),
+            &events,
+        );
+        tokio::pin!(dial);
+        assert!(timeout(COOLDOWN * 2, &mut dial).await.is_err());
+        drop(stop);
+        assert_eq!(
+            timeout(RECHECK * 2, dial).await.unwrap().unwrap(),
+            (128, 128)
+        );
     }
 
     /// Security review B-2 (S-19): passing `accept` errors pause and continue with one event
@@ -843,10 +886,19 @@ mod tests {
         });
         let accept_task = tokio::spawn(async move {
             let mut accepted = Vec::new();
-            for _ in 0..2 {
-                let (stream, _) = listener.accept().await.unwrap();
-                accepted.push(stream);
-            }
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            accepted.push(listener.accept().await.unwrap().0);
+            let (mut query, _) = listener.accept().await.unwrap();
+            let mut bytes = vec![0; query.read_u32().await.unwrap() as usize];
+            query.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["ended"],
+                "ble-0"
+            );
+            let reply = br#"{"also_on":null}"#;
+            query.write_u32(reply.len() as u32).await.unwrap();
+            query.write_all(reply).await.unwrap();
+            accepted.push(listener.accept().await.unwrap().0);
             accepted
         });
         let running = tokio::time::timeout(

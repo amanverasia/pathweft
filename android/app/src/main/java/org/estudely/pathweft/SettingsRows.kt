@@ -36,9 +36,11 @@ internal val SETTINGS_SWITCH_IDS = mapOf(
 internal val SETTINGS_TARGET_IDS = mapOf(
     SettingsTarget.BLOCKED_PEOPLE to R.id.settings_blocked_people,
     SettingsTarget.MAILBOX to R.id.settings_mailbox,
+    SettingsTarget.INTERNET to R.id.settings_internet,
     SettingsTarget.FEEDS to R.id.settings_feeds,
     SettingsTarget.YOUR_ID to R.id.settings_your_id,
     SettingsTarget.RAW to R.id.settings_raw,
+    SettingsTarget.GUIDE to R.id.settings_guide,
     SettingsTarget.REPORT to R.id.settings_report,
     SettingsTarget.TERMS to R.id.settings_terms,
     SettingsTarget.PRIVACY to R.id.settings_privacy,

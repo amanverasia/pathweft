@@ -38,6 +38,9 @@ class GroupChatActivity : Activity() {
         private const val REACH_MS = 4_000L
         private const val MOST_PAGES_BACK = 63
         private const val OPENED = "opened"
+        /** E-63: whether the person using this device has held a message once, in any chat. Kept on an identity reset. */
+        private const val HINTS = "chat_hints"
+        private const val HELD = "held"
         private const val EARLIER_SINCE = "earlier_since"
         private const val EARLIER_SEEN = "earlier_seen"
     }
@@ -203,12 +206,14 @@ class GroupChatActivity : Activity() {
 
     private fun render() {
         val screen = ChatModel.build(ChatInput(
+            internet = NodeController.internet,
             id = key.id, group = key.group, name = title(), me = NodeController.publicIdentity.optString("id"), names = names,
             page = page, running = NodeController.running, person = person, members = members, opened = opened,
             older = page?.older != null && previous.size < MOST_PAGES_BACK, newer = previous.isNotEmpty(), paging = paging,
             alone = intent.getBooleanExtra("alone", false), nowMs = System.currentTimeMillis(),
             times = ChatTimes(ZoneId.systemDefault(), Locale.getDefault(), DateFormat.is24HourFormat(this)),
             earlier = if (key.group) above.unseen else 0,
+            holdHint = !getSharedPreferences(HINTS, MODE_PRIVATE).getBoolean(HELD, false),
         ), texts)
         header.bind(screen.header)
         if (write.input.hint?.toString() != screen.hint) write.input.hint = screen.hint
@@ -391,6 +396,14 @@ class GroupChatActivity : Activity() {
         override fun report(about: String, id: String) {
             val text = page?.messages?.firstOrNull { it.id == id && it.author != NodeController.publicIdentity.optString("id") }?.text ?: return
             TermsDialogs(this@GroupChatActivity).report(about, text)
+        }
+
+        override fun held() {
+            val hints = getSharedPreferences(HINTS, MODE_PRIVATE)
+            if (hints.getBoolean(HELD, false)) return
+            hints.edit().putBoolean(HELD, true).apply()
+            // Posted: a menu also closes when its row leaves the list, in the middle of a render.
+            scroll.post { if (!isFinishing && !isDestroyed) render() }
         }
 
         override fun copy(text: String) {

@@ -519,12 +519,12 @@ impl SigningKey {
     }
 }
 
-pub(crate) fn domain_separated(domain: &[u8], message: &[u8]) -> Vec<u8> {
+pub(crate) fn domain_separated(domain: &[u8], message: &[u8]) -> Zeroizing<Vec<u8>> {
     let mut data = Vec::with_capacity(domain.len() + 1 + message.len());
     data.extend_from_slice(domain);
     data.push(SIGN_DOMAIN_SEPARATOR);
     data.extend_from_slice(message);
-    data
+    Zeroizing::new(data)
 }
 
 /// Verify a detached Ed25519 signature over exactly `message`.
@@ -789,10 +789,12 @@ pub(crate) fn hkdf_sha256(
     info: &[u8],
     out_len: usize,
 ) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let prk = hkdf_sha256_extract(salt, ikm)?;
+    hkdf_sha256_expand(&prk, info, out_len)
+}
+
+pub(crate) fn hkdf_sha256_extract(salt: &[u8], ikm: &[u8]) -> Result<Zeroizing<[u8; 32]>, Error> {
     init()?;
-    if out_len == 0 || out_len > HKDF_MAX_OUTPUT {
-        return Err(Error::Crypto);
-    }
     let mut prk = Zeroizing::new([0_u8; 32]);
     // SAFETY: prk is 32 bytes (crypto_kdf_hkdf_sha256_KEYBYTES); salt and ikm lengths are passed.
     let result = unsafe {
@@ -805,6 +807,18 @@ pub(crate) fn hkdf_sha256(
         )
     };
     if result != 0 {
+        return Err(Error::Crypto);
+    }
+    Ok(prk)
+}
+
+pub(crate) fn hkdf_sha256_expand(
+    prk: &[u8; 32],
+    info: &[u8],
+    out_len: usize,
+) -> Result<Zeroizing<Vec<u8>>, Error> {
+    init()?;
+    if out_len == 0 || out_len > HKDF_MAX_OUTPUT {
         return Err(Error::Crypto);
     }
     let mut out = Zeroizing::new(vec![0_u8; out_len]);

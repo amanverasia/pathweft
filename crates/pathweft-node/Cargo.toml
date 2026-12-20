@@ -10,6 +10,9 @@ license.workspace = true
 test-support = []
 
 [dependencies]
+tokio-tungstenite = { version = "0.28.0", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+rustls = { version = "0.23.49", default-features = false, features = ["std", "ring", "tls12"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
 anyhow = "1"
 base64 = "0.23"
 constant_time_eq = "0.6"
@@ -28,5 +31,6 @@ zeroize = "1"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 
 [dev-dependencies]
+tokio-tungstenite = { version = "0.28.0", default-features = false, features = ["handshake"] }
 pathweft-core = { path = "../pathweft-core", features = ["test-support"] }
 tokio = { version = "1", features = ["test-util"] }

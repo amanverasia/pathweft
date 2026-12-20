@@ -635,7 +635,7 @@ pub fn load_identity(path: &Path) -> Result<Identity> {
 /// Files a node keeps next to its control socket that are bound to its identity: the suffixes
 /// are the ones passed to `state_path` by the inbox, outbox, discovery counters, app registry
 /// and mailbox store. A `.tmp-<node id>` suffix marks an interrupted write of the same file.
-const BOUND_STATE_SUFFIXES: [&str; 9] = [
+const BOUND_STATE_SUFFIXES: [&str; 10] = [
     ".inbox.json",
     ".outbox.json",
     ".discovery.json",
@@ -643,6 +643,7 @@ const BOUND_STATE_SUFFIXES: [&str; 9] = [
     ".mailbox.json",
     ".mailbox-client.json",
     ".blocks.json",
+    ".blocks-local.json",
     ".mailbox-drops.json",
     ".mailbox-advertisements.json",
 ];

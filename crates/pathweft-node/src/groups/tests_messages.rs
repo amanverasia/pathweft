@@ -1227,7 +1227,7 @@ fn chat_pages_count_only_visible_rows_and_keep_retractions_in_place() {
     }
     assert!(store.visible_target(blocked.id(), &[]));
     assert!(!store.visible_target(hidden.id(), &[]));
-    let (preview, incoming) = store.chat_activity(&w.me, &blocks).unwrap();
+    let (preview, incoming, _) = store.chat_activity(&w.me, &blocks).unwrap();
     assert_eq!(preview.unwrap().id, last.id);
     assert!(incoming.is_empty());
     assert_eq!(
@@ -1285,11 +1285,40 @@ fn a_message_fetched_later_stands_above_the_reply_that_had_seen_it() {
     );
     assert_eq!(chat(&store, &w, &[], Some([9; 32])).earlier, None);
     // The preview is the bottom row; the owner's own listing stays in arrival order.
-    let (preview, incoming) = store.chat_activity(&w.me, &[]).unwrap();
+    let (preview, incoming, _) = store.chat_activity(&w.me, &[]).unwrap();
     assert_eq!(preview.unwrap().id, answer.id());
     assert_eq!(incoming.len(), 2);
     let arrival: Vec<_> = w.entries(&store).iter().map(|entry| entry.id).collect();
     assert_eq!(arrival, vec![answer.id(), first.id()]);
+}
+
+#[test]
+fn chats_sort_a_group_by_its_newest_arrival_also_above_the_bottom_row() {
+    // E-77: the late message stands above the bottom row, but the group moved up in Chats.
+    let w = world_with_members();
+    let mut store = w.store();
+    let at = |wall| Clock {
+        wall: Some(wall),
+        grace_over: false,
+    };
+    let first = w.say(2, 1, "where shall we meet?");
+    let answer = reply(&w, 3, 1, &[&first], "at the station");
+    stored(w.take_with(&mut store, answer.wire(), false, at(T0)));
+    assert_eq!(store.chat_activity(&w.me, &[]).unwrap().2, Some(T0));
+    stored(w.take_with(&mut store, first.wire(), false, at(T0 + 60_000)));
+    let (preview, _, newest) = store.chat_activity(&w.me, &[]).unwrap();
+    assert_eq!(preview.unwrap().id, answer.id(), "the bottom row stays");
+    assert_eq!(
+        newest,
+        Some(T0 + 60_000),
+        "but the group's time is the late arrival's"
+    );
+    // A message the person does not see does not move the group.
+    assert_eq!(store.chat_activity(&w.me, &[node(2)]).unwrap().2, Some(T0));
+    assert_eq!(
+        w.store().chat_activity(&w.me, &[]).unwrap().2,
+        Some(T0 + 60_000)
+    );
 }
 
 #[test]
@@ -1403,6 +1432,21 @@ fn every_page_is_a_slice_of_one_order() {
         let joined: Vec<_> = pages.into_iter().rev().flatten().collect();
         assert_eq!(joined, whole, "pages of {limit}");
     }
+}
+
+#[test]
+fn a_late_own_message_above_an_older_reply_never_counts_as_earlier() {
+    let w = world_with_members();
+    let mut store = w.store();
+    let own = w.say(1, 1, "question");
+    let answer = reply(&w, 2, 1, &[&own], "answer");
+    stored(w.take(&mut store, answer.wire()));
+    let mark = chat(&store, &w, &[], None).last_arrived;
+    stored(w.take(&mut store, own.wire()));
+    let page = chat(&store, &w, &[], mark);
+    assert_eq!(ids(&page), vec![own.id(), answer.id()]);
+    assert_eq!(page.earlier, Some(vec![]));
+    assert!(!page.rows[0].earlier);
 }
 
 #[test]

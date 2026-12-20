@@ -603,6 +603,14 @@ impl Registry {
             .map(|app| app.channel.clone())
     }
 
+    /// Whether `channel` belongs to an approved app.
+    pub fn is_approved(&self, channel: &AppChannel) -> bool {
+        self.document
+            .apps
+            .iter()
+            .any(|app| app.contacts.is_some() && &app.channel == channel)
+    }
+
     pub fn revoke(&mut self, id: Uuid) -> Result<Value> {
         let mut next = self.document.clone();
         let index = next

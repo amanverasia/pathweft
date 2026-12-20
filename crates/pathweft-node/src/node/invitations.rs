@@ -2110,6 +2110,152 @@ mod tests {
         )
     }
 
+    enum Departure {
+        Removed,
+        Left,
+        LeftAndForgotten,
+        RemovedAndForgotten,
+    }
+
+    async fn invite_and_join(admin: &Peer, recipient: &Peer, group: NodeId) {
+        let state = &recipient.node().state;
+        advance_pacing(admin, SPACING);
+        advance_pacing(recipient, SPACING);
+        let result = owner(
+            admin.node(),
+            Request::GroupInvite {
+                group,
+                contact: Some(recipient.id),
+                card: None,
+                label: String::new(),
+                via: None,
+                lifetime_ms: None,
+            },
+        )
+        .await;
+        let offer = serde_json::from_value(result["offer"].clone()).unwrap();
+        // Direct delivery hides a refusal. Import the same offer to expose its cause.
+        if state.invitations.matching(group, offer).is_none() {
+            owner(
+                recipient.node(),
+                Request::GroupInviteImport {
+                    reference: result["reference"].as_str().unwrap().to_owned(),
+                    via: None,
+                },
+            )
+            .await;
+        }
+        let incoming = state.invitations.matching(group, offer).unwrap();
+        if incoming.phase == Phase::Collecting {
+            advance_pacing(admin, SPACING);
+            advance_pacing(recipient, SPACING);
+            state.poll_invitation(&incoming).await.unwrap();
+        }
+        advance_pacing(admin, SPACING);
+        advance_pacing(recipient, SPACING);
+        owner(
+            recipient.node(),
+            Request::GroupInviteAccept {
+                group,
+                offer,
+                add_event_id: None,
+            },
+        )
+        .await;
+        assert_eq!(
+            state.invitations.matching(group, offer).unwrap().phase,
+            Phase::Joined
+        );
+        for peer in [admin, recipient] {
+            assert!(
+                peer.node()
+                    .state
+                    .groups
+                    .group_members(group)
+                    .unwrap()
+                    .contains(&recipient.id)
+            );
+        }
+    }
+
+    async fn reinvite(departure: Departure) {
+        let mut admin = Peer::new("admin");
+        let mut recipient = Peer::new("recipient");
+        start(&mut admin, &[&recipient], false).await;
+        start(&mut recipient, &[&admin], false).await;
+        let group = create(admin.node()).await;
+        invite_and_join(&admin, &recipient, group).await;
+        let (author, other) = match departure {
+            Departure::Removed | Departure::RemovedAndForgotten => {
+                owner(
+                    admin.node(),
+                    Request::GroupRemove {
+                        group,
+                        member: recipient.id,
+                    },
+                )
+                .await;
+                (&admin, &recipient)
+            }
+            _ => {
+                owner(recipient.node(), Request::GroupLeave { group }).await;
+                (&recipient, &admin)
+            }
+        };
+        // Apply the departure on both sides before the second invitation.
+        let log = owner(author.node(), Request::GroupExport { group, start: 2 }).await;
+        owner(
+            other.node(),
+            Request::GroupIngest {
+                group,
+                contact: author.id,
+                events: serde_json::from_value(log["events"].clone()).unwrap(),
+            },
+        )
+        .await;
+        assert!(
+            !other
+                .node()
+                .state
+                .groups
+                .group_members(group)
+                .unwrap()
+                .contains(&recipient.id)
+        );
+        if matches!(
+            departure,
+            Departure::LeftAndForgotten | Departure::RemovedAndForgotten
+        ) {
+            owner(recipient.node(), Request::GroupForget { group }).await;
+            assert!(!recipient.node().state.groups.knows_group(group));
+        }
+        invite_and_join(&admin, &recipient, group).await;
+        stop(&mut admin).await;
+        stop(&mut recipient).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "re-invite of a former member: retained group blocks incoming invitation admission"]
+    async fn reinvite_after_removal() {
+        reinvite(Departure::Removed).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "re-invite of a former member: retained group blocks incoming invitation admission"]
+    async fn reinvite_after_leaving() {
+        reinvite(Departure::Left).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reinvite_after_removal_and_forgetting() {
+        reinvite(Departure::RemovedAndForgotten).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reinvite_after_leaving_and_forgetting() {
+        reinvite(Departure::LeftAndForgotten).await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn invitation_stranger_wrong_recipient_pending_restart_and_exact_acceptance() {
         let mut admin = Peer::new("admin");

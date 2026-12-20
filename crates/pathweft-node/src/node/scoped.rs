@@ -1058,6 +1058,7 @@ impl State {
     pub(super) async fn sweep_scopes(&self) {
         let _scope = self.scoped_live.removal_sweep.lock().await;
         let now = outbox::now_ms().unwrap_or_default();
+        self.sweep_removal_notices();
         let pairs = self.outbox.lock().unwrap().scoped_pairs();
         for (peer, group) in pairs {
             if self.scoped_authorized(group, peer).is_err() {

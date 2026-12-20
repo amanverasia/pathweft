@@ -26,8 +26,6 @@ class InboxActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private val texts by lazy { ResourceChatsTexts(resources) }
     private val networkTexts by lazy { ResourceTexts(resources) }
-    private val cards = CardScan(this)
-    private val contactDialogs by lazy { ContactDialogs(this) { cards.scan(ScannerActivity.KIND_CONTACT) } }
     private lateinit var look: Look
     private lateinit var nav: NavBar
     private lateinit var rows: ChatRowList
@@ -103,6 +101,7 @@ class InboxActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        NodeController.internetSync()
         generation++
         contactsKey = null
         inboxAt = 0; networkAt = 0; slowAt = 0
@@ -169,7 +168,7 @@ class InboxActivity : Activity() {
             appsAsking = try { AppAccessRegistry.summarize(AppAccess.list(this)).pending } catch (_: Exception) { 0 }
             notificationsOff = !getSystemService(NotificationManager::class.java).areNotificationsEnabled()
         }
-        val key = NodeController.settings() + ContactNames.read(this) + running
+        val key = NodeController.contactSettings() + ContactNames.read(this) + running
         if (key != contactsKey && now >= contactsRetryAt) { contactsKey = key; loadContacts(seq) }
     }
 
@@ -221,6 +220,7 @@ class InboxActivity : Activity() {
     }
 
     private fun show() {
+        val internet = NodeController.internet
         val screen = ChatsModel.build(ChatsInput(
             running = NodeController.running,
             snapshot = snapshot,
@@ -230,6 +230,9 @@ class InboxActivity : Activity() {
             reach = reach.toMap(),
             contacts = contacts,
             notificationsOff = notificationsOff,
+            internet = ChatsInternet(internet,
+                resources.getQuantityString(R.plurals.internet_waiting, internet.requests, internet.requests),
+                getString(R.string.network_internet_review)),
             notMember = getString(R.string.group_actions_chats_not_member),
             nowMs = System.currentTimeMillis(),
             times = NetworkTimes(ZoneId.systemDefault(), Locale.getDefault(), DateFormat.is24HourFormat(this)),
@@ -247,9 +250,13 @@ class InboxActivity : Activity() {
         if (contacts == null) { choosing = true; return }
         val choices = (shown?.contacts ?: contacts.orEmpty()).distinct()
             .sortedWith(compareBy({ GroupChat.contact(it, names).lowercase() }, { it }))
-        if (choices.isEmpty()) return contactDialogs.showAdd()
+        if (choices.isEmpty()) return startActivity(Intent(this@InboxActivity, AddPersonActivity::class.java))
         AlertDialog.Builder(this).setTitle(texts.text(ChatsMsg.WRITE_TO))
-            .setItems(choices.map { GroupChat.contact(it, names) }.toTypedArray()) { _, index ->
+            .setItems(choices.map { id ->
+                val name = GroupChat.contact(id, names)
+                if (people?.get(id) == false && NodeController.internet.reaches(id))
+                    listOf(name, getString(R.string.chats_link_internet)).joinToString(" · ") else name
+            }.toTypedArray()) { _, index ->
                 open(ChatKey(choices[index], false), GroupChat.contact(choices[index], names))
             }.setNegativeButton(android.R.string.cancel, null).show()
     }
@@ -266,8 +273,10 @@ class InboxActivity : Activity() {
             when (action) {
                 ChatAction.REVIEW_INVITATIONS -> startActivity(Intent(this@InboxActivity, GroupsActivity::class.java)
                     .putExtra(GroupsActivity.EXTRA_REVIEW, true))
+                ChatAction.REVIEW_INTERNET_REQUESTS ->
+                    startActivity(Intent(this@InboxActivity, InternetRequestsActivity::class.java))
                 ChatAction.OPEN_NETWORK -> Places.open(this@InboxActivity, NavBar.Place.NETWORK)
-                ChatAction.ADD_PERSON -> contactDialogs.showAdd()
+                ChatAction.ADD_PERSON -> startActivity(Intent(this@InboxActivity, AddPersonActivity::class.java))
                 ChatAction.NOTIFICATION_SETTINGS -> startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                     .putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
             }
@@ -279,17 +288,6 @@ class InboxActivity : Activity() {
         }
 
         override fun joinGroup() = startActivity(Intent(this@InboxActivity, GroupsActivity::class.java))
-    }
-
-    @Deprecated("Plain Activity result API; this app has no AndroidX dependency.")
-    override fun onActivityResult(code: Int, resultCode: Int, data: Intent?) {
-        @Suppress("DEPRECATION") super.onActivityResult(code, resultCode, data)
-        cards.onActivityResult(code, resultCode, data) { _, card -> contactDialogs.check(card) }
-    }
-
-    override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
-        super.onRequestPermissionsResult(code, permissions, results)
-        cards.onPermissionResult(code, results)
     }
 
     private companion object {

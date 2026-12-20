@@ -516,6 +516,7 @@ impl State {
         contact: Option<NodeId>,
         watching: bool,
         start: usize,
+        after: Option<NodeId>,
     ) -> Value {
         let mut people = self.people();
         if let Some(contact) = contact {
@@ -528,6 +529,8 @@ impl State {
         }
         let now = outbox::now_ms().unwrap_or(0);
         let wanted: HashSet<_> = self.whom_to_look_for().into_iter().collect();
+        // The last person on the preceding page may itself have disappeared.
+        let start = after.map_or(start, |last| people.partition_point(|id| *id <= last));
         let next_start = (people.len() > start.saturating_add(PAGE)).then(|| start + PAGE);
         let waiting = self.outbox.lock().unwrap().waiting_texts(now);
         let (reached, certain, found, looked_for, lately) = {
@@ -576,6 +579,7 @@ impl State {
         }
         if let Some(next) = next_start {
             view["next_start"] = json!(next);
+            view["next_after"] = json!(people[next - 1]);
         }
         view
     }

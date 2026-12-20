@@ -4,6 +4,14 @@ import android.content.res.Resources
 
 /** The texts of one chat, from `res/values/chat_screen.xml` (a few shared ones elsewhere). ChatModelTest checks the table. */
 internal val CHAT_STRINGS: Map<ChatMsg, Int> = mapOf(
+    ChatMsg.INTERNET_INVITE to R.string.chat_screen_internet_invite,
+    ChatMsg.INTERNET_COST to R.string.chat_screen_internet_cost,
+    ChatMsg.INTERNET_SIZE to R.string.chat_screen_internet_size,
+    ChatMsg.INTERNET_NONE to R.string.chat_screen_internet_none,
+    ChatMsg.INTERNET_LEFT to R.string.chat_screen_internet_left,
+    ChatMsg.STATUS_WAITING_RECIPIENT to R.string.chat_screen_status_waiting_recipient,
+    ChatMsg.DESC_INTERNET to R.string.chat_screen_desc_internet,
+    ChatMsg.LINK_INTERNET to R.string.chat_screen_link_internet,
     ChatMsg.HEADER_DIRECT to R.string.chat_screen_header_direct,
     ChatMsg.HEADER_HOPS to R.string.chat_screen_header_hops,
     ChatMsg.HEADER_THROUGH_OTHERS to R.string.chat_screen_header_through_others,
@@ -99,6 +107,7 @@ internal val CHAT_STRINGS: Map<ChatMsg, Int> = mapOf(
     ChatMsg.OLDER to R.string.group_chat_older,
     ChatMsg.NEWER to R.string.group_chat_newer,
     ChatMsg.HINT to R.string.chat_screen_hint,
+    ChatMsg.HOLD_HINT to R.string.chat_screen_hold_hint,
     ChatMsg.DESC_SAY to R.string.chat_screen_desc_say,
     ChatMsg.TAP_OPEN to R.string.chat_screen_tap_open,
     ChatMsg.TAP_CLOSE to R.string.chat_screen_tap_close,

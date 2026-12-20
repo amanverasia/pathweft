@@ -6,7 +6,7 @@
 
 Pathweft is a private chat app. Devices send each other encrypted messages directly, over Bluetooth LE, a shared Wi-Fi network or, on Android 13 and later, Wi-Fi without a router, and pass messages on for each other. Nearby, it needs no server, no account and no internet connection. For people far away, optional internet chat carries the same encrypted messages through free public relays. Relaying is on by default and can be turned off. Other apps can use the network through an app interface.
 
-The Android app is in Google Play internal testing. This is the source of Pathweft 0.3.8: the Android app (`com.pathweft.app`), the desktop node and command-line tool `pathweft` for macOS and Linux, their Bluetooth LE adapters, and the Rust libraries they share.
+The Android app is in Google Play internal testing. This is the source of Pathweft 0.3.11: the Android app (`com.pathweft.app`), the desktop node and command-line tool `pathweft` for macOS and Linux, their Bluetooth LE adapters, and the Rust libraries they share.
 
 ## Status
 
@@ -22,7 +22,7 @@ Pathweft is an early version.
 - In 0.3.7: **Exact connection visibility** — each person in reach (and each network event) now shows the exact connection in use (**Same Wi-Fi**, **Wi-Fi Aware**, **Wi-Fi Direct**, or **Bluetooth**) on the Network screen, in 1-to-1 chat headers, on person pages, in group member lists, and in the raw network log.
 - In 0.3.8: **Node Map** — "See the map" on the Network screen opens a radial map showing how your phone connects to contacts and nearby Pathweft devices over Same Wi-Fi, Wi-Fi Aware, Wi-Fi Direct, Bluetooth, or fixed routes, with tap-to-inspect cards and a collapsible tray for contacts out of reach (local-only view; no over-the-air protocol changes).
 - In 0.3.9: **optional internet chat** — off until you turn it on. One-to-one messages to people far away go through free public relays, which can see your IP address, when you send or check for messages, how much data you exchange and the inbox keys you use, but cannot read what you write. Nearby paths are tried first.
-- New in 0.3.11: **chatting over the internet made simple, and a first-run guide** — a short guide on first launch shows how to add people, chat nearby and turn on internet chat. **Add a person → Invite someone** turns on internet chat in the same step and shares an invite as a normal message; the other person pastes the whole message under **Paste a card or invite**. In person, you still scan each other's QR code. People you connect with over the internet are saved as contacts, and groups move up in Chats when a message arrives. The source of 0.3.9 to 0.3.11 is not published here yet.
+- New in 0.3.11: **chatting over the internet made simple, and a first-run guide** — a short guide on first launch shows how to add people, chat nearby and turn on internet chat. **Add a person → Invite someone** turns on internet chat in the same step and shares an invite as a normal message; the other person pastes the whole message under **Paste a card or invite**. In person, you still scan each other's QR code. People you connect with over the internet are saved as contacts, and groups move up in Chats when a message arrives.
 - No LoRa, iOS, range or battery results yet.
 
 ## Run the local demos
@@ -69,6 +69,7 @@ How Pathweft works on the wire and on disk, and what it protects:
 - [Relays and storage](docs/relays-and-storage.md), the [relay mailbox](docs/relay-mailbox-spec.md), [mailbox invites](docs/mailbox-invites-spec.md) and [contact mailbox updates](docs/contact-mailbox-spec.md): messages for someone who is away.
 - [Groups](docs/groups.md): the [membership log](docs/groups-membership-spec.md), [group messages](docs/group-messages-spec.md), [group-only members and invitations](docs/groups-2c-design.md) and [membership in the desktop node](docs/groups-node.md).
 - [Feeds](docs/feeds-spec.md): signed one-way announcement channels.
+- [Internet chat](docs/internet-nostr-spec.md): how encrypted messages travel through public relays when people are far apart, and what the relays can see.
 - [App interface](docs/app-interface.md) and [app protocol](docs/app-protocol.md): how other apps use Pathweft.
 - [Compact binary encoding](docs/binary-encoding-spec.md): a decided design, not built yet.
 

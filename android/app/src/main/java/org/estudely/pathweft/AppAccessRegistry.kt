@@ -205,9 +205,16 @@ internal class AppAccessRegistry {
         return JSONObject(store.getString(RECORDS, "{}")!!)
     }
 
-    private fun save(store: KeyValueStore, records: JSONObject, revoked: Map<String, Long> = revoked(store)) {
+    private fun save(
+        store: KeyValueStore,
+        records: JSONObject,
+        revoked: Map<String, Long> = revoked(store),
+        cancel: String? = null,
+    ) {
         val rows = revoked.map { (name, installedAt) -> JSONArray(listOf(name, installedAt)) }
-        if (!store.putStrings(mapOf(RECORDS to records.toString(), REVOKED to JSONArray(rows).toString()))) {
+        val changes = mutableMapOf(RECORDS to records.toString(), REVOKED to JSONArray(rows).toString())
+        if (cancel != null) changes[CANCELS] = JSONArray(pendingCancels(store) + cancel).toString()
+        if (!store.putStrings(changes)) {
             failed = true
             error(STORAGE_FAILED)
         }
@@ -310,10 +317,39 @@ internal class AppAccessRegistry {
 
     @Synchronized fun revoke(store: KeyValueStore, caller: AppCaller) {
         val records = load(store)
-        current(records, caller)
+        val approved = current(records, caller).has("contacts")
         records.remove(caller.packageName)
         val revoked = revoked(store) - caller.packageName + (caller.packageName to caller.installedAt)
-        save(store, records, revoked.entries.toList().takeLast(MAX_REVOKED).associate { it.toPair() })
+        save(store, records, revoked.entries.toList().takeLast(MAX_REVOKED).associate { it.toPair() },
+            caller.packageName.takeIf { approved })
+    }
+
+    @Synchronized fun pendingCancels(store: KeyValueStore): Set<String> {
+        check(!failed) { STORAGE_FAILED }
+        return strings(JSONArray(store.getString(CANCELS, "[]")!!)).toSet()
+    }
+
+    /** Only the node worker drains these. No new queue can run until the acknowledgement is durable. */
+    @Synchronized fun cancelWaiting(store: KeyValueStore, name: String, cancel: () -> Boolean): Boolean {
+        val pending = pendingCancels(store)
+        if (name !in pending) return true
+        if (!cancel()) return false
+        if (!store.putString(CANCELS, JSONArray(pending - name).toString())) {
+            // SharedPreferences may already show the change in memory. Fail closed until restart.
+            failed = true
+            error(STORAGE_FAILED)
+        }
+        return true
+    }
+
+    /**
+     * Order the final grant check and local save with revoke, including a revoke followed by approval.
+     * The monitor is held across [save] (the native queue); never add a network wait inside it.
+     */
+    @Synchronized fun queue(store: KeyValueStore, name: String, save: () -> JSONObject): JSONObject {
+        if (name in pendingCancels(store)) return JSONObject().put("ok", false)
+            .put("error", "Pathweft is still clearing what this app left earlier. Try again.")
+        return save()
     }
 
     /**
@@ -376,6 +412,7 @@ internal class AppAccessRegistry {
         const val MAX_CONTACTS = 32
         const val MAX_APPS = 16
         const val RECORDS = "records"
+        private const val CANCELS = "revoke_cancels"
         const val REVOKED = "revoked"
         const val MAX_REVOKED = 64
         private const val STORAGE_FAILED = "App access storage failed. Restart Pathweft and try again."

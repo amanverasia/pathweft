@@ -1,0 +1,2 @@
+# Preserve the upstream BIP-340 CSV byte for byte, including its CRLF endings.
+test-vectors.csv -text whitespace=cr-at-eol

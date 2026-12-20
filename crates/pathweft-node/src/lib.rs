@@ -9,6 +9,7 @@ pub mod fuzz_api;
 mod groups;
 mod history;
 mod inbox;
+pub mod internet;
 mod mailbox;
 mod node;
 mod outbox;
@@ -52,10 +53,13 @@ pub type EventSink = Arc<dyn Fn(Value) + Send + Sync>;
 pub enum Request {
     /// Everything about the network for one screen (D-56): who can be reached and how, since when,
     /// and what happened lately. While requests with `watching` come in, the node also looks for
-    /// contacts without a path. Long lists go on at `start`. With `contact` the reply holds only
-    /// that person's row (none for a blocked person or somebody who is no contact), and with
+    /// contacts without a path. For the next page pass `next_after` as `after` (older callers
+    /// use `start`). With `contact` the reply holds only that person's row (none for a blocked
+    /// person or somebody who is no contact), and with
     /// `watching` the node looks only for that person: their chat or their page is open.
     Network {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<NodeId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         contact: Option<NodeId>,
         #[serde(default)]

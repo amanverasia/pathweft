@@ -50,7 +50,7 @@ internal object GroupsScreen {
 
     /** Reads the pinned contacts (one worker task), then calls [done] on the worker thread with the result. */
     fun loadPinned(activity: Activity, done: (Pinned?) -> Unit) {
-        val keys = JSONObject(NodeController.settings()).optJSONArray("contacts") ?: JSONArray()
+        val keys = JSONObject(NodeController.contactSettings()).optJSONArray("contacts") ?: JSONArray()
         NodeController.submit("contact_ids", JSONObject().put("keys", keys)) { response ->
             if (!response.optBoolean("ok")) return@submit done(null)
             val found = response.getJSONObject("result").getJSONArray("contacts")

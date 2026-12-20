@@ -42,6 +42,20 @@ async fn page(peer: &Peer, group: NodeId, since: Option<&str>, own_chat: bool) -
     }
 }
 
+/// What the list of chats reads about the group (E-77).
+async fn activity(peer: &Peer, group: NodeId, own_chat: bool) -> Value {
+    let channel: AppChannel = CHANNEL.parse().unwrap();
+    let read = AppOperation::GroupActivity { group };
+    let node = peer.node();
+    let reply = if own_chat {
+        node.request_for_own_chat(channel, &[], true, read).await
+    } else {
+        node.request_for_app_grant(channel, &[], true, read).await
+    };
+    assert!(reply.ok, "{}: {:?}", peer.name, reply.error);
+    reply.result.unwrap()
+}
+
 async fn chat(peer: &Peer, group: NodeId, since: Option<&str>) -> Value {
     let reply = page(peer, group, since, true).await;
     assert!(reply.ok, "{}: {:?}", peer.name, reply.error);
@@ -81,6 +95,11 @@ async fn a_message_fetched_by_catch_up_stands_above_the_reply_that_had_seen_it()
     assert_eq!(shown["last_arrived"], json!(answer));
     assert!(shown.get("earlier").is_none() && shown.get("earlier_ids").is_none());
     let mark = shown["last_arrived"].as_str().unwrap().to_owned();
+    let answered_ms = shown["messages"][0]["received_at_ms"].as_u64().unwrap();
+    assert_eq!(
+        activity(&b, group, true).await["newest_ms"],
+        json!(answered_ms)
+    );
 
     c.node().state.catchup_hold_replies_test(false);
     wait_message(&b, group, "where shall we meet?").await;
@@ -98,6 +117,12 @@ async fn a_message_fetched_by_catch_up_stands_above_the_reply_that_had_seen_it()
     assert!(rows[1].get("earlier").is_none(), "{shown}");
     assert_eq!(shown["last_arrived"], json!(question));
     assert!(shown["next_start"].is_null());
+    // Chats moves the group up for the question, though the answer stays its bottom row (E-77).
+    let asked_ms = rows[0]["received_at_ms"].as_u64().unwrap();
+    assert!(asked_ms > answered_ms);
+    let own = activity(&b, group, true).await;
+    assert_eq!(own["last"]["text"], "at the station", "{own}");
+    assert_eq!(own["newest_ms"], json!(asked_ms), "{own}");
     // From the new mark there is nothing earlier.
     let again = chat(&b, group, Some(&question)).await;
     assert_eq!(again["earlier"], json!(0));
@@ -130,6 +155,12 @@ async fn a_message_fetched_by_catch_up_stands_above_the_reply_that_had_seen_it()
     for field in ["last_arrived", "earlier", "earlier_ids"] {
         assert!(other.get(field).is_none(), "{other}");
     }
+    let other_activity = activity(&b, group, false).await;
+    assert_eq!(other_activity["last"]["text"], "at the station");
+    assert!(
+        other_activity.get("newest_ms").is_none(),
+        "{other_activity}"
+    );
     let refused = page(&b, group, Some(&mark), false).await;
     assert!(!refused.ok);
     // A `since` that names nothing shown gives no count, and one that is not an ID is refused.

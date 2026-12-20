@@ -116,6 +116,7 @@ internal class NetworkMapView(context: Context, private val look: Look) : View(c
         }
         val byId = moving.associateBy { it.node.id }
         for (p in moving.drop(1)) {
+            if (p.node.id == "internet") continue
             val from = byId[p.node.parent] ?: moving.first()
             val dx = p.x - from.x
             val dy = p.y - from.y
@@ -197,7 +198,11 @@ internal class NetworkMapView(context: Context, private val look: Look) : View(c
             ink.color = if (me && graph?.running == false) look.none else look.live
             ink.alpha = alpha
             canvas.drawCircle(x, y, radius, ink)
-        } else ring(canvas, x, y, look.none, opacity)
+        } else {
+            if (node.id == "internet") ink.pathEffect = dash
+            ring(canvas, x, y, look.none, opacity)
+            ink.pathEffect = null
+        }
         ink.style = Paint.Style.FILL
         ink.typeface = look.semibold
         ink.textAlign = Paint.Align.CENTER

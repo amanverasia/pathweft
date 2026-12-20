@@ -24,6 +24,8 @@ struct SimNode {
     links: Vec<(LinkId, LinkKind)>,
     delivered: Vec<Envelope>,
     datagrams: Vec<(NodeId, Vec<u8>, u8)>,
+    counter_saves: usize,
+    save_fails: bool,
     found: Vec<NodeId>,
     failed: Vec<NodeId>,
     invalidated: Vec<NodeId>,
@@ -76,6 +78,8 @@ impl Net {
                     links: Vec::new(),
                     delivered: vec![],
                     datagrams: vec![],
+                    counter_saves: 0,
+                    save_fails: false,
                     found: vec![],
                     failed: vec![],
                     invalidated: vec![],
@@ -174,7 +178,15 @@ impl Net {
         self.cut.remove(&(b, a));
     }
     fn input(&mut self, n: usize, input: Input) {
-        let outs = self.nodes[n].d.handle(self.now, input);
+        let mut outs = self.nodes[n].d.handle(self.now, input);
+        // As the node does: save the counters before the batch's sends, or drop the sends.
+        if outs.iter().any(|o| matches!(o, Output::CountersChanged)) {
+            if self.nodes[n].save_fails {
+                outs.retain(|o| !matches!(o, Output::Send { .. }));
+            } else {
+                self.nodes[n].d.counters_saved();
+            }
+        }
         for out in outs {
             match out {
                 Output::Send { link, frame } => {
@@ -210,7 +222,7 @@ impl Net {
                     bytes,
                     hops_used,
                 } => self.nodes[n].datagrams.push((source, bytes, hops_used)),
-                Output::CountersChanged => {}
+                Output::CountersChanged => self.nodes[n].counter_saves += 1,
             }
         }
     }
@@ -429,13 +441,8 @@ fn repeated_searches_keep_one_spare_label_per_contact() {
     }
 }
 
-/// E-51: spare labels do not use up the labels a neighbour may have.
-#[test]
-fn spare_labels_give_way_to_new_paths_through_the_same_neighbour() {
-    // Node 0 reaches all its contacts through node 1. Nodes 2 to 5 share them out, because a node
-    // greets at most 16 neighbours. One more contact would leave no label for any new path.
-    let routes = MAX_LABELS_PER_NEIGHBOUR - 1;
-    let contacts = 6..6 + routes;
+fn behind_one_neighbour(contacts: std::ops::Range<usize>) -> Net {
+    // Nodes 2 to 5 share the contacts out because a node greets at most 16 neighbours.
     let mut net = Net::simple(contacts.end);
     net.connect(0, 1, LinkKind::Ble);
     for relay in 2..6 {
@@ -446,6 +453,68 @@ fn spare_labels_give_way_to_new_paths_through_the_same_neighbour() {
         net.connect(2 + contact % 4, contact, LinkKind::Ble);
     }
     net.advance(HELLO_INTERVAL_MS);
+    net
+}
+
+#[test]
+fn a_new_contact_gets_the_oldest_unused_path_even_after_an_older_path_carried_a_message() {
+    let contacts = 6..6 + MAX_LABELS_PER_NEIGHBOUR + 1;
+    let mut net = behind_one_neighbour(contacts.clone());
+    for contact in contacts.clone() {
+        net.discover(0, contact);
+        if contact == 6 {
+            let message = net.send(0, contact);
+            assert_eq!(net.nodes[contact].delivered.last(), Some(&message));
+        }
+    }
+    assert_eq!(net.nodes[0].invalidated, [net.nodes[7].id]);
+    for contact in contacts {
+        assert_eq!(
+            net.nodes[0].d.has_route(net.nodes[contact].id),
+            contact != 7
+        );
+    }
+    assert_eq!(net.nodes[0].d.label_count(), MAX_LABELS_PER_NEIGHBOUR);
+}
+
+#[test]
+fn a_full_neighbour_keeps_both_crossed_labels_and_transit_labels() {
+    let mut net = Net::simple(3);
+    let other = net.nodes[2].id;
+    net.pin(0, 1);
+    let (link, _) = net.connect(0, 1, LinkKind::Ble);
+    for n in [0, 1] {
+        let destination = net.nodes[1 - n].id;
+        net.input(n, Input::Want { destination });
+    }
+    net.drain();
+    net.advance(1_000);
+    let d = &mut net.nodes[0].d;
+    assert_eq!(d.label_count(), 2);
+    for n in 2..MAX_LABELS_PER_NEIGHBOUR {
+        let role = Role::Relay {
+            toward_requester: LinkId(99),
+            toward_target: link,
+        };
+        d.labels.insert(
+            Code((n as u128).to_be_bytes()),
+            LabelEntry::new(role, net.now),
+        );
+    }
+    assert!(!d.make_room(link, None, &mut Vec::new()));
+    assert!(!d.make_room(link, Some(other), &mut Vec::new()));
+    for (from, to) in [(1, 0), (0, 1)] {
+        let message = net.send(from, to);
+        assert_eq!(net.nodes[to].delivered.last(), Some(&message));
+    }
+}
+
+/// E-51: spare labels do not use up the labels a neighbour may have.
+#[test]
+fn spare_labels_give_way_to_new_paths_through_the_same_neighbour() {
+    let routes = MAX_LABELS_PER_NEIGHBOUR - 1;
+    let contacts = 6..6 + routes;
+    let mut net = behind_one_neighbour(contacts.clone());
     // First node 0 looks for everybody, then everybody looks for node 0.
     for contact in contacts.clone() {
         net.discover(0, contact);
@@ -464,6 +533,99 @@ fn spare_labels_give_way_to_new_paths_through_the_same_neighbour() {
             assert_eq!(net.nodes[to].delivered.last(), Some(&envelope));
         }
     }
+}
+
+/// E-61: a spare gives way also after it carried messages, once the answers no longer cross.
+#[test]
+fn spares_that_carried_messages_still_give_way() {
+    let routes = MAX_LABELS_PER_NEIGHBOUR - 1;
+    let contacts = 6..6 + routes;
+    let mut net = behind_one_neighbour(contacts.clone());
+    for contact in contacts.clone() {
+        net.discover(0, contact);
+        let envelope = net.send(0, contact);
+        assert_eq!(net.nodes[contact].delivered.last(), Some(&envelope));
+    }
+    net.advance(61_000);
+    for contact in contacts.clone() {
+        let destination = net.nodes[0].id;
+        net.input(contact, Input::Invalidate { destination });
+        net.discover(contact, 0);
+        assert!(net.nodes[0].d.label_count() <= MAX_LABELS_PER_NEIGHBOUR);
+    }
+    assert_eq!(net.nodes[0].d.route_count(), routes);
+    for contact in contacts {
+        for (from, to) in [(0, contact), (contact, 0)] {
+            let envelope = net.send(from, to);
+            assert_eq!(net.nodes[to].delivered.last(), Some(&envelope));
+        }
+    }
+}
+
+/// E-61: a label passed on for others takes only the place of a spare, never one of our paths.
+/// A new path of our own to somebody else takes the place of an unused one.
+#[test]
+fn only_our_own_new_paths_push_out_an_unused_path() {
+    let mut net = Net::simple(3);
+    net.pin(0, 1);
+    let (link, _) = net.connect(0, 1, LinkKind::Ble);
+    net.discover(0, 1);
+    let (contact, other) = (net.nodes[1].id, net.nodes[2].id);
+    let d = &mut net.nodes[0].d;
+    // Labels passed on for others; the far link need not exist for this check.
+    for n in 1..MAX_LABELS_PER_NEIGHBOUR {
+        let role = Role::Relay {
+            toward_requester: LinkId(99),
+            toward_target: link,
+        };
+        d.labels.insert(
+            Code((n as u128).to_be_bytes()),
+            LabelEntry::new(role, net.now),
+        );
+    }
+    assert!(d.routes(net.now)[&contact].1, "never carried anything");
+    assert!(!d.make_room(link, None, &mut Vec::new()));
+    assert!(d.has_route(contact));
+    let mut outs = Vec::new();
+    assert!(d.make_room(link, Some(other), &mut outs));
+    assert!(!d.has_route(contact));
+    assert!(
+        outs.iter().any(
+            |o| matches!(o, Output::RouteInvalidated { destination } if *destination == contact)
+        )
+    );
+}
+
+/// E-61: a new path to a contact whose spare goes through another neighbour, through a neighbour
+/// that is full, fails and leaves the spare open.
+#[test]
+fn a_failed_install_keeps_the_contacts_spare() {
+    let mut net = Net::simple(2);
+    net.pin(0, 1);
+    net.connect(0, 1, LinkKind::Ble);
+    net.discover(0, 1);
+    let destination = net.nodes[0].id;
+    net.input(1, Input::Invalidate { destination });
+    net.discover(1, 0);
+    let contact = net.nodes[1].id;
+    let d = &mut net.nodes[0].d;
+    assert_eq!(d.label_count(), 2);
+    let spare = d.spares[&contact];
+    // Another neighbour, full of labels passed on for others (the far link need not exist).
+    let full = LinkId(500);
+    for n in 0..MAX_LABELS_PER_NEIGHBOUR {
+        let role = Role::Relay {
+            toward_requester: LinkId(99),
+            toward_target: full,
+        };
+        d.labels.insert(
+            Code((n as u128).to_be_bytes()),
+            LabelEntry::new(role, net.now),
+        );
+    }
+    assert!(!d.make_room(full, Some(contact), &mut Vec::new()));
+    assert!(d.labels.contains_key(&spare));
+    assert_eq!(d.spares.get(&contact), Some(&spare));
 }
 
 /// E-51: when the whole table is full, a spare label gives way, also one of another neighbour.
@@ -1488,7 +1650,8 @@ fn counters_survive_restart_and_still_reject_replays() {
     let (a_id, d_id) = (net.nodes[0].id, net.nodes[2].id);
     let a_counters = net.nodes[0].d.counters();
     let d_counters = net.nodes[2].d.counters();
-    assert_eq!(a_counters.outgoing[&d_id], 1);
+    // The saved counter is ahead of the one used (E-61).
+    assert_eq!(a_counters.outgoing[&d_id], COUNTER_STEP);
     assert_eq!(d_counters.highest_seen[&a_id], 1);
     // The state serialises for the node to save.
     let saved: CounterState =
@@ -1532,7 +1695,70 @@ fn counters_survive_restart_and_still_reject_replays() {
     net.want(0, 2);
     net.advance(1_000);
     assert!(net.nodes[0].d.has_route(d_id));
-    assert_eq!(net.nodes[0].d.counters().outgoing[&d_id], 2);
+    // It starts above the saved counter, and saves the next one ahead.
+    assert_eq!(
+        net.nodes[2].d.counters().highest_seen[&a_id],
+        COUNTER_STEP + 1
+    );
+    assert_eq!(net.nodes[0].d.counters().outgoing[&d_id], 2 * COUNTER_STEP);
+}
+
+#[test]
+fn searches_save_the_counter_once_per_step() {
+    // E-61: an open Network screen searches for absent contacts often. Each search must not
+    // save the counter file.
+    let mut net = Net::simple(3);
+    net.connect(0, 1, LinkKind::Lan);
+    net.connect(1, 2, LinkKind::Lan);
+    net.pin(0, 2);
+    let d_id = net.nodes[2].id;
+    let searches = COUNTER_STEP as usize + 2;
+    for _ in 0..searches {
+        net.look(0, 2);
+        // Past any back-off, so that each look searches.
+        net.advance(BACKOFF_MS[BACKOFF_MS.len() - 1] + 1_000);
+    }
+    assert_eq!(net.nodes[0].d.counters_used[&d_id], searches as u64);
+    assert_eq!(net.nodes[0].counter_saves, 2);
+    assert_eq!(net.nodes[0].d.counters().outgoing[&d_id], 2 * COUNTER_STEP);
+}
+
+#[test]
+fn a_failed_counter_save_is_asked_for_again_and_nothing_goes_out_meanwhile() {
+    // Review of E-61: after one failed save the in-memory counter is already ahead. Searches
+    // must not send counters that the disk does not cover, until a save works.
+    let mut net = Net::simple(3);
+    net.connect(0, 1, LinkKind::Lan);
+    net.connect(1, 2, LinkKind::Lan);
+    net.pin(0, 2);
+    let d_id = net.nodes[2].id;
+    net.nodes[0].save_fails = true;
+    for _ in 0..3 {
+        net.look(0, 2);
+        net.advance(BACKOFF_MS[BACKOFF_MS.len() - 1] + 1_000);
+    }
+    assert_eq!(
+        net.nodes[0].counter_saves, 3,
+        "every search asked for the save"
+    );
+    assert_eq!(net.count_sent(0, is_request), 0, "and sent nothing");
+    assert!(
+        !net.nodes[2]
+            .d
+            .counters()
+            .highest_seen
+            .contains_key(&net.nodes[0].id)
+    );
+    // Saving works again: the next search saves once and goes out; the one after needs no save.
+    net.nodes[0].save_fails = false;
+    net.look(0, 2);
+    net.advance(BACKOFF_MS[BACKOFF_MS.len() - 1] + 1_000);
+    assert_eq!(net.nodes[0].counter_saves, 4);
+    assert!(net.count_sent(0, is_request) >= 1);
+    net.look(0, 2);
+    net.advance(BACKOFF_MS[BACKOFF_MS.len() - 1] + 1_000);
+    assert_eq!(net.nodes[0].counter_saves, 4);
+    assert!(net.nodes[0].d.counters().outgoing[&d_id] >= net.nodes[0].d.counters_used[&d_id]);
 }
 
 #[test]

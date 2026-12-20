@@ -242,8 +242,8 @@ impl Graph {
         component.into_iter().map(|part| first[part]).collect()
     }
 
-    /// Of the items that may go next, the one with the smallest (first arrival, arrival). A loop
-    /// (only with two items of one fingerprint) is opened at its smallest item.
+    /// Of the items that may go next, the one with the smallest (first arrival, arrival). If a loop
+    /// leaves nothing ready, take the smallest unplaced item, possibly downstream of the loop.
     fn place(&self, items: &[Item], first: &[u64]) -> Vec<usize> {
         let key = |at: usize| Reverse((first[at], items[at].arrival, at));
         let mut counts = self.indegrees();
@@ -407,6 +407,17 @@ mod tests {
         // A gap in the numbers changes nothing.
         let gap = specs(&[(9, 1, 9, &[], 1), (2, 1, 2, &[], 2)]);
         assert_eq!(names(&gap), vec![2, 9]);
+    }
+
+    #[test]
+    fn arrival_passes_back_through_the_whole_number_chain() {
+        let chat = specs(&[
+            (3, 1, 3, &[], 1),
+            (9, 2, 9, &[], 2),
+            (1, 1, 1, &[], 3),
+            (2, 1, 2, &[], 4),
+        ]);
+        assert_eq!(names(&chat), vec![1, 2, 3, 9]);
     }
 
     #[test]

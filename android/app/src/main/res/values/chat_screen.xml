@@ -137,6 +137,8 @@
     <!-- Holding a message (E-75): a menu with Copy, and Report for someone else's message. TalkBack reads the first
          after "Double-tap and hold to". -->
     <string name="chat_screen_options">Show message options</string>
+    <!-- E-63: below the newest message until the owner first holds a message. -->
+    <string name="chat_screen_hold_hint">Hold a message to copy it or to report it.</string>
     <string name="chat_screen_copy">Copy</string>
     <!-- The label of the copied text on the clipboard; Android shows it only to apps that read the clipboard. -->
     <string name="chat_screen_copy_label">Message</string>
@@ -144,4 +146,12 @@
     <string name="chat_screen_copied">Message copied</string>
     <string name="chat_screen_bytes" tools:ignore="PluralsCandidate">%1$d / %2$d bytes</string>
     <string name="chat_screen_busy">Pathweft is busy. Try again.</string>
+    <string name="chat_screen_link_internet">Internet relay</string>
+    <string name="chat_screen_desc_internet">%1$s, no nearby path, messages go through internet relays</string>
+    <string name="chat_screen_status_waiting_recipient">waiting for recipient</string>
+    <string name="chat_screen_internet_left">Left at internet relays. Delivered appears when their device confirms it.</string>
+    <string name="chat_screen_internet_none">No internet relay available</string>
+    <string name="chat_screen_internet_size">Too large for the internet relays</string>
+    <string name="chat_screen_internet_cost">Waiting for unmetered internet</string>
+    <string name="chat_screen_internet_invite">Internet invite needed</string>
 </resources>

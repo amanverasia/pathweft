@@ -11,9 +11,11 @@
     <item name="settings_your_id" type="id" />
     <item name="settings_raw" type="id" />
     <item name="settings_report" type="id" />
+    <item name="settings_guide" type="id" />
     <item name="settings_terms" type="id" />
     <item name="settings_privacy" type="id" />
     <item name="settings_licences" type="id" />
+    <item name="settings_internet" type="id" />
     <item name="settings_version" type="id" />
     <item name="raw_settings_back" type="id" />
     <item name="raw_settings_title" type="id" />

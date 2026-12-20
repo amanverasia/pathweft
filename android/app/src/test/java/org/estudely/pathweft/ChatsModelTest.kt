@@ -167,16 +167,31 @@ class ChatsModelTest {
     @Test fun nobodyToWriteToOffersToAddAPerson() {
         val shown = screen(input(snapshot(rows = emptyList(), contacts = emptyList())))
         val note = shown.notes().single()
-        assertEquals("Nobody to write to yet. Meet in person and scan each other’s card.", note.text)
+        assertEquals("No chats yet. Invite someone or scan each other’s cards.", note.text)
         assertEquals("Add a person", note.button)
         assertEquals(ChatAction.ADD_PERSON, note.action)
         assertTrue(note.highlighted)
     }
 
-    @Test fun withPeopleButNoChatsOneSentence() {
+    @Test fun withPeopleButNoChatsStillOffersToAddAPerson() {
         val note = screen(input(snapshot(rows = emptyList()))).notes().single()
         assertEquals("No chats yet. Start one with New chat, or make a group.", note.text)
-        assertNull(note.button)
+        assertEquals("Add a person", note.button)
+        assertEquals(ChatAction.ADD_PERSON, note.action)
+    }
+
+    @Test fun internetRequestsFollowGroupInvitationsOnlyWhenEnabledAndWaiting() {
+        fun items(enabled: Boolean, requests: Int, running: Boolean = true): List<ChatsItem> {
+            val model = InternetModel(JSONObject().put("enabled", enabled).put("state", "stopped").put("requests", requests))
+            val internet = ChatsInternet(model, "$requests internet requests are waiting", "Review")
+            return screen(input(snapshot(invitations = 1), running).copy(internet = internet)).items
+        }
+        val need = ChatsItem.Need("internet-requests", "2 internet requests are waiting", "Review", ChatAction.REVIEW_INTERNET_REQUESTS)
+        assertEquals("invitations", items(true, 2).first().key)
+        assertEquals(need, items(true, 2)[1])
+        assertFalse(items(true, 2, running = false).any { it.key == need.key })
+        assertFalse(items(false, 2).any { it.key == need.key })
+        assertFalse(items(true, 0).any { it.key == need.key })
     }
 
     @Test fun invitationsComeFirstAsARowWithOneButton() {
@@ -470,7 +485,10 @@ class ChatsModelTest {
         val plurals = R.plurals::class.java.fields.associate { it.getInt(null) to it.name }
         for ((id, resource) in CHATS_STRINGS) assertEquals("chats_" + id.name.lowercase(), strings[resource])
         for ((id, resource) in CHATS_PLURALS) assertEquals("chats_" + id.name.lowercase(), plurals[resource])
-        val used = ChatsMsg.values().map { "chats_" + it.name.lowercase() } + ChatsPlural.values().map { "chats_" + it.name.lowercase() }
+        // The new-chat picker in InboxActivity supplies this label directly.
+        val picker = strings.getValue(R.string.chats_link_internet)
+        assertEquals("chats_link_internet", picker)
+        val used = listOf(picker) + ChatsMsg.values().map { "chats_" + it.name.lowercase() } + ChatsPlural.values().map { "chats_" + it.name.lowercase() }
         for (name in used) assertTrue(name, ChatsXmlTexts.has(name))
         assertEquals("nothing in the file is left without a use", emptySet<String>(), ChatsXmlTexts.names() - used.toSet())
     }

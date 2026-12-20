@@ -8,6 +8,41 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class QrFrameDecoderTest {
+    @Test fun personReportsTheKindFoundInEachFrame() {
+        val decoder = QrFrameDecoder.person()
+        val contact = QrFrameDecoder.CARD_PREFIX + "2/test"
+        val invite = QrFrameDecoder.INTERNET_INVITE_PREFIX + "a".repeat(500)
+        fun scan(text: String) = decoder.decodeCard(frame(text), 640, 480, 704)?.let(decoder::kindOf)
+        assertEquals(ScannerActivity.KIND_CONTACT, scan(contact))
+        assertEquals(ScannerActivity.KIND_INTERNET_INVITE, scan(invite))
+    }
+
+    @Test fun personKeepsSeparateLengthLimits() {
+        val decoder = QrFrameDecoder.person()
+        val contact = QrFrameDecoder.CARD_PREFIX.padEnd(224, 'x')
+        val invite = QrFrameDecoder.INTERNET_INVITE_PREFIX.padEnd(4096, 'x')
+        assertTrue(decoder.accepts(contact))
+        assertFalse(decoder.accepts(contact + "x"))
+        assertTrue(decoder.accepts(invite))
+        assertFalse(decoder.accepts(invite + "x"))
+    }
+
+    @Test fun personRefusesFeedMailboxAndGroupCodes() {
+        val decoder = QrFrameDecoder.person()
+        assertFalse(decoder.accepts(QrFrameDecoder.FEED_PREFIX + "test"))
+        assertFalse(decoder.accepts(QrFrameDecoder.INVITE_PREFIX + "test"))
+        assertFalse(decoder.accepts(QrFrameDecoder.GROUP_INVITE_PREFIX + "test"))
+    }
+
+    @Test fun internetInvite() {
+        val decoder = QrFrameDecoder(QrFrameDecoder.INTERNET_INVITE_PREFIX)
+        val value = QrFrameDecoder.INTERNET_INVITE_PREFIX + "a".repeat(500)
+        assertEquals(value, decoder.decodeCard(frame(value), 640, 480, 704))
+        assertTrue(decoder.accepts(value.padEnd(4096)))
+        assertFalse(decoder.accepts(value.padEnd(4097)))
+        assertFalse(decoder.accepts(card))
+    }
+
     // Cards from real two-key identities (identity v2), checked with `pathweft contact parse`.
     private val card = "pathweft:contact/2/b27ea1fffe635725ef4748e2e990c9ba3be8eb8087443c602a4fbdf43132065e3339ee5bc85e982fc3223a66d9e55b1276e41a94746402ae8531c76cead3eb69/afae/tester"
     /** The longest valid card: 19-character prefix, 128 hex, checksum, and a 32-character name. */

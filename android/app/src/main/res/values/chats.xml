@@ -13,7 +13,7 @@
     <string name="chats_open_network">Open Network</string>
     <string name="chats_reading">Reading your chats…</string>
     <string name="chats_partial">Some chats could not be read. Trying again…</string>
-    <string name="chats_nobody">Nobody to write to yet. Meet in person and scan each other’s card.</string>
+    <string name="chats_nobody">No chats yet. Invite someone or scan each other’s cards.</string>
     <string name="chats_add_person">Add a person</string>
     <string name="chats_empty">No chats yet. Start one with New chat, or make a group.</string>
     <string name="chats_alerts_off">Notifications are off, so new messages arrive without an alert.</string>
@@ -74,4 +74,5 @@
     <string name="chats_app_unknown">Not known</string>
     <string name="chats_app_chat">Chat, built in (%1$s)</string>
     <string name="chats_app_named">%1$s (%2$s)</string>
+    <string name="chats_link_internet">Internet relay</string>
 </resources>

@@ -17,7 +17,7 @@ internal enum class SettingsSwitch(val nodeKey: String?) {
 }
 
 /** Where a row leads. */
-internal enum class SettingsTarget { BLOCKED_PEOPLE, MAILBOX, FEEDS, YOUR_ID, RAW, REPORT, TERMS, PRIVACY, LICENCES }
+internal enum class SettingsTarget { BLOCKED_PEOPLE, MAILBOX, INTERNET, FEEDS, YOUR_ID, RAW, GUIDE, REPORT, TERMS, PRIVACY, LICENCES }
 
 internal data class SettingsInput(
     /** The node runs. */
@@ -34,6 +34,7 @@ internal data class SettingsInput(
     /** How many people are blocked; null until the list was read. */
     val blocked: Int? = null,
     val version: String,
+    val internetText: String = "",
 )
 
 internal sealed interface SettingsItem {
@@ -69,6 +70,7 @@ internal enum class SettingsMsg(val resource: String) {
     BLOCKED("settings_blocked"),
     NONE("settings_none"),
     MAILBOX("settings_mailbox"),
+    INTERNET("settings_internet"),
     MAILBOX_NONE("settings_mailbox_none"),
     MAILBOX_ON("settings_mailbox_on"),
     MAILBOX_NO_LABELS("settings_mailbox_no_labels"),
@@ -91,6 +93,7 @@ internal enum class SettingsMsg(val resource: String) {
     LOG_OVER_DIRECT_WIFI("settings_log_over_direct_wifi"),
     LOG_OVER_OTHER("settings_log_over_other"),
     REPORT("report_button"),
+    GUIDE("guide_show"),
     TERMS("terms_title"),
     PRIVACY("privacy_title"),
     LICENCES("licenses"),
@@ -117,10 +120,12 @@ internal object SettingsModel {
         items += toggles(input, texts)
         items += link(SettingsTarget.BLOCKED_PEOPLE, texts.text(SettingsMsg.BLOCKED), blocked(input.blocked, texts), texts)
         items += link(SettingsTarget.MAILBOX, texts.text(SettingsMsg.MAILBOX), mailbox(input, texts), texts)
+        items += link(SettingsTarget.INTERNET, texts.text(SettingsMsg.INTERNET), input.internetText, texts)
         items += link(SettingsTarget.FEEDS, texts.text(SettingsMsg.FEEDS), feeds(input, texts), texts)
         items += yourId(input.ownId, texts)
         items += link(SettingsTarget.RAW, texts.text(SettingsMsg.RAW), texts.text(SettingsMsg.RAW_TEXT), texts)
         items += SettingsItem.Gap("gap")
+        items += link(SettingsTarget.GUIDE, texts.text(SettingsMsg.GUIDE), null, texts)
         items += link(SettingsTarget.REPORT, texts.text(SettingsMsg.REPORT), null, texts)
         items += link(SettingsTarget.TERMS, texts.text(SettingsMsg.TERMS), null, texts)
         items += link(SettingsTarget.PRIVACY, texts.text(SettingsMsg.PRIVACY), null, texts)

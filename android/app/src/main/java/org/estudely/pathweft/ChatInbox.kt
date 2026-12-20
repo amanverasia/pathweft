@@ -67,8 +67,12 @@ internal object ChatInbox {
             }
         }
         fun present(field: String) = last != null && last.has(field) && !last.isNull(field)
+        // A group's late message may stand above its bottom row; the group still moves up (E-77).
+        // Never earlier than the bottom row: a row stored before the clock was set has no time yet (0).
+        val bottom = last?.optLong("received_at_ms") ?: 0
+        val time = if (result.has("newest_ms") && !result.isNull("newest_ms")) maxOf(result.optLong("newest_ms"), bottom) else bottom
         return Row(key, name?.let { FeedText.clean(it, GroupsUse.NAME_CAP) }, preview,
-            last?.optLong("received_at_ms") ?: 0, ids(result.optJSONArray("incoming")).count { it !in seen },
+            time, ids(result.optJSONArray("incoming")).count { it !in seen },
             mine = mine && last?.optString("kind") == "message",
             state = last?.optString("state")?.takeIf { mine && !key.group && it.isNotEmpty() && it != "null" },
             left = mine && !key.group && present("left"),

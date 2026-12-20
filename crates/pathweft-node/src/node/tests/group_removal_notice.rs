@@ -587,3 +587,326 @@ async fn a_removal_is_passed_on_once_and_repeats_change_nothing() {
         peer.stop().await;
     }
 }
+
+struct OwedRemoval {
+    b: Peer,
+    release: Arc<Notify>,
+    group: NodeId,
+    a: NodeId,
+    c: NodeId,
+    removal: Event,
+    undo: Event,
+}
+
+/// Leave a passed-on removal for the next explicit retry. Optionally keep
+/// an earlier change owed to C in the same retry.
+async fn owed_removal(rejoin: bool, with_promotion: bool) -> OwedRemoval {
+    use pathweft_core::group::EventBody;
+    let (mut a, b, mut c, group) = trio(rejoin).await;
+    nothing_owed(&b, group).await;
+    let release = b.pause_outbox_worker().await;
+    let state = &b.node().state;
+    let tip = if with_promotion {
+        let change = state
+            .group_operation_raw(Some(group), Operation::Write(EventBody::Promote(c.id)))
+            .await
+            .unwrap();
+        hex::decode(change["event"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap()
+    } else {
+        log(&b, group)
+            .await
+            .iter()
+            .map(|wire| Event::decode(&hex::decode(wire).unwrap()).unwrap())
+            .find(|event| matches!(event.body(), EventBody::Promote(peer) if *peer == a.id))
+            .unwrap()
+            .id()
+    };
+    let removal = Event::sign(
+        &a.node().state.identity,
+        *group.as_bytes(),
+        &[tip],
+        EventBody::Remove(c.id),
+    )
+    .unwrap();
+    let undo = if rejoin {
+        Event::sign(
+            &a.node().state.identity,
+            *group.as_bytes(),
+            &[removal.id()],
+            EventBody::Add {
+                identity: c.node().state.identity.public_key(),
+                replaces: None,
+                label: "c".into(),
+            },
+        )
+    } else {
+        Event::sign(
+            &b.node().state.identity,
+            *group.as_bytes(),
+            &[tip],
+            EventBody::Demote(a.id),
+        )
+    }
+    .unwrap();
+    // Keep summaries and their catch-up answers out of the paused outbox.
+    a.stop().await;
+    c.stop().await;
+    let intake = state
+        .group_operation_raw(
+            Some(group),
+            Operation::NetworkEvents {
+                sender: a.id,
+                events: vec![URL_SAFE_NO_PAD.encode(removal.wire())],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(intake["pass_on"], json!([c.id]));
+    OwedRemoval {
+        b,
+        release,
+        group,
+        a: a.id,
+        c: c.id,
+        removal,
+        undo,
+    }
+}
+
+/// Hold B's outbox while a second event undoes A's removal of C.
+async fn queued_removal_undone(rejoin: bool) {
+    use pathweft_core::group::EventBody;
+    let OwedRemoval {
+        mut b,
+        release,
+        group,
+        a,
+        c,
+        removal,
+        undo,
+    } = owed_removal(rejoin, false).await;
+    let intake = |event: &Event| {
+        b.node().state.group_operation_raw(
+            Some(group),
+            Operation::NetworkEvents {
+                sender: a,
+                events: vec![URL_SAFE_NO_PAD.encode(event.wire())],
+            },
+        )
+    };
+    b.node().state.retry_owed().await;
+    let notices = || b.node().state.outbox.lock().unwrap().removal_notices();
+    let queued = notices();
+    assert_eq!(queued.len(), 1);
+    let envelope = queued[0].packet.id;
+    assert_eq!(queued[0].packet.destination, c);
+    if !rejoin {
+        // C stays out under a different removal. Checking membership alone would miss this.
+        let other = Event::sign(
+            &b.node().state.identity,
+            *group.as_bytes(),
+            removal.parents(),
+            EventBody::Remove(c),
+        )
+        .unwrap();
+        assert_eq!(intake(&other).await.unwrap()["pass_on"], json!([]));
+        assert_eq!(notices()[0].packet.id, envelope);
+    }
+    intake(&undo).await.unwrap();
+    assert_eq!(members(&b, group).await.0.contains(&c), rejoin);
+    assert!(notices().is_empty());
+    assert!(
+        !b.node()
+            .state
+            .outbox
+            .lock()
+            .unwrap()
+            .group_copy_live(envelope, outbox::now_ms().unwrap())
+    );
+    release.notify_one();
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn queued_removal_is_cancelled_after_readmission() {
+    queued_removal_undone(true).await;
+}
+
+#[tokio::test]
+async fn queued_removal_is_cancelled_after_rejection() {
+    queued_removal_undone(false).await;
+}
+
+fn assert_cancelled(state: &State, id: Uuid, c: NodeId) {
+    assert_eq!(
+        state
+            .outbox
+            .lock()
+            .unwrap()
+            .group_entry_for_receipt(id, c)
+            .unwrap()
+            .state,
+        DeliveryState::Cancelled
+    );
+}
+
+/// Save the readmission without running State's membership sweep. Only the
+/// guard under test can cancel the already queued envelope.
+async fn readmit_before_sweep(state: &State, group: NodeId, sender: NodeId, undo: &Event) -> Uuid {
+    let notices = state.outbox.lock().unwrap().removal_notices();
+    assert_eq!(notices.len(), 1);
+    let notice = &notices[0];
+    assert!(state.removal_holds(notice).unwrap());
+    state
+        .groups
+        .request(
+            Arc::clone(&state.identity),
+            Arc::clone(&state.contacts),
+            Some(group),
+            Operation::NetworkEvents {
+                sender,
+                events: vec![URL_SAFE_NO_PAD.encode(undo.wire())],
+            },
+            |_| false,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+    assert!(!state.removal_holds(notice).unwrap());
+    assert_eq!(
+        state.outbox.lock().unwrap().removal_notices()[0].packet.id,
+        notice.packet.id
+    );
+    notice.packet.id
+}
+
+#[tokio::test]
+async fn stale_removal_is_cancelled_before_send() {
+    stale_before_send(true).await
+}
+
+/// Review L1: C stays out through another removal, so only "this removal still holds" cancels.
+#[tokio::test]
+async fn rejected_removal_is_cancelled_before_send() {
+    stale_before_send(false).await
+}
+
+async fn stale_before_send(rejoin: bool) {
+    let OwedRemoval {
+        mut b,
+        release,
+        group,
+        a,
+        c,
+        undo,
+        ..
+    } = owed_removal(rejoin, false).await;
+    let state = &b.node().state;
+    state.retry_owed().await;
+    let id = readmit_before_sweep(state, group, a, &undo).await;
+    state.process_outbox().await.unwrap();
+    assert_cancelled(state, id, c);
+    release.notify_one();
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn stale_removal_is_cancelled_immediately_after_queueing() {
+    stale_after_queueing(true).await
+}
+
+#[tokio::test]
+async fn rejected_removal_is_cancelled_immediately_after_queueing() {
+    stale_after_queueing(false).await
+}
+
+/// The sweep is skipped to stand in for one that ran before the envelope reached the outbox.
+async fn stale_after_queueing(rejoin: bool) {
+    let OwedRemoval {
+        mut b,
+        release,
+        group,
+        a,
+        c,
+        undo,
+        ..
+    } = owed_removal(rejoin, false).await;
+    let state = &b.node().state;
+    let arrived = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let retry =
+        groupnet::REMOVAL_QUEUED.scope((arrived.clone(), resume.clone()), state.retry_owed());
+    let change = async {
+        timeout(Duration::from_secs(10), arrived.notified())
+            .await
+            .unwrap();
+        let id = readmit_before_sweep(state, group, a, &undo).await;
+        resume.notify_one();
+        id
+    };
+    let ((), id) = tokio::join!(retry, change);
+    assert_cancelled(state, id, c);
+    release.notify_one();
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn removal_has_its_own_batch_and_cancellation_preserves_the_other_copy() {
+    let OwedRemoval {
+        mut b,
+        release,
+        group,
+        a,
+        c,
+        removal,
+        undo,
+    } = owed_removal(true, true).await;
+    let state = &b.node().state;
+    assert_eq!(owed_to(&b, group, c).await.len(), 2);
+    state.retry_owed().await;
+    let notices = state.outbox.lock().unwrap().removal_notices();
+    assert_eq!(notices.len(), 1);
+    let events = |entry: &outbox::Entry| {
+        entry
+            .group_events(&state.identity, state.contact(&c).unwrap())
+            .unwrap()
+            .1
+    };
+    assert_eq!(
+        events(&notices[0]),
+        [URL_SAFE_NO_PAD.encode(removal.wire())]
+    );
+    state
+        .group_operation_raw(
+            Some(group),
+            Operation::NetworkEvents {
+                sender: a,
+                events: vec![URL_SAFE_NO_PAD.encode(undo.wire())],
+            },
+        )
+        .await
+        .unwrap();
+    let waiting = waiting_for(&b, c).await;
+    assert_eq!(waiting.len(), 1);
+    let id = waiting[0].0.parse().unwrap();
+    let remaining = events(
+        state
+            .outbox
+            .lock()
+            .unwrap()
+            .group_entry_for_receipt(id, c)
+            .unwrap(),
+    );
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(
+        Event::decode(&URL_SAFE_NO_PAD.decode(&remaining[0]).unwrap())
+            .unwrap()
+            .id(),
+        removal.parents()[0]
+    );
+    release.notify_one();
+    b.stop().await;
+}

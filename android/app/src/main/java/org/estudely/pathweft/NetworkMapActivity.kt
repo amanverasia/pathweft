@@ -21,8 +21,6 @@ class NetworkMapActivity : Activity() {
     private val look by lazy { Look(this) }
     private val texts by lazy { MapResourceTexts(resources) }
     private val network by lazy { ResourceTexts(resources) }
-    private val cards = CardScan(this)
-    private val dialogs by lazy { ContactDialogs(this) { cards.scan(ScannerActivity.KIND_CONTACT) } }
     private val handler = Handler(Looper.getMainLooper())
     private var generation = 0
     private var loading = false
@@ -104,7 +102,7 @@ class NetworkMapActivity : Activity() {
                 gravity = Gravity.CENTER
                 setPadding(0, 0, 0, look.px(10f))
             })
-            addView(button(network.text(Msg.ADD_PERSON), ButtonStyle.GO) { dialogs.showAdd() })
+            addView(button(network.text(Msg.ADD_PERSON), ButtonStyle.GO) { startActivity(Intent(this@NetworkMapActivity, AddPersonActivity::class.java)) })
         }
         body.addView(add)
         tray = column().apply {
@@ -194,6 +192,7 @@ class NetworkMapActivity : Activity() {
     private fun show() {
         val saved = try { JSONObject(NodeController.settings()).optBoolean("relay", true) } catch (_: Exception) { true }
         val screen = NetworkMapModel.build(NetworkInput(running = NodeController.running, reply = reply,
+            internet = NodeController.internet,
             contacts = contacts, relayOn = saved, nowMs = System.currentTimeMillis(),
             times = NetworkTimes(ZoneId.systemDefault(), Locale.getDefault(), DateFormat.is24HourFormat(this))), texts, network)
         if (shown == screen) return
@@ -284,14 +283,4 @@ class NetworkMapActivity : Activity() {
         super.onPause()
     }
 
-    @Deprecated("Plain Activity result API")
-    override fun onActivityResult(code: Int, resultCode: Int, data: Intent?) {
-        @Suppress("DEPRECATION") super.onActivityResult(code, resultCode, data)
-        cards.onActivityResult(code, resultCode, data) { _, card -> dialogs.check(card) }
-    }
-
-    override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
-        super.onRequestPermissionsResult(code, permissions, results)
-        cards.onPermissionResult(code, results)
-    }
 }

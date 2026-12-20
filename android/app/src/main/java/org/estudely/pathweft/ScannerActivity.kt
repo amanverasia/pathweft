@@ -42,23 +42,29 @@ class ScannerActivity : Activity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         kind = when (intent.getStringExtra(EXTRA_KIND)) {
+            KIND_PERSON -> KIND_PERSON
+            KIND_INTERNET_INVITE -> KIND_INTERNET_INVITE
             KIND_FEED -> KIND_FEED
             KIND_MAILBOX_INVITE -> KIND_MAILBOX_INVITE
             KIND_GROUP_INVITE -> KIND_GROUP_INVITE
             else -> KIND_CONTACT
         }
-        decoder = QrFrameDecoder(when (kind) {
-            KIND_FEED -> QrFrameDecoder.FEED_PREFIX
-            KIND_MAILBOX_INVITE -> QrFrameDecoder.INVITE_PREFIX
-            KIND_GROUP_INVITE -> QrFrameDecoder.GROUP_INVITE_PREFIX
-            else -> QrFrameDecoder.CARD_PREFIX
-        })
+        decoder = when (kind) {
+            KIND_PERSON -> QrFrameDecoder.person()
+            KIND_INTERNET_INVITE -> QrFrameDecoder(QrFrameDecoder.INTERNET_INVITE_PREFIX)
+            KIND_FEED -> QrFrameDecoder(QrFrameDecoder.FEED_PREFIX)
+            KIND_MAILBOX_INVITE -> QrFrameDecoder(QrFrameDecoder.INVITE_PREFIX)
+            KIND_GROUP_INVITE -> QrFrameDecoder(QrFrameDecoder.GROUP_INVITE_PREFIX)
+            else -> QrFrameDecoder(QrFrameDecoder.CARD_PREFIX)
+        }
         preview = TextureView(this).apply { id = R.id.scanner_preview }
         setScreen(FrameLayout(this).apply {
             addView(preview)
             addView(TextView(this@ScannerActivity).apply {
                 id = R.id.scanner_hint
                 text = when (kind) {
+                    KIND_PERSON -> getString(R.string.add_person_point)
+                    KIND_INTERNET_INVITE -> getString(R.string.internet_point)
                     KIND_FEED -> "Point the camera at the feed's QR code"
                     KIND_MAILBOX_INVITE -> "Point the camera at the mailbox invite QR code"
                     KIND_GROUP_INVITE -> "Point the camera at the group invitation QR code"
@@ -137,7 +143,10 @@ class ScannerActivity : Activity() {
 
     private fun finishWith(card: String?) {
         if (isFinishing) return
-        setResult(if (card != null) RESULT_OK else RESULT_CANCELED, card?.let { Intent().putExtra(EXTRA_CARD, it).putExtra(EXTRA_KIND, kind) })
+        val result = card?.let { decoder.kindOf(it) }?.let { found ->
+            Intent().putExtra(EXTRA_CARD, card).putExtra(EXTRA_KIND, found)
+        }
+        setResult(if (result != null) RESULT_OK else RESULT_CANCELED, result)
         finish()
     }
 
@@ -145,7 +154,9 @@ class ScannerActivity : Activity() {
         const val EXTRA_CARD = "card"
         /** Which kind of card to look for, and which kind the result is. Contacts by default. */
         const val EXTRA_KIND = "kind"
+        const val KIND_PERSON = "person"
         const val KIND_CONTACT = "contact"
+        const val KIND_INTERNET_INVITE = "internet_invite"
         const val KIND_FEED = "feed"
         const val KIND_MAILBOX_INVITE = "mailbox_invite"
         const val KIND_GROUP_INVITE = "group_invite"

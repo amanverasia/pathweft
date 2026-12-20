@@ -3,11 +3,12 @@ package org.estudely.pathweft
 import kotlin.math.*
 
 internal enum class MapMsg {
+    INTERNET,
     TITLE, PHONE, NEARBY, CONNECTING, LOOKING, ESTIMATED, ESTIMATED_CAPTION, TRAY, WRITE, PAGE, SINCE, EXPLAIN, RANGE, FAR, RELAY_ON, RELAY_OFF, CLOSE, RECENTER, SUMMARY, VIA, VIA_ESTIMATED, MULTIPLE, CLUSTER,
 }
 
 internal enum class MapPlural {
-    THROUGH, HOPS, GROUP, PASSED,
+    THROUGH, HOPS, GROUP, PASSED, INTERNET_DESCRIPTION,
 }
 
 internal interface MapTexts {
@@ -33,7 +34,7 @@ internal data class MapNode(
     val caption: String = "",
     val members: List<MapNode> = emptyList(),
 ) {
-    val description get() = listOf(name, detail).filter { it.isNotBlank() }.joinToString(". ")
+    val description get() = if (id == "internet") detail else listOf(name, detail).filter { it.isNotBlank() }.joinToString(". ")
 }
 
 internal data class MapGraph(val me: MapNode, val nodes: List<MapNode>, val running: Boolean,
@@ -59,7 +60,7 @@ internal object NetworkMapModel {
         val reached = people.filter { it.path != null }.associateBy { it.id }
         val clock = NetworkModel.Clock(input.times, reply?.nowMs ?: input.nowMs, networkTexts)
         val status = NetworkModel.status(input, reply, people, reached.size, clock, networkTexts).first
-        val tray = NetworkModel.awayRows(people.filter { it.path == null }, ::name, reply != null, clock, networkTexts)
+        val tray = NetworkModel.awayRows(people.filter { it.path == null }, ::name, reply != null, clock, networkTexts, input.internet)
         val relay = reply?.relay ?: input.relayOn
         val phone = MapNode("me", mapTexts.text(MapMsg.PHONE), listOfNotNull(status,
             mapTexts.text(if (relay) MapMsg.RELAY_ON else MapMsg.RELAY_OFF),
@@ -178,6 +179,11 @@ internal object NetworkMapModel {
         }
         val hint = if (input.running && groups.isEmpty() && nodes.isEmpty())
             mapTexts.text(if (links.isEmpty()) MapMsg.LOOKING else MapMsg.CONNECTING) else null
+        if (input.running && input.internet.state == "on") {
+            val count = input.internet.contacts.keys.count(input.internet::reaches)
+            nodes += MapNode(ConnectionLink.INTERNET.key, mapTexts.text(MapMsg.INTERNET),
+                mapTexts.plural(MapPlural.INTERNET_DESCRIPTION, count), dashed = true)
+        }
         val summary = mapTexts.text(MapMsg.SUMMARY, mapTexts.text(MapMsg.TITLE), status)
         return NetworkMapScreen(MapGraph(phone, nodes, input.running, summary, mapTexts), status, hint,
             tray, input.contacts?.isEmpty() == true && reached.isEmpty())
@@ -186,13 +192,14 @@ internal object NetworkMapModel {
     fun layout(graph: MapGraph, widthDp: Float, heightDp: Float, scale: Float = 1f, trayPeekDp: Float = 0f, fontScale: Float = 1f): MapLayout {
         if (widthDp <= 0f || heightDp <= 0f) return MapLayout(emptyList())
         val cx = widthDp / 2
-        val cy = (heightDp - trayPeekDp) / 2
+        val service = graph.nodes.find { it.id == "internet" }
+        val cy = (heightDp - trayPeekDp - if (service == null) 0f else 56f) / 2
         val base = min(widthDp, cy * 2)
         val first = (.30f * base).coerceIn(96f, 150f) * scale
         val step = (.18f * base).coerceIn(60f, 90f) * scale
         fun radius(ring: Int) = first + (ring - 1) * step
         val points = mutableListOf(MapPoint(graph.me, cx, cy))
-        val children = graph.nodes.groupBy { it.parent }
+        val children = graph.nodes.filterNot { it == service }.groupBy { it.parent }
         val sectors = children[null].orEmpty().groupBy { it.sector }
         val gap = Math.toRadians(min(10.0, 60.0 / sectors.size.coerceAtLeast(1)))
         val space = 2 * PI - gap * sectors.size
@@ -263,6 +270,7 @@ internal object NetworkMapModel {
             positions.forEach { (node, angle) -> place(node, angle) }
             start += span
         }
+        service?.let { points += MapPoint(it, cx - 58f, heightDp - trayPeekDp - 24f) }
         val boxes = mutableListOf<Box>()
         val dots = points.map {
             val r = if (it.node.members.isEmpty()) 14 else 18
@@ -277,7 +285,7 @@ internal object NetworkMapModel {
             val dense = point.node.contact != null && points.any {
                 it !== point && it.node.ring == point.node.ring && hypot(it.x - point.x, it.y - point.y) < 72
             }
-            val right = point.x >= cx
+            val right = point.node == service || point.x >= cx
             val left = when {
                 point.node.ring == 0 -> cx - labelW / 2
                 right -> point.x + 14

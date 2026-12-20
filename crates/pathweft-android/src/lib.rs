@@ -22,6 +22,11 @@ use std::{
 use tokio::runtime::{Builder, Runtime};
 use uuid::Uuid;
 
+mod internet;
+mod internet_settings;
+#[cfg(test)]
+mod internet_tests;
+
 const EVENT_CAPACITY: usize = 64;
 /// The channel of the built-in chat, `AppAccessProtocol.CHAT_CHANNEL` in Kotlin.
 const CHAT_CHANNEL: &str = "com.pathweft.app";
@@ -218,6 +223,7 @@ impl Settings {
 }
 
 struct Host {
+    internet: Option<internet::InternetHost>,
     runtime: Runtime,
     node: Node,
     /// The start settings point the node at the mailbox key (a configured pickup or discovery
@@ -227,6 +233,8 @@ struct Host {
 
 #[derive(Default)]
 struct Bridge {
+    network: Option<internet::NetworkFacts>,
+    internet_limits: Arc<Mutex<internet::Limits>>,
     host: Option<Host>,
     events: Arc<Mutex<EventBuffer>>,
 }
@@ -250,6 +258,9 @@ fn saved_identity(directory: &Path, filename: &str) -> Result<Identity> {
 
 impl Bridge {
     fn dispatch(&mut self, directory: &Path, operation: &str, payload: &str) -> Result<Response> {
+        if operation.starts_with("internet_") {
+            return Ok(internet::dispatch(self, directory, operation, payload));
+        }
         ensure!(
             payload.len() <= 128 * 1024,
             "native request exceeds size limit"
@@ -385,7 +396,16 @@ impl Bridge {
                     }),
                 ))?;
                 let status = node.status();
+                let internet = Some(internet::InternetHost::start(
+                    &runtime,
+                    &node,
+                    directory,
+                    identity,
+                    self.network.clone(),
+                    self.internet_limits.clone(),
+                ));
                 self.host = Some(Host {
+                    internet,
                     runtime,
                     node,
                     settings_use_mailbox_key,
@@ -401,6 +421,12 @@ impl Bridge {
                 }
                 if matches!(request, Request::MailboxLeave) {
                     bail!("use the mailbox_leave operation");
+                }
+                if let Request::ContactForget { contact } | Request::ContactBlock { contact } =
+                    &request
+                    && let Some(internet) = &host.internet
+                {
+                    internet.withdraw(*contact);
                 }
                 Ok(host.runtime.block_on(host.node.request(request)))
             }
@@ -493,6 +519,9 @@ impl Bridge {
                 let request: BlockRequest =
                     serde_json::from_str(payload).context("invalid block request")?;
                 if let Some(host) = self.host.as_ref() {
+                    if let Some(internet) = &host.internet {
+                        internet.withdraw(request.contact);
+                    }
                     Ok(host
                         .runtime
                         .block_on(host.node.request(Request::ContactBlock {
@@ -506,6 +535,7 @@ impl Bridge {
                     pathweft_node::stopped_prepare_ordering(&control, own.id())?;
                     let mut list = BlockList::open(&control, own.id())?;
                     let added = list.block(request.contact)?;
+                    let revoke = internet::stopped_change(directory, request.contact, true);
                     let mut result =
                         json!({"contact": request.contact, "blocked": true, "added": added});
                     // The contact's waiting messages are cancelled in the outbox file now, so an
@@ -525,6 +555,11 @@ impl Bridge {
                         result["mailbox_label"] = json!(label);
                         result["mailbox_label_removed"] = json!(false);
                         result["mailbox_label_pending"] = json!(true);
+                    }
+                    if revoke? {
+                        list.clear_local_only(request.contact)?;
+                    } else {
+                        list.mark_local_only(request.contact)?;
                     }
                     Ok(Response::success(result))
                 }
@@ -546,6 +581,9 @@ impl Bridge {
                 } else {
                     let own = identity(directory)?;
                     let mut list = BlockList::open(&directory.join("control.sock"), own.id())?;
+                    if list.contains(&request.contact) && !list.is_local_only(request.contact) {
+                        internet::stopped_change(directory, request.contact, false)?;
+                    }
                     let removed = list.unblock(request.contact)?;
                     Ok(Response::success(
                         json!({"contact": request.contact, "blocked": false, "removed": removed}),
@@ -604,6 +642,9 @@ impl Bridge {
             }
             "stop" => {
                 if let Some(host) = self.host.take() {
+                    if let Some(internet) = host.internet {
+                        host.runtime.block_on(internet.stop());
+                    }
                     host.runtime.block_on(host.node.shutdown())?;
                 }
                 Ok(Response::success(json!({"running":false})))

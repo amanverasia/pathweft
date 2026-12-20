@@ -295,7 +295,7 @@ class AppsPageActivity : Activity() {
                     if (change { AppAccess.revoke(this@AppsPageActivity, caller) }) {
                         // The cancel is saved before it is asked for; when the worker is full, it runs when the network
                         // starts next, or before Pathweft answers the app's next request.
-                        try { NodeController.noteAppRevoked(caller.packageName) }
+                        try { NodeController.submit("apply_removed_apps") }
                         catch (_: java.util.concurrent.RejectedExecutionException) { }
                         finish()
                     }

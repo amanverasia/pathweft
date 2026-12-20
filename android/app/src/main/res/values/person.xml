@@ -107,4 +107,5 @@
     <string name="person_people_failed">Your people could not be read: %1$s</string>
     <string name="person_block_title">Block %1$s?</string>
     <string name="person_unblock_title">Unblock %1$s?</string>
+    <string name="person_link_internet">Internet relay</string>
 </resources>

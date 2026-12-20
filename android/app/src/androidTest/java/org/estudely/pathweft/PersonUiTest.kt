@@ -52,6 +52,7 @@ class PersonUiTest {
         assertTrue(settings.edit().putString("settings", json.toString()).commit())
         assertTrue(names.edit().putString("names", JSONObject().put(KEY, "Anna").toString()).commit())
         Terms.agree(context)
+        Guide.markSeen(context)
         unblock()
     }
 

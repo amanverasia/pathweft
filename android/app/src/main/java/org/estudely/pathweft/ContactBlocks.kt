@@ -118,14 +118,14 @@ internal object ContactBlocks {
             append("\n\nTheir mailbox deposit label will also be removed at your relay so it stops holding copies from them.")
         }
         append("\n\nMessages you saved to send to them that are still waiting will be cancelled, and sending to them is refused while they are blocked.")
-        append("\n\nMessages already in your inbox stay untouched. You can unblock them later.")
+        append("\n\nMessages already in your inbox stay untouched. You can unblock them later. Internet chat will need a new invite.")
     }
 
     fun unblockConfirmMessage(entry: Entry): String = buildString {
         append("Allow messages from ${displayName(entry)} again?")
         if (entry.key == null) {
             append("\n\nThey are not your contact. If you share a group, their messages there show here again, also the ")
-            append("earlier ones; what arrived while they were blocked stays hidden. Messages to you alone still need their contact card.")
+            append("earlier ones; what arrived while they were blocked stays hidden. For personal messages, add their card or exchange a new internet invite.")
         } else if (entry.hasMailboxLabel) {
             append("\n\nTheir old mailbox deposit label is being removed and is never used again. Sync mailbox labels after unblocking to give them a new one.")
         }

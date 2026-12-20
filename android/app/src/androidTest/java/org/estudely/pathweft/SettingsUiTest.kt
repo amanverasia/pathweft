@@ -47,6 +47,7 @@ class SettingsUiTest {
         assertTrue(settings.edit().putString("settings", json.toString()).commit())
         assertTrue(byItself.edit().clear().commit())
         Terms.agree(context)
+        Guide.markSeen(context)
     }
 
     @After fun restore() {
@@ -109,8 +110,21 @@ class SettingsUiTest {
         val id = NodeController.publicIdentity.optString("id")
         assertTrue(find(res("settings_your_id"), "your ID").contentDescription.startsWith("Your ID, beginning ${id.take(12)}"))
         find(res("settings_raw"), "the raw page")
-        for (row in listOf("settings_report", "settings_terms", "settings_privacy", "settings_licences")) find(res(row), row)
+        for (row in listOf("settings_guide", "settings_report", "settings_terms", "settings_privacy", "settings_licences")) find(res(row), row)
         assertEquals("Pathweft " + BuildConfig.VERSION_NAME, find(res("settings_version"), "the version").text)
+    }
+
+    @Test fun theGuideCanBeReopenedAfterItWasSkipped() {
+        launch()
+        find(res("settings_guide"), "Show the guide").click()
+        find(By.text("Welcome to Pathweft"), "the guide")
+        find(By.text("Next"), "Next").click()
+        find(By.text("Add people"), "the second page")
+        device.pressBack()
+        find(By.text("Welcome to Pathweft"), "the first page again")
+        device.pressBack()
+        find(res("settings_list"), "Settings after Back")
+        assertTrue(Guide.seen(context))
     }
 
     @Test fun b_theNodeSwitchesSaveTheOwnersChoice() {

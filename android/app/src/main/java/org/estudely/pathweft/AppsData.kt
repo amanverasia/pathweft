@@ -79,7 +79,7 @@ internal class AppsData(private val activity: Activity, private val changed: () 
             nodeAt = 0
             fresh = true
         }
-        val key = NodeController.settings() + ContactNames.read(activity)
+        val key = NodeController.contactSettings() + ContactNames.read(activity)
         if (key != peopleKey && time >= peopleRetryAt) { peopleKey = key; readPeople() }
         if (now && loadingNode) readAgain = true
         if (running && !loadingNode && (now || time - nodeAt >= NODE_MS)) readNode()
@@ -126,7 +126,7 @@ internal class AppsData(private val activity: Activity, private val changed: () 
         fun failed() = activity.runOnUiThread {
             if (seq == generation) { peopleKey = null; peopleRetryAt = SystemClock.elapsedRealtime() + RETRY_MS }
         }
-        val keys = try { JSONObject(NodeController.settings()).optJSONArray("contacts") ?: JSONArray() } catch (_: Exception) { JSONArray() }
+        val keys = try { JSONObject(NodeController.contactSettings()).optJSONArray("contacts") ?: JSONArray() } catch (_: Exception) { JSONArray() }
         val names = ContactNames.read(activity)
         try {
             NodeController.submit("contact_ids", JSONObject().put("keys", keys)) { ids ->

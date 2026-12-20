@@ -117,6 +117,13 @@ class AppInboxUseTest {
         diskFull = false
         assertTrue(removed.add("org.example.chat"))
         assertEquals("""["org.example.chat"]""", file["removed_apps"])
+        val cancels = PendingOutboxCancels(store)
+        assertTrue(cancels.add("org.example.chat"))
+        diskFull = true
+        assertFalse(cancels.done("org.example.chat"))
+        assertFalse(cancels.clearedFor("org.example.chat") {})
+        diskFull = false
+        assertTrue(cancels.clearedFor("org.example.chat") { cancels.done("org.example.chat") })
     }
 
     @Test fun aNewInstallationWaitsForTheCleanupOfTheOldOne() {

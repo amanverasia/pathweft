@@ -20,3 +20,6 @@ sodium = { package = "libsodium-sys-stable", version = "=1.24.5" }
 thiserror = "2"
 uuid.workspace = true
 zeroize = "1"
+k256 = { version = "0.13.4", default-features = false, features = ["ecdh", "schnorr"] }
+chacha20 = { version = "0.9.1", features = ["zeroize"] }
+constant_time_eq = "0.6"

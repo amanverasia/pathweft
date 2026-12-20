@@ -9,15 +9,12 @@ import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeReader
 
-/**
- * Finds a Pathweft card (a contact card unless another [prefix] is given, such as a feed card) in one
- * camera frame's luminance (Y) plane.
- * Returns null when no QR code is found or when the QR is not a Pathweft card;
- * the card is then checked strictly by the Rust parser like a pasted card.
- */
-class QrFrameDecoder(private val prefix: String = CARD_PREFIX) {
-    /** Each Pathweft QR kind keeps its own strict prefix and character ceiling. */
-    private val maxChars = when (prefix) {
+/** Finds an allowed QR code in a camera frame. Rust checks its contents like a pasted card. */
+class QrFrameDecoder(private val prefixes: List<String>) {
+    constructor(prefix: String = CARD_PREFIX) : this(listOf(prefix))
+
+    private fun maxChars(prefix: String) = when (prefix) {
+        INTERNET_INVITE_PREFIX -> MAX_INTERNET_INVITE_CHARS
         FEED_PREFIX -> MAX_FEED_CARD_CHARS
         INVITE_PREFIX -> MAX_INVITE_CARD_CHARS
         GROUP_INVITE_PREFIX -> MAX_GROUP_INVITE_CHARS
@@ -39,10 +36,30 @@ class QrFrameDecoder(private val prefix: String = CARD_PREFIX) {
         } finally {
             reader.reset()
         }
-        return text.takeIf { it.startsWith(prefix) && it.length <= maxChars }
+        return text.takeIf(::accepts)
+    }
+
+    internal fun accepts(text: String): Boolean {
+        return kindOf(text) != null
+    }
+
+    /** A person scan reports the actual kind so the caller can choose the right check. */
+    internal fun kindOf(text: String): String? {
+        val prefix = prefixes.firstOrNull { text.startsWith(it) && text.length <= maxChars(it) } ?: return null
+        return when (prefix) {
+            INTERNET_INVITE_PREFIX -> ScannerActivity.KIND_INTERNET_INVITE
+            FEED_PREFIX -> ScannerActivity.KIND_FEED
+            INVITE_PREFIX -> ScannerActivity.KIND_MAILBOX_INVITE
+            GROUP_INVITE_PREFIX -> ScannerActivity.KIND_GROUP_INVITE
+            else -> ScannerActivity.KIND_CONTACT
+        }
     }
 
     companion object {
+        internal fun person() = QrFrameDecoder(listOf(CARD_PREFIX, INTERNET_INVITE_PREFIX))
+
+        const val MAX_INTERNET_INVITE_CHARS = 4096
+        const val INTERNET_INVITE_PREFIX = "pathweft:internet-invite/1/"
         const val CARD_PREFIX = "pathweft:contact/"
         const val FEED_PREFIX = "pathweft:feed/"
         const val INVITE_PREFIX = "pathweft:mailbox-invite/"

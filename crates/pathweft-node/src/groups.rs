@@ -1408,6 +1408,15 @@ impl Groups {
         })
     }
 
+    /// A queued notice is useful only while this exact removal still holds.
+    pub(crate) fn removal_holds(&self, group: NodeId, peer: NodeId, id: EventId) -> bool {
+        self.known
+            .lock()
+            .unwrap()
+            .get(&group)
+            .is_some_and(|known| known.removed.contains(&peer) && known.resolved.contains(&id))
+    }
+
     /// Apply the local key decision to the current introduction. A kept log must have been
     /// checked before a saved network copy can be retried after startup.
     pub(crate) fn allows_replacement(
@@ -2336,6 +2345,7 @@ impl Groups {
                                 .filter(|event| ids.contains(&event.id()))
                                 .map(|event| {
                                     json!({"id":hex::encode(event.id()),
+                                        "removal": matches!(event.body(), EventBody::Remove(target) if target == peer),
                                         "wire":URL_SAFE_NO_PAD.encode(event.wire())})
                                 })
                                 .collect(),
@@ -2573,7 +2583,7 @@ impl Groups {
                     // E-70 (D-65): a removal this batch brought is owed to the removed member if
                     // they are a contact here; the mark is saved with the log below.
                     let pass_on =
-                        log.pass_on_removals(&before, identity.id(), sender, &contacts.read().unwrap());
+                        log.pass_on_removals(&before, identity.id(), sender, &intake.verdicts, &contacts.read().unwrap());
                     (
                         json!({"drops": drops, "receipt": drops.is_empty(), "last": last,
                             "announce": log.current_pair(identity.id(), sender)
@@ -3096,15 +3106,16 @@ impl Group {
     /// and that is a pinned contact here, the signed removal that the intake newly accepted, so
     /// that this node passes it on to them once (the owed mark is saved with the log, and
     /// `retry_owed` queues it and clears it; `Owed` drops it if the removal stops holding first).
-    /// Only while this node is a member itself, never to the node that sent the batch (it holds
-    /// the removal) and never for the owner's own removal. Blocked contacts get a mark too: the
-    /// retry skips them while they are blocked, as for the owner's own changes. Returns the
-    /// members who were given a mark.
+    /// Only while this node is a member itself, never for the owner's own removal. The sender
+    /// may have supplied only a missing parent, so skip only events in its batch.
+    /// Blocked contacts get a mark too. The retry skips them while they are blocked,
+    /// as for the owner's own changes. Returns the members who were given a mark.
     fn pass_on_removals(
         &mut self,
         before: &Resolution,
         owner: NodeId,
         sender: NodeId,
+        batch: &[Verdict],
         pinned: &HashMap<NodeId, PublicKey>,
     ) -> Vec<NodeId> {
         if !self.resolution.members.contains_key(&owner) {
@@ -3121,9 +3132,12 @@ impl Group {
                     _ => None,
                 }
             })
-            .filter(|(target, _)| {
+            .filter(|(target, id)| {
                 *target != owner
-                    && *target != sender
+                    && (*target != sender || {
+                        let id = hex::encode(id);
+                        !batch.iter().any(|row| row.id.as_ref() == Some(&id))
+                    })
                     && pinned.contains_key(target)
                     && before.members.contains_key(target)
                     && !self.resolution.members.contains_key(target)

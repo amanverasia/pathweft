@@ -50,6 +50,7 @@ class ChatsUiTest {
         if (Build.VERSION.SDK_INT >= 37) grant(StartFlow.LOCAL_NETWORK)
         if (Build.VERSION.SDK_INT >= 31) listOf(BlePermissions.CONNECT, BlePermissions.ADVERTISE, BlePermissions.SCAN).forEach(grant)
         Terms.agree(context)
+        Guide.markSeen(context)
         NodeController.initialize(context)
         stopEverything()
     }

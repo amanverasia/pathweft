@@ -19,7 +19,7 @@ internal object PersonListRead {
 
     /** [done] runs on the worker thread. */
     fun load(context: Context, done: (Result) -> Unit) {
-        val keys = try { JSONObject(NodeController.settings()).optJSONArray("contacts") } catch (_: Exception) { null } ?: JSONArray()
+        val keys = try { JSONObject(NodeController.contactSettings()).optJSONArray("contacts") } catch (_: Exception) { null } ?: JSONArray()
         val busy = Result.Failed("Pathweft is busy. Try again.")
         try {
             NodeController.submit("contact_ids", JSONObject().put("keys", keys)) { ids ->

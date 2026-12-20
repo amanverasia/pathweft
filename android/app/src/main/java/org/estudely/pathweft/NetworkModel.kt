@@ -15,7 +15,12 @@ import java.util.Locale
  */
 
 /** Connection link labels shared across Network, Chat, Person, Group details, and Raw Log. */
-internal enum class ConnectionLink { BLUETOOTH, SAME_WIFI, WIFI_AWARE, WIFI_DIRECT, DIRECT_WIFI, FIXED, OTHER }
+internal enum class ConnectionLink { BLUETOOTH, SAME_WIFI, WIFI_AWARE, WIFI_DIRECT, DIRECT_WIFI, FIXED, OTHER;
+    // A relay is a service, never a local route or a hop in a group path.
+    object INTERNET {
+        const val key = "internet"
+    }
+}
 
 internal fun connectionLink(over: String?, transport: String?): ConnectionLink = when (over) {
     "bluetooth" -> ConnectionLink.BLUETOOTH
@@ -237,9 +242,14 @@ internal data class NetworkInput(
     val lan: LanInput = LanInput(),
     val wifiAware: WifiAwareInput = WifiAwareInput(),
     val wifiDirect: WifiDirectInput = WifiDirectInput(),
+    val internet: InternetModel,
+    val internetText: String = "",
+    val requestText: String = "",
+    val changedContact: String? = null,
 )
 
 internal enum class Action {
+    REVIEW_INTERNET_REQUESTS, REVIEW_INTERNET_RELAYS, INTERNET_SETTINGS,
     TURN_ON_BLUETOOTH, ALLOW_BLUETOOTH, START_BLUETOOTH, OPEN_SETTINGS,
     OLDER_IDENTITY, ANSWER_RESTART, REVIEW_INVITATIONS, ALLOW_LOCAL_NETWORK, ALLOW_NEARBY_WIFI,
 }
@@ -264,7 +274,7 @@ internal sealed interface Item {
         override val key: String, val kind: Kind, val title: String, val text: String, val state: State,
         val button: Offer?, val hasPeople: Boolean,
     ) : Item {
-        enum class Kind { BLUETOOTH, WIFI, OTHER }
+        enum class Kind { BLUETOOTH, WIFI, OTHER, INTERNET }
         enum class State { LIVE, IDLE, BAD }
     }
     data class Person(
@@ -293,6 +303,10 @@ internal data class NetworkScreen(
 
 /** Every text of the screen. The Android side reads them from `res/values/network.xml`. */
 internal enum class Msg {
+    INTERNET_REVIEW,
+    INTERNET_CONTACT,
+    INTERNET_MOVED,
+    LINK_INTERNET,
     SEE_MAP, STATUS_OFF, STARTING, STATUS_ON, STATUS_ON_SINCE, STATUS_NOBODY, STATUS_LOOKING, SWITCH_DESCRIPTION,
     BLUETOOTH, BLUETOOTH_OFF_TITLE, BLUETOOTH_OFF_TEXT, BLUETOOTH_TURN_ON, ALLOW, BLUETOOTH_NEEDS_PERMISSION,
     BLUETOOTH_LINKS, BLUETOOTH_LOOKING, BLUETOOTH_FOUND_ONLY, BLUETOOTH_NO_SCAN, BLUETOOTH_IDLE, BLUETOOTH_START,
@@ -340,6 +354,16 @@ internal object NetworkModel {
 
         val items = mutableListOf<Item>()
         items += needs(input.needs, texts)
+        val internet = input.internet
+        if (internet.enabled) {
+            if (internet.requests > 0) items += Item.Need("need-internet-requests", input.requestText,
+                Offer(texts.text(Msg.INTERNET_REVIEW), Action.REVIEW_INTERNET_REQUESTS))
+            if (internet.changes > 0) {
+                val who = input.changedContact?.takeIf { internet.changes == 1 }?.let(::name) ?: texts.text(Msg.INTERNET_CONTACT)
+                items += Item.Need("need-internet-relays", texts.text(Msg.INTERNET_MOVED, who),
+                    Offer(texts.text(Msg.INTERNET_REVIEW), Action.REVIEW_INTERNET_RELAYS))
+            }
+        }
         val groups = reached.groupBy { group(it.path!!) }
         fun branch(kind: Item.Connection.Kind) = groups[kind].orEmpty()
             .sortedWith(compareBy({ it.path!!.fewest ?: Int.MAX_VALUE }, { name(it.id).lowercase() }, { it.id }))
@@ -357,11 +381,17 @@ internal object NetworkModel {
             items += otherPeople
         }
 
+        if (internet.enabled) items += Item.Connection(ConnectionLink.INTERNET.key, Item.Connection.Kind.INTERNET,
+            texts.text(Msg.LINK_INTERNET), input.internetText, when {
+                internet.attention -> Item.Connection.State.BAD
+                internet.state == "on" -> Item.Connection.State.LIVE
+                else -> Item.Connection.State.IDLE
+            }, null, false)
         items += Item.MapLink("map", texts.text(Msg.SEE_MAP))
         val findingOff = reply != null && !reply.findsPaths
         if (away.isNotEmpty()) {
             items += Item.Heading("no-path", texts.text(Msg.NO_PATH_TITLE))
-            items += awayRows(away, ::name, reply != null, clock, texts)
+            items += awayRows(away, ::name, reply != null, clock, texts, internet)
             if (findingOff) items += Item.Note("finding-off", texts.text(Msg.FINDING_OFF), Offer(texts.text(Msg.SETTINGS), Action.OPEN_SETTINGS))
             if (away.any { it.waiting > 0 }) items += Item.Note("waiting-go-out", texts.text(Msg.WAITING_GO_OUT))
         }
@@ -575,13 +605,14 @@ internal object NetworkModel {
     }
 
     internal fun awayRows(away: List<NetworkReply.Person>, name: (String) -> String, known: Boolean,
-        clock: Clock, texts: NetworkTexts): List<Item.Person> =
+        clock: Clock, texts: NetworkTexts, internet: InternetModel = InternetModel()): List<Item.Person> =
         away.sortedWith(compareBy({ it.reachedMs == null }, { -(it.reachedMs ?: 0) }, { name(it.id).lowercase() }, { it.id }))
-            .map { awayRow(it, name(it.id), known, clock, texts) }
+            .map { awayRow(it, name(it.id), known, clock, texts, internet.reaches(it.id)) }
 
-    private fun awayRow(person: NetworkReply.Person, name: String, known: Boolean, clock: Clock, texts: NetworkTexts): Item.Person {
+    private fun awayRow(person: NetworkReply.Person, name: String, known: Boolean, clock: Clock, texts: NetworkTexts, relay: Boolean): Item.Person {
         // With the network off nothing is known, so no time is shown.
-        val last = if (!known) null else person.reachedMs?.let { texts.text(Msg.LAST_REACHED, clock.whenReached(it)) } ?: texts.text(Msg.NOT_REACHED_YET)
+        val previous = if (!known) null else person.reachedMs?.let { texts.text(Msg.LAST_REACHED, clock.whenReached(it)) } ?: texts.text(Msg.NOT_REACHED_YET)
+        val last = if (relay) listOfNotNull(previous, texts.text(Msg.LINK_INTERNET)).joinToString(" · ") else previous
         val looking = texts.text(Msg.LOOKING).takeIf { person.looking }
         val waiting = person.waiting.takeIf { it > 0 }?.let { texts.plural(Plural.MESSAGES_WAITING, it, it) }
         val description = listOfNotNull(texts.text(Msg.PERSON_AWAY, name), last, looking, waiting).joinToString(". ")

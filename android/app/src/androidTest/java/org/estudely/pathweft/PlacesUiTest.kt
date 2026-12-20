@@ -5,6 +5,7 @@ import android.os.SystemClock
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.BySelector
+import androidx.test.uiautomator.StaleObjectException
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.Until
 import org.junit.After
@@ -23,7 +24,10 @@ import org.junit.runners.MethodSorters
 class PlacesUiTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context = instrumentation.targetContext
-    init { Terms.agree(context) }
+    init {
+        Terms.agree(context)
+        Guide.markSeen(context)
+    }
     private val device = UiDevice.getInstance(instrumentation)
     private val packageName = context.packageName
 
@@ -57,9 +61,23 @@ class PlacesUiTest {
         assertTrue("Network did not open", device.wait(Until.hasObject(res("network_switch")), 10_000))
     }
 
+    /** The screen behind the bar may redraw between finding a button and tapping it: then find it again. */
+    private fun tap(name: String) {
+        repeat(5) {
+            val button = requireNotNull(device.wait(Until.findObject(res(name)), 10_000)) { "No $name in the bar" }
+            try {
+                button.click()
+                return
+            } catch (_: StaleObjectException) {
+                SystemClock.sleep(100)
+            }
+        }
+        error("$name kept being redrawn")
+    }
+
     /** A tap on [to] in the bar of the place [from]: its screen is shown, the one before is gone, the bar marks it. */
     private fun switch(from: String, to: String) {
-        requireNotNull(device.wait(Until.findObject(res(to)), 10_000)) { "No $to in the bar" }.click()
+        tap(to)
         assertTrue("$to did not show its place", device.wait(Until.hasObject(res(screens.getValue(to))), 10_000))
         assertTrue("$from stayed after the switch to $to", device.wait(Until.gone(res(screens.getValue(from))), 10_000))
         assertTrue("The bar does not mark $to", requireNotNull(device.wait(Until.findObject(res(to)), 5_000)).isSelected)

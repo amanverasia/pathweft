@@ -25,7 +25,10 @@ class AppApprovalUiTest {
     private val args = InstrumentationRegistry.getArguments()
     private val context = instrumentation.targetContext
     // A person agrees to the terms before the network can start (Terms.kt); these tests start it.
-    init { Terms.agree(context) }
+    init {
+        Terms.agree(context)
+        Guide.markSeen(context)
+    }
     private val device = UiDevice.getInstance(instrumentation)
     private val isolated = context.packageName.endsWith(".approvaltest")
     private val probePrefix = if (isolated)

@@ -1879,3 +1879,36 @@ async fn group_a_removal_from_the_removed_member_itself_is_not_owed_back() {
         "{owed}"
     );
 }
+
+#[tokio::test]
+async fn group_a_parent_from_the_removed_member_completes_a_removal_owed_back() {
+    let directory = Directory::new();
+    let (service, _state_lock, owner, contacts) = testing_service(&directory);
+    let (removed, admin) = (identity(2), identity(3));
+    let (group, path) = removal_rig(&service, &owner, &contacts).await;
+    let op = |operation| run_op(&service, &owner, &contacts, Some(group), operation);
+    let (parent, _) = batch_of(
+        &admin,
+        group,
+        &tips(&path, owner.id(), group),
+        EventBody::Promote(removed.id()),
+    );
+    let (removal, intake) = batch_of(
+        &admin,
+        group,
+        &[parent.id()],
+        EventBody::Remove(removed.id()),
+    );
+    assert_eq!(op(intake).await.unwrap()["pass_on"], json!([]));
+    let taken = op(Operation::NetworkEvents {
+        sender: removed.id(),
+        events: vec![URL_SAFE_NO_PAD.encode(parent.wire())],
+    })
+    .await
+    .unwrap();
+    assert_eq!(taken["pass_on"], json!([removed.id()]));
+    assert_eq!(
+        owed_rows(&op(Operation::Owed).await.unwrap(), removed.id()),
+        vec![hex::encode(removal.id())]
+    );
+}

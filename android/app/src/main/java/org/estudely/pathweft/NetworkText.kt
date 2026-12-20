@@ -4,6 +4,10 @@ import android.content.res.Resources
 
 /** The texts of the Network screen, from `res/values/network.xml`. A JVM test checks that every entry has its text. */
 internal val NETWORK_STRINGS: Map<Msg, Int> = mapOf(
+    Msg.INTERNET_REVIEW to R.string.network_internet_review,
+    Msg.INTERNET_CONTACT to R.string.network_internet_contact,
+    Msg.INTERNET_MOVED to R.string.network_internet_moved,
+    Msg.LINK_INTERNET to R.string.network_link_internet,
     Msg.SEE_MAP to R.string.network_see_map,
     Msg.STATUS_OFF to R.string.network_status_off,
     Msg.STARTING to R.string.network_starting,
@@ -107,6 +111,7 @@ internal class ResourceTexts(private val resources: Resources) : NetworkTexts {
 }
 
 internal val MAP_STRINGS: Map<MapMsg, Int> = mapOf(
+    MapMsg.INTERNET to R.string.network_map_internet,
     MapMsg.TITLE to R.string.network_map_title,
     MapMsg.PHONE to R.string.network_map_phone,
     MapMsg.NEARBY to R.string.network_map_nearby,
@@ -133,6 +138,7 @@ internal val MAP_STRINGS: Map<MapMsg, Int> = mapOf(
 )
 
 internal val MAP_PLURALS: Map<MapPlural, Int> = mapOf(
+    MapPlural.INTERNET_DESCRIPTION to R.plurals.network_map_internet_description,
     MapPlural.THROUGH to R.plurals.network_map_through,
     MapPlural.HOPS to R.plurals.network_map_hops,
     MapPlural.GROUP to R.plurals.network_map_group,

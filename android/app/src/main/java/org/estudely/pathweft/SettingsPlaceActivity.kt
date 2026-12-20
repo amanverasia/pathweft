@@ -130,6 +130,7 @@ class SettingsPlaceActivity : Activity() {
             ownId = NodeController.publicIdentity.optString("id"),
             blocked = blocked,
             version = BuildConfig.VERSION_NAME,
+            internetText = internetLabel(NodeController.internet),
         )
         // A change shows at once. It counts until what is saved says the same, or for a while: a refused change is
         // also reported when it fails (see toggle).
@@ -171,10 +172,12 @@ class SettingsPlaceActivity : Activity() {
             try {
                 when (target) {
                     SettingsTarget.BLOCKED_PEOPLE -> startActivity(Intent(this@SettingsPlaceActivity, ContactsActivity::class.java))
+                    SettingsTarget.INTERNET -> startActivity(Intent(this@SettingsPlaceActivity, InternetSettingsActivity::class.java))
                     SettingsTarget.MAILBOX -> mailboxDialogs.show()
                     SettingsTarget.FEEDS -> feedDialogs.showFeeds()
                     SettingsTarget.YOUR_ID -> copyId()
                     SettingsTarget.RAW -> startActivity(Intent(this@SettingsPlaceActivity, SettingsActivity::class.java))
+                    SettingsTarget.GUIDE -> startActivity(Intent(this@SettingsPlaceActivity, GuideActivity::class.java))
                     SettingsTarget.REPORT -> terms.report()
                     SettingsTarget.TERMS -> terms.showTerms()
                     SettingsTarget.PRIVACY -> terms.showPrivacy()

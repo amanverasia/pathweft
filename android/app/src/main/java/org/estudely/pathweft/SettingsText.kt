@@ -4,6 +4,7 @@ import android.content.res.Resources
 
 /** The texts of the Settings place. A JVM test checks that every entry has its text, under the name the entry gives. */
 internal val SETTINGS_STRINGS: Map<SettingsMsg, Int> = mapOf(
+    SettingsMsg.INTERNET to R.string.settings_internet,
     SettingsMsg.TITLE to R.string.settings_title,
     SettingsMsg.START_BY_ITSELF to R.string.settings_start_by_itself,
     SettingsMsg.START_BY_ITSELF_TEXT to R.string.settings_start_by_itself_text,
@@ -37,6 +38,7 @@ internal val SETTINGS_STRINGS: Map<SettingsMsg, Int> = mapOf(
     SettingsMsg.LOG_OVER_WIFI_DIRECT to R.string.settings_log_over_wifi_direct,
     SettingsMsg.LOG_OVER_DIRECT_WIFI to R.string.settings_log_over_direct_wifi,
     SettingsMsg.LOG_OVER_OTHER to R.string.settings_log_over_other,
+    SettingsMsg.GUIDE to R.string.guide_show,
     SettingsMsg.REPORT to R.string.report_button,
     SettingsMsg.TERMS to R.string.terms_title,
     SettingsMsg.PRIVACY to R.string.privacy_title,

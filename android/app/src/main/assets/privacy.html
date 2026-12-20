@@ -1,11 +1,11 @@
 <!-- Written by scripts/app_texts.py from website/privacy.html. -->
 <h2>Privacy policy</h2>
-<p>For the Android app Pathweft (com.pathweft.app) and the website pathweft.com.<br>Last changed on 17 December 2026.</p>
+<p>For the Android app Pathweft (com.pathweft.app) and the website pathweft.com.<br>Last changed on 19 December 2026.</p>
 <h4>In short</h4>
 <ul>
-<li>Your messages go from phone to phone. They do not pass through any server of ours. We never get them.</li>
+<li>Your messages are encrypted from sender to recipient. We do not run a messaging server.</li>
 <li>Pathweft has no account, no ads and no analytics, and it does not use your location.</li>
-<li>Your contacts, your messages and your keys are on your phone and in no backup.</li>
+<li>Your chat history and secret keys stay out of Android backups. Optional internet relays can store encrypted copies and see connection details.</li>
 <li>People nearby can notice that a phone with Pathweft is there. They cannot read what you write.</li>
 </ul>
 <h4>Who we are</h4>
@@ -35,16 +35,22 @@
 <p>Anyone on the same Wi-Fi can join as a neighbour. A neighbour who already knows a public key can check whether a search is for that key and may be able to tell who started it. Neighbours can also infer how many devices you hear, whether your device reports external power and whether they see the same device over Bluetooth.</p>
 <p>The network operator can see which devices connect directly, when and how much data they exchange. Message contents remain encrypted. To stop participating, switch Pathweft off.</p>
 <h4>Wi-Fi and the internet</h4>
-<p>Pathweft works without both. While it is on and your phone is on a Wi-Fi, it finds the other phones with Pathweft on that Wi-Fi by itself (see above), connects to them and accepts their connections, as it does over Bluetooth. The app sends discovery signals only on the selected local network. Direct connections follow Android’s routing rules and can use a VPN or mobile data. These two features also use the internet:</p>
+<p>Pathweft works without both. While it is on and your phone is on a Wi-Fi, it finds the other phones with Pathweft on that Wi-Fi by itself (see above), connects to them and accepts their connections, as it does over Bluetooth. The app sends discovery signals only on the selected local network. Direct connections follow Android’s routing rules and can use a VPN or mobile data. Besides optional internet chat, these features can use the internet:</p>
 <ul>
 <li>You join a mailbox, or you enter the address of a relay or of another device yourself. A mailbox is a device that keeps sealed messages for someone who is away.</li>
 <li>Someone you added uses a mailbox. If your message cannot reach this person directly, your phone leaves a sealed copy there. Pathweft’s mailbox software deletes it once it has been collected, or after 7 days at the latest.</li>
 </ul>
 <p>The device at that address then sees the network address (IP address) of your phone, the time, the size of the message and a random label. It cannot read the message. Such devices are run by other people and not by us.</p>
+<h4>Optional internet chat</h4>
+<p>“Use internet relays” is off by default. Turn it on to exchange one-to-one messages with people you connect with by internet invite. Pathweft tries nearby paths first. While Pathweft is running, it can check relays and look for messages in the background, even when you are not chatting. Checks send and read back an encrypted test message. “Use mobile data” is off by default and also controls metered Wi-Fi. Internet chat pauses when Android reports roaming.</p>
+<p><b>Who handles the traffic.</b> Independent servers called Nostr relays carry connection requests, messages and delivery confirmations. The default servers are nos.lol, relay.primal.net, nostr.mom and offchain.pub. You can add other servers, including your own, and choose “Use only relays you added”. Check the relay addresses before accepting an invite or a change from a contact.</p>
+<p><b>What they can see.</b> The connection to each relay is encrypted. The operator sees the IP address you connect from, when you connect, the times and sizes of transfers and the public inbox keys you send to or check. Pathweft uses separate keys for different contacts. A relay can link several keys on one connection and compare addresses and timing to infer who talks to whom. Other people can also read inbox labels and copy encrypted packets from open relays. They cannot read the messages inside.</p>
+<p><b>Keep invites private.</b> An invite contains your public identity key, a temporary inbox key, relay addresses, an expiry time and a secret for requesting a connection. Anyone with a copy, including an app you share it through, can see these details. An invite lasts up to 24 hours. Compare the code with the other person before approving a request.</p>
+<p><b>What remains.</b> Your phone saves relay settings, keys and connection records. Turn off “Use internet relays” to stop internet chat. “Forget internet setup” removes its keys and connections from your phone. Nearby chats remain. Each operator decides how long to keep encrypted packets and logs. The mailbox limit of 7 days does not apply to these servers. Deleting a chat, switching off or uninstalling cannot recall copies already sent.</p>
 <h4>What the app may do, and why</h4>
 <p><b>Nearby devices (Bluetooth, Direct Wi-Fi on Android 13+, and since Android 17, the local network)</b><br>To find other phones with Pathweft and to connect to them over Bluetooth, Direct Wi-Fi (Wi-Fi Aware or Wi-Fi Direct), or the local Wi-Fi network. Pathweft declares to Android that it does not work out your location from this and never asks for Location permission.</p>
 <p><b>Camera</b><br>Only while you scan a QR code. The app reads the code from the picture at once. No picture is saved or sent. You can also paste the text of a card and never allow the camera.</p>
-<p><b>Notifications</b><br>To show that Pathweft is running, and to tell you about a new message, a group invitation or an app that asks for access. The notice about a message contains neither its text nor a name.</p>
+<p><b>Notifications</b><br>To show that Pathweft is running, and to tell you about a new message, a group invitation, an internet connection request or an app that asks for access. The notice about a message contains neither its text nor a name.</p>
 <p><b>Running in the background</b><br>To keep the connections open while you use other apps, until you switch Pathweft off. Android calls this a foreground service.</p>
 <p><b>Starting with the phone</b><br>If you left Pathweft on, it starts again after you have restarted and unlocked your phone.</p>
 <p><b>Network access</b><br>For the connections in the sections above, and to hear the signals of other phones with Pathweft on the same Wi-Fi.</p>

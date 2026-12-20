@@ -1,0 +1,1106 @@
+//! Android internet lifecycle. Only the worker owns the service. The bridge
+//! shares short-lived policy transactions and a summary, never a socket lock.
+use super::{Bridge, Response, identity, qr_rows};
+use crate::internet_settings::{ADVERTISED_RELAYS, FAILED, Outcome, Policy, approved};
+use pathweft_core::{Identity, PublicKey};
+use pathweft_node::internet::{
+    authorized::StoreRoutes,
+    connector::ConnectorMode,
+    invites::{ControlWork, Preview},
+    journal::Store,
+    publisher::MessageStatus,
+    qualify::{Qualification, qualify},
+    relay_pool::RelayPool,
+    service::{InternetService, Relay, Settings, Snapshot},
+    transport_store::TransportStore,
+    url_policy::ApprovedRelay,
+};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    runtime::{Builder, Runtime},
+    sync::Notify,
+    task::{JoinHandle, JoinSet},
+};
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+fn hex(key: &[u8; 32]) -> String {
+    use std::fmt::Write;
+    key.iter().fold(String::with_capacity(64), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+fn id(s: &str) -> Outcome<[u8; 32]> {
+    if s.len() != 64 || !s.is_ascii() {
+        return Err("unknown_request");
+    }
+    let mut k = [0; 32];
+    for (i, b) in k.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).map_err(|_| "unknown_request")?;
+    }
+    Ok(k)
+}
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct NetworkFacts {
+    available: bool,
+    handle: String,
+    validated: bool,
+    captive: bool,
+    suspended: bool,
+    blocked: bool,
+    cellular: bool,
+    metered: bool,
+    roaming: bool,
+}
+impl NetworkFacts {
+    fn reason(&self, mobile: bool) -> &'static str {
+        for (condition, reason) in [
+            (!self.available, "no_network"),
+            (self.blocked, "blocked"),
+            (self.captive, "captive"),
+            (!self.validated, "not_validated"),
+            (self.suspended, "suspended"),
+            (self.roaming, "roaming"),
+            (!mobile && self.cellular, "cellular"),
+            (!mobile && self.metered, "metered"),
+        ] {
+            if condition {
+                return reason;
+            }
+        }
+        "ok"
+    }
+}
+#[derive(Default)]
+struct Summary {
+    needed: std::collections::BTreeSet<String>,
+    contacts: Vec<Value>,
+    invites: Vec<Value>,
+    requests: usize,
+    changes: usize,
+}
+async fn summary(store: &TransportStore, at: u64) -> anyhow::Result<Summary> {
+    let snap = store.refresh_pins(at).await?;
+    let mut out = Summary::default();
+    out.needed.extend(snap.introduction_relays);
+    for inbox in snap
+        .subscriptions
+        .iter()
+        .chain(&snap.invitations)
+        .chain(&snap.pending)
+    {
+        out.needed.extend(inbox.relays.iter().cloned());
+    }
+    let mut contact = |pin: PublicKey, state: &str, expires: u64| {
+        out.contacts
+            .push(json!({"public_key":pin,"contact":pin.node_id(),"state":state,"expires":expires}))
+    };
+    for b in snap.bindings {
+        out.needed.extend(b.remote.relays);
+        let pin = b.remote.identity;
+        contact(
+            pin,
+            if snap.confirming.contains(&pin) {
+                "setting_up"
+            } else {
+                "active"
+            },
+            b.local.expires.min(b.remote.expires),
+        );
+    }
+    for (pin, inbox) in snap.importing.into_iter().zip(snap.pending) {
+        contact(pin, "waiting_for_them", inbox.expires);
+    }
+    for pin in snap.incomplete {
+        contact(pin, "incomplete", 0);
+    }
+    for i in store.invites(at).await? {
+        out.requests += i.requests;
+        out.invites
+            .push(json!({"id":hex(&i.id),"requests":i.requests,"expires":i.expires}));
+    }
+    out.changes = store.relay_updates(at).await?.len();
+    Ok(out)
+}
+#[derive(Default)]
+struct StatusCache {
+    active: Vec<String>,
+    service: Snapshot,
+    summary: Summary,
+    invalid: bool,
+    network: String,
+    checking: Option<String>,
+}
+// The store retries introductions and approvals independently. Relay
+// confirmations rely on this queue until publication or expiry.
+struct Pending {
+    pin: PublicKey,
+    work: ControlWork,
+    expires: u64,
+    receipt: Option<tokio::sync::watch::Receiver<bool>>,
+}
+const PENDING_TTL: u64 = 3600;
+
+#[cfg(test)]
+#[test]
+fn confirmation_capacity_preserves_unpublished_work() {
+    let mut input = Inputs::default();
+    let mut senders = Vec::new();
+    for _ in 0..32 {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        senders.push(tx);
+        input.controls.push_back(Pending {
+            pin: Identity::generate().unwrap().public_key(),
+            work: ControlWork {
+                relays: vec![],
+                recipient: [0; 32],
+                signer: Default::default(),
+                body: pathweft_core::internet::records::Body::Update(vec![]),
+            },
+            expires: 100,
+            receipt: Some(rx),
+        });
+    }
+    let new = Identity::generate().unwrap().public_key();
+    let existing = input.controls[0].pin;
+    assert_eq!(input.reserve_control(new, 1), Err("busy"));
+    input.reserve_control(existing, 1).unwrap();
+    drop(senders.pop());
+    assert_eq!(input.reserve_control(new, 2), Err("busy"));
+    assert!(input.controls[31].receipt.is_none());
+    let done = senders.pop().unwrap();
+    done.send_replace(true);
+    drop(done);
+    input.reserve_control(new, 3).unwrap();
+    assert_eq!(input.controls.len(), 31);
+    input.prune_controls(100);
+    assert!(input.controls.is_empty());
+}
+
+// A node restart must not bypass the app's check or manual sync limits.
+#[derive(Default)]
+pub(super) struct Limits {
+    check: Option<Instant>,
+    sync: Option<Instant>,
+}
+#[derive(Default)]
+struct Inputs {
+    facts: Option<NetworkFacts>,
+    manual: VecDeque<String>,
+    sync: bool,
+    controls: VecDeque<Pending>,
+    closed: bool,
+    changed: bool,
+    refresh_routes: bool,
+    #[cfg(test)]
+    lab: std::collections::HashMap<String, u16>,
+}
+impl Inputs {
+    fn prune_controls(&mut self, at: u64) {
+        self.controls.retain_mut(|c| {
+            if c.expires <= at {
+                return false;
+            }
+            if let Some(rx) = &c.receipt {
+                // Check closure first so a final success racing shutdown
+                // remains visible even after the last sender is gone.
+                let closed = rx.has_changed().is_err();
+                if *rx.borrow() {
+                    return false;
+                }
+                if closed {
+                    c.receipt = None;
+                }
+            }
+            true
+        });
+    }
+
+    fn reserve_control(&mut self, pin: PublicKey, at: u64) -> Outcome<()> {
+        self.prune_controls(at);
+        if self.controls.len() >= 32 && !self.controls.iter().any(|c| c.pin == pin) {
+            return Err("busy");
+        }
+        Ok(())
+    }
+
+    fn address(&self, url: &str, handle: String) -> Outcome<ApprovedRelay> {
+        #[cfg(test)]
+        {
+            if let Some(port) = self.lab.get(url) {
+                return Ok(ApprovedRelay::lab_on(url, *port, handle));
+            }
+            // The ignored live test opts in to real public relays.
+            if std::env::var_os("PW_LIVE_RELAYS").is_some() {
+                return approved(url, handle);
+            }
+            Err("bad_relay_url")
+        }
+        #[cfg(not(test))]
+        approved(url, handle)
+    }
+}
+#[derive(Default)]
+pub(super) struct Shared {
+    // The synchronous bridge holds this across disk transactions. Runtime
+    // workers must yield while waiting for it, including during shutdown.
+    inputs: tokio::sync::Mutex<Inputs>,
+    cache: Mutex<StatusCache>,
+    wake: Notify,
+}
+pub(super) struct InternetHost {
+    pub(super) store: TransportStore,
+    shared: Arc<Shared>,
+    task: JoinHandle<()>,
+}
+pub(super) fn stopped_change(
+    dir: &Path,
+    id: pathweft_core::NodeId,
+    block: bool,
+) -> anyhow::Result<bool> {
+    let store = TransportStore::new(&dir.join("internet/auth"), Arc::new(identity(dir)?));
+    Builder::new_current_thread().build()?.block_on(async {
+        // Also finish a block interrupted before the old binding was withdrawn.
+        let known = store.contact_change(id, Some(true)).await?;
+        if !block {
+            store.contact_change(id, None).await?;
+        }
+        Ok(known)
+    })
+}
+
+impl InternetHost {
+    pub(super) fn withdraw(&self, id: pathweft_core::NodeId) {
+        let mut input = self.shared.inputs.blocking_lock();
+        input.controls.retain(|c| c.pin.node_id() != id);
+        input.refresh_routes = true;
+        input.changed = true;
+        self.shared.wake.notify_one();
+    }
+
+    pub(super) fn start(
+        runtime: &Runtime,
+        node: &pathweft_node::Node,
+        dir: &Path,
+        own: Identity,
+        facts: Option<NetworkFacts>,
+        limits: Arc<Mutex<Limits>>,
+    ) -> Self {
+        let root = dir.join("internet");
+        let journal = Store::new(&root.join("journal"), *own.id().as_bytes());
+        let store = TransportStore::new(&root.join("auth"), Arc::new(own));
+        let service = InternetService::new(
+            node,
+            journal,
+            Arc::new(StoreRoutes::new(store.clone())),
+            now,
+        );
+        let mut shared = Shared::default();
+        shared.inputs.get_mut().facts = facts;
+        let shared = Arc::new(shared);
+        let task = runtime.spawn(run(shared.clone(), service, store.clone(), root, limits));
+        Self {
+            store,
+            shared,
+            task,
+        }
+    }
+    pub(super) async fn stop(self) {
+        self.shared.inputs.lock().await.closed = true;
+        self.shared.wake.notify_one();
+        let _ = self.task.await;
+    }
+    #[cfg(test)]
+    pub(super) fn pending_receipt(
+        &self,
+        pin: PublicKey,
+    ) -> Option<tokio::sync::watch::Receiver<bool>> {
+        self.shared
+            .inputs
+            .blocking_lock()
+            .controls
+            .iter()
+            .find(|c| c.pin == pin)?
+            .receipt
+            .clone()
+    }
+    #[cfg(test)]
+    pub(super) fn lab(&self, urls: std::collections::HashMap<String, u16>) {
+        self.shared.inputs.blocking_lock().lab = urls;
+    }
+}
+pub(super) type CheckResult = (String, u64, Option<Qualification>);
+pub(super) fn finish_check(root: &Path, shared: &Shared, (url, revision, result): CheckResult) {
+    let mut input = shared.inputs.blocking_lock();
+    shared.cache.lock().unwrap().checking = None;
+    if !input.closed
+        && let Ok(mut p) = Policy::load(root)
+        && p.enabled
+        && p.revision == revision
+        && let Some(i) = p.relays.iter().position(|r| r.url == url)
+    {
+        let before = p.eligible();
+        p.relays[i].record(result, now());
+        // Only a change of the eligible set is a new revision (and generation).
+        if p.eligible() == before {
+            let _ = p.write(root);
+        } else if p.save(root).is_ok() {
+            // A result drained before installation invalidates this pass.
+            input.changed = true;
+        }
+    }
+}
+#[cfg(test)]
+#[path = "internet_policy_tests.rs"]
+mod policy_tests;
+
+async fn read_policy(shared: &Arc<Shared>, root: &Path) -> Option<(Policy, NetworkFacts, bool)> {
+    let shared = shared.clone();
+    let root = root.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut input = shared.inputs.blocking_lock();
+        if input.closed {
+            return None;
+        }
+        input.changed = false;
+        Some((
+            Policy::load(&root).unwrap_or_default(),
+            input.facts.clone().unwrap_or_default(),
+            input.refresh_routes,
+        ))
+    })
+    .await
+    .expect("internet policy read failed")
+}
+
+async fn persist_check(shared: &Arc<Shared>, root: &Path, done: CheckResult) {
+    let shared = shared.clone();
+    let root = root.to_owned();
+    tokio::task::spawn_blocking(move || finish_check(&root, &shared, done))
+        .await
+        .expect("internet check transaction failed");
+}
+
+async fn run(
+    shared: Arc<Shared>,
+    mut service: InternetService,
+    store: TransportStore,
+    root: PathBuf,
+    limits: Arc<Mutex<Limits>>,
+) {
+    let mut checks = JoinSet::new();
+
+    let mut refreshed = None;
+    let mut reconciled: Option<(u64, u64)> = None;
+    let mut reconcile_skipped = (0, 0);
+    let mut installed = None;
+    let mut check_policy = None;
+    loop {
+        let Some((p, facts, refresh_routes)) = read_policy(&shared, &root).await else {
+            break;
+        };
+        let at = now();
+        // Phase 4.1 (R3): a relay our descriptors name left the eligible set,
+        // so move those contacts to relays we still watch. The control loop
+        // sends the signed updates and retries them until confirmed.
+        if p.enabled
+            && p.enrolled
+            && reconciled.is_none_or(|(v, t)| v != p.revision || at.saturating_sub(t) >= 60)
+        {
+            if let Ok((_, skipped)) = store
+                .reconcile_relays_report(p.eligible(), ADVERTISED_RELAYS, at)
+                .await
+            {
+                let counts = (skipped.invalid_record, skipped.other);
+                // Only when the counts change, not on every pass.
+                if counts != reconcile_skipped && counts.0 + counts.1 > 0 {
+                    eprintln!(
+                        "relay reconcile skipped {} contacts (invalid record {}, other {})",
+                        counts.0 + counts.1,
+                        counts.0,
+                        counts.1
+                    );
+                }
+                reconcile_skipped = counts;
+            }
+            reconciled = Some((p.revision, at));
+        }
+        let revision = store.revision();
+        let mut update = None;
+        if p.enrolled && refreshed.is_none_or(|(v, t)| v != revision || at.saturating_sub(t) >= 60)
+        {
+            update = Some(summary(&store, at).await);
+            refreshed = Some((revision, at));
+        }
+        let (valid, urls) = {
+            let mut cache = shared.cache.lock().unwrap();
+            if let Some(result) = update {
+                cache.invalid = result.is_err();
+                cache.summary = result.unwrap_or_default();
+            }
+            (
+                p.enrolled && !cache.invalid,
+                p.active(&cache.summary.needed, at),
+            )
+        };
+        let online = p.enabled && valid && facts.reason(p.mobile_data) == "ok";
+        let key = (p.revision, facts.handle.clone());
+        let installation = (key.clone(), urls.clone());
+        if !online || check_policy.as_ref() != Some(&key) {
+            // Keep results that finished before the change; finish_check
+            // still drops them if the revision moved.
+            while let Some(result) = checks.try_join_next() {
+                if let Ok(done) = result {
+                    persist_check(&shared, &root, done).await;
+                }
+            }
+            checks.shutdown().await;
+            shared.cache.lock().unwrap().checking = None;
+            check_policy = Some(key.clone());
+        }
+        let connect = online && !urls.is_empty();
+        let install = connect && (refresh_routes || installed.as_ref() != Some(&installation));
+        // Validate the snapshot and prepare addresses under the same lock.
+        let relays = {
+            let mut input = shared.inputs.lock().await;
+            if input.closed {
+                break;
+            }
+            if input.changed {
+                continue;
+            }
+            input.refresh_routes = false;
+            install.then(|| {
+                urls.iter()
+                    .filter_map(|url| input.address(url, facts.handle.clone()).ok())
+                    .map(|address| Relay {
+                        address,
+                        limits: Default::default(),
+                    })
+                    .collect()
+            })
+        };
+        if !connect {
+            if installed.take().is_some() {
+                service.stop().await;
+            }
+        } else if let Some(relays) = relays {
+            let _ = service
+                .enable(Settings {
+                    generation: p.revision,
+                    network: facts.handle.clone(),
+                    mode: ConnectorMode::Direct,
+                    selection: p.selection(),
+                    relays,
+                })
+                .await;
+            installed = Some(installation);
+        } else {
+            let _ = service.maintain().await;
+        }
+        let sync = {
+            let mut input = shared.inputs.lock().await;
+            if input.closed {
+                break;
+            }
+            if input.changed {
+                continue;
+            }
+            if online
+                && checks.is_empty()
+                && limits
+                    .lock()
+                    .unwrap()
+                    .check
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
+            {
+                input
+                    .manual
+                    .retain(|url| p.relays.iter().any(|r| r.url == *url && p.allowed(r)));
+                let next = input.manual.pop_front().or_else(|| {
+                    p.relays
+                        .iter()
+                        .find(|r| p.allowed(r) && r.due(at))
+                        .map(|r| r.url.clone())
+                });
+                if let Some(url) = next
+                    && let Ok(relay) = input.address(&url, facts.handle.clone())
+                {
+                    shared.cache.lock().unwrap().checking = Some(url.clone());
+                    limits.lock().unwrap().check = Some(Instant::now());
+                    #[cfg(test)]
+                    let relay = relay.lab_connection();
+                    let pool =
+                        RelayPool::new(ConnectorMode::Direct, p.revision, facts.handle.clone());
+                    checks.spawn(async move {
+                        let result = qualify(&relay, pool.token(), Default::default(), at)
+                            .await
+                            .ok();
+                        drop(pool);
+                        (url, p.revision, result)
+                    });
+                }
+            }
+            let status = service.status();
+            let at = now();
+            input.prune_controls(at);
+            if status.enabled {
+                for c in input.controls.iter_mut() {
+                    if c.receipt.is_none() && c.work.relays.iter().any(|r| urls.contains(r)) {
+                        c.receipt = service.track_control_work(&c.work, c.expires).ok();
+                    }
+                }
+            }
+            let mut cache = shared.cache.lock().unwrap();
+            cache.active = urls;
+            cache.network = facts.handle;
+            cache.service = status;
+            cache.service.enabled
+                && std::mem::take(&mut input.sync)
+                && limits
+                    .lock()
+                    .unwrap()
+                    .sync
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+        };
+        if sync {
+            limits.lock().unwrap().sync = Some(Instant::now());
+            tokio::select! {
+                _=shared.wake.notified()=>{},
+                _=tokio::time::timeout(Duration::from_secs(20),service.sync())=>{},
+            }
+            continue;
+        }
+        tokio::select! {
+            _=shared.wake.notified()=>{},
+            _=tokio::time::sleep(Duration::from_secs(5))=>{},
+            result=checks.join_next(),if !checks.is_empty()=>match result {
+                Some(Ok(done))=>persist_check(&shared,&root,done).await,
+                _=>shared.cache.lock().unwrap().checking=None,
+            },
+        }
+    }
+    checks.shutdown().await;
+    service.stop().await;
+    *shared.cache.lock().unwrap() = StatusCache::default();
+}
+
+fn state(
+    p: &Policy,
+    facts: &NetworkFacts,
+    cache: Option<&StatusCache>,
+    input: &Inputs,
+) -> &'static str {
+    if !p.enabled {
+        return "off";
+    }
+    let Some(cache) = cache else { return "stopped" };
+    if !p.enrolled || cache.invalid {
+        return "needs_enrollment";
+    }
+    if facts.reason(p.mobile_data) != "ok" {
+        return "waiting_network";
+    }
+    if p.eligible().is_empty() {
+        return if cache.checking.is_some()
+            || !input.manual.is_empty()
+            || p.relays.iter().any(|r| p.allowed(r) && r.due(now()))
+        {
+            "checking"
+        } else {
+            "no_relay"
+        };
+    }
+    if cache.service.enabled
+        && cache.service.generation == p.revision
+        && cache.network == facts.handle
+    {
+        "on"
+    } else {
+        "starting"
+    }
+}
+fn status(
+    p: &Policy,
+    network: Option<&NetworkFacts>,
+    cache: Option<&StatusCache>,
+    input: &Inputs,
+) -> Value {
+    let facts = network.cloned().unwrap_or_default();
+    let reason = facts.reason(p.mobile_data);
+    let state = state(p, &facts, cache, input);
+    let empty = StatusCache::default();
+    let c = cache.unwrap_or(&empty);
+    let advertised = p.advertised();
+    let relays:Vec<_>=p.relays.iter().map(|r|{
+        let address=approved(&r.url,String::new()).ok();
+        json!({"url":r.url,"host":address.as_ref().map(ApprovedRelay::host),"source":r.source,"verdict":r.check.verdict,"reason":r.check.reason,"checked_at":r.check.at,
+            "checking":c.checking.as_ref()==Some(&r.url)||input.manual.contains(&r.url),"retry_after":r.retry.as_ref().map(|retry|retry.after),
+            "suspect":r.retry.as_ref().is_some_and(|retry|retry.suspect),
+            "in_use":state=="on"&&c.active.contains(&r.url),"advertised":advertised.contains(&r.url)})
+    }).collect();
+    let mut messages = json!({});
+    for (id, s) in &c.service.messages {
+        messages[id.to_string()] = json!(match s {
+            MessageStatus::Pending => "pending",
+            MessageStatus::WaitingForRecipient => "waiting_for_recipient",
+            MessageStatus::Delivered => "delivered",
+            MessageStatus::SizeFailure => "size_failure",
+            MessageStatus::NoRelayAvailable => "no_relay",
+        });
+    }
+    json!({"state":state,"enabled":p.enabled,"mobile_data":p.mobile_data,"custom_only":p.custom_only,"revision":p.revision,
+        "network":{"known":network.is_some(),"eligible":reason=="ok","reason":reason},"degraded":c.service.degraded,
+        "relays":relays,"contacts":c.summary.contacts,"invites":c.summary.invites,"requests":c.summary.requests,"relay_changes":c.summary.changes,"messages":messages})
+}
+fn parse<T: DeserializeOwned>(s: &str) -> Outcome<T> {
+    serde_json::from_str(s).map_err(|_| FAILED)
+}
+macro_rules! request{
+    ($name:ident { $($field:ident:$kind:ty),* })=>{
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct $name { $($field:$kind),* }
+    }
+}
+request!(Empty {});
+request!(Configure{revision:u64,enabled:Option<bool>,mobile_data:Option<bool>,custom_only:Option<bool>});
+request!(Edit {
+    revision: u64,
+    url: String
+});
+request!(Check { url: String });
+request!(Reset { enroll: bool });
+request!(Revoke { id: String });
+request!(Inspect { text: String });
+request!(Accept {
+    text: String,
+    public_key: PublicKey
+});
+request!(Decide {
+    id: String,
+    approve: bool
+});
+request!(Change {
+    public_key: PublicKey,
+    approve: bool
+});
+request!(Block {
+    public_key: PublicKey,
+    block: bool
+});
+request!(Unblock {
+    public_key: PublicKey
+});
+
+fn code(e: anyhow::Error) -> &'static str {
+    match e.to_string().as_str() {
+        "own invite" => "own_invite",
+        "pin conflict or blocked" => "blocked_or_conflict",
+        "pin conflict or existing exchange" | "existing exchange" => "already_connected",
+        "unknown request" => "unknown_request",
+        "unknown pin" | "no relay change" => "no_relay_change",
+        "existing internet state"
+        | "internet state unavailable; enrollment required"
+        | "invalid internet enrollment" => "needs_enrollment",
+        "busy" => "busy",
+        _ => FAILED,
+    }
+}
+fn preview(p: &Policy, v: &Preview) -> Value {
+    let new: Vec<_> = v.relays.iter().filter(|url| !p.contains(url)).collect();
+    json!({"public_key":v.identity,"contact":v.identity.node_id(),"code":v.verification_code,"relays":v.relays,"new_relays":new,"expires":v.expires})
+}
+fn add_unknown(p: &mut Policy, v: &Preview) -> Outcome<Vec<String>> {
+    let mut added = vec![];
+    for url in &v.relays {
+        if !p.contains(url) {
+            p.add(url.clone())?;
+            added.push(url.clone())
+        }
+    }
+    Ok(added)
+}
+
+pub(super) fn dispatch(bridge: &mut Bridge, dir: &Path, op: &str, payload: &str) -> Response {
+    match command(bridge, dir, op, payload) {
+        Ok(value) => Response::success(value),
+        Err(reason) => Response::failure(format!("internet:{reason}")),
+    }
+}
+fn command(bridge: &mut Bridge, dir: &Path, op: &str, payload: &str) -> Outcome<Value> {
+    if payload.len() > 4096 {
+        return Err("too_large");
+    }
+    let root = dir.join("internet");
+    if op == "internet_reset" {
+        let Reset { enroll } = parse(payload)?;
+        Policy::load(&root)?;
+        let own = identity(dir).map_err(|_| FAILED)?;
+        if let Some(h) = bridge.host.as_mut()
+            && let Some(old) = h.internet.take()
+        {
+            h.runtime.block_on(old.stop());
+        }
+        let result = (|| {
+            let mut p = Policy::load(&root)?;
+            let store = TransportStore::new(
+                &root.join("auth"),
+                Arc::new(identity(dir).map_err(|_| FAILED)?),
+            );
+            let temp;
+            let rt = if let Some(h) = &bridge.host {
+                &h.runtime
+            } else {
+                temp = Builder::new_current_thread().build().map_err(|_| FAILED)?;
+                &temp
+            };
+            rt.block_on(store.destroy()).map_err(code)?;
+            match std::fs::remove_dir_all(root.join("journal")) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(FAILED),
+                _ => {}
+            }
+            if enroll {
+                rt.block_on(store.enroll()).map_err(code)?;
+            }
+            p.enabled = enroll;
+            p.enrolled = enroll;
+            Ok(json!({"enrolled":enroll,"revision":p.save(&root)?}))
+        })();
+        if let Some(h) = bridge.host.as_mut() {
+            h.internet = Some(InternetHost::start(
+                &h.runtime,
+                &h.node,
+                dir,
+                own,
+                bridge.network.clone(),
+                bridge.internet_limits.clone(),
+            ));
+        }
+        return result;
+    }
+    let host = bridge.host.as_ref().and_then(|h| h.internet.as_ref());
+    let fallback = Shared::default();
+    let shared = host.map_or(&fallback, |h| h.shared.as_ref());
+    let mut input = shared.inputs.blocking_lock();
+    let mut p = match Policy::load(&root) {
+        Err("settings_newer") if matches!(op, "internet_status" | "internet_network") => {
+            Policy::default()
+        }
+        result => result?,
+    };
+    let facts = bridge.network.clone().unwrap_or_default();
+    match op {
+        "internet_status" => {
+            parse::<Empty>(payload)?;
+            let cache = shared.cache.lock().unwrap();
+            return Ok(status(
+                &p,
+                bridge.network.as_ref(),
+                host.map(|_| &*cache),
+                &input,
+            ));
+        }
+        "internet_network" => {
+            let report: NetworkFacts = parse(payload)?;
+            let reason = report.reason(p.mobile_data);
+            bridge.network = Some(report.clone());
+            input.facts = Some(report);
+            input.changed = true;
+            shared.wake.notify_one();
+            return Ok(json!({"eligible":reason=="ok","reason":reason}));
+        }
+        "internet_relay_add" | "internet_relay_remove" => {
+            let Edit { revision, url } = parse(payload)?;
+            p.require(revision)?;
+            if op == "internet_relay_add" {
+                p.add(url)?
+            } else {
+                p.remove(&url)?;
+                input.manual.retain(|v| v != &url);
+            }
+            let revision = p.save(&root)?;
+            input.changed = true;
+            shared.wake.notify_one();
+            return Ok(json!({"revision":revision}));
+        }
+        "internet_relay_check" | "internet_sync" => {
+            if op == "internet_sync" {
+                parse::<Empty>(payload)?;
+                input.sync = true;
+            } else {
+                let Check { url } = parse(payload)?;
+                if !p.enabled {
+                    return Err("off");
+                }
+                if facts.reason(p.mobile_data) != "ok" {
+                    return Err("no_network");
+                }
+                if !p.relays.iter().any(|r| r.url == url && p.allowed(r)) {
+                    return Err("no_relay");
+                }
+                if !input.manual.contains(&url)
+                    && shared.cache.lock().unwrap().checking.as_ref() != Some(&url)
+                {
+                    input.manual.push_back(url);
+                }
+            }
+            host.ok_or("stopped")?;
+            input.changed = true;
+            shared.wake.notify_one();
+            return Ok(json!({"queued":true}));
+        }
+        "internet_invite_create"
+        | "internet_invite_accept"
+        | "internet_request_decide"
+        | "internet_relay_change_decide" => {
+            let cache = shared.cache.lock().unwrap();
+            if state(&p, &facts, host.map(|_| &*cache), &input) != "on" {
+                return Err("not_on");
+            }
+        }
+        _ => {}
+    }
+    let temp;
+    let (rt, store) = if let (Some(h), Some(internet)) = (&bridge.host, host) {
+        (&h.runtime, internet.store.clone())
+    } else {
+        temp = Builder::new_current_thread().build().map_err(|_| FAILED)?;
+        (
+            &temp,
+            TransportStore::new(
+                &root.join("auth"),
+                Arc::new(identity(dir).map_err(|_| FAILED)?),
+            ),
+        )
+    };
+    if op == "internet_configure" {
+        let Configure {
+            revision,
+            enabled,
+            mobile_data,
+            custom_only,
+        } = parse(payload)?;
+        p.require(revision)?;
+        if enabled.is_none() && mobile_data.is_none() && custom_only.is_none() {
+            return Err(FAILED);
+        }
+        if let Some(v) = enabled {
+            if v && !p.enrolled {
+                match rt.block_on(store.enroll()).map_err(code) {
+                    Ok(()) => p.enrolled = true,
+                    Err("needs_enrollment") => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            p.enabled = v;
+            if !v {
+                input.manual.clear();
+                input.sync = false;
+            }
+        }
+        if let Some(v) = mobile_data {
+            p.mobile_data = v
+        }
+        if let Some(v) = custom_only {
+            p.custom_only = v
+        }
+        let revision = p.save(&root)?;
+        input.changed = true;
+        shared.wake.notify_one();
+        return Ok(json!({"revision":revision}));
+    }
+    let at = now();
+    let inspect = |text: &str| {
+        if host.is_none() || !p.enrolled && !p.enabled {
+            let i = pathweft_core::internet::records::InternetInvite::import(text, at)
+                .map_err(|_| "bad_invite")?;
+            let owner = identity(dir).map_err(|_| FAILED)?;
+            if super::BlockList::open(&dir.join("control.sock"), owner.id())
+                .map_err(|_| FAILED)?
+                .contains(&i.identity.node_id())
+            {
+                return Err("blocked_or_conflict");
+            }
+        }
+        if !p.enrolled && !p.enabled {
+            let i = pathweft_core::internet::records::InternetInvite::import(text, at)
+                .map_err(|_| "bad_invite")?;
+            let owner = identity(dir).map_err(|_| FAILED)?.public_key();
+            if owner == i.identity {
+                return Err("own_invite");
+            }
+            return Ok(Preview {
+                identity: i.identity,
+                verification_code: pathweft_core::verification_code(&owner, &i.identity)
+                    .map_err(|_| FAILED)?,
+                relays: i.relays,
+                expires: i.expires,
+            });
+        }
+        rt.block_on(store.invite_inspect(text, at))
+            .map_err(|e| match code(e) {
+                FAILED => "bad_invite",
+                other => other,
+            })
+    };
+    let mut added = vec![];
+    let mut work = None;
+    let result = match op {
+        "internet_invite_create" => {
+            parse::<Empty>(payload)?;
+            let relays = p.advertised();
+            let invite = rt
+                .block_on(store.invite_create(relays.clone(), 86400, at))
+                .map_err(code)?;
+            json!({"id":hex(&invite.id),"text":invite.text.as_str(),"qr":qr_rows(&invite.text).map_err(|_|FAILED)?,"expires":invite.expires,"relays":relays})
+        }
+        "internet_invite_revoke" => {
+            let Revoke { id: key } = parse(payload)?;
+            rt.block_on(store.invite_revoke(id(&key)?, at))
+                .map_err(code)?;
+            json!({"revoked":true})
+        }
+        "internet_invite_inspect" => {
+            let Inspect { text } = parse(payload)?;
+            preview(&p, &inspect(&text)?)
+        }
+        "internet_invite_accept" => {
+            let Accept { text, public_key } = parse(payload)?;
+            let v = inspect(&text)?;
+            if v.identity != public_key {
+                return Err("blocked_or_conflict");
+            }
+            input.reserve_control(public_key, at)?;
+            added = add_unknown(&mut p, &v)?;
+            work = Some((
+                public_key,
+                rt.block_on(store.invite_accept(&text, public_key, p.advertised(), at))
+                    .map_err(code)?,
+            ));
+            json!({"contact":public_key.node_id(),"public_key":public_key,"added_relays":added})
+        }
+        "internet_requests" => {
+            parse::<Empty>(payload)?;
+            let rows: Vec<_> = rt
+                .block_on(store.requests(at))
+                .map_err(code)?
+                .into_iter()
+                .map(|r| {
+                    let mut row = preview(&p, &r.preview);
+                    row["id"] = json!(hex(&r.id));
+                    row
+                })
+                .collect();
+            json!({"requests":rows})
+        }
+        "internet_request_decide" => {
+            let Decide { id: key, approve } = parse(payload)?;
+            let key = id(&key)?;
+            if approve {
+                let v = rt
+                    .block_on(store.requests(at))
+                    .map_err(code)?
+                    .into_iter()
+                    .find(|r| r.id == key)
+                    .ok_or("unknown_request")?
+                    .preview;
+                input.reserve_control(v.identity, at)?;
+                added = add_unknown(&mut p, &v)?;
+                work = Some((
+                    v.identity,
+                    rt.block_on(store.request_approve(key, at)).map_err(code)?,
+                ));
+                json!({"approved":true,"contact":v.identity.node_id(),"public_key":v.identity,"added_relays":added})
+            } else {
+                rt.block_on(store.request_decide(key, None, at))
+                    .map_err(code)?;
+                json!({"approved":false,"added_relays":[]})
+            }
+        }
+        "internet_relay_changes" => {
+            parse::<Empty>(payload)?;
+            let rows: Vec<_> = rt
+                .block_on(store.relay_updates(at))
+                .map_err(code)?
+                .iter()
+                .map(|v| preview(&p, v))
+                .collect();
+            json!({"changes":rows})
+        }
+        "internet_relay_change_decide" => {
+            let Change {
+                public_key,
+                approve,
+            } = parse(payload)?;
+            if approve {
+                let v = rt
+                    .block_on(store.relay_updates(at))
+                    .map_err(code)?
+                    .into_iter()
+                    .find(|v| v.identity == public_key)
+                    .ok_or("no_relay_change")?;
+                input.reserve_control(public_key, at)?;
+                added = add_unknown(&mut p, &v)?;
+            }
+            work = rt
+                .block_on(store.relay_update_decide(public_key, approve, at))
+                .map_err(code)?
+                .map(|w| (public_key, w));
+            if approve && work.is_none() {
+                return Err("no_relay_change");
+            }
+            json!({"approved":approve,"added_relays":added})
+        }
+        "internet_contact_revoke" => {
+            let Block { public_key, block } = parse(payload)?;
+            rt.block_on(store.revoke_contact(public_key, block))
+                .map_err(code)?;
+            input.controls.retain(|c| c.pin != public_key);
+            json!({"revoked":true})
+        }
+        "internet_contact_unblock" => {
+            let Unblock { public_key } = parse(payload)?;
+            rt.block_on(store.unblock(public_key)).map_err(code)?;
+            json!({"unblocked":true})
+        }
+        _ => return Err(FAILED),
+    };
+    // The store change is committed: queue its confirmation even if saving
+    // the added relays fails below.
+    if let Some((pin, work)) = work {
+        input.controls.retain(|c| c.pin != pin);
+        input.controls.push_back(Pending {
+            pin,
+            work,
+            expires: now().saturating_add(PENDING_TTL),
+            receipt: None,
+        });
+    }
+    if !added.is_empty() {
+        p.save(&root)?;
+    }
+    if !matches!(
+        op,
+        "internet_invite_inspect" | "internet_requests" | "internet_relay_changes"
+    ) {
+        // Install newly authorized inboxes before sending immediate controls.
+        input.refresh_routes = true;
+        input.changed = true;
+        shared.wake.notify_one();
+    }
+    Ok(result)
+}

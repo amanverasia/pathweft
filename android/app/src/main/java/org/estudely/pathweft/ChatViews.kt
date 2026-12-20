@@ -42,6 +42,8 @@ internal interface ChatActions {
     fun page(older: Boolean)
     /** Go to the first of the earlier messages that arrived above (E-72). */
     fun earlier()
+    /** The owner opened and closed the menu of a message: the hint about holding has done its work (E-63). */
+    fun held()
 }
 
 private fun Look.rounded(color: Int, radius: Float) = GradientDrawable().apply { cornerRadius = dp(radius); setColor(color) }
@@ -272,6 +274,8 @@ internal class ChatSayRow(
         val shown = item?.takeIf { it.options.isNotEmpty() } ?: return false
         menu = showChatMenu(bubble, look, chatSayMenu(shown.options, actions::copy, actions::report) { item },
             if (shown.mine) Gravity.END else Gravity.START)
+        // The hint goes once the menu closes, so the held message does not move under it (E-63).
+        menu?.setOnDismissListener { actions.held() }
         return true
     }
 

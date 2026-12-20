@@ -20,7 +20,7 @@ internal object SettingsXmlTexts : SettingsTexts {
     val ownPlurals = HashSet<String>()
 
     init {
-        for (file in listOf("settings.xml", "terms.xml", "about.xml")) {
+        for (file in listOf("settings.xml", "terms.xml", "about.xml", "guide.xml")) {
             val root = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(File("src/main/res/values/$file")).documentElement
             for (index in 0 until root.childNodes.length) {
                 val node = root.childNodes.item(index) as? Element ?: continue
@@ -45,6 +45,11 @@ internal object SettingsXmlTexts : SettingsTexts {
 }
 
 class SettingsModelTest {
+    @Test fun everyLinkTargetHasAViewId() {
+        // A missing entry crashed the Settings screen when the Internet chat row was added.
+        assertEquals(SettingsTarget.entries.toSet(), SETTINGS_TARGET_IDS.keys)
+    }
+
     private val id = "7aaabcb2c18c" + "0".repeat(52)
     private val defaults = JSONObject("""{"name":"Android","listen":"0.0.0.0:0","relay":true,"contacts":[],"routes":[]}""")
 
@@ -72,8 +77,8 @@ class SettingsModelTest {
         val shown = screen(input())
         assertEquals("Settings", shown.title)
         assertEquals(listOf("Start by itself", "Find paths by itself", "Protect every link", "Change keys as you write",
-            "Blocked people", "Mailbox", "Feeds", "Your ID", "Log, fixed routes and raw settings",
-            "Report a person or a problem", "Terms of use", "Privacy policy", "Open-source licences"),
+            "Blocked people", "Mailbox", "Internet chat", "Feeds", "Your ID", "Log, fixed routes and raw settings",
+            "Show the guide", "Report a person or a problem", "Terms of use", "Privacy policy", "Open-source licences"),
             shown.items.mapNotNull { (it as? SettingsItem.Toggle)?.title ?: (it as? SettingsItem.Link)?.title })
         assertEquals(listOf("Also after the phone restarts", "Asks devices nearby for a way to your people",
             "Encrypts each hop. Devices without it are refused", "Experimental, not yet checked by outside experts"),
@@ -88,13 +93,21 @@ class SettingsModelTest {
         val gap = shown.items.indexOfFirst { it is SettingsItem.Gap }
         assertEquals(shown.items.indexOf(shown.link(SettingsTarget.RAW)) + 1, gap)
         // The rows about the app have their title only.
-        for (target in listOf(SettingsTarget.REPORT, SettingsTarget.TERMS, SettingsTarget.PRIVACY, SettingsTarget.LICENCES)) {
+        for (target in listOf(SettingsTarget.GUIDE, SettingsTarget.REPORT, SettingsTarget.TERMS, SettingsTarget.PRIVACY, SettingsTarget.LICENCES)) {
             assertNull(target.name, shown.link(target).text)
         }
         assertEquals("every key once", shown.items.size, shown.items.map { it.key }.toSet().size)
     }
 
     // The switches.
+
+    @Test fun internetRowReflectsCurrentState() {
+        for (state in listOf("Off", "Starting…", "On · 2 relays", "Paused while roaming", "Checking relays…")) {
+            val row = screen(input().copy(internetText = state)).link(SettingsTarget.INTERNET)
+            assertEquals(state, row.text)
+            assertEquals("Internet chat, $state", row.description)
+        }
+    }
 
     @Test fun theNodeSwitchesAreOnUnlessTheSavedSettingsSayFalse() {
         val shown = screen(input())

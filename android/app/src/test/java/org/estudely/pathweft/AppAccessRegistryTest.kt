@@ -11,16 +11,19 @@ private fun AppAccessRegistry.request(store: KeyValueStore, caller: AppCaller) =
 class AppAccessRegistryTest {
     private class MemoryStore(var failWrites: Boolean = false) : KeyValueStore {
         val data = LinkedHashMap<String, String>()
+        var writes = 0
 
         override fun getString(key: String, default: String?): String? = data[key] ?: default
 
         override fun putString(key: String, value: String): Boolean {
+            writes++
             if (failWrites) return false
             data[key] = value
             return true
         }
 
         override fun putStrings(entries: Map<String, String>): Boolean {
+            writes++
             if (failWrites) return false
             data.putAll(entries)
             return true
@@ -31,6 +34,56 @@ class AppAccessRegistryTest {
         AppCaller(pkg, listOf(signer), installedAt)
 
     private fun contactId(hexChar: Char): String = hexChar.toString().repeat(64)
+
+    @Test fun revokeAndCancelSurviveTogetherAndReapprovalCannotLoseNewSends() {
+        val store = MemoryStore()
+        val app = caller()
+        val name = app.packageName
+        val registry = AppAccessRegistry()
+        registry.request(store, app)
+        registry.approve(store, app, emptyList()) { app }
+        val before = store.writes
+        registry.revoke(store, app)
+        assertEquals(before + 1, store.writes)
+
+        // Restart immediately after the commit, before notifying the worker.
+        val restarted = AppAccessRegistry()
+        assertNull(restarted.grant(store, app))
+        assertEquals(setOf(name), restarted.pendingCancels(store))
+        restarted.request(store, app)
+        restarted.approve(store, app, emptyList()) { app }
+        val waiting = mutableListOf("old")
+        fun queue() = restarted.queue(store, name) {
+            waiting.add("new")
+            JSONObject().put("ok", true)
+        }.getBoolean("ok")
+        assertFalse(restarted.cancelWaiting(store, name) { false })
+        assertFalse(queue())
+        assertEquals(listOf("old"), waiting)
+        assertTrue(restarted.cancelWaiting(store, name) { waiting.clear(); true })
+        assertTrue(queue())
+        assertTrue(AppAccessRegistry().cancelWaiting(store, name) { waiting.clear(); true })
+        assertEquals(listOf("new"), waiting)
+    }
+
+    @Test fun failedCancelAcknowledgementBlocksNewQueueUntilRestart() {
+        val store = MemoryStore()
+        val app = caller()
+        val registry = AppAccessRegistry()
+        registry.request(store, app)
+        registry.approve(store, app, emptyList()) { app }
+        registry.revoke(store, app)
+        registry.request(store, app)
+        registry.approve(store, app, emptyList()) { app }
+        store.failWrites = true
+        assertThrows(IllegalStateException::class.java) {
+            registry.cancelWaiting(store, app.packageName) { true }
+        }
+        assertThrows(IllegalStateException::class.java) {
+            registry.queue(store, app.packageName) { fail("unexpected queue"); JSONObject() }
+        }
+        assertEquals(setOf(app.packageName), AppAccessRegistry().pendingCancels(store))
+    }
 
     @Test fun channelNameValidation() {
         assertTrue(AppAccessProtocol.isValidChannelName("org.example.chat"))

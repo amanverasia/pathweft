@@ -1,0 +1,23 @@
+<resources>
+    <string name="add_person_nearby">In person</string>
+    <string name="add_person_scan_title">Scan a QR code</string>
+    <string name="add_person_scan_text">Scan each other’s cards or scan an invite.</string>
+    <string name="add_person_paste_title">Paste a card or invite</string>
+    <string name="add_person_paste_text">Paste the whole message they sent you.</string>
+    <string name="add_person_show_card">Show my card</string>
+    <string name="add_person_card_text">Let them scan your QR code.</string>
+
+    <string name="add_person_internet">Over the internet</string>
+    <string name="add_person_invite_text">Send a private invite to someone far away. They paste it in Pathweft.</string>
+    <string name="add_person_retry">%1$s\nTap Invite someone to try again.</string>
+    <string name="add_person_share">Chat with me on Pathweft! Open Pathweft, tap Add a person, then Paste a card or invite. Paste this message and tap Check.\n\n%1$s</string>
+    <string name="add_person_requests">Requests</string>
+    <plurals name="add_person_invites_text">
+        <item quantity="one">1 invite can still be used</item>
+        <item quantity="other">%1$d invites can still be used</item>
+    </plurals>
+
+    <string name="add_person_paste_message">Paste a contact card or an internet invite. Scanning in person is safest.</string>
+    <string name="add_person_paste_hint">pathweft:…</string>
+    <string name="add_person_settings_hint">To connect with someone, use Add a person on the Network screen.</string>
+</resources>

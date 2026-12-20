@@ -1,3 +1,4 @@
+mod internet;
 use crate::apps::{AppOperation, AppPass, AppRequest, Grant, Registry};
 use crate::blocks::BlockList;
 use crate::feednet::{self, FeedRuntime, FeedsConfig};
@@ -19,6 +20,7 @@ use crate::sessions::{
 };
 use crate::{EventSink, Request, Response, storage, wire};
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use internet::internet_origin;
 use pathweft_core::{
     Action, AppChannel, ContactMailbox, DropReason, Envelope, Identity, Inner, NodeId, Origin,
     Payload, PublicKey, ResetReason, Router, check_inner_id,
@@ -1065,6 +1067,9 @@ pub(crate) struct State {
     contacts: Arc<RwLock<HashMap<NodeId, PublicKey>>>,
     /// Persistent personal block list (`<control_socket>.blocks.json`).
     blocks: Mutex<BlockList>,
+    internet_store: Mutex<Option<crate::internet::transport_store::TransportStore>>,
+    // Take before writing contacts. Explicit adds transfer ownership to the owner.
+    internet_only: Mutex<HashSet<NodeId>>,
     advertisements: Mutex<Advertisements>,
     /// Where each contact's mail is left when they cannot be reached directly (mapping M2).
     drops: Mutex<mailbox::drops::DropStore>,
@@ -1074,6 +1079,8 @@ pub(crate) struct State {
     /// One personal conversation is deleted at a time (E-49).
     chat_deletion: Mutex<()>,
     apps: Option<Arc<Mutex<Registry>>>,
+    // Desktop queue holds this from authentication through save, revoke through cancellation.
+    app_queue_lock: tokio::sync::Mutex<()>,
     outbox_wake: Notify,
     counters: Counters,
     events: EventSink,
@@ -1381,6 +1388,8 @@ impl State {
             router: Mutex::new(router),
             contacts: Arc::new(RwLock::new(contacts)),
             blocks: Mutex::new(blocks),
+            internet_store: Mutex::default(),
+            internet_only: Mutex::default(),
             drops: Mutex::new(drops),
             advertisements: Mutex::new(advertisements),
             pending: Mutex::new(HashMap::new()),
@@ -1388,6 +1397,7 @@ impl State {
             inbox: Mutex::new(inbox),
             chat_deletion: Mutex::new(()),
             apps: None,
+            app_queue_lock: tokio::sync::Mutex::new(()),
             outbox_wake: Notify::new(),
             counters: Counters::default(),
             events,
@@ -1576,7 +1586,7 @@ impl State {
         }
         // The block is saved even if cancellation failed. Run the remaining cleanup and
         // return the first failure. Startup also sweeps blocks made while stopped (D-18).
-        let mut first_error = None;
+        let mut first_error = self.internet_revoke(contact, Some(true)).await.err();
         let cancelled = match cancel {
             Ok(cancelled) => {
                 if cancelled > 0 {
@@ -1757,6 +1767,7 @@ impl State {
             contact != self.identity.id(),
             "cannot delete your own identity"
         );
+        self.internet_revoke(contact, Some(false)).await?;
         let now = outbox::now_ms().unwrap_or(0);
         let cancelled = self
             .outbox
@@ -1805,11 +1816,19 @@ impl State {
             id != self.identity.id(),
             "cannot add your own key as a contact"
         );
+        let mut temporary = self.internet_only.lock().unwrap();
+        temporary.remove(&id);
         let mut contacts = self.contacts.write().unwrap();
         if contacts.contains_key(&id) {
             return Ok(json!({"id":id, "public_key":key, "added":false}));
         }
-        ensure!(contacts.len() < MAX_CONTACTS, "too many contacts");
+        if contacts.len() >= MAX_CONTACTS {
+            ensure!(
+                temporary.is_empty(),
+                "too many contacts: temporary internet contacts also use contact slots"
+            );
+            bail!("too many contacts");
+        }
         contacts.insert(id, key);
         drop(contacts);
         if !self.is_blocked(&id) {
@@ -2618,14 +2637,17 @@ impl State {
             .filter(|contact| !before.contains_key(contact))
             .filter_map(|contact| Some((*contact, engine.path(*contact)?)))
             .collect();
-        if outputs.iter().any(|o| matches!(o, Output::CountersChanged))
-            && let Err(error) = rt.persist(&engine.counters())
-        {
-            outputs.retain(|o| !matches!(o, Output::Send { .. }));
-            self.emit(
-                "discovery_error",
-                json!({"error":format!("could not persist discovery counters: {error:#}")}),
-            );
+        if outputs.iter().any(|o| matches!(o, Output::CountersChanged)) {
+            match rt.persist(&engine.counters()) {
+                Ok(()) => engine.counters_saved(),
+                Err(error) => {
+                    outputs.retain(|o| !matches!(o, Output::Send { .. }));
+                    self.emit(
+                        "discovery_error",
+                        json!({"error":format!("could not persist discovery counters: {error:#}")}),
+                    );
+                }
+            }
         }
         let mut stepped = Stepped {
             new_neighbour,
@@ -3135,7 +3157,7 @@ impl State {
                 }
             }
             self.counters.receipts.fetch_add(1, Ordering::Relaxed);
-            if own_text {
+            if own_text && !internet_origin() {
                 self.view.confirmed(source);
             }
             self.emit(
@@ -4570,7 +4592,11 @@ impl State {
                     .unwrap()
                     .receipt(packet.source, id)
                     .is_some();
-                if contact_mailbox {
+                if internet_origin() {
+                    if self.internet_known(packet.source, id)? {
+                        self.answer_receipt(key, packet.source, id, via).await?;
+                    }
+                } else if contact_mailbox {
                     self.answer_contact_mailbox(key, id, via).await?;
                 } else if group.is_some()
                     || (packet.remaining_hops == 0
@@ -4624,7 +4650,7 @@ impl State {
         link: Option<&LinkContext>,
     ) -> Result<SecureOutcome> {
         let contact = packet.source;
-        let group_direct = endpoint == Some(true);
+        let group_direct = !internet_origin() && endpoint == Some(true);
         let Some(sessions) = &self.sessions else {
             // Peers only send Secure after they received a Hello from us, which a node with the
             // switch off never sends: a defensive path. Nothing stored, no receipt.
@@ -4934,7 +4960,7 @@ impl State {
         link: Option<&LinkContext>,
         redelivery: bool,
     ) -> Result<SecureStep> {
-        let group_direct = endpoint == Some(true);
+        let group_direct = !internet_origin() && endpoint == Some(true);
         let label = Label {
             ratchet_pub: header.ratchet_pub,
             n: header.n,
@@ -4946,7 +4972,9 @@ impl State {
         // here with nothing changed.
         let blocked = self.is_blocked(&packet.source);
         let now_ms = self.session_now_ms()?;
-        let mailbox_duplicate = self.drops.lock().unwrap().duplicate(packet.source, &label);
+        let mailbox_duplicate = (!internet_origin())
+            .then(|| self.drops.lock().unwrap().duplicate(packet.source, &label))
+            .flatten();
         let label_known = mailbox_duplicate.is_some()
             || self
                 .inbox
@@ -4967,6 +4995,16 @@ impl State {
         let blocked_shares_group =
             blocked && self.groups.shares_group(self.identity.id(), packet.source);
         let ignore = |bytes: &[u8]| match Inner::from_authenticated_bytes(bytes) {
+            inner if internet_origin() => {
+                blocked
+                    || !matches!(
+                        inner,
+                        Ok(Inner::Text { .. }
+                            | Inner::Receipt { .. }
+                            | Inner::ReceiptRequest { .. }
+                            | Inner::SessionAck {})
+                    )
+            }
             Ok(inner) if blocked && !groupmsg::is_group_family_inner(&inner) => true,
             Ok(_) if blocked && !blocked_shares_group => true,
             Ok(
@@ -4990,7 +5028,7 @@ impl State {
             }
             _ => false,
         };
-        let ignore_plaintext = (blocked || endpoint.is_none() || check_group)
+        let ignore_plaintext = (internet_origin() || blocked || endpoint.is_none() || check_group)
             .then_some(&ignore as &dyn Fn(&[u8]) -> bool);
         let pending = match sessions.try_receive_filtered_locked(
             &guard,
@@ -5156,7 +5194,9 @@ impl State {
                 // and its key is gone), so the confirmation must be durable first. A crash in
                 // between leaves the session uncommitted and the redelivered receipt decrypts and
                 // confirms again, harmlessly. Never stored in the inbox.
-                self.accept_receipt(message_id, packet.source, packet.id)?;
+                if !internet_origin() || self.internet_receipt_target(packet.source, message_id) {
+                    self.accept_receipt(message_id, packet.source, packet.id)?;
+                }
                 #[cfg(test)]
                 self.crash_at(CrashPoint::AfterReceiptConfirm)?;
                 Body::Receipt
@@ -5387,7 +5427,7 @@ impl State {
         let dropped = false;
         if !dropped {
             // Best effort: the message that made the ack due is already handled and answered.
-            let _ = self.originate(packet, None).await;
+            let _ = self.endpoint_reply(packet, None).await;
         }
         Ok(())
     }
@@ -5399,7 +5439,9 @@ impl State {
             return Ok(());
         }
         let receipt = self.identity.seal(key, Payload::Receipt { message_id })?;
-        self.originate(receipt, None).await.map(|_| ())
+        self.endpoint_reply(receipt, Some(message_id))
+            .await
+            .map(|_| ())
     }
 
     /// Answer a message that is due a receipt (a delivered text, a duplicate of one, or a receipt
@@ -5634,7 +5676,10 @@ impl State {
         match reply {
             Reply::Nothing => Ok(()),
             Reply::Plain => self.issue_receipt(key, message_id).await,
-            Reply::Fresh(envelope) => self.originate(*envelope, None).await.map(|_| ()),
+            Reply::Fresh(envelope) => self
+                .endpoint_reply(*envelope, Some(message_id))
+                .await
+                .map(|_| ()),
             Reply::Stored(envelope) => {
                 let receipt_id = envelope.id;
                 let wrapper = self
@@ -5647,7 +5692,9 @@ impl State {
                     "receipt_resent",
                     json!({"message_id":message_id,"receipt_id":receipt_id,"redelivery_id":wrapper.id}),
                 );
-                self.originate(wrapper, None).await.map(|_| ())
+                self.endpoint_reply(wrapper, Some(message_id))
+                    .await
+                    .map(|_| ())
             }
         }
     }
@@ -5894,6 +5941,7 @@ impl State {
         lifetime_ms: Option<u64>,
         hops: Option<u8>,
     ) -> Result<Value> {
+        let _ordering = self.app_queue_lock.lock().await;
         let (channel, contacts) = self.authenticate_app(pass)?;
         ensure!(
             contacts.contains(&to) && !self.is_blocked(&to),
@@ -6520,10 +6568,11 @@ impl State {
             },
             Request::Status => Ok(self.status()),
             Request::Network {
+                after,
                 contact,
                 watching,
                 start,
-            } => Ok(self.network_view(contact, watching, start)),
+            } => Ok(self.network_view(contact, watching, start, after)),
             Request::GroupReach { group } => self.group_reach(group),
             Request::Relay { enabled } => {
                 self.router.lock().unwrap().set_relay(enabled);
@@ -6650,20 +6699,29 @@ impl State {
             } => self
                 .apps()
                 .and_then(|apps| apps.lock().unwrap().set_groups(request_id, enabled)),
-            Request::AppRevoke { request_id } => (|| -> Result<Value> {
-                // D-16: revoking an approved app cancels its waiting outbox entries. A pending
-                // request being denied has none. Decided under the registry lock, so another
-                // approved request is never mistaken for this one.
-                let (revoked, channel) = {
-                    let mut apps = self.apps()?.lock().unwrap();
-                    let channel = apps.approved_channel(request_id);
-                    (apps.revoke(request_id)?, channel)
-                };
-                if let Some(channel) = channel {
-                    self.cancel_app_outbox(&channel)?;
+            Request::AppRevoke { request_id } => {
+                async {
+                    let _ordering = self.app_queue_lock.lock().await;
+                    // D-16: revoking an approved app cancels its waiting outbox entries. A pending
+                    // request being denied has none. Decided under the registry lock, so another
+                    // approved request is never mistaken for this one.
+                    let (revoked, channel) = {
+                        let mut apps = self.apps()?.lock().unwrap();
+                        let channel = apps.approved_channel(request_id);
+                        (apps.revoke(request_id)?, channel)
+                    };
+                    if let Some(channel) = channel {
+                        self.cancel_app_outbox(&channel).map_err(|error| {
+                        anyhow!(
+                            "app access was revoked, but its waiting sends could not be cancelled \
+                             now ({error:#}); they are cancelled when Pathweft starts again"
+                        )
+                    })?;
+                    }
+                    Ok(revoked)
                 }
-                Ok(revoked)
-            })(),
+                .await
+            }
             Request::OutboxCancelApp { channel } => self
                 .cancel_app_outbox(&channel)
                 .map(|cancelled| json!({"channel":channel,"cancelled":cancelled})),
@@ -6675,7 +6733,10 @@ impl State {
             }
             Request::AddContact { public_key } => self.add_contact(public_key),
             Request::ContactBlock { contact } => self.contact_block(contact).await,
-            Request::ContactUnblock { contact } => self.contact_unblock(contact),
+            Request::ContactUnblock { contact } => self
+                .internet_revoke(contact, None)
+                .await
+                .and_then(|()| self.contact_unblock(contact)),
             Request::ContactBlocks => Ok(self.contact_blocks()),
             Request::ContactForget { contact } => self.contact_forget(contact).await,
             Request::LinkUp {
@@ -7406,7 +7467,14 @@ impl State {
         payload.validate()?;
         let (_, app_summary) = self
             .queue_text_inner(to, payload, ttl_ms, hops, None, Some(channel))
-            .await?;
+            .await
+            .map_err(|error| {
+                if error.chain().any(|e| e.is::<outbox::AppsFull>()) {
+                    anyhow::anyhow!("outbox full; forget terminal entries first")
+                } else {
+                    error
+                }
+            })?;
         Ok(app_summary.expect("app queue produces an app summary"))
     }
 
@@ -8518,6 +8586,19 @@ impl State {
         now: u64,
         group: Option<NodeId>,
     ) -> Result<Option<Envelope>> {
+        self.build_query(recipient, key, message_id, now, group, false)
+            .await
+    }
+
+    async fn build_query(
+        &self,
+        recipient: NodeId,
+        key: PublicKey,
+        message_id: Uuid,
+        now: u64,
+        group: Option<NodeId>,
+        internet: bool,
+    ) -> Result<Option<Envelope>> {
         let secure_control = self
             .outbox
             .lock()
@@ -8539,7 +8620,7 @@ impl State {
         if !plan.secure {
             return plain();
         }
-        if !plan.eligible {
+        if !plan.eligible && !internet {
             return Ok(None);
         }
         let mut plan = plan;
@@ -8917,6 +8998,10 @@ impl State {
             // Group-only rows are sent only over a proven direct link; a personal route or a
             // mailbox can never carry them.
             return self.process_scoped_entry(entry, now).await;
+        }
+        // Also check before a retry in case the membership sweep has not run yet.
+        if entry.removal_notice && matches!(self.removal_holds(&entry), Ok(false)) {
+            return self.outbox.lock().unwrap().cancel_removal(id);
         }
         let group = if entry.kind == outbox::EntryKind::GroupLog {
             let peer = entry.packet.destination;
@@ -9672,10 +9757,24 @@ impl Node {
         let reconciled = state.groups.reconcile()?;
         state.open_invitations()?;
         if app_access {
-            state.apps = Some(Arc::new(Mutex::new(Registry::open(
-                &control_path,
-                state.identity.id(),
-            )?)));
+            let registry = Registry::open(&control_path, state.identity.id())?;
+            // D-16: a revoke whose cancel failed, or a crash between the two saves, leaves the
+            // app's sends waiting. No grant, no sending: cancel them before the outbox runs.
+            let cancelled = state
+                .outbox
+                .lock()
+                .unwrap()
+                .cancel_waiting_for_apps_except(
+                    |channel| registry.is_approved(channel),
+                    outbox::now_ms().unwrap_or(0),
+                )?;
+            if cancelled > 0 {
+                state.emit(
+                    "app_outbox_cancelled",
+                    json!({"count":cancelled,"at_start":true}),
+                );
+            }
+            state.apps = Some(Arc::new(Mutex::new(registry)));
         }
         #[cfg(test)]
         if quiet_catchup {
@@ -10431,6 +10530,8 @@ async fn handle_adapter_conn(
     let attach = match timeout(IO_TIMEOUT, AdapterHello::read_from(&mut stream, own_id)).await {
         Ok(Ok(AdapterHello::Attach(attach))) => attach,
         Ok(Ok(AdapterHello::Ended(AdapterEnded { ended, .. }))) => {
+            // This is a status query. A slow reply must not occupy a handshake slot.
+            drop(hs_permit);
             let also_on = state.discovery.as_ref().and_then(|rt| rt.also_on(&ended));
             let answer = AdapterNeighbour { also_on };
             let _ = timeout(IO_TIMEOUT, answer.write_to(&mut stream)).await;
@@ -10454,6 +10555,11 @@ async fn handle_adapter_conn(
             attach.slot
         ));
         return;
+    }
+    // A new advertiser can reuse the dialler's slot and fail its handshake. An
+    // ended query must never attribute the previous neighbour to that advertiser.
+    if let Some(rt) = &state.discovery {
+        rt.same_neighbour.lock().unwrap().remove(&attach.slot);
     }
     let auth_cfg = state.links.auth_config(attach.expected_peer);
     let protected = match timeout(
@@ -10993,9 +11099,35 @@ async fn serve(
 mod tests {
     mod contact_mailbox_reasons;
     mod contact_mailbox_review;
+    mod internet_chat;
     mod mailbox_ordering_start;
     use super::*;
     use tokio::net::UnixStream;
+
+    #[tokio::test]
+    async fn ended_query_releases_handshake_permit_before_blocked_reply() {
+        use tokio::io::AsyncWriteExt;
+        let mut peer = Peer::new("local");
+        peer.start(&[], &[]).await;
+        let (server, mut client) = UnixStream::pair().unwrap();
+        // Fill the reply direction so the handler cannot finish its write.
+        server.writable().await.unwrap();
+        while let Ok(n) = server.try_write(&[0; 4096]) {
+            assert_ne!(n, 0);
+        }
+        let ask = br#"{"adapter":1,"ended":"dial"}"#;
+        client.write_u32(ask.len() as u32).await.unwrap();
+        client.write_all(ask).await.unwrap();
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = permits.clone().acquire_owned().await.unwrap();
+        let handler = handle_adapter_conn(peer.node().state.clone(), server, permit);
+        tokio::select! {
+            biased;
+            _ = handler => panic!("query finished before releasing its permit"),
+            _ = permits.acquire() => {}
+        }
+        peer.stop().await;
+    }
 
     pub(super) struct TestDirectory(pub(super) PathBuf);
     impl Drop for TestDirectory {
@@ -11282,6 +11414,57 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn contact_limit_explains_temporary_internet_slots() {
+        let peer = Identity::generate().unwrap().public_key();
+        let reservation = TcpListener::bind(default_listen()).await.unwrap();
+        let (_directory, node) = test_node(peer, reservation.local_addr().unwrap()).await;
+        let state = &node.state;
+        let pin = Identity::generate().unwrap().public_key();
+        state.replace_internet_pins(vec![pin]);
+        for _ in 2..MAX_CONTACTS {
+            state
+                .add_contact(Identity::generate().unwrap().public_key())
+                .unwrap();
+        }
+        let extra = Identity::generate().unwrap().public_key();
+        let error = state.add_contact(extra).unwrap_err();
+        assert!(error.to_string().contains("temporary internet contacts"));
+        state.add_contact(pin).unwrap();
+        assert_eq!(
+            state.add_contact(extra).unwrap_err().to_string(),
+            "too many contacts"
+        );
+        node.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn internet_pins_reject_split_keys_and_preserve_local_ownership() {
+        let peer = Identity::generate().unwrap().public_key();
+        let newcomer = Identity::generate().unwrap().public_key();
+        let reservation = TcpListener::bind(default_listen()).await.unwrap();
+        let (_directory, node) = test_node(peer, reservation.local_addr().unwrap()).await;
+        let state = &node.state;
+        for half in [0..32, 32..64] {
+            let mut bytes = peer.to_bytes();
+            bytes[half.clone()].copy_from_slice(&newcomer.to_bytes()[half]);
+            let mixed = PublicKey::from_bytes(&bytes).unwrap();
+            assert!(!state.permits_internet(mixed));
+            state.replace_internet_pins(vec![mixed]);
+            assert!(state.contact(&mixed.node_id()).is_none());
+        }
+        state.replace_internet_pins(vec![peer, newcomer]);
+        assert_eq!(state.contact(&newcomer.node_id()), Some(newcomer));
+        state.replace_internet_pins(vec![]);
+        assert_eq!(state.contact(&peer.node_id()), Some(peer));
+        assert!(state.contact(&newcomer.node_id()).is_none());
+        state.replace_internet_pins(vec![newcomer]);
+        state.add_contact(newcomer).unwrap();
+        state.replace_internet_pins(vec![]);
+        assert_eq!(state.contact(&newcomer.node_id()), Some(newcomer));
+        node.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -15103,11 +15286,13 @@ mod tests {
 
     #[tokio::test]
     async fn discovery_counters_persist_across_restart_and_stale_counters_get_silence() {
+        const STEP: u64 = pathweft_core::discovery::COUNTER_STEP;
         let (mut a, b, mut c) = line().await;
         assert!(a.send(&c, "first", 8000).await.ok);
         let file: Value = serde_json::from_slice(&fs::read(a.counters_path()).unwrap()).unwrap();
         assert_eq!(file["owner"], a.id.to_string());
-        assert_eq!(file["counters"]["outgoing"][c.id.to_string()], 1);
+        // The file holds a counter some steps ahead of the one used (E-61).
+        assert_eq!(file["counters"]["outgoing"][c.id.to_string()], STEP);
         assert_eq!(
             fs::metadata(a.counters_path())
                 .unwrap()
@@ -15129,12 +15314,12 @@ mod tests {
         sleep(Duration::from_millis(1100)).await;
         c.start(&[&a], &[&b]).await;
         c.wait_bound(1).await;
-        assert_eq!(a.counters().outgoing[&c.id], 1, "A reloaded its counter");
+        assert_eq!(a.counters().outgoing[&c.id], STEP, "A reloaded its counter");
         assert_eq!(c.counters().highest_seen[&a.id], 1, "C reloaded its record");
         let reply = a.send(&c, "after restart", 8000).await;
         assert!(reply.ok, "{:?}", reply.error);
-        assert_eq!(a.counters().outgoing[&c.id], 2);
-        assert_eq!(c.counters().highest_seen[&a.id], 2);
+        assert_eq!(a.counters().outgoing[&c.id], 2 * STEP);
+        assert_eq!(c.counters().highest_seen[&a.id], STEP + 1);
 
         // An A that lost its counter would reuse an old value; C answers with silence.
         a.stop().await;
@@ -15144,8 +15329,8 @@ mod tests {
         a.wait_bound(1).await;
         let reply = a.send(&c, "stale counter", 5000).await;
         assert!(!reply.ok, "a replayed counter must get no route");
-        assert_eq!(a.counters().outgoing[&c.id], 1);
-        assert_eq!(c.counters().highest_seen[&a.id], 2);
+        assert_eq!(a.counters().outgoing[&c.id], STEP);
+        assert_eq!(c.counters().highest_seen[&a.id], STEP + 1);
         assert_eq!(texts(&c).len(), 2, "the stale request delivered nothing");
     }
 
@@ -16688,11 +16873,26 @@ mod tests {
         assert_eq!(owner_state(node, first), "queued");
         assert_eq!(owner_state(node, second), "in_flight");
 
-        let revoked = node
-            .request(Request::AppRevoke {
+        // Revoke while an authorised queue is paused immediately before its save.
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *node.state.queue_pause.lock().unwrap() = Some((arrived.clone(), release.clone()));
+        let queue = queue_with(&app_socket, &chat_pass, b.id, "racing revoke");
+        let revoke = async {
+            arrived.notified().await;
+            let revoke = node.request(Request::AppRevoke {
                 request_id: chat_request,
-            })
-            .await;
+            });
+            tokio::pin!(revoke);
+            tokio::select! {
+                biased;
+                _ = &mut revoke => panic!("revoke overtook the save"),
+                _ = tokio::task::yield_now() => release.notify_one(),
+            }
+            revoke.await
+        };
+        let (racing, revoked) = tokio::join!(queue, revoke);
+        assert_eq!(owner_state(node, racing), "cancelled");
         assert!(revoked.ok, "{:?}", revoked.error);
         assert_eq!(owner_state(node, first), "cancelled");
         assert_eq!(owner_state(node, second), "cancelled");
@@ -16752,6 +16952,25 @@ mod tests {
             .result
             .unwrap();
         assert_eq!(inbox["entries"].as_array().unwrap().len(), 1);
+
+        // Force a failed outbox replacement after the grant file was successfully changed.
+        let waiting = queue_with(&app_socket, &notes_pass, b.id, "storage failure").await;
+        let file = a.dir.0.join("control.sock.outbox.json");
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        let partial = node
+            .request(Request::AppRevoke {
+                request_id: notes_request,
+            })
+            .await;
+        assert!(
+            partial
+                .error
+                .unwrap()
+                .contains("access was revoked, but its waiting sends could not be cancelled now")
+        );
+        assert!(node.state.authenticate_app(notes_pass).is_err());
+        assert_eq!(owner_state(node, waiting), "queued");
     }
 
     fn minimal_config() -> Config {
@@ -16897,7 +17116,7 @@ mod tests {
                 .await;
             }
 
-            async fn start_custom(
+            pub(super) async fn start_custom(
                 &mut self,
                 contacts: Vec<PublicKey>,
                 routes: Vec<Route>,

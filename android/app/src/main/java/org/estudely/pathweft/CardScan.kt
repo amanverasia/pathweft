@@ -34,6 +34,8 @@ internal class CardScan(private val activity: Activity) {
             results.firstOrNull() == PackageManager.PERMISSION_GRANTED -> scan(kind)
             results.isNotEmpty() ->
                 Toast.makeText(activity, when (kind) {
+                    ScannerActivity.KIND_PERSON -> activity.getString(R.string.add_person_camera)
+                    ScannerActivity.KIND_INTERNET_INVITE -> activity.getString(R.string.internet_camera)
                     ScannerActivity.KIND_FEED -> "Camera access is needed only to scan a feed's QR code. You can paste its card instead."
                     ScannerActivity.KIND_MAILBOX_INVITE -> "Camera access is needed only to scan a mailbox invite QR code. You can paste the invite card instead."
                     else -> "Camera access is needed only to scan a contact's QR code. You can paste their card instead."

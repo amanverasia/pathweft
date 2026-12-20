@@ -1320,6 +1320,17 @@ async fn a_second_bluetooth_link_to_one_neighbour_is_closed() {
             assert_eq!(also_on(socket, &left).await, None);
             assert_eq!(also_on(socket, "127.0.0.1:9").await, None);
         }
+        // Even a reuse that fails before authentication retires the old answer.
+        let mut failed = UnixStream::connect(&sock_y).await.unwrap();
+        write_attach(
+            &mut failed,
+            &serde_json::to_vec(&attach(false, slot_y(gone))).unwrap(),
+        )
+        .await;
+        failed.shutdown().await.unwrap();
+        failed.read_to_end(&mut Vec::new()).await.unwrap();
+        assert_eq!(also_on(&sock_y, &slot_y(gone)).await, None);
+
         // Somebody else gets the free slot. When that link ends, the old answer is not repeated.
         let (_, other) = spawn_tapped_raw_pipe(
             sock_x.clone(),
@@ -1984,6 +1995,7 @@ async fn direct_wifi_adapter_attaches_delivers_deduplicates_and_coexists_with_bl
     let net_view = x
         .node()
         .request(Request::Network {
+            after: None,
             contact: Some(y.id),
             watching: false,
             start: 0,

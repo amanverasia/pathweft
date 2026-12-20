@@ -175,6 +175,9 @@ internal class ConnectionRow(context: Context, private val look: Look, private v
             Item.Connection.State.IDLE -> look.bar to look.soft
             Item.Connection.State.BAD -> look.waitTint to look.wait
         }
+        head.setOnClickListener(null)
+        head.isClickable = false
+        if (item.kind == Item.Connection.Kind.INTERNET) head.setOnClickListener { actions.run(Action.INTERNET_SETTINGS) }
         iconBox.background = look.shape(background)
         icon.setImageResource(when {
             item.kind == Item.Connection.Kind.BLUETOOTH && item.button?.action == Action.TURN_ON_BLUETOOTH -> R.drawable.ic_bt_off

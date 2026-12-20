@@ -57,9 +57,12 @@ internal object AppInboxUse {
  * the cleanup.
  */
 internal abstract class PendingAppNames(private val store: KeyValueStore, private val key: String) {
+    // A failed commit can still remove the name in memory. Keep it pending until a write succeeds.
+    private val unconfirmed = mutableSetOf<String>()
+
     @Synchronized fun pending(): List<String> {
         val saved = JSONArray(store.getString(key, "[]")!!)
-        return List(saved.length(), saved::getString)
+        return (List(saved.length(), saved::getString) + unconfirmed).distinct()
     }
 
     /**
@@ -71,8 +74,11 @@ internal abstract class PendingAppNames(private val store: KeyValueStore, privat
         return store.putString(key, JSONArray(pending() - name + name).toString())
     }
 
-    @Synchronized fun done(name: String): Boolean =
-        store.putString(key, JSONArray(pending() - name).toString())
+    @Synchronized fun done(name: String): Boolean {
+        val saved = store.putString(key, JSONArray(pending() - name).toString())
+        if (saved) unconfirmed.remove(name) else unconfirmed.add(name)
+        return saved
+    }
 
     /**
      * May the app that has this [name] now be answered? A pending cleanup runs first. A new installation then cannot

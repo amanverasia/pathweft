@@ -31,8 +31,6 @@ import java.util.Locale
 class MainActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private val start = StartFlow(this) { show() }
-    private val cards = CardScan(this)
-    private val contactDialogs by lazy { ContactDialogs(this) { cards.scan(ScannerActivity.KIND_CONTACT) } }
     private val secureSessionDialogs by lazy { SecureSessionDialogs(this) }
     private val terms = TermsDialogs(this)
     private val texts by lazy { ResourceTexts(resources) }
@@ -123,9 +121,16 @@ class MainActivity : Activity() {
         show()
     }
 
+    private fun showGuideIfNeeded() {
+        if (Guide.shouldShow(Terms.agreed(this), Guide.seen(this))) {
+            startActivity(Intent(this, GuideActivity::class.java))
+        }
+    }
+
     override fun onResume() {
         super.onResume()
-        terms.askOnce()
+        NodeController.internetSync()
+        terms.askOnce(::showGuideIfNeeded)
         generation++
         // Returning from Android's settings with access granted: the refusal is out of date.
         if (Build.VERSION.SDK_INT >= 37 && checkSelfPermission(StartFlow.LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED) {
@@ -198,7 +203,7 @@ class MainActivity : Activity() {
             appsAsking = try { AppAccessRegistry.summarize(AppAccess.list(this)).pending } catch (_: Exception) { 0 }
         }
         // The names, and who is blocked, are read again when the contacts or the names change.
-        val key = NodeController.settings() + ContactNames.read(this) + NodeController.running
+        val key = NodeController.contactSettings() + ContactNames.read(this) + NodeController.running
         if (key != contactsKey && now >= contactsRetryAt) { contactsKey = key; loadContacts(seq) }
     }
 
@@ -260,7 +265,12 @@ class MainActivity : Activity() {
             if (SystemClock.elapsedRealtime() - at > RELAY_MS || answer?.relay == wanted) relay = null
             else { saved = wanted; answer = answer?.copy(relay = wanted) }
         }
+        val internet = NodeController.internet
         val screen = NetworkModel.build(NetworkInput(
+            internet = internet,
+            internetText = internetLabel(internet),
+            requestText = resources.getQuantityString(R.plurals.internet_waiting, internet.requests, internet.requests),
+            changedContact = NodeController.snapshot.optString("internet_change").takeIf { it.isNotBlank() },
             running = running,
             starting = !stopping && start.starting(),
             reply = answer.takeIf { running },
@@ -308,6 +318,10 @@ class MainActivity : Activity() {
     private val actions = object : NetworkActions {
         override fun run(action: Action) {
             when (action) {
+                Action.INTERNET_SETTINGS -> startActivity(Intent(this@MainActivity, InternetSettingsActivity::class.java))
+                Action.REVIEW_INTERNET_REQUESTS -> startActivity(Intent(this@MainActivity, InternetRequestsActivity::class.java))
+                Action.REVIEW_INTERNET_RELAYS -> startActivity(Intent(this@MainActivity, InternetRequestsActivity::class.java)
+                    .putExtra("changes", true))
                 Action.TURN_ON_BLUETOOTH -> turnOnBluetooth()
                 Action.ALLOW_BLUETOOTH -> start.allowBluetooth()
                 Action.START_BLUETOOTH -> start.startBluetooth(wait = true)
@@ -330,9 +344,9 @@ class MainActivity : Activity() {
         override fun writeTo(id: String, name: String) = startActivity(Intent(this@MainActivity, GroupChatActivity::class.java)
             .putExtra(GroupChatActivity.EXTRA_CONTACT, id).putExtra("name", name))
 
-        override fun addPerson() = contactDialogs.showAdd()
+        override fun addPerson() = startActivity(Intent(this@MainActivity, AddPersonActivity::class.java))
 
-        override fun showMyCard() = contactDialogs.showMyCard()
+        override fun showMyCard() = ContactDialogs(this@MainActivity).showMyCard()
 
         override fun setRelay(on: Boolean) {
             relay = on to SystemClock.elapsedRealtime()
@@ -350,15 +364,9 @@ class MainActivity : Activity() {
         startActivityForResult(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE), ENABLE_BLUETOOTH)
     }
 
-    @Deprecated("Plain Activity result API; this app has no AndroidX dependency.")
-    override fun onActivityResult(code: Int, resultCode: Int, data: Intent?) {
-        @Suppress("DEPRECATION") super.onActivityResult(code, resultCode, data)
-        cards.onActivityResult(code, resultCode, data) { _, card -> contactDialogs.check(card) }
-    }
-
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, permissions, results)
-        if (!cards.onPermissionResult(code, results)) start.onPermissionResult(code, permissions, results)
+        start.onPermissionResult(code, permissions, results)
     }
 
     private companion object {

@@ -1,0 +1,17 @@
+# Offline internet test vectors
+
+All files in this directory are offline conformance and interoperability test data only (not compiled into Android/desktop release binaries).
+
+| File | Source & immutable revision | License & attribution | SHA-256 |
+|---|---|---|---|
+| `nip44.vectors.json` | [paulmillr/nip44](https://github.com/paulmillr/nip44/blob/671a1f04bcfacaf125b0db68adc45bc9ce0e763b/nip44.vectors.json) (`671a1f04bcfacaf125b0db68adc45bc9ce0e763b`, verbatim) | Derived from NIP-44 ([nostr-protocol/nips](https://github.com/nostr-protocol/nips): public domain); `paulmillr/nip44` JS/TS package declares MIT (Paul Miller and contributors; no separate repo `LICENSE` file at this revision). SHA-256 matches upstream `README.md`. | `269ed0f69e4c192512cc779e78c555090cebc7c785b609e338a62afc3ce25040` |
+| `test-vectors.csv` | [bitcoin/bips](https://github.com/bitcoin/bips/blob/01b72c1d9261c9c8fef2708387824180c217ee4f/bip-0340/test-vectors.csv) (`01b72c1d9261c9c8fef2708387824180c217ee4f`, verbatim CRLF preserved via `.gitattributes`) | `BSD-2-Clause` (`bip-0340.mediawiki`: `License: BSD-2-Clause`, `License-Code: BSD-2-Clause OR MIT OR CC0-1.0`; Authors: Pieter Wuille, Jonas Nick, Tim Ruffing). Retained in test fixtures with upstream attribution. | `34c9d1d9c3a88d524bc80778540dc43f8306ec249a7485293063c376db851c2d` |
+| `nip59-example.json` | [nostr-protocol/nips](https://github.com/nostr-protocol/nips/blob/6de9d2415411fbaf8f6fa808eb0332d643392479/59.md) (`6de9d2415411fbaf8f6fa808eb0332d643392479`, outer kind-1059 example with trailing JSON comma removed) | Public domain (`nostr-protocol/nips` `README.md`: "All NIPs are public domain"). Used solely to exercise primitive NIP-59 unwrap mechanics. | `2c85ea0061ea49d16622f0b3947be0b9c6a7fb044c39bc0a02d82176c0e49ec1` |
+| `nip44-boundaries.json` | Pathweft synthetic fixture generated independently via `nostr-tools` `2.26.1` (`MIT`) | Pathweft (`Apache-2.0`). Fixed key bytes `[1; 32]` -> `[2; 32]` pubkey, nonce `[4; 32]`, UTF-8 lengths & SHA-256 of Base64 NIP-44 payloads for repeated ASCII `x`. | `c5c660fe4b919f2f11b2aa37c416feef459ac71fd950b2902258faf9eac9c485` |
+| `nostr-tools.json` | Pathweft synthetic fixture generated independently via `nostr-tools` `2.26.1` (`MIT`) | Pathweft (`Apache-2.0`). Synthetic `kind: 1059` gift wrap (`nostr-tools` -> Rust `unwrap` direction), keys `[1; 32]` -> `[2; 32]`, ephemeral `[3; 32]`, nonces `[13; 32]` & `[35; 32]`, timestamp `1700000000`, 125-byte synthetic carrier. | `aac67411537207b19a287b994df25db69fae0441c17d642149654634dd33df3a` |
+| `rust-gift-verified.json` | Pathweft deterministic Rust output independently verified by `nostr-tools` `2.26.1` (`MIT`) | Pathweft (`Apache-2.0`). Rust -> `nostr-tools` direction verifying outer `1059` ID/signature, inner `13` seal ID/signature, unsigned `7997` rumor ID, `pw1.` content, and decoded 125-byte carrier hex. | `1e03113f7f4a20049872590ee60d972df44ba40fac25b45300dc9dee33e1d296` |
+
+## Synthetic vector details
+
+- `nip44-boundaries.json`: pairs `[utf8_len, sha256(base64_payload)]` for `"x".repeat(n)` encrypted with `sec1 = [1; 32]`, `pub2 = pubkey([2; 32])`, `nonce = [4; 32]`.
+- `nostr-tools.json` & `rust-gift-verified.json`: synthetic 125-byte carrier with carrier version `1`, envelope version `1`, UUID `[1; 16]`, source `[2; 32]`, destination `[3; 32]`, `remaining_hops = 16`, nonce `[4; 24]`, and 16-byte ciphertext `[5; 16]`, timestamp `1700000000`.

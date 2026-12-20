@@ -1122,13 +1122,21 @@ impl MessageStore {
 
     /// Read markers are local to the app. Include the whole retained set (at most 256
     /// messages), so a page boundary, clock change or retraction cannot skew its count. The
-    /// preview is the last row in chat order, the one the chat shows at its bottom.
+    /// preview is the last row in chat order, the one the chat shows at its bottom. The time is
+    /// when the visible row that arrived last came, which may stand above the bottom row (E-77):
+    /// the list of chats sorts by it.
     pub(super) fn chat_activity(
         &self,
         identity: &Identity,
         blocked: &[NodeId],
-    ) -> Result<(Option<ChatRow>, Vec<MessageId>)> {
+    ) -> Result<(Option<ChatRow>, Vec<MessageId>, Option<u64>)> {
         let mut latest = self.chat_page(identity, blocked, 0, 1, None)?.rows;
+        let newest_ms = self
+            .records
+            .values()
+            .filter(|record| record.visible_in_chat(blocked))
+            .max_by_key(|record| record.arrival)
+            .map(|record| record.received_at_ms);
         let incoming = self
             .records
             .values()
@@ -1140,7 +1148,7 @@ impl MessageStore {
             })
             .map(Record::id)
             .collect();
-        Ok((latest.pop(), incoming))
+        Ok((latest.pop(), incoming, newest_ms))
     }
 
     /// Every record in arrival order. Text is opened only for visible messages.

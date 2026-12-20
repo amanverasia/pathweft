@@ -79,6 +79,7 @@ internal data class PersonInput(
     val failed: String? = null,
     /** The words of "Delete contact" in the menu (E-66, D-62 item 4); null leaves it out. */
     val deleteLabel: String? = null,
+    val internet: Pair<String, String>? = null,
 ) {
     /** [key] is null for a blocked node ID that is not among the contacts, and for an ID nobody added. */
     data class Known(val key: String?, val name: String?, val blocked: Boolean, val hasMailboxLabel: Boolean = false)
@@ -93,7 +94,7 @@ internal data class PersonLeg(val kind: Kind, val title: String, val link: Link?
     enum class Link { BLUETOOTH, WIFI, OTHER }
 }
 
-internal enum class PersonAction { WRITE, ANSWER_RESTART, BLOCK, UNBLOCK, RENAME, MAILBOX, REPORT, DELETE }
+internal enum class PersonAction { STOP_INTERNET, WRITE, ANSWER_RESTART, BLOCK, UNBLOCK, RENAME, MAILBOX, REPORT, DELETE }
 
 internal sealed interface PersonItem {
     val key: String
@@ -127,6 +128,7 @@ internal data class PersonScreen(
 
 /** Every text of the page and the list. The Android side reads them from `res/values/person.xml`. */
 internal enum class PersonMsg {
+    LINK_INTERNET,
     STATUS_PATH_OPEN, STATUS_PATH_DIRECT, STATUS_PATH_HOPS, STATUS_PATH_THROUGH_OTHERS, STATUS_FIXED, STATUS_FIXED_TEXT,
     STATUS_NO_PATH, STATUS_LOOKING, STATUS_OFF, STATUS_OFF_TEXT, STATUS_STARTING, STATUS_BLOCKED, STATUS_BLOCKED_TEXT,
     STATUS_NOT_CONTACT, STATUS_NOT_CONTACT_TEXT, BLOCKED_MEMBER,
@@ -200,6 +202,9 @@ internal object PersonModel {
             }
             items += PersonItem.Fact("apps", texts.text(PersonMsg.APPS_TITLE, name), apps)
             // Blocking removes the person's mailbox label at the owner's relay: say that there is one.
+            if (contact && !blocked) input.internet?.let { (state, stop) ->
+                items += PersonItem.Need("internet", texts.text(PersonMsg.LINK_INTERNET) + " · " + state, stop, PersonAction.STOP_INTERNET)
+            }
             if (known.hasMailboxLabel && !blocked) items += PersonItem.Note("mailbox", texts.text(PersonMsg.MAILBOX_ACTIVE, name))
             items += if (blocked) PersonItem.Block("block", texts.text(PersonMsg.UNBLOCK, name), PersonAction.UNBLOCK)
             else PersonItem.Block("block", texts.text(PersonMsg.BLOCK, name), PersonAction.BLOCK)

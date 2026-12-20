@@ -8,6 +8,7 @@ pub mod discovery;
 pub mod feed;
 pub mod group;
 pub mod group_invite;
+pub mod internet;
 pub mod link;
 pub mod mailbox_invite;
 pub mod ratchet;

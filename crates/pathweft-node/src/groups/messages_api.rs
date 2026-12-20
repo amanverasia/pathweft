@@ -447,7 +447,7 @@ impl Groups {
         identity: Arc<Identity>,
         group: NodeId,
         blocked: Vec<NodeId>,
-    ) -> Result<(Option<messages::ChatRow>, Vec<MessageId>)> {
+    ) -> Result<(Option<messages::ChatRow>, Vec<MessageId>, Option<u64>)> {
         self.message_job(
             identity,
             group,

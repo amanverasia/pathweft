@@ -37,6 +37,23 @@ class ChatInboxTest {
         assertEquals(40, ChatInbox.Snapshot(rows, listOf("a"), 1, false).unread)
     }
 
+    /** E-77: a group's late message lands above its bottom row; Chats sorts by when it came, not by the bottom row. */
+    @Test fun aGroupMovesUpForALateMessageAboveItsBottomRow() {
+        val direct = ChatInbox.row(contact, null, JSONObject("""{"incoming":[],
+            "last":{"kind":"message","text":"hello","author":"a","received_at_ms":5}}"""), "me", emptySet())
+        val team = ChatInbox.row(group, "Team", JSONObject("""{"incoming":[],"newest_ms":9,
+            "last":{"kind":"message","text":"bottom","author":"b","received_at_ms":1}}"""), "me", emptySet())
+        assertEquals(9, team.timeMs)
+        assertEquals("bottom", team.preview)
+        assertEquals(listOf(group, contact), ChatInbox.sorted(listOf(direct, team)).map { it.key })
+        val older = ChatInbox.row(group, "Team", JSONObject("""{"incoming":[],"newest_ms":null,
+            "last":{"kind":"message","text":"bottom","author":"b","received_at_ms":1}}"""), "me", emptySet())
+        assertEquals(1, older.timeMs)
+        val unset = ChatInbox.row(group, "Team", JSONObject("""{"incoming":[],"newest_ms":0,
+            "last":{"kind":"message","text":"bottom","author":"b","received_at_ms":7}}"""), "me", emptySet())
+        assertEquals("a late row without a time yet keeps the bottom row's", 7, unset.timeMs)
+    }
+
     @Test fun storedIdsAreLocalToTheOwnerConversationAndSenderAndKeepLiveIdsOnRollover() {
         assertNotEquals(contact.storageKey, group.storageKey)
         assertNotEquals(contact.storageKey, ChatKey("b", false).storageKey)

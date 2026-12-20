@@ -39,8 +39,9 @@ internal class TermsDialogs(private val activity: Activity) {
     private var first: AlertDialog? = null
 
     /** Pathweft cannot be used before the person has agreed. */
-    fun askOnce() {
-        if (Terms.agreed(activity) || first?.isShowing == true) return
+    fun askOnce(onAgreed: () -> Unit) {
+        if (Terms.agreed(activity)) return onAgreed()
+        if (first?.isShowing == true) return
         val links = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             val padding = (16 * resources.displayMetrics.density).toInt()
@@ -64,6 +65,7 @@ internal class TermsDialogs(private val activity: Activity) {
                 if (!PathweftService.active && NodeController.networkWanted(activity)) {
                     try { activity.startForegroundService(Intent(activity, PathweftService::class.java)) } catch (_: Exception) { }
                 }
+                onAgreed()
             }.show()
     }
 

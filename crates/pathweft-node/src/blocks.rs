@@ -20,11 +20,23 @@ struct BlockListFile {
     blocked: Vec<NodeId>,
 }
 
+/// Blocks verified to have no internet binding, kept in a file of its own so an older build,
+/// which rejects unknown fields in the block list, still reads the block list (review E-82 M).
+/// Missing, unreadable or stale entries only make unblock consult the internet store again.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalOnlyFile {
+    owner: NodeId,
+    local_only: Vec<NodeId>,
+}
+
 /// Persistent set of blocked contact node IDs stored beside the node's control socket.
 pub struct BlockList {
     path: PathBuf,
+    local_path: PathBuf,
     owner: NodeId,
     blocked: HashSet<NodeId>,
+    local_only: HashSet<NodeId>,
     max_blocked: usize,
 }
 
@@ -40,6 +52,7 @@ impl BlockList {
         max_blocked: usize,
     ) -> Result<Self> {
         let path = storage::state_path(control, ".blocks.json")?;
+        let local_path = storage::state_path(control, ".blocks-local.json")?;
         let tmp = storage::temporary_path(&path, owner);
         let not_found = |p: &Path| {
             matches!(
@@ -50,8 +63,10 @@ impl BlockList {
         if not_found(&path) && not_found(&tmp) {
             return Ok(Self {
                 path,
+                local_path,
                 owner,
                 blocked: HashSet::new(),
+                local_only: HashSet::new(),
                 max_blocked,
             });
         }
@@ -74,12 +89,67 @@ impl BlockList {
             }
         }
         storage::discard_private_temporary(&path, owner, MAX_BLOCKS_FILE_BYTES)?;
+        let _ = storage::discard_private_temporary(&local_path, owner, MAX_BLOCKS_FILE_BYTES);
+        let local_only =
+            storage::read_private_json::<LocalOnlyFile>(&local_path, MAX_BLOCKS_FILE_BYTES)
+                .ok()
+                .flatten()
+                .filter(|file| file.owner == owner)
+                .map(|file| {
+                    file.local_only
+                        .into_iter()
+                        .filter(|id| blocked.contains(id))
+                        .collect()
+                })
+                .unwrap_or_default();
         Ok(Self {
             path,
+            local_path,
             owner,
             blocked,
+            local_only,
             max_blocked,
         })
+    }
+
+    /// Only a successful store check after saving the block can establish this.
+    /// Older or interrupted blocks must still reconcile before unblocking.
+    pub fn is_local_only(&self, contact: NodeId) -> bool {
+        self.local_only.contains(&contact)
+    }
+
+    pub fn mark_local_only(&mut self, contact: NodeId) -> Result<()> {
+        if self.contains(&contact)
+            && self.local_only.insert(contact)
+            && let Err(e) = self.write_local()
+        {
+            self.local_only.remove(&contact);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// The internet store knows `contact` after all: unblock must consult it again.
+    pub fn clear_local_only(&mut self, contact: NodeId) -> Result<()> {
+        if self.local_only.remove(&contact) {
+            self.write_local()?;
+        }
+        Ok(())
+    }
+
+    fn write_local(&self) -> Result<()> {
+        let mut local_only: Vec<NodeId> = self
+            .local_only
+            .iter()
+            .copied()
+            .filter(|id| self.blocked.contains(id))
+            .collect();
+        local_only.sort();
+        let bytes = serde_json::to_vec(&LocalOnlyFile {
+            owner: self.owner,
+            local_only,
+        })?;
+        storage::write_private_state(&self.local_path, self.owner, &bytes, MAX_BLOCKS_FILE_BYTES)
     }
 
     /// Return true when `contact` is currently blocked.
@@ -121,6 +191,10 @@ impl BlockList {
         next.remove(&contact);
         self.write_set(&next)?;
         self.blocked = next;
+        // A stale entry left by a failed write is ignored on the next open (not blocked).
+        if self.local_only.remove(&contact) {
+            let _ = self.write_local();
+        }
         Ok(true)
     }
 
@@ -325,5 +399,47 @@ mod tests {
         std::os::unix::fs::symlink(&real, &path).unwrap();
         assert!(BlockList::open(&control, owner).is_err());
         assert_eq!(fs::read(&real).unwrap(), valid);
+    }
+
+    #[test]
+    fn local_only_lives_beside_the_block_list_and_is_lenient() {
+        let dir = Dir::new();
+        let control = dir.0.join("control.sock");
+        let owner = Identity::generate().unwrap().id();
+        let (a, b) = (
+            Identity::generate().unwrap().id(),
+            Identity::generate().unwrap().id(),
+        );
+        let mut list = BlockList::open(&control, owner).unwrap();
+        list.block(a).unwrap();
+        list.block(b).unwrap();
+        list.mark_local_only(a).unwrap();
+        // An older build rejects unknown fields: the block list keeps its old shape.
+        let raw: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.0.join("control.sock.blocks.json")).unwrap())
+                .unwrap();
+        assert_eq!(raw.as_object().unwrap().len(), 3);
+        let reopened = BlockList::open(&control, owner).unwrap();
+        assert!(reopened.is_local_only(a) && !reopened.is_local_only(b));
+
+        let mut list = reopened;
+        list.mark_local_only(b).unwrap();
+        list.clear_local_only(b).unwrap();
+        list.unblock(a).unwrap();
+        let reopened = BlockList::open(&control, owner).unwrap();
+        assert!(!reopened.is_local_only(a) && !reopened.is_local_only(b));
+
+        // Unreadable or stale side file: the block list still opens, with no local-only entries.
+        let local = dir.0.join("control.sock.blocks-local.json");
+        fs::write(&local, b"not json").unwrap();
+        let reopened = BlockList::open(&control, owner).unwrap();
+        assert!(reopened.contains(&b) && !reopened.is_local_only(b));
+        let stale = serde_json::to_vec(&LocalOnlyFile {
+            owner,
+            local_only: vec![a],
+        })
+        .unwrap();
+        storage::write_private_state(&local, owner, &stale, MAX_BLOCKS_FILE_BYTES).unwrap();
+        assert!(!BlockList::open(&control, owner).unwrap().is_local_only(a));
     }
 }

@@ -56,6 +56,9 @@ pub const CLOSED_TWINS_MS: u64 = 300_000;
 pub const UNPOWERED_RELAY_COST: u32 = 2;
 /// The cost of a request starts below this, at random.
 const START_COSTS: u8 = 3;
+/// The saved outgoing counter runs this far ahead of the one in use, so that searches save it only
+/// once per this many (E-61). After a restart the next search starts above the saved value.
+pub const COUNTER_STEP: u64 = 64;
 /// Sealed route-request payload bound. Plaintext inside the anonymous box is the requester's
 /// public identity (64 bytes), a counter (8) and an authenticated box of the auth text
 /// (24 nonce + 16 MAC + 46 text = 86): 158 bytes, plus 48 bytes of sealed-box overhead = 206.
@@ -336,7 +339,7 @@ impl Random for SodiumRandom {
 /// Persistent per-contact counters, keyed by the contact's node ID.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CounterState {
-    /// Last counter value this node used when asking each contact.
+    /// Per contact, a counter value at least as high as any this node used when asking it.
     pub outgoing: BTreeMap<NodeId, u64>,
     /// Highest counter value accepted from each contact.
     pub highest_seen: BTreeMap<NodeId, u64>,
@@ -432,7 +435,8 @@ pub enum Output {
         bytes: Vec<u8>,
         hops_used: u8,
     },
-    /// Counters changed; persist [`Discovery::counters`] before performing later sends.
+    /// Counters changed; persist [`Discovery::counters`] before performing later sends, and
+    /// call [`Discovery::counters_saved`] once that worked. Until then every search asks again.
     CountersChanged,
 }
 
@@ -529,6 +533,7 @@ enum Role {
 struct LabelEntry {
     role: Role,
     last_used: u64,
+    carried: bool,
     /// For our own paths: the least and the most that this one can cost. Who asked for it knows
     /// it. The other end does not know what the request started with.
     cost: (u32, u32),
@@ -541,9 +546,14 @@ impl LabelEntry {
         Self {
             role,
             last_used: now,
+            carried: false,
             cost: (0, u32::MAX),
             hops: [Bucket::full(now, HOP_BURST), Bucket::full(now, HOP_BURST)],
         }
+    }
+    fn record_hop(&mut self, now: u64) {
+        self.last_used = now;
+        self.carried = true;
     }
     fn neighbour(&self) -> LinkId {
         match self.role {
@@ -571,6 +581,12 @@ pub struct Discovery {
     /// left behind in a freed table (ratchet review K-3, S-23).
     route_identities: HashMap<NodeId, Box<Identity>>,
     counters: CounterState,
+    /// Outgoing counters used since start. The saved ones in `counters` are up to
+    /// [`COUNTER_STEP`] ahead of these.
+    counters_used: HashMap<NodeId, u64>,
+    /// `counters` changed and the node has not confirmed a save yet. A search then asks for
+    /// the save again, so that no counter above the one on disk goes out when saving fails.
+    counters_unsaved: bool,
     links: BTreeMap<LinkId, LinkState>,
     bindings: BTreeMap<Code, Binding>,
     limiters: BTreeMap<LinkId, Bucket>,
@@ -683,6 +699,8 @@ impl Discovery {
             by_key: HashSet::new(),
             route_identities: HashMap::new(),
             counters,
+            counters_used: HashMap::new(),
+            counters_unsaved: false,
             links: BTreeMap::new(),
             bindings: BTreeMap::new(),
             limiters: BTreeMap::new(),
@@ -730,6 +748,10 @@ impl Discovery {
     }
     pub fn counters(&self) -> CounterState {
         self.counters.clone()
+    }
+    /// The node saved [`Discovery::counters`] (after [`Output::CountersChanged`]).
+    pub fn counters_saved(&mut self) {
+        self.counters_unsaved = false;
     }
     /// This node's current link code on a listed link (for diagnostics and tests).
     pub fn link_code(&self, link: LinkId) -> Option<Code> {
@@ -794,14 +816,15 @@ impl Discovery {
     }
     /// The contacts with a usable path, each with the label that it uses. A new label means that the
     /// contact has just proved to be there. `true`: nobody has used the path for so long that it is
-    /// about to end.
+    /// about to end, or it never carried anything, so it may give way to another path (E-61).
     pub fn routes(&self, now: u64) -> HashMap<NodeId, (Code, bool)> {
         self.routes
             .keys()
             .filter_map(|contact| {
                 let (label, ..) = self.endpoint_route(*contact)?;
-                let unused = now.saturating_sub(self.labels.get(&label)?.last_used);
-                Some((*contact, (label, unused >= LABEL_IDLE_MS)))
+                let entry = self.labels.get(&label)?;
+                let unused = now.saturating_sub(entry.last_used) >= LABEL_IDLE_MS || !entry.carried;
+                Some((*contact, (label, unused)))
             })
             .collect()
     }
@@ -886,31 +909,93 @@ impl Discovery {
     fn link_cost(&self, link: LinkId) -> u32 {
         self.links.get(&link).map_or(4, |l| l.kind.cost())
     }
-    fn can_install(&self, neighbour: LinkId) -> bool {
-        self.labels.len() < MAX_LABELS
-            && self
+    /// A crossed search leaves our answer open for the other person's sends (E-51).
+    /// Protect it while we wait for their answer, then protect both labels of the pair.
+    fn switching(&self, peer: NodeId) -> bool {
+        let Some(current) = self.routes.get(&peer).and_then(|c| self.labels.get(c)) else {
+            return false;
+        };
+        match current.role {
+            Role::Endpoint {
+                dir: Direction::TowardRequester,
+                ..
+            } => self.pending.values().any(|p| p.destination == peer),
+            Role::Endpoint {
+                dir: Direction::TowardTarget,
+                ..
+            } => self
+                .spares
+                .get(&peer)
+                .and_then(|c| self.labels.get(c))
+                .is_some_and(|old| {
+                    matches!(
+                        old.role,
+                        Role::Endpoint {
+                            dir: Direction::TowardRequester,
+                            ..
+                        }
+                    )
+                }),
+            Role::Relay { .. } => false,
+        }
+    }
+    /// Room for one more label through `neighbour`. `own` names the contact when the label is a
+    /// path of our own; a label passed on for others takes only the place of a spare. Spares give
+    /// way first (one that never carried anything before one that did), then our oldest path
+    /// that never carried anything. Labels passed on for others stay, and so do labels that
+    /// crossed (E-51).
+    fn make_room(
+        &mut self,
+        neighbour: LinkId,
+        own: Option<NodeId>,
+        outs: &mut Vec<Output>,
+    ) -> bool {
+        let full = |d: &Self| {
+            let local = d
                 .labels
                 .values()
                 .filter(|l| l.neighbour() == neighbour)
                 .count()
-                < MAX_LABELS_PER_NEIGHBOUR
-    }
-    /// Room for one more label through `neighbour`. Our spare labels give way to it, the one that
-    /// was idle for the longest time first.
-    fn make_room(&mut self, neighbour: LinkId) -> bool {
-        while !self.can_install(neighbour) {
-            let full = self.labels.len() >= MAX_LABELS;
-            let spare = self
-                .spares
-                .values()
-                .filter_map(|code| Some((*code, self.labels.get(code)?)))
-                .filter(|(_, entry)| full || entry.neighbour() == neighbour)
-                .min_by_key(|(_, entry)| entry.last_used);
-            let Some((code, _)) = spare else {
-                return false;
-            };
-            self.labels.remove(&code);
+                >= MAX_LABELS_PER_NEIGHBOUR;
+            (local, local || d.labels.len() >= MAX_LABELS)
+        };
+        if !full(self).1 {
+            return true;
         }
+        // Installing a new path for `own` closes its spare anyway (`use_label`). Close it now
+        // only if that alone makes the room, so a failed install keeps it.
+        if let Some(peer) = own
+            && self.routes.contains_key(&peer)
+            && let Some(&spare) = self.spares.get(&peer)
+            && let Some(entry) = self.labels.get(&spare)
+            && (entry.neighbour() == neighbour || !full(self).0)
+        {
+            self.spares.remove(&peer);
+            self.labels.remove(&spare);
+            return true;
+        }
+        let local_full = full(self).0;
+        let candidate = self
+            .labels
+            .iter()
+            .filter_map(|(&code, entry)| {
+                let Role::Endpoint { peer, link, .. } = entry.role else {
+                    return None;
+                };
+                let current = self.routes.get(&peer) == Some(&code);
+                if (current && (entry.carried || own.is_none()))
+                    || (link != neighbour && (local_full || current))
+                    || self.switching(peer)
+                {
+                    return None;
+                }
+                Some((current, entry.carried, entry.last_used, code))
+            })
+            .min();
+        let Some((.., code)) = candidate else {
+            return false;
+        };
+        self.drop_label(code, None, outs);
         true
     }
     /// Send to `peer` on `label` from now on, and keep the label before it open for what `peer`
@@ -1162,6 +1247,7 @@ impl Discovery {
         let Some(entry) = self.labels.remove(&label) else {
             return;
         };
+        self.spares.retain(|_, spare| *spare != label);
         match entry.role {
             Role::Relay {
                 toward_target,
@@ -1743,12 +1829,15 @@ impl Discovery {
             return None;
         }
         self.counters.highest_seen.insert(key.node_id(), counter);
+        self.counters_unsaved = true;
         outs.push(Output::CountersChanged);
         Some(key)
     }
 
     fn reply_as_target(&mut self, now: u64, req: Code, t: TargetPending, outs: &mut Vec<Output>) {
-        if !self.links.contains_key(&t.in_link) || !self.make_room(t.in_link) {
+        if !self.links.contains_key(&t.in_link)
+            || !self.make_room(t.in_link, Some(t.requester.node_id()), outs)
+        {
             return;
         }
         let label = loop {
@@ -1810,7 +1899,7 @@ impl Discovery {
                 .route_identity(dest)
                 .box_from(target, &proof)
                 .is_ok_and(|plain| plain.as_slice() == proof_plain(&req, &label, cost).as_slice());
-            if !ok || self.labels.contains_key(&label) || !self.make_room(from) {
+            if !ok || self.labels.contains_key(&label) || !self.make_room(from, Some(dest), outs) {
                 return;
             }
             let cost = cost.saturating_sub(start);
@@ -1849,7 +1938,7 @@ impl Discovery {
         else {
             return;
         };
-        if self.labels.contains_key(&label) || !self.make_room(from) {
+        if self.labels.contains_key(&label) || !self.make_room(from, None, outs) {
             return;
         }
         if let Some(e) = self.cache.get_mut(&req) {
@@ -1924,7 +2013,7 @@ impl Discovery {
                     self.hops_rate_limited += 1;
                     return;
                 }
-                entry.last_used = now;
+                entry.record_hop(now);
                 self.send(outs, forward_to, |link| Frame::Hop {
                     link,
                     label,
@@ -1965,7 +2054,7 @@ impl Discovery {
                         return;
                     };
                     if !bytes.is_empty() && max_hops <= crate::DEFAULT_HOPS && left < max_hops {
-                        entry.last_used = now;
+                        entry.record_hop(now);
                         outs.push(Output::DeliverDatagram {
                             source: peer,
                             bytes: bytes.to_vec(),
@@ -1981,7 +2070,7 @@ impl Discovery {
                     return;
                 };
                 if envelope.validate().is_ok() && envelope.destination == self.id {
-                    entry.last_used = now;
+                    entry.record_hop(now);
                     outs.push(Output::Deliver { envelope });
                 }
             }
@@ -2017,12 +2106,17 @@ impl Discovery {
             self.fail_discovery(now, destination, outs);
             return;
         }
-        let counter = self
+        let saved = self
             .counters
             .outgoing
             .get(&destination)
             .copied()
-            .unwrap_or(0)
+            .unwrap_or(0);
+        let counter = self
+            .counters_used
+            .get(&destination)
+            .copied()
+            .unwrap_or(saved)
             + 1;
         let req = self.rand16();
         let sealed = (|| -> Result<Vec<u8>, Error> {
@@ -2048,8 +2142,18 @@ impl Discovery {
             self.fail_discovery(now, destination, outs);
             return;
         }
-        self.counters.outgoing.insert(destination, counter);
-        outs.push(Output::CountersChanged);
+        self.counters_used.insert(destination, counter);
+        if counter > saved {
+            self.counters
+                .outgoing
+                .insert(destination, counter + COUNTER_STEP - 1);
+            self.counters_unsaved = true;
+        }
+        if self.counters_unsaved {
+            // The node saves this before it sends the request; if it cannot, it drops the
+            // request, and the next search asks again.
+            outs.push(Output::CountersChanged);
+        }
         self.attempts.entry(destination).or_default().inflight = Some(req);
         let hops_left = 6 + self.rand_below(3);
         let cost = u32::from(self.rand_below(START_COSTS));
@@ -2100,7 +2204,7 @@ impl Discovery {
             return;
         };
         if let Some(l) = self.labels.get_mut(&label) {
-            l.last_used = now;
+            l.record_hop(now);
         }
         self.send(outs, link, |code| Frame::Hop {
             link: code,
@@ -2139,7 +2243,7 @@ impl Discovery {
             return;
         };
         if let Some(entry) = self.labels.get_mut(&label) {
-            entry.last_used = now;
+            entry.record_hop(now);
         }
         self.send(outs, link, |code| Frame::Hop {
             link: code,

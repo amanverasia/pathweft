@@ -64,17 +64,17 @@ class ChatModelTest {
         paging: Boolean = false,
     ) = ChatModel.build(ChatInput(id = anna, group = false, name = "Anna", me = me, names = names, page = page, running = running,
         person = person, opened = opened, older = older, newer = newer, paging = paging, nowMs = now,
-        times = ChatTimes(zone, Locale.ENGLISH, is24Hour)), ChatXmlTexts)
+        times = ChatTimes(zone, Locale.ENGLISH, is24Hour), internet = InternetModel()), ChatXmlTexts)
 
     /** The node said that Anna has no path now. */
     private val noPath = ChatPersonReach(null, false, null)
 
     private fun inGroup(
         page: GroupChat.Page? = GroupChat.Page(emptyList(), null), members: ChatGroupReach? = null, opened: Set<String> = emptySet(),
-        alone: Boolean = false, earlier: Int = 0, older: Boolean = false, newer: Boolean = false,
+        alone: Boolean = false, earlier: Int = 0, older: Boolean = false, newer: Boolean = false, holdHint: Boolean = false,
     ) = ChatModel.build(ChatInput(id = group, group = true, name = "Lake trip", me = me, names = names, page = page, running = true,
         members = members, opened = opened, alone = alone, nowMs = now, times = times, earlier = earlier, older = older,
-        newer = newer), ChatXmlTexts)
+        newer = newer, internet = InternetModel(), holdHint = holdHint), ChatXmlTexts)
 
     private fun path(over: String, fewest: Int? = null, most: Int? = null, transport: String? = null) =
         ChatPersonReach(ChatPersonReach.Path(over, fewest, most, transport), false, null)
@@ -91,6 +91,31 @@ class ChatModelTest {
     private fun ChatScreen.trace(id: String) = all<ChatItem.Trace>().single { it.id == id }
 
     // The top of a personal chat: the same careful words as the Network screen.
+
+    @Test fun switchingInternetOffRemovesRelayReachability() {
+        val online = InternetModel(JSONObject("""{"enabled":true,"state":"on",
+            "contacts":[{"contact":"$anna","state":"active"}]}"""))
+        val input = ChatInput(anna, false, "Anna", me, names, null, true, person = noPath,
+            nowMs = now, times = times, internet = online)
+        assertEquals("Internet relay", ChatModel.build(input, ChatXmlTexts).header.text)
+        val offline = input.copy(internet = InternetModel())
+        assertEquals("No path right now", ChatModel.build(offline, ChatXmlTexts).header.text)
+    }
+
+    @Test fun relayAcceptanceWaitsForAReceipt() {
+        val model = InternetModel(JSONObject("""{"enabled":true,"state":"on",
+            "contacts":[{"contact":"$anna","state":"active"}],"messages":{"a":"waiting_for_recipient"}}"""))
+        fun chat(state: String, reach: ChatPersonReach = noPath) = ChatModel.build(ChatInput(anna, false, "Anna",
+            me, names, page(message("a", state = state)), true, person = reach, opened = setOf("a"), nowMs = now,
+            times = times, internet = model), ChatXmlTexts)
+        assertEquals("Internet relay", chat("queued").header.text)
+        assertFalse(chat("queued", path("lan", 1, 1)).header.text == "Internet relay")
+        for (state in listOf("queued", "in_flight", "unconfirmed")) {
+            assertTrue(chat(state).say("a").description.contains("waiting for recipient"))
+            assertTrue(chat(state).trace("a").steps.single().text.startsWith("Left at internet relays"))
+        }
+        assertTrue(chat("delivered").say("a").small.endsWith("delivered"))
+    }
 
     @Test fun thePathToThePersonAndWhatTalkBackSays() {
         fun header(person: ChatPersonReach?) = personal(person = person).header
@@ -178,7 +203,8 @@ class ChatModelTest {
     }
 
     @Test fun aNameThatIsMissingOrBlankIsTheStartOfTheId() {
-        val screen = ChatModel.build(ChatInput(anna, false, "  ", me, names, null, true, nowMs = now, times = times), ChatXmlTexts)
+        val screen = ChatModel.build(ChatInput(anna, false, "  ", me, names, null, true, nowMs = now, times = times,
+            internet = InternetModel()), ChatXmlTexts)
         assertEquals(SavedMessages.shortId(anna), screen.header.title)
         assertEquals("Message ${SavedMessages.shortId(anna)}", screen.hint)
         assertEquals("Message Anna", personal().hint)
@@ -420,7 +446,7 @@ class ChatModelTest {
         assertTrue(inGroup(page = shown, earlier = 2, newer = true).all<ChatItem.Earlier>().isEmpty())
         assertTrue(inGroup(page = page(), earlier = 2).all<ChatItem.Earlier>().isEmpty())
         val personal = ChatModel.build(ChatInput(id = anna, group = false, name = "Anna", me = me, names = names, page = shown,
-            running = true, nowMs = now, times = times, earlier = 2), ChatXmlTexts)
+            running = true, nowMs = now, times = times, earlier = 2, internet = InternetModel()), ChatXmlTexts)
         assertTrue(personal.all<ChatItem.Earlier>().isEmpty())
     }
 
@@ -618,6 +644,17 @@ class ChatModelTest {
             assertEquals(listOf(ChatOption.COPY, ChatOption.REPORT), screen.say("t").options)
             assertEquals(text, screen.say("t").copyText)
         }
+    }
+
+    /** E-63: how to report a message is said below the newest one, until the owner first held a message. */
+    @Test fun theHoldHintStandsBelowTheNewestMessageUntilAMessageWasHeld() {
+        val others = page(message("m"), message("t", author = ravi))
+        val hinted = inGroup(page = others, holdHint = true)
+        assertEquals(ChatItem.Note("hold", "Hold a message to copy it or to report it."), hinted.items.last())
+        fun hint(screen: ChatScreen) = screen.items.any { it.key == "hold" }
+        assertFalse("not once a message was held", hint(inGroup(page = others)))
+        assertFalse("not without a message to report", hint(inGroup(page = page(message("m")), holdHint = true)))
+        assertFalse("not on an older page", hint(inGroup(page = others, holdHint = true, newer = true)))
     }
 
     @Test fun onlyTheTextOfAMessageIsCopied() {

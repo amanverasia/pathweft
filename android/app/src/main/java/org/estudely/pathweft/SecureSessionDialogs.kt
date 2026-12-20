@@ -170,7 +170,7 @@ class SecureSessionDialogs(private val activity: Activity, private val changed: 
 
     /** The contact's verification code, found through its pinned key (the rows carry only node ids). */
     private fun lookUpCode(contact: String, show: (String) -> Unit) {
-        val keys = JSONObject(NodeController.settings()).optJSONArray("contacts") ?: JSONArray()
+        val keys = JSONObject(NodeController.contactSettings()).optJSONArray("contacts") ?: JSONArray()
         try { lookUpCode(contact, keys, show) } catch (_: RejectedExecutionException) { show("Verification code: $BUSY") }
     }
 

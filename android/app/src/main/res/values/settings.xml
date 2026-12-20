@@ -57,4 +57,5 @@
     <string name="settings_keys_off_title">Stop changing keys as you write?</string>
     <string name="settings_keys_turn_off">Turn off</string>
     <string name="settings_keys_keep_on">Keep on</string>
+    <string name="settings_internet">Internet chat</string>
 </resources>

@@ -45,6 +45,7 @@ class NetworkUiTest {
         stopEverything()
         saveSettings(emptyList())
         Terms.agree(context)
+        Guide.markSeen(context)
     }
 
     @After fun restore() {
@@ -140,7 +141,9 @@ class NetworkUiTest {
         find(By.text("Nobody added yet. Meet in person and scan each other’s card."), "the sentence")
         find(res("network_my_card"), "My card")
         find(res("network_add_person"), "Add a person").click()
-        find(By.text("Add contact"), "the dialog of today")
+        find(By.descStartsWith("Invite someone, "), "the invite action").also { assertTrue(it.isEnabled) }
+        find(By.text("In person"), "the in-person options")
+        find(By.text("Add a person"), "the page title")
         device.pressBack()
     }
 
@@ -192,6 +195,7 @@ class NetworkUiTest {
 
     /** Google Play asks for this: no message before the person has agreed to the terms. */
     @Test fun g_theTermsComeFirstAndOnlyOnce() {
+        assertTrue(context.getSharedPreferences("guide", 0).edit().clear().commit())
         val agreement = context.getSharedPreferences("terms", 0)
         assertTrue(agreement.edit().clear().commit())
         val open = {
@@ -217,8 +221,24 @@ class NetworkUiTest {
         find(title, "the question, which Back does not answer")
         find(By.res("android", "button1"), "I agree").click()
         await("agreed") { Terms.agreed(context) }
+        val welcome = By.text("Welcome to Pathweft")
+        find(welcome, "the guide")
+        find(By.text("Skip"), "Skip").click()
+        find(res("network_switch"), "Network after Skip")
+        assertTrue(Guide.seen(context))
         launch()
+        assertFalse(device.wait(Until.hasObject(welcome), 2000))
         assertFalse(device.wait(Until.hasObject(title), 2000) == true)
+    }
+
+    @Test fun anUpgradeShowsTheGuideAndBackSkipsIt() {
+        assertTrue(context.getSharedPreferences("guide", 0).edit().clear().commit())
+        context.startActivity(Intent(context, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
+        find(By.text("Welcome to Pathweft"), "the guide after an upgrade")
+        device.pressBack()
+        find(res("network_switch"), "Network after Back")
+        assertTrue(Guide.seen(context))
     }
 
     /** Not only the screen: a start without agreement (after a reboot, an update, from Android) runs nothing. */

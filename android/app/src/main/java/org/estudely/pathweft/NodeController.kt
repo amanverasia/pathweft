@@ -35,6 +35,7 @@ object NodeController {
             .put("address", request.address).also { json -> request.kind?.let { json.put("kind", it) } }) } }
         catch (_: RejectedExecutionException) { }
     }
+    private lateinit var internetNetwork: InternetNetwork
     /** E-18: the phone's Wi-Fi, for the node to find the Pathweft devices there. Requests go with the link reports. */
     private lateinit var lan: LanWatch
     /** E-79 / E-80: shared atomic 4-link reservation budget across Wi-Fi Aware and Wi-Fi Direct. */
@@ -75,6 +76,8 @@ object NodeController {
         app = context.applicationContext as Application
         directory = File(app.filesDir, "pathweft").absolutePath
         bluetooth = BleTransport(app, liveLinks)
+        app.registerActivityLifecycleCallbacks(InternetResume)
+        internetNetwork = InternetNetwork(app, linkWorker) { native("internet_network", it) }
         lan = LanWatch(app, LanRequests { request ->
             try { linkWorker.execute { native("request", request) } } catch (_: RejectedExecutionException) { }
         })
@@ -211,15 +214,10 @@ object NodeController {
         check(saved) { "App removal storage failed. Restart Pathweft and try again." }
     }
 
-    /**
-     * The owner revoked app `name` on the App access screen (D-16): save the name first, then cancel its waiting
-     * outbox entries when the node runs (it works while the network is stopped, so the node may hear of it
-     * later). Its inbox messages stay until they expire. Not for a grant edit that only removes a contact.
-     */
-    fun noteAppRevoked(name: String) {
-        outboxCancels.add(name)
-        submit("apply_removed_apps")
-    }
+    // Keep draining the old list for uninstalls and revokes saved by earlier versions.
+    // A failed app access store must not stop the network start; app requests still fail closed.
+    private fun pendingOutboxCancels() = outboxCancels.pending().toSet() +
+        runCatching { AppAccess.pendingCancels(app) }.getOrDefault(emptySet())
 
     /**
      * Deletes the inbox messages and the stored group text of every uninstalled app still pending, and cancels the
@@ -241,18 +239,20 @@ object NodeController {
                         .put("erased", texts.getInt("erased")).put("unreadable", unreadable))
                 }
             }
-            for (name in outboxCancels.pending()) {
-                val response = native("request", JSONObject().put("command", "outbox_cancel_app").put("channel", name))
-                if (response.optBoolean("ok")) outboxCancels.done(name)
+            for (name in pendingOutboxCancels()) {
+                fun cancel() = native("request", JSONObject().put("command", "outbox_cancel_app")
+                    .put("channel", name)).optBoolean("ok")
+                if (name in outboxCancels.pending() && cancel()) outboxCancels.done(name)
+                runCatching { AppAccess.cancelWaiting(app, name, ::cancel) }
             }
         }
         return JSONObject().put("ok", true).put("result", JSONObject().put("applied", applied)
             .put("pending", JSONArray(removedApps.pending()))
-            .put("outbox_pending", JSONArray(outboxCancels.pending())))
+            .put("outbox_pending", JSONArray(pendingOutboxCancels())))
     }
 
-    private fun settingsContacts(): List<String> {
-        val array = JSONObject(settings()).optJSONArray("contacts") ?: JSONArray()
+    private fun settingsContacts(saved: Boolean = false): List<String> {
+        val array = JSONObject(if (saved) settings() else contactSettings()).optJSONArray("contacts") ?: JSONArray()
         return (0 until array.length()).mapNotNull {
             array.optString(it, "").takeIf { key -> key.isNotEmpty() }
         }
@@ -447,6 +447,118 @@ object NodeController {
     fun formattedReceivedTexts(limit: Int = EventHistory.DEFAULT_DISPLAY_LIMIT): String =
         synchronized(history) { history.formatReceived(limit) }
 
+    internal fun internetAsk(command: String, payload: JSONObject = JSONObject(), done: (JSONObject) -> Unit) {
+        require(command.startsWith("internet_"))
+        val failure = JSONObject().put("ok", false).put("error", "internet:busy")
+        try {
+            worker().execute {
+                done(runCatching { native(command, payload) }.getOrDefault(failure))
+            }
+        } catch (_: RejectedExecutionException) { done(failure) }
+    }
+
+    private var lastSync = -30000L
+    @Synchronized internal fun internetSync() {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (!running || !internet.enabled || now - lastSync < 30000) return
+        lastSync = now
+        internetAsk("internet_sync") {}
+    }
+
+    @Volatile internal var internet = InternetModel()
+        private set
+    private val internetPrefs get() = app.getSharedPreferences("internet", 0)
+    // Only for pending operations left by older installations.
+    private fun retryInternet(key: String, action: String) {
+        val payload = JSONObject().put("public_key", key)
+        val result = if (action == "unblock") native("internet_contact_unblock", payload)
+            else native("internet_contact_revoke", payload.put("block", action == "block"))
+        if (result.optBoolean("ok")) internetPrefs.edit().remove("pending:$key").apply()
+    }
+
+    private fun startInternet() {
+        for ((key, value) in internetPrefs.all) if (key.startsWith("pending:"))
+            retryInternet(key.removePrefix("pending:"), value.toString())
+        internetNetwork.setEnabled(true)
+    }
+
+    private var internetLog: JSONObject? = null
+
+    private fun refreshInternet(next: JSONObject) {
+        val result = native("internet_status").optJSONObject("result") ?: return
+        if (result.optInt("relay_changes") == 1) {
+            val change = native("internet_relay_changes").optJSONObject("result")?.rows("changes")?.singleOrNull()
+            next.put("internet_change", change?.optString("contact"))
+        }
+        next.put("internet", result)
+        val model = InternetModel(result)
+        // Compare with the last count notified (kept across process starts), not
+        // with the empty model a cold start begins with.
+        if (model.enabled) {
+            val seen = internetPrefs.getInt("notified_requests", 0)
+            if (model.requests > seen) runCatching { ChatNotifications.request(app) }
+            if (model.requests != seen) internetPrefs.edit().putInt("notified_requests", model.requests).apply()
+        }
+        if (model.enabled || internet.enabled) {
+            val summary = when (model.state) {
+                "on" -> app.getString(R.string.internet_log_on)
+                "off" -> app.getString(R.string.internet_log_off)
+                else -> app.getString(R.string.internet_log_wait,
+                    app.getString(model.label?.let(INTERNET_STRINGS::getValue) ?: R.string.internet_starting))
+            }
+            if (internetLog?.optString("what") != summary) internetLog = JSONObject()
+                .put("at_ms", System.currentTimeMillis()).put("what", summary)
+        }
+        internet = model
+        saveConnected(model)
+    }
+
+    private val internetSave = InternetSave()
+
+    /** Queue a save for each internet contact that is active but not in the saved settings yet. */
+    private fun saveConnected(model: InternetModel) {
+        if (!running) return
+        val saved = settingsContacts(saved = true).toSet()
+        for (key in model.unsaved(saved)) {
+            internetSave.enqueue(key) { done ->
+                submit("save_internet_contact", JSONObject().put("public_key", key), done)
+            }
+        }
+    }
+
+    private fun saveInternetContact(key: String): JSONObject =
+        internetSave.save(key, running, { native(it) }, ::addContact, ::settings)
+
+    /** Pin [key] live when running (no restart, Bluetooth links stay up) and keep it in settings. On the worker. */
+    private fun addContact(key: String): JSONObject {
+        val settings = JSONObject(settings())
+        val contacts = settings.optJSONArray("contacts") ?: org.json.JSONArray()
+        val known = (0 until contacts.length()).any { contacts.getString(it) == key }
+        val updated = JSONObject(settings.toString()).put("contacts",
+            if (known) contacts else org.json.JSONArray(contacts.toString()).put(key))
+        val validation = native("validate", updated)
+        return if (!validation.optBoolean("ok")) validation
+        else {
+            val live = if (running) native("request", JSONObject().put("command", "add_contact").put("public_key", key))
+                else JSONObject().put("ok", true).put("result", JSONObject().put("added", !known))
+            if (live.optBoolean("ok")) {
+                updateSettings(updated)
+                if (running) {
+                    val sync = syncMailboxLabelsIfActive()
+                    val liveResult = live.optJSONObject("result")
+                    if (sync.optBoolean("ok") && sync.optJSONObject("result")?.optBoolean("skipped", false) == false) {
+                        liveResult?.put("mailbox_sync", sync.optJSONObject("result"))
+                    } else if (!sync.optBoolean("ok")) {
+                        liveResult?.put("mailbox_label_sync_error", sync.optString("error"))
+                    }
+                }
+            }
+            live
+        }
+    }
+
+    fun contactSettings(): String = if (running) internet.contactSettings(settings()) else settings()
+
     private fun refresh() {
         val next = if (running) {
             val response = native("request", JSONObject().put("command", "status"))
@@ -479,6 +591,7 @@ object NodeController {
                 .put("role", "idle").put("window", false)
                 .put("error", failure.message ?: "Direct Wi-Fi status failed")
         })
+        runCatching { refreshInternet(next) }
         snapshot = next
         collectEvents()
         refreshSessions()
@@ -501,15 +614,20 @@ object NodeController {
 
     /** Runs on the worker, which takes one request at a time: see [AppGroups.answer] for when the grant is checked. */
     internal fun submitForApp(caller: AppCaller, request: JSONObject): Future<JSONObject> = worker().submit<JSONObject> {
-        val cleared = !running || listOf(removedApps, outboxCancels).all { list ->
-            list.clearedFor(caller.packageName) { applyRemovedApps() }
-        }
+        if (running && caller.packageName in AppAccess.pendingCancels(app)) applyRemovedApps()
+        val cleared = !running || caller.packageName !in AppAccess.pendingCancels(app) &&
+            listOf(removedApps, outboxCancels).all { list ->
+                list.clearedFor(caller.packageName) { applyRemovedApps() }
+            }
         if (!cleared) return@submit JSONObject().put("ok", false)
             .put("error", "Pathweft is still clearing what this app left earlier. Try again.")
-        AppGroups.answer(request, { AppAccess.grant(app, caller) }) { contacts, groups ->
+        fun answer() = AppGroups.answer(request, { AppAccess.grant(app, caller) }) { contacts, groups ->
             native("app_request", JSONObject().put("channel", caller.packageName)
                 .put("contacts", JSONArray(contacts)).put("request", request).put("groups", groups))
         }
+        if (request.optString("command") == "queue") {
+            AppAccess.queue(app, caller.packageName, ::answer)
+        } else answer()
     }
 
     private fun chatRequest(request: JSONObject, contacts: JSONArray = JSONArray()) =
@@ -558,6 +676,14 @@ object NodeController {
                     else native("request", JSONObject(payload.toString()).put("command", command))
                 } catch (error: Exception) {
                     JSONObject().put("ok", false).put("error", error.message ?: "The request failed")
+                }
+                // Only the raw settings log asks for the unfiltered network without watching.
+                if (command == "network" && payload.length() == 0) internetLog?.let { entry ->
+                    reply.optJSONObject("result")?.let { result ->
+                        val lines = JSONArray().put(entry)
+                        result.rows("lately").forEach { lines.put(it) }
+                        result.put("lately", lines)
+                    }
                 }
                 done(reply)
             }
@@ -669,14 +795,24 @@ object NodeController {
         var merged: JSONObject? = null
         val rows = JSONArray()
         var start = 0
+        var after: String? = null
         var truncated = false
         for (page in 0 until MAX_PAGES) {
-            val response = native("request", JSONObject(extra.toString()).put("command", command).put("start", start))
+            val request = JSONObject(extra.toString()).put("command", command)
+            if (after == null) request.put("start", start) else request.put("after", after)
+            val response = native("request", request)
             if (!response.optBoolean("ok")) return response
             val result = response.getJSONObject("result")
             if (merged == null) merged = result
             val got = result.optJSONArray(field) ?: JSONArray()
             for (index in 0 until got.length()) rows.put(got.get(index))
+            // Network rows are sorted by ID. Changes before the cursor can move the numeric offset.
+            if (command == "network" && !result.isNull("next_after")) {
+                val next = result.getString("next_after")
+                if (next <= (after ?: "") || page == MAX_PAGES - 1) { truncated = true; break }
+                after = next
+                continue
+            }
             if (result.isNull("next_start")) break
             val next = result.optInt("next_start", -1)
             // A page that does not move the start on is a faulty answer: say rows are missing, never loop.
@@ -684,6 +820,7 @@ object NodeController {
             start = next
         }
         val out = requireNotNull(merged)
+        out.remove("next_after")
         out.put(field, rows).put("next_start", JSONObject.NULL).put("more_not_shown", truncated)
         return JSONObject().put("ok", true).put("result", out)
     }
@@ -778,7 +915,7 @@ object NodeController {
     /** Operations after which the cached contact-to-label map is read from the node again. */
     private val LABEL_OPERATIONS = setOf("start", "stop", "configure", "add_contact", "contact_block",
         "contact_unblock", "mailbox_redeem", "mailbox_add_label", "mailbox_remove_label", "mailbox_leave",
-        "mailbox_sync_labels", "archive_old_identity", "delete_contact")
+        "mailbox_sync_labels", "archive_old_identity", "delete_contact", "save_internet_contact")
 
     fun submit(operation: String, payload: JSONObject = JSONObject(), completion: ((JSONObject) -> Unit)? = null): Future<JSONObject> {
         if (operation == "ble_stop") wish.bluetoothStopped() // At once, as in [stopWanted].
@@ -875,7 +1012,8 @@ object NodeController {
      */
     private fun finishDeletions() {
         if (deletions.pending().isEmpty()) return
-        val keys = settingsContacts()
+        // Saved contacts only: a stale internet status may still list a contact being deleted.
+        val keys = settingsContacts(saved = true)
         val (finish, drop) = deletions.split(resolveKeys(JSONArray(keys)).mapNotNull { it.id }.toSet(), keys.toSet())
         drop.forEach { deletions.done(it) }
         finish.forEach { (id, key) -> finishDeletion(id, key) }
@@ -892,6 +1030,7 @@ object NodeController {
         if (wasRunning) {
             liveLinks.setEnabled(false)
             lan.setEnabled(false)
+            internetNetwork.setEnabled(false)
             wifiAware.setEnabled(false, null)
             wifiDirect.setEnabled(false, null)
             bluetooth.stop()
@@ -903,6 +1042,8 @@ object NodeController {
             JSONObject().put("ok", true).put("result", JSONObject().put("saved", true))
         if (result.optBoolean("ok")) {
             val saved = updateSettings(payload); running = wasRunning
+            // For example after a contact was deleted to make room (review D-78 L2).
+            internetSave.clear()
             result.put("settings_saved", saved)
             if (running) {
                 synchronized(history) { history.clear() }
@@ -913,6 +1054,7 @@ object NodeController {
             }
         }
         else if (wasRunning) { running = native("start", old).optBoolean("ok") }
+        if (running) startInternet()
         if (running && bluetoothWanted) runCatching { listenAgain() }
         return result
     }
@@ -1005,12 +1147,15 @@ object NodeController {
                         if (running) asked?.let(wish::networkStarted)
                         if (running) { synchronized(history) { history.clear() }; sessionsDirty = true }
                         // Apps uninstalled while the network was stopped (or before the process started).
-                        if (running) { applyRemovedApps(); handOverLegacyLabelMap(); runCatching { finishDeletions() } }
+                        if (running) { startInternet(); applyRemovedApps(); handOverLegacyLabelMap(); runCatching { finishDeletions() } }
+                        // A start gives refused internet contact saves another try (review D-78 L2).
+                        if (running) internetSave.clear()
                     }).also { if (running) asked?.let(::comeBack) }
                 "apply_removed_apps" -> applyRemovedApps()
                 "stop" -> {
                     liveLinks.setEnabled(false)
                     lan.setEnabled(false)
+                    internetNetwork.setEnabled(false)
                     wifiAware.setEnabled(false, null)
                     wifiDirect.setEnabled(false, null)
                     bluetooth.stop()
@@ -1101,34 +1246,10 @@ object NodeController {
                         ?: error("Configure or redeem a mailbox relay first")
                     native("request", JSONObject(payload.toString()).put("command", operation).put("relay", relay))
                 }
-                "add_contact" -> {
-                    // Pin the key live when running (no restart, Bluetooth links stay up) and keep it in settings.
-                    val key = payload.getString("public_key")
-                    val settings = JSONObject(settings())
-                    val contacts = settings.optJSONArray("contacts") ?: org.json.JSONArray()
-                    val known = (0 until contacts.length()).any { contacts.getString(it) == key }
-                    val updated = JSONObject(settings.toString()).put("contacts",
-                        if (known) contacts else org.json.JSONArray(contacts.toString()).put(key))
-                    val validation = native("validate", updated)
-                    if (!validation.optBoolean("ok")) validation
-                    else {
-                        val live = if (running) native("request", JSONObject().put("command", "add_contact").put("public_key", key))
-                            else JSONObject().put("ok", true).put("result", JSONObject().put("added", !known))
-                        if (live.optBoolean("ok")) {
-                            updateSettings(updated)
-                            if (running) {
-                                val sync = syncMailboxLabelsIfActive()
-                                val liveResult = live.optJSONObject("result")
-                                if (sync.optBoolean("ok") && !sync.getJSONObject("result").optBoolean("skipped", false)) {
-                                    liveResult?.put("mailbox_sync", sync.getJSONObject("result"))
-                                } else if (!sync.optBoolean("ok")) {
-                                    liveResult?.put("mailbox_label_sync_error", sync.optString("error"))
-                                }
-                            }
-                        }
-                        live
-                    }
-                }
+                "add_contact" -> addContact(payload.getString("public_key"))
+                // Owner, 20 Dec 2026 (D-78): a contact connected over the internet is saved once active. Checked again here,
+                // after any delete or block queued before it, so a withdrawn binding is never saved back.
+                "save_internet_contact" -> saveInternetContact(payload.getString("public_key"))
                 "contact_blocks" -> native("contact_blocks")
                 "contact_block" -> {
                     // The node removes the contact's mailbox deposit label itself (now when the relay
@@ -1208,7 +1329,8 @@ object NodeController {
                     "mailbox_drop_status", "mailbox_drop_set", "mailbox_drop_clear",
                     "mailbox_drop_automatic", "mailbox_drop_retry", "mailbox_drop_manual_only",
                     "feed_list", "feed_read", "contact_ids", "contact_blocks", "sessions",
-                    "dismiss_restart_notices", "apply_removed_apps", "groups_overview", "group_detail")) {
+                    "dismiss_restart_notices", "apply_removed_apps", "groups_overview", "group_detail",
+                    "save_internet_contact")) {
                 lastMessage = if (response.optBoolean("ok")) {
                     when (operation) {
                         "send" -> "Delivered: recipient authenticated the message."

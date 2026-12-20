@@ -1400,12 +1400,10 @@ async fn an_app_over_an_outbox_cap_is_refused_before_the_ratchet_advances() {
     let entries_before = a.outbox_entries().len();
     let refused = queue("org.example.late", "no room".into()).await;
     assert!(!refused.ok);
-    assert!(
-        refused
-            .error
-            .unwrap()
-            .contains("apps together already hold 24"),
-        "a clear error"
+    assert_eq!(
+        refused.error.as_deref(),
+        Some("outbox full; forget terminal entries first"),
+        "the app cannot distinguish shared capacity from a full outbox"
     );
     assert_same(&session_bytes(&a, b.id), &before, "A's session file");
     assert_eq!(

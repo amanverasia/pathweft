@@ -154,6 +154,7 @@ async fn nodes_on_one_network_find_each_other_and_deliver_with_no_route() {
     let view = a
         .node()
         .request(Request::Network {
+            after: None,
             contact: Some(b.id),
             watching: false,
             start: 0,
@@ -598,6 +599,7 @@ async fn path_over(peer: &Peer, contact: &Peer) -> Value {
     let view = peer
         .node()
         .request(Request::Network {
+            after: None,
             contact: Some(contact.id),
             watching: false,
             start: 0,

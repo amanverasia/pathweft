@@ -141,4 +141,8 @@
         <item quantity="other">Apps, %1$d apps ask for access</item>
     </plurals>
     <string name="network_see_map">See the map</string>
+    <string name="network_link_internet">Internet relay</string>
+    <string name="network_internet_moved">%1$s moved to other relays</string>
+    <string name="network_internet_contact">A contact</string>
+    <string name="network_internet_review">Review</string>
 </resources>

@@ -95,6 +95,9 @@ internal data class ChatInput(
     val times: ChatTimes,
     /** Group (E-72): messages that arrived above messages that were there already and were not on screen yet. */
     val earlier: Int = 0,
+    val internet: InternetModel,
+    /** E-63: the owner never held a message, so the chat says below the newest one how to copy or report one. */
+    val holdHint: Boolean = false,
 )
 
 /** Colour means state: the path colour for a message on its way, the attention colour for one that waits. */
@@ -177,6 +180,14 @@ internal data class ChatScreen(val header: ChatHeader, val items: List<ChatItem>
 
 /** Every text of the chat. The Android side reads them from `res/values/chat_screen.xml` (see ChatText.kt). */
 internal enum class ChatMsg {
+    INTERNET_INVITE,
+    INTERNET_COST,
+    INTERNET_SIZE,
+    INTERNET_NONE,
+    INTERNET_LEFT,
+    STATUS_WAITING_RECIPIENT,
+    DESC_INTERNET,
+    LINK_INTERNET,
     HEADER_DIRECT, HEADER_HOPS, HEADER_THROUGH_OTHERS, HEADER_IN_REACH, HEADER_FIXED, HEADER_WITH_LINK, HEADER_LOOKING, HEADER_NO_PATH,
     HEADER_LAST_REACHED, HEADER_OFF, HEADER_MEMBERS, HEADER_ALONE, YESTERDAY,
     DESC_IN_REACH_PATH, DESC_AWAY, DESC_AWAY_LOOKING, DESC_AWAY_REACHED, DESC_OFF, DESC_GROUP, DESC_GROUP_ALONE,
@@ -191,7 +202,7 @@ internal enum class ChatMsg {
     DETAIL_SENT, DETAIL_SENT_AT, DETAIL_MAILBOX, DETAIL_MAILBOX_AT, DETAIL_THROUGH, DETAIL_CONFIRMED,
     OVER_BLUETOOTH, OVER_WIFI, OVER_OTHER, OVER_FIXED,
     SEALED, SEALED_UNKNOWN, CONFIRMED_AFTER, GOES_OUT_BY_ITSELF, RECEIVED, HISTORY_UNAVAILABLE, SAVED_HERE_ONLY,
-    RECEIPTS, RETRACTED, YOU, EMPTY, NO_PEERS, OLDER, NEWER, HINT,
+    RECEIPTS, RETRACTED, YOU, EMPTY, NO_PEERS, OLDER, NEWER, HINT, HOLD_HINT,
     DESC_SAY, TAP_OPEN, TAP_CLOSE, TAP_OPEN_RECEIVED, TAP_CLOSE_RECEIVED,
 }
 
@@ -257,6 +268,8 @@ internal object ChatModel {
         val person = input.person ?: return ChatHeader(title, ChatHeaderLine.None, null, title)
         val path = person.path
         if (path == null) {
+            if (input.internet.reaches(input.id)) return ChatHeader(title, ChatHeaderLine.Away,
+                texts.text(ChatMsg.LINK_INTERNET), texts.text(ChatMsg.DESC_INTERNET, title))
             val reached = person.reachedMs?.let { clock.whenReached(it) }
             return when {
                 person.looking -> ChatHeader(title, ChatHeaderLine.Away, texts.text(ChatMsg.HEADER_LOOKING), texts.text(ChatMsg.DESC_AWAY_LOOKING, title))
@@ -340,6 +353,11 @@ internal object ChatModel {
         if (input.group && input.earlier > 0 && !input.newer && page.messages.isNotEmpty()) {
             items += ChatItem.Earlier("earlier", texts.plural(ChatPlural.EARLIER, input.earlier, input.earlier))
         }
+        // E-63: until the owner first holds a message, the way to report one is said where they read, once there is a
+        // message to report on the newest page.
+        if (input.holdHint && !input.newer && items.any { it is ChatItem.Say && ChatOption.REPORT in it.options }) {
+            items += ChatItem.Note("hold", texts.text(ChatMsg.HOLD_HINT))
+        }
         if (input.newer) items += ChatItem.Page("newer", texts.text(ChatMsg.NEWER), older = false, enabled = !input.paging)
         return items
     }
@@ -359,8 +377,11 @@ internal object ChatModel {
         val retracted = message.text == null
         val text = message.text ?: texts.text(ChatMsg.RETRACTED)
         val time = if (message.timeMs > 0) clock.short(message.timeMs) else ""
+        val detail = input.internet.detail(message.id, message.state, input.id, noPath(input))
         val (status, tone) = if (!mine || retracted) null to ChatTone.SOFT
             else if (input.group) groupStatus(message.deliveries, texts)
+            else if (detail == ChatMsg.INTERNET_LEFT) texts.text(ChatMsg.STATUS_WAITING_RECIPIENT) to ChatTone.LIVE
+            else if (detail != null) texts.text(ChatMsg.STATUS_WAITING) to ChatTone.ATTENTION
             else personalStatus(message.state, texts, message.gaveUp || (message.state == "expired" && message.left != null), noPath(input))
         val small = when {
             status == null -> time
@@ -441,6 +462,9 @@ internal object ChatModel {
         }
         val sealedText = sealed?.let { texts.text(ChatMsg.SEALED, clock.precise(it)) } ?: texts.text(ChatMsg.SEALED_UNKNOWN)
         if (!input.group) {
+            val detail = input.internet.detail(message.id, message.state, input.id, noPath(input))
+            if (detail != null) return ChatItem.Trace("trace:$key", message.id, true,
+                listOf(ChatStep(ChatDot.RING_WAIT, null, texts.text(detail))), sealedText, false)
             val waits = message.state == "queued" && noPath(input)
             val steps = personalSteps(message, title, sealed, waits, clock, texts)
             val after = message.left?.atMs?.let { left -> message.confirmedMs?.takeIf { message.state == "delivered" && it >= left }?.let { it - left } }

@@ -35,8 +35,21 @@ class NetworkMapModelTest {
 
     private fun screen(people: List<NetworkReply.Person>, links: List<NetworkReply.Link> = listOf(link())) =
         NetworkMapModel.build(NetworkInput(true, reply = NetworkReply(null, null, true, true, 3, people, emptyList(), links),
-            contacts = people.map { Contact(it.id, it.id) }, nowMs = 1000,
+            contacts = people.map { Contact(it.id, it.id) }, nowMs = 1000, internet = InternetModel(),
             times = NetworkTimes(ZoneId.of("UTC"), Locale.ENGLISH, true)), texts, XmlTexts)
+
+    @Test fun internetServiceHasNoParent() {
+        fun graph(state: String) = NetworkMapModel.build(NetworkInput(true, nowMs = 10,
+            times = NetworkTimes(ZoneId.of("UTC"), Locale.ENGLISH, true),
+            internet = InternetModel(JSONObject("""{"enabled":true,"state":"$state"}"""))), texts, XmlTexts).graph
+        assertTrue(graph("starting").nodes.isEmpty())
+        val service = graph("on").nodes.single()
+        assertTrue(service.dashed)
+        assertNull(service.parent)
+        assertEquals("Internet relay, best effort. 0 contacts can be reached through it. It does not show who is online.",
+            service.description)
+        assertTrue(NetworkMapModel.layout(graph("on"), 360f, 580f).points.last().y > 500f)
+    }
 
     @Test fun optionalFields() {
         assertTrue(NetworkReply.parse(JSONObject()).links.isEmpty())

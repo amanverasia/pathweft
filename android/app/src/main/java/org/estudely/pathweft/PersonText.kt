@@ -4,6 +4,7 @@ import android.content.res.Resources
 
 /** The texts of the page of one person and of the list of people, from `res/values/person.xml`. A JVM test checks that every entry has its text. */
 internal val PERSON_STRINGS: Map<PersonMsg, Int> = mapOf(
+    PersonMsg.LINK_INTERNET to R.string.person_link_internet,
     PersonMsg.STATUS_PATH_OPEN to R.string.person_status_path_open,
     PersonMsg.STATUS_PATH_DIRECT to R.string.person_status_path_direct,
     PersonMsg.STATUS_PATH_HOPS to R.string.person_status_path_hops,

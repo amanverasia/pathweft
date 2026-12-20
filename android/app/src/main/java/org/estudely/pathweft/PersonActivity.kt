@@ -134,7 +134,7 @@ class PersonActivity : Activity() {
         val running = NodeController.running
         if (!running) reply = null
         // Who the person is, whether they are blocked and their name are read again when the contacts or names change.
-        val key = NodeController.settings() + ContactNames.read(this) + running
+        val key = NodeController.contactSettings() + ContactNames.read(this) + running
         if (key != knownKey && now >= knownRetryAt) { knownKey = key; load(seq) }
         val current = known
         val payload = PersonModel.ask(person, current, front, running, reading, nodeKnowsContact)
@@ -229,6 +229,9 @@ class PersonActivity : Activity() {
             nowMs = System.currentTimeMillis(),
             times = NetworkTimes(ZoneId.systemDefault(), Locale.getDefault(), DateFormat.is24HourFormat(this)),
             failed = readError,
+            internet = NodeController.internet.contact(person)?.let {
+                getString(INTERNET_STRINGS.getValue(it)) to getString(R.string.internet_stop)
+            },
             deleteLabel = getString(R.string.group_actions_delete_contact_menu),
         )
         val screen = PersonModel.build(pictureInput?.invoke(read) ?: read, texts)
@@ -257,6 +260,12 @@ class PersonActivity : Activity() {
         val current = known ?: return
         val name = PersonModel.name(person, current)
         when (action) {
+            PersonAction.STOP_INTERNET -> confirm(getString(R.string.internet_stop_title, name),
+                getString(R.string.internet_stop_help), getString(R.string.internet_stop)) {
+                internetCall("internet_contact_revoke", JSONObject().put("public_key", current.key).put("block", false)) {
+                    NodeController.poll()
+                }
+            }
             PersonAction.WRITE -> startActivity(Intent(this, GroupChatActivity::class.java)
                 .putExtra(GroupChatActivity.EXTRA_CONTACT, person).putExtra("name", name))
             PersonAction.ANSWER_RESTART -> NodeController.sessions.row(person)?.takeIf { it.waitingForAnswer }?.let { sessionDialogs.showRequest(it) }
@@ -326,7 +335,7 @@ class PersonActivity : Activity() {
             .show()
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
             val label = Contacts.label(input.text.toString())
-            val keys = try { JSONObject(NodeController.settings()).optJSONArray("contacts") } catch (_: Exception) { null } ?: JSONArray()
+            val keys = try { JSONObject(NodeController.contactSettings()).optJSONArray("contacts") } catch (_: Exception) { null } ?: JSONArray()
             val taken = label?.let { Contacts.similar(List(keys.length(), keys::getString), names, key, it) }
             if (taken != null) {
                 input.error = getString(R.string.contact_name_taken, names[taken])

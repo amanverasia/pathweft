@@ -20,6 +20,21 @@ pub(crate) const APP_OUTBOX_PER_APP: usize = 8;
 /// D-16: all app entries together, in any state. Owner entries are not limited by the app caps,
 /// so at least `CAPACITY - APP_OUTBOX_ALL_APPS` places stay for the person and the node itself.
 pub(crate) const APP_OUTBOX_ALL_APPS: usize = 24;
+
+#[derive(Debug)]
+pub(crate) struct AppsFull;
+
+impl std::fmt::Display for AppsFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "apps together already hold {APP_OUTBOX_ALL_APPS} saved sends in the outbox, the most they \
+             may hold; try again after some are forgotten or removed"
+        )
+    }
+}
+
+impl std::error::Error for AppsFull {}
 /// D-16: an app entry that finished (delivered, expired or cancelled) is removed this long after it
 /// finished, when the wall clock is set. Owner entries are never removed automatically.
 pub(crate) const APP_FINISHED_KEEP_MS: u64 = 24 * 60 * 60 * 1000;
@@ -210,7 +225,7 @@ impl Left {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(PartialEq, Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Failure {
     NoRoute,
@@ -287,6 +302,9 @@ pub(crate) struct Entry {
     pub(crate) drop_off_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) group_scope: Option<NodeId>,
+    /// A standalone owed removal. The IDs stay inside the sealed group payload.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) removal_notice: bool,
     /// E-38 (D-48), group-scoped rows only: how many recovery rounds went out, a round being the
     /// ratcheted receipt request plus the packet again (two ratchet steps). Counted by
     /// [`Outbox::scoped_round`] only when a round is about to spend steps, never for a wait for a
@@ -333,6 +351,14 @@ pub(crate) struct SecureEntry {
 
 impl Entry {
     pub(crate) fn group_id(&self, owner: &Identity, key: PublicKey) -> Result<NodeId> {
+        Ok(self.group_events(owner, key)?.0)
+    }
+
+    pub(crate) fn group_events(
+        &self,
+        owner: &Identity,
+        key: PublicKey,
+    ) -> Result<(NodeId, Vec<String>)> {
         ensure!(
             self.kind == EntryKind::GroupLog && self.group_scope.is_none(),
             "legacy group outbox entry required"
@@ -342,7 +368,7 @@ impl Entry {
             None => owner.open_sent(key, &self.packet)?,
         };
         match payload {
-            Payload::GroupEvents { group_id, .. } => Ok(group_id),
+            Payload::GroupEvents { group_id, events } => Ok((group_id, events)),
             _ => bail!("group outbox entry contains a different payload"),
         }
     }
@@ -504,6 +530,27 @@ impl Entry {
         if self.is_own_text() && self.left.is_none() {
             self.left = left;
         }
+    }
+
+    /// Only owner texts and their session controls may use internet transport.
+    fn personal(&self) -> bool {
+        self.group_scope.is_none()
+            && (self.is_own_text() || matches!(self.kind, EntryKind::Hello | EntryKind::Reset))
+    }
+    pub(crate) fn internet_live(&self, now: u64) -> bool {
+        self.personal() && self.is_waiting() && now < self.expires_at_ms && self.mailbox.is_none()
+    }
+    pub(crate) fn internet_attempted(&self) -> bool {
+        self.last_error.is_some()
+    }
+    pub(crate) fn internet_due(&self, now: u64, route: bool) -> bool {
+        self.internet_live(now)
+            && self.state != DeliveryState::InFlight
+            && (!route
+                || matches!(
+                    self.last_error,
+                    Some(Failure::ConnectFailed | Failure::WriteFailed)
+                ))
     }
 
     /// A text the person wrote to one contact, not an app's and not a control entry.
@@ -743,9 +790,47 @@ pub(crate) struct Outbox {
     give_up_tries: u32,
     /// How long an attached deposit may wait for the relay (`DROP_OFF_FALLBACK_MS`; a test lowers it).
     drop_off_fallback_ms: u64,
+    internet: Option<tokio::sync::mpsc::Sender<Uuid>>,
 }
 
 impl Outbox {
+    pub(crate) fn subscribe_internet(&mut self) -> tokio::sync::mpsc::Receiver<Uuid> {
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        self.internet = Some(tx);
+        rx
+    }
+
+    // Hints only. The service reconciles the entire bounded table on each wake.
+    fn signal_internet(&self, next: &Document) {
+        let Some(tx) = &self.internet else { return };
+        if tx.is_closed() {
+            return;
+        }
+        for row in &next.entries {
+            if row.personal()
+                && self
+                    .document
+                    .entries
+                    .iter()
+                    .find(|e| e.packet.id == row.packet.id)
+                    .is_none_or(|e| {
+                        e.state != row.state
+                            || e.last_attempt_ms != row.last_attempt_ms
+                            || e.last_error != row.last_error
+                    })
+            {
+                let _ = tx.try_send(row.message_id());
+            }
+        }
+    }
+
+    pub(crate) fn internet_rows(&self) -> impl Iterator<Item = &Entry> {
+        self.document
+            .entries
+            .iter()
+            .filter(|e| e.personal() && !self.failed)
+    }
+
     pub fn path_for(control: &Path) -> Result<PathBuf> {
         storage::state_path(control, ".outbox.json")
     }
@@ -802,6 +887,7 @@ impl Outbox {
             recovery_step_ms: RECOVERY_STEP_MS,
             give_up_tries: DIRECT_GIVE_UP_TRIES,
             drop_off_fallback_ms: DROP_OFF_FALLBACK_MS,
+            internet: None,
         };
         let mut next = outbox.document.clone();
         let mut changed = normalised;
@@ -1083,6 +1169,9 @@ impl Outbox {
                     "invalid group log entry"
                 );
             }
+            if entry.removal_notice {
+                ensure!(entry.is_contact_group_control(), "invalid removal notice");
+            }
             if entry.group_scope.is_some() {
                 ensure!(
                     entry.kind == EntryKind::GroupLog
@@ -1225,6 +1314,7 @@ impl Outbox {
             self.failed = true;
             return Err(error.context("outbox storage failed; restart to inspect persisted state"));
         }
+        self.signal_internet(&next);
         self.document = next;
         Ok(())
     }
@@ -1238,6 +1328,7 @@ impl Outbox {
             "outbox storage failed; restart before further changes"
         );
         Self::validate(&next, self.document.owner)?;
+        self.signal_internet(&next);
         self.document = next;
         Ok(())
     }
@@ -1555,10 +1646,12 @@ impl Outbox {
             None,
             None,
             Some(group),
+            false,
         )?;
         Ok(summary)
     }
 
+    #[cfg(test)]
     pub fn enqueue_group(
         &mut self,
         owner: &Identity,
@@ -1567,6 +1660,18 @@ impl Outbox {
         now: u64,
         reserve_free: usize,
     ) -> Result<Value> {
+        self.enqueue_group_copy(owner, packet, inner, now, reserve_free, false)
+    }
+
+    pub fn enqueue_group_copy(
+        &mut self,
+        owner: &Identity,
+        packet: Envelope,
+        inner: Option<&Payload>,
+        now: u64,
+        reserve_free: usize,
+        removal_notice: bool,
+    ) -> Result<Value> {
         ensure!(
             self.group_room(packet.destination, now, reserve_free) > 0,
             "group outbox full"
@@ -1574,7 +1679,7 @@ impl Outbox {
         let inner = inner
             .map(|payload| storage::seal_inner(owner, STORE_KIND, packet.id, payload))
             .transpose()?;
-        self.enqueue_entry(
+        let (summary, _) = self.enqueue_entry_with_channel(
             packet,
             MAX_TTL_MS,
             now,
@@ -1582,7 +1687,33 @@ impl Outbox {
             inner,
             EntryKind::GroupLog,
             None,
-        )
+            None,
+            None,
+            removal_notice,
+        )?;
+        Ok(summary)
+    }
+
+    pub fn removal_notices(&self) -> Vec<Entry> {
+        self.document
+            .entries
+            .iter()
+            .filter(|entry| entry.removal_notice && entry.is_waiting())
+            .cloned()
+            .collect()
+    }
+
+    pub fn cancel_removal(&mut self, envelope: Uuid) -> Result<()> {
+        let mut next = self.document.clone();
+        if let Some(entry) = next
+            .entries
+            .iter_mut()
+            .find(|entry| entry.removal_notice && entry.packet.id == envelope && entry.is_waiting())
+        {
+            entry.state = DeliveryState::Cancelled;
+            self.commit(next)?;
+        }
+        Ok(())
     }
 
     /// Is the group copy with envelope `id` still waiting or on its way, that is, in the outbox
@@ -1633,6 +1764,7 @@ impl Outbox {
             None,
             Some(channel),
             None,
+            false,
         )
     }
 
@@ -1659,6 +1791,7 @@ impl Outbox {
             None,
             Some(channel),
             None,
+            false,
         )
     }
 
@@ -1785,11 +1918,7 @@ impl Outbox {
             "this app already has {APP_OUTBOX_PER_APP} saved sends in the outbox, the most one app may \
              hold; forget finished ones (outbox_forget) or wait until they are removed 24 hours after they finish"
         );
-        ensure!(
-            all < APP_OUTBOX_ALL_APPS,
-            "apps together already hold {APP_OUTBOX_ALL_APPS} saved sends in the outbox, the most they \
-             may hold; try again after some are forgotten or removed"
-        );
+        ensure!(all < APP_OUTBOX_ALL_APPS, AppsFull);
         Ok(())
     }
 
@@ -1845,7 +1974,7 @@ impl Outbox {
         message_id: Option<Uuid>,
     ) -> Result<Value> {
         let (summary, _) = self.enqueue_entry_with_channel(
-            packet, ttl_ms, now, mailbox, inner, kind, message_id, None, None,
+            packet, ttl_ms, now, mailbox, inner, kind, message_id, None, None, false,
         )?;
         Ok(summary)
     }
@@ -1862,6 +1991,7 @@ impl Outbox {
         message_id: Option<Uuid>,
         channel: Option<AppChannel>,
         group_scope: Option<NodeId>,
+        removal_notice: bool,
     ) -> Result<(Value, Value)> {
         let max_ttl = if kind == EntryKind::Message {
             MAX_WAIT_MS
@@ -1902,6 +2032,7 @@ impl Outbox {
             finished_at_ms: None,
             drop_off_ms: None,
             group_scope,
+            removal_notice,
             scoped_rounds: 0,
             control_resend_started_ms: None,
             left: None,
@@ -3088,6 +3219,28 @@ impl Outbox {
         let mut cancelled = 0;
         for entry in &mut next.entries {
             if entry.channel.as_ref() == Some(channel) && entry.is_waiting() {
+                entry.state = DeliveryState::Cancelled;
+                entry.note_finished(now);
+                cancelled += 1;
+            }
+        }
+        if cancelled > 0 {
+            self.commit(next)?;
+        }
+        Ok(cancelled)
+    }
+
+    /// D-16: cancel waiting entries of every app channel that `keep` does not accept. Used at
+    /// start, so a revoke whose cancel failed or never ran (a crash) still takes effect.
+    pub fn cancel_waiting_for_apps_except(
+        &mut self,
+        keep: impl Fn(&AppChannel) -> bool,
+        now: u64,
+    ) -> Result<usize> {
+        let mut next = self.document.clone();
+        let mut cancelled = 0;
+        for entry in &mut next.entries {
+            if entry.is_waiting() && entry.channel.as_ref().is_some_and(|c| !keep(c)) {
                 entry.state = DeliveryState::Cancelled;
                 entry.note_finished(now);
                 cancelled += 1;
@@ -5297,6 +5450,40 @@ mod tests {
         // The owner's own cancel and forget still reach every entry, an app's included.
         outbox.cancel(theirs).unwrap();
         outbox.forget(theirs).unwrap();
+    }
+
+    #[test]
+    fn at_start_only_apps_without_a_grant_lose_their_waiting_entries() {
+        let (_directory, owner, peer, mut outbox) = fixture();
+        let chat = channel("org.example.chat");
+        let notes = channel("org.example.notes");
+        let revoked = queue_app(&mut outbox, &owner, &peer, &chat);
+        let kept = queue_app(&mut outbox, &owner, &peer, &notes);
+        let owner_entry = packet(&owner, &peer);
+        let owner_id = owner_entry.id;
+        outbox.enqueue(owner_entry, 60_000, T0).unwrap();
+        let cancelled = outbox
+            .cancel_waiting_for_apps_except(|c| c == &notes, T0 + 5)
+            .unwrap();
+        assert_eq!(cancelled, 1);
+        assert_eq!(
+            entry_of(&outbox, revoked).unwrap().state,
+            DeliveryState::Cancelled
+        );
+        assert_eq!(
+            entry_of(&outbox, kept).unwrap().state,
+            DeliveryState::Queued
+        );
+        assert_eq!(
+            entry_of(&outbox, owner_id).unwrap().state,
+            DeliveryState::Queued
+        );
+        assert_eq!(
+            outbox
+                .cancel_waiting_for_apps_except(|c| c == &notes, T0 + 6)
+                .unwrap(),
+            0
+        );
     }
 
     #[test]

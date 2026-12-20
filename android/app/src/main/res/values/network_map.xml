@@ -38,4 +38,9 @@
         <item quantity="one">1 packet passed on</item>
         <item quantity="other">%1$d packets passed on</item>
     </plurals>
+    <string name="network_map_internet">Internet relay</string>
+    <plurals name="network_map_internet_description">
+        <item quantity="one">Internet relay, best effort. %1$d contact can be reached through it. It does not show who is online.</item>
+        <item quantity="other">Internet relay, best effort. %1$d contacts can be reached through it. It does not show who is online.</item>
+    </plurals>
 </resources>

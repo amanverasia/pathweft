@@ -28,6 +28,7 @@ class AppsUiTest {
 
     @Before fun prepare() {
         Terms.agree(context)
+        Guide.markSeen(context)
         NodeController.initialize(context)
         PathweftService.stopForGood(context)
         await("stopped") { !PathweftService.active && !NodeController.running }

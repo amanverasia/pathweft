@@ -84,9 +84,13 @@ internal data class ChatsInput(
     val times: NetworkTimes,
     /** What a group the person left says on its row (E-66); the Groups page's longer words without it. */
     val notMember: String? = null,
+    val internet: ChatsInternet? = null,
 )
 
-internal enum class ChatAction { REVIEW_INVITATIONS, OPEN_NETWORK, ADD_PERSON, NOTIFICATION_SETTINGS }
+/** The status and the review button supplied by the Chats page. */
+internal data class ChatsInternet(val model: InternetModel, val requestText: String, val review: String)
+
+internal enum class ChatAction { REVIEW_INVITATIONS, REVIEW_INTERNET_REQUESTS, OPEN_NETWORK, ADD_PERSON, NOTIFICATION_SETTINGS }
 
 /** The colour of a short state: none, the path colour, or the attention colour. Never the only sign. */
 internal enum class Ink { SOFT, LIVE, WAIT }
@@ -169,13 +173,18 @@ internal object ChatsModel {
         val snapshot = input.snapshot.takeIf { input.running }
         // An incomplete inbox may have failed to read the contacts too: then its empty list is no answer.
         val contacts = snapshot?.takeIf { !it.incomplete }?.contacts ?: input.contacts.orEmpty()
-        if (!input.running) {
-            items += ChatsItem.Note("off", texts.text(ChatsMsg.OFF), texts.text(ChatsMsg.OPEN_NETWORK), ChatAction.OPEN_NETWORK)
-            return ChatsScreen(items, 0, contacts)
-        }
         snapshot?.invitations?.takeIf { it > 0 }?.let {
             items += ChatsItem.Need("invitations", texts.plural(ChatsPlural.NEED_INVITATIONS, it, it), texts.text(ChatsMsg.REVIEW),
                 ChatAction.REVIEW_INVITATIONS)
+        }
+        // Stopped, the service has no live count: the last one would only be old news.
+        input.internet?.takeIf { input.running }?.let {
+            if (it.model.enabled && it.model.requests > 0)
+                items += ChatsItem.Need("internet-requests", it.requestText, it.review, ChatAction.REVIEW_INTERNET_REQUESTS)
+        }
+        if (!input.running) {
+            items += ChatsItem.Note("off", texts.text(ChatsMsg.OFF), texts.text(ChatsMsg.OPEN_NETWORK), ChatAction.OPEN_NETWORK)
+            return ChatsScreen(items, 0, contacts)
         }
         when {
             // A failed read keeps the last list it had, and says that it is trying again.
@@ -187,7 +196,7 @@ internal object ChatsModel {
         if (snapshot != null && snapshot.rows.isEmpty() && !snapshot.incomplete) {
             items += if (contacts.isEmpty()) ChatsItem.Note("nobody", texts.text(ChatsMsg.NOBODY), texts.text(ChatsMsg.ADD_PERSON),
                 ChatAction.ADD_PERSON, highlighted = true)
-            else ChatsItem.Note("empty", texts.text(ChatsMsg.EMPTY))
+            else ChatsItem.Note("empty", texts.text(ChatsMsg.EMPTY), texts.text(ChatsMsg.ADD_PERSON), ChatAction.ADD_PERSON)
         }
         items += ChatsItem.Actions("actions")
         if (input.notificationsOff) {

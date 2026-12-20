@@ -31,7 +31,7 @@ use tokio::{
 
 /// A discovered peer must reach an open L2CAP channel within this time, or the attempt is abandoned and scanning resumes.
 const CONNECT_TIMEOUT_NS: i64 = 20_000_000_000;
-use crate::cooldown::{COOLDOWN, Cooldowns};
+use crate::cooldown::{COOLDOWN, Cooldowns, other_link};
 
 /// CoreBluetooth's stable per-Mac identifier for a peripheral.
 fn peer_id(peripheral: &CBPeripheral) -> String {
@@ -61,6 +61,7 @@ struct State {
     started: Instant,
     next_id: u64,
     link: Option<Link>,
+    checking: bool,
     cooldowns: Cooldowns<String>,
 }
 
@@ -104,14 +105,7 @@ impl State {
     /// Close the current link (if any) and rescan after a short pause.
     fn link_down(&mut self, reason: &str) {
         let Some(link) = self.link.take() else { return };
-        if let Some(peer) = &link.peer_id
-            && self.cooldowns.link_ended(peer, link.opened, Instant::now())
-        {
-            self.event(
-                "peer_paused",
-                serde_json::json!({ "seconds": COOLDOWN.as_secs() }),
-            );
-        }
+        let ended = Instant::now();
         for stream in [
             link.input.as_deref().map(|s| s as &NSStream),
             link.output.as_deref().map(|s| s as &NSStream),
@@ -130,6 +124,44 @@ impl State {
         // Dropping `inbound` ends the bridge's link, which drops its loopback port.
         drop(link.inbound);
         self.event("link_down", serde_json::json!({ "reason": reason }));
+        if let Some(peer) = link.peer_id {
+            if let Some(opened) = link.opened {
+                // Keep socket I/O off the CoreBluetooth run loop.
+                self.checking = true;
+                let target = self.target.clone();
+                self.runtime.spawn(async move {
+                    // Always post back, even if the query panics, or `checking`
+                    // would stop discovery for good (review E-57 L3).
+                    let other = tokio::spawn(async move { other_link(&target, link_closed).await })
+                        .await
+                        .ok()
+                        .flatten();
+                    DispatchQueue::main().exec_async(move || {
+                        with_state(|s| {
+                            s.checking = false;
+                            if s.cooldowns.finished(&peer, opened, ended, other) {
+                                s.event(
+                                    "peer_paused",
+                                    serde_json::json!({"seconds": COOLDOWN.as_secs()}),
+                                );
+                            }
+                            s.rescan();
+                        });
+                    });
+                });
+                return;
+            }
+            if self.cooldowns.link_ended(&peer, None, ended) {
+                self.event(
+                    "peer_paused",
+                    serde_json::json!({"seconds": COOLDOWN.as_secs()}),
+                );
+            }
+        }
+        self.rescan();
+    }
+
+    fn rescan(&self) {
         DispatchQueue::main()
             .after(dispatch2::DispatchTime::NOW.time(1_000_000_000), || {
                 with_state(|s| {
@@ -264,6 +296,22 @@ impl State {
     }
 }
 
+fn link_closed() {
+    DispatchQueue::main().exec_async(restart_scan);
+}
+
+fn restart_scan() {
+    with_state(|s| {
+        if !s.checking
+            && s.link.is_none()
+            && unsafe { s.central.state() } == CBManagerState::PoweredOn
+        {
+            unsafe { s.central.stopScan() };
+            s.scan();
+        }
+    });
+}
+
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
@@ -303,7 +351,13 @@ define_class!(
                 .or_else(|| unsafe { peripheral.name() }.map(|n| n.to_string()));
             let id = peer_id(peripheral);
             with_state(|s| {
-                if s.link.is_some() {
+                if s.checking || s.link.is_some() {
+                    return;
+                }
+                if s.cooldowns.connected(&id) {
+                    // Keep scanning for new peers. The poller wakes us when serve ends.
+                    // Reported once per scan, so the events say why it is not dialled.
+                    s.event("peer_skipped", serde_json::json!({ "linked": true }));
                     return;
                 }
                 if let Some(left) = s.cooldowns.remaining(&id, Instant::now()) {
@@ -317,16 +371,7 @@ define_class!(
                         .unwrap_or(i64::MAX)
                         .saturating_add(100_000_000);
                     DispatchQueue::main()
-                        .after(dispatch2::DispatchTime::NOW.time(wait), || {
-                            with_state(|s| {
-                                if s.link.is_none()
-                                    && unsafe { s.central.state() } == CBManagerState::PoweredOn
-                                {
-                                    unsafe { s.central.stopScan() };
-                                    s.scan();
-                                }
-                            });
-                        })
+                        .after(dispatch2::DispatchTime::NOW.time(wait), restart_scan)
                         .ok();
                     return;
                 }
@@ -564,6 +609,7 @@ pub fn connect(target: bridge::LinkTarget, events: bridge::Events) -> Result<()>
             started: Instant::now(),
             next_id: 0,
             link: None,
+            checking: false,
             cooldowns: Cooldowns::default(),
         })
     });

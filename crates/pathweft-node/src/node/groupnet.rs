@@ -356,6 +356,7 @@ impl Taken {
 
 #[derive(Deserialize)]
 struct OwedRow {
+    removal: bool,
     id: String,
     wire: String,
 }
@@ -1003,6 +1004,11 @@ impl Network {
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static REMOVAL_QUEUED: (Arc<Notify>, Arc<Notify>);
+}
+
 impl State {
     pub(super) fn group_exchange_contact(&self, group: NodeId, peer: NodeId) -> Result<PublicKey> {
         let key = self.group_contact(peer)?;
@@ -1102,13 +1108,35 @@ impl State {
                     continue;
                 }
                 let mut sent = Vec::new();
-                for chunk in rows.chunks(pathweft_core::MAX_GROUP_EVENTS) {
+                // A stale removal must be cancellable without losing other owed events.
+                let chunks = rows
+                    .chunk_by(|a, b| !a.removal && !b.removal)
+                    .flat_map(|run| run.chunks(pathweft_core::MAX_GROUP_EVENTS));
+                for chunk in chunks {
+                    let first = &chunk[0];
                     let payload = Payload::GroupEvents {
                         group_id: group,
                         events: chunk.iter().map(|row| row.wire.clone()).collect(),
                     };
-                    if self.queue_group(peer, payload).await.is_err() {
+                    let Ok(envelope) = self.queue_group_copy(peer, payload, first.removal).await
+                    else {
                         break;
+                    };
+                    #[cfg(test)]
+                    if first.removal
+                        && let Ok((arrived, release)) = REMOVAL_QUEUED.try_with(Clone::clone)
+                    {
+                        arrived.notify_one();
+                        release.notified().await;
+                    }
+                    // The log may have changed while the packet was being prepared.
+                    if first.removal {
+                        let mut id = [0; 32];
+                        if hex::decode_to_slice(&first.id, &mut id).is_err()
+                            || !self.groups.removal_holds(group, peer, id)
+                        {
+                            self.cancel_removal_notice(envelope);
+                        }
                     }
                     sent.extend(chunk.iter().map(|row| row.id.clone()));
                 }
@@ -1137,9 +1165,52 @@ impl State {
         }
     }
 
+    /// Check the event in the sealed copy against the latest saved membership.
+    pub(super) fn removal_holds(&self, entry: &outbox::Entry) -> Result<bool> {
+        let peer = entry.packet.destination;
+        let key = self.contact(&peer).context("missing removal contact")?;
+        let (group, events) = entry.group_events(&self.identity, key)?;
+        let [wire] = events.as_slice() else {
+            bail!("expected one removal")
+        };
+        let event = pathweft_core::group::Event::decode(&URL_SAFE_NO_PAD.decode(wire)?)?;
+        Ok(self.groups.removal_holds(group, peer, event.id()))
+    }
+
+    pub(super) fn sweep_removal_notices(&self) {
+        let notices = self.outbox.lock().unwrap().removal_notices();
+        for entry in notices {
+            if matches!(self.removal_holds(&entry), Ok(false)) {
+                self.cancel_removal_notice(entry.packet.id);
+            }
+        }
+    }
+
+    fn cancel_removal_notice(&self, envelope: Uuid) {
+        if self
+            .outbox
+            .lock()
+            .unwrap()
+            .cancel_removal(envelope)
+            .is_err()
+        {
+            self.emit("group_outbox_error", json!({}));
+        }
+    }
+
     /// Queue one sealed group copy for `peer` and return its envelope ID.
     pub(super) async fn queue_group(&self, peer: NodeId, payload: Payload) -> Result<Uuid> {
+        self.queue_group_copy(peer, payload, false).await
+    }
+
+    async fn queue_group_copy(
+        &self,
+        peer: NodeId,
+        payload: Payload,
+        removal_notice: bool,
+    ) -> Result<Uuid> {
         if self.contact(&peer).is_none() {
+            ensure!(!removal_notice, "removal contact no longer pinned");
             // Not a pinned contact: only the group-only path can carry it.
             return self.queue_scoped_group(peer, payload).await;
         }
@@ -1174,12 +1245,13 @@ impl State {
                 self.groups.allows_replacement(group, peer, &contacts),
                 "replacement key is not approved for this group"
             );
-            outbox.enqueue_group(
+            outbox.enqueue_group_copy(
                 &self.identity,
                 prepared.packet,
                 prepared.inner.as_ref(),
                 outbox::now_ms()?,
                 GROUP_RESERVE_SLOTS,
+                removal_notice,
             )?
         };
         drop(prepared.guard);

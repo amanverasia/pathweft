@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.os.Build
 import java.security.MessageDigest
+import org.json.JSONObject
 
 internal fun sha256Hex(bytes: ByteArray): String =
     MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
@@ -68,6 +69,13 @@ internal object AppAccess {
         registry.setAsideForOldIdentity(store(context), folder)
 
     fun revoke(context: Context, caller: AppCaller) = registry.revoke(store(context), caller)
+
+    fun pendingCancels(context: Context) = registry.pendingCancels(store(context))
+
+    fun cancelWaiting(context: Context, name: String, cancel: () -> Boolean) =
+        registry.cancelWaiting(store(context), name, cancel)
+
+    fun queue(context: Context, name: String, save: () -> JSONObject) = registry.queue(store(context), name, save)
 
     /** A deleted contact leaves every app's grant (E-66). */
     fun removeContact(context: Context, contact: String): Int = registry.removeContact(store(context), contact)

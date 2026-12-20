@@ -1129,7 +1129,7 @@ impl State {
         };
         reader().await?;
         let blocked = self.blocks.lock().unwrap().list();
-        let (last, incoming) = self
+        let (last, incoming, newest_ms) = self
             .groups
             .chat_activity(Arc::clone(&self.identity), group, blocked.clone())
             .await?;
@@ -1148,7 +1148,16 @@ impl State {
             }
             row
         });
-        Ok(json!({"last": last, "incoming":incoming.iter().map(hex::encode).collect::<Vec<_>>()}))
+        let mut activity = json!({
+            "last": last,
+            "incoming": incoming.iter().map(hex::encode).collect::<Vec<_>>(),
+        });
+        // Only the person's own chat needs it, for the order of Chats (E-77). Other apps can
+        // guess it from the rows' times, but like E-72's arrival marks it is not handed out.
+        if own_chat {
+            activity["newest_ms"] = json!(newest_ms);
+        }
+        Ok(activity)
     }
 
     /// `own_chat`: the caller is the person's own chat on the host (D-56), see `app_deliveries`.

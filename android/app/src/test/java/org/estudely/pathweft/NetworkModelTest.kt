@@ -63,7 +63,8 @@ class NetworkModelTest {
 
     private fun input(reply: NetworkReply?, running: Boolean = true, contacts: List<Contact>? = this.contacts, bluetooth: BluetoothInput = BluetoothInput(listening = true),
                       needs: Needs = Needs(), starting: Boolean = false, wifi: Boolean = false, unread: Int = 0, asking: Int = 0, relayOn: Boolean = true) =
-        NetworkInput(running, starting, reply, contacts, relayOn, bluetooth, wifi, needs, unread, asking, now, times)
+        NetworkInput(running, starting, reply, contacts, relayOn, bluetooth, wifi, needs, unread, asking, now, times,
+            internet = InternetModel())
 
     private fun screen(input: NetworkInput) = NetworkModel.build(input, XmlTexts)
     private inline fun <reified T : Item> NetworkScreen.all() = items.filterIsInstance<T>()
@@ -73,6 +74,31 @@ class NetworkModelTest {
     private fun NetworkScreen.names() = all<Item.Person>().map { it.name }
 
     // The line below the name.
+
+    @Test fun internetConnectionReflectsEachSnapshot() {
+        val base = input(reply())
+        fun connection(state: String) = screen(base.copy(
+            internet = InternetModel(JSONObject("""{"enabled":true,"state":"$state"}"""))
+        )).all<Item.Connection>().single { it.kind == Item.Connection.Kind.INTERNET }
+        assertEquals(Item.Connection.State.LIVE, connection("on").state)
+        assertEquals(Item.Connection.State.BAD, connection("no_relay").state)
+        assertEquals(Item.Connection.State.IDLE, connection("starting").state)
+        assertFalse(screen(base).items.any { it.key == "internet" })
+    }
+
+    @Test fun internetIsNeverNearby() {
+        val base = input(reply(person(anna), person(ravi, "lan")))
+        assertFalse(screen(base).items.any { it.key == "internet" })
+        val internet = InternetModel(JSONObject("""{"state":"on","enabled":true,"requests":2,"relay_changes":1,
+            "contacts":[{"contact":"$anna","state":"active"},{"contact":"$ravi","state":"active"}]}"""))
+        val shown = screen(base.copy(internet = internet, changedContact = anna, requestText = "2 internet requests are waiting"))
+        assertEquals(Line.Away, shown.person(anna).line)
+        assertTrue(shown.person(anna).description.contains("Internet relay"))
+        assertFalse(shown.person(ravi).description.contains("Internet relay"))
+        assertTrue(shown.items.any { it.key == "internet" })
+        assertEquals(listOf("2 internet requests are waiting", "Anna moved to other relays"),
+            shown.all<Item.Need>().map { it.text })
+    }
 
     @Test fun statusOffAndStarting() {
         assertEquals("Off. Messages wait on this phone.", screen(input(null, running = false)).status)

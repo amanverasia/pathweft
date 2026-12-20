@@ -20,8 +20,13 @@ OUTPUT = ROOT / "android/app/src/main/assets/licenses.txt"
 TARGETS = list(ABIS.values())
 # A crate's licence expression, and the licence Pathweft uses it under.
 ACCEPTED = {"CC0-1.0 OR MIT-0 OR Apache-2.0": "MIT-0",
+            "BSD-3-Clause": "BSD-3-Clause",
+            "Apache-2.0 AND ISC": "Apache-2.0 AND ISC",
+            "ISC": "ISC",
+            "CDLA-Permissive-2.0": "CDLA-Permissive-2.0",
             **dict.fromkeys(["MIT", "Unlicense OR MIT", "MIT OR Apache-2.0", "Apache-2.0 OR MIT", "MIT/Apache-2.0",
-                             "Apache-2.0/MIT", "0BSD OR MIT OR Apache-2.0", "MIT OR Zlib OR Apache-2.0"], "MIT")}
+                             "Apache-2.0/MIT", "0BSD OR MIT OR Apache-2.0", "MIT OR Zlib OR Apache-2.0",
+                             "Apache-2.0 OR ISC OR MIT", "BSD-2-Clause OR Apache-2.0 OR MIT"], "MIT")}
 # Whose code is in the Rust source tree, as its copyright page says, and the licence of that code.
 RUST_TREE = {"The Rust Project Developers (see https://thanks.rust-lang.org)": "MIT", "2014 Alex Crichton": "MIT",
              "2019 The Crossbeam Project Developers": "MIT", "1991-2024 Unicode, Inc": "Unicode-3.0",
@@ -137,7 +142,17 @@ def components():
         licence = ACCEPTED.get(package["license"])
         if licence is None:
             raise SystemExit(f"{package['name']}: check the licence {package['license']!r} before shipping it")
-        yield f"{package['name']} {package['version']}", licence, licence_file(package).read_text()
+        if package["name"] == "ring":
+            crate_root = Path(package["manifest_path"]).parent
+            notice = "\n\n".join((crate_root / rel).read_text().strip() for rel in (
+                "LICENSE",
+                "LICENSE-other-bits",
+                "LICENSE-BoringSSL",
+                "src/polyfill/once_cell/LICENSE-MIT",
+            ))
+            yield f"{package['name']} {package['version']}", licence, notice
+        else:
+            yield f"{package['name']} {package['version']}", licence, licence_file(package).read_text()
         if package["name"] == "libsodium-sys-stable":
             with tarfile.open(Path(package["manifest_path"]).parent / "LATEST.tar.gz") as archive:
                 text = archive.extractfile("libsodium-stable/LICENSE").read().decode()

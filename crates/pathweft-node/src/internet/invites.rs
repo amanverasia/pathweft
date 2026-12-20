@@ -1,0 +1,743 @@
+//! Offline invitation transitions. Supply Unix seconds at every boundary.
+//! Subscribe using snapshot() before sharing or publishing returned work.
+use super::{
+    core_adapter::VerifiedControl,
+    transport_store::{Key, Sensitive, State, TransportStore},
+};
+use anyhow::{Result, anyhow, bail, ensure};
+use pathweft_core::{
+    PublicKey,
+    internet::{
+        keys::{Purpose, Secret},
+        records::{Body, InternetInvite, TransportDescriptor as Descriptor},
+    },
+    verification_code,
+};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+#[derive(Serialize)]
+pub struct Preview {
+    pub identity: PublicKey,
+    pub verification_code: String,
+    pub relays: Vec<String>,
+    pub expires: u64,
+}
+impl Preview {
+    pub(super) fn new(
+        owner: PublicKey,
+        identity: PublicKey,
+        relays: Vec<String>,
+        expires: u64,
+    ) -> Result<Self> {
+        Ok(Self {
+            identity,
+            verification_code: verification_code(&owner, &identity)?,
+            relays,
+            expires,
+        })
+    }
+}
+#[derive(Serialize)]
+pub struct Request {
+    pub id: Key,
+    pub preview: Preview,
+}
+pub struct InviteSummary {
+    pub id: Key,
+    pub expires: u64,
+    pub requests: usize,
+}
+pub struct Created {
+    pub id: Key,
+    pub text: Zeroizing<String>,
+    pub expires: u64,
+    pub inbox: Key,
+}
+pub struct ControlWork {
+    pub relays: Vec<String>,
+    pub recipient: Key,
+    pub signer: Secret,
+    pub body: Body,
+}
+pub trait ControlSink {
+    fn submit(&mut self, work: ControlWork) -> Result<()>;
+}
+impl ControlSink for Vec<ControlWork> {
+    fn submit(&mut self, work: ControlWork) -> Result<()> {
+        self.push(work);
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Pending {
+    expires: u64,
+    pub pin: PublicKey,
+    id: Key,
+    author: Key,
+    intro: Vec<u8>,
+}
+#[derive(Serialize, Deserialize)]
+pub(super) struct Invitation {
+    pub id: Key,
+    pub generation: u64,
+    pub inbox: Key,
+    pub expires: u64,
+    pub signed: Sensitive,
+    pub requests: Vec<Pending>,
+    /// Declined introductions (hash) and identities, kept until the invite
+    /// expires so the importer's durable retries cannot resurrect them.
+    #[serde(default)]
+    declined: Vec<[u8; 32]>,
+    #[serde(default)]
+    declined_pins: Vec<PublicKey>,
+}
+#[derive(Serialize, Deserialize)]
+pub(super) struct Exchange {
+    pub pin: PublicKey,
+    pub expires: u64,
+    pub phase: Phase,
+}
+#[derive(Serialize, Deserialize)]
+pub(super) enum Phase {
+    Import { invite: Sensitive, intro: Vec<u8> },
+    Accepted { approval: Vec<u8> },
+    Reply { approval: Vec<u8> },
+}
+impl State {
+    pub fn busy(&self, pin: PublicKey) -> bool {
+        self.exchanges
+            .iter()
+            .any(|e| e.pin == pin && !matches!(e.phase, Phase::Accepted { .. }))
+    }
+    pub fn expire(&mut self, now: u64) -> bool {
+        let mut dirty = false;
+        self.invites.retain(|i| {
+            dirty |= i.expires <= now;
+            i.expires > now
+        });
+        for invite in &mut self.invites {
+            invite.requests.retain(|r| {
+                dirty |= r.expires <= now;
+                r.expires > now
+            });
+        }
+        self.exchanges.retain(|e| {
+            if e.expires > now {
+                return true;
+            }
+            dirty = true;
+            if !matches!(e.phase, Phase::Accepted { .. })
+                && let Some(c) = self.contacts.get_mut(&e.pin)
+            {
+                c.incomplete = true;
+                // An unanswered import never authorized anyone. After a reply the
+                // peer may already be active, so a late confirmation must still land.
+                if matches!(e.phase, Phase::Import { .. }) {
+                    c.authorized = false;
+                    c.ours = None;
+                    c.overlap.clear();
+                    c.confirm_update();
+                }
+            }
+            false
+        });
+        for c in self.contacts.values_mut() {
+            c.overlap.retain(|(_, end, _)| {
+                dirty |= *end <= now;
+                *end > now
+            })
+        }
+        dirty
+    }
+    pub fn work(&self, d: &Descriptor, generation: u64, body: Body) -> Result<ControlWork> {
+        Ok(ControlWork {
+            relays: d.relays.clone(),
+            recipient: d.receiving_key,
+            signer: self
+                .derive(Purpose::Pairwise(d.identity.node_id()), generation)?
+                .0,
+            body,
+        })
+    }
+    fn introduction(
+        &self,
+        i: &InternetInvite,
+        generation: u64,
+        intro: Vec<u8>,
+    ) -> Result<ControlWork> {
+        Ok(ControlWork {
+            relays: i.relays.clone(),
+            recipient: i.dedicated_inbox_key,
+            signer: self
+                .derive(Purpose::Pairwise(i.identity.node_id()), generation)?
+                .0,
+            body: Body::Introduction(intro),
+        })
+    }
+    fn request(
+        &mut self,
+        s: &TransportStore,
+        inbox: Key,
+        author: Key,
+        b: Vec<u8>,
+        now: u64,
+    ) -> Result<()> {
+        let idx = self
+            .invites
+            .iter()
+            .position(|i| i.inbox == inbox)
+            .ok_or(anyhow!("closed invite"))?;
+        let i = &self.invites[idx];
+        if i.requests
+            .iter()
+            .any(|r| r.intro == b && r.author == author)
+            || i.declined.contains(&intro_hash(&b))
+        {
+            return Ok(());
+        }
+        ensure!(
+            i.requests.len() < 4
+                && self.invites.iter().map(|i| i.requests.len()).sum::<usize>() < 16,
+            "request limit"
+        );
+        let intro = Body::Introduction(b);
+        let d = intro.verify_intro(&i.signed.0, author, now)?;
+        if i.declined_pins.contains(&d.identity) {
+            return Ok(());
+        }
+        self.allowed(d.identity)?;
+        ensure!(
+            d.mode == 1 && !i.requests.iter().any(|r| r.pin == d.identity),
+            "duplicate or mode"
+        );
+        if let Some(c) = self.contacts.get(&d.identity) {
+            c.check(&d)?;
+        }
+        let Body::Introduction(intro) = intro else {
+            unreachable!()
+        };
+        self.invites[idx].requests.push(Pending {
+            expires: d.expires,
+            pin: d.identity,
+            id: *(s.random)(),
+            author,
+            intro,
+        });
+        Ok(())
+    }
+}
+/// Minimum seconds between unsolicited echoes to one contact. The control id
+/// of an unchanged echo repeats, so the publisher may delay it up to the
+/// hour-long control lifetime; recovery is slower but amplification bounded.
+const ECHO_INTERVAL: u64 = 600;
+/// Clock skew allowed between a peer's echo and our update start: the
+/// spec's gift-wrap skew allowance S.
+const CONFIRM_SKEW: u64 = 900;
+fn intro_hash(b: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(b).into()
+}
+fn import(text: &str, now: u64) -> Result<(InternetInvite, Sensitive)> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    ensure!(text.len() <= 4096, "invite too long");
+    let i = InternetInvite::import(text, now)?;
+    Ok((
+        i,
+        Sensitive(Zeroizing::new(
+            URL_SAFE_NO_PAD.decode(text.rsplit('/').next().unwrap())?,
+        )),
+    ))
+}
+impl TransportStore {
+    pub async fn invite_create(&self, relays: Vec<String>, ttl: u64, now: u64) -> Result<Created> {
+        self.invite_create_with_secret(relays, ttl, true, now).await
+    }
+    pub async fn invite_create_with_secret(
+        &self,
+        relays: Vec<String>,
+        ttl: u64,
+        secret: bool,
+        now: u64,
+    ) -> Result<Created> {
+        self.transaction(now, true, move |s, st| {
+            ensure!((1..=86400).contains(&ttl), "invite lifetime");
+            let id = *(s.random)();
+            ensure!(!st.invites.iter().any(|i| i.id == id), "invite collision");
+            let generation = st.next(format!("invite:{}", hex::encode(id)))?;
+            let inbox = st.derive(Purpose::Invite(id), generation)?.1;
+            let expires = now.saturating_add(ttl);
+            let i = InternetInvite {
+                identity: st.owner,
+                invite_id: id,
+                dedicated_inbox_key: inbox,
+                relays,
+                capabilities: 1,
+                created: now,
+                expires,
+                secret: secret.then(s.random),
+            };
+            st.invites.push(Invitation {
+                id,
+                generation,
+                inbox,
+                expires,
+                signed: Sensitive(i.sign(&s.id, now)?),
+                requests: vec![],
+                declined: vec![],
+                declined_pins: vec![],
+            });
+            Ok(Created {
+                id,
+                text: i.export(&s.id, now)?,
+                expires,
+                inbox,
+            })
+        })
+        .await
+    }
+    pub async fn invite_inspect(&self, text: &str, now: u64) -> Result<Preview> {
+        let (i, _) = import(text, now)?;
+        self.transaction(now, false, move |_, st| {
+            ensure!(i.identity != st.owner, "own invite");
+            st.allowed(i.identity)?;
+            ensure!(
+                !st.exchanges.iter().any(|e| e.pin == i.identity)
+                    && !st.contacts.get(&i.identity).is_some_and(|c| c.authorized),
+                "existing exchange"
+            );
+            Preview::new(st.owner, i.identity, i.relays, i.expires)
+        })
+        .await
+    }
+    /// Explicit acceptance of the previewed identity and its relay set.
+    pub async fn invite_accept(
+        &self,
+        text: &str,
+        pin: PublicKey,
+        relays: Vec<String>,
+        now: u64,
+    ) -> Result<ControlWork> {
+        let (i, invite) = import(text, now)?;
+        self.transaction(now, true, move |s, st| {
+            ensure!(
+                i.identity == pin
+                    && !st.exchanges.iter().any(|e| e.pin == pin)
+                    && !st.contacts.get(&pin).is_some_and(|c| c.authorized),
+                "pin conflict or existing exchange"
+            );
+            let d = st.issue(s, pin, relays, true, now)?;
+            let Body::Introduction(intro) =
+                Body::introduction(&invite.0, &d.sign(&s.id, now)?, now)?
+            else {
+                unreachable!()
+            };
+            st.exchanges.push(Exchange {
+                pin,
+                expires: i.expires,
+                phase: Phase::Import {
+                    invite,
+                    intro: intro.clone(),
+                },
+            });
+            st.introduction(&i, d.generation, intro)
+        })
+        .await
+    }
+    pub async fn invite_revoke(&self, id: Key, now: u64) -> Result<()> {
+        self.transaction(now, true, move |_, st| {
+            st.invites.retain(|i| i.id != id);
+            Ok(())
+        })
+        .await
+    }
+    pub async fn invites(&self, now: u64) -> Result<Vec<InviteSummary>> {
+        self.transaction(now, false, |_, st| {
+            Ok(st
+                .invites
+                .iter()
+                .map(|i| InviteSummary {
+                    id: i.id,
+                    expires: i.expires,
+                    requests: i.requests.len(),
+                })
+                .collect())
+        })
+        .await
+    }
+    pub async fn request_approve(&self, id: Key, now: u64) -> Result<ControlWork> {
+        let relays = self
+            .transaction(now, false, move |_, st| {
+                let i = st
+                    .invites
+                    .iter()
+                    .find(|i| i.requests.iter().any(|r| r.id == id))
+                    .ok_or(anyhow!("unknown request"))?;
+                Ok(InternetInvite::decode(&i.signed.0, now)?.relays)
+            })
+            .await?;
+        self.request_decide(id, Some(relays), now)
+            .await?
+            .ok_or(anyhow!("unknown request"))
+    }
+    pub async fn requests(&self, now: u64) -> Result<Vec<Request>> {
+        self.transaction(now, false, move |_, st| {
+            let mut out = vec![];
+            for i in &st.invites {
+                for r in &i.requests {
+                    let d = Body::Introduction(r.intro.clone()).verify_intro(
+                        &i.signed.0,
+                        r.author,
+                        now,
+                    )?;
+                    out.push(Request {
+                        id: r.id,
+                        preview: Preview::new(st.owner, r.pin, d.relays, i.expires.min(d.expires))?,
+                    })
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+    /// None declines silently. Some approves the request's relays and supplies ours.
+    pub async fn request_decide(
+        &self,
+        id: Key,
+        approve: Option<Vec<String>>,
+        now: u64,
+    ) -> Result<Option<ControlWork>> {
+        self.transaction(now, true, move |s, st| {
+            let idx = st
+                .invites
+                .iter()
+                .position(|i| i.requests.iter().any(|r| r.id == id))
+                .ok_or(anyhow!("unknown request"))?;
+            let i = &mut st.invites[idx];
+            let r = i
+                .requests
+                .remove(i.requests.iter().position(|r| r.id == id).unwrap());
+            let Some(relays) = approve else {
+                // Decline reveals nothing and stays declined until expiry.
+                if i.declined.len() >= 16 {
+                    i.declined.remove(0);
+                    i.declined_pins.remove(0);
+                }
+                i.declined.push(intro_hash(&r.intro));
+                i.declined_pins.push(r.pin);
+                return Ok(None);
+            };
+            // The importer only accepts the relays it was invited with.
+            ensure!(
+                relays == InternetInvite::decode(&i.signed.0, now)?.relays,
+                "approval relays must match the invite"
+            );
+            let i = st.invites.remove(idx);
+            let intro = Body::Introduction(r.intro);
+            let d = intro.verify_intro(&i.signed.0, r.author, now)?;
+            ensure!(
+                !st.exchanges.iter().any(|e| e.pin == r.pin)
+                    && !st.contacts.get(&r.pin).is_some_and(|c| c.authorized),
+                "existing exchange"
+            );
+            let ours = st.issue(s, r.pin, relays, true, now)?;
+            let Body::Approval(approval) = intro.approval(&ours.sign(&s.id, now)?, now)? else {
+                unreachable!()
+            };
+            let Body::Introduction(b) = intro else {
+                unreachable!()
+            };
+            // Verified transcript header: version, invite ID, hash and descriptor length.
+            st.contacts
+                .get_mut(&r.pin)
+                .unwrap()
+                .accept(&d, b[67..b.len() - 32].to_vec())?;
+            st.exchanges.push(Exchange {
+                pin: r.pin,
+                expires: i.expires,
+                phase: Phase::Reply {
+                    approval: approval.clone(),
+                },
+            });
+            Ok(Some(st.work(
+                &d,
+                ours.generation,
+                Body::Approval(approval),
+            )?))
+        })
+        .await
+    }
+    pub async fn retries(&self, now: u64) -> Result<Vec<ControlWork>> {
+        Ok(self
+            .retries_by_contact(now)
+            .await?
+            .into_iter()
+            .map(|(_, w)| w)
+            .collect())
+    }
+    /// As [`Self::retries`], each descriptor update with the contact it is for,
+    /// so a dropped one can be made due again on its own.
+    pub async fn retries_by_contact(
+        &self,
+        now: u64,
+    ) -> Result<Vec<(Option<PublicKey>, ControlWork)>> {
+        self.transaction(now, false, move |store, st| {
+            let mut out = vec![];
+            // One damaged exchange must not stop the others' retries.
+            for e in &st.exchanges {
+                let Some(c) = st.contacts.get(&e.pin) else {
+                    continue;
+                };
+                let work = match &e.phase {
+                    Phase::Reply { approval } => c.current(now).and_then(|(ours, d)| {
+                        st.work(&d, ours.generation, Body::Approval(approval.clone()))
+                    }),
+                    Phase::Import { invite, intro } => (|| {
+                        let d = c.ours.as_ref().ok_or(anyhow!("no descriptor"))?.live(now)?;
+                        st.introduction(
+                            &InternetInvite::decode(&invite.0, now)?,
+                            d.generation,
+                            intro.clone(),
+                        )
+                    })(),
+                    _ => continue,
+                };
+                if let Ok(w) = work {
+                    out.push((None, w));
+                }
+            }
+            // Outstanding descriptor updates until the peer confirms. After an
+            // unconfirmed rotation also sign with the new key: if only our
+            // echo was lost, the peer already holds it and drops the old one.
+            let mut submitted = vec![];
+            for (pin, c) in &st.contacts {
+                let (due, delay) = c.update_retry.unwrap_or((c.updating_since, 0));
+                // A due time further ahead than its delay was set by a clock
+                // that has since been put back: retry now.
+                if !c.updating || (now < due && due <= now.saturating_add(delay)) {
+                    continue;
+                }
+                let Ok((ours, peer)) = c.current(now) else {
+                    continue;
+                };
+                let bytes = &c.ours.as_ref().unwrap().bytes;
+                let mut generations = vec![c.seal_generation(&ours)];
+                if generations[0] != ours.generation {
+                    generations.push(ours.generation);
+                }
+                let before = out.len();
+                for g in generations {
+                    if let Ok(w) = st.work(&peer, g, Body::Update(bytes.clone())) {
+                        out.push((Some(*pin), w));
+                    }
+                }
+                if out.len() > before {
+                    let next = delay.saturating_mul(2).clamp(60, 6 * 3600);
+                    submitted.push((*pin, (now.saturating_add(next), next)));
+                }
+            }
+            if !submitted.is_empty() {
+                for (pin, retry) in submitted {
+                    st.contacts.get_mut(&pin).unwrap().update_retry = Some(retry);
+                }
+                // Failing to save only means an earlier retry; it must not
+                // stop the exchange retries above.
+                let _ = store.save(st);
+            }
+            Ok(out)
+        })
+        .await
+    }
+    /// Make outstanding descriptor updates due at once: all of them, or `only`
+    /// these contacts. The control loop calls this when it starts and for
+    /// submissions it dropped, so the back-off counts only queued ones.
+    pub async fn retry_updates_now(&self, now: u64, only: Option<Vec<PublicKey>>) -> Result<()> {
+        self.transaction(now, false, move |store, st| {
+            let mut changed = false;
+            for (pin, c) in st.contacts.iter_mut() {
+                if only.as_ref().is_none_or(|o| o.contains(pin)) {
+                    changed |= c.update_retry.take().is_some();
+                }
+            }
+            if changed {
+                store.save(st)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+    pub async fn receive(
+        &self,
+        event: VerifiedControl,
+        approve_relays: bool,
+        now: u64,
+    ) -> Result<Option<ControlWork>> {
+        self.transaction(now, true, move |s, st| {
+            let VerifiedControl {
+                recipient,
+                author,
+                body,
+                created_at,
+            } = event;
+            if let Body::Introduction(b) = body {
+                st.request(s, recipient, author, b, now)?;
+                return Ok(None);
+            }
+            let pin = st.find_pair(recipient, now)?;
+            let c = st.contacts.get_mut(&pin).unwrap();
+            let ours = c.ours.as_ref().unwrap().live(now)?;
+            let changed = match body {
+                Body::Approval(b) => {
+                    let e = st
+                        .exchanges
+                        .iter_mut()
+                        .find(|e| e.pin == pin)
+                        .ok_or(anyhow!("no pending exchange"))?;
+                    ensure!(recipient == ours.receiving_key, "wrong receiving key");
+                    match &e.phase {
+                        Phase::Accepted { approval } => {
+                            let (_, peer) = c.current(now)?;
+                            ensure!(
+                                *approval == b && peer.receiving_key == author,
+                                "changed approval"
+                            );
+                        }
+                        Phase::Import { invite, intro } => {
+                            let body = Body::Approval(b);
+                            let d = body.verify_approval(
+                                &invite.0,
+                                &Body::Introduction(intro.clone()),
+                                st.owner.node_id(),
+                                author,
+                                now,
+                            )?;
+                            let i = InternetInvite::decode(&invite.0, now)?;
+                            ensure!(
+                                d.identity == pin && (approve_relays || d.relays == i.relays),
+                                "relay consent"
+                            );
+                            let Body::Approval(approval) = body else {
+                                unreachable!()
+                            };
+                            c.accept(&d, approval[67..].to_vec())?;
+                            // Keep only the authenticated reply for duplicate confirmation.
+                            e.phase = Phase::Accepted { approval };
+                        }
+                        Phase::Reply { .. } => bail!("unexpected approval"),
+                    }
+                    true
+                }
+                Body::Update(b) => {
+                    let (_, old) = c.current(now)?;
+                    ensure!(old.receiving_key == author, "wrong update signer");
+                    let body = Body::Update(b);
+                    let d = body.update(pin, st.owner.node_id(), now)?;
+                    let Body::Update(b) = body else {
+                        unreachable!()
+                    };
+                    if !approve_relays && d.relays != old.relays {
+                        // A relay change needs the owner's consent: hold it for
+                        // relay_update_decide instead of failing the session.
+                        c.check(&d)?;
+                        // Refused before: not asked again, unless our copy of the
+                        // peer is about to expire. Then the owner must decide
+                        // again while the contact can still be kept.
+                        if c.declined == Some((d.generation, d.sequence))
+                            && !super::descriptors::renewal_due(old.expires, now)
+                        {
+                            return Ok(None);
+                        }
+                        c.proposed = Some(super::descriptors::Signed {
+                            created: d.created,
+                            bytes: b,
+                        });
+                        return Ok(None);
+                    }
+                    let changed = c.accept(&d, b)?;
+                    // The first update after our approval confirms the pairing.
+                    let pairing = st
+                        .exchanges
+                        .iter()
+                        .any(|e| e.pin == pin && matches!(e.phase, Phase::Reply { .. }));
+                    st.exchanges
+                        .retain(|e| e.pin != pin || !matches!(e.phase, Phase::Reply { .. }));
+                    if changed {
+                        // A held relay change no longer advances past this one.
+                        c.proposed = None;
+                        true
+                    } else if c.updating {
+                        // The peer answers a changed update with its own current
+                        // descriptor; that unchanged echo confirms ours was stored,
+                        // unless it predates our update (a replay or a stale echo).
+                        if created_at.saturating_add(CONFIRM_SKEW) >= c.updating_since {
+                            c.confirm_update();
+                        }
+                        false
+                    } else if !pairing && now >= c.echoed_at.saturating_add(ECHO_INTERVAL) {
+                        // A repeat of an update we already hold means our echo
+                        // was lost: answer again, at most once per interval.
+                        c.echoed_at = now;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => bail!("wrong control"),
+            };
+            if !changed {
+                return Ok(None);
+            }
+            let (_, d) = c.current(now)?;
+            let body = Body::Update(c.ours.as_ref().unwrap().bytes.clone());
+            let generation = c.seal_generation(&ours);
+            Ok(Some(st.work(&d, generation, body)?))
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+#[tokio::test]
+async fn approve_uses_invite_relays_and_unblock_allows_import() -> Result<()> {
+    use pathweft_core::{Identity, internet::keys};
+    let root = std::env::temp_dir().join(format!("pw-invites-{}", uuid::Uuid::new_v4()));
+    let a = TransportStore::new(&root, Identity::generate()?.into());
+    let b = TransportStore::new(&root, Identity::generate()?.into());
+    a.enroll().await?;
+    b.enroll().await?;
+    let now = 1_797_600_000;
+    let relays = vec!["wss://a.example.org/".to_string()];
+    let i = a.invite_create(relays.clone(), 3600, now).await?;
+    let pin = a.id.public_key();
+    b.revoke_contact(pin, true).await?;
+    assert!(b.invite_inspect(&i.text, now).await.is_err());
+    b.unblock(pin).await?;
+    let w = b
+        .invite_accept(&i.text, pin, vec!["wss://b.example.org/".into()], now)
+        .await?;
+    assert_eq!(b.snapshot(now).await?.importing, vec![pin]);
+    a.receive(
+        VerifiedControl {
+            author: keys::public_key(&w.signer)?,
+            recipient: w.recipient,
+            body: w.body,
+            created_at: now,
+        },
+        false,
+        now,
+    )
+    .await?;
+    let summaries = a.invites(now).await?;
+    assert_eq!(summaries[0].id, i.id);
+    assert_eq!(summaries[0].requests, 1);
+    let request = a.requests(now).await?.remove(0);
+    a.request_approve(request.id, now).await?;
+    assert_eq!(a.snapshot(now).await?.bindings[0].local.relays, relays);
+    assert!(a.invites(now).await?.is_empty());
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}

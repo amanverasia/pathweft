@@ -3,6 +3,7 @@ use super::*;
 
 async fn view(peer: &Peer, watching: bool) -> Value {
     let request = Request::Network {
+        after: None,
         contact: None,
         watching,
         start: 0,
@@ -47,6 +48,7 @@ pub(super) async fn link(a: &Peer, b: &Peer) {
 /// The row of one person, as their chat or their page asks for it.
 async fn person(peer: &Peer, contact: &Peer, watching: bool) -> Value {
     let request = Request::Network {
+        after: None,
         contact: Some(contact.id),
         watching,
         start: 0,
@@ -425,6 +427,7 @@ async fn many_people_come_in_pages() {
     let mut start = 0;
     loop {
         let request = Request::Network {
+            after: None,
             contact: None,
             watching: false,
             start,
@@ -439,6 +442,42 @@ async fn many_people_come_in_pages() {
         }
     }
     assert_eq!((seen.len(), start), (120, 100));
+    a.stop().await;
+}
+
+#[tokio::test]
+async fn network_pages_resume_after_a_removed_person_even_when_the_list_moves() {
+    let mut people: Vec<_> = (0..110).map(|_| Peer::new("x")).collect();
+    people.sort_by_key(|p| p.id);
+    let mut a = Peer::new("A");
+    a.start_with(&people.iter().collect::<Vec<_>>(), &[], true)
+        .await;
+    let state = &a.node().state;
+    for i in [0, 105] {
+        state.contact_block(people[i].id).await.unwrap();
+    }
+    let first = view(&a, false).await;
+    assert_eq!(first["next_after"], json!(people[100].id));
+    // Remove the cursor itself and another earlier row. Add one on each side.
+    for i in [1, 100] {
+        state.contact_block(people[i].id).await.unwrap();
+    }
+    for i in [0, 105] {
+        state.contact_unblock(people[i].id).unwrap();
+    }
+    let request =
+        serde_json::from_value(json!({"command":"network", "after":first["next_after"]})).unwrap();
+    let second = a.node().request(request).await.result.unwrap();
+    let seen: Vec<_> = [&first, &second]
+        .into_iter()
+        .flat_map(|page| page["people"].as_array().unwrap())
+        .map(|row| row["id"].clone())
+        .collect();
+    assert_eq!(
+        seen,
+        people[1..].iter().map(|p| json!(p.id)).collect::<Vec<_>>()
+    );
+    assert!(second.get("next_after").is_none());
     a.stop().await;
 }
 
