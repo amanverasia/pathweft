@@ -15,10 +15,12 @@ internal fun inviteToken(text: String): String? {
 
 internal enum class InviteStep { CONSENT, WAIT, CREATE, RETRY }
 
-internal fun inviteStep(state: String, timedOut: Boolean = false) = when (state) {
+/** [networkSettling]: Pathweft has just started, and Android has not yet reported a working network to it. */
+internal fun inviteStep(state: String, timedOut: Boolean = false, networkSettling: Boolean = false) = when (state) {
     "off" -> InviteStep.CONSENT
     "on" -> InviteStep.CREATE
     "checking", "starting" -> if (timedOut) InviteStep.RETRY else InviteStep.WAIT
+    "waiting_network" -> if (networkSettling && !timedOut) InviteStep.WAIT else InviteStep.RETRY
     else -> InviteStep.RETRY
 }
 

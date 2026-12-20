@@ -96,7 +96,7 @@ internal class GuideActivity : Activity() {
             Page.INTERNET -> internetActions(column)
             Page.CHAT -> {
                 column.action(R.string.guide_add) {
-                    startActivity(Intent(this, AddPersonActivity::class.java))
+                    startActivity(Intent(this, AddPersonActivity::class.java).putExtra(AddPersonActivity.START, true))
                     complete()
                 }
                 column.action(R.string.guide_later, ButtonStyle.QUIET, ::complete)

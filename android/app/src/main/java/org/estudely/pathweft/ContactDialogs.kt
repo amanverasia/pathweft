@@ -22,7 +22,12 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** Share your contact card as a QR code, and add a contact from someone else's card. */
-class ContactDialogs(private val activity: Activity, private val scan: () -> Unit = {}) {
+class ContactDialogs(
+    private val activity: Activity,
+    private val scan: () -> Unit = {},
+    /** Called before a pasted or scanned internet invite is looked at, so Pathweft can start for it. */
+    private val onInvite: () -> Unit = {},
+) {
     private fun request(operation: String, payload: JSONObject, action: (JSONObject) -> Unit) {
         NodeController.submit(operation, payload) { response ->
             activity.ifOpen {
@@ -122,7 +127,10 @@ class ContactDialogs(private val activity: Activity, private val scan: () -> Uni
             return
         }
         val invite = inviteToken(card)
-        if (invite != null) inspect(invite)
+        if (invite != null) {
+            onInvite()
+            inspect(invite)
+        }
         else request("contact_parse", JSONObject().put("peer", card)) { confirm(it) }
     }
 

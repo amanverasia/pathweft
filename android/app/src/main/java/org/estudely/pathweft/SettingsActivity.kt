@@ -52,7 +52,12 @@ class SettingsActivity : Activity() {
     private var generation = 0
     private val start = StartFlow(this) { render() }
     private val savedDialogs by lazy { SavedMessageDialogs(this) }
-    private val contactDialogs by lazy { ContactDialogs(this) { cards.scan(ScannerActivity.KIND_PERSON) } }
+    private val contactDialogs by lazy {
+        ContactDialogs(this, { cards.scan(ScannerActivity.KIND_PERSON) }, onInvite = {
+            // A pasted internet invite needs Pathweft running, as on Add a person.
+            if (!NodeController.running && !PathweftService.active && !start.starting()) start.startNetwork(bluetooth = true)
+        })
+    }
     private val feedDialogs by lazy { FeedDialogs(this) { cards.scan(ScannerActivity.KIND_FEED) } }
     private val mailboxDialogs by lazy { MailboxDialogs(this) { cards.scan(ScannerActivity.KIND_MAILBOX_INVITE) } }
     private val secureSessionDialogs by lazy { SecureSessionDialogs(this) }

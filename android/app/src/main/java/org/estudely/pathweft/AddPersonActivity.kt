@@ -13,7 +13,7 @@ import android.widget.Toast
 /** One place to exchange cards in person or connect over the internet. */
 internal class AddPersonActivity : Activity() {
     private val cards = CardScan(this)
-    private val dialogs = ContactDialogs(this) { scan() }
+    private val dialogs = ContactDialogs(this, { scan() }, onInvite = { startIfStopped() })
     private val look by lazy { Look(this) }
     private lateinit var column: LinearLayout
     private val rows = mutableMapOf<AddTarget, LinearLayout>()
@@ -25,6 +25,18 @@ internal class AddPersonActivity : Activity() {
     private var inviteDeadline: Long? = null
     /** Set while the invite page is opening, so a second tap cannot create a second invite. */
     private var launching = false
+    /**
+     * Starts Pathweft from here when adding someone needs it: on a first launch nothing has started it yet. Only the
+     * guide, Invite someone and a pasted invite start it, never opening the screen, so a network the owner stopped
+     * stays off until they ask for something that needs it.
+     */
+    private val start = StartFlow(this) { if (active) refresh() }
+    /** When this screen asked Pathweft to start; a dialog closed without an answer stops counting after a minute. */
+    private var startAskedAt = 0L
+    /** The current invite may still start Pathweft; a resume after Android's questions only waits. */
+    private var mayStart = false
+    /** Android's permission questions pause this screen; the invite continues once they are answered. */
+    private var resumeInvite = false
     private val tick = Runnable { refresh() }
 
     override fun onCreate(state: Bundle?) {
@@ -38,6 +50,8 @@ internal class AddPersonActivity : Activity() {
             addView(column)
         })
         render(NodeController.internet)
+        // The guide's Add your first person: the person wants to connect now.
+        if (state == null && intent.getBooleanExtra(START, false)) startIfStopped()
     }
 
     override fun onResume() {
@@ -45,6 +59,35 @@ internal class AddPersonActivity : Activity() {
         active = true
         launching = false
         refresh()
+        // Android may ask several questions in a row, resuming this screen briefly between them: keep the invite
+        // pending until it reaches a final step or the person leaves.
+        if (resumeInvite) awaitInvite(tapped = false)
+    }
+
+    override fun onStop() {
+        // Leaving for another app is not one of Android's questions: the invite does not continue later by itself.
+        resumeInvite = false
+        super.onStop()
+    }
+
+    private fun startPending() =
+        start.notice == null && startAskedAt != 0L && SystemClock.elapsedRealtime() - startAskedAt < 60_000
+
+    private fun pathweftStarting() = !NodeController.running && (PathweftService.active || start.starting() || startPending())
+
+    /** Asks Pathweft to start unless it runs or is starting. True when it is on its way. */
+    private fun startIfStopped(): Boolean {
+        if (NodeController.running || !Terms.agreed(this)) return false
+        if (pathweftStarting()) return true
+        startAskedAt = SystemClock.elapsedRealtime()
+        start.startNetwork(bluetooth = true)
+        return true
+    }
+
+    private fun label(current: InternetModel) = when {
+        current.state != "stopped" -> internetLabel(current)
+        pathweftStarting() -> getString(R.string.internet_starting)
+        else -> getString(R.string.internet_stopped)
     }
 
     override fun onPause() {
@@ -86,7 +129,7 @@ internal class AddPersonActivity : Activity() {
     private fun render(current: InternetModel) {
         // The invite list can change even when its count stays the same.
         model = current
-        val screen = AddPersonModel.build(current, ::internetLabel, ::getString) { id, count ->
+        val screen = AddPersonModel.build(current, ::label, ::getString) { id, count ->
             resources.getQuantityString(id, count, count)
         }
         if (shown == screen) return
@@ -154,6 +197,7 @@ internal class AddPersonActivity : Activity() {
     private fun open(target: AddTarget) {
         action++
         inviteDeadline = null
+        resumeInvite = false
         when (target) {
             AddTarget.SCAN -> scan()
             AddTarget.PASTE -> dialogs.showAdd()
@@ -165,14 +209,25 @@ internal class AddPersonActivity : Activity() {
         }
     }
 
-    private fun awaitInvite() {
+    private fun awaitInvite(tapped: Boolean = true) {
         if (!active || launching) return
+        mayStart = tapped
         inviteDeadline = SystemClock.elapsedRealtime() + 30_000
         refresh()
     }
 
     private fun continueInvite(deadline: Long) {
-        when (inviteStep(model.state, SystemClock.elapsedRealtime() >= deadline)) {
+        val stopped = model.state == "stopped"
+        // Internet chat is on but Pathweft is not: start it once per tap, then wait for it like for internet chat.
+        if (stopped && mayStart && !pathweftStarting() && !NodeController.running) {
+            mayStart = false
+            if (startIfStopped()) resumeInvite = true
+        }
+        val state = if (stopped && (NodeController.running || pathweftStarting())) "starting" else model.state
+        // Right after this screen started Pathweft, Android reports the network a few seconds later.
+        // Counted from the start of the service, not from the questions before it.
+        val settling = startAskedAt != 0L && SystemClock.elapsedRealtime() - maxOf(startAskedAt, start.startedAt) < 15_000
+        when (inviteStep(state, SystemClock.elapsedRealtime() >= deadline, settling)) {
             InviteStep.WAIT -> return
             InviteStep.CREATE -> {
                 launching = true
@@ -183,11 +238,12 @@ internal class AddPersonActivity : Activity() {
                 explainInternet { if (action == request) awaitInvite() }
             }
             InviteStep.RETRY -> {
-                val reason = if (model.state == "stopped") getString(R.string.internet_start) else internetLabel(model)
+                val reason = if (stopped) start.notice ?: getString(R.string.internet_start) else internetLabel(model)
                 Toast.makeText(this, getString(R.string.add_person_retry, reason), Toast.LENGTH_LONG).show()
             }
         }
         inviteDeadline = null
+        resumeInvite = false
     }
 
     private fun scan() = cards.scan(ScannerActivity.KIND_PERSON)
@@ -203,6 +259,12 @@ internal class AddPersonActivity : Activity() {
     }
 
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
+        if (start.onPermissionResult(code, permissions, results)) return
         if (!cards.onPermissionResult(code, results)) super.onRequestPermissionsResult(code, permissions, results)
+    }
+
+    companion object {
+        /** Extra: start Pathweft when the screen opens (the first-run guide). */
+        const val START = "start"
     }
 }

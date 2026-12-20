@@ -37,7 +37,9 @@ internal class StartFlow(private val activity: Activity, private val changed: ()
     /** Android has the permission now, for instance after a visit to its settings: the refusal is out of date. */
     fun clearRefusal() { localNetworkRefused = false }
 
-    private var startedAt = 0L
+    /** When this screen last started the service; 0 before. */
+    var startedAt = 0L
+        private set
 
     /** The owner started it and the node is not up yet. A few seconds count from the start of the service. */
     fun starting(): Boolean = !NodeController.running && (PathweftService.active || android.os.SystemClock.elapsedRealtime() - startedAt < 3_000)
@@ -115,7 +117,7 @@ internal class StartFlow(private val activity: Activity, private val changed: ()
                     .setMessage("Pathweft sends and relays messages by connecting directly to other devices on the same Wi-Fi.\n\n" +
                         "Android calls this \"Nearby devices\" and mentions finding their relative position. " +
                         "Pathweft only uses it to connect to devices on your local network. It does not use your location.")
-                    .setNegativeButton("Not now") { _, _ -> refused() }
+                    .setNegativeButton("Not now") { _, _ -> refused() }.setOnCancelListener { refused() }
                     .setPositiveButton("Continue") { _, _ ->
                         preferences().edit().putBoolean("localNetworkAsked", true).apply()
                         activity.requestPermissions(arrayOf(LOCAL_NETWORK), LOCAL_NETWORK_ASKED)
@@ -172,7 +174,7 @@ internal class StartFlow(private val activity: Activity, private val changed: ()
     private fun showLocalNetworkSettings() {
         AlertDialog.Builder(activity).setTitle("Local connections are turned off")
             .setMessage("To start the network, open Settings → Permissions → Nearby devices and choose Allow.")
-            .setNegativeButton("Not now") { _, _ -> refused() }
+            .setNegativeButton("Not now") { _, _ -> refused() }.setOnCancelListener { refused() }
             .setPositiveButton("Open settings") { _, _ -> openAppSettings() }.show()
     }
 

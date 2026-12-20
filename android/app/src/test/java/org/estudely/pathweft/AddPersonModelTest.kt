@@ -74,6 +74,10 @@ class AddPersonModelTest {
             assertEquals(InviteStep.RETRY, inviteStep(state, timedOut = true))
         }
         assertEquals(InviteStep.CREATE, inviteStep("on"))
+        // Just after Pathweft starts, Android has not reported the network yet: wait, but not past the deadline.
+        assertEquals(InviteStep.WAIT, inviteStep("waiting_network", networkSettling = true))
+        assertEquals(InviteStep.RETRY, inviteStep("waiting_network", timedOut = true, networkSettling = true))
+        assertEquals(InviteStep.RETRY, inviteStep("waiting_network"))
         for (state in listOf("waiting_network", "no_relay", "stopped", "needs_enrollment", "unknown"))
             assertEquals(InviteStep.RETRY, inviteStep(state))
     }

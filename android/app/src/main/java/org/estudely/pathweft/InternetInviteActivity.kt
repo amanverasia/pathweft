@@ -235,7 +235,11 @@ internal fun Activity.showApproval(row: JSONObject, model: InternetModel, invite
     fun update(current: InternetModel) {
         connect.isEnabled = current.state == "on"
         status.visibility = if (connect.isEnabled) View.GONE else View.VISIBLE
-        val label = if (current.state == "stopped") getString(R.string.internet_start) else internetLabel(current)
+        val label = when {
+            current.state != "stopped" -> internetLabel(current)
+            !NodeController.running && PathweftService.active -> getString(R.string.internet_starting)
+            else -> getString(R.string.internet_start)
+        }
         if (status.text != label) status.text = label
     }
     update(model)
