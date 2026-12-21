@@ -41,6 +41,8 @@ internal object GroupsUse {
         val name: String?,
         val channel: String?,
         val members: List<String>,
+        val former: String? = null,
+        val reason: String? = null,
     )
 
     data class Overview(
@@ -90,7 +92,15 @@ internal object GroupsUse {
         val capacity: Capacity?,
         /** Every invitation this device sent for the group that waits; a group can have several (E-74). */
         val pendingInvites: List<PendingInvite> = emptyList(),
+        val addedBack: Boolean = false,
     )
+
+    fun aboutLine(detail: Detail): Int? = when {
+        !detail.ownerIsMember && detail.channel == AppAccessProtocol.CHAT_CHANNEL -> R.string.group_actions_not_member
+        !detail.ownerIsMember -> R.string.group_detail_not_member
+        detail.addedBack -> R.string.group_detail_added_back
+        else -> null
+    }
 
     private fun clean(value: String?): String? =
         value?.let { FeedText.clean(it, NAME_CAP) }?.takeIf { it.isNotEmpty() }
@@ -147,6 +157,8 @@ internal object GroupsUse {
                 outbound = row.optBoolean("outbound"),
                 phase = row.optString("phase", ""),
                 expiresMs = row.optLong("expires_ms"),
+                former = preview?.let { text(it, "former") },
+                reason = preview?.let { text(it, "reason") },
                 name = preview?.let { clean(text(it, "name")) },
                 channel = preview?.let { clean(text(it, "channel")) },
                 members = List(members?.length() ?: 0) { members!!.getString(it) },
@@ -238,6 +250,7 @@ internal object GroupsUse {
             membersWithoutRoute = show.optInt("members_without_route"),
             capacity = parseCapacity(show.optJSONObject("capacity")),
             pendingInvites = pending,
+            addedBack = show.optBoolean("owner_added_back"),
         )
     }
 
@@ -362,7 +375,17 @@ internal object GroupsUse {
 
     // ----- invitations ---------------------------------------------------------------------------------------
 
+    fun returnNote(invitation: Invitation): String? =
+        if (canAccept(invitation) && invitation.former in setOf("removed", "left"))
+            "You were in this group before. Accepting adds you again and keeps your earlier messages here."
+        else null
+
     fun phaseText(invitation: Invitation): String {
+        if (invitation.reason == "group_store_full")
+            return "This phone's copy of the group is full, so it cannot take this invitation."
+        if (invitation.reason == "already_member") return "You are already a member of this group."
+        if (invitation.reason == "retained_history_conflicts")
+            return "This phone's copy of the group disagrees with the inviter's. To join again, forget the group here and ask for a new invitation."
         val text = when (invitation.phase) {
             "collecting" -> "Collecting the proof from the inviter"
             "ready" -> "Ready: waiting for your decision"
@@ -411,6 +434,7 @@ internal object GroupsUse {
     fun describeInvitation(invitation: Invitation, pinnedNames: Map<String, String>, nowMs: Long): String {
         val lines = mutableListOf(invitation.name ?: "Group ${SavedMessages.shortId(invitation.group)}")
         lines += phaseText(invitation)
+        returnNote(invitation)?.let { lines += it }
         if (!invitation.outbound) lines += "From ${inviterLabel(invitation, pinnedNames)}"
         lines += expiryText(invitation.expiresMs, nowMs)
         if (canDecide(invitation)) lines += "Tap to review"
@@ -430,6 +454,10 @@ internal object GroupsUse {
      * (this device joins, signed by the inviter) and the members as of the proof.
      */
     fun reviewMessage(invitation: Invitation, pinnedNames: Map<String, String>): String = buildString {
+        when (invitation.former) {
+            "removed" -> append("You were removed from this group.\n")
+            "left" -> append("You left this group.\n")
+        }
         append("Group: ${invitation.name ?: "not available yet"}\n")
         invitation.channel?.let { append("App channel: $it\n") }
         append("Group ID: ${SavedMessages.shortId(invitation.group)}\n")

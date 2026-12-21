@@ -183,42 +183,140 @@ pub(super) fn publish(
     Ok(Some(add))
 }
 
+/// A separately verified proof may omit events this phone already knows.
+/// Never let a preview write them, or trust a retained unchecked signature.
+pub(super) fn retained_preview(
+    group: NodeId,
+    log: &Group,
+    inviter: PublicKey,
+    recipient: PublicKey,
+    add: EventId,
+    message: &[u8],
+    proof: &[String],
+) -> Result<Value> {
+    let mut events = log
+        .held
+        .iter()
+        .filter(|(id, _)| **id != add)
+        .map(|(id, h)| (*id, h.event.clone()))
+        .collect::<BTreeMap<_, _>>();
+    for wire in proof {
+        let event = Event::decode(&hex::decode(wire)?)?;
+        events.insert(event.id(), event);
+    }
+    if events.len() + log.waiting.len() >= MAX_STORED {
+        return Ok(json!({"reason":"group_store_full"}));
+    }
+    let events = events.into_values().collect::<Vec<_>>();
+    let (resolved, _) =
+        preview_invitation_add(*group.as_bytes(), &events, message, add, inviter, recipient)?;
+    let owner = recipient.node_id();
+    if log.resolution.members.contains_key(&owner)
+        && resolved
+            .members
+            .get(&owner)
+            .is_some_and(|member| member.event != add || log.held.contains_key(&add))
+    {
+        return Ok(json!({"reason":"already_member"}));
+    }
+    check_resolution(&resolved, inviter, recipient, add)?;
+    let former = if log.resolution.members.contains_key(&owner) {
+        // A missed removal is still only a proposal until confirmation.
+        None
+    } else if log.last_exit_removed().contains(&owner) {
+        Some("removed")
+    } else if log.resolution.membership_effects.iter().any(|(_, effect)| {
+        matches!(effect,
+        pathweft_core::group::Report::MemberRemoved { member, .. } if *member == owner)
+    }) {
+        Some("left")
+    } else {
+        None
+    };
+    Ok(json!({"former":former}))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Join {
+    Joined,
+    AlreadyMember,
+    Stale,
+    Full,
+}
+
+/// The caller owns a private working copy and saves it only on success.
 pub(super) fn join(
     group: NodeId,
+    log: &mut Group,
     proof: Vec<String>,
     add: EventId,
     signed_add: Event,
-    owner: NodeId,
-) -> Result<Group> {
-    let mut log = Group::default();
+    owner: PublicKey,
+) -> Result<Join> {
+    ensure!(
+        signed_add.id() == add
+            && signed_add.group_id() == *group.as_bytes()
+            && matches!(signed_add.body(), EventBody::Add {identity, replaces: None, ..} if *identity == owner),
+        "wrong consented add"
+    );
+    let active = |log: &Group| {
+        log.resolution
+            .members
+            .get(&owner.node_id())
+            .filter(|member| member.identity == owner)
+            .map(|member| member.event)
+    };
+    let before = active(log);
+    if log
+        .held
+        .get(&add)
+        .is_some_and(|held| held.signature_checked)
+    {
+        return Ok(match before {
+            Some(id) if id == add => Join::Joined,
+            Some(_) => Join::AlreadyMember,
+            None => Join::Stale,
+        });
+    }
+    let mut arrival = log.next_arrival()?;
     let events = proof
         .into_iter()
         .map(|wire| Ok(Event::decode(&hex::decode(wire)?)?))
         .collect::<Result<Vec<_>>>()?;
-    for (index, event) in events
-        .into_iter()
-        .chain(std::iter::once(signed_add))
-        .enumerate()
-    {
-        // The node verified this complete proof before saving consent in its private stage.
+    for event in events.into_iter().chain(std::iter::once(signed_add)) {
+        // Both the proof and confirmation were verified. Keep original arrivals,
+        // including when repairing an unchecked copy with the same message ID.
+        if let Some(held) = log.held.get_mut(&event.id()) {
+            if !held.signature_checked {
+                held.event = event;
+                held.signature_checked = true;
+            }
+            continue;
+        }
+        if log.held.len() + log.waiting.len() >= MAX_STORED {
+            return Ok(Join::Full);
+        }
         log.held.insert(
             event.id(),
             Held {
                 event,
-                arrival: index as u64 + 1,
+                arrival,
                 signature_checked: true,
             },
         );
+        arrival = arrival
+            .checked_add(1)
+            .context("group arrival counter exhausted")?;
     }
+    log.dirty = true;
     log.recompute(*group.as_bytes());
-    ensure!(
-        log.resolution
-            .members
-            .get(&owner)
-            .is_some_and(|member| member.event == add),
-        "consented add no longer resolves"
-    );
-    Ok(log)
+    Ok(match active(log) {
+        Some(id) if id == add => Join::Joined,
+        // A different return already reached disk. Never claim membership
+        // based solely on an uncommitted candidate.
+        Some(id) if Some(id) == before => Join::AlreadyMember,
+        _ => Join::Stale,
+    })
 }
 
 pub(super) enum Revocation {
@@ -319,6 +417,173 @@ mod tests {
     }
 
     #[test]
+    fn reinvite_merges_in_arrival_order_and_a_later_removal_defeats_the_held_add() {
+        for leave in [true, false] {
+            let admin = Identity::generate().unwrap();
+            let owner = Identity::generate().unwrap();
+            let create = Event::sign(
+                &admin,
+                [0; 32],
+                &[],
+                EventBody::Create {
+                    name: "History".into(),
+                    channel: "test.group".parse().unwrap(),
+                    creator_identity: admin.public_key(),
+                    nonce: [3; 16],
+                },
+            )
+            .unwrap();
+            let g = hex::encode(create.id()).parse().unwrap();
+            let add = |parent: &Event| {
+                Event::sign(
+                    &admin,
+                    create.id(),
+                    &[parent.id()],
+                    EventBody::Add {
+                        identity: owner.public_key(),
+                        replaces: None,
+                        label: String::new(),
+                    },
+                )
+                .unwrap()
+            };
+            let first = add(&create);
+            let exit = if leave {
+                Event::sign(&owner, create.id(), &[first.id()], EventBody::Leave)
+            } else {
+                Event::sign(
+                    &admin,
+                    create.id(),
+                    &[first.id()],
+                    EventBody::Remove(owner.id()),
+                )
+            }
+            .unwrap();
+            let again = add(&exit);
+            let mut log = Group::default();
+            for event in [&create, &first, &exit] {
+                log.append_local(create.id(), event).unwrap();
+            }
+            let proof = vec![
+                hex::encode(create.wire()),
+                hex::encode(first.wire()),
+                hex::encode(exit.wire()),
+            ];
+            let preview = retained_preview(
+                g,
+                &log,
+                admin.public_key(),
+                owner.public_key(),
+                again.id(),
+                again.message(),
+                &proof,
+            )
+            .unwrap();
+            assert_eq!(preview["former"], if leave { "left" } else { "removed" });
+            assert!(
+                retained_preview(
+                    g,
+                    &log,
+                    admin.public_key(),
+                    owner.public_key(),
+                    first.id(),
+                    first.message(),
+                    &proof[..1]
+                )
+                .is_err()
+            );
+            assert!(
+                join(
+                    g,
+                    &mut log,
+                    proof.clone(),
+                    again.id(),
+                    again.clone(),
+                    admin.public_key()
+                )
+                .is_err()
+            );
+            // Existing arrival numbers need not be consecutive.
+            log.held.get_mut(&exit.id()).unwrap().arrival = 19;
+            assert_eq!(
+                join(
+                    g,
+                    &mut log,
+                    proof.clone(),
+                    again.id(),
+                    again.clone(),
+                    owner.public_key()
+                )
+                .unwrap(),
+                Join::Joined
+            );
+            assert_eq!(log.held[&exit.id()].arrival, 19);
+            assert_eq!(log.held[&again.id()].arrival, 20);
+            let removal = Event::sign(
+                &admin,
+                create.id(),
+                &[again.id()],
+                EventBody::Remove(owner.id()),
+            )
+            .unwrap();
+            log.append_local(create.id(), &removal).unwrap();
+            assert_eq!(
+                join(g, &mut log, proof, again.id(), again, owner.public_key()).unwrap(),
+                Join::Stale
+            );
+        }
+    }
+
+    #[test]
+    fn reinvite_full_store_is_distinct_from_conflict_and_stale() {
+        let admin = Identity::generate().unwrap();
+        let owner = Identity::generate().unwrap().public_key();
+        let g = admin.id();
+        let add = Event::sign(
+            &admin,
+            *g.as_bytes(),
+            &[*g.as_bytes()],
+            EventBody::Add {
+                identity: owner,
+                replaces: None,
+                label: String::new(),
+            },
+        )
+        .unwrap();
+        // Only the size matters here. No resolver runs on the dummy slots.
+        let mut log = Group::default();
+        for n in 0..MAX_STORED {
+            let mut id = [0; 32];
+            id[..8].copy_from_slice(&(n as u64).to_be_bytes());
+            log.held.insert(
+                id,
+                Held {
+                    event: add.clone(),
+                    arrival: n as u64,
+                    signature_checked: true,
+                },
+            );
+        }
+        assert_eq!(
+            retained_preview(
+                g,
+                &log,
+                admin.public_key(),
+                owner,
+                add.id(),
+                add.message(),
+                &[]
+            )
+            .unwrap()["reason"],
+            "group_store_full"
+        );
+        assert_eq!(
+            join(g, &mut log, vec![], add.id(), add, owner).unwrap(),
+            Join::Full
+        );
+    }
+
+    #[test]
     fn invitation_publication_rejects_a_revoked_admin_and_a_superseded_add() {
         let inviter = Identity::generate().unwrap();
         let recipient = Identity::generate().unwrap();
@@ -373,6 +638,39 @@ mod tests {
         for event in [&create, &add_admin, &promote] {
             log.append_local(create.id(), event).unwrap();
         }
+        // Both admins offer the same member. The other admin's add already
+        // arrived by membership sync and wins over the late confirmation.
+        let concurrent = |by: &Identity| {
+            Event::sign(
+                by,
+                create.id(),
+                &[promote.id()],
+                add(recipient.public_key()),
+            )
+            .unwrap()
+        };
+        let mut pair = [concurrent(&inviter), concurrent(&other)];
+        pair.sort_by_key(Event::id);
+        let mut returned =
+            Group::load(Some(log.file(recipient.id(), group)), recipient.id(), group).unwrap();
+        returned.recompute(create.id());
+        returned.append_local(create.id(), &pair[0]).unwrap();
+        assert_eq!(
+            join(
+                group,
+                &mut returned,
+                vec![],
+                pair[1].id(),
+                pair[1].clone(),
+                recipient.public_key()
+            )
+            .unwrap(),
+            Join::AlreadyMember
+        );
+        assert_eq!(
+            returned.resolution.members[&recipient.id()].event,
+            pair[0].id()
+        );
         let mut superseded =
             Group::load(Some(log.file(inviter.id(), group)), inviter.id(), group).unwrap();
         superseded.recompute(create.id());
@@ -395,6 +693,18 @@ mod tests {
             .is_err()
         );
         log.append_local(create.id(), &demote).unwrap();
+        assert!(
+            retained_preview(
+                group,
+                &log,
+                inviter.public_key(),
+                recipient.public_key(),
+                offered.id(),
+                offered.message(),
+                &[hex::encode(create.wire())]
+            )
+            .is_err()
+        );
         assert!(
             publish(
                 group,

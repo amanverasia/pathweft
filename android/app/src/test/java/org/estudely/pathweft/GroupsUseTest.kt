@@ -7,6 +7,41 @@ import org.junit.Test
 
 /** Row text, state names, confirmations and the node's answers as the Groups screens read them. */
 class GroupsUseTest {
+    @Test fun retainedInvitationExplainsHistoryExitAndConflicts() {
+        val preview = JSONObject()
+        val row = JSONObject().put("group", group).put("offer", event).put("phase", "ready").put("preview", preview)
+        fun read() = GroupsUse.parseInvitations(JSONArray().put(row)).single()
+        assertNull(GroupsUse.returnNote(read()))
+        for ((exit, text) in listOf("removed" to "You were removed", "left" to "You left")) {
+            preview.put("former", exit)
+            assertTrue(GroupsUse.returnNote(read())!!.contains("keeps your earlier messages"))
+            assertTrue(GroupsUse.reviewMessage(read(), emptyMap()).startsWith(text))
+        }
+        row.put("phase", "declined")
+        preview.put("reason", "group_store_full")
+        assertEquals("This phone's copy of the group is full, so it cannot take this invitation.", GroupsUse.phaseText(read()))
+        preview.put("reason", "retained_history_conflicts")
+        assertFalse(GroupsUse.canAccept(read()))
+        assertTrue(GroupsUse.phaseText(read()).contains("forget the group"))
+    }
+
+    @Test fun addedBackNoticeUsesTheResolvedGroupStatus() {
+        assertFalse(GroupsUse.parseDetail(showJson(), null).addedBack)
+        assertTrue(GroupsUse.parseDetail(showJson().put("owner_added_back", true), null).addedBack)
+    }
+
+    @Test fun aboutLineFollowsMembershipAndReturnStatus() {
+        val show = showJson()
+        fun line() = GroupsUse.aboutLine(GroupsUse.parseDetail(show, null))
+        assertNull(line())
+        show.put("owner_added_back", true)
+        assertEquals(R.string.group_detail_added_back, line())
+        show.put("owner_is_member", false)
+        assertEquals(R.string.group_detail_not_member, line())
+        show.put("channel", AppAccessProtocol.CHAT_CHANNEL)
+        assertEquals(R.string.group_actions_not_member, line())
+    }
+
     private val group = "1".repeat(64)
     private val me = "a".repeat(64)
     private val bob = "b".repeat(64)

@@ -6267,6 +6267,18 @@ impl State {
                 },
             )
             .await;
+        // Wake before removal notices and scope cleanup can wait on network I/O.
+        // Invite confirmation, summary deltas and imports all publish here.
+        if membership_may_change
+            && result.is_ok()
+            && let Some(group) = group
+            && self
+                .groups
+                .unchecked_rejoin(group, self.identity.id())
+                .is_some()
+        {
+            self.groupmsg.catchup_wake.notify_one();
+        }
         if may_end_scope && let Ok(value) = &result {
             // Members this change removes lose their routes in the sweep below. Keep what the one
             // removal notice of a group-only member needs first (D-32).
@@ -17081,7 +17093,8 @@ mod tests {
         impl Peer {
             /// Start with manual routes to every given peer, so no discovery is needed.
             pub(super) async fn start_direct(&mut self, peers: &[&Peer], forward_secrecy: bool) {
-                self.start_direct_with(peers, forward_secrecy, false).await;
+                self.start_direct_with(peers, forward_secrecy, false, false)
+                    .await;
             }
 
             /// As `start_direct`, with Protected Links on (D-52 catch-up tests).
@@ -17090,14 +17103,16 @@ mod tests {
                 peers: &[&Peer],
                 forward_secrecy: bool,
             ) {
-                self.start_direct_with(peers, forward_secrecy, true).await;
+                self.start_direct_with(peers, forward_secrecy, true, false)
+                    .await;
             }
 
-            async fn start_direct_with(
+            pub(super) async fn start_direct_with(
                 &mut self,
                 peers: &[&Peer],
                 forward_secrecy: bool,
                 protected: bool,
+                app_access: bool,
             ) {
                 let routes = peers
                     .iter()
@@ -17112,6 +17127,7 @@ mod tests {
                     routes,
                     forward_secrecy,
                     protected,
+                    app_access,
                 )
                 .await;
             }
@@ -17122,7 +17138,7 @@ mod tests {
                 routes: Vec<Route>,
                 forward_secrecy: bool,
             ) {
-                self.start_custom_with(contacts, routes, forward_secrecy, false)
+                self.start_custom_with(contacts, routes, forward_secrecy, false, false)
                     .await;
             }
 
@@ -17132,6 +17148,7 @@ mod tests {
                 routes: Vec<Route>,
                 forward_secrecy: bool,
                 protected_links: bool,
+                app_access: bool,
             ) {
                 let config = Config {
                     name: self.name.clone(),
@@ -17157,9 +17174,13 @@ mod tests {
                 };
                 let events = self.events.clone();
                 self.node = Some(
-                    Node::start(config, Arc::new(move |v| events.lock().unwrap().push(v)))
-                        .await
-                        .unwrap(),
+                    Node::start_inner(
+                        config,
+                        Arc::new(move |v| events.lock().unwrap().push(v)),
+                        app_access,
+                    )
+                    .await
+                    .unwrap(),
                 );
             }
 

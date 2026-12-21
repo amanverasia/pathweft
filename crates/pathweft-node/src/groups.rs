@@ -981,6 +981,12 @@ pub(crate) enum Operation {
         add: EventId,
         leave: Option<String>,
     },
+    InvitePreview {
+        inviter: PublicKey,
+        proof: Vec<String>,
+        add: EventId,
+        message: Vec<u8>,
+    },
     InviteJoin {
         inviter: NodeId,
         proof: Vec<String>,
@@ -1070,6 +1076,8 @@ struct Known {
     /// members (E-70, D-65): such a node may still ask for the history up to its own removal.
     /// Derived from `resolved` and `members`, so it needs no place in the revision check.
     removed: BTreeSet<NodeId>,
+    /// D-81: the last effective exit was a removal, even if a later add restored membership.
+    last_exit_removed: BTreeSet<NodeId>,
     /// Monotonic in-memory membership revision, used to key catch-up historical-view caches
     /// (§4.2) and discard a projection built on stale evidence. Bumped only when the resolved
     /// event set or member map actually changes.
@@ -1830,7 +1838,7 @@ impl Groups {
             let _state_lock = state_lock;
             ensure!(
                 !admission.holds_invitation(group),
-                "an invitation still holds this group’s place"
+                "Accept or decline the invitation to this group first."
             );
             let path = directory.join(format!("{group}.json"));
             let file = match std::fs::symlink_metadata(&path) {
@@ -2034,10 +2042,10 @@ impl Groups {
         }
         // Pre-filter on the remembered membership, under the group's lock so that no change is
         // half done. A sender that cannot be known is dropped before the file is read; one that
-        // might be goes on to the exact checks. A summary needs the owner and the peer to be
-        // current members, whether the peer asked or the node is about to announce. The one
-        // exception is a summary from a peer whose removal the log holds (E-70, D-65): it is
-        // answered, by a current member only, with nothing but the history up to that removal.
+        // might be goes on to the exact checks.
+        // Only current pairs announce. On receipt either side may instead be removed:
+        // the member answers with removal ancestry (D-65), the removed node listens for
+        // a return (D-81). Both exceptions require a pinned contact in the exact check.
         if let Some(group) = group {
             let owner = identity.id();
             let possible = match (&operation, self.known.lock().unwrap().get(&group)) {
@@ -2047,6 +2055,7 @@ impl Groups {
                 (Operation::NetworkHave { sender: peer, .. }, Some(known)) => {
                     known.members.contains(&owner)
                         && (known.members.contains(peer) || known.removed.contains(peer))
+                        || known.last_exit_removed.contains(&owner) && known.members.contains(peer)
                 }
                 (Operation::Summary { peer }, Some(known)) => {
                     known.members.contains(peer) && known.members.contains(&owner)
@@ -2396,18 +2405,10 @@ impl Groups {
                 ensure!(signed.author() == identity.id(), "add belongs to another inviter");
                 return Ok(json!({"signed_add":hex::encode(signed.wire())}));
             }
-            if let Operation::InviteJoin { proof, add, signed_add, .. } = operation {
-                if existed {
-                    ensure!(log.held.contains_key(&add), "a different group file already exists");
-                } else {
-                    ensure!(admission.invitation_groups().contains(&group), "invitation reservation is missing");
-                    log = invitations::join(group, proof, add, *signed_add, identity.id())?;
-                    log.save(&path, identity.id(), group)?;
-                    held_groups.lock().unwrap().insert(group);
-                    remember_known(&known_groups, group, &log);
-                    note_owed(&owed_groups, group, &log);
-                }
-                return Ok(json!({"group":group,"joined":true}));
+            if let Operation::InvitePreview { inviter, proof, add, message } = operation {
+                if !existed { return Ok(json!({})); }
+                return Ok(invitations::retained_preview(group, &log, inviter, identity.public_key(), add, &message, &proof)
+                    .unwrap_or_else(|_| json!({"reason":"retained_history_conflicts"})));
             }
             if let Operation::Show { .. } | Operation::ShowNetwork { .. } = &operation {
                 let (start, network) = match operation {
@@ -2500,7 +2501,13 @@ impl Groups {
                     // what they cite, so it can check them and learns nothing written later, and
                     // only when the peer is a pinned contact here (the node's own checks keep
                     // others out today; this one does not rely on them).
-                    let removal = if log.current_pair(identity.id(), *sender) {
+                    // D-81: a removed owner answers a pinned member in full, including
+                    // its own summary when the member names tips it lacks.
+                    let listening = log.resolution.members.contains_key(sender)
+                        && !log.resolution.members.contains_key(&identity.id())
+                        && log.last_exit_removed().contains(&identity.id())
+                        && contacts.read().unwrap().contains_key(sender);
+                    let removal = if log.current_pair(identity.id(), *sender) || listening {
                         None
                     } else {
                         let removals = log.removals_of(*sender);
@@ -2547,7 +2554,27 @@ impl Groups {
             let previous_gaps = log.gaps();
             let mut replacement = None;
             let (value, dropped) = match operation {
+                Operation::InviteJoin { proof, add, signed_add, .. } => {
+                    ensure!(admission.invitation_groups().contains(&group), "invitation reservation is missing");
+                    use invitations::Join;
+                    match invitations::join(group, &mut log, proof, add, *signed_add, identity.public_key())? {
+                        Join::Stale => return Ok(json!({"stale":true})),
+                        Join::Full => return Ok(json!({"reason":"group_store_full"})),
+                        Join::AlreadyMember => return Ok(json!({"reason":"already_member"})),
+                        Join::Joined => {}
+                    }
+                    if !existed {
+                        // A first join establishes a baseline. Its entire proof is history.
+                        log.save(&path, identity.id(), group)?;
+                        held_groups.lock().unwrap().insert(group);
+                        remember_known(&known_groups, group, &log);
+                        note_owed(&owed_groups, group, &log);
+                        return Ok(json!({"group":group,"joined":true}));
+                    }
+                    (json!({"group":group,"joined":true}), Vec::new())
+                }
                 Operation::NetworkEvents { sender, events } => {
+                    let removed_before = log.removed_members();
                     let wire = serde_json::to_vec(&GroupEvents {
                         group_id: group,
                         events,
@@ -2582,13 +2609,19 @@ impl Groups {
                     let last = intake.verdicts.iter().rev().find_map(|v| v.id.clone());
                     // E-70 (D-65): a removal this batch brought is owed to the removed member if
                     // they are a contact here; the mark is saved with the log below.
+                    let pinned = contacts.read().unwrap();
                     let pass_on =
-                        log.pass_on_removals(&before, identity.id(), sender, &intake.verdicts, &contacts.read().unwrap());
+                        log.pass_on_removals(&before, identity.id(), sender, &intake.verdicts, &pinned);
+                    // Compare resolved states across the whole batch. A late conflict can
+                    // restore membership without an add, and a second removal can undo one.
+                    let returned: Vec<_> = removed_before.into_iter()
+                        .filter(|peer| log.current_pair(identity.id(), *peer) && pinned.contains_key(peer))
+                        .collect();
                     (
                         json!({"drops": drops, "receipt": drops.is_empty(), "last": last,
                             "announce": log.current_pair(identity.id(), sender)
                                 && (progress || repeat || !log.gaps().is_empty()),
-                            "pass_on": pass_on}),
+                            "pass_on": pass_on, "returned": returned}),
                         intake.dropped,
                     )
                 }
@@ -2983,6 +3016,7 @@ fn known_for_with_missing(log: &Group, missing: usize, previous: Option<&Known>)
         peers,
         resolved,
         removed,
+        last_exit_removed: log.last_exit_removed(),
     }
 }
 
@@ -3071,6 +3105,23 @@ impl Group {
             })
             .map(|(id, _)| *id)
             .collect()
+    }
+
+    /// Replay actual exits in resolver order. A re-add leaves the old removal accepted,
+    /// but a voluntary leave after that re-add ends the right to listen for a return.
+    fn last_exit_removed(&self) -> BTreeSet<NodeId> {
+        use pathweft_core::group::{RemovalReason, Report};
+        let mut removed = BTreeSet::new();
+        for (_, effect) in &self.resolution.membership_effects {
+            if let Report::MemberRemoved { member, reason, .. } = effect {
+                if *reason == RemovalReason::Removed {
+                    removed.insert(*member);
+                } else {
+                    removed.remove(member);
+                }
+            }
+        }
+        removed
     }
 
     /// Every node that `removals_of` gives an event for.
@@ -3537,7 +3588,26 @@ fn show(
     let state = &log.resolution;
     // The owner's view of replacement keys. Only a replacement carries a `key` object, so two nodes
     // that agree on the log and have decided nothing print the same rows.
-    let key_rows = keys::rows(group, &known_for(log, None), view);
+    let known = known_for(log, None);
+    let key_rows = keys::rows(group, &known, view);
+    // Keep the notice only while the returning add is the latest membership change.
+    let owner_added_back = known.last_exit_removed.contains(&owner)
+        && state.members.get(&owner).is_some_and(|member| {
+            state
+                .membership_effects
+                .last()
+                .is_some_and(|(id, _)| *id == member.event)
+        });
+    let returned_by = state
+        .members
+        .get(&owner)
+        .filter(|_| {
+            state.membership_effects.iter().any(|(_, effect)| {
+                matches!(effect,
+            pathweft_core::group::Report::MemberRemoved { member, .. } if *member == owner)
+            })
+        })
+        .map(|member| member.introduced_by);
     let owner_is_member = state.members.contains_key(&owner);
     let mut without_route = 0_usize;
     let members: Vec<_> = state
@@ -3640,6 +3710,8 @@ fn show(
     let mut base = json!({
         "group":group,"name":name,"channel":channel,"members":members,
         "owner_is_member":owner_is_member,
+        "owner_added_back":owner_added_back,
+        "owner_returned_by":returned_by,
         "counts":{"stored":log.held.len(),"accepted":state.accepted.len(),
             "rejected":state.rejected.len(),"waiting":log.waiting.len(),"missing":missing},
         "key_changes": keys::counts(&key_rows),

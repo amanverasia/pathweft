@@ -90,7 +90,13 @@ fn free_loopback_addr() -> SocketAddr {
 fn shared_show(socket: &Path, id: &str) -> Value {
     let mut state = group(socket, &["show", id]);
     let object = state.as_object_mut().unwrap();
-    for key in ["capacity", "invitations", "members_without_route"] {
+    for key in [
+        "capacity",
+        "invitations",
+        "members_without_route",
+        "owner_added_back",
+        "owner_returned_by",
+    ] {
         object.remove(key);
     }
     for member in object["members"].as_array_mut().unwrap() {
@@ -139,6 +145,10 @@ async fn group_commands_transfer_and_restart_without_repeating_reports() {
     group(&a_socket, &["add", id, &b_id, "--label", "returning"]);
 
     transfer(&a_socket, &b_socket, id, &a_id);
+    assert_eq!(group(&a_socket, &["show", id])["owner_added_back"], false);
+    assert_eq!(group(&b_socket, &["show", id])["owner_added_back"], true);
+    assert!(group(&a_socket, &["show", id])["owner_returned_by"].is_null());
+    assert_eq!(group(&b_socket, &["show", id])["owner_returned_by"], a_id);
     let a_state = shared_show(&a_socket, id);
     assert_eq!(a_state, shared_show(&b_socket, id));
     let member = a_state["members"]

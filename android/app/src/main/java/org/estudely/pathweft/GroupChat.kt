@@ -185,6 +185,33 @@ internal object GroupChat {
             else error)
     }
 
+    /** What [NodeController.ask] answers when its worker queue is full. */
+    const val BUSY = "Pathweft is busy. Try again."
+
+    /** How long a post waits for the number check (D-43): past the node's 45-second collection, which can start a
+     * little after the send, and the node's own 60-second limit. */
+    const val NUMBER_WAIT_MS = 62_000L
+
+    enum class NumberStep { POLL, RESUBMIT, FAIL, STOP }
+
+    /** After one `group_reach` poll while a post waits for the number check: ask again, send the post once more,
+     * give up with the waiting text, or stop with the node's own error. A full worker queue is asked again. */
+    fun numberStep(reply: JSONObject, now: Long, until: Long): NumberStep {
+        if (now >= until) return NumberStep.FAIL
+        val result = reply.optJSONObject("result")
+        if (!reply.optBoolean("ok") || result == null)
+            return if (reply.optString("error") == BUSY) NumberStep.POLL else NumberStep.STOP
+        if (result.optBoolean("checking_numbers")) return NumberStep.POLL
+        if (result.has("checking_numbers")) return NumberStep.FAIL
+        return NumberStep.RESUBMIT
+    }
+
+    fun checkingNumbers(reply: JSONObject): Boolean {
+        val result = reply.optJSONObject("result") ?: return false
+        return reply.optBoolean("ok") && !result.optBoolean("queued") &&
+            result.optString("deferred") == "checking_numbers"
+    }
+
     fun outcome(reply: JSONObject, retract: Boolean): Outcome {
         val result = reply.optJSONObject("result")
         if (!reply.optBoolean("ok") || result == null) {

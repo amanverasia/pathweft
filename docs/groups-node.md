@@ -236,9 +236,28 @@ decision D-40). The same answer carries the in-memory `refused` count.
 `group_invite_accept` accepts an optional `add_event_id` from the reviewed
 row; when it is present and the stage's current add event differs, the node
 refuses before signing anything. A client that omits it keeps the earlier
-behaviour. While it is collecting proof, the group stays outside the normal group
-list. Only the owner can decide an offer. Large proofs arrive over multiple
+behaviour. While it is collecting proof, a new group stays outside the normal group
+list. A retained group stays readable. Only the owner can decide an offer. Large proofs arrive over multiple
 requests. A peer can make 64 requests per hour, at least ten seconds apart. The same allowance applies to offers, proof requests, acceptance and decline. A delivered offer stops being sent while it waits for a decision.
+
+**Inviting someone back (D-82).** A former member can receive a direct
+offer or import a reference while keeping the group. After checking the
+proof alone, the node checks it against the local log. A ready preview
+can include `former` set to `removed` or `left`. A conflict closes the
+offer with `preview.reason` set to `retained_history_conflicts`. The
+recipient can forget the group and request a fresh offer, losing local
+history. A competing current membership gives `already_member`. A full local store
+gives `group_store_full` at preview or confirmation.
+
+Confirmation appends missing events and the exact accepted add in one
+save, including a missed removal. If another path already brought the
+add, the node checks the current membership. If another add already put
+the recipient back and still wins, the invitation closes as joined with
+`already_member` and no further save. If the recipient remains out, the
+invitation ends as `stale`. The chat and its sequence numbers survive.
+The usual first-send number check still applies. Catch-up offers only
+items from the requester's current membership period. On a return, `group_show`
+reports the inviter in `owner_returned_by` so the chat can mark the gap.
 
 The node keeps up to eight invitation slots. An invitation and an existing
 file for the same group together count as one of the sixteen group places.
@@ -318,10 +337,21 @@ its retraction each need their own evidence. If a verified gap remains, the
 node reports `group_msg_gap`. A last message that nobody else saw may be lost.
 
 **After rejoining**, you can read while the node checks your old message
-numbers. Keep another member in direct reach. The check runs for 45 seconds
-from its first request and needs at least one answer, even an empty one. If
-it gets none, sending and retracting wait. Try sending again when a member is
-available. A completed check survives a restart.
+numbers. Keep another member in direct reach. The check runs for up to 45 seconds
+from its first request and needs at least one answer, even an empty one.
+It can finish early only when every member sent a request has answered.
+A lost route, retries running out or a cooldown cannot excuse a missing
+answer. Members never asked do not count. The running node must remember
+its last committed number for this group since startup. No answer may
+exceed it. The effective store number must match it, as must either the
+outbox watermark or the saved forget note. After a restart, an unfinished check uses
+the full window.
+A send or retraction during the check waits for the saved result. Another
+Android app gets the waiting message at once instead, because Android runs
+every app request through one worker. If nobody
+is reachable or the check gets no answer, try again when a member is in reach.
+A completed check survives a restart. An unfinished one starts again when
+members are reachable.
 
 **Retraction** cancels further attempts to deliver the original message and
 clears its saved outbox copy. It cannot recall a write already admitted.

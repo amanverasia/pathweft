@@ -26,7 +26,11 @@ pub(super) fn deliveries(pass: &AppPass, group: NodeId, start: usize) -> AppRequ
     }
 }
 
-pub(super) async fn grant(a: &Peer, channel: &str, contact: NodeId) -> (Uuid, AppPass) {
+pub(in crate::node::tests) async fn grant(
+    a: &Peer,
+    channel: &str,
+    contact: NodeId,
+) -> (Uuid, AppPass) {
     let (id, pass) = approved_app(a, channel, contact).await;
     request(
         a,
@@ -39,7 +43,7 @@ pub(super) async fn grant(a: &Peer, channel: &str, contact: NodeId) -> (Uuid, Ap
     (id, pass)
 }
 
-pub(super) async fn read(a: &Peer, query: AppRequest) -> Value {
+pub(in crate::node::tests) async fn read(a: &Peer, query: AppRequest) -> Value {
     let response = app_call(a, &query).await;
     assert!(response.ok, "{:?}", response.error);
     response.result.unwrap()

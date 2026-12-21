@@ -2364,3 +2364,43 @@ async fn group_control_copy_identical_route_does_not_bypass_cooldown() {
     .await
     .unwrap_or_else(|_| panic!("changed route did not resend: {}", a.node().status()));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_network_removed_owner_paces_member_replies() {
+    let (a, b, group) = converged_pair().await;
+    request(
+        &a,
+        Request::GroupRemove {
+            group,
+            member: b.id,
+        },
+    )
+    .await;
+    wait_log(&b, group, &events(&a, group).await).await;
+    let network = &b.node().state.group_network;
+    let queued = group_queued_events(&b);
+    raw(&a, &b, crafted_summary(group, 1)).await;
+    timeout(Duration::from_secs(12), async {
+        while group_queued_events(&b) == queued {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("removed node did not answer");
+    raw(&a, &b, crafted_summary(group, 1)).await;
+    timeout(Duration::from_secs(3), async {
+        while !network.pending_summary(a.id, group) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("second answer did not wait for spacing");
+    assert_eq!(group_queued_events(&b), queued + 1);
+    network.set_interval_ms(150);
+    received_reason(&b, "repeat_summary", 1).await;
+    assert_eq!(group_queued_events(&b), queued + 1);
+    for digest in 2..=66 {
+        raw(&a, &b, crafted_summary(group, digest)).await;
+    }
+    received_reason(&b, "rate_limit", 1).await;
+}

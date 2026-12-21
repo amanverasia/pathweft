@@ -1042,7 +1042,7 @@ room in the outbox, or a restart can keep it waiting), B checks again that the r
 accepted and that R is still not a member, as the admin's own notice does before a retry. If R
 was added again, or the removal lost a conflict that arrived later, B drops the mark and sends
 nothing. On its own, the removal would make R count itself out of a group that every member
-still counts R in, and R could then never ask for the event that put it back.
+still counts R in, until R hears of its return (D-81).
 
 **What R needs to check it.** R takes the copy like any batch from someone it still counts as a
 member. It finds the admin's identity in the log, checks the signature, and runs RESOLVE to check
@@ -1060,9 +1060,9 @@ can read the whole log. So R learns nothing it could not have known as a member.
 
 **After it.** R no longer counts itself a member. Its own chat and the owner's `group send`
 refuse a new message (`not_a_member`). Copies of what R wrote before it knew stop, because R no
-longer counts as a member. R asks nothing more: a node announces a group only while it and the
-peer are both members. The members never announce the group to R, and they send it no group
-message or message catch-up once they know of the removal. That is unchanged.
+longer counts as a member. R does not initiate an exchange. A node announces a group only while it counts
+itself and the peer as members. While members count R out they send it no announcement,
+group message or message catch-up.
 
 **Not abusable.** A mark is made only for an accepted removal: its signature checked, its author
 an admin in what it cites, and nothing accepted attacks it. The mark is only for the member it
@@ -1105,12 +1105,14 @@ so on a phone R is still not told.
    but if the copy arrives over a link that stayed up, before R's own summary, R can stay out
    until it next asks (E-70 re-check Low 1, a probe test showed it). Fix later (E-76): keep the
    envelope ID of a passed-on copy and cancel it when R comes back in or the removal is rejected.
-7. Once R has applied its removal, it drops members' summaries and asks for nothing. An undo of
-   the removal (R added again, or the removal losing a conflict) then reaches R only as a direct
-   copy from its author, who must be R's contact, with the parents R holds. E-70 makes R apply
-   removals by admins who are not its contacts, exactly the ones whose undo cannot reach R that
-   way (E-70 re-check Low 2; the admin's own notice had the same gap before). Design fix later
-   (E-76).
+7. D-81 covers a re-add or a removal that loses a conflict.
+   Only a network batch that restores R triggers an immediate announcement to pinned R.
+   A return through `Ingest` or a member’s own write that wins a conflict waits for the next link confirmation.
+   After a restart the next link confirmation also works. R answers only a pinned, unblocked
+   contact it still counts as a member, if its latest accepted exit was a removal. The usual
+   signature and resolution checks decide whether R is back. A lagging member may learn the
+   removal from R instead. R still needs the retained group and a direct link to a member
+   contact who counts it back in. With no such contact, group-only routes cannot deliver a return.
 
 Tests: `node::tests::group_removal_notice` (three nodes as on phones: B passes the removal on and
 C sees it; C, missing a parent, gets the history up to its removal and nothing after; a blocked

@@ -910,3 +910,91 @@ async fn removal_has_its_own_batch_and_cancellation_preserves_the_other_copy() {
     release.notify_one();
     b.stop().await;
 }
+
+async fn return_through_member(restart: bool) {
+    use pathweft_core::group::EventBody;
+    let (mut a, mut b, mut c, group) = trio(true).await;
+    change(
+        &a,
+        Request::GroupRemove {
+            group,
+            member: c.id,
+        },
+    )
+    .await;
+    wait_not_member(&c, group).await;
+    drained(&b).await;
+    let key = c.key;
+    if restart {
+        c.stop().await;
+    } else {
+        // No message readiness request should have to prompt the return.
+        b.node()
+            .state
+            .group_network
+            .suppress_catchup_announce_test(true);
+    }
+    // A knows C's public key from the group but has no pinned contact for C.
+    assert!(a.node().state.contact(&c.id).is_none());
+    a.node()
+        .state
+        .group_request(
+            Some(group),
+            Operation::Write(EventBody::Add {
+                identity: key,
+                replaces: None,
+                label: "c".into(),
+            }),
+        )
+        .await
+        .unwrap();
+    wait_members(&b, group, &[&a, &b, &c]).await;
+    if restart {
+        b.stop().await;
+        start(&mut b, &[&a, &c], true).await;
+        start(&mut c, &[&b], true).await;
+        speed_up(&[&a, &b, &c]);
+    }
+    wait_members(&c, group, &[&a, &b, &c]).await;
+    assert!(members(&c, group).await.1);
+    assert_eq!(
+        request(&c, Request::GroupShow { group, start: 0 }).await["owner_added_back"],
+        true
+    );
+    b.node()
+        .state
+        .group_network
+        .suppress_catchup_announce_test(false);
+    // A returning writer must finish the ordinary message-number check first.
+    timeout(Duration::from_secs(30), async {
+        while c
+            .node()
+            .state
+            .groups
+            .unchecked_rejoin(group, c.id)
+            .is_some()
+        {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("message numbers were never checked");
+    send(&c, group, "back again").await;
+    wait_message(&b, group, "back again").await;
+    // A has no route to C. Start its next message catch-up while B holds the post.
+    a.node().state.catchup_trigger_test(group);
+    wait_message(&a, group, "back again").await;
+    for peer in [&mut a, &mut b, &mut c] {
+        peer.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_return_reaches_the_removed_person_on_the_existing_link() {
+    return_through_member(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_return_reaches_the_removed_person_after_the_member_restarts() {
+    return_through_member(true).await;
+}

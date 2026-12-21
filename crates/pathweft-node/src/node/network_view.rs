@@ -631,6 +631,13 @@ impl State {
             rows.push(row);
         }
         let in_reach = rows.iter().filter(|row| row["in_reach"] == true).count();
-        Ok(json!({"total": rows.len(), "in_reach": in_reach, "members": rows}))
+        let mut reach = json!({"total": rows.len(), "in_reach": in_reach, "members": rows});
+        // Recheck the debt after inspecting the collection. The worker can
+        // save its result and drop the collection during a reach query.
+        let checking = self.checking_numbers(group);
+        if checking || self.groups.unchecked_rejoin(group, owner).is_some() {
+            reach["checking_numbers"] = json!(checking);
+        }
+        Ok(reach)
     }
 }

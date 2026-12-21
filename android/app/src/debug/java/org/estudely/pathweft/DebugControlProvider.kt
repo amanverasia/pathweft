@@ -35,8 +35,16 @@ class DebugControlProvider : ContentProvider() {
                 check(!PathweftService.active) { "Foreground service did not stop" }
             }
             // "chat": what the built-in group chat asks the node for (group_create, group_add, group_send and so on).
-            (if (method == "chat") NodeController.submitChat(payload) {} else NodeController.submit(method, payload))
-                .get(15, TimeUnit.SECONDS)
+            if (method == "chat" && payload.optString("command") in setOf("group_send", "group_retract")) {
+                // Use the composer's pending path, including its bounded number check.
+                val post = java.util.concurrent.CompletableFuture<JSONObject>()
+                val draft = if (payload.optString("command") == "group_send") payload.optString("text") else null
+                NodeController.submitGroupPost(payload, draft, {}) { post.complete(it) }
+                post.get(90, TimeUnit.SECONDS)
+            } else {
+                (if (method == "chat") NodeController.submitChat(payload) {} else NodeController.submit(method, payload))
+                    .get(15, TimeUnit.SECONDS)
+            }
         } catch (error: Exception) {
             JSONObject().put("ok", false).put("error", error.cause?.message ?: error.message ?: "Control failed")
         }

@@ -283,8 +283,7 @@ class GroupDetailActivity : Activity() {
         reachLine.setTextColor(when (reachText?.ink) { Ink.LIVE -> look.live; Ink.WAIT -> look.wait; else -> look.soft })
         val chat = shown.channel == AppAccessProtocol.CHAT_CHANNEL
         // A group of the built-in chat that the person left stays readable until it is forgotten (E-66).
-        aboutLine.showText(if (shown.ownerIsMember) null
-            else if (chat) actionTexts.text(GroupActionsMsg.NOT_MEMBER) else getString(R.string.group_detail_not_member))
+        aboutLine.showText(GroupsUse.aboutLine(shown)?.let { getString(it) })
         val builtIn = shown.ownerIsMember && chat
         openChat.visibility = if (chat) View.VISIBLE else View.GONE
         // Who is in reach is asked only of a member: the node reports nobody's reach to somebody who left.

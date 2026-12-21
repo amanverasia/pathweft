@@ -484,6 +484,22 @@ impl<'a> History<'a> {
         log_tips: &[LogTip],
         resolver: &mut Resolver,
     ) -> Result<MembershipView, ViewError> {
+        let (resolution, tips) = self.resolution_at(group, log_tips, resolver)?;
+        Ok(MembershipView {
+            members: resolution.members,
+            admins: resolution.admins,
+            tips,
+        })
+    }
+
+    /// Resolve the same complete history as view_at, including membership effects
+    /// for callers that need to distinguish separate periods of membership.
+    pub fn resolution_at(
+        &self,
+        group: GroupId,
+        log_tips: &[LogTip],
+        resolver: &mut Resolver,
+    ) -> Result<(Resolution, Vec<EventId>), ViewError> {
         if log_tips.is_empty() {
             return Err(ViewError::NoTips);
         }
@@ -514,11 +530,7 @@ impl<'a> History<'a> {
             return Err(ViewError::MissingAncestry(missing.into_iter().collect()));
         }
         let resolution = resolver.resolve(group, closure.values().copied());
-        Ok(MembershipView {
-            members: resolution.members,
-            admins: resolution.admins,
-            tips,
-        })
+        Ok((resolution, tips))
     }
 }
 

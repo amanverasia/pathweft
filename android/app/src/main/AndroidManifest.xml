@@ -73,6 +73,7 @@
             android:exported="true" android:grantUriPermissions="false" />
         <service android:name=".PathweftService" android:exported="false"
             android:foregroundServiceType="connectedDevice" />
+        <receiver android:name=".MarkReadReceiver" android:exported="false" />
         <receiver android:name=".BootReceiver" android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />

@@ -17,6 +17,9 @@
     <string name="group_chat_message">Message</string>
     <string name="group_chat_send">Send</string>
     <string name="group_chat_retract">Retract</string>
+    <string name="group_chat_checking_numbers">Checking your old message numbers with other members…</string>
+    <string name="group_chat_post_pending">Your last message is still being sent. Wait a moment.</string>
+    <string name="group_chat_number_wait">Waiting to check your old message numbers. Connect to another member to send.</string>
     <string name="group_chat_retract_confirm">Retract this message?</string>
     <string name="group_chat_retract_note">Members will see a placeholder when they receive the retraction. They may already have read or copied the text.</string>
     <string name="group_chat_retracted">Message retracted</string>
@@ -44,6 +47,7 @@
     <string name="group_detail_keys_title">Key changes</string>
     <string name="group_detail_keys_none">No key changes need a decision.</string>
     <string name="group_detail_gaps_title">History</string>
+    <string name="group_detail_added_back">You were added back to this group.</string>
     <string name="group_detail_not_member">You are not a member of this group. The log is kept on this device.</string>
     <string name="group_key_approve">Approve</string>
     <string name="group_key_reject">Reject</string>
@@ -57,4 +61,5 @@
     <string name="group_forget_action">Forget group</string>
     <string name="app_groups_intro">Let this app create groups, invite the contacts you approved, and read, send and manage messages in its own groups. You still accept invitations and key changes in Pathweft. The app never sees routes or who you blocked.</string>
     <string name="app_groups_switch">Groups</string>
+    <string name="group_return_note">You were out of this group.\n%1$s added you again.</string>
 </resources>

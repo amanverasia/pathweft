@@ -75,7 +75,7 @@ fn text(group: NodeId) -> Request {
     }
 }
 
-async fn waiting(peer: &Peer, group: NodeId) {
+async fn waiting(peer: &Peer, group: NodeId, in_flight: bool) {
     for command in [
         text(group),
         Request::GroupMessageRetract {
@@ -85,12 +85,270 @@ async fn waiting(peer: &Peer, group: NodeId) {
             hops: None,
         },
     ] {
-        let response = peer.node().request(command).await;
+        let response = timeout(Duration::from_millis(50), peer.node().request(command)).await;
+        if in_flight {
+            assert!(response.is_err(), "a live check should hold the send");
+            continue;
+        }
+        let response = response.unwrap();
         assert_eq!(
             response.error.as_deref(),
             Some(crate::groups::admission::NUMBER_WAIT)
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn readmission_starts_without_send_and_first_send_waits_for_the_saved_answer() {
+    let (mut a, mut b) = (Peer::new("a"), Peer::new("b"));
+    start(&mut a, &[&b]).await;
+    start(&mut b, &[&a]).await;
+    let group = group_of(&a, &[&b]).await;
+    prepare(&[&a, &b]);
+    assert_eq!(request(&b, text(group)).await["seq"], 1);
+    assert!(requests(&b, group).is_empty());
+    a.node().state.catchup_hold_replies_test(true);
+    request(
+        &a,
+        Request::GroupRemove {
+            group,
+            member: b.id,
+        },
+    )
+    .await;
+    request(
+        &a,
+        Request::GroupAdd {
+            group,
+            contact: b.id,
+            label: String::new(),
+        },
+    )
+    .await;
+    import(&a, &b, group).await;
+    wait_until("automatic number request", &b, || {
+        !requests(&b, group).is_empty()
+    })
+    .await;
+    assert_eq!(
+        request(&b, Request::GroupReach { group }).await["checking_numbers"],
+        true
+    );
+    let send = request(&b, text(group));
+    tokio::pin!(send);
+    assert!(
+        timeout(Duration::from_millis(100), &mut send)
+            .await
+            .is_err()
+    );
+    a.node().state.catchup_hold_replies_test(false);
+    // The collection has a real 45 s deadline. No manual expiry here.
+    assert_eq!(
+        timeout(Duration::from_secs(5), send).await.unwrap()["seq"],
+        2
+    );
+}
+
+/// Android serializes JNI calls behind one bridge, so no host call may hold it for the
+/// collection: the built-in chat is told to wait and poll, another app is refused at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_callers_never_wait_for_a_live_number_check() {
+    let (mut a, mut b) = (Peer::new("a"), Peer::new("b"));
+    start(&mut a, &[&b]).await;
+    start(&mut b, &[&a]).await;
+    let group = group_of(&a, &[&b]).await;
+    prepare(&[&a, &b]);
+    assert_eq!(request(&b, text(group)).await["seq"], 1);
+    a.node().state.catchup_hold_replies_test(true);
+    request(
+        &a,
+        Request::GroupRemove {
+            group,
+            member: b.id,
+        },
+    )
+    .await;
+    request(
+        &a,
+        Request::GroupAdd {
+            group,
+            contact: b.id,
+            label: String::new(),
+        },
+    )
+    .await;
+    import(&a, &b, group).await;
+    wait_until("automatic number request", &b, || {
+        !requests(&b, group).is_empty()
+    })
+    .await;
+    let channel: AppChannel = "test.groups".parse().unwrap();
+    let post = || AppOperation::GroupSend {
+        group,
+        text: "from a host".into(),
+        lifetime_ms: None,
+        hops: None,
+    };
+    let app = timeout(
+        Duration::from_secs(2),
+        b.node()
+            .request_for_app_grant(channel.clone(), &[], true, post()),
+    )
+    .await
+    .expect("another app must not wait for the check");
+    assert_eq!(
+        app.error.as_deref(),
+        Some(crate::groups::admission::NUMBER_WAIT)
+    );
+    let own = timeout(
+        Duration::from_secs(2),
+        b.node()
+            .request_for_own_chat(channel.clone(), &[], true, post()),
+    )
+    .await
+    .expect("the built-in chat must not wait for the check");
+    assert!(own.ok, "{:?}", own.error);
+    let result = own.result.unwrap();
+    assert_eq!(result["queued"], false);
+    assert_eq!(result["deferred"], "checking_numbers");
+    assert!(messages(&b, group).await.len() <= 1);
+    a.node().state.catchup_hold_replies_test(false);
+    timeout(Duration::from_secs(5), async {
+        while request(&b, Request::GroupReach { group })
+            .await
+            .get("checking_numbers")
+            .is_some()
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let sent = b
+        .node()
+        .request_for_own_chat(channel, &[], true, post())
+        .await;
+    let result = sent.result.unwrap();
+    assert_eq!(result["queued"], true);
+    assert_eq!(result["seq"], 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retained_store_still_waits_for_a_silent_supplier() {
+    let (mut a, mut b, mut c) = (Peer::new("a"), Peer::new("b"), Peer::new("c"));
+    start(&mut a, &[&b, &c]).await;
+    start(&mut b, &[&a, &c]).await;
+    start(&mut c, &[&a, &b]).await;
+    let group = group_of(&a, &[&b, &c]).await;
+    prepare(&[&a, &b, &c]);
+    assert_eq!(request(&b, text(group)).await["seq"], 1);
+    for peer in [&a, &c] {
+        peer.node().state.catchup_hold_replies_test(true);
+    }
+    rejoin(&a, &b, group).await;
+    wait_same_log(&c, &a, group).await;
+    let state = &b.node().state;
+    state.resume_catchup_for_test();
+    wait_until("both dispatched", &b, || requests(&b, group).len() == 2).await;
+    a.node().state.catchup_hold_replies_test(false);
+    wait_until("one answer", &b, || {
+        state.number_report_test(group).is_some()
+    })
+    .await;
+    let send = request(&b, text(group));
+    tokio::pin!(send);
+    assert!(
+        timeout(Duration::from_millis(300), &mut send)
+            .await
+            .is_err()
+    );
+    // Losing the silent member's route cannot turn silence into an answer.
+    request(&b, Request::ContactBlock { contact: c.id }).await;
+    assert!(
+        timeout(Duration::from_millis(300), &mut send)
+            .await
+            .is_err()
+    );
+    state.expire_numbers_test(group);
+    assert_eq!(
+        timeout(Duration::from_secs(5), send).await.unwrap()["seq"],
+        2
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn witnessed_forget_note_allows_early_completion_without_the_store() {
+    let (mut a, mut b) = (Peer::new("a"), Peer::new("b"));
+    start(&mut a, &[&b]).await;
+    start(&mut b, &[&a]).await;
+    let group = group_of(&a, &[&b]).await;
+    prepare(&[&a, &b]);
+    assert_eq!(request(&b, text(group)).await["seq"], 1);
+    request(&b, Request::GroupForget { group }).await;
+    rejoin(&a, &b, group).await;
+    b.node().state.resume_catchup_for_test();
+    assert_eq!(
+        timeout(Duration::from_secs(5), request(&b, text(group)))
+            .await
+            .unwrap()["seq"],
+        2
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_reservation_or_forget_note_keeps_the_full_recovery_window() {
+    let (mut a, mut b) = (Peer::new("a"), Peer::new("b"));
+    start(&mut a, &[&b]).await;
+    start(&mut b, &[&a]).await;
+    let group = group_of(&a, &[&b]).await;
+    prepare(&[&a, &b]);
+    request(&b, Request::GroupForget { group }).await;
+    rejoin(&a, &b, group).await;
+    let state = &b.node().state;
+    assert!(state.groups.admission.message_note(group).is_none());
+    state.resume_catchup_for_test();
+    wait_until("only peer answered empty", &b, || {
+        state.number_report_test(group) == Some(0)
+    })
+    .await;
+    let send = request(&b, text(group));
+    tokio::pin!(send);
+    assert!(
+        timeout(Duration::from_millis(300), &mut send)
+            .await
+            .is_err()
+    );
+    state.expire_numbers_test(group);
+    assert_eq!(
+        timeout(Duration::from_secs(5), send).await.unwrap()["seq"],
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_resumes_an_owed_check_without_a_send() {
+    let (mut a, mut b) = (Peer::new("a"), Peer::new("b"));
+    start(&mut a, &[&b]).await;
+    start(&mut b, &[&a]).await;
+    let group = group_of(&a, &[&b]).await;
+    prepare(&[&a, &b]);
+    // A matching pair of files after restart might be an old snapshot.
+    assert_eq!(request(&b, text(group)).await["seq"], 1);
+    rejoin(&a, &b, group).await;
+    b.stop().await;
+    start(&mut b, &[&a]).await;
+    prepare(&[&a, &b]);
+    wait_until("number request on restart", &b, || {
+        !requests(&b, group).is_empty()
+    })
+    .await;
+    wait_until("reply after restart", &b, || {
+        b.node().state.number_report_test(group).is_some()
+    })
+    .await;
+    waiting(&b, group, true).await;
+    b.node().state.expire_numbers_test(group);
+    assert_eq!(request(&b, text(group)).await["seq"], 2);
 }
 
 async fn finish(peer: &Peer, group: NodeId, floor: u64) {
@@ -99,7 +357,7 @@ async fn finish(peer: &Peer, group: NodeId, floor: u64) {
         state.number_report_test(group) == Some(floor)
     })
     .await;
-    waiting(peer, group).await;
+    waiting(peer, group, true).await;
     state.expire_numbers_test(group);
     wait_until("durable number check", peer, || {
         state.groups.unchecked_rejoin(group, peer.id).is_none()
@@ -183,7 +441,7 @@ async fn a_later_high_report_beats_empty_and_survives_restart_before_and_after_r
         state.number_report_test(group) == Some(0) && requests(&b, group).len() == 2
     })
     .await;
-    waiting(&b, group).await;
+    waiting(&b, group, true).await;
     assert!(messages(&b, group).await.is_empty());
     assert!(note(&b, group).unwrap().get("number_check").is_none());
     a.node().state.catchup_hold_replies_test(false);
@@ -245,7 +503,7 @@ async fn forgetting_and_importing_identical_history_discards_the_open_round() {
     .await;
     reply(&a, &b, group, stale, None).await;
     assert_eq!(state.number_report_test(group), None);
-    waiting(&b, group).await;
+    waiting(&b, group, true).await;
     a.node().state.catchup_hold_replies_test(false);
     // Exercise the worker's actual deadline, without expiring the round by hand.
     wait_until("new marker after deadline", &b, || {
@@ -271,7 +529,7 @@ async fn a_group_only_peer_needs_a_live_scope_before_it_can_answer() {
     request(&t.c, Request::ContactBlock { contact: t.b.id }).await;
     assert!(!route(&t.c, &t.b, group).await.ok);
     t.c.node().state.resume_catchup_for_test();
-    waiting(&t.c, group).await;
+    waiting(&t.c, group, false).await;
     assert!(requests(&t.c, group).is_empty());
     request(&t.c, Request::ContactUnblock { contact: t.b.id }).await;
     assert!(route(&t.b, &t.c, group).await.ok);
@@ -297,7 +555,7 @@ async fn empty_secure_report_without_a_note_releases_a_walk_then_only_this_admis
     })
     .await;
     assert_eq!(state.catchup_awaiting_id_test(group), None);
-    waiting(&b, group).await;
+    waiting(&b, group, true).await;
     a.node().state.catchup_hold_replies_test(false);
     wait_until("walk resumed before the deadline", &b, || {
         state.catchup_stats().have_pages_received > 0 && state.number_report_test(group) == Some(0)
@@ -312,7 +570,7 @@ async fn empty_secure_report_without_a_note_releases_a_walk_then_only_this_admis
     prepare(&[&a, &b]);
     assert_eq!(request(&b, text(group)).await["seq"], 1);
     rejoin(&a, &b, group).await;
-    waiting(&b, group).await;
+    waiting(&b, group, true).await;
     request(&b, Request::GroupForget { group }).await;
     assert!(note(&b, group).unwrap().get("number_check").is_none());
 }
@@ -403,7 +661,7 @@ async fn a_lone_peer_cannot_unlock_with_invalid_unbound_or_late_reports() {
     let stale = *requests(&b, group).last().unwrap();
     state.expire_numbers_test(group);
     reply(&a, &b, group, stale, None).await;
-    waiting(&b, group).await;
+    waiting(&b, group, false).await;
     assert_eq!(state.number_report_test(group), None);
     wait_until("new collection after failed cooldown", &b, || {
         requests(&b, group).len() == 4
@@ -474,4 +732,197 @@ async fn missing_outbox_seeds_only_the_local_note_and_repairs_the_interrupted_se
             .iter()
             .any(|row| row["message_id"] == hex::encode(ids[0]))
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn desktop_send_finishes_early_after_the_last_answer() {
+    use crate::node::tests::group_status::{
+        posts::post,
+        reads::{grant, read},
+    };
+
+    let (mut a, mut b) = (Peer::new("a"), Peer::new("b"));
+    start(&mut a, &[&b]).await;
+    b.start_direct_with(&[&a], false, true, true).await;
+    let group = group_of(&a, &[&b]).await;
+    prepare(&[&a, &b]);
+    let (_, pass) = grant(&b, "test.groups", a.id).await;
+    let first = read(&b, post(&pass, group, "before")).await;
+    assert_eq!(first["seq"], 1);
+    a.node().state.catchup_hold_replies_test(true);
+    rejoin(&a, &b, group).await;
+    let state = &b.node().state;
+    state.resume_catchup_for_test();
+    wait_until("number request", &b, || !requests(&b, group).is_empty()).await;
+
+    let send = read(&b, post(&pass, group, "after"));
+    tokio::pin!(send);
+    assert!(
+        timeout(Duration::from_millis(100), &mut send)
+            .await
+            .is_err()
+    );
+    a.node().state.catchup_hold_replies_test(false);
+    let sent = timeout(Duration::from_secs(5), send).await.unwrap();
+    assert_eq!(sent["queued"], true);
+    assert_eq!(sent["seq"], 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn desktop_number_wait_holds_send_and_retract_until_saved() {
+    use crate::node::tests::group_status::{
+        posts::{post, retract},
+        reads::{grant, read},
+    };
+
+    let (mut a, mut b) = (Peer::new("a"), Peer::new("b"));
+    start(&mut a, &[&b]).await;
+    b.start_direct_with(&[&a], false, true, true).await;
+    let group = group_of(&a, &[&b]).await;
+    prepare(&[&a, &b]);
+    let (_, pass) = grant(&b, "test.groups", a.id).await;
+    let first = read(&b, post(&pass, group, "before")).await;
+    assert_eq!(first["seq"], 1);
+    // A signed report above this process's record requires the full window.
+    keep_old_proof(&b, &a, group, 8).await;
+    a.node().state.catchup_hold_replies_test(true);
+    rejoin(&a, &b, group).await;
+    let state = &b.node().state;
+    state.resume_catchup_for_test();
+    wait_until("number request", &b, || !requests(&b, group).is_empty()).await;
+
+    let send = read(&b, post(&pass, group, "after"));
+    let undo = read(&b, retract(&pass, group, first["msg_id"].as_str().unwrap()));
+    tokio::pin!(send, undo);
+    for call in [&mut send, &mut undo] {
+        assert!(timeout(Duration::from_millis(100), call).await.is_err());
+    }
+    a.node().state.catchup_hold_replies_test(false);
+    wait_until("number answer", &b, || {
+        state.number_report_test(group) == Some(8)
+    })
+    .await;
+    assert!(
+        timeout(Duration::from_millis(200), &mut send)
+            .await
+            .is_err()
+    );
+    state.expire_numbers_test(group);
+    let (sent, undone) = timeout(Duration::from_secs(5), async { tokio::join!(send, undo) })
+        .await
+        .unwrap();
+    assert_eq!(sent["queued"], true);
+    assert_eq!(undone["queued"], true);
+    let mut seqs = [
+        sent["seq"].as_u64().unwrap(),
+        undone["seq"].as_u64().unwrap(),
+    ];
+    seqs.sort();
+    assert_eq!(seqs, [9, 10]);
+}
+
+async fn paused_rejoin() -> (Peer, Peer, NodeId) {
+    let (mut a, mut b) = (Peer::new("a"), Peer::new("b"));
+    start(&mut a, &[&b]).await;
+    start(&mut b, &[&a]).await;
+    let group = group_of(&a, &[&b]).await;
+    prepare(&[&a, &b]);
+    // No earlier commit, so even an immediate answer needs the full window.
+    rejoin(&a, &b, group).await;
+    (a, b, group)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn number_wait_follows_late_dispatch_deadline() {
+    let (_a, b, group) = paused_rejoin().await;
+    let state = &b.node().state;
+    let window = Duration::from_secs(2);
+    state.catchup_set_answer_wait_test(window);
+    let send = request(&b, text(group));
+    tokio::pin!(send);
+    // Dispatch three seconds late. Even with the two-second save allowance,
+    // a wait measured from the send would end a second before collection.
+    assert!(timeout(Duration::from_secs(3), &mut send).await.is_err());
+    assert!(requests(&b, group).is_empty());
+    state.resume_catchup_for_test();
+    assert_eq!(
+        timeout(Duration::from_secs(5), send).await.unwrap()["seq"],
+        1
+    );
+    assert!(!requests(&b, group).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn number_wait_caps_a_send_without_dispatch() {
+    let (_a, b, group) = paused_rejoin().await;
+    let state = &b.node().state;
+    let cap = Duration::from_millis(500);
+    state.catchup_set_number_wait_cap_test(cap);
+    let began = tokio::time::Instant::now();
+    let response = timeout(Duration::from_secs(2), b.node().request(text(group)))
+        .await
+        .unwrap();
+    assert!(began.elapsed() >= cap);
+    assert_eq!(
+        response.error.as_deref(),
+        Some(crate::groups::admission::NUMBER_WAIT)
+    );
+    assert!(requests(&b, group).is_empty());
+    assert!(state.checking_numbers(group));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn number_wait_limits_save_time_after_late_dispatch() {
+    let (_a, b, group) = paused_rejoin().await;
+    let state = &b.node().state;
+    let window = Duration::from_secs(2);
+    state.catchup_set_answer_wait_test(window);
+    let send = b.node().request(text(group));
+    tokio::pin!(send);
+    assert!(timeout(Duration::from_secs(1), &mut send).await.is_err());
+    assert!(requests(&b, group).is_empty());
+    let resumed = tokio::time::Instant::now();
+    state.resume_catchup_for_test();
+    wait_until("number answer", &b, || {
+        state.number_report_test(group).is_some()
+    })
+    .await;
+    // Keep the answer in memory. The waiter must notice the new deadline
+    // and stop after its save allowance even though the check stays live.
+    state.quiet_catchup_for_test();
+    let response = timeout(Duration::from_secs(6), send).await.unwrap();
+    assert!(resumed.elapsed() >= window + Duration::from_secs(2));
+    assert_eq!(
+        response.error.as_deref(),
+        Some(crate::groups::admission::NUMBER_WAIT)
+    );
+    assert!(state.checking_numbers(group));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_early_save_keeps_the_send_locked() {
+    let (mut a, mut b) = (Peer::new("a"), Peer::new("b"));
+    start(&mut a, &[&b]).await;
+    start(&mut b, &[&a]).await;
+    let group = group_of(&a, &[&b]).await;
+    prepare(&[&a, &b]);
+    assert_eq!(request(&b, text(group)).await["seq"], 1);
+    rejoin(&a, &b, group).await;
+    let file = b.dir.0.join("control.sock.groupstate.json");
+    std::fs::rename(&file, file.with_extension("backup")).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let state = &b.node().state;
+    state.resume_catchup_for_test();
+    wait_until("failed early save", &b, || {
+        state.number_report_test(group).is_some() && !state.checking_numbers(group)
+    })
+    .await;
+    assert!(state.groups.unchecked_rejoin(group, b.id).is_some());
+    waiting(&b, group, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dispatched_retries_and_late_higher_answers_prevent_early_save() {
+    let (a, b, group) = paused_rejoin().await;
+    b.node().state.check_number_transitions_test(group, a.id);
 }

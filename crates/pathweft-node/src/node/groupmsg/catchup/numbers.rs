@@ -40,6 +40,10 @@ pub(super) struct Collection {
     probe_at: Option<Instant>,
     /// None means no answer, Some(0) an authenticated empty answer.
     highest: Option<u64>,
+    // Independent of routes and retry state. Remember the first request so
+    // cancelling an unwritten retry cannot erase an earlier dispatch.
+    unanswered: BTreeMap<NodeId, Uuid>,
+    full_window: bool,
     save_retry: Option<Instant>,
 }
 
@@ -52,8 +56,24 @@ impl Collection {
             deadline: None,
             probe_at: None,
             highest: None,
+            unanswered: BTreeMap::new(),
+            full_window: false,
             save_retry: None,
         }
+    }
+
+    fn can_finish_early(&self) -> bool {
+        !self.full_window && self.highest.is_some() && self.unanswered.is_empty()
+    }
+
+    fn confirm_early(&mut self, floor: u64, reliable: bool) -> bool {
+        if !reliable || self.highest != Some(floor) || !self.can_finish_early() {
+            self.full_window = true;
+            return false;
+        }
+        // Close reply admission under the same lock as the final floor check.
+        self.deadline = Some(Instant::now());
+        true
     }
 
     pub(super) fn next_wait(&self) -> Option<Instant> {
@@ -92,6 +112,8 @@ impl Collection {
             }
             *attempt = Attempt::new(attempt.via);
         }
+        self.unanswered.clear();
+        self.full_window = false;
         self.deadline = None;
         self.probe_at = None;
         self.armed = false;
@@ -148,11 +170,16 @@ impl Collection {
         // Register before transmit: an immediate answer must find its exact
         // request. Later suppliers and retries never extend this window.
         self.deadline.get_or_insert(now + wait);
+        self.unanswered.entry(peer).or_insert(id);
         row.status = Status::Awaiting(id, binding);
         true
     }
 
     pub(super) fn unregister(&mut self, peer: NodeId, id: Uuid) {
+        // The transport unregisters only when no frame was written.
+        if self.unanswered.get(&peer) == Some(&id) {
+            self.unanswered.remove(&peer);
+        }
         if let Some(row) = self.peers.get_mut(&peer)
             && matches!(row.status, Status::Awaiting(expected, _) if expected == id)
         {
@@ -227,6 +254,49 @@ impl CatchUpRuntime {
 
 impl State {
     #[cfg(test)]
+    pub(crate) fn check_number_transitions_test(&self, group: NodeId, peer: NodeId) {
+        let rejoin = self
+            .groups
+            .unchecked_rejoin(group, self.identity.id())
+            .unwrap();
+        let mut check = Collection::new(rejoin);
+        check.highest = Some(1); // Another member already answered.
+        check.peers.insert(peer, Attempt::new(Via::Contact));
+        assert!(check.can_finish_early()); // Never dispatched.
+        let register = |check: &mut Collection, id| {
+            assert!(check.register(
+                &RequestSeed::Number(rejoin),
+                peer,
+                id,
+                RequestBinding::ContactPlain,
+                Duration::from_secs(45)
+            ));
+        };
+        let id = Uuid::new_v4();
+        register(&mut check, id);
+        check.unregister(peer, id);
+        assert!(check.can_finish_early()); // No bytes written.
+        register(&mut check, Uuid::new_v4());
+        check.contact_changed(peer, true);
+        assert!(!check.can_finish_early());
+        check.peers.insert(peer, Attempt::new(Via::Contact));
+        let retry = Uuid::new_v4();
+        register(&mut check, retry);
+        check.unregister(peer, retry);
+        let row = check.peers.get_mut(&peer).unwrap();
+        row.failures = REQUEST_ATTEMPTS;
+        row.retry_at = Some(Instant::now() + Duration::from_secs(60));
+        assert!(!check.can_finish_early());
+        check.unanswered.remove(&peer);
+        let captured = check.highest.unwrap();
+        assert!(check.can_finish_early());
+        check.highest = Some(2); // Between capture and the store read returning.
+        assert!(!check.confirm_early(captured, true));
+        assert_eq!(check.highest, Some(2));
+        assert!(!check.can_finish_early());
+    }
+
+    #[cfg(test)]
     pub(crate) fn number_report_test(&self, group: NodeId) -> Option<u64> {
         self.groupmsg
             .catchup
@@ -263,6 +333,82 @@ impl State {
         }
         drop(runtime);
         self.groupmsg.catchup_wake.notify_one();
+    }
+
+    /// A live window still counts if the route vanished after dispatch.
+    /// Before dispatch include reachable peers awaiting a capability probe,
+    /// but never wait through a failed peer's hour-long cooldown.
+    pub(in crate::node) fn checking_numbers(&self, group: NodeId) -> bool {
+        let owner = self.identity.id();
+        let Some(rejoin) = self.groups.unchecked_rejoin(group, owner) else {
+            return false;
+        };
+        if !self.protected_links {
+            return false;
+        }
+        let eligible = self.eligible_suppliers(group, owner);
+        let runtime = self.groupmsg.catchup.lock().unwrap();
+        let Some(state) = runtime.groups.get(&group) else {
+            return !eligible.is_empty();
+        };
+        if let Some(check) = &state.numbers
+            && check.rejoin == rejoin
+        {
+            if !check.probing() {
+                return false;
+            }
+            if let Some(end) = check.deadline {
+                return Instant::now() < end || check.highest.is_some();
+            }
+        }
+        eligible.iter().any(|peer| {
+            state
+                .peers
+                .get(peer)
+                .and_then(|row| row.number_cooldown)
+                .is_none_or(|until| until <= Instant::now())
+        })
+    }
+
+    /// The running collection's deadline for this group's current re-join, if
+    /// one has been dispatched.
+    fn number_deadline(&self, group: NodeId) -> Option<Instant> {
+        let rejoin = self.groups.unchecked_rejoin(group, self.identity.id())?;
+        let runtime = self.groupmsg.catchup.lock().unwrap();
+        let check = runtime.groups.get(&group)?.numbers.as_ref()?;
+        (check.rejoin == rejoin).then_some(check.deadline).flatten()
+    }
+
+    /// No send or membership lock is held. The normal commit path checks
+    /// membership and the durable floor again after the worker saves it.
+    pub(in crate::node::groupmsg) async fn wait_for_numbers(&self, group: NodeId) -> Result<()> {
+        let owner = self.identity.id();
+        let Some(rejoin) = self.groups.unchecked_rejoin(group, owner) else {
+            return Ok(());
+        };
+        self.request_number_check(group);
+        // The collection's deadline starts at its first registered request,
+        // which can come a little after this send (a capability probe or a
+        // paced lane). Follow that deadline, plus time to save the result, and
+        // never wait longer than NUMBER_WAIT_CAP when nothing is dispatched.
+        #[cfg(not(test))]
+        let cap = Instant::now() + NUMBER_WAIT_CAP;
+        #[cfg(test)]
+        let cap = Instant::now() + self.groupmsg.catchup.lock().unwrap().timing.number_wait_cap;
+        while self.checking_numbers(group) {
+            let end = self
+                .number_deadline(group)
+                .map_or(cap, |deadline| (deadline + Duration::from_secs(2)).min(cap));
+            if Instant::now() >= end || self.groups.unchecked_rejoin(group, owner) != Some(rejoin) {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        ensure!(
+            self.groups.unchecked_rejoin(group, owner).is_none(),
+            crate::groups::admission::NUMBER_WAIT
+        );
+        Ok(())
     }
 
     pub(super) fn stage_number_reply(
@@ -335,7 +481,9 @@ impl State {
             return;
         }
         check.peers.get_mut(&peer).unwrap().status = Status::Answered;
+        check.unanswered.remove(&peer);
         check.highest = Some(check.highest.unwrap_or_default().max(floor));
+        self.groupmsg.catchup_wake.notify_one();
         if let Some(rid) = record {
             runtime.clear_record_request_for_reply(
                 peer,
@@ -344,6 +492,45 @@ impl State {
                 id,
             );
         }
+    }
+
+    /// Confirm the last send this process saw durably reserved and queued.
+    /// message_job raises the store floor to the forget note, if present.
+    /// A marker-only note or a seeded outbox alone cannot qualify.
+    async fn reliable_number_floor(&self, group: NodeId, highest: u64) -> bool {
+        let Some((_, seq)) = self
+            .groupmsg
+            .committed_numbers
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(id, _)| *id == group)
+            .copied()
+        else {
+            return false;
+        };
+        if highest > seq {
+            return false;
+        }
+        let boxes = Arc::clone(&self.groupmsg.outboxes);
+        let admission = Arc::clone(&self.groups.admission);
+        self.groups
+            .message_job(
+                Arc::clone(&self.identity),
+                group,
+                || false,
+                move |store, _, _| {
+                    let note = admission.message_note(group);
+                    let queued = boxes
+                        .lock()
+                        .unwrap()
+                        .get(group)
+                        .map(|row| row.enqueued_through());
+                    Ok(store.next_seq() - 1 == seq && (note == Some(seq) || queued == Some(seq)))
+                },
+            )
+            .await
+            .unwrap_or(false)
     }
 
     /// Number reports concern only our own signatures, not historical
@@ -372,6 +559,7 @@ impl State {
         }
         let now = Instant::now();
         let mut dispatch = Vec::new();
+        let mut early = false;
         let finish = {
             let mut runtime = self.groupmsg.catchup.lock().unwrap();
             let timing = runtime.timing;
@@ -396,6 +584,8 @@ impl State {
                 check
                     .peers
                     .retain(|peer, row| ready.get(peer) == Some(&row.via));
+                // Decided before newly reachable members are added: D-85 counts only members already asked.
+                early = check.can_finish_early();
                 for (peer, via) in ready {
                     if let std::collections::btree_map::Entry::Vacant(slot) =
                         check.peers.entry(peer)
@@ -440,10 +630,24 @@ impl State {
                 {
                     check.expire(&mut state.peers, now, timing.failed_cooldown);
                 }
-                None
+                check.highest.filter(|_| early)
             }
         };
         if let Some(floor) = finish {
+            if early {
+                let reliable = self.reliable_number_floor(group, floor).await;
+                let mut runtime = self.groupmsg.catchup.lock().unwrap();
+                let Some(check) = runtime.group_mut(group).numbers.as_mut() else {
+                    return;
+                };
+                if check.rejoin != rejoin {
+                    return;
+                }
+                if !check.confirm_early(floor, reliable) {
+                    self.groupmsg.catchup_wake.notify_one();
+                    return;
+                }
+            }
             let saved = self
                 .groups
                 .complete_number_check(group, owner, rejoin, floor)

@@ -7,7 +7,7 @@
 //! `Runtime::speed_up_catchup` and never wait real ten-second or hour-long intervals.
 use super::*;
 use crate::groups::messages::{ServedCatchup, SyncInput};
-use crate::groups::messages_api::CatchupSnapshot;
+use crate::groups::messages_api::{CatchupSnapshot, MembershipPeriods, membership_periods};
 use crate::sessions::SessionError;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use pathweft_core::group::{EventId, History, LogTip, MessageFingerprint, Resolver};
@@ -26,6 +26,9 @@ mod numbers;
 
 /// Wait 45 seconds for an answer (§4.2, D-50(3)).
 const ANSWER_WAIT: Duration = Duration::from_secs(45);
+/// The longest a desktop app send waits for a number check that has not been dispatched yet
+/// (§4.4); a dispatched one is followed to its own deadline, never past this.
+const NUMBER_WAIT_CAP: Duration = Duration::from_secs(60);
 /// Try each request up to three times total (§4.2, D-50(3)).
 const REQUEST_ATTEMPTS: u8 = 3;
 /// Use at most three eligible suppliers per trigger (§4.2, D-50(3)).
@@ -83,6 +86,8 @@ const MAX_PENDING_REPLIES_PER_PAIR: usize = 2;
 #[derive(Clone, Copy, Debug)]
 struct Timing {
     answer_wait: Duration,
+    #[cfg(test)]
+    number_wait_cap: Duration,
     lane_interval: Duration,
     sync_reply_interval: Duration,
     completed_cooldown: Duration,
@@ -94,6 +99,8 @@ impl Default for Timing {
     fn default() -> Self {
         Self {
             answer_wait: ANSWER_WAIT,
+            #[cfg(test)]
+            number_wait_cap: NUMBER_WAIT_CAP,
             lane_interval: LANE_INTERVAL,
             sync_reply_interval: SYNC_REPLY_INTERVAL,
             completed_cooldown: COMPLETED_COOLDOWN,
@@ -108,6 +115,7 @@ impl Timing {
     fn fast() -> Self {
         Self {
             answer_wait: Duration::from_millis(1000),
+            number_wait_cap: NUMBER_WAIT_CAP,
             lane_interval: Duration::from_millis(4),
             sync_reply_interval: Duration::from_millis(4),
             completed_cooldown: Duration::from_millis(60),
@@ -222,18 +230,18 @@ struct CatchupReplyWrite {
 
 #[derive(Default)]
 struct HistoryCache {
-    entries: VecDeque<(u64, Vec<LogTip>, Option<BTreeSet<NodeId>>)>,
+    entries: VecDeque<(u64, Vec<LogTip>, Option<MembershipPeriods>)>,
 }
 
 impl HistoryCache {
-    fn get(&self, revision: u64, tips: &[LogTip]) -> Option<Option<BTreeSet<NodeId>>> {
+    fn get(&self, revision: u64, tips: &[LogTip]) -> Option<Option<MembershipPeriods>> {
         self.entries
             .iter()
             .find(|(rev, key, _)| *rev == revision && key.as_slice() == tips)
             .map(|(_, _, value)| value.clone())
     }
 
-    fn insert(&mut self, revision: u64, tips: Vec<LogTip>, value: Option<BTreeSet<NodeId>>) {
+    fn insert(&mut self, revision: u64, tips: Vec<LogTip>, value: Option<MembershipPeriods>) {
         if let Some(slot) = self
             .entries
             .iter_mut()
@@ -1164,6 +1172,11 @@ impl State {
     }
 
     #[cfg(test)]
+    pub(crate) fn catchup_set_number_wait_cap_test(&self, cap: Duration) {
+        self.groupmsg.catchup.lock().unwrap().timing.number_wait_cap = cap;
+    }
+
+    #[cfg(test)]
     pub(crate) fn catchup_set_answer_wait_test(&self, wait: Duration) {
         self.groupmsg.catchup.lock().unwrap().timing.answer_wait = wait;
     }
@@ -1274,7 +1287,7 @@ impl State {
         revision: u64,
         snapshot: &CatchupSnapshot,
         needed: &BTreeSet<Vec<LogTip>>,
-    ) -> BTreeMap<Vec<LogTip>, Option<BTreeSet<NodeId>>> {
+    ) -> BTreeMap<Vec<LogTip>, Option<MembershipPeriods>> {
         let mut out = BTreeMap::new();
         let mut missing = Vec::new();
         {
@@ -1304,9 +1317,9 @@ impl State {
                     }
                 }
                 let value = history
-                    .view_at(*group.as_bytes(), tips, &mut resolver)
+                    .resolution_at(*group.as_bytes(), tips, &mut resolver)
                     .ok()
-                    .map(|view| view.members.into_keys().collect::<BTreeSet<_>>());
+                    .map(|(resolution, _)| membership_periods(&resolution));
                 resolved.push((tips.clone(), value));
             }
             tokio::task::yield_now().await;
@@ -1320,6 +1333,19 @@ impl State {
         out
     }
 
+    #[cfg(test)]
+    pub(crate) async fn catchup_catalog_size_for_test(
+        &self,
+        group: NodeId,
+        requester: NodeId,
+    ) -> usize {
+        let snapshot = self.snapshot_for(group).await.unwrap();
+        self.project_catalog(group, &snapshot, requester, snapshot.revision)
+            .await
+            .unwrap()
+            .len()
+    }
+
     async fn project_catalog(
         &self,
         group: NodeId,
@@ -1330,9 +1356,9 @@ impl State {
         if snapshot.revision != expected_revision {
             return None;
         }
-        if !snapshot.current_members.contains(&requester) {
+        let Some(period) = snapshot.current_periods.get(&requester) else {
             return Some(BTreeSet::new());
-        }
+        };
         let mut needed = BTreeSet::new();
         for meta in &snapshot.catalog {
             needed.insert(canonical_tips(&meta.tips));
@@ -1350,7 +1376,7 @@ impl State {
                 .get(&main_tips)
                 .and_then(|view| view.as_ref())
                 .is_some_and(|members| {
-                    members.contains(&requester) && members.contains(&meta.author)
+                    members.get(&requester) == Some(period) && members.contains_key(&meta.author)
                 });
             if !main_ok {
                 continue;
@@ -1362,7 +1388,8 @@ impl State {
                         .get(&tips)
                         .and_then(|view| view.as_ref())
                         .is_some_and(|members| {
-                            members.contains(&requester) && members.contains(&retract.author)
+                            members.get(&requester) == Some(period)
+                                && members.contains_key(&retract.author)
                         })
                 }
                 None => true,
@@ -4945,7 +4972,8 @@ mod tests {
         let mut cache = HistoryCache::default();
         let missing = vec![[0x11_u8; 8]];
         let resolved = vec![[0x22_u8; 8]];
-        let members: BTreeSet<NodeId> = [Identity::generate().unwrap().id()].into_iter().collect();
+        let members =
+            MembershipPeriods::from([(Identity::generate().unwrap().id(), BTreeSet::new())]);
         cache.insert(7, missing.clone(), None);
         cache.insert(7, resolved.clone(), Some(members.clone()));
         cache.drop_missing();

@@ -2,11 +2,17 @@
 
 **What this is.** The owner's decisions for private groups, in plain language. Technical detail: [membership log spec](groups-membership-spec.md), [identity v2](identity-v2-spec.md) and [forward secrecy specification](forward-secrecy-spec.md).
 
-**Status, 4 Dec 2026.** The signed membership rules are built in the shared Rust library. The desktop node and CLI can keep and edit a group locally and move its events by hand. See [local group membership](groups-node.md). Network delivery and joining are later work. The [group-messages spec](group-messages-spec.md) records the decided design for messages. The pending list tracks what remains.
+**Status, 21 Dec 2026.** The signed membership rules are built in the shared Rust library. The desktop node and CLI can keep and edit a group locally and move its events by hand. See [local group membership](groups-node.md). Direct invitations and membership updates are built. The [group-messages spec](group-messages-spec.md) records the decided design for messages. The pending list tracks what remains.
 
 Design started with the owner on 19 November 2026, after announcement feeds ([feeds spec](feeds-spec.md)). Research: groups, moderation and reach. Pathweft stays the base layer: it decides what is necessary for the network and for privacy, and leaves the rest to apps ([principle](app-interface.md)).
 
 ## Decided
+
+**Returning to a group (D-82).** If you left or were removed, you can
+accept another invitation without forgetting the group. Your earlier
+messages stay on this phone. You do not get messages from the time you
+were out. If the two membership histories disagree, the invitation
+closes and your copy stays unchanged.
 
 1. **Delivery: sealed copies first (decided 19 November 2026).** A group message is sent to each member as an ordinary end-to-end encrypted private message, so it reuses the existing contact, outbox, receipt, relay-mailbox and discovery machinery. Relays see only private messages. Removing a member means no longer sending to them; there is no group key to rotate. Cost grows with group size, so the first version caps a group at about 25 members and Pathweft tells the app the cost (platform versus app). A shared group key (one message for everyone, rekey on removal) may be added later for large groups or broadcast radios; the membership rules should be the same, so apps need not change. Forward secrecy is a separate topic that covers one-to-one messages and groups together (decisions 6 to 10); its Double Ratchet is built behind a switch, off by default.
 

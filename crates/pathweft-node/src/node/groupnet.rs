@@ -334,6 +334,8 @@ struct Intake {
     /// Removed members this batch's removals are now owed to (E-70, D-65).
     #[serde(default)]
     pass_on: Vec<NodeId>,
+    #[serde(default)]
+    returned: Vec<NodeId>,
 }
 
 /// What became of a group payload from a contact.
@@ -1616,6 +1618,9 @@ impl State {
                 }
                 if result.announce {
                     self.group_network.announce(peer, group_id);
+                }
+                for contact in result.returned {
+                    self.group_network.announce(contact, group_id);
                 }
                 if !result.pass_on.is_empty() {
                     // The marks are saved: pass the removals on now, not at the next tick.

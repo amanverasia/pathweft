@@ -35,6 +35,7 @@ internal object GroupPagesModel {
         val person = GroupsUse.inviterLabel(invitation, names)
         val lines = listOfNotNull(
             GroupsUse.phaseText(invitation),
+            GroupsUse.returnNote(invitation),
             texts.text(if (invitation.outbound) ChatsMsg.INVITATION_TO else ChatsMsg.INVITATION_FROM, person)
                 .takeIf { !invitation.outbound || invitation.inviterId != null },
             GroupsUse.expiryText(invitation.expiresMs, nowMs),

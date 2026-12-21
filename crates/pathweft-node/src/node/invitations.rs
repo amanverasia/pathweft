@@ -1896,7 +1896,26 @@ impl State {
                         &stage.proposal(owner)?,
                         &stage.proof,
                     ) {
-                        Ok(preview) => {
+                        Ok(mut preview) => {
+                            let retained = self
+                                .group_request(
+                                    Some(stage.group()),
+                                    Operation::InvitePreview {
+                                        inviter: stage.inviter(),
+                                        proof: stage.proof.clone(),
+                                        add: stage.add(owner)?,
+                                        message: stage.proposal(owner)?,
+                                    },
+                                )
+                                .await?;
+                            if retained["reason"].is_string() {
+                                stage.clear_proof(Phase::Declined);
+                                stage.preview = Some(retained);
+                                return self.close_stage(stage, now);
+                            }
+                            if retained["former"].is_string() {
+                                preview["former"] = retained["former"].clone();
+                            }
                             stage.phase = Phase::Ready;
                             stage.preview = Some(preview);
                         }
@@ -1921,17 +1940,27 @@ impl State {
                 let event = stage.confirmed_add(owner, &signed)?;
                 let add = event.id();
                 self.groups.admission.save_invitation_clock_floor(now)?;
-                self.group_request(
-                    Some(stage.group()),
-                    Operation::InviteJoin {
-                        inviter: stage.peer.node_id(),
-                        proof: stage.proof.clone(),
-                        add,
-                        signed_add: Box::new(event),
-                    },
-                )
-                .await?;
-                stage.clear_proof(Phase::Joined);
+                let outcome = self
+                    .group_request(
+                        Some(stage.group()),
+                        Operation::InviteJoin {
+                            inviter: stage.peer.node_id(),
+                            proof: stage.proof.clone(),
+                            add,
+                            signed_add: Box::new(event),
+                        },
+                    )
+                    .await?;
+                stage.clear_proof(if outcome["stale"] == true {
+                    Phase::Stale
+                } else if outcome["reason"] == "group_store_full" {
+                    Phase::Declined
+                } else {
+                    Phase::Joined
+                });
+                if outcome["reason"].is_string() {
+                    stage.preview = Some(outcome);
+                }
                 stage.decision = None;
             }
             (Kind::Decline, [response]) if response.packet_kind == Kind::NeedsAdmin => {
@@ -2117,7 +2146,7 @@ mod tests {
         RemovedAndForgotten,
     }
 
-    async fn invite_and_join(admin: &Peer, recipient: &Peer, group: NodeId) {
+    async fn offer_again(admin: &Peer, recipient: &Peer, group: NodeId, manual: bool) -> Stage {
         let state = &recipient.node().state;
         advance_pacing(admin, SPACING);
         advance_pacing(recipient, SPACING);
@@ -2125,8 +2154,12 @@ mod tests {
             admin.node(),
             Request::GroupInvite {
                 group,
-                contact: Some(recipient.id),
-                card: None,
+                contact: (!manual).then_some(recipient.id),
+                card: manual.then(|| {
+                    pathweft_core::ContactCard::new(recipient.key, None)
+                        .unwrap()
+                        .to_string()
+                }),
                 label: String::new(),
                 via: None,
                 lifetime_ms: None,
@@ -2134,8 +2167,8 @@ mod tests {
         )
         .await;
         let offer = serde_json::from_value(result["offer"].clone()).unwrap();
-        // Direct delivery hides a refusal. Import the same offer to expose its cause.
-        if state.invitations.matching(group, offer).is_none() {
+        if manual {
+            assert!(state.invitations.matching(group, offer).is_none());
             owner(
                 recipient.node(),
                 Request::GroupInviteImport {
@@ -2145,12 +2178,29 @@ mod tests {
             )
             .await;
         }
+        if !manual {
+            assert_eq!(
+                admin.node().state.invitations.get(group).unwrap().phase,
+                Phase::Delivered
+            );
+        }
         let incoming = state.invitations.matching(group, offer).unwrap();
         if incoming.phase == Phase::Collecting {
             advance_pacing(admin, SPACING);
             advance_pacing(recipient, SPACING);
             state.poll_invitation(&incoming).await.unwrap();
         }
+        state.invitations.matching(group, offer).unwrap()
+    }
+
+    async fn invite_and_join(admin: &Peer, recipient: &Peer, group: NodeId) {
+        let incoming = offer_again(admin, recipient, group, false).await;
+        assert_eq!(incoming.phase, Phase::Ready);
+        accept_offer(admin, recipient, group, incoming.offer()).await;
+    }
+
+    async fn accept_offer(admin: &Peer, recipient: &Peer, group: NodeId, offer: Uuid) {
+        let state = &recipient.node().state;
         advance_pacing(admin, SPACING);
         advance_pacing(recipient, SPACING);
         owner(
@@ -2178,13 +2228,16 @@ mod tests {
         }
     }
 
-    async fn reinvite(departure: Departure) {
+    async fn departed(departure: Departure) -> (Peer, Peer, NodeId) {
         let mut admin = Peer::new("admin");
         let mut recipient = Peer::new("recipient");
         start(&mut admin, &[&recipient], false).await;
         start(&mut recipient, &[&admin], false).await;
         let group = create(admin.node()).await;
         invite_and_join(&admin, &recipient, group).await;
+        if matches!(departure, Departure::Removed | Departure::Left) {
+            assert_eq!(post(&recipient, group, "before").await, 1);
+        }
         let (author, other) = match departure {
             Departure::Removed | Departure::RemovedAndForgotten => {
                 owner(
@@ -2229,19 +2282,77 @@ mod tests {
             owner(recipient.node(), Request::GroupForget { group }).await;
             assert!(!recipient.node().state.groups.knows_group(group));
         }
-        invite_and_join(&admin, &recipient, group).await;
+        (admin, recipient, group)
+    }
+
+    async fn post(peer: &Peer, group: NodeId, text: &str) -> u64 {
+        owner(
+            peer.node(),
+            Request::GroupMessageSend {
+                group,
+                text: text.into(),
+                lifetime_ms: None,
+                hops: None,
+            },
+        )
+        .await["seq"]
+            .as_u64()
+            .unwrap()
+    }
+
+    fn group_bytes(peer: &Peer, group: NodeId) -> Vec<u8> {
+        fs::read(
+            storage::state_path(&peer.node().state.control_socket, ".groups")
+                .unwrap()
+                .join(format!("{group}.json")),
+        )
+        .unwrap()
+    }
+
+    async fn reinvite(departure: Departure) {
+        let former = match departure {
+            Departure::Removed => Some("removed"),
+            Departure::Left => Some("left"),
+            _ => None,
+        };
+        let (mut admin, mut recipient, group) = departed(departure).await;
+        let incoming = offer_again(&admin, &recipient, group, false).await;
+        assert_eq!(incoming.phase, Phase::Ready);
+        assert_eq!(
+            incoming.preview.as_ref().unwrap()["former"].as_str(),
+            former
+        );
+        accept_offer(&admin, &recipient, group, incoming.offer()).await;
+        if former.is_some() {
+            // Model the empty number reply from a member (D-50). The retained
+            // message store alone must still advance the next sequence.
+            let groups = &recipient.node().state.groups;
+            if let Some(check) = groups.unchecked_rejoin(group, recipient.id) {
+                groups
+                    .complete_number_check(group, recipient.id, check, 0)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(post(&recipient, group, "after").await, 2);
+            let rows = owner(recipient.node(), Request::GroupMessages { group, start: 0 }).await;
+            assert!(
+                rows["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["text"] == "before" && row["seq"] == 1)
+            );
+        }
         stop(&mut admin).await;
         stop(&mut recipient).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "re-invite of a former member: retained group blocks incoming invitation admission"]
     async fn reinvite_after_removal() {
         reinvite(Departure::Removed).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "re-invite of a former member: retained group blocks incoming invitation admission"]
     async fn reinvite_after_leaving() {
         reinvite(Departure::Left).await;
     }
@@ -2254,6 +2365,334 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn reinvite_after_leaving_and_forgetting() {
         reinvite(Departure::LeftAndForgotten).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reinvite_reports_only_changes_after_the_first_join() {
+        let (a, r, g) = departed(Departure::Left).await;
+        for name in ["member_added", "role_changed", "key_change_approved"] {
+            assert!(events_named(&r, name).is_empty(), "{name}");
+        }
+        invite_and_join(&a, &r, g).await;
+        assert_eq!(events_named(&r, "member_added").len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reinvite_replay_of_the_first_offer_is_refused() {
+        let (a, r, g) = departed(Departure::Removed).await;
+        let state = &r.node().state;
+        let original = state
+            .invitations
+            .closed
+            .lock()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        let signed = original.signed_offer.unwrap();
+        let body = signed.verify(a.key, r.key, None).unwrap();
+        assert!(
+            state
+                .process_invitation(a.key, signed, &body)
+                .await
+                .is_err()
+        );
+
+        // A fresh live reference with the same signed proposal bypasses the
+        // closed offer ID, but its old add has already been removed.
+        let sender = &a.node().state;
+        let mut stale = sender
+            .invitations
+            .closed
+            .lock()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        stale.reference.offer = Uuid::new_v4();
+        stale.phase = Phase::Outbound;
+        let export = owner(a.node(), Request::GroupExport { group: g, start: 0 }).await;
+        stale.proof = vec![export["events"][0].as_str().unwrap().to_owned()];
+        stale.signed_add = Some(export["events"][1].as_str().unwrap().to_owned());
+        stale.signed_offer = Some(sender.sign_invite(&stale, Kind::Offer, &body).unwrap());
+        sender
+            .reserve_stage(stale.clone(), sender.invite_now().unwrap())
+            .unwrap();
+        advance_pacing(&a, SPACING);
+        advance_pacing(&r, SPACING);
+        let before = group_bytes(&r, g);
+        owner(
+            r.node(),
+            Request::GroupInviteImport {
+                reference: stale.reference.encode(),
+                via: None,
+            },
+        )
+        .await;
+        let closed = state.invitations.matching(g, stale.offer()).unwrap();
+        assert_eq!(closed.phase, Phase::Declined);
+        assert_eq!(
+            closed.preview.unwrap()["reason"],
+            "retained_history_conflicts"
+        );
+        assert_eq!(before, group_bytes(&r, g));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reinvite_conflicting_retained_history_is_refused() {
+        use pathweft_core::group::EventBody;
+        let (a, r, g) = departed(Departure::Removed).await;
+        let other = Identity::generate().unwrap();
+        let exported = owner(r.node(), Request::GroupExport { group: g, start: 2 }).await;
+        let removal =
+            Event::decode(&hex::decode(exported["events"][0].as_str().unwrap()).unwrap()).unwrap();
+        let admin = &a.node().state.identity;
+        let add = Event::sign(
+            admin,
+            *g.as_bytes(),
+            &[removal.id()],
+            EventBody::Add {
+                identity: other.public_key(),
+                replaces: None,
+                label: String::new(),
+            },
+        )
+        .unwrap();
+        let promote = Event::sign(
+            admin,
+            *g.as_bytes(),
+            &[add.id()],
+            EventBody::Promote(other.id()),
+        )
+        .unwrap();
+        let demote = Event::sign(
+            &other,
+            *g.as_bytes(),
+            &[promote.id()],
+            EventBody::Demote(a.id),
+        )
+        .unwrap();
+        owner(
+            r.node(),
+            Request::GroupIngest {
+                group: g,
+                contact: a.id,
+                events: [add, promote, demote]
+                    .iter()
+                    .map(|e| hex::encode(e.wire()))
+                    .collect(),
+            },
+        )
+        .await;
+        let before = group_bytes(&r, g);
+        let closed = offer_again(&a, &r, g, false).await;
+        assert_eq!(closed.phase, Phase::Declined);
+        assert_eq!(
+            closed.preview.unwrap()["reason"],
+            "retained_history_conflicts"
+        );
+        assert_eq!(before, group_bytes(&r, g));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reinvite_decline_leaves_the_retained_log_alone() {
+        let (a, r, g) = departed(Departure::Left).await;
+        let before = group_bytes(&r, g);
+        let offer = offer_again(&a, &r, g, false).await;
+        owner(
+            r.node(),
+            Request::GroupInviteDecline {
+                group: g,
+                offer: offer.offer(),
+            },
+        )
+        .await;
+        assert_eq!(before, group_bytes(&r, g));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reinvite_forget_is_refused_while_the_offer_is_open() {
+        let (a, r, g) = departed(Departure::Removed).await;
+        let offer = offer_again(&a, &r, g, false).await;
+        let response = r.node().request(Request::GroupForget { group: g }).await;
+        assert!(response.error.unwrap().contains("Accept or decline"));
+        owner(r.node(), Request::ContactBlock { contact: a.id }).await;
+        assert!(r.node().state.is_closed(g, offer.offer()));
+        owner(r.node(), Request::GroupForget { group: g }).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reinvite_at_sixteen_groups() {
+        let (a, r, g) = departed(Departure::Removed).await;
+        let mut groups = Vec::new();
+        for _ in 1..16 {
+            groups.push(create(r.node()).await);
+        }
+        let incoming = offer_again(&a, &r, g, false).await;
+        assert_eq!(incoming.phase, Phase::Ready);
+        let store = &r.node().state.groups.admission;
+        for group in &groups[..7] {
+            store
+                .reserve_invitation(*group, Uuid::new_v4(), true, 0)
+                .unwrap();
+        }
+        assert!(
+            store
+                .reserve_invitation(groups[7], Uuid::new_v4(), true, 0)
+                .unwrap_err()
+                .to_string()
+                .contains("pending invitation limit")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reinvite_by_import_of_a_retained_group() {
+        let (mut a, r, g) = departed(Departure::Left).await;
+        stop(&mut a).await;
+        start(&mut a, &[], false).await;
+        let incoming = offer_again(&a, &r, g, true).await;
+        assert_eq!(incoming.phase, Phase::Ready);
+        accept_offer(&a, &r, g, incoming.offer()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reinvite_restart_between_acceptance_and_confirmation() {
+        let (a, mut r, g) = departed(Departure::Left).await;
+        let incoming = offer_again(&a, &r, g, false).await;
+        // The just-fetched page still holds the contact pacing slot.
+        owner(
+            r.node(),
+            Request::GroupInviteAccept {
+                group: g,
+                offer: incoming.offer(),
+                add_event_id: None,
+            },
+        )
+        .await;
+        assert_eq!(
+            r.node().state.invitations.get(g).unwrap().phase,
+            Phase::Accepted
+        );
+        stop(&mut r).await;
+        start(&mut r, &[&a], false).await;
+        accept_offer(&a, &r, g, incoming.offer()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reinvite_published_add_arrives_first_through_d81() {
+        published_before_confirmation(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reinvite_removal_racing_confirmation_is_stale() {
+        published_before_confirmation(true).await;
+    }
+
+    async fn published_before_confirmation(removed_again: bool) {
+        let (a, r, g) = departed(Departure::Removed).await;
+        let incoming = offer_again(&a, &r, g, false).await;
+        let state = &r.node().state;
+        owner(
+            r.node(),
+            Request::GroupInviteAccept {
+                group: g,
+                offer: incoming.offer(),
+                add_event_id: None,
+            },
+        )
+        .await;
+        let saved = state.invitations.get(g).unwrap();
+        advance_pacing(&a, SPACING);
+        let reply = state
+            .exchange_invite(&saved, a.addr, saved.decision.clone().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(reply[0].packet_kind, Kind::Published);
+        let exported = owner(a.node(), Request::GroupExport { group: g, start: 3 }).await;
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let events = exported["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|wire| URL_SAFE_NO_PAD.encode(hex::decode(wire.as_str().unwrap()).unwrap()))
+            .collect();
+        state
+            .group_request(
+                Some(g),
+                Operation::NetworkEvents {
+                    sender: a.id,
+                    events,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(state.groups.group_members(g).unwrap().contains(&r.id));
+        if removed_again {
+            // R sees a signed removal after publication, before the original
+            // confirmation. The inviter still answers with the accepted add.
+            let removal = Event::sign(
+                &a.node().state.identity,
+                *g.as_bytes(),
+                &[saved.add(r.key).unwrap()],
+                pathweft_core::group::EventBody::Remove(r.id),
+            )
+            .unwrap();
+            owner(
+                r.node(),
+                Request::GroupIngest {
+                    group: g,
+                    contact: a.id,
+                    events: vec![hex::encode(removal.wire())],
+                },
+            )
+            .await;
+        }
+        let before = group_bytes(&r, g);
+        if removed_again {
+            advance_pacing(&a, SPACING);
+            advance_pacing(&r, SPACING);
+            state.poll_invitation(&saved).await.unwrap();
+            assert_eq!(
+                state
+                    .invitations
+                    .matching(g, incoming.offer())
+                    .unwrap()
+                    .phase,
+                Phase::Stale
+            );
+            assert!(!state.groups.group_members(g).unwrap().contains(&r.id));
+        } else {
+            accept_offer(&a, &r, g, incoming.offer()).await;
+        }
+        assert_eq!(before, group_bytes(&r, g));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reinvite_of_a_member_who_missed_its_removal() {
+        let mut a = Peer::new("admin");
+        let mut r = Peer::new("recipient");
+        start(&mut a, &[&r], false).await;
+        start(&mut r, &[&a], false).await;
+        let g = create(a.node()).await;
+        invite_and_join(&a, &r, g).await;
+        stop(&mut r).await;
+        owner(
+            a.node(),
+            Request::GroupRemove {
+                group: g,
+                member: r.id,
+            },
+        )
+        .await;
+        start(&mut r, &[&a], false).await;
+        let before = group_bytes(&r, g);
+        let incoming = offer_again(&a, &r, g, false).await;
+        assert_eq!(before, group_bytes(&r, g));
+        accept_offer(&a, &r, g, incoming.offer()).await;
+        let exported = owner(r.node(), Request::GroupExport { group: g, start: 0 }).await;
+        assert_eq!(exported["events"].as_array().unwrap().len(), 4);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3530,6 +3969,7 @@ mod tests {
             page: u16::try_from(MAX_EVENTS.div_ceil(MAX_GROUP_EVENTS)).unwrap(),
             proof: vec![hex::encode([0; MAX_EVENT_WIRE]); MAX_EVENTS - 1],
             preview: Some(json!({
+                "former":"removed",
                 "name": "n".repeat(pathweft_core::group::MAX_EVENT_WIRE),
                 "channel": "c".repeat(pathweft_core::MAX_CHANNEL_BYTES),
                 "members": vec![recipient.id(); pathweft_core::group::MAX_MEMBERS]

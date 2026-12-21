@@ -4,7 +4,7 @@ use super::reads::{deliveries, grant, message, read};
 use super::writes::change_while_waiting;
 use super::*;
 
-fn post(pass: &AppPass, group: NodeId, text: &str) -> AppRequest {
+pub(in crate::node::tests) fn post(pass: &AppPass, group: NodeId, text: &str) -> AppRequest {
     AppRequest::GroupSend {
         pass: copy_of(pass),
         group,
@@ -14,7 +14,7 @@ fn post(pass: &AppPass, group: NodeId, text: &str) -> AppRequest {
     }
 }
 
-fn retract(pass: &AppPass, group: NodeId, id: &str) -> AppRequest {
+pub(in crate::node::tests) fn retract(pass: &AppPass, group: NodeId, id: &str) -> AppRequest {
     AppRequest::GroupRetract {
         pass: copy_of(pass),
         group,

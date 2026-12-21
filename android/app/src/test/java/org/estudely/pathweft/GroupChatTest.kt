@@ -6,6 +6,38 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class GroupChatTest {
+    @Test fun numberCheckKeepsTheDraftUntilThePostIsActuallyQueued() {
+        val pending = JSONObject("""{"ok":true,"result":{"queued":false,"deferred":"checking_numbers"}}""")
+        assertTrue(GroupChat.checkingNumbers(pending))
+        assertFalse(GroupChat.outcome(pending, false).queued)
+        val note = "Waiting to check your old message numbers. Connect to another member to send."
+        val failed = JSONObject().put("ok", false).put("error", note)
+        assertFalse(GroupChat.checkingNumbers(failed))
+        assertFalse(GroupChat.outcome(failed, false).queued)
+        assertEquals(note, GroupChat.outcome(failed, false).note)
+        val sent = JSONObject("""{"ok":true,"result":{"queued":true,"fanout_copies":1}}""")
+        assertFalse(GroupChat.checkingNumbers(sent))
+        assertTrue(GroupChat.outcome(sent, false).queued)
+    }
+
+    @Test fun aWaitingPostPollsUntilTheCheckEndsAndIsSentOnce() {
+        val until = 62_000L
+        fun reach(json: String) = JSONObject(json)
+        val checking = reach("""{"ok":true,"result":{"total":3,"checking_numbers":true}}""")
+        val stalled = reach("""{"ok":true,"result":{"total":3,"checking_numbers":false}}""")
+        val done = reach("""{"ok":true,"result":{"total":3}}""")
+        val busy = JSONObject().put("ok", false).put("error", GroupChat.BUSY)
+        val stopped = JSONObject().put("ok", false).put("error", "Start the network first")
+        assertEquals(GroupChat.NumberStep.POLL, GroupChat.numberStep(checking, 1_000, until))
+        // A full worker queue is not the end of the wait.
+        assertEquals(GroupChat.NumberStep.POLL, GroupChat.numberStep(busy, 1_000, until))
+        assertEquals(GroupChat.NumberStep.STOP, GroupChat.numberStep(stopped, 1_000, until))
+        assertEquals(GroupChat.NumberStep.FAIL, GroupChat.numberStep(stalled, 1_000, until))
+        assertEquals(GroupChat.NumberStep.RESUBMIT, GroupChat.numberStep(done, 1_000, until))
+        // Past the limit nothing is sent again, whatever the node says.
+        for (reply in listOf(checking, busy, done)) assertEquals(GroupChat.NumberStep.FAIL, GroupChat.numberStep(reply, until, until))
+    }
+
     @Test fun nameAndTextHaveDifferentWireLimits() {
         assertNull(GroupChat.nameProblem("Team 1"))
         for (bad in listOf("", "One  two", " Three", "Four ", "Café", "X".repeat(49))) {

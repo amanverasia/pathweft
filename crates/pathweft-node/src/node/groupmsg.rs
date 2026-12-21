@@ -307,6 +307,9 @@ pub(super) struct Runtime {
     /// the last place, so no signed item is left without a record. The restart repair takes it
     /// as well, as does group forget until its outbox and history are gone.
     pub(super) send_commit: Arc<tokio::sync::Mutex<()>>,
+    // Matching this process's last commit checks for rollback since that
+    // commit. It cannot rule out number reuse before this process started.
+    committed_numbers: Mutex<VecDeque<(NodeId, u64)>>,
     support: Mutex<HashMap<NodeId, Support>>,
     /// What the node has learned about a group-only member's support, per (group, peer) and apart
     /// from the contact path's per-peer state: a challenge sent in one group is answered in that
@@ -389,6 +392,7 @@ impl Runtime {
             catchup_wake: Arc::new(Notify::new()),
             proof_lost: Arc::default(),
             send_commit: Arc::new(tokio::sync::Mutex::new(())),
+            committed_numbers: Mutex::default(),
             support: Mutex::new(HashMap::new()),
             scoped_support: Mutex::new(HashMap::new()),
             proof_retry: Mutex::new(HashMap::new()),
@@ -1103,6 +1107,12 @@ impl State {
     /// marked for repair if a send stops between saving the item and queueing it.
     fn reserve_group_slot(&self, group: NodeId) -> Result<()> {
         self.make_group_room(group)?;
+        // A failed or cancelled reservation must not leave an older witness.
+        self.groupmsg
+            .committed_numbers
+            .lock()
+            .unwrap()
+            .retain(|(id, _)| *id != group);
         self.groupmsg.reconciled.lock().unwrap().remove(&group);
         Ok(())
     }
@@ -1335,6 +1345,22 @@ impl State {
         let owner = self.identity.id();
         self.groups.app_group_admin(group, owner, &channel).await?;
         let budget = gob::DeliveryBudget::new(lifetime_ms, hops)?;
+        match &caller {
+            // Android serializes JNI calls behind one bridge, so a host call
+            // never waits here: it would hold link events, reads and Stop for
+            // the whole collection. The built-in chat gets a deferral and polls
+            // `group_reach`; another app gets NUMBER_WAIT from the signing gate
+            // at once, as before, and the check still starts.
+            GroupCaller::Host { own_chat, .. } => {
+                if self.groups.unchecked_rejoin(group, owner).is_some() {
+                    self.request_number_check(group);
+                    if *own_chat && self.checking_numbers(group) {
+                        return Ok(json!({"queued":false,"deferred":"checking_numbers"}));
+                    }
+                }
+            }
+            GroupCaller::Pass(_) => self.wait_for_numbers(group).await?,
+        }
         let commit = Arc::clone(&self.groupmsg.send_commit).lock_owned().await;
         self.authenticate_groups(&caller)?;
         ensure!(
@@ -1407,6 +1433,7 @@ impl State {
     ) -> Result<Value> {
         self.ensure_not_personal("keep personal groups")?;
         let budget = gob::DeliveryBudget::new(lifetime_ms, hops)?;
+        self.wait_for_numbers(group).await?;
         // One send commit at a time. Room first: a full outbox spends no sequence number and
         // writes nothing, and nothing else can take the place between this check and the
         // record below.
@@ -1435,6 +1462,7 @@ impl State {
         self.ensure_not_personal("keep personal groups")?;
         let target: MessageId = parse_message_id(target)?;
         let budget = gob::DeliveryBudget::new(lifetime_ms, hops)?;
+        self.wait_for_numbers(group).await?;
         let _commit = self.groupmsg.send_commit.lock().await;
         let repaired = self.begin_group_send(group).await?;
         let blocked = from_app.then(|| self.blocks.lock().unwrap().list());
@@ -1518,6 +1546,14 @@ impl State {
         };
         if repaired {
             self.mark_reconciled(group);
+        }
+        {
+            let mut commits = self.groupmsg.committed_numbers.lock().unwrap();
+            commits.retain(|(id, _)| *id != group);
+            commits.push_back((group, saved.seq));
+            if commits.len() > crate::groups::admission::MAX_MESSAGE_NOTES {
+                commits.pop_front();
+            }
         }
         self.catchup_evidence_changed(group);
         self.groupmsg.wake.notify_one();

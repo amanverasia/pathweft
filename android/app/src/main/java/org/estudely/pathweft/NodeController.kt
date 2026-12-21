@@ -688,7 +688,7 @@ object NodeController {
                 done(reply)
             }
         } catch (_: RejectedExecutionException) {
-            done(JSONObject().put("ok", false).put("error", "Pathweft is busy. Try again."))
+            done(JSONObject().put("ok", false).put("error", GroupChat.BUSY))
         }
     }
 
@@ -705,7 +705,30 @@ object NodeController {
                 done(reply)
             }
         } catch (_: RejectedExecutionException) {
-            done(JSONObject().put("ok", false).put("error", "Pathweft is busy. Try again."))
+            done(JSONObject().put("ok", false).put("error", GroupChat.BUSY))
+        }
+    }
+
+    // Serialize with posting and normal reads, even in a cold process. Never start the node.
+    internal fun readNotice(context: Context, token: String, done: () -> Unit) {
+        worker.execute {
+            try {
+                val prefs = context.getSharedPreferences("chat_read", 0)
+                val changes = MessageNotice.changes(prefs.all, token) { key ->
+                    if (running) chats.retained(key) else null
+                }
+                if (changes.isEmpty()) return@execute
+                val editor = prefs.edit()
+                changes.forEach { (key, value) -> editor.putString(key, value) }
+                if (editor.commit()) {
+                    if (::app.isInitialized) chats.changed()
+                    ChatNotifications.clear(context, invitation = false)
+                }
+            } catch (_: Exception) {
+                // A failed local read must not crash the process or dismiss a newer alert.
+            } finally {
+                done()
+            }
         }
     }
 
@@ -740,6 +763,111 @@ object NodeController {
         } catch (_: RejectedExecutionException) {
             done(JSONObject().put("ok", false).put("error", "Network busy. Trying again…"))
         }
+    }
+
+    // JNI runs on one worker. Poll the read-only reach view between short
+    // calls so a pending post never blocks link updates or other chats.
+    // One post per group at a time. A chat screen that Android builds again
+    // while the post waits (dark mode, font or display size) takes over its
+    // answer, so the restored draft is cleared once the post is queued and
+    // cannot be sent twice by hand.
+    private class PendingPost(val draft: String?, var checking: () -> Unit, var done: (JSONObject) -> Unit) {
+        var waiting = false
+        var reply: JSONObject? = null
+        var finishedAt = 0L
+    }
+    private val pendingPosts = java.util.concurrent.ConcurrentHashMap<String, PendingPost>()
+
+    internal fun submitGroupPost(request: JSONObject, draft: String?, checking: () -> Unit, done: (JSONObject) -> Unit) {
+        val main = android.os.Handler(android.os.Looper.getMainLooper())
+        val until = android.os.SystemClock.elapsedRealtime() + GroupChat.NUMBER_WAIT_MS
+        val id = request.getString("group")
+        val group = JSONObject().put("group", id)
+        val pending = PendingPost(draft, checking, done)
+        val earlier = pendingPosts[id]
+        val taken = when {
+            earlier == null -> pendingPosts.putIfAbsent(id, pending) == null
+            synchronized(earlier) { earlier.reply == null } -> false
+            else -> pendingPosts.replace(id, earlier, pending)
+        }
+        if (!taken) {
+            done(JSONObject().put("ok", false).put("error", app.getString(R.string.group_chat_post_pending)))
+            return
+        }
+        // The answer stays with the entry until a screen has shown it (groupPostShown), so a screen built after the
+        // old one was destroyed still learns it.
+        val finish: (JSONObject) -> Unit = { reply ->
+            val callback = synchronized(pending) {
+                pending.reply = reply
+                pending.finishedAt = android.os.SystemClock.elapsedRealtime()
+                // Nothing reads the chain once the answer is set: let closed screens go.
+                pending.done.also { pending.done = {}; pending.checking = {} }
+            }
+            // An answer that no screen shows is not kept longer than the wait itself.
+            main.postDelayed({ pendingPosts.remove(id, pending) }, GroupChat.NUMBER_WAIT_MS)
+            callback(reply)
+        }
+        fun failed() = finish(JSONObject().put("ok", false)
+            .put("error", app.getString(R.string.group_chat_number_wait)))
+        fun poll() {
+            ask("group_reach", group) { reply ->
+                when (GroupChat.numberStep(reply, android.os.SystemClock.elapsedRealtime(), until)) {
+                    GroupChat.NumberStep.POLL -> main.postDelayed({ poll() }, 500)
+                    GroupChat.NumberStep.FAIL -> failed()
+                    GroupChat.NumberStep.STOP -> finish(reply)
+                    // Only retry once, after the durable check. A changed
+                    // membership still has to pass the ordinary send gates.
+                    GroupChat.NumberStep.RESUBMIT -> try {
+                        submitChat(request) { if (GroupChat.checkingNumbers(it)) failed() else finish(it) }
+                    } catch (_: RejectedExecutionException) { failed() }
+                }
+            }
+        }
+        try {
+            submitChat(request) { reply ->
+                if (GroupChat.checkingNumbers(reply)) {
+                    val show = synchronized(pending) { pending.waiting = true; pending.checking }
+                    main.post { show() }
+                    poll()
+                } else finish(reply)
+            }
+        } catch (error: RejectedExecutionException) {
+            pendingPosts.remove(id, pending)
+            throw error
+        }
+    }
+
+    /** A chat screen built again while its post waits, or opened again soon after it was answered, joins in:
+     * [checking] shows the note and [done] gets the answer. The callbacks are added to the earlier screen's, never
+     * swapped, so a screen still open below (or the debug control) keeps getting its answer; a destroyed screen
+     * ignores it. True only while the post still waits; a stored answer is delivered on the main thread later. */
+    internal fun resumeGroupPost(group: String, checking: () -> Unit, done: (String?) -> (JSONObject) -> Unit): Boolean {
+        val pending = pendingPosts[group] ?: return false
+        val callback = done(pending.draft)
+        val main = android.os.Handler(android.os.Looper.getMainLooper())
+        val (answered, waiting) = synchronized(pending) {
+            if (pending.reply == null) {
+                val before = pending.done
+                val beforeChecking = pending.checking
+                pending.done = { reply -> before(reply); callback(reply) }
+                pending.checking = { beforeChecking(); checking() }
+            }
+            pending.reply to pending.waiting
+        }
+        if (answered != null) {
+            // An answer older than the wait itself belongs to a chat that was left long ago: forget it.
+            if (android.os.SystemClock.elapsedRealtime() - pending.finishedAt > GroupChat.NUMBER_WAIT_MS)
+                pendingPosts.remove(group, pending)
+            else main.post { callback(answered) }
+            return false
+        }
+        if (waiting) main.post { checking() }
+        return true
+    }
+
+    /** The screen showed the answer of the group's post: a later screen does not get it again. */
+    internal fun groupPostShown(group: String) {
+        pendingPosts[group]?.let { pending -> if (synchronized(pending) { pending.reply != null }) pendingPosts.remove(group, pending) }
     }
 
     /** The built-in chat is part of this installation. It cannot choose a channel or claim

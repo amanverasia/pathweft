@@ -1912,3 +1912,268 @@ async fn group_a_parent_from_the_removed_member_completes_a_removal_owed_back() 
         vec![hex::encode(removal.id())]
     );
 }
+
+// D-81. M is the creator, R pins only M, and A is the removing admin.
+enum ReturnCase {
+    Readd,
+    LaterChange,
+    Conflict,
+    Lagging,
+    StillOut,
+    Filters,
+    Leave,
+}
+
+async fn return_exchange(case: ReturnCase) {
+    let md = Directory::new();
+    let (m, _lock, member, pins) = testing_service(&md);
+    let (group, path) = removal_rig(&m, &member, &pins).await;
+    let at_m = |op| run_op(&m, &member, &pins, Some(group), op);
+    let rd = Directory::new();
+    let owner = Arc::new(identity(2));
+    let admin = identity(3);
+    let mut r = Groups::new(&rd.0.join("control"), owner.id(), false).unwrap();
+    let lock = Arc::new(std::fs::File::create(rd.0.join("control.lock")).unwrap());
+    r.bind_state_lock(&lock);
+    let contacts = Arc::new(RwLock::new(HashMap::from([(
+        member.id(),
+        member.public_key(),
+    )])));
+    let at_r = |op| run_op(&r, &owner, &contacts, Some(group), op);
+    let initial = Group::open(&path, member.id(), group).unwrap();
+    for page in export_order(&initial).chunks(3) {
+        at_r(Operation::Ingest {
+            sender: member.id(),
+            events: page.iter().map(|event| hex::encode(event.wire())).collect(),
+        })
+        .await
+        .unwrap();
+    }
+    let from_m = |events| Operation::NetworkEvents {
+        sender: member.id(),
+        events,
+    };
+    let have = |sender, summary, answer| Operation::NetworkHave {
+        sender,
+        summary,
+        answer,
+    };
+    let summary = |value: &Value| serde_json::from_value::<Payload>(value["have"].clone()).unwrap();
+    let before = tips(&path, member.id(), group);
+    let (removal, intake) = batch_of(&admin, group, &before, EventBody::Remove(owner.id()));
+    let old = initial.summary(group);
+    let shown = at_r(Operation::Show { start: 0 }).await.unwrap();
+    assert_eq!(shown["owner_added_back"], false);
+    if matches!(case, ReturnCase::Leave) {
+        at_r(Operation::Write(EventBody::Leave)).await.unwrap();
+        assert_eq!(
+            at_r(have(member.id(), old, true)).await.unwrap()["drop"],
+            "non_member"
+        );
+        assert!(!r.may_announce(group, owner.id(), member.id()));
+        return;
+    }
+    let wire = URL_SAFE_NO_PAD.encode(removal.wire());
+    at_r(from_m(vec![wire.clone()])).await.unwrap();
+    assert!(!r.may_announce(group, owner.id(), member.id()));
+    assert_eq!(
+        at_r(Operation::Summary { peer: member.id() })
+            .await
+            .unwrap()["drop"],
+        "non_member"
+    );
+    let answer = at_r(have(member.id(), old.clone(), true)).await.unwrap();
+    assert_eq!(answer["events"], json!([wire]));
+    match case {
+        ReturnCase::Filters => {
+            contacts
+                .write()
+                .unwrap()
+                .insert(identity(8).id(), identity(8).public_key());
+            for peer in [admin.id(), identity(8).id()] {
+                for answer in [false, true] {
+                    assert_eq!(
+                        at_r(have(peer, old.clone(), answer)).await.unwrap()["drop"],
+                        "non_member"
+                    );
+                }
+            }
+            let blocked = r
+                .request(
+                    owner.clone(),
+                    contacts.clone(),
+                    Some(group),
+                    have(member.id(), old.clone(), true),
+                    |_| true,
+                    |_, _| {},
+                )
+                .await
+                .unwrap();
+            assert_eq!(blocked["drop"], "blocked");
+            r.forget(owner.id(), group, || Ok(())).await.unwrap();
+            assert_eq!(
+                at_r(have(member.id(), old, true)).await.unwrap()["drop"],
+                "unknown_group"
+            );
+            return;
+        }
+        ReturnCase::Lagging => {
+            at_m(Operation::NetworkEvents {
+                sender: owner.id(),
+                events: serde_json::from_value(answer["events"].clone()).unwrap(),
+            })
+            .await
+            .unwrap();
+            assert!(!m.may_announce(group, member.id(), owner.id()));
+            return;
+        }
+        _ => {}
+    }
+    at_m(intake).await.unwrap();
+    assert!(!m.may_announce(group, member.id(), owner.id()));
+    if matches!(case, ReturnCase::StillOut) {
+        at_m(Operation::Write(EventBody::Demote(admin.id())))
+            .await
+            .unwrap();
+        let crafted = Group::open(&path, member.id(), group)
+            .unwrap()
+            .summary(group);
+        let reply = at_r(have(member.id(), crafted, true)).await.unwrap();
+        let limited = at_m(have(owner.id(), summary(&reply), true)).await.unwrap();
+        assert_eq!(limited["events"], json!([]));
+        assert!(limited["have"].is_null());
+        assert!(!r.may_announce(group, owner.id(), member.id()));
+        return;
+    }
+    let readd = matches!(case, ReturnCase::Readd | ReturnCase::LaterChange);
+    let (event, intake) = if readd {
+        batch_of(&admin, group, &[removal.id()], add_back(&owner))
+    } else {
+        batch_of(&member, group, &before, EventBody::Remove(admin.id()))
+    };
+    assert_eq!(at_m(intake).await.unwrap()["returned"], json!([owner.id()]));
+    let offer = summary(&at_m(Operation::Summary { peer: owner.id() }).await.unwrap());
+    assert_eq!(
+        at_r(have(member.id(), offer.clone(), false)).await.unwrap()["equal"],
+        false
+    );
+    let reply = at_r(have(member.id(), offer, true)).await.unwrap();
+    let page = at_m(have(owner.id(), summary(&reply), true)).await.unwrap();
+    let events: Vec<String> = serde_json::from_value(page["events"].clone()).unwrap();
+    assert!(events.contains(&URL_SAFE_NO_PAD.encode(event.wire())));
+    let mut forged = event.wire().to_vec();
+    *forged.last_mut().unwrap() ^= 1;
+    let rejected = at_r(from_m(vec![URL_SAFE_NO_PAD.encode(forged)]))
+        .await
+        .unwrap();
+    assert_eq!(rejected["drops"], json!(["bad_signature"]));
+    assert!(!r.may_announce(group, owner.id(), member.id()));
+    at_r(from_m(events)).await.unwrap();
+    assert!(r.may_announce(group, owner.id(), member.id()));
+    assert_eq!(
+        at_r(Operation::Show { start: 0 }).await.unwrap()["owner_added_back"],
+        readd
+    );
+    if matches!(case, ReturnCase::LaterChange) {
+        let (promotion, _) = batch_of(&admin, group, &[event.id()], EventBody::Promote(owner.id()));
+        at_r(from_m(vec![URL_SAFE_NO_PAD.encode(promotion.wire())]))
+            .await
+            .unwrap();
+        let shown = at_r(Operation::Show { start: 0 }).await.unwrap();
+        assert_eq!(shown["owner_is_member"], true);
+        assert_eq!(shown["owner_added_back"], false);
+        return;
+    }
+    at_r(Operation::Write(EventBody::Leave)).await.unwrap();
+    assert_eq!(
+        at_r(have(member.id(), old, true)).await.unwrap()["drop"],
+        "non_member"
+    );
+    if readd {
+        // A fresh add after a voluntary exit is an ordinary join.
+        let parents = tips(
+            &r.directory.join(format!("{group}.json")),
+            owner.id(),
+            group,
+        );
+        let (join, _) = batch_of(&admin, group, &parents, add_back(&owner));
+        at_r(from_m(vec![URL_SAFE_NO_PAD.encode(join.wire())]))
+            .await
+            .unwrap();
+        let shown = at_r(Operation::Show { start: 0 }).await.unwrap();
+        assert_eq!(shown["owner_is_member"], true);
+        assert_eq!(shown["owner_added_back"], false);
+    }
+}
+
+fn add_back(owner: &Identity) -> EventBody {
+    EventBody::Add {
+        identity: owner.public_key(),
+        replaces: None,
+        label: "again".into(),
+    }
+}
+
+#[tokio::test]
+async fn group_a_removed_member_takes_its_readd_from_a_member_contact() {
+    return_exchange(ReturnCase::Readd).await;
+}
+#[tokio::test]
+async fn group_return_notice_expires_on_a_later_role_change() {
+    return_exchange(ReturnCase::LaterChange).await;
+}
+#[tokio::test]
+async fn group_a_removed_member_takes_a_lost_conflict_from_a_member_contact() {
+    return_exchange(ReturnCase::Conflict).await;
+}
+#[tokio::test]
+async fn group_a_removed_member_drops_summaries_it_should() {
+    return_exchange(ReturnCase::Filters).await;
+    return_exchange(ReturnCase::Leave).await;
+}
+#[tokio::test]
+async fn group_a_member_counting_r_out_answers_only_the_removal() {
+    return_exchange(ReturnCase::StillOut).await;
+}
+#[tokio::test]
+async fn group_a_lagging_member_learns_the_removal_from_r() {
+    return_exchange(ReturnCase::Lagging).await;
+}
+
+#[tokio::test]
+async fn group_a_return_intake_announces_once() {
+    for (pinned, again) in [(true, false), (true, true), (false, false)] {
+        let directory = Directory::new();
+        let (service, _lock, owner, contacts) = testing_service(&directory);
+        let (group, path) = removal_rig(&service, &owner, &contacts).await;
+        let op = |operation| run_op(&service, &owner, &contacts, Some(group), operation);
+        let (r, a) = (identity(2), identity(3));
+        let (remove, batch) = batch_of(
+            &a,
+            group,
+            &tips(&path, owner.id(), group),
+            EventBody::Remove(r.id()),
+        );
+        op(batch).await.unwrap();
+        if !pinned {
+            contacts.write().unwrap().clear();
+        }
+        let (add, _) = batch_of(&a, group, &[remove.id()], add_back(&r));
+        let mut events = vec![URL_SAFE_NO_PAD.encode(add.wire())];
+        if again {
+            let (second, _) = batch_of(&a, group, &[add.id()], EventBody::Remove(r.id()));
+            events.push(URL_SAFE_NO_PAD.encode(second.wire()));
+        }
+        let intake = || Operation::NetworkEvents {
+            sender: a.id(),
+            events: events.clone(),
+        };
+        let expected = if pinned && !again {
+            json!([r.id()])
+        } else {
+            json!([])
+        };
+        assert_eq!(op(intake()).await.unwrap()["returned"], expected);
+        assert_eq!(op(intake()).await.unwrap()["returned"], json!([]));
+    }
+}

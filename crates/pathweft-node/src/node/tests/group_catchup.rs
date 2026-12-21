@@ -1233,6 +1233,113 @@ async fn catchup_does_not_serve_history_before_the_requester_joined() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn catchup_reinvite_lists_only_posts_from_the_current_admission() {
+    let (mut a, c) = (Peer::new("a"), Peer::new("c"));
+    start(&mut a, &[&c]).await;
+    let created = request(
+        &a,
+        Request::GroupCreate {
+            name: "Return".into(),
+            channel: "test.groups".parse().unwrap(),
+        },
+    )
+    .await;
+    let group = serde_json::from_value(created["group"].clone()).unwrap();
+    let add = || Request::GroupAdd {
+        group,
+        contact: c.id,
+        label: String::new(),
+    };
+    request(&a, add()).await;
+    seed_messages(&a, group, &["earlier".into()]).await;
+    let state = &a.node().state;
+    assert_eq!(state.catchup_catalog_size_for_test(group, c.id).await, 1);
+    request(
+        &a,
+        Request::GroupRemove {
+            group,
+            member: c.id,
+        },
+    )
+    .await;
+    seed_messages(&a, group, &["during absence".into()]).await;
+    request(&a, add()).await;
+    assert_eq!(state.catchup_catalog_size_for_test(group, c.id).await, 0);
+    seed_messages(&a, group, &["after".into()]).await;
+    assert_eq!(state.catchup_catalog_size_for_test(group, c.id).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn catchup_reinvite_concurrent_first_adds_share_a_membership_period() {
+    use pathweft_core::group::{Event, EventBody};
+    let (mut a, mut b, r) = (Peer::new("a"), Peer::new("b"), Peer::new("r"));
+    start(&mut a, &[&b]).await;
+    start(&mut b, &[]).await;
+    let created = request(
+        &a,
+        Request::GroupCreate {
+            name: "Concurrent".into(),
+            channel: "test.groups".parse().unwrap(),
+        },
+    )
+    .await;
+    let group: NodeId = serde_json::from_value(created["group"].clone()).unwrap();
+    request(
+        &a,
+        Request::GroupAdd {
+            group,
+            contact: b.id,
+            label: String::new(),
+        },
+    )
+    .await;
+    request(
+        &a,
+        Request::GroupPromote {
+            group,
+            member: b.id,
+        },
+    )
+    .await;
+    let events = log_events(&a, group).await;
+    let tip = Event::decode(&hex::decode(events.last().unwrap()).unwrap()).unwrap();
+    let add = |admin: &Peer| {
+        Event::sign(
+            &admin.node().state.identity,
+            *group.as_bytes(),
+            &[tip.id()],
+            EventBody::Add {
+                identity: r.key,
+                replaces: None,
+                label: String::new(),
+            },
+        )
+        .unwrap()
+    };
+    let mut adds = [add(&a), add(&b)];
+    adds.sort_by_key(Event::id);
+    let ingest = |event: &Event| Request::GroupIngest {
+        group,
+        contact: b.id,
+        events: vec![hex::encode(event.wire())],
+    };
+    request(&a, ingest(&adds[1])).await;
+    seed_messages(&a, group, &["between concurrent adds".into()]).await;
+    let state = &a.node().state;
+    assert_eq!(state.catchup_catalog_size_for_test(group, r.id).await, 1);
+    request(&a, ingest(&adds[0])).await;
+    let shown = request(&a, Request::GroupShow { group, start: 0 }).await;
+    assert!(
+        shown["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["add_event_id"] == hex::encode(adds[0].id()))
+    );
+    assert_eq!(state.catchup_catalog_size_for_test(group, r.id).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn catchup_cold_restart_clears_volatile_cooldown_and_cache() {
     let (mut a, mut b) = (Peer::new("a"), Peer::new("b"));
     start(&mut a, &[&b]).await;

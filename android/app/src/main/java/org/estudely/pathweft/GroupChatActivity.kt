@@ -53,6 +53,7 @@ class GroupChatActivity : Activity() {
     private lateinit var scroll: ScrollView
     private lateinit var rows: ChatRows
     private lateinit var write: ChatWriteBar
+    private lateinit var returnNote: TextView
     private var names = emptyMap<String, String>()
     private var page: GroupChat.Page? = null
     private val opened = mutableSetOf<String>()
@@ -70,6 +71,15 @@ class GroupChatActivity : Activity() {
     private var named = false
     private var readFailed = false
     private var writing = false
+    private var checkingNumbers = false
+
+    private fun showNumberCheck(checking: Boolean) {
+        if (checkingNumbers == checking) return
+        checkingNumbers = checking
+        val note = getString(R.string.group_chat_checking_numbers)
+        if (checking) write.note(note)
+        else if (write.status.text.toString() == note) write.note("")
+    }
     private var person: ChatPersonReach? = null
     private var members: ChatGroupReach? = null
     /** The node is older than the engine part of D-56: it knows neither `contact` in `network` nor `group_reach`. */
@@ -140,11 +150,19 @@ class GroupChatActivity : Activity() {
             addView(header, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             addView(View(this@GroupChatActivity).apply { setBackgroundColor(look.line) },
                 LinearLayout.LayoutParams(MATCH_PARENT, look.px(1f).coerceAtLeast(1)))
+            returnNote = look.pageNote(this@GroupChatActivity).apply { visibility = View.GONE }
+            addView(returnNote)
             addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
             addView(write, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
         setScreen(root, keyboard = true, bottomBar = { write.setBottomInset(it) })
         render()
+    }
+
+    // After onRestoreInstanceState, so an answer that already came clears the draft the text field just restored.
+    override fun onPostCreate(savedInstanceState: Bundle?) {
+        super.onPostCreate(savedInstanceState)
+        if (!isFinishing) resumePost()
     }
 
     override fun onResume() {
@@ -196,11 +214,28 @@ class GroupChatActivity : Activity() {
                     if (seq != naming || !active) return@runOnUiThread
                     if (pinned != null) { names = pinned.names; named = true }
                     render()
+                    if (thenRead && key.group) loadReturnNote()
                     if (thenRead) read()
                 }
             }
         } catch (_: java.util.concurrent.RejectedExecutionException) {
             if (thenRead) read()
+        }
+    }
+
+    private fun loadReturnNote() {
+        try {
+            NodeController.submit("group_detail", JSONObject().put("group", key.id)) { reply ->
+                val show = reply.optJSONObject("result")?.optJSONObject("show")
+                val by = show?.opt("owner_returned_by") as? String
+                runOnUiThread {
+                    if (!active) return@runOnUiThread
+                    returnNote.visibility = if (by == null) View.GONE else View.VISIBLE
+                    if (by != null) returnNote.text = getString(R.string.group_return_note, names[by] ?: SavedMessages.shortId(by))
+                }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            // The next resume refreshes this optional notice.
         }
     }
 
@@ -352,6 +387,7 @@ class GroupChatActivity : Activity() {
                         write.enable(!writing && page != null)
                         write.note("")
                     }
+                    if (key.group && !writing) showNumberCheck(result.optBoolean("checking_numbers"))
                 } else if (key.group && ChatModel.groupRefused(reply)) {
                     members = null
                     // "not a member of this group": the person left or was removed. Writing ends here; reading does not.
@@ -483,29 +519,47 @@ class GroupChatActivity : Activity() {
         if (writing) return
         writing = true
         write.enable(false)
-        val complete: (JSONObject) -> Unit = { reply ->
-            runOnUiThread {
-                if (isDestroyed || isFinishing) return@runOnUiThread
-                writing = false
-                write.enable(page != null && !notMember)
-                val outcome = if (key.group) GroupChat.outcome(reply, retract = draft == null)
-                    else GroupChat.personalOutcome(reply)
-                write.note(outcome.note, attention = !outcome.queued)
-                if (outcome.queued && draft != null) {
-                    if (write.input.text.toString() == draft) write.input.text.clear()
-                    previous.clear()
-                    start = 0
-                    page = null
-                }
-                if (outcome.queued && draft == null) opened.clear()
-                read()
-            }
-        }
+        val complete = completion(draft)
         try {
-            if (key.group) NodeController.submitChat(request.put("group", key.id), complete)
+            if (key.group) NodeController.submitGroupPost(request.put("group", key.id), draft, {
+                if (!isDestroyed && !isFinishing) showNumberCheck(true)
+            }, complete)
             else NodeController.submit("queue", request, complete)
         } catch (_: java.util.concurrent.RejectedExecutionException) {
             complete(JSONObject().put("ok", false).put("error", "Network busy. Try sending again."))
+        }
+    }
+
+    /** Android built this screen again while a post of this group waited for the number check: wait with it. */
+    private fun resumePost() {
+        if (!key.group) return
+        val waiting = NodeController.resumeGroupPost(key.id, {
+            if (!isDestroyed && !isFinishing) showNumberCheck(true)
+        }) { draft -> completion(draft) }
+        if (waiting) {
+            writing = true
+            write.enable(false)
+        }
+    }
+
+    private fun completion(draft: String?): (JSONObject) -> Unit = { reply ->
+        runOnUiThread {
+            if (isDestroyed || isFinishing) return@runOnUiThread
+            if (key.group) NodeController.groupPostShown(key.id)
+            writing = false
+            showNumberCheck(false)
+            write.enable(page != null && !notMember)
+            val outcome = if (key.group) GroupChat.outcome(reply, retract = draft == null)
+                else GroupChat.personalOutcome(reply)
+            write.note(outcome.note, attention = !outcome.queued)
+            if (outcome.queued && draft != null) {
+                if (write.input.text.toString() == draft) write.input.text.clear()
+                previous.clear()
+                start = 0
+                page = null
+            }
+            if (outcome.queued && draft == null) opened.clear()
+            read()
         }
     }
 }

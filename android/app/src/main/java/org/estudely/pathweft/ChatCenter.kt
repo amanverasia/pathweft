@@ -23,18 +23,27 @@ internal class ChatCenter(
         if (owner.isEmpty() || ids.isEmpty()) return
         val previous = reads(owner, key)
         if (previous.containsAll(ids)) return
-        val next = ChatInbox.updatedReads(key, previous, ids) {
-            val row = if (key.group) activity(key.id) else result(personal())?.let(::direct)?.get(key)
-            ChatInbox.ids(row?.optJSONArray("incoming"))
-        }
+        val next = ChatInbox.updatedReads(key, previous, ids) { retained(key).orEmpty() }
         val editor = prefs.edit()
         if (prefs.getString("owner", null) != owner) editor.clear().putString("owner", owner)
         editor.putString(key.storageKey, next).apply()
         revision++
     }
 
+    fun retained(key: ChatKey): Set<String>? {
+        val row = (if (key.group) activity(key.id) else result(personal())?.let(::direct)?.get(key)) ?: return null
+        return ChatInbox.ids(row.optJSONArray("incoming"))
+    }
+
     fun forget(key: ChatKey) {
-        prefs.edit().remove(key.storageKey).apply()
+        val editor = prefs.edit().remove(key.storageKey)
+        val notice = prefs.getString(MessageNotice.PREF, null)
+        if (notice != null) {
+            val saved = JSONObject(notice)
+            saved.getJSONObject("rows").remove(key.storageKey)
+            editor.putString(MessageNotice.PREF, saved.toString())
+        }
+        editor.apply()
         revision++
     }
 
@@ -61,14 +70,19 @@ internal class ChatCenter(
         }
     }
 
-    /** Only an open Inbox reads every thread. The service's half-second poll does not. */
-    fun snapshot(owner: String): ChatInbox.Snapshot {
+    /** Only scan all threads for UI reads or when actually posting a message alert. */
+    fun snapshot(owner: String, notice: MessageNotice? = null): ChatInbox.Snapshot {
+        fun seen(key: ChatKey, item: JSONObject): Set<String> {
+            val seen = reads(owner, key)
+            notice?.include(key, ChatInbox.ids(item.optJSONArray("incoming")), seen, ChatNotifications.focused)
+            return seen
+        }
         val contacts = result(personal())
         val rows = mutableListOf<ChatInbox.Row>()
         var incomplete = contacts == null
         if (contacts != null) {
             for ((key, item) in direct(contacts)) {
-                rows.add(ChatInbox.row(key, null, item, owner, reads(owner, key)))
+                rows.add(ChatInbox.row(key, null, item, owner, seen(key, item)))
             }
         }
         var start = 0
@@ -83,7 +97,7 @@ internal class ChatCenter(
                 val item = activity(key.id)
                 if (item == null) { incomplete = true; continue }
                 // A group the person left or was removed from stays, to read, until it is forgotten (E-66, D-62).
-                rows.add(ChatInbox.row(key, group.optString("name"), item, owner, reads(owner, key),
+                rows.add(ChatInbox.row(key, group.optString("name"), item, owner, seen(key, item),
                     member = group.optBoolean("owner_is_member")))
             }
             if (response.isNull("next_start")) break
@@ -110,7 +124,14 @@ internal class ChatCenter(
             val row = (if (key.group) activity(key.id) else personalRows[key]) ?: continue
             if (ChatInbox.shouldNotify(ids, ChatInbox.ids(row.optJSONArray("incoming")), reads(owner, key))
                 && ChatNotifications.focused != key) {
-                ChatNotifications.post(app, invitation = false)
+                ChatNotifications.post(app, invitation = false) {
+                    val notice = MessageNotice()
+                    runCatching { snapshot(owner, notice) }.getOrNull() ?: return@post null
+                    if (notice.empty) return@post null
+                    val editor = prefs.edit()
+                    if (prefs.getString("owner", null) != owner) editor.clear().putString("owner", owner)
+                    if (editor.putString(MessageNotice.PREF, notice.encode()).commit()) notice.token else null
+                }
                 break
             }
         }

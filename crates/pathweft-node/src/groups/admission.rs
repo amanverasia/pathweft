@@ -677,7 +677,7 @@ impl Admission {
             "group already has an outstanding invitation or operation"
         );
         let held = self.held.lock().unwrap().contains(&group);
-        ensure!(held == outbound, "invitation group admission changed");
+        ensure!(!outbound || held, "invitation group admission changed");
         let open = guarded.file.pending_in(group);
         ensure!(
             open == 0 || outbound,

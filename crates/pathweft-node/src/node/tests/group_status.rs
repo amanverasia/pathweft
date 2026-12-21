@@ -8,8 +8,8 @@ use pathweft_core::group::EventBody;
 mod forget;
 mod host;
 mod membership;
-mod posts;
-mod reads;
+pub(super) mod posts;
+pub(super) mod reads;
 mod writes;
 
 async fn start(peer: &mut Peer, contacts: &[&Peer], direct: bool, app_access: bool) {

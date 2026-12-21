@@ -85,10 +85,35 @@ pub(crate) fn saved_stores(control: &Path) -> Result<usize> {
     Ok(groups.len())
 }
 
+/// Each actual exit starts a new period. A member's period is named by the
+/// set of effective exits (Remove or Leave events) the resolution applied to
+/// them, so concurrent adds can change the winning introduction without
+/// interrupting membership, while an exit accepted in one view but rejected
+/// in another never makes two different periods look alike.
+pub(crate) type MembershipPeriods = BTreeMap<NodeId, BTreeSet<EventId>>;
+
+pub(crate) fn membership_periods(
+    resolution: &pathweft_core::group::Resolution,
+) -> MembershipPeriods {
+    let mut periods: MembershipPeriods = resolution
+        .members
+        .keys()
+        .map(|id| (*id, BTreeSet::new()))
+        .collect();
+    for (event, effect) in &resolution.membership_effects {
+        if let pathweft_core::group::Report::MemberRemoved { member, .. } = effect
+            && let Some(period) = periods.get_mut(member)
+        {
+            period.insert(*event);
+        }
+    }
+    periods
+}
+
 /// A bounded view of one group's membership and message catalog for catch-up (§4.2).
 pub(crate) struct CatchupSnapshot {
     pub(crate) revision: u64,
-    pub(crate) current_members: BTreeSet<NodeId>,
+    pub(crate) current_periods: MembershipPeriods,
     pub(crate) events: Vec<Event>,
     pub(crate) checked: Vec<EventId>,
     pub(crate) catalog: Vec<CatchupMeta>,
@@ -598,8 +623,7 @@ impl Groups {
             let mut log = Group::load(Some(file), identity.id(), group)?;
             log.recompute(*group.as_bytes());
             let store = MessageStore::open(&store_path, identity.id(), group, limits)?;
-            let current_members: BTreeSet<NodeId> =
-                log.resolution.members.keys().copied().collect();
+            let current_periods = membership_periods(&log.resolution);
             let events: Vec<Event> = log.held.values().map(|held| held.event.clone()).collect();
             let checked: Vec<EventId> = log
                 .held
@@ -611,7 +635,7 @@ impl Groups {
             let held = store.catchup_held();
             Ok(CatchupSnapshot {
                 revision,
-                current_members,
+                current_periods,
                 events,
                 checked,
                 catalog,
