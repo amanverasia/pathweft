@@ -18,7 +18,7 @@ import android.widget.Toast
 
 /** One place to add a person (design 4.4): together, far apart, or from a message they sent. */
 internal class AddPersonActivity : Activity() {
-    private val dialogs = ContactDialogs(this, { startActivity(Intent(this, TogetherActivity::class.java)) }, onInvite = { startIfStopped() })
+    private val dialogs = ContactDialogs(this, { startActivity(Intent(this, TogetherActivity::class.java)) })
     private val look by lazy { Look(this) }
     private lateinit var column: LinearLayout
     private val rows = mutableMapOf<AddTarget, LinearLayout>()
@@ -127,7 +127,15 @@ internal class AddPersonActivity : Activity() {
             ifOpen {
                 reading = false
                 if (!active) return@ifOpen
-                if (reply.optBoolean("ok")) render(InternetModel(reply.getJSONObject("result")))
+                if (reply.optBoolean("ok")) {
+                    val status = InternetModel(reply.getJSONObject("result"))
+                    // An invite that is no longer listed has ended: forget its stored name with it.
+                    // Only on a listing that was really read while internet chat is on: any other
+                    // snapshot may list no invites without meaning they ended.
+                    if (status.state == "on" && status.data.has("invites")) InviteNames.prune(this,
+                        status.data.rows("invites").map { it.optString("id") }.toSet())
+                    render(status)
+                }
                 // Ignore a read started before consent, or before leaving this page.
                 if (deadline != null && deadline == inviteDeadline) {
                     if (reply.optBoolean("ok")) continueInvite(deadline)
@@ -292,7 +300,9 @@ internal class AddPersonActivity : Activity() {
     private fun gotInvite() {
         val clip = getSystemService(ClipboardManager::class.java).primaryClip
         val text = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()?.trim()
-        val usable = text?.takeIf { inviteToken(it) != null || it.startsWith(QrFrameDecoder.CARD_PREFIX) }
+        val usable = text?.takeIf {
+            inviteToken(it) != null || InviteLink.inMessage(it) != null || it.startsWith(QrFrameDecoder.CARD_PREFIX)
+        }
         if (usable != null) dialogs.check(usable) else dialogs.showAdd()
     }
 

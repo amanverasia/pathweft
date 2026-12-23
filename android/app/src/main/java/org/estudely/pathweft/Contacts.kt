@@ -44,11 +44,37 @@ object Contacts {
     /** Names that are easily mixed up give the same text: "Alice", "A1ice" and "AL_ICE", "Tamara" and "Tarnara", or "Zoë" and "Zoe". */
     private fun look(name: String): String {
         val text = Normalizer.normalize(FeedText.clean(name, MAX_NAME), Normalizer.Form.NFKD).lowercase(Locale.ROOT)
-        return text.filterNot { it in " -_" || it in ACCENTS }.map { SIMILAR[it] ?: it }.joinToString("")
-            .replace("rn", "m").replace("vv", "w")
+        val kept = StringBuilder()
+        var index = 0
+        while (index < text.length) {
+            val code = text.codePointAt(index)
+            index += Character.charCount(code)
+            if (code == ' '.code || code == '-'.code || code == '_'.code || code in 0x0300..0x036F ||
+                code in INVISIBLE_LOOK) continue
+            kept.appendCodePoint(if (code < 0x10000) SIMILAR[code.toChar()]?.code ?: code else code)
+        }
+        return kept.toString().replace("rn", "m").replace("vv", "w")
     }
 
-    private val ACCENTS = '\u0300'..'\u036f'
+    /** The comparison form of [name] (see [look]); empty when nothing readable remains. */
+    fun lookText(name: String): String = look(name)
+
+    /** Whether [name] still has any readable form for [look]: a name made only of invisible marks has none. */
+    fun hasLook(name: String): Boolean = look(name).isNotEmpty()
+
+    /** Whether two names give the same comparison form, with a readable form on both sides. */
+    fun looksSame(first: String, second: String): Boolean {
+        val a = look(first)
+        return a.isNotEmpty() && a == look(second)
+    }
+
+    /**
+     * Marks that must not make names look different: zero-width joiner/non-joiner, the Mongolian vowel
+     * separator, braille blank, variation selectors and tag characters. Lookalike letters are not
+     * handled here, only these invisible marks.
+     */
+    private val INVISIBLE_LOOK = setOf(0x200C, 0x200D, 0x180E, 0x2800) +
+        (0xFE00..0xFE0F) + (0xE0000..0xE007F)
 
     private val SIMILAR = mapOf('0' to 'o', '1' to 'l', 'i' to 'l', '5' to 's')
 

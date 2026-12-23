@@ -26,13 +26,54 @@ internal class InviteCopy(val id: String, val expires: Long, text: String) {
         marker == tag && value != null && fingerprint.contentEquals(digest(value))
 }
 
+/**
+ * The recipient name typed for an invite, kept only on this phone under the invite ID (design 4.6):
+ * the request that comes through that invite then shows the name. Removed when the invite ends.
+ */
+internal object InviteNames {
+    private const val PREFIX = "invite_name:"
+
+    private fun preferences(context: android.content.Context) =
+        context.getSharedPreferences("internet", android.content.Context.MODE_PRIVATE)
+
+    /** Store the cleaned name for [id], or forget it when nothing readable was typed. */
+    fun save(context: android.content.Context, id: String, typed: String?) {
+        if (id.isEmpty()) return
+        val label = typed?.let { Contacts.label(it) }
+        val edit = preferences(context).edit()
+        if (label == null) edit.remove(PREFIX + id) else edit.putString(PREFIX + id, label)
+        edit.apply()
+    }
+
+    fun read(context: android.content.Context, id: String?): String? {
+        if (id.isNullOrEmpty()) return null
+        return preferences(context).getString(PREFIX + id, null)
+            ?.let { FeedText.clean(it, Contacts.MAX_NAME) }?.takeIf { it.isNotEmpty() }
+    }
+
+    fun remove(context: android.content.Context, id: String?) {
+        if (id.isNullOrEmpty()) return
+        preferences(context).edit().remove(PREFIX + id).apply()
+    }
+
+    /** Forget every stored invite name whose invite is not in [validIds] any more (the invite ended). */
+    fun prune(context: android.content.Context, validIds: Set<String>) {
+        val prefs = preferences(context)
+        val stale = prefs.all.keys.filter { it.startsWith(PREFIX) && it.removePrefix(PREFIX) !in validIds }
+        if (stale.isEmpty()) return
+        prefs.edit().apply { stale.forEach { remove(it) } }.apply()
+    }
+}
+
 internal object InviteClipboard {
     private const val MARKER = "org.estudely.pathweft.inviteCopy"
     private var current: InviteCopy? = null
     private var pending = false
 
-    fun copy(activity: Activity, invite: JSONObject) {
-        val text = invite.getString("text")
+    fun copy(activity: Activity, invite: JSONObject, copyText: String? = null) {
+        // The fingerprint is of what was copied (the invite text, or its link), so clearing still
+        // only ever removes our own copy.
+        val text = copyText ?: invite.getString("text")
         val copy = InviteCopy(invite.getString("id"), invite.getLong("expires"), text)
         val clip = ClipData.newPlainText(activity.getString(R.string.internet_create), text)
         clip.description.extras = PersistableBundle().apply {

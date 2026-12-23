@@ -48,6 +48,19 @@ class FeedTextTest {
             "its key may be compromised", warned)
     }
 
+    @Test fun fillerAndWordJoinerCharactersCannotHideInNames() {
+        // U+00AD soft hyphen, U+2060..U+2064 word joiner and invisibles, U+3164 and Hangul fillers,
+        // U+FFA0 halfwidth hangul filler: dropped like the other hidden characters.
+        val hostile = "A\u00AD tied\u2060\u2061\u2062\u2063\u2064 B\u3164C\u115FD\u1160E\uFFA0F"
+        assertEquals("A tied BCDEF", FeedText.clean(hostile, 100))
+        assertEquals("AB", Contacts.label("A\u00ADB"))
+    }
+
+    @Test fun aNameInASentenceIsWrappedInIsolates() {
+        assertEquals("\u2068Maya\u2069", FeedText.bidiWrap("Maya"))
+        assertEquals("\u2068\u05de\u05d9\u05d0\u2069", FeedText.bidiWrap("\u05de\u05d9\u05d0"))
+    }
+
     @Test fun postsAreShownNewestFirstWithCorrectionMarkerAndExpiry() {
         val posts = listOf(FeedText.Post(2, "second", false, 2000), FeedText.Post(10, "tenth", true, 3000),
             FeedText.Post(5, "fifth", false, 4000))

@@ -30,8 +30,16 @@ class InternetPagesUiTest {
     private val context = instrumentation.targetContext
     private val device = UiDevice.getInstance(instrumentation)
     private val packageName = context.packageName
+    private val settingsPrefs = context.getSharedPreferences("node", 0)
+    private var savedSettings: String? = settingsPrefs.getString("settings", null)
 
     @After fun putBack() {
+        settingsPrefs.edit().apply {
+            savedSettings?.let { putString("settings", it) } ?: remove("settings")
+        }.commit()
+        ContactNames.save(context, "c".repeat(64), null)
+        ContactNames.save(context, "b".repeat(64), null)
+        InviteNames.remove(context, "d".repeat(64))
         InternetInviteActivity.pictureCreated = null
         InternetInviteActivity.pictureStatus = null
         InternetRequestsActivity.pictureRequests = null
@@ -120,8 +128,8 @@ class InternetPagesUiTest {
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
         assertSecure(activity)
         find(By.text("Invite someone"), "the invite title")
-        find(By.text("Share"), "Share")
-        find(By.text("Copy"), "Copy")
+        find(By.text("Share invite link"), "Share invite link")
+        find(By.text("Copy link"), "Copy link")
         find(By.text("Show QR"), "Show QR").click()
         find(By.desc("QR code of your internet invite"), "the QR code")
     }
@@ -184,8 +192,8 @@ class InternetPagesUiTest {
             .putExtra("create", true)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
         find(By.text("Invite someone"), "the invite title")
-        find(By.text("Share"), "Share")
-        find(By.text("Copy"), "Copy")
+        find(By.text("Share invite link"), "Share invite link")
+        find(By.text("Copy link"), "Copy link")
         find(By.text("Show QR"), "Show QR")
     }
 
@@ -264,6 +272,93 @@ class InternetPagesUiTest {
         assertEquals(1, InternetRequestsActivity.pictureDecideCount)
         find(By.text("Internet requests"), "the list after the decision")
         assertEquals(1, InternetRequestsActivity.pictureDecideCount)
+    }
+
+    /** Saved contacts on this phone, as the real settings hold them: contacts is a JSON array. */
+    private fun savedContacts(vararg keys: String) {
+        val json = JSONObject().put("name", "Android").put("listen", "127.0.0.1:0").put("relay", true)
+            .put("contacts", JSONArray().apply { keys.forEach { put(it) } }).put("routes", JSONArray())
+        assertTrue(settingsPrefs.edit().putString("settings", json.toString()).commit())
+    }
+
+    @Test fun anInviteNameTooCloseToAnotherContactIsLeftOutWarnedAndRefused() {
+        statusOn()
+        val other = "c".repeat(64)
+        savedContacts(other)
+        ContactNames.save(context, other, "Ravi", now = true)
+        InviteNames.save(context, "d".repeat(64), "Ravi")
+        val row = request("a".repeat(64), code).put("invite", "d".repeat(64))
+        InternetRequestsActivity.pictureRequests = listOf(row)
+        open(InternetRequestsActivity::class.java)
+        // An empty EditText reports its hint as its text.
+        val fieldText = find(res("internet_request_name"), "the name field").text
+        assertTrue("field left empty (hint shown): $fieldText",
+            fieldText.isEmpty() || fieldText == context.getString(R.string.internet_name))
+        find(By.textContains("already have a contact called"), "the different-key warning")
+        Thread.sleep(600)
+        find(res("internet_request_name"), "the name field").text = "Ravi"
+        find(By.text("Approve"), "Approve").click()
+        assertEquals("nothing was approved for the refused name", 0, InternetRequestsActivity.pictureDecideCount)
+    }
+
+    @Test fun anInviteNameLikeThisPhonesOwnNameIsLeftOutWarnedAndRefused() {
+        statusOn()
+        ContactNames.saveOwn(context, "Ravi")
+        InviteNames.save(context, "d".repeat(64), "Ravi")
+        val row = request("a".repeat(64), code).put("invite", "d".repeat(64))
+        InternetRequestsActivity.pictureRequests = listOf(row)
+        open(InternetRequestsActivity::class.java)
+        val fieldText = find(res("internet_request_name"), "the name field").text
+        assertTrue("field left empty (hint shown): $fieldText",
+            fieldText.isEmpty() || fieldText == context.getString(R.string.internet_name))
+        find(By.text("This is your own name. Give this person another name."), "the own name warning")
+        Thread.sleep(600)
+        find(res("internet_request_name"), "the name field").text = "Ravi"
+        find(By.text("Approve"), "Approve").click()
+        assertEquals("nothing was approved for the refused name", 0, InternetRequestsActivity.pictureDecideCount)
+        ContactNames.saveOwn(context, "")
+    }
+
+    @Test fun theEditedInviteNameWinsOverTheOriginalAfterRecreation() {
+        invite()
+        InviteNames.save(context, "1".repeat(64), "Edited")
+        @Suppress("UNCHECKED_CAST")
+        val activity = instrumentation.startActivitySync(Intent(context, InternetInviteActivity::class.java)
+            .putExtra("create", true)
+            .putExtra(InternetInviteActivity.EXTRA_FOR_NAME, "Original")
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)) as Activity
+        assertEquals("Edited", find(res("invite_for_name"), "the for-name field").text)
+        instrumentation.runOnMainSync { activity.recreate() }
+        device.waitForIdle()
+        assertEquals("Edited", find(res("invite_for_name"), "the for-name field after recreation").text)
+        InviteNames.remove(context, "1".repeat(64))
+    }
+
+    @Test fun aClearedSavedNameIsRefilledWhenApproving() {
+        statusOn()
+        savedContacts("b".repeat(64))
+        ContactNames.save(context, "b".repeat(64), "Ravi", now = true)
+        InternetRequestsActivity.pictureRequests = listOf(request("a".repeat(64), code))
+        open(InternetRequestsActivity::class.java)
+        val field = find(res("internet_request_name"), "the name field")
+        assertEquals("Ravi", field.text)
+        field.text = ""
+        Thread.sleep(600)
+        find(By.text("Approve"), "Approve").click()
+        assertEquals("the saved name is refilled, not dropped",
+            "Ravi", find(res("internet_request_name"), "the name field").text)
+        assertEquals(0, InternetRequestsActivity.pictureDecideCount)
+    }
+
+    @Test fun aRequestFromANamedContactPrefillsTheSavedName() {
+        statusOn()
+        savedContacts("b".repeat(64))
+        ContactNames.save(context, "b".repeat(64), "Ravi", now = true)
+        InviteNames.save(context, "d".repeat(64), "Someone Else")
+        val row = request("a".repeat(64), code).put("invite", "d".repeat(64))
+        InternetRequestsActivity.pictureRequests = listOf(row)
+        open(InternetRequestsActivity::class.java)
+        assertEquals("Ravi", find(res("internet_request_name"), "the name field").text)
     }
 
     @Test fun relayChangeRowIsOneClickableSpokenNode() {

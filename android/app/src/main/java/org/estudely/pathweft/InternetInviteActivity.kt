@@ -1,13 +1,12 @@
 package org.estudely.pathweft
 
-import android.app.Activity
-import android.app.AlertDialog
 import android.content.*
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.os.Bundle
-import android.text.SpannableStringBuilder
-import android.text.style.TtsSpan
+import android.text.Editable
+import android.text.InputFilter
+import android.text.TextWatcher
 import android.view.View
 import android.view.WindowManager
 import android.widget.*
@@ -21,6 +20,8 @@ internal fun JSONObject.hosts(): String {
 
 internal class InternetInviteActivity : InternetPage() {
     private var created: JSONObject? = null
+    /** Who this invite is for, typed here or carried from the person's page; kept across rebuilds. */
+    private var inviteFor = ""
     private var resumed = false
     private var generation = 0
     private var missing = 0
@@ -31,14 +32,21 @@ internal class InternetInviteActivity : InternetPage() {
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         super.onCreate(state)
         setHeadTitle(R.string.internet_invite)
+        // On recreation the intent still carries the original name: only a fresh page takes it, so
+        // the edited, stored name below wins over the original one.
+        val restored = lastNonConfigurationInstance as? JSONObject
+        inviteFor = if (restored == null) intent.getStringExtra(EXTRA_FOR_NAME).orEmpty() else ""
         if (intent.getBooleanExtra("create", false)) {
             // Keep secrets in memory across configuration changes only.
-            created = lastNonConfigurationInstance as? JSONObject ?: if (BuildConfig.DEBUG) pictureCreated else null
+            created = restored ?: if (BuildConfig.DEBUG) pictureCreated else null
             if (state != null && created == null) unavailable()
             else if (created == null) internetCall("internet_status", failed = ::finish) {
                 val model = InternetModel(it)
                 if (model.state == "on") internetCall("internet_invite_create", failed = ::finish) { result ->
                     created = result
+                    // Store the original name with the invite at once, so a recreation before the
+                    // first display cannot lose it.
+                    InviteNames.save(this, result.optString("id"), inviteFor)
                     if (resumed) validate()
                 } else {
                     Toast.makeText(this, getString(R.string.add_person_retry, internetLabel(model)), Toast.LENGTH_LONG).show()
@@ -77,7 +85,12 @@ internal class InternetInviteActivity : InternetPage() {
         column.removeAllViews()
     }
 
-    private fun unavailable() {
+    /**
+     * The invite is no longer shown here. The name typed for it is forgotten only when the invite is
+     * known to have ended ([removeName]: expired or revoked), never after one failed read.
+     */
+    private fun unavailable(removeName: Boolean = false) {
+        if (removeName) InviteNames.remove(this, created?.optString("id"))
         created = null
         column.removeCallbacks(refresh)
         column.removeCallbacks(deadline)
@@ -99,7 +112,7 @@ internal class InternetInviteActivity : InternetPage() {
         column.removeCallbacks(deadline)
         if (remaining <= 0) {
             InviteClipboard.expire(this)
-            unavailable()
+            unavailable(removeName = true)
             return false
         }
         column.postDelayed(deadline, remaining)
@@ -119,7 +132,8 @@ internal class InternetInviteActivity : InternetPage() {
                 action?.invoke()
             } else {
                 hideInvite()
-                if (++missing < 6) column.postDelayed(refresh, 500) else unavailable()
+                if (++missing < 6) column.postDelayed(refresh, 500)
+                else unavailable(removeName = InternetModel(pictured).state == "on")
             }
             return
         }
@@ -137,17 +151,56 @@ internal class InternetInviteActivity : InternetPage() {
                 hideInvite()
                 if (++missing < 6) column.postDelayed(refresh, 500)
                 else {
-                    if (InternetModel(status).state == "on") {
+                    // Only a listing read while internet chat is on proves the invite ended.
+                    val ended = InternetModel(status).state == "on"
+                    if (ended) {
                         InviteClipboard.revoked(this, result.getString("id"))
                     }
-                    unavailable()
+                    unavailable(removeName = ended)
                 }
             }
         }
     }
 
+    /** The invite link for this invite, carrying this phone's own card name when there is one. */
+    private fun inviteLink(result: JSONObject): String? =
+        InviteLink.build(ContactNames.own(this), result.getString("text"))
+
+    private fun shareText(result: JSONObject, link: String): String {
+        val own = ContactNames.own(this)?.let { Contacts.label(it) }
+        // No bidi marks in text that leaves the app: the marks are for sentences shown on this phone.
+        return if (own != null) getString(R.string.invite_link_share_named, own, link)
+            else getString(R.string.invite_link_share, link)
+    }
+
+    /** The recipient-name field: stored with the invite ID on this phone only, removed when it ends. */
+    private fun forField(result: JSONObject): EditText {
+        val id = result.getString("id")
+        // The stored name is what was typed and saved in this field; it wins over the original one
+        // carried here when the page was opened, above all after recreation.
+        val initial = InviteNames.read(this, id) ?: inviteFor
+        return EditText(this).apply {
+            this.id = R.id.invite_for_name
+            setHint(R.string.invite_name_optional)
+            filters = arrayOf(InputFilter.LengthFilter(Contacts.MAX_NAME))
+            protectInput()
+            minimumHeight = look.px(52f)
+            setText(initial)
+            inviteFor = initial
+            InviteNames.save(this@InternetInviteActivity, id, initial)
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    inviteFor = s?.toString().orEmpty()
+                    InviteNames.save(this@InternetInviteActivity, id, inviteFor)
+                }
+            })
+        }
+    }
+
     private fun share(result: JSONObject) {
-        // The invite itself is unchanged: Share, Copy and the QR send what they sent before (no link, no name yet).
+        // The invite itself is unchanged: Share and Copy send its link, the QR still carries the invite text.
         val rows = result.getJSONArray("qr")
         val size = rows.length()
         val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
@@ -170,10 +223,11 @@ internal class InternetInviteActivity : InternetPage() {
         }
         val sendRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            addView(look.internetFilledButton(context, getString(R.string.internet_copy), plain = true) {
+            addView(look.internetFilledButton(context, getString(R.string.internet_copy_link), plain = true) {
                 validate {
-                    InviteClipboard.copy(this@InternetInviteActivity, result)
-                    notice(R.string.internet_copied)
+                    val link = inviteLink(result)
+                    InviteClipboard.copy(this@InternetInviteActivity, result, link)
+                    notice(if (link != null) R.string.invite_link_copied else R.string.internet_copied)
                 }
             }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = look.px(6f) })
             addView(showQr, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = look.px(6f) })
@@ -182,13 +236,23 @@ internal class InternetInviteActivity : InternetPage() {
             orientation = LinearLayout.VERTICAL
             setPadding(look.px(20f), look.px(14f), look.px(20f), 0)
             addView(look.internetRunning(look.ink).apply {
+                text = getString(R.string.invite_for_label)
+            })
+            addView(forField(result), LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = look.px(8f)
+                bottomMargin = look.px(16f)
+            })
+            addView(look.internetRunning(look.ink).apply {
                 text = getString(R.string.internet_private)
                 setPadding(0, 0, 0, look.px(16f))
             })
-            addView(look.internetFilledButton(context, getString(R.string.internet_share)) {
+            addView(look.internetFilledButton(context, getString(R.string.internet_share_link)) {
                 validate {
+                    val link = inviteLink(result)
+                    val text = if (link != null) shareText(result, link)
+                        else getString(R.string.add_person_share, result.getString("text"))
                     startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain")
-                        .putExtra(Intent.EXTRA_TEXT, getString(R.string.add_person_share, result.getString("text"))),
+                        .putExtra(Intent.EXTRA_TEXT, text),
                         getString(R.string.internet_invite)))
                 }
             }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
@@ -211,6 +275,9 @@ internal class InternetInviteActivity : InternetPage() {
     }
 
     companion object {
+        /** Extra: who this invite is for (the person's page), used only to fill the name field. */
+        const val EXTRA_FOR_NAME = "invite_for_name"
+
         /**
          * Only for the instrumented tests of this page (`InternetPagesUiTest`), and only in debug builds (every
          * read above checks `BuildConfig.DEBUG`): made-up invite and status data, so the page can be shown
@@ -224,107 +291,3 @@ internal class InternetInviteActivity : InternetPage() {
 /** Does this made-up status still list the invite as active? (Test hook only.) */
 private fun JSONObject.inviteActiveCheck(status: JSONObject): Boolean =
     inviteActive(status, System.currentTimeMillis() / 1000)
-
-/** One approval dialog at a time, so a double tap cannot decide twice. */
-private var approval: java.lang.ref.WeakReference<AlertDialog>? = null
-
-internal fun Activity.showApproval(row: JSONObject, model: InternetModel, invite: String?, done: () -> Unit) {
-    // A dialog of a destroyed screen (theme or language change) no longer counts.
-    if (approval?.get()?.let { it.isShowing && it.ownerActivity?.isDestroyed == false } == true) return
-    val incoming = invite == null
-    val groups = row.getString("code").chunked(5)
-    val code = getString(R.string.internet_code)
-    val spoken = SpannableStringBuilder(code).append(": ")
-    groups.forEachIndexed { index, digits ->
-        if (index > 0) spoken.append(", ")
-        spoken.append(digits, TtsSpan.DigitsBuilder(digits).build(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-    }
-    val field = EditText(this).apply {
-        setHint(R.string.internet_name)
-        if (!incoming) protectInput()
-    }
-    val status = GroupsScreen.note(this, "").apply {
-        accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-    }
-    val body = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        val pad = (20 * resources.displayMetrics.density).toInt()
-        setPadding(pad, pad, pad, pad)
-        addView(GroupsScreen.note(this@showApproval, listOf(code, groups.joinToString(" ")).joinToString("\n")).apply {
-            contentDescription = spoken
-        })
-        addView(GroupsScreen.note(this@showApproval, listOfNotNull(
-            getString(if (incoming) R.string.internet_match else R.string.internet_compare),
-            getString(R.string.internet_theirs, row.hosts()),
-            getString(R.string.internet_new).takeIf { row.getJSONArray("new_relays").length() > 0 },
-            if (incoming) null else getString(R.string.internet_expires, relative(row.getLong("expires")))
-        ).joinToString("\n\n")))
-        addView(field)
-        addView(status)
-    }
-    fun decide(approve: Boolean) {
-        if (!incoming && row.getLong("expires") <= System.currentTimeMillis() / 1000) {
-            notice(R.string.internet_bad_invite)
-            return
-        }
-        val name = field.text.toString().trim()
-        val payload = if (incoming) JSONObject().put("id", row.getString("id")).put("approve", approve)
-            else JSONObject().put("text", invite).put("public_key", row.getString("public_key"))
-        internetCall(if (incoming) "internet_request_decide" else "internet_invite_accept", payload) { result ->
-            if (!approve) {
-                notice(R.string.internet_declined)
-                done()
-            } else {
-                val key = result.getString("public_key")
-                if (name.isNotEmpty()) ContactNames.save(applicationContext, key, name)
-                notice(if (incoming) R.string.internet_approved else R.string.internet_sent)
-                done()
-            }
-        }
-    }
-    val builder = AlertDialog.Builder(this).setTitle(if (incoming) R.string.internet_approve_title else R.string.internet_preview)
-        .setView(ScrollView(this).apply { addView(body) }).setNegativeButton(android.R.string.cancel, null)
-        .setPositiveButton(if (incoming) R.string.internet_approve else R.string.internet_connect) { _, _ -> decide(true) }
-    if (incoming) builder.setNeutralButton(R.string.internet_decline) { _, _ -> decide(false) }
-    val dialog = builder.create()
-    approval = java.lang.ref.WeakReference(dialog)
-    dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-    dialog.setOwnerActivity(this)
-    dialog.show()
-    val connect = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
-    fun update(current: InternetModel) {
-        connect.isEnabled = current.state == "on"
-        status.visibility = if (connect.isEnabled) View.GONE else View.VISIBLE
-        val label = when {
-            current.state != "stopped" -> internetLabel(current)
-            !NodeController.running && PathweftService.active -> getString(R.string.internet_starting)
-            else -> getString(R.string.internet_start)
-        }
-        if (status.text != label) status.text = label
-    }
-    update(model)
-    if (incoming) {
-        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).isEnabled = connect.isEnabled
-        return
-    }
-    val poll = object : Runnable {
-        override fun run() {
-            if (!dialog.isShowing || isDestroyed || isFinishing) return
-            // In the background nothing reads the dialog, so it waits without asking.
-            if (!field.hasWindowFocus()) {
-                field.postDelayed(this, 2000)
-                return
-            }
-            NodeController.internetAsk("internet_status") { reply ->
-                ifOpen {
-                    if (!dialog.isShowing) return@ifOpen
-                    // One failed read (for example a busy worker) keeps the last state it knew.
-                    if (reply.optBoolean("ok")) update(InternetModel(reply.getJSONObject("result")))
-                    field.postDelayed(this, 2000)
-                }
-            }
-        }
-    }
-    dialog.setOnDismissListener { field.removeCallbacks(poll) }
-    field.postDelayed(poll, 2000)
-}

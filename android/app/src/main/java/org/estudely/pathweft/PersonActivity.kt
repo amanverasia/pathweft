@@ -351,7 +351,12 @@ class PersonActivity : Activity() {
             PersonAction.INTERNET_INVITE -> {
                 if (!internetTap()) return
                 if (current.key == null || current.blocked) return
-                fun invite() = startActivity(Intent(this, InternetInviteActivity::class.java).putExtra("create", true))
+                // Only a real name saved on this phone fills the invite's name field: never the
+                // short ID a nameless contact is shown by.
+                val savedName = current.key?.let { ContactNames.read(this)[it] }
+                fun invite() = startActivity(Intent(this, InternetInviteActivity::class.java)
+                    .putExtra("create", true)
+                    .putExtra(InternetInviteActivity.EXTRA_FOR_NAME, savedName))
                 if (internetModel?.enabled == true) invite()
                 else explainInternet { internetAt = 0; invite() }
             }

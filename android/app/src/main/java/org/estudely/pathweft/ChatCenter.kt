@@ -11,6 +11,8 @@ internal class ChatCenter(
     private val personal: () -> JSONObject,
     private val scoped: (JSONObject) -> JSONObject,
     private val invitations: () -> JSONObject,
+    /** The owner's names for contacts, by node ID; read only for a message notice with the names switch on. */
+    private val contactNames: () -> Map<String, String> = { emptyMap() },
 ) {
     private val prefs = app.getSharedPreferences("chat_read", 0)
     @Volatile var revision = 0L
@@ -25,7 +27,11 @@ internal class ChatCenter(
         if (previous.containsAll(ids)) return
         val next = ChatInbox.updatedReads(key, previous, ids) { retained(key).orEmpty() }
         val editor = prefs.edit()
-        if (prefs.getString("owner", null) != owner) editor.clear().putString("owner", owner)
+        if (prefs.getString("owner", null) != owner) {
+            editor.clear().putString("owner", owner)
+            // A kept reply text belongs to the identity it was written under (D-96).
+            ReplyDrafts.clearAll(app)
+        }
         editor.putString(key.storageKey, next).apply()
         revision++
     }
@@ -38,12 +44,39 @@ internal class ChatCenter(
     fun forget(key: ChatKey) {
         val editor = prefs.edit().remove(key.storageKey)
         val notice = prefs.getString(MessageNotice.PREF, null)
+        val updated = if (notice != null) MessageNotice.removeChat(notice, key) else null
         if (notice != null) {
-            val saved = JSONObject(notice)
-            saved.getJSONObject("rows").remove(key.storageKey)
-            editor.putString(MessageNotice.PREF, saved.toString())
+            // No covered chat left: the snapshot goes, and so does the notice that is showing.
+            if (updated == null) editor.remove(MessageNotice.PREF)
+            else editor.putString(MessageNotice.PREF, updated)
         }
         editor.apply()
+        // A deleted chat keeps no reply text or recent token either (D-96), and nothing new is kept for it.
+        ReplyDrafts.forget(app, key)
+        if (notice != null && updated == null) {
+            ChatNotifications.cancelMessage(app)
+            ReplyDrafts.setFailedToken(app, null)
+        } else if (updated != null) {
+            // Other chats stay covered: show the notice again from the remainder, so it no longer shows the
+            // deleted chat's name or offers Reply to it.
+            val token = MessageNotice.tokenOf(updated)
+            if (token != null) {
+                val names = MessageNotice.savedNames(updated)
+                val covered = MessageNotice.covered(updated, token).orEmpty().keys
+                val plan = NoticeReply.plan(NoticeNames.on(app), token, snapshotFailed = false,
+                    covered.map { it to names[it] })
+                // Like the normal path: a reposted notice that offers Reply records its token.
+                if (plan.reply) covered.singleOrNull()?.let { key ->
+                    val savedOwner = prefs.getString("owner", null)
+                    if (!savedOwner.isNullOrEmpty())
+                        ReplyDrafts.addRecent(app, NoticeReply.Recent(token, key, savedOwner))
+                }
+                // Only if it is still showing, and silently: deleting a chat must not bring back (or sound)
+                // an alert that was swiped away.
+                if (ChatNotifications.isMessageShowing(app))
+                    ChatNotifications.post(app, invitation = false, silent = true) { SavedNotice(token, plan) }
+            }
+        }
         revision++
     }
 
@@ -72,9 +105,15 @@ internal class ChatCenter(
 
     /** Only scan all threads for UI reads or when actually posting a message alert. */
     fun snapshot(owner: String, notice: MessageNotice? = null): ChatInbox.Snapshot {
-        fun seen(key: ChatKey, item: JSONObject): Set<String> {
+        // The names the app itself shows, only for a message notice and only with the switch on (D-96).
+        val savedNames = if (notice != null && NoticeNames.on(app))
+            runCatching { contactNames() }.getOrDefault(emptyMap()) else null
+        fun seen(key: ChatKey, item: JSONObject, savedName: String? = null): Set<String> {
             val seen = reads(owner, key)
-            notice?.include(key, ChatInbox.ids(item.optJSONArray("incoming")), seen, ChatNotifications.focused)
+            // A name is kept only for a chat whose row was actually added to the snapshot.
+            val added = notice?.include(key, ChatInbox.ids(item.optJSONArray("incoming")), seen,
+                ChatNotifications.focused) == true
+            if (added && savedNames != null) notice?.includeName(key, savedName ?: savedNames[key.id])
             return seen
         }
         val contacts = result(personal())
@@ -97,8 +136,8 @@ internal class ChatCenter(
                 val item = activity(key.id)
                 if (item == null) { incomplete = true; continue }
                 // A group the person left or was removed from stays, to read, until it is forgotten (E-66, D-62).
-                rows.add(ChatInbox.row(key, group.optString("name"), item, owner, seen(key, item),
-                    member = group.optBoolean("owner_is_member")))
+                rows.add(ChatInbox.row(key, group.optString("name"), item, owner,
+                    seen(key, item, group.optString("name")), member = group.optBoolean("owner_is_member")))
             }
             if (response.isNull("next_start")) break
             val next = response.optInt("next_start", -1)
@@ -106,6 +145,8 @@ internal class ChatCenter(
             start = next
         }
         val invites = ready()
+        // Chats seen here exist again: a late reply failure may keep text for them once more.
+        if (rows.isNotEmpty()) ReplyDrafts.unforget(app, rows.map { it.key })
         return ChatInbox.Snapshot(ChatInbox.sorted(rows), ChatInbox.ids(contacts?.optJSONArray("contacts")).toList(),
             invites?.size ?: 0, incomplete || invites == null)
     }
@@ -129,8 +170,24 @@ internal class ChatCenter(
                     runCatching { snapshot(owner, notice) }.getOrNull() ?: return@post null
                     if (notice.empty) return@post null
                     val editor = prefs.edit()
-                    if (prefs.getString("owner", null) != owner) editor.clear().putString("owner", owner)
-                    if (editor.putString(MessageNotice.PREF, notice.encode()).commit()) notice.token else null
+                    if (prefs.getString("owner", null) != owner) {
+                        editor.clear().putString("owner", owner)
+                        // The reads were cleared for a new identity; kept reply texts and recent tokens go too.
+                        ReplyDrafts.clearAll(app)
+                    }
+                    val encoded = notice.encode()
+                    if (!editor.putString(MessageNotice.PREF, encoded).commit()) return@post null
+                    val names = MessageNotice.savedNames(encoded)
+                    val covered = MessageNotice.covered(encoded, notice.token).orEmpty().keys
+                    val plan = NoticeReply.plan(NoticeNames.on(app), notice.token,
+                        snapshotFailed = false, covered.map { it to names[it] })
+                    // Remember the token only when the notice really offers Reply, so a reply typed against it
+                    // can still keep its text if this snapshot is replaced or cleared before the reply arrives
+                    // (never used for sending).
+                    if (plan.reply) covered.singleOrNull()?.let {
+                        ReplyDrafts.addRecent(app, NoticeReply.Recent(notice.token, it, owner))
+                    }
+                    SavedNotice(notice.token, plan)
                 }
                 break
             }

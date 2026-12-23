@@ -41,12 +41,10 @@ class AddPersonUiTest {
         val together = row("We’re together")
         val far = row("We’re far apart")
         assertTrue(together.visibleBounds.top < far.visibleBounds.top)
-        assertEquals("We’re far apart, Send an invite. Asks to turn on internet chat first.",
+        assertEquals("We’re far apart, Send an invite link. Asks to turn on internet chat first.",
             device.findObject(By.descStartsWith("We’re far apart, ")).contentDescription)
-        // No text may promise a link: the invite link is a later version.
-        assertFalse(device.hasObject(By.textContains("invite link")))
         val got = row("I got an invite")
-        assertEquals("I got an invite, Paste their message here.", got.contentDescription)
+        assertEquals("I got an invite, Open the link they sent, or paste their message here.", got.contentDescription)
         assertTrue(far.visibleBounds.top < got.visibleBounds.top)
         assertFalse(device.hasObject(By.descStartsWith("Scan a QR code, ")))
         assertFalse(device.hasObject(By.descStartsWith("Show my card, ")))
@@ -58,6 +56,9 @@ class AddPersonUiTest {
         val title = By.text("Turn on internet chat?")
         find(title)
         find(By.text("Turn on"))
+        find(By.text("Read more")).click()
+        find(By.text("Show less")).click()
+        find(By.text("Read more"))
         find(By.text("Not now")).click()
         assertTrue(device.wait(Until.gone(title), 5000))
         assertTrue(row("We’re far apart").isEnabled)

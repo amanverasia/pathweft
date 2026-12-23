@@ -15,7 +15,7 @@ class TermsTest {
     /** They are read without internet. scripts/app_texts.py --check compares them with the website in a release build. */
     @Test fun bothTextsAreInTheAppAndNameTheAddressForReports() {
         // delivery check (D-94)
-        val privacySentence = "Nothing, unless you are a tester and turn on “Help test delivery”: then your phone sends test messages to other testers who turned it on and once a day sends us their times and paths, with your phone model, Android version and app version, encrypted, under a random number, never your messages, names or keys; Cloudflare stores them for us and sees your IP address; kept for 90 days."
+        val privacySentence = "Nothing, unless you are a tester and turn on “Help test delivery”: then your phone sends test messages to other testers who turned it on and once a day, or when you tap Send now, sends us their times and paths, with your phone model, Android version and app version, encrypted, under a random number, never your messages, names or keys; Cloudflare stores them for us and sees your IP address; kept for 90 days."
         for ((name, sentence) in mapOf("terms" to "Anything that sexualises, exploits or endangers children.", "privacy" to privacySentence)) {
             val text = File("src/main/assets/$name.html").readText()
             assertTrue(name, sentence in text && "mailto:${Terms.CONTACT}" in text)

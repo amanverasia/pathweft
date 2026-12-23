@@ -50,6 +50,94 @@ internal object DeliveryCheckXmlTexts : DeliveryCheckTexts {
         String.format(Locale.ENGLISH, plurals.getValue(id.resource).getValue(if (count == 1) "one" else "other"), *args)
 }
 
+/** Fake bridge for "Send now" cases: configurable outcome, network and waiting reports. */
+private class FakeSendNowBridge(private val uploadKey: String) : DeliveryCheckBridge {
+    var outcome = "made"
+    var sendNowOk = true
+    var eligible = true
+    var isOn = true
+    var reportsWaiting = 1
+    var sendNowCalls = 0
+    var nextUploadCalls = 0
+    var deletePending = false
+    var internetReplyOk = true
+    var dropNetworkAfterUpload = false
+    val outcomeScript = ArrayDeque<String>()
+    @Volatile var sendNowGate: CountDownLatch? = null
+    val sendNowEntered = CountDownLatch(1)
+
+    override fun isRunning() = true
+    override fun checkStatus() = JSONObject().put("ok", true).put(
+        "result", JSONObject().put("available", true).put("on", isOn).put("tester", "7F3K92QD"),
+    )
+    override fun checkSet(payload: JSONObject): JSONObject {
+        isOn = payload.optBoolean("on", false)
+        return checkStatus()
+    }
+    override fun checkSendNow(): JSONObject {
+        sendNowCalls++
+        sendNowEntered.countDown()
+        sendNowGate?.await(10, TimeUnit.SECONDS)
+        if (!sendNowOk) return JSONObject().put("ok", false).put("error", "boom")
+        val answer = outcomeScript.removeFirstOrNull() ?: outcome
+        if (answer == "made" && reportsWaiting < 1) reportsWaiting = 1
+        return JSONObject().put("ok", true).put("result", JSONObject().put("outcome", answer))
+    }
+    override fun checkNextUpload(): JSONObject {
+        nextUploadCalls++
+        if (deletePending) {
+            return JSONObject().put("ok", true).put("result", JSONObject()
+                .put("action", "delete")
+                .put("method", "DELETE")
+                .put("url", "https://checks.pathweft.com/v1/7F3K92QD")
+                .put("upload_key", uploadKey))
+        }
+        if (reportsWaiting <= 0) {
+            return JSONObject().put("ok", true).put("result", JSONObject().put("action", "none"))
+        }
+        return JSONObject().put("ok", true).put("result", JSONObject()
+            .put("action", "put")
+            .put("method", "PUT")
+            .put("url", "https://checks.pathweft.com/v1/7F3K92QD/2026-12-30-0")
+            .put("id", "2026-12-30-0")
+            .put("upload_key", uploadKey)
+            .put("bytes_base64", Base64.getEncoder().encodeToString(byteArrayOf(1))))
+    }
+    override fun checkUploaded(id: String?, deletion: Boolean, ok: Boolean): JSONObject {
+        if (ok && deletion) deletePending = false
+        if (ok && !deletion) {
+            reportsWaiting = (reportsWaiting - 1).coerceAtLeast(0)
+            if (dropNetworkAfterUpload) eligible = false
+        }
+        return checkStatus()
+    }
+    override fun internetStatus(): JSONObject {
+        if (!internetReplyOk) return JSONObject().put("ok", false).put("error", "boom")
+        return JSONObject().put("ok", true).put("result", JSONObject().put(
+            "network", JSONObject().put("known", true).put("eligible", eligible)
+                .put("reason", if (eligible) "ok" else "roaming"),
+        ))
+    }
+}
+
+private class FakeSendNowTransport : DeliveryCheckTransport {
+    var ok = true
+    var deleteOk = true
+    var calls = 0
+    val methods = mutableListOf<DeliveryCheckMethod>()
+    val putResults = ArrayDeque<Boolean>()
+    override fun execute(request: DeliveryCheckUploadRequest, appKey: String): Boolean {
+        calls++
+        methods += request.method
+        return if (request.method == DeliveryCheckMethod.DELETE) {
+            deleteOk
+        } else {
+            putResults.removeFirstOrNull() ?: ok
+        }
+    }
+    override fun cancelActive() {}
+}
+
 class DeliveryCheckTest {
     private val validAppKey = "0123456789abcdef0123456789abcdef"
     private val validUploadKey = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
@@ -189,6 +277,7 @@ class DeliveryCheckTest {
         val titles = screen.items.mapNotNull {
             when (it) {
                 is SettingsItem.Toggle -> it.title
+                is SettingsItem.KeepRunning -> it.title
                 is SettingsItem.DeliveryCheckToggle -> it.title
                 is SettingsItem.InternetToggle -> it.title
                 is SettingsItem.Link -> it.title
@@ -196,9 +285,13 @@ class DeliveryCheckTest {
             }
         }
         val changeKeysIdx = titles.indexOf("Change keys as you write")
-        assertEquals("Help test delivery", titles[changeKeysIdx + 1])
-        assertEquals("What is sent", titles[changeKeysIdx + 2])
-        assertEquals("Internet chat", titles[changeKeysIdx + 3])
+        // Order after the four switches: "Show names in notifications" (D-96), "Keep Pathweft running", then the
+        // delivery check, still below Change keys as you write and before Internet chat.
+        assertEquals("Show names in notifications", titles[changeKeysIdx + 1])
+        assertEquals("Keep Pathweft running", titles[changeKeysIdx + 2])
+        assertEquals("Help test delivery", titles[changeKeysIdx + 3])
+        assertEquals("What is sent", titles[changeKeysIdx + 4])
+        assertEquals("Internet chat", titles[changeKeysIdx + 5])
     }
 
     // --- Network rule (reusing bridge decision) -----------------------------------------------
@@ -624,6 +717,382 @@ class DeliveryCheckTest {
         } finally {
             executor.shutdownNow()
         }
+    }
+
+    // --- "Send now" worker ----------------------------------------------------------------------
+
+    private fun sendNowWorker(
+        bridge: FakeSendNowBridge,
+        transport: FakeSendNowTransport,
+        executor: java.util.concurrent.ScheduledExecutorService,
+        clock: () -> Long = { 50_000L },
+    ) = DeliveryCheckWorker(
+        bridgeProvider = { bridge },
+        transport = transport,
+        appKeyProvider = { validAppKey },
+        nowMs = clock,
+        sleeper = { true },
+        executor = executor,
+    )
+
+    private fun awaitSendNow(worker: DeliveryCheckWorker): DeliveryCheckSendNowOutcome {
+        val latch = CountDownLatch(1)
+        var result: DeliveryCheckSendNowOutcome? = null
+        assertTrue("send-now accepted", worker.sendNow { outcome -> result = outcome; latch.countDown() })
+        assertTrue("send-now finished", latch.await(10, TimeUnit.SECONDS))
+        return result!!
+    }
+
+    @Test fun sendNowMapsEveryOutcomeAndRunsOneNormalRound() {
+        fun runCase(
+            outcome: String,
+            eligible: Boolean,
+            transportOk: Boolean,
+            reportsWaiting: Int,
+            sendNowOk: Boolean = true,
+        ): Triple<DeliveryCheckSendNowOutcome, Int, Int> {
+            val bridge = FakeSendNowBridge(validUploadKey).apply {
+                this.outcome = outcome
+                this.eligible = eligible
+                this.reportsWaiting = reportsWaiting
+                this.sendNowOk = sendNowOk
+            }
+            val transport = FakeSendNowTransport().apply { ok = transportOk }
+            val executor = Executors.newSingleThreadScheduledExecutor()
+            try {
+                val result = awaitSendNow(sendNowWorker(bridge, transport, executor))
+                return Triple(result, transport.calls, bridge.nextUploadCalls)
+            } finally {
+                executor.shutdownNow()
+            }
+        }
+
+        // Made or waiting, then uploaded by the round: Sent.
+        val (sentMade, sentMadeCalls, _) = runCase("made", eligible = true, transportOk = true, reportsWaiting = 1)
+        assertEquals(DeliveryCheckSendNowOutcome.SENT, sentMade)
+        assertEquals(1, sentMadeCalls)
+        val (sentWaiting, _, _) = runCase("waiting", eligible = true, transportOk = true, reportsWaiting = 1)
+        assertEquals(DeliveryCheckSendNowOutcome.SENT, sentWaiting)
+
+        // Made but no allowed network: nothing is uploaded, the report waits for the next round.
+        val (noNet, noNetCalls, _) = runCase("made", eligible = false, transportOk = true, reportsWaiting = 1)
+        assertEquals(DeliveryCheckSendNowOutcome.NO_NETWORK, noNet)
+        assertEquals(0, noNetCalls)
+
+        // Made but the upload itself fails.
+        val (failed, failedCalls, _) = runCase("waiting", eligible = true, transportOk = false, reportsWaiting = 1)
+        assertEquals(DeliveryCheckSendNowOutcome.UPLOAD_FAILED, failed)
+        assertEquals(1, failedCalls)
+
+        // Nothing new and the daily limit are reported as themselves, even with no network.
+        val (nothingNew, _, _) = runCase("nothing_new", eligible = false, transportOk = true, reportsWaiting = 0)
+        assertEquals(DeliveryCheckSendNowOutcome.NOTHING_NEW, nothingNew)
+        val (limit, _, _) = runCase("limit", eligible = false, transportOk = true, reportsWaiting = 0)
+        assertEquals(DeliveryCheckSendNowOutcome.LIMIT, limit)
+
+        // Switch off (unavailable from the node): no round runs at all.
+        val (notOn, notOnCalls, notOnNext) = runCase("unavailable", eligible = true, transportOk = true, reportsWaiting = 1)
+        assertEquals(DeliveryCheckSendNowOutcome.CHECK_OFF, notOn)
+        assertEquals(0, notOnCalls)
+        assertEquals(0, notOnNext)
+
+        // A bridge error reply is a failed send, not a silent success.
+        val (bridgeError, _, _) = runCase("made", eligible = true, transportOk = true, reportsWaiting = 1, sendNowOk = false)
+        assertEquals(DeliveryCheckSendNowOutcome.UPLOAD_FAILED, bridgeError)
+    }
+
+    @Test fun sendNowClearsTheFailurePauseBeforeAskingTheNode() {
+        val bridge = FakeSendNowBridge(validUploadKey).apply {
+            outcome = "nothing_new"
+            reportsWaiting = 0
+        }
+        val transport = FakeSendNowTransport()
+        val executor = Executors.newSingleThreadScheduledExecutor()
+        try {
+            var clock = 100_000L
+            val worker = sendNowWorker(bridge, transport, executor) { clock }
+            worker.backoffForTest().onFailure(clock)
+            worker.backoffForTest().onFailure(clock)
+            assertFalse(worker.backoffForTest().canRun(clock))
+            assertEquals(DeliveryCheckSendNowOutcome.NOTHING_NEW, awaitSendNow(worker))
+            // The pause is gone even though nothing was uploaded (no success to reset it).
+            assertTrue(worker.backoffForTest().canRun(clock))
+            assertEquals(0, worker.backoffForTest().failureCount())
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test fun sendNowDoubleTapSendsOnceAndTheNextPressAfterwardsWorks() {
+        val bridge = FakeSendNowBridge(validUploadKey).apply {
+            outcome = "made"
+            reportsWaiting = 1
+            sendNowGate = CountDownLatch(1)
+        }
+        val transport = FakeSendNowTransport()
+        val executor = Executors.newSingleThreadScheduledExecutor()
+        try {
+            val worker = sendNowWorker(bridge, transport, executor)
+            val latch = CountDownLatch(1)
+            var result: DeliveryCheckSendNowOutcome? = null
+            assertTrue(worker.sendNow { outcome -> result = outcome; latch.countDown() })
+            assertTrue("node reached", bridge.sendNowEntered.await(10, TimeUnit.SECONDS))
+            // Second tap while the first still runs: refused at once, nothing queued twice.
+            assertFalse(worker.sendNow { })
+            bridge.sendNowGate!!.countDown()
+            assertTrue(latch.await(10, TimeUnit.SECONDS))
+            assertEquals(DeliveryCheckSendNowOutcome.SENT, result)
+            assertEquals(1, bridge.sendNowCalls)
+            assertEquals(1, transport.calls)
+            // After it finished, a fresh press works again.
+            bridge.reportsWaiting = 1
+            assertEquals(DeliveryCheckSendNowOutcome.SENT, awaitSendNow(worker))
+            assertEquals(2, bridge.sendNowCalls)
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test fun sendNowAbortsWhenTheSwitchGoesOffMeanwhile() {
+        val bridge = FakeSendNowBridge(validUploadKey).apply {
+            outcome = "made"
+            reportsWaiting = 1
+            sendNowGate = CountDownLatch(1)
+        }
+        val transport = FakeSendNowTransport()
+        val executor = Executors.newSingleThreadScheduledExecutor()
+        try {
+            val worker = sendNowWorker(bridge, transport, executor)
+            val latch = CountDownLatch(1)
+            var result: DeliveryCheckSendNowOutcome? = null
+            assertTrue(worker.sendNow { outcome -> result = outcome; latch.countDown() })
+            assertTrue("node reached", bridge.sendNowEntered.await(10, TimeUnit.SECONDS))
+            val offLatch = CountDownLatch(1)
+            worker.switchOff(
+                DeliveryCheck.buildSetPayload(on = false, deleteResults = false, nowMs = 50_000L, timeZone = utc),
+                deleteResults = false,
+            ) { offLatch.countDown() }
+            bridge.sendNowGate!!.countDown()
+            assertTrue("send-now finished", latch.await(10, TimeUnit.SECONDS))
+            assertTrue("switch-off finished", offLatch.await(10, TimeUnit.SECONDS))
+            assertEquals(DeliveryCheckSendNowOutcome.CHECK_OFF, result)
+            assertFalse(bridge.isOn)
+            // The aborted press never started the upload round.
+            assertEquals(0, transport.calls)
+            assertEquals(0, bridge.nextUploadCalls)
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test fun sendNowPressedWhileExecutorBusyAndSwitchedOffAsksTheNodeNothing() {
+        val bridge = FakeSendNowBridge(validUploadKey)
+        val transport = FakeSendNowTransport()
+        val executor = Executors.newSingleThreadScheduledExecutor()
+        try {
+            val worker = sendNowWorker(bridge, transport, executor)
+            // Occupy the worker's only thread, then press, then switch off: both queue behind it.
+            val blockerStarted = CountDownLatch(1)
+            val releaseBlocker = CountDownLatch(1)
+            executor.execute {
+                blockerStarted.countDown()
+                releaseBlocker.await(10, TimeUnit.SECONDS)
+            }
+            assertTrue(blockerStarted.await(10, TimeUnit.SECONDS))
+            val latch = CountDownLatch(1)
+            var result: DeliveryCheckSendNowOutcome? = null
+            assertTrue(worker.sendNow { outcome -> result = outcome; latch.countDown() })
+            val offLatch = CountDownLatch(1)
+            worker.switchOff(
+                DeliveryCheck.buildSetPayload(on = false, deleteResults = false, nowMs = 50_000L, timeZone = utc),
+                deleteResults = false,
+            ) { offLatch.countDown() }
+            releaseBlocker.countDown()
+            assertTrue("send-now finished", latch.await(10, TimeUnit.SECONDS))
+            assertTrue("switch-off finished", offLatch.await(10, TimeUnit.SECONDS))
+            assertEquals(DeliveryCheckSendNowOutcome.CHECK_OFF, result)
+            assertEquals(0, bridge.sendNowCalls)
+            assertEquals(0, bridge.nextUploadCalls)
+            assertEquals(0, transport.calls)
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test fun sendNowRoundReportsItsRealEnd() {
+        // Two waiting reports, the second PUT fails: not "Sent."
+        run {
+            val bridge = FakeSendNowBridge(validUploadKey).apply {
+                outcome = "waiting"
+                reportsWaiting = 2
+            }
+            val transport = FakeSendNowTransport().apply {
+                putResults.addAll(listOf(true, false))
+            }
+            val executor = Executors.newSingleThreadScheduledExecutor()
+            try {
+                val result = awaitSendNow(sendNowWorker(bridge, transport, executor))
+                assertEquals(DeliveryCheckSendNowOutcome.UPLOAD_FAILED, result)
+                assertEquals(2, transport.calls)
+            } finally {
+                executor.shutdownNow()
+            }
+        }
+        // Two waiting reports, the network goes after the first: not "Sent."
+        run {
+            val bridge = FakeSendNowBridge(validUploadKey).apply {
+                outcome = "waiting"
+                reportsWaiting = 2
+                dropNetworkAfterUpload = true
+            }
+            val transport = FakeSendNowTransport()
+            val executor = Executors.newSingleThreadScheduledExecutor()
+            try {
+                val result = awaitSendNow(sendNowWorker(bridge, transport, executor))
+                assertEquals(DeliveryCheckSendNowOutcome.NO_NETWORK, result)
+                assertEquals(1, transport.calls)
+            } finally {
+                executor.shutdownNow()
+            }
+        }
+        // A pending deletion succeeds, then the PUT fails: not "Sent."
+        run {
+            val bridge = FakeSendNowBridge(validUploadKey).apply {
+                outcome = "made"
+                deletePending = true
+                reportsWaiting = 1
+            }
+            val transport = FakeSendNowTransport().apply { ok = false }
+            val executor = Executors.newSingleThreadScheduledExecutor()
+            try {
+                val result = awaitSendNow(sendNowWorker(bridge, transport, executor))
+                assertEquals(DeliveryCheckSendNowOutcome.UPLOAD_FAILED, result)
+                assertEquals(
+                    listOf(DeliveryCheckMethod.DELETE, DeliveryCheckMethod.PUT),
+                    transport.methods,
+                )
+            } finally {
+                executor.shutdownNow()
+            }
+        }
+        // A failing internet_status is "Could not send", not "No connection you allow".
+        run {
+            val bridge = FakeSendNowBridge(validUploadKey).apply {
+                outcome = "made"
+                internetReplyOk = false
+            }
+            val transport = FakeSendNowTransport()
+            val executor = Executors.newSingleThreadScheduledExecutor()
+            try {
+                val result = awaitSendNow(sendNowWorker(bridge, transport, executor))
+                assertEquals(DeliveryCheckSendNowOutcome.UPLOAD_FAILED, result)
+                assertEquals(0, transport.calls)
+            } finally {
+                executor.shutdownNow()
+            }
+        }
+    }
+
+    @Test fun sendNowWaitingThenMadeRunsOneMoreRoundOnce() {
+        // waiting -> round uploads everything -> asked again -> made -> one more round.
+        run {
+            val bridge = FakeSendNowBridge(validUploadKey).apply {
+                outcomeScript.addAll(listOf("waiting", "made"))
+                reportsWaiting = 1
+            }
+            val transport = FakeSendNowTransport()
+            val executor = Executors.newSingleThreadScheduledExecutor()
+            try {
+                val result = awaitSendNow(sendNowWorker(bridge, transport, executor))
+                assertEquals(DeliveryCheckSendNowOutcome.SENT, result)
+                assertEquals(2, bridge.sendNowCalls)
+                assertEquals(2, transport.calls)
+            } finally {
+                executor.shutdownNow()
+            }
+        }
+        // waiting -> round uploads everything -> asked again -> nothing new: still Sent., no extra round.
+        run {
+            val bridge = FakeSendNowBridge(validUploadKey).apply {
+                outcomeScript.addAll(listOf("waiting", "nothing_new"))
+                reportsWaiting = 1
+            }
+            val transport = FakeSendNowTransport()
+            val executor = Executors.newSingleThreadScheduledExecutor()
+            try {
+                val result = awaitSendNow(sendNowWorker(bridge, transport, executor))
+                assertEquals(DeliveryCheckSendNowOutcome.SENT, result)
+                assertEquals(2, bridge.sendNowCalls)
+                assertEquals(1, transport.calls)
+            } finally {
+                executor.shutdownNow()
+            }
+        }
+        // waiting -> round uploads everything -> asked again -> limit: LIMIT, not Sent.
+        run {
+            val bridge = FakeSendNowBridge(validUploadKey).apply {
+                outcomeScript.addAll(listOf("waiting", "limit"))
+                reportsWaiting = 1
+            }
+            val transport = FakeSendNowTransport()
+            val executor = Executors.newSingleThreadScheduledExecutor()
+            try {
+                val result = awaitSendNow(sendNowWorker(bridge, transport, executor))
+                assertEquals(DeliveryCheckSendNowOutcome.LIMIT, result)
+                assertEquals(2, bridge.sendNowCalls)
+                assertEquals(1, transport.calls)
+            } finally {
+                executor.shutdownNow()
+            }
+        }
+    }
+
+    @Test fun recreatedPageAttachesToTheRunningPressAndGetsItsResult() {
+        val bridge = FakeSendNowBridge(validUploadKey).apply {
+            outcome = "made"
+            reportsWaiting = 1
+            sendNowGate = CountDownLatch(1)
+        }
+        val transport = FakeSendNowTransport()
+        val executor = Executors.newSingleThreadScheduledExecutor()
+        try {
+            val worker = sendNowWorker(bridge, transport, executor)
+            val firstLatch = CountDownLatch(1)
+            var first: DeliveryCheckSendNowOutcome? = null
+            assertTrue(worker.sendNow { outcome -> first = outcome; firstLatch.countDown() })
+            assertTrue("node reached", bridge.sendNowEntered.await(10, TimeUnit.SECONDS))
+            // A recreated page attaches instead of pressing again.
+            val secondLatch = CountDownLatch(1)
+            var second: DeliveryCheckSendNowOutcome? = null
+            assertTrue(worker.isSendNowInFlight())
+            assertTrue(worker.addSendNowListener { outcome -> second = outcome; secondLatch.countDown() })
+            assertFalse(worker.sendNow { })
+            bridge.sendNowGate!!.countDown()
+            assertTrue(firstLatch.await(10, TimeUnit.SECONDS))
+            assertTrue(secondLatch.await(10, TimeUnit.SECONDS))
+            assertEquals(DeliveryCheckSendNowOutcome.SENT, first)
+            assertEquals(DeliveryCheckSendNowOutcome.SENT, second)
+            assertEquals(1, bridge.sendNowCalls)
+            assertEquals(1, transport.calls)
+            // Nobody is sending now: attaching is refused and a fresh press works.
+            assertFalse(worker.isSendNowInFlight())
+            assertFalse(worker.addSendNowListener { })
+            bridge.reportsWaiting = 1
+            assertEquals(DeliveryCheckSendNowOutcome.SENT, awaitSendNow(worker))
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test fun sendNowTextsAreTheWordsOnThePage() {
+        assertEquals("Send now", DeliveryCheckXmlTexts.text(DeliveryCheckMsg.SEND_NOW))
+        assertEquals("Sending…", DeliveryCheckXmlTexts.text(DeliveryCheckMsg.SENDING))
+        assertEquals("Sent.", DeliveryCheckXmlTexts.text(DeliveryCheckMsg.SEND_SENT))
+        assertEquals("Nothing new to send.", DeliveryCheckXmlTexts.text(DeliveryCheckMsg.SEND_NOTHING_NEW))
+        assertEquals("Already sent 8 times today. The rest goes tomorrow.", DeliveryCheckXmlTexts.text(DeliveryCheckMsg.SEND_LIMIT))
+        assertEquals("No connection you allow for this right now. Your phone tries again by itself.", DeliveryCheckXmlTexts.text(DeliveryCheckMsg.SEND_NO_NETWORK))
+        assertEquals("Could not send. Your phone tries again by itself.", DeliveryCheckXmlTexts.text(DeliveryCheckMsg.SEND_FAILED))
+        assertEquals("Turn Pathweft on first.", DeliveryCheckXmlTexts.text(DeliveryCheckMsg.SEND_NOT_ON))
     }
 
     @Test fun everyDeliveryCheckTextExistsInResources() {

@@ -31,8 +31,6 @@ import java.util.Locale
 class GroupChatActivity : Activity() {
     companion object {
         const val EXTRA_CONTACT = "contact"
-        /** D-54: as long as the node allows. */
-        private const val PERSONAL_TTL_MS = 7 * 24 * 60 * 60 * 1_000
         private const val READ_MS = 3_000L
         /** The node looks for the person while it is asked at least every 15 s; this is well inside. */
         private const val REACH_MS = 4_000L
@@ -163,12 +161,45 @@ class GroupChatActivity : Activity() {
     override fun onPostCreate(savedInstanceState: Bundle?) {
         super.onPostCreate(savedInstanceState)
         if (!isFinishing) resumePost()
+        // ::history stands for the screen being built; ::write would clash with the write() function below.
+        if (!isFinishing && ::history.isInitialized) fillKeptReply()
+    }
+
+    /**
+     * A notice reply that could not be sent (D-96): its text goes into the empty write box, and is then removed.
+     * Asked on the way in, on every resume, and after every successful read — so it also fills when the identity
+     * was not known yet at first. Never while a group post of this chat is waiting (that post already carries
+     * the text; filling it in here would duplicate it), and never for a chat that was left.
+     */
+    private fun fillKeptReply() {
+        if (notMember || write.input.text.isNotEmpty()) return
+        if (key.group && NodeController.groupPostPending(key.id)) return
+        val owner = NodeController.publicIdentity.optString("id")
+        if (owner.isEmpty()) return
+        // One synchronised take: reading and removing together, so a shown text is never also kept.
+        // Entries are joined with new lines only here, when the box is filled.
+        val taken = ReplyDrafts.take(this, owner, key)
+        if (taken.isEmpty()) return
+        val joined = taken.joinToString("\n") { it.text }
+        val (filled, shown) = NoticeReply.fillForBox(write.input.text.toString(), joined)
+        if (!shown) {
+            ReplyDrafts.restore(this, owner, key, taken)
+            return
+        }
+        try {
+            write.input.setText(filled)
+            write.input.setSelection(filled.length)
+        } catch (_: Exception) {
+            // The text could not go into the box after all: keep it again instead of losing it.
+            ReplyDrafts.restore(this, owner, key, taken)
+        }
     }
 
     override fun onResume() {
         super.onResume()
         active = true
         named = false
+        fillKeptReply()
         loadNames(thenRead = true)
         askReach()
     }
@@ -315,6 +346,9 @@ class GroupChatActivity : Activity() {
                 page = next
                 opened.retainAll(next.messages.map { it.id }.toSet())
                 render()
+                // After a successful read (and every later one): a kept reply text whose identity was not
+                // known at first, or that arrived while this chat was open, fills the still-empty box.
+                fillKeptReply()
                 if (!named) loadNames(thenRead = false)
                 if (changed) {
                     scroll.post {
@@ -481,7 +515,7 @@ class GroupChatActivity : Activity() {
         val problem = GroupChat.textProblem(text)
         if (problem != null) write.input.error = problem
         else if (key.group) write(JSONObject().put("command", "group_send").put("text", text), text)
-        else write(JSONObject().put("to", key.id).put("message", text).put("ttl_ms", PERSONAL_TTL_MS), text)
+        else write(JSONObject().put("to", key.id).put("message", text).put("ttl_ms", GroupChat.PERSONAL_TTL_MS), text)
     }
 
     private fun confirmDelete() {

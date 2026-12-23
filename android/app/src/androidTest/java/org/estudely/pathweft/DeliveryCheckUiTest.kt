@@ -74,6 +74,9 @@ class DeliveryCheckUiTest {
         override fun checkNextUpload(): JSONObject =
             JSONObject().put("ok", true).put("result", JSONObject().put("action", "none"))
 
+        override fun checkSendNow(): JSONObject =
+            JSONObject().put("ok", true).put("result", JSONObject().put("outcome", "nothing_new"))
+
         override fun checkUploaded(id: String?, deletion: Boolean, ok: Boolean): JSONObject = checkStatus()
 
         override fun internetStatus(): JSONObject = JSONObject().put(
@@ -135,6 +138,14 @@ class DeliveryCheckUiTest {
         val participants = find(res("delivery_check_sent_participants"), "participants")
         assertTrue(participants.text.contains("Bea"))
         assertTrue(participants.text.contains("Eli"))
+
+        // "Send now" button is on the page while the switch is on; pressing it shows its line.
+        val sendNow = find(res("delivery_check_send_now"), "Send now button")
+        assertTrue(sendNow.text.contains("Send now"))
+        assertTrue(sendNow.isEnabled)
+        sendNow.click()
+        val sendStatus = device.wait(Until.findObject(By.text("Nothing new to send.")), 5000)
+        assertNotNull("status line after Send now", sendStatus)
         device.pressBack()
 
         // Tap switch again -> turn-off bottom sheet with ticked delete checkbox.

@@ -25,6 +25,7 @@ internal interface SettingsActions {
     fun internetToggle(on: Boolean)
     // delivery check (D-94)
     fun deliveryCheckToggle(on: Boolean)
+    fun keepRunning()
     fun open(target: SettingsTarget)
 }
 
@@ -34,6 +35,7 @@ internal val SETTINGS_SWITCH_IDS = mapOf(
     SettingsSwitch.FIND_PATHS to R.id.settings_find_paths,
     SettingsSwitch.PROTECT_LINKS to R.id.settings_protect_links,
     SettingsSwitch.CHANGE_KEYS to R.id.settings_change_keys,
+    SettingsSwitch.SHOW_NAMES to R.id.settings_show_names,
 )
 
 internal val SETTINGS_TARGET_IDS = mapOf(
@@ -271,6 +273,37 @@ private class LinkRow(context: Context, look: Look, private val actions: Setting
     }
 }
 
+/** The "Keep Pathweft running" row: a link row, its text in the attention colour while Android stops Pathweft. */
+private class KeepRunningRow(context: Context, look: Look, private val actions: SettingsActions) : LineRow(context, look), SettingsRow {
+    private val arrow = ImageView(context)
+
+    init {
+        arrow.setImageResource(R.drawable.ic_settings_chevron)
+        arrow.imageTintList = ColorStateList.valueOf(look.soft)
+        arrow.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        addView(arrow, LayoutParams(look.px(20f), look.px(20f)))
+        setOnClickListener { actions.keepRunning() }
+    }
+
+    override fun accepts(item: SettingsItem) = item is SettingsItem.KeepRunning
+
+    override fun bind(item: SettingsItem) {
+        item as SettingsItem.KeepRunning
+        id = R.id.settings_keep_running
+        minimumHeight = look.px(64f)
+        title.showText(item.title)
+        text.showText(item.text)
+        text.setTextColor(if (item.attention) look.wait else look.soft)
+        text.typeface = if (item.attention) look.semibold else look.text
+        contentDescription = item.description
+    }
+
+    override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+        super.onInitializeAccessibilityNodeInfo(info)
+        info.className = "android.widget.Button"
+    }
+}
+
 private class GapRow(context: Context, private val look: Look) : View(context), SettingsRow {
     init { importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO }
 
@@ -307,6 +340,7 @@ internal class SettingsRowList(private val container: ViewGroup, private val loo
         is SettingsItem.Toggle -> ToggleRow(container.context, look, actions)
         // delivery check (D-94)
         is SettingsItem.DeliveryCheckToggle -> DeliveryCheckToggleRow(container.context, look, actions)
+        is SettingsItem.KeepRunning -> KeepRunningRow(container.context, look, actions)
         is SettingsItem.Link -> LinkRow(container.context, look, actions)
         is SettingsItem.Gap -> GapRow(container.context, look)
         is SettingsItem.Caption -> CaptionRow(container.context, look)

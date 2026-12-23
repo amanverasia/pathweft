@@ -13,8 +13,9 @@ object FeedText {
     private const val ELLIPSIS = "…"
 
     /** Invisible characters that can hide text or reorder what is shown; not covered by ISO control. */
-    private val hidden = setOf(0x061C, 0x200B, 0x200E, 0x200F, 0x2028, 0x2029, 0xFEFF) +
-        (0x202A..0x202E) + (0x2066..0x2069)
+    private val hidden = setOf(0x00AD, 0x061C, 0x115F, 0x1160, 0x200B, 0x200E, 0x200F, 0x2028, 0x2029,
+        0x3164, 0xFEFF, 0xFFA0) +
+        (0x202A..0x202E) + (0x2060..0x2064) + (0x2066..0x2069)
 
     /**
      * Strip control characters and cap the length. A tab becomes a space. A line break becomes a space, unless
@@ -44,6 +45,13 @@ object FeedText {
         if (text.codePointCount(0, text.length) <= max) return text
         return text.substring(0, text.offsetByCodePoints(0, max)).trimEnd() + ELLIPSIS
     }
+
+    /**
+     * Wrap a name from outside in first-strong isolates (U+2068/U+2069) before putting it in a sentence,
+     * so a right-to-left name cannot reorder the words around it. The marks are invisible and are not
+     * part of the name itself.
+     */
+    fun bidiWrap(name: String): String = "\u2068$name\u2069"
 
     /** The label for a feed: its card name, or the first 8 hex characters of its id when it has none. */
     fun title(name: String?, feedId: String): String =

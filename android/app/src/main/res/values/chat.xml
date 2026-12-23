@@ -1,10 +1,17 @@
-<resources>
+<resources xmlns:tools="http://schemas.android.com/tools">
     <string name="inbox_title">Inbox</string>
     <string name="inbox_open">Open Inbox</string>
     <string name="inbox_messages">Chat messages</string>
     <string name="inbox_invites">Group invitations</string>
     <string name="inbox_new_invite">New group invitation</string>
     <string name="inbox_new_message">New message</string>
+    <string name="inbox_new_from">New message from %1$s</string>
+    <string name="inbox_new_in">New message in %1$s</string>
+    <string name="inbox_new_multi" tools:ignore="PluralsCandidate">New messages in %1$d chats</string>
+    <string name="inbox_reply">Reply</string>
+    <string name="inbox_reply_failed">Reply not sent. Open the chat to send it.</string>
+    <string name="inbox_reply_gone">Reply not sent. That chat is no longer available.</string>
+    <string name="inbox_reply_not_kept">Reply not sent, and not kept. Open the chat and write it again.</string>
     <string name="inbox_mark_read">Mark as read</string>
     <string name="inbox_review_invite">Review in Groups</string>
     <string name="inbox_new_chat">New chat</string>

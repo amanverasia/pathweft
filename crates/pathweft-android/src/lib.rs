@@ -805,6 +805,13 @@ impl Bridge {
                     host.runtime.block_on(host.node.check_next_upload()),
                 ))
             }
+            "check_send_now" => {
+                let host = self.host.as_ref().context("node is stopped")?;
+                self.check_record_internet_now(host);
+                Ok(Response::success(
+                    host.runtime.block_on(host.node.check_send_now()),
+                ))
+            }
             "check_uploaded" => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -1170,6 +1177,23 @@ mod tests {
                 .unwrap()
                 .contains(&upload_key),
             "the upload key leaked into check_status"
+        );
+        // "Send now" answers with the outcome only: no key, tester number, URL or content.
+        let sent_now = invoke(&mut bridge, &directory.0, "check_send_now", json!({}));
+        let sent_now_text = serde_json::to_string(&sent_now).unwrap();
+        assert!(
+            !sent_now_text.contains(&upload_key) && !sent_now_text.contains("upload_key"),
+            "the upload key leaked into check_send_now: {sent_now_text}"
+        );
+        assert_eq!(
+            sent_now.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["outcome"],
+            "{sent_now}"
+        );
+        assert!(
+            ["made", "waiting", "nothing_new", "limit", "unavailable"]
+                .contains(&sent_now["outcome"].as_str().unwrap()),
+            "{sent_now}"
         );
         assert_eq!(next["tester"], status["tester"]);
         assert!(

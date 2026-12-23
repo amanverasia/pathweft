@@ -30,7 +30,7 @@ internal fun Activity.internetChange(command: String, body: JSONObject, done: ()
 
 /**
  * The Turn on sheet (design 4.3): a bottom sheet in the colours of the app, with the short honest consent first.
- * **Read more** opens the full explanation. **Turn on** sets `explained`, as the old dialog did, through
+ * **Read more** opens the full explanation, and **Show less** closes it. **Turn on** sets `explained`, as the old dialog did, through
  * [internetChange]. With [enabled] already on, the sheet only shows the explanation (How it works).
  */
 /** The one Turn on sheet that may be open at a time, so two taps can never stack two sheets. */
@@ -76,29 +76,32 @@ internal fun Activity.explainInternet(enabled: Boolean = false, turnedOn: () -> 
         }
     }
     val readMore = look.label(16f, look.live, look.semibold).apply {
-        text = getString(R.string.internet_read_more)
         letterSpacing = -0.008f
         gravity = Gravity.CENTER_VERTICAL
         minimumHeight = look.px(48f)
         background = look.internetPressed(null)
         isClickable = true
         isFocusable = true
-        if (Build.VERSION.SDK_INT >= 30) {
-            contentDescription = getString(R.string.internet_read_more)
-            stateDescription = getString(R.string.internet_collapsed)
-        } else {
-            contentDescription = getString(R.string.internet_read_more) + ", " + getString(R.string.internet_collapsed)
+        fun describe(open: Boolean) {
+            // The label says what the next tap does; TalkBack also hears whether the text is open.
+            val label = getString(if (open) R.string.internet_show_less else R.string.internet_read_more)
+            val state = getString(if (open) R.string.internet_expanded else R.string.internet_collapsed)
+            text = label
+            if (Build.VERSION.SDK_INT >= 30) {
+                contentDescription = label
+                stateDescription = state
+            } else {
+                contentDescription = "$label, $state"
+            }
         }
+        describe(open = false)
         setOnClickListener {
             val opening = full.visibility != View.VISIBLE
             full.visibility = if (opening) View.VISIBLE else View.GONE
-            val word = getString(if (opening) R.string.internet_expanded else R.string.internet_collapsed)
-            if (Build.VERSION.SDK_INT >= 30) {
-                contentDescription = getString(R.string.internet_read_more)
-                stateDescription = word
-            } else {
-                contentDescription = getString(R.string.internet_read_more) + ", " + word
-                @Suppress("DEPRECATION") announceForAccessibility(word)
+            describe(opening)
+            if (Build.VERSION.SDK_INT < 30) {
+                @Suppress("DEPRECATION")
+                announceForAccessibility(getString(if (opening) R.string.internet_expanded else R.string.internet_collapsed))
             }
             if (opening) scrollTo(full)
         }
@@ -131,7 +134,7 @@ internal fun Activity.explainInternet(enabled: Boolean = false, turnedOn: () -> 
                 addView(look.internetFilledButton(context, getString(R.string.internet_enable)) {
                     dialog.dismiss()
                     internetChange("internet_configure", JSONObject().put("enabled", true), turnedOn)
-                }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = look.px(16f) })
+                }.apply { filterTouchesWhenObscured = true }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = look.px(16f) })
                 addView(look.internetTextButton(context, getString(R.string.internet_not_now), look.live) { dialog.dismiss() },
                     LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = look.px(4f) })
             }
@@ -213,6 +216,7 @@ internal fun Activity.activeInvites(invites: List<JSONObject>, refresh: () -> Un
             val id = row.getString("id")
             internetCall("internet_invite_revoke", JSONObject().put("id", id)) {
                 InviteClipboard.revoked(this, id)
+                InviteNames.remove(this, id)
                 dialog.dismiss()
                 refresh()
             }

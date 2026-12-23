@@ -8,13 +8,20 @@ import org.json.JSONObject
  * Android types: SettingsPlaceActivity only draws the result, and SettingsModelTest checks every state.
  */
 
-/** The switches of the place. All but [START_BY_ITSELF] are node switches ([NodeSwitches]), saved with the settings. */
+/**
+ * The switches of the place. All but [START_BY_ITSELF] and [SHOW_NAMES] are node switches ([NodeSwitches]), saved
+ * with the settings; those two are plain app preferences. [SHOW_NAMES] (D-96) is off by default.
+ */
 internal enum class SettingsSwitch(val nodeKey: String?) {
     START_BY_ITSELF(null),
     FIND_PATHS(NodeSwitches.DISCOVERY),
     PROTECT_LINKS(NodeSwitches.PROTECTED_LINKS),
     CHANGE_KEYS(NodeSwitches.FORWARD_SECRECY),
+    SHOW_NAMES(null),
 }
+
+/** What Android says about Pathweft in the background. Read by `KeepRunning`; UNKNOWN when it cannot be read. */
+internal enum class KeepRunningState { BACKGROUND_RESTRICTED, MAY_PAUSE, ALLOWED, UNKNOWN }
 
 /** Where a row leads. */
 // delivery check (D-94): DELIVERY_CHECK_SENT
@@ -47,6 +54,10 @@ internal data class SettingsInput(
     val deliveryCheckTexts: DeliveryCheckTexts? = null,
     val deliveryCheckNowMs: Long = System.currentTimeMillis(),
     val deliveryCheckTimeZone: java.util.TimeZone = java.util.TimeZone.getDefault(),
+    /** "Show names in notifications" (D-96): a plain app preference, off unless the owner turned it on. */
+    val showNames: Boolean = false,
+    /** What Android says about Pathweft in the background; UNKNOWN until it was read (or when it cannot be). */
+    val keepRunning: KeepRunningState = KeepRunningState.UNKNOWN,
 )
 
 internal sealed interface SettingsItem {
@@ -62,6 +73,9 @@ internal sealed interface SettingsItem {
      * so that nothing below moves when it comes. [description] is what TalkBack says for the whole row.
      */
     data class Link(override val key: String, val target: SettingsTarget, val title: String, val text: String?, val description: String) : SettingsItem
+
+    /** The "Keep Pathweft running" row: its text is what Android says about Pathweft in the background. */
+    data class KeepRunning(override val key: String, val title: String, val text: String, val description: String, val attention: Boolean, val state: KeepRunningState) : SettingsItem
 
     /** The split Internet chat row: the words open the page, the switch turns internet chat on or off. */
     data class InternetToggle(override val key: String, val title: String, val text: String, val description: String, val on: Boolean, val attention: Boolean) : SettingsItem
@@ -85,6 +99,19 @@ internal enum class SettingsMsg(val resource: String) {
     PROTECT_LINKS_TEXT("settings_protect_links_text"),
     CHANGE_KEYS("settings_change_keys"),
     CHANGE_KEYS_TEXT("settings_change_keys_text"),
+    SHOW_NAMES("settings_show_names"),
+    SHOW_NAMES_TEXT("settings_show_names_text"),
+    KEEP_RUNNING("settings_keep_running"),
+    KEEP_RUNNING_STOPPED("settings_keep_running_stopped"),
+    KEEP_RUNNING_MAY_PAUSE("settings_keep_running_may_pause"),
+    KEEP_RUNNING_ALLOWED("settings_keep_running_allowed"),
+    KEEP_RUNNING_UNKNOWN("settings_keep_running_unknown"),
+    KEEP_RUNNING_DIALOG("settings_keep_running_dialog"),
+    KEEP_RUNNING_DIALOG_LEGACY("settings_keep_running_dialog_legacy"),
+    KEEP_RUNNING_DIALOG_ALLOWED("settings_keep_running_dialog_allowed"),
+    KEEP_RUNNING_OPEN("settings_keep_running_open"),
+    KEEP_RUNNING_NOT_NOW("settings_keep_running_not_now"),
+    KEEP_RUNNING_FAILED("settings_keep_running_failed"),
     BLOCKED("settings_blocked"),
     NONE("settings_none"),
     MAILBOX("settings_mailbox"),
@@ -138,6 +165,8 @@ internal object SettingsModel {
     fun build(input: SettingsInput, texts: SettingsTexts): SettingsScreen {
         val items = mutableListOf<SettingsItem>()
         items += toggles(input, texts)
+        // Directly after the four switches, before the delivery check row: what Android says about the background.
+        items += keepRunning(input, texts)
         // delivery check (D-94)
         items += DeliveryCheck.settingsItems(input.deliveryCheck, input.deliveryCheckTexts, input.deliveryCheckNowMs, input.deliveryCheckTimeZone)
         // Directly after the four switches, as in picture 01: internet chat is a switch first, a page second.
@@ -163,6 +192,7 @@ internal object SettingsModel {
         SettingsSwitch.FIND_PATHS -> NodeSwitches.discovery(input.settings)
         SettingsSwitch.PROTECT_LINKS -> NodeSwitches.protectedLinks(input.settings)
         SettingsSwitch.CHANGE_KEYS -> NodeSwitches.forwardSecrecy(input.settings)
+        SettingsSwitch.SHOW_NAMES -> input.showNames
     }
 
     /** Whether a change the owner made is saved now, so the switch can show the saved value again. */
@@ -174,8 +204,22 @@ internal object SettingsModel {
         Triple(SettingsSwitch.FIND_PATHS, SettingsMsg.FIND_PATHS, SettingsMsg.FIND_PATHS_TEXT),
         Triple(SettingsSwitch.PROTECT_LINKS, SettingsMsg.PROTECT_LINKS, SettingsMsg.PROTECT_LINKS_TEXT),
         Triple(SettingsSwitch.CHANGE_KEYS, SettingsMsg.CHANGE_KEYS, SettingsMsg.CHANGE_KEYS_TEXT),
+        Triple(SettingsSwitch.SHOW_NAMES, SettingsMsg.SHOW_NAMES, SettingsMsg.SHOW_NAMES_TEXT),
     ).map { (switch, title, text) ->
         SettingsItem.Toggle("switch:" + switch.name.lowercase(), switch, texts.text(title), texts.text(text), isOn(switch, input))
+    }
+
+    private fun keepRunning(input: SettingsInput, texts: SettingsTexts): SettingsItem.KeepRunning {
+        val title = texts.text(SettingsMsg.KEEP_RUNNING)
+        val (message, attention) = when (input.keepRunning) {
+            KeepRunningState.BACKGROUND_RESTRICTED -> SettingsMsg.KEEP_RUNNING_STOPPED to true
+            KeepRunningState.MAY_PAUSE -> SettingsMsg.KEEP_RUNNING_MAY_PAUSE to false
+            KeepRunningState.ALLOWED -> SettingsMsg.KEEP_RUNNING_ALLOWED to false
+            KeepRunningState.UNKNOWN -> SettingsMsg.KEEP_RUNNING_UNKNOWN to false
+        }
+        val text = texts.text(message)
+        return SettingsItem.KeepRunning("row:keep_running", title, text,
+            texts.text(SettingsMsg.ROW_SPOKEN, title, text), attention, input.keepRunning)
     }
 
     private fun internetToggle(input: SettingsInput, texts: SettingsTexts): SettingsItem.InternetToggle {

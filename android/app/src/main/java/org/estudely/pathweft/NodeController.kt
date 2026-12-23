@@ -46,9 +46,22 @@ object NodeController {
     private lateinit var wifiDirect: WifiDirectTransport
     private var nativeFailure: String? = null
     private val history = EventHistory()
+    /** Spent reply tokens in memory only: tells a double broadcast from a reply typed into a leftover notice. */
+    private val spentReplies = NoticeReply.SpentReplies()
+
     private val chats by lazy {
         ChatCenter(app, { native("personal_messages") }, { chatRequest(it) },
-            { native("request", JSONObject().put("command", "group_invitations")) })
+            { native("request", JSONObject().put("command", "group_invitations")) },
+            contactNames = {
+                // The owner's names for contacts, by node ID (as the Chats list shows them); runs on the worker.
+                val saved = ContactNames.read(app)
+                if (saved.isEmpty()) emptyMap()
+                else resolveKeys(JSONArray(settingsContacts())).mapNotNull { entry ->
+                    val id = entry.id
+                    val name = saved[entry.key]
+                    if (id != null && !name.isNullOrEmpty()) id to name else null
+                }.toMap()
+            })
     }
     internal val chatRevision get() = chats.revision
     @Volatile var running = false
@@ -728,7 +741,16 @@ object NodeController {
                 val changes = MessageNotice.changes(prefs.all, token) { key ->
                     if (running) chats.retained(key) else null
                 }
-                if (changes.isEmpty()) return@execute
+                if (changes.isEmpty()) {
+                    // Spent token on a leftover notice (e.g. after a direct reply): end it too, unless a
+                    // newer snapshot's alert is the one showing.
+                    val current = MessageNotice.tokenOf(prefs.getString(MessageNotice.PREF, null))
+                    // Not when the showing notice is a "Reply not sent" one: that belongs to a failed reply.
+                    if ((current == null || current == token) &&
+                        !ChatNotifications.failureNoticeShowing(context))
+                        ChatNotifications.cancelMessage(context)
+                    return@execute
+                }
                 val editor = prefs.edit()
                 changes.forEach { (key, value) -> editor.putString(key, value) }
                 if (editor.commit()) {
@@ -741,6 +763,80 @@ object NodeController {
                 done()
             }
         }
+    }
+
+    /**
+     * A Reply typed in a named notice (D-96), on the worker like [readNotice]; the text is never logged. This
+     * only wires the Android seams of [NoticeReplyFlow] (see there for the whole flow). The tiny gap it cannot
+     * close runs from spending the token until the send is made, for personal replies too: the token is already
+     * spent (so nothing can be sent twice), but the text is only kept once the outcome is known — for a group
+     * post, when the wait starts or the answer comes. If the process dies inside that window, that one typed
+     * text is lost; outside it, the text is either sent once or kept.
+     */
+    internal fun replyNotice(context: Context, token: String, text: String, done: () -> Unit) {
+        val finished = AtomicBoolean(false)
+        fun finish() { if (finished.compareAndSet(false, true)) done() }
+        worker.execute {
+            val prefs = context.getSharedPreferences("chat_read", 0)
+            val store = object : NoticeReplyStore {
+                override fun snapshot(): Map<String, *> = prefs.all
+                override fun consume(token: String): Boolean {
+                    val spent = prefs.edit().remove(MessageNotice.PREF).commit()
+                    if (spent) ReplyDrafts.removeRecent(context, token)
+                    return spent
+                }
+                override fun newerSnapshot(token: String): Boolean =
+                    MessageNotice.tokenOf(prefs.getString(MessageNotice.PREF, null)) != null &&
+                        MessageNotice.tokenOf(prefs.getString(MessageNotice.PREF, null)) != token
+                override fun switchOn(): Boolean = NoticeNames.on(context)
+                override fun currentOwner(): String = publicIdentity.optString("id")
+                override fun recent(token: String): NoticeReply.Recent? = ReplyDrafts.recent(context, token)
+                override fun discardRecent(token: String) { ReplyDrafts.removeRecent(context, token) }
+                override fun nowMs(): Long = android.os.SystemClock.elapsedRealtime()
+                override fun wasSpent(token: String, text: String, nowMs: Long): Boolean =
+                    spentReplies.wasSpent(token, text, nowMs)
+                override fun markSpent(token: String, text: String, nowMs: Long) {
+                    spentReplies.remember(token, text, nowMs)
+                }
+                override fun keep(owner: String, key: ChatKey, text: String): NoticeReply.KeepResult =
+                    ReplyDrafts.put(context, owner, key, text)
+                override fun removeEntry(key: ChatKey, id: String) {
+                    ReplyDrafts.removeEntry(context, key, id)
+                }
+                override fun chatGone(key: ChatKey): Boolean = ReplyDrafts.isForgotten(context, key)
+                override fun markRead(owner: String, key: ChatKey, ids: Set<String>) {
+                    if (::app.isInitialized) chats.mark(owner, key, ids)
+                }
+            }
+            val sender = object : NoticeReplySender {
+                override fun running(): Boolean = running
+                override fun personal(key: ChatKey, text: String): JSONObject =
+                    native("request", JSONObject().put("command", "queue")
+                        .put("to", key.id).put("message", text).put("ttl_ms", GroupChat.PERSONAL_TTL_MS))
+                override fun group(key: ChatKey, text: String, checking: () -> Unit,
+                                   done: (JSONObject) -> Unit) {
+                    submitGroupPost(JSONObject().put("command", "group_send")
+                        .put("group", key.id).put("text", text), text, checking, done)
+                }
+            }
+            val notifier = object : NoticeReplyNotifier {
+                override fun failedNotice(token: String, kind: NoticeReply.FailureKind) {
+                    ChatNotifications.postReplyFailed(context, token, kind)
+                }
+                override fun cancelFor(token: String) { ChatNotifications.cancelFor(context, token) }
+            }
+            NoticeReplyFlow(store, sender, notifier).reply(token, text) { finish() }
+            // A group post still waiting for its number check was registered by the flow and answers later;
+            // the receiver itself ends here either way (finish() runs once).
+            finish()
+        }
+    }
+
+    /** A group post of this chat is still waiting (for its number check, its first answer, or the answer's
+     * callbacks still running — only then may the chat take a kept reply text). */
+    internal fun groupPostPending(group: String): Boolean {
+        val pending = pendingPosts[group] ?: return false
+        return synchronized(pending) { !pending.callbackDone }
     }
 
     internal fun markRead(key: ChatKey, ids: Set<String>): Boolean {
@@ -786,6 +882,9 @@ object NodeController {
         var waiting = false
         var reply: JSONObject? = null
         var finishedAt = 0L
+        // True once the answer's callbacks have run: until then the post still counts as pending, so an open
+        // chat cannot take a kept reply text in between the answer and its removal by id.
+        var callbackDone = false
     }
     private val pendingPosts = java.util.concurrent.ConcurrentHashMap<String, PendingPost>()
 
@@ -816,7 +915,9 @@ object NodeController {
             }
             // An answer that no screen shows is not kept longer than the wait itself.
             main.postDelayed({ pendingPosts.remove(id, pending) }, GroupChat.NUMBER_WAIT_MS)
-            callback(reply)
+            try { callback(reply) } finally {
+                synchronized(pending) { pending.callbackDone = true }
+            }
         }
         fun failed() = finish(JSONObject().put("ok", false)
             .put("error", app.getString(R.string.group_chat_number_wait)))

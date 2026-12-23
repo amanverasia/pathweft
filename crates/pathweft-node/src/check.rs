@@ -19,14 +19,13 @@ use pathweft_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -49,6 +48,14 @@ const MAX_STORE_BYTES: usize = 2 * 1024 * 1024;
 /// Log rows (sent, got and phone together) kept at most: seven days of rows, hard-capped.
 const MAX_ROWS: usize = 4096;
 const MAX_REPORTS_WAITING: usize = 7;
+/// A forced ("Send now") report builds only while fewer than this many sealed reports wait.
+/// That keeps presses from filling the waiting store on their own (a press may still use
+/// one day of offline room), so the next automatic daily report is not made to push a
+/// waiting one out by presses alone.
+const MAX_REPORTS_WAITING_FORCED: usize = 2;
+/// Days whose used report-id counts are kept (about the server's retention), so an id is
+/// never reused on a day even if the clock went forward and back.
+const MAX_REPORT_DAYS: usize = 16;
 const MAX_PENDING_DELETES: usize = 16;
 const MAX_DEVICE_FIELD_CHARS: usize = 80;
 const MAX_REPORT_BYTES: usize = 64 * 1024;
@@ -390,6 +397,12 @@ struct Stored {
     reports_today: u32,
     #[serde(default)]
     reports_day: String,
+    /// Report ids used per local day (`day -> count`), kept for about ten days. The legacy
+    /// `reports_today`/`reports_day` pair above is the same count for one day in older
+    /// stores; `report_count_for` takes the larger of the two, so a store saved before this
+    /// field existed still never reuses an id.
+    #[serde(default)]
+    report_ids_used: BTreeMap<String, u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_upload_ms: Option<u64>,
     #[serde(default)]
@@ -418,6 +431,7 @@ impl Stored {
             last_report_day: None,
             reports_today: 0,
             reports_day: String::new(),
+            report_ids_used: BTreeMap::new(),
             last_upload_ms: None,
             off_sends: Vec::new(),
             off_replies: BTreeMap::new(),
@@ -442,6 +456,10 @@ impl Stored {
             self.pending_deletes.len() <= MAX_PENDING_DELETES,
             "check state pending deletes"
         );
+        ensure!(
+            self.report_ids_used.len() <= MAX_REPORT_DAYS,
+            "check state report days"
+        );
         if let Some(credentials) = &self.credentials {
             ensure!(valid_tester(&credentials.tester), "check tester");
         }
@@ -453,6 +471,51 @@ impl Stored {
 
     fn rows(&self) -> usize {
         self.sent.len() + self.got.len() + self.phone.len()
+    }
+
+    /// How many report ids were used on `day`: the per-day map, or the legacy counter for
+    /// that day in stores saved before the map existed, whichever is larger.
+    fn report_count_for(&self, day: &str) -> u32 {
+        let from_map = self.report_ids_used.get(day).copied().unwrap_or(0);
+        let legacy = if self.reports_day == day {
+            self.reports_today
+        } else {
+            0
+        };
+        from_map.max(legacy)
+    }
+
+    /// Keep at most `MAX_REPORT_DAYS` days of used report ids, oldest first. There is no
+    /// date cutoff: a clock jump of more than ten days must not forget ids used earlier.
+    /// The day being built (`today`) is never the entry dropped by the cap.
+    fn prune_report_days(&mut self, today: &str) {
+        while self.report_ids_used.len() > MAX_REPORT_DAYS {
+            let Some(victim) = self
+                .report_ids_used
+                .keys()
+                .find(|day| day.as_str() != today)
+                .cloned()
+            else {
+                break;
+            };
+            self.report_ids_used.remove(&victim);
+        }
+    }
+
+    /// Older stores kept the count for one day in `reports_day`/`reports_today` only. Copy
+    /// that into the per-day map (taking the maximum) so the map is authoritative from the
+    /// first load on; called once after validation, which the copy keeps true (the cap
+    /// prune above protects the copied day).
+    fn takeover_legacy_counter(&mut self) {
+        if !self.reports_day.is_empty() && self.reports_today > 0 {
+            let entry = self
+                .report_ids_used
+                .entry(self.reports_day.clone())
+                .or_insert(0);
+            *entry = (*entry).max(self.reports_today);
+            let day = self.reports_day.clone();
+            self.prune_report_days(&day);
+        }
     }
 
     /// Drop log rows older than seven days, then the oldest rows past the hard cap.
@@ -605,8 +668,9 @@ impl CheckState {
         let plain = identity
             .open_at_rest(STORE_LABEL, &outer.sealed)
             .context("check state failed authentication")?;
-        let stored: Stored = serde_json::from_slice(&plain)?;
+        let mut stored: Stored = serde_json::from_slice(&plain)?;
         stored.validate(owner)?;
+        stored.takeover_legacy_counter();
         Ok(Some(stored))
     }
 
@@ -1266,7 +1330,7 @@ impl State {
                         waiting += 1;
                     }
                 }
-                dirty |= Self::check_build_report(&self.check, stored, now, &today);
+                dirty |= Self::check_build_report(&self.check, stored, now, &today, false);
                 for (contact, pair) in stored.pairs.iter() {
                     if pair.need_on
                         && pair.pending_on.is_none()
@@ -1577,8 +1641,16 @@ impl State {
     }
 
     /// Build and store today's sealed report if none was built today and a key is available.
-    fn check_build_report(check: &CheckState, stored: &mut Stored, now: u64, today: &str) -> bool {
-        if !stored.on || stored.last_report_day.as_deref() == Some(today) {
+    /// With `force` (the manual "Send now" operation) a report builds even when the automatic
+    /// daily report was already built today; the eight-per-day id limit still applies either way.
+    fn check_build_report(
+        check: &CheckState,
+        stored: &mut Stored,
+        now: u64,
+        today: &str,
+        force: bool,
+    ) -> bool {
+        if !stored.on || (!force && stored.last_report_day.as_deref() == Some(today)) {
             return false;
         }
         let Some(public) = *check.owner_public.lock().unwrap() else {
@@ -1587,11 +1659,8 @@ impl State {
         let Some(credentials) = stored.credentials.clone() else {
             return false;
         };
-        if stored.reports_day != today {
-            stored.reports_day = today.to_owned();
-            stored.reports_today = 0;
-        }
-        if stored.reports_today > 7 {
+        let count = stored.report_count_for(today);
+        if count > 7 {
             return false;
         }
         let offset = stored.device.utc_offset_secs;
@@ -1655,7 +1724,7 @@ impl State {
             .filter(|(_, r)| !r.reported)
             .map(|(i, r)| (i, mk_phone(r), r.at_ms))
             .collect();
-        let report_id = format!("{}-{}", today, stored.reports_today);
+        let report_id = format!("{}-{}", today, count);
         let build = |sent: &[(usize, Value, u64)],
                      got: &[(usize, Value, u64)],
                      phone: &[(usize, Value, u64)],
@@ -1717,7 +1786,10 @@ impl State {
                 }
                 stored.last_report = Some(value);
                 stored.last_report_day = Some(today.to_owned());
-                stored.reports_today += 1;
+                stored.reports_day = today.to_owned();
+                stored.reports_today = count + 1;
+                stored.report_ids_used.insert(today.to_owned(), count + 1);
+                stored.prune_report_days(today);
                 let _ = now;
                 return true;
             }
@@ -1871,8 +1943,13 @@ impl State {
                     stored.reports.clear();
                     stored.last_report = None;
                     stored.last_report_day = None;
-                    stored.reports_today = 0;
-                    stored.reports_day = day_string(now, utc_offset_secs);
+                    // The per-day report count survives a switch off and on within the same
+                    // day, so a report id (`<day>-<n>`) is never reused that day.
+                    let today = day_string(now, utc_offset_secs);
+                    if stored.reports_day != today {
+                        stored.reports_day = today;
+                        stored.reports_today = 0;
+                    }
                     stored.last_upload_ms = None;
                     stored.off_sends.clear();
                 }
@@ -1969,6 +2046,74 @@ impl State {
         json!({"action": "none"})
     }
 
+    /// "Send now": one normal pass under the pass lock, then build one more sealed report when
+    /// rows are still unreported or none was built today. The reply carries only the outcome:
+    /// `made`, `waiting`, `nothing_new`, `limit` or `unavailable` (switch off, damaged, or no
+    /// owner key or credentials; nothing changes then). The eight-per-day id limit is the
+    /// server's too, so a ninth id is never minted.
+    pub(crate) async fn check_send_now(&self) -> Value {
+        let _guard = self.check.pass_lock.lock().await;
+        self.check_pass_inner().await;
+        let now = self.check.now();
+        let mut inner = self.check.inner.lock().unwrap();
+        if inner.damaged
+            || !inner.stored.on
+            || !self.check.has_key()
+            || inner.stored.credentials.is_none()
+        {
+            return json!({"outcome": "unavailable"});
+        }
+        let today = day_string(now, inner.stored.device.utc_offset_secs);
+        let mut built = false;
+        let outcome = {
+            let stored = &mut inner.stored;
+            let has_unreported = stored
+                .sent
+                .iter()
+                .any(|row| row.result.is_some() && !row.reported)
+                || stored.got.iter().any(|row| !row.reported)
+                || stored.phone.iter().any(|row| !row.reported);
+            let no_report_today = stored.last_report_day.as_deref() != Some(today.as_str());
+            if !has_unreported && !no_report_today {
+                if stored.reports.is_empty() {
+                    "nothing_new"
+                } else {
+                    "waiting"
+                }
+            } else {
+                let used_today = stored.report_count_for(&today);
+                if used_today >= 8 {
+                    if stored.reports.is_empty() {
+                        "limit"
+                    } else {
+                        "waiting"
+                    }
+                } else if stored.reports.len() >= MAX_REPORTS_WAITING_FORCED {
+                    // A forced report builds only while fewer than two sealed reports wait:
+                    // build nothing, and the rows stay unreported for a later report once
+                    // uploads free a place. Presses can then never fill the waiting store,
+                    // so the next automatic daily report cannot push a waiting one out.
+                    "waiting"
+                } else if Self::check_build_report(&self.check, stored, now, &today, true) {
+                    built = true;
+                    "made"
+                } else if stored.reports.is_empty() {
+                    "nothing_new"
+                } else {
+                    "waiting"
+                }
+            }
+        };
+        if built {
+            self.check.save_locked(&self.identity, &mut inner);
+            // A failed save marks the store damaged (and switches the feature off).
+            if inner.damaged {
+                return json!({"outcome": "unavailable"});
+            }
+        }
+        json!({"outcome": outcome})
+    }
+
     /// Record the host's upload outcome. A sealed report stays stored, unchanged, until its
     /// upload succeeds, so a retry sends the same bytes under the same id.
     pub(crate) fn check_uploaded(
@@ -2045,6 +2190,11 @@ impl super::Node {
     /// The next upload action for the host (delivery check (D-94)).
     pub async fn check_next_upload(&self) -> Value {
         self.state.check_next_upload().await
+    }
+
+    /// Build one more report now and report only the outcome (delivery check (D-94)).
+    pub async fn check_send_now(&self) -> Value {
+        self.state.check_send_now().await
     }
 
     /// Record an upload outcome (delivery check (D-94)).

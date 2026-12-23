@@ -16,9 +16,7 @@ import org.json.JSONObject
 internal class TogetherActivity : Activity() {
     private val cards = CardScan(this)
     private val start = StartFlow(this) {}
-    private val dialogs = ContactDialogs(this, { scan() }, onInvite = {
-        if (!NodeController.running && !PathweftService.active && Terms.agreed(this)) start.startNetwork(bluetooth = true)
-    })
+    private val dialogs = ContactDialogs(this, { scan() })
     private val look by lazy { Look(this) }
     private lateinit var qr: ImageView
     private lateinit var ownName: android.widget.TextView

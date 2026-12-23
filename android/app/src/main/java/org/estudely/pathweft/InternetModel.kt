@@ -32,6 +32,12 @@ internal class InternetModel(val data: JSONObject = JSONObject()) {
     }
 
     fun active(key: String) = contacts.values.firstOrNull { it.optString("state") == "active" && it.optString("public_key") == key }
+    /** A pairing with this key is in flight (our request is waiting to be approved): not yet connected. */
+    fun pending(key: String) = contacts.values.any { it.optString("state") == "setting_up" && it.optString("public_key") == key }
+    /** Keys with a live binding: only a row in state "active" counts, never any other state. */
+    fun activeKeys(): Set<String> = contacts.values
+        .filter { it.optString("state") == "active" }
+        .map { it.optString("public_key") }.filter { it.isNotEmpty() }.toSet()
     fun connected(key: String) = active(key) != null
     /** Active contacts whose key is not in [saved]: these are saved as contacts. */
     fun unsaved(saved: Set<String>) = contacts.values.filter { it.optString("state") == "active" }

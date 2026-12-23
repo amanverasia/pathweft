@@ -43,6 +43,25 @@ class ContactsTest {
         assertFalse(similar("राम", "रमा"))
     }
 
+    @Test fun invisibleMarksDoNotMakeNamesLookDifferent() {
+        // ZWNJ, ZWJ, Mongolian vowel separator, braille blank, variation selectors, tag characters.
+        val marks = "\u200C\u200D\u180E\u2800\uFE00\uFE0F\uDB40\uDC01"
+        assertEquals("allce", Contacts.lookText("Al${marks}ice"))
+        assertEquals("allce", Contacts.lookText("Alice"))
+        assertTrue(Contacts.looksSame("Al${marks}ice", "alice"))
+        assertTrue(Contacts.similar(listOf(alice), mapOf(alice to "Alice"), bob, "Al${marks}ice") == alice)
+        // A name of nothing but such marks has no readable form, and matches nothing.
+        assertEquals("", Contacts.lookText(marks))
+        assertFalse(Contacts.hasLook(marks))
+        assertFalse(Contacts.looksSame(marks, marks))
+        assertFalse(Contacts.hasLook("- -"))
+        assertTrue(Contacts.hasLook("Zo\u200Dë"))
+        // The similar-letter map is for code points below 0x10000 only: U+10069 ends in the low
+        // surrogate of 'i', and must not be rewritten to 'l' through its low half.
+        val supplementary = String(Character.toChars(0x10069))
+        assertEquals("x$supplementary", Contacts.lookText("x$supplementary"))
+    }
+
     @Test fun staleNameOfARemovedContactIsNotAConflict() {
         assertEquals(Contacts.Decision.New, Contacts.decide(emptyList(), mapOf(alice to "alice"), impostor, "alice"))
     }

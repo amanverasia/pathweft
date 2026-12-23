@@ -34,6 +34,7 @@ class SettingsUiTest {
     private val packageName = context.packageName
     private val settings = context.getSharedPreferences("node", 0)
     private val byItself = context.getSharedPreferences("start_by_itself", 0)
+    private val noticeNames = context.getSharedPreferences("notice_names", 0)
     private var savedSettings: String? = null
 
     @Before fun prepare() {
@@ -46,6 +47,7 @@ class SettingsUiTest {
             .put("contacts", JSONArray()).put("routes", JSONArray())
         assertTrue(settings.edit().putString("settings", json.toString()).commit())
         assertTrue(byItself.edit().clear().commit())
+        assertTrue(noticeNames.edit().clear().commit())
         Terms.agree(context)
         Guide.markSeen(context)
     }
@@ -56,6 +58,7 @@ class SettingsUiTest {
         stopEverything()
         settings.edit().apply { savedSettings?.let { putString("settings", it) } ?: remove("settings") }.commit()
         byItself.edit().clear().commit()
+        noticeNames.edit().clear().commit()
     }
 
     private fun stopEverything() {
@@ -102,6 +105,30 @@ class SettingsUiTest {
             assertTrue(row, view.isCheckable)
             assertTrue(row, view.isChecked)
         }
+        // D-96: after the four switches, off by default, saying what it lets through.
+        val showNames = find(res("settings_show_names"), "show names")
+        assertEquals("Show names in notifications. Says who wrote, never what. You can then reply from the " +
+            "notification. Apps that may read your notifications, or a watch, see the names too.",
+            showNames.contentDescription)
+        assertTrue(showNames.isCheckable)
+        assertFalse("off by default", showNames.isChecked)
+        // "Keep Pathweft running" (checked here, while the row is still on the first screen):
+        // it says what Android says about the background, so whichever of the four texts the
+        // emulator gives is accepted, and no other.
+        val keepRunning = find(res("settings_keep_running"), "keep Pathweft running")
+        val keepTexts = listOf(
+            R.string.settings_keep_running_stopped, R.string.settings_keep_running_may_pause,
+            R.string.settings_keep_running_allowed, R.string.settings_keep_running_unknown,
+        ).map { context.getString(it) }
+        assertTrue("keep running description: ${keepRunning.contentDescription}",
+            keepTexts.any { keepRunning.contentDescription == "Keep Pathweft running, $it" })
+        assertTrue("keep running is at least 48dp high",
+            keepRunning.visibleBounds.height() >= 47 * context.resources.displayMetrics.density)
+        keepRunning.click()
+        // The framework dialog draws its buttons in capitals; their ids are the stable way to find them.
+        find(By.res("android", "button1"), "open settings")
+        find(By.res("android", "button2"), "not now").click()
+        assertTrue(device.wait(Until.gone(By.res("android", "button2")), 5000))
         // The block list is read in the background.
         find(res("settings_blocked_people"), "blocked people")
         assertTrue("blocked people", device.wait(Until.hasObject(res("settings_blocked_people").desc("Blocked people, None")), 5000))
@@ -292,6 +319,16 @@ class SettingsUiTest {
         find(By.text("Settings").clazz("android.widget.Button"), "its button").click()
         assertFalse(find(res("settings_find_paths"), "the switch").isChecked)
         assertTrue(find(res("nav_settings"), "the place").isSelected)
+    }
+
+    @Test fun i_showNamesInNotificationsSavesTheChoice() {
+        launch()
+        find(res("settings_show_names"), "show names").click()
+        await("names on") { NoticeNames.on(context) }
+        assertTrue(device.wait(Until.hasObject(res("settings_show_names").checked(true)), 5000))
+        find(res("settings_show_names"), "show names").click()
+        await("names off") { !NoticeNames.on(context) }
+        assertTrue(device.wait(Until.hasObject(res("settings_show_names").checked(false)), 5000))
     }
 
     private companion object {

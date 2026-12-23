@@ -1699,3 +1699,614 @@ fn the_built_in_owner_key_is_a_valid_public_key() {
     let key: PublicKey = OWNER_KEY.expect("an owner key").parse().unwrap();
     assert!(seal_anonymous(key, b"x").is_ok());
 }
+
+// --- "Send now" (check_send_now) -------------------------------------------------------------
+
+impl TestNode {
+    async fn send_now_outcome(&self) -> String {
+        self.node().check_send_now().await["outcome"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn today(&self) -> String {
+        day_string(self.state().check.now(), 0)
+    }
+
+    /// Record one received probe directly, as a delivered probe from a peer would leave it.
+    fn push_got(&self, seq: u64) {
+        let now = self.state().check.now();
+        let from: NodeId = "ab".repeat(32).parse().unwrap();
+        self.state()
+            .check
+            .inner
+            .lock()
+            .unwrap()
+            .stored
+            .got
+            .push(GotRow {
+                from,
+                from_tester: "Q8MZ41TA".into(),
+                seq,
+                at_ms: now,
+                day: day_string(now, 0),
+                reported: false,
+            });
+    }
+
+    fn report_ids(&self) -> Vec<String> {
+        self.state()
+            .check
+            .inner
+            .lock()
+            .unwrap()
+            .stored
+            .reports
+            .iter()
+            .map(|report| report.id.clone())
+            .collect()
+    }
+
+    /// Upload (open and clear) every waiting report, as the host would; returns them opened.
+    async fn drain_reports(&self) -> Vec<Value> {
+        use base64::Engine as _;
+        let mut opened = Vec::new();
+        for _ in 0..40 {
+            let next = self.node().check_next_upload().await;
+            if next["action"] != "put" {
+                return opened;
+            }
+            let sealed = base64::engine::general_purpose::STANDARD
+                .decode(next["bytes_base64"].as_str().unwrap())
+                .unwrap();
+            let plain = Identity::from_seed(OWNER_SEED)
+                .unwrap()
+                .open_anonymous(&sealed)
+                .unwrap();
+            opened.push(serde_json::from_slice(&plain).unwrap());
+            self.node()
+                .check_uploaded(Some(next["id"].as_str().unwrap().to_owned()), false, true)
+                .unwrap();
+        }
+        panic!("reports do not drain");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn send_now_outcomes_ids_zero_to_seven_then_limit_and_next_day_automatic() {
+    let mut a = TestNode::new("A");
+    a.start(&[]).await;
+    a.set_now_today(3600);
+    a.set_on(true).await;
+    let day = a.today();
+    // Switching on built the automatic daily report, id 0, still waiting.
+    assert_eq!(a.report_ids(), [format!("{day}-0")]);
+    assert_eq!(a.send_now_outcome().await, "waiting");
+    assert_eq!(a.drain_reports().await.len(), 1);
+    assert_eq!(a.send_now_outcome().await, "nothing_new");
+    // Each new finished row makes one more report, ids 1 to 7, never reusing an id.
+    for n in 1..=7u64 {
+        a.push_got(n);
+        assert_eq!(a.send_now_outcome().await, "made", "seq {n}");
+        assert_eq!(a.report_ids(), [format!("{day}-{n}")], "seq {n}");
+        let drained = a.drain_reports().await;
+        assert_eq!(drained.len(), 1, "seq {n}");
+        let got = drained[0]["got"].as_array().unwrap();
+        assert_eq!(got.len(), 1, "seq {n}: {got:?}");
+        assert_eq!(got[0]["seq"], json!(n), "seq {n}");
+        assert_eq!(a.send_now_outcome().await, "nothing_new", "seq {n}");
+    }
+    // Eight ids are used up: a further row stays pending (not lost) and the outcome is limit.
+    a.push_got(99);
+    assert_eq!(a.send_now_outcome().await, "limit");
+    {
+        let inner = a.state().check.inner.lock().unwrap();
+        assert_eq!(inner.stored.reports_today, 8);
+        let row = inner.stored.got.iter().find(|row| row.seq == 99).unwrap();
+        assert!(!row.reported);
+    }
+    // The next day the automatic report still happens (and takes the pending row), exactly once.
+    a.set_now_days(1, 3600);
+    let next_day = a.today();
+    a.pass().await;
+    assert_eq!(a.report_ids(), [format!("{next_day}-0")]);
+    let drained = a.drain_reports().await;
+    assert_eq!(drained.len(), 1);
+    assert_eq!(
+        drained[0]["got"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["seq"] == 99)
+            .count(),
+        1
+    );
+    a.pass().await;
+    assert!(
+        a.report_ids().is_empty(),
+        "a second automatic report was built"
+    );
+    assert_eq!(a.send_now_outcome().await, "nothing_new");
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn send_now_skips_an_open_probe_and_reports_it_once_later() {
+    let (mut a, mut b) = pair_nodes().await;
+    a.set_now_today(3600);
+    b.set_now_today(3600);
+    form_pair(&a, &b).await;
+    a.drain_reports().await;
+    // Queue a probe but hold A's outbox worker, so the probe stays open (waiting).
+    let release = pause_outbox_worker(&a).await;
+    a.set_now_today(43_000);
+    b.set_now_today(43_000);
+    a.pass().await;
+    let open_seq = {
+        let inner = a.state().check.inner.lock().unwrap();
+        inner
+            .stored
+            .sent
+            .iter()
+            .find(|row| row.result.is_none())
+            .map(|row| row.seq)
+            .expect("an open probe")
+    };
+    // Sending now must not include the open probe, mark it reported, or build a report for it.
+    assert_eq!(a.send_now_outcome().await, "nothing_new");
+    assert!(a.report_ids().is_empty());
+    {
+        let inner = a.state().check.inner.lock().unwrap();
+        let row = inner
+            .stored
+            .sent
+            .iter()
+            .find(|row| row.seq == open_seq)
+            .unwrap();
+        assert!(row.result.is_none() && !row.reported);
+    }
+    // Let the probe land; the next send-now includes it, exactly once.
+    release.notify_one();
+    wait_passing("the probe to be delivered and finalised", &[&a, &b], || {
+        a.state()
+            .check
+            .inner
+            .lock()
+            .unwrap()
+            .stored
+            .sent
+            .iter()
+            .any(|row| row.seq == open_seq && row.result.as_deref() == Some("delivered"))
+    })
+    .await;
+    assert_eq!(a.send_now_outcome().await, "made");
+    let drained = a.drain_reports().await;
+    let occurrences: usize = drained
+        .iter()
+        .flat_map(|report| report["sent"].as_array().unwrap().iter())
+        .filter(|row| row["seq"] == json!(open_seq))
+        .count();
+    assert_eq!(occurrences, 1, "{drained:?}");
+    assert_eq!(a.send_now_outcome().await, "nothing_new");
+    assert!(a.report_ids().is_empty());
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn send_now_after_a_restart_never_reuses_a_report_id() {
+    let mut a = TestNode::new("A");
+    a.start(&[]).await;
+    a.set_now_today(3600);
+    a.set_on(true).await;
+    let day = a.today();
+    a.drain_reports().await;
+    a.push_got(1);
+    assert_eq!(a.send_now_outcome().await, "made");
+    assert_eq!(a.report_ids(), [format!("{day}-1")]);
+    // Restart between the two calls: the counter is on disk, so the next id is 2, not 1 again.
+    a.stop().await;
+    a.start(&[]).await;
+    a.set_now_today(3600);
+    a.push_got(2);
+    assert_eq!(a.send_now_outcome().await, "made");
+    assert_eq!(a.report_ids(), [format!("{day}-1"), format!("{day}-2")]);
+    assert_eq!(
+        a.state().check.inner.lock().unwrap().stored.reports_today,
+        3
+    );
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn send_now_off_or_without_a_key_is_unavailable_and_builds_nothing() {
+    let mut a = TestNode::new("A");
+    a.start(&[]).await;
+    a.set_now_today(3600);
+    a.set_on(true).await;
+    let day = a.today();
+    a.drain_reports().await;
+    a.node()
+        .check_set(false, 0, None, None, None, false)
+        .await
+        .unwrap();
+    assert_eq!(a.send_now_outcome().await, "unavailable");
+    assert!(a.report_ids().is_empty());
+    // Switching back on the same day continues the count (id 1, never 0 again that day).
+    a.set_on(true).await;
+    assert_eq!(a.report_ids(), [format!("{day}-1")]);
+    // Without an owner key-building is unavailable too, and the waiting report is untouched.
+    *a.state().check.owner_public.lock().unwrap() = None;
+    assert_eq!(a.send_now_outcome().await, "unavailable");
+    assert_eq!(a.report_ids(), [format!("{day}-1")]);
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_send_now_calls_at_once_lose_and_repeat_nothing() {
+    let mut a = TestNode::new("A");
+    a.start(&[]).await;
+    a.set_now_today(3600);
+    a.set_on(true).await;
+    let day = a.today();
+    a.drain_reports().await;
+    a.push_got(7);
+    // Hold the pass lock, queue both calls on separate tasks, and prove neither can
+    // finish (or build anything) until the lock is released: the lock really serialises them.
+    let hold = a.state().check.pass_lock.lock().await;
+    let first_state = a.state().clone();
+    let second_state = a.state().clone();
+    let first = tokio::spawn(async move { first_state.check_send_now().await });
+    let second = tokio::spawn(async move { second_state.check_send_now().await });
+    sleep(Duration::from_millis(200)).await;
+    assert!(!first.is_finished() && !second.is_finished());
+    assert_eq!(a.report_ids(), Vec::<String>::new());
+    drop(hold);
+    let first = first.await.unwrap();
+    let second = second.await.unwrap();
+    let mut outcomes = [
+        first["outcome"].as_str().unwrap(),
+        second["outcome"].as_str().unwrap(),
+    ];
+    outcomes.sort_unstable();
+    assert_eq!(outcomes, ["made", "waiting"]);
+    assert_eq!(a.report_ids(), [format!("{day}-1")]);
+    let drained = a.drain_reports().await;
+    assert_eq!(drained.len(), 1);
+    assert_eq!(
+        drained[0]["got"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["seq"] == 7)
+            .count(),
+        1
+    );
+    assert_eq!(a.send_now_outcome().await, "nothing_new");
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn send_now_with_two_waiting_builds_nothing_and_loses_no_report_or_row() {
+    let mut a = TestNode::new("A");
+    a.start(&[]).await;
+    a.set_now_today(3600);
+    a.set_on(true).await;
+    let day = a.today();
+    // Press without uploading until two sealed reports wait: the automatic report (id 0)
+    // plus one forced report (id 1). A forced report builds only below that cap.
+    for n in 1..MAX_REPORTS_WAITING_FORCED as u64 {
+        a.push_got(n);
+        assert_eq!(a.send_now_outcome().await, "made", "seq {n}");
+        assert_eq!(a.report_ids().len(), n as usize + 1, "seq {n}");
+    }
+    let full: Vec<(String, Vec<u8>)> = a
+        .state()
+        .check
+        .inner
+        .lock()
+        .unwrap()
+        .stored
+        .reports
+        .iter()
+        .map(|report| (report.id.clone(), report.sealed.clone()))
+        .collect();
+    assert_eq!(full.len(), MAX_REPORTS_WAITING_FORCED);
+    assert_eq!(
+        full.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+        (0..MAX_REPORTS_WAITING_FORCED as u64)
+            .map(|n| format!("{day}-{n}"))
+            .collect::<Vec<_>>()
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+    );
+    // One more press with a new finished row: nothing is built, nothing is pushed out.
+    let pending_seq = MAX_REPORTS_WAITING_FORCED as u64;
+    a.push_got(pending_seq);
+    assert_eq!(a.send_now_outcome().await, "waiting");
+    {
+        let inner = a.state().check.inner.lock().unwrap();
+        let now: Vec<(String, Vec<u8>)> = inner
+            .stored
+            .reports
+            .iter()
+            .map(|report| (report.id.clone(), report.sealed.clone()))
+            .collect();
+        assert_eq!(now, full, "a waiting report changed or was pushed out");
+        assert_eq!(
+            inner.stored.reports_today as usize,
+            MAX_REPORTS_WAITING_FORCED
+        );
+        let row = inner
+            .stored
+            .got
+            .iter()
+            .find(|row| row.seq == pending_seq)
+            .unwrap();
+        assert!(
+            !row.reported,
+            "the pending row was marked reported without a report"
+        );
+    }
+    // Every finished row so far is in exactly one waiting report, except the pending one.
+    let opened: Vec<Value> = full
+        .iter()
+        .map(|(_, sealed)| {
+            let plain = Identity::from_seed(OWNER_SEED)
+                .unwrap()
+                .open_anonymous(sealed)
+                .unwrap();
+            serde_json::from_slice(&plain).unwrap()
+        })
+        .collect();
+    for seq in 1..pending_seq {
+        let count: usize = opened
+            .iter()
+            .flat_map(|report| report["got"].as_array().unwrap().iter())
+            .filter(|row| row["seq"] == json!(seq))
+            .count();
+        assert_eq!(count, 1, "seq {seq}");
+    }
+    assert_eq!(
+        opened
+            .iter()
+            .flat_map(|report| report["got"].as_array().unwrap().iter())
+            .filter(|row| row["seq"] == json!(pending_seq))
+            .count(),
+        0
+    );
+    // After the uploads, the next press takes the rest, still within the day's eight ids.
+    let drained = a.drain_reports().await;
+    assert_eq!(drained.len(), MAX_REPORTS_WAITING_FORCED);
+    assert_eq!(a.send_now_outcome().await, "made");
+    assert_eq!(a.report_ids(), [format!("{day}-{pending_seq}")]);
+    let rest = a.drain_reports().await;
+    assert_eq!(rest.len(), 1);
+    assert_eq!(
+        rest[0]["got"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["seq"] == json!(pending_seq))
+            .count(),
+        1
+    );
+    assert_eq!(a.send_now_outcome().await, "nothing_new");
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn presses_offline_on_day_one_then_automatic_day_two_loses_nothing() {
+    let mut a = TestNode::new("A");
+    a.start(&[]).await;
+    a.set_now_today(3600);
+    a.set_on(true).await;
+    let day_one = a.today();
+    // Offline all day: the automatic report waits, one press builds one more, the rest wait.
+    a.push_got(1);
+    assert_eq!(a.send_now_outcome().await, "made");
+    a.push_got(2);
+    a.push_got(3);
+    assert_eq!(a.send_now_outcome().await, "waiting");
+    assert_eq!(a.send_now_outcome().await, "waiting");
+    assert_eq!(
+        a.report_ids(),
+        [format!("{day_one}-0"), format!("{day_one}-1")]
+    );
+    {
+        let inner = a.state().check.inner.lock().unwrap();
+        for seq in [2, 3] {
+            let row = inner.stored.got.iter().find(|row| row.seq == seq).unwrap();
+            assert!(
+                !row.reported,
+                "seq {seq} was reported with nothing uploaded"
+            );
+        }
+    }
+    // Day two: the automatic report builds beside the two waiting ones; nothing is pushed out.
+    a.set_now_days(1, 3600);
+    let day_two = a.today();
+    a.pass().await;
+    assert_eq!(
+        a.report_ids(),
+        [
+            format!("{day_one}-0"),
+            format!("{day_one}-1"),
+            format!("{day_two}-0")
+        ]
+    );
+    let drained = a.drain_reports().await;
+    assert_eq!(drained.len(), 3);
+    for seq in [1u64, 2, 3] {
+        let count: usize = drained
+            .iter()
+            .flat_map(|report| report["got"].as_array().unwrap().iter())
+            .filter(|row| row["seq"] == json!(seq))
+            .count();
+        assert_eq!(count, 1, "seq {seq}");
+    }
+    {
+        let inner = a.state().check.inner.lock().unwrap();
+        assert!(inner.stored.got.iter().all(|row| row.reported));
+    }
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn report_id_never_reused_when_the_clock_goes_forward_and_back() {
+    let mut a = TestNode::new("A");
+    a.start(&[]).await;
+    a.set_now_today(3600);
+    a.set_on(true).await;
+    let day_d = a.today();
+    a.drain_reports().await;
+    a.push_got(1);
+    assert_eq!(a.send_now_outcome().await, "made");
+    assert_eq!(a.report_ids(), [format!("{day_d}-1")]);
+    a.drain_reports().await;
+    // Forward to D+1: a fresh day, its own id 0.
+    a.set_now_days(1, 3600);
+    let day_d1 = a.today();
+    a.pass().await;
+    assert_eq!(a.report_ids(), [format!("{day_d1}-0")]);
+    a.drain_reports().await;
+    // Restart, then the clock back to D: the next id on D continues at 2, never 0 or 1 again.
+    a.stop().await;
+    a.start(&[]).await;
+    a.set_now_today(3600);
+    a.push_got(2);
+    // The pass inside send-now builds the (back-in-time) day's automatic report, taking
+    // the next free id on D from the map: 2, never 0 or 1 again.
+    assert_eq!(a.send_now_outcome().await, "waiting");
+    assert_eq!(a.report_ids(), [format!("{day_d}-2")]);
+    let drained = a.drain_reports().await;
+    assert_eq!(
+        drained[0]["got"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["seq"] == json!(2))
+            .count(),
+        1
+    );
+    assert_eq!(
+        a.state()
+            .check
+            .inner
+            .lock()
+            .unwrap()
+            .stored
+            .report_ids_used
+            .get(&day_d),
+        Some(&3)
+    );
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn old_store_without_the_day_map_takes_over_the_old_counter() {
+    let mut a = TestNode::new("A");
+    a.start(&[]).await;
+    a.set_now_today(3600);
+    a.set_on(true).await;
+    let day = a.today();
+    a.drain_reports().await;
+    // A 0.3.15 store has no `report_ids_used` field: it still loads (serde default), and
+    // its legacy counter (here 3) is taken over so the next id is 3, not 0 again.
+    {
+        let stored = a.state().check.inner.lock().unwrap().stored.clone();
+        let mut value = serde_json::to_value(&stored).unwrap();
+        value.as_object_mut().unwrap().remove("report_ids_used");
+        value["reports_day"] = json!(day);
+        value["reports_today"] = json!(3);
+        let loaded: Stored = serde_json::from_value(value).unwrap();
+        assert_eq!(loaded.report_count_for(&day), 3);
+    }
+    {
+        let identity = storage::load_identity(&a.identity_path).unwrap();
+        let mut inner = a.state().check.inner.lock().unwrap();
+        inner.stored.report_ids_used.clear();
+        inner.stored.reports_day.clone_from(&day);
+        inner.stored.reports_today = 3;
+        a.state().check.save_locked(&identity, &mut inner);
+    }
+    a.stop().await;
+    a.start(&[]).await;
+    a.set_now_today(3600);
+    a.push_got(1);
+    assert_eq!(a.send_now_outcome().await, "made");
+    assert_eq!(a.report_ids(), [format!("{day}-3")]);
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn report_id_survives_a_thirty_day_clock_jump() {
+    let mut a = TestNode::new("A");
+    a.start(&[]).await;
+    a.set_now_today(3600);
+    a.set_on(true).await;
+    let day_d = a.today();
+    a.drain_reports().await;
+    a.push_got(1);
+    assert_eq!(a.send_now_outcome().await, "made");
+    assert_eq!(a.report_ids(), [format!("{day_d}-1")]);
+    a.drain_reports().await;
+    // Thirty days forward: a report builds there; the cap must not forget D's used ids.
+    a.set_now_days(30, 3600);
+    let day_d30 = a.today();
+    a.pass().await;
+    assert_eq!(a.report_ids(), [format!("{day_d30}-0")]);
+    a.drain_reports().await;
+    // Back to D: the next id on D is new (2), never 0 or 1 again.
+    a.set_now_today(3600);
+    a.push_got(2);
+    assert_eq!(a.send_now_outcome().await, "waiting");
+    assert_eq!(a.report_ids(), [format!("{day_d}-2")]);
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_counter_taken_over_on_load_survives_the_clock_going_back() {
+    let mut a = TestNode::new("A");
+    a.start(&[]).await;
+    a.set_now_today(3600);
+    a.set_on(true).await;
+    let day_d = a.today();
+    a.drain_reports().await;
+    // As a 0.3.15 store would leave it: no map entry, legacy counter at 3 on D. Saved and
+    // restarted, the load copies the counter into the map.
+    {
+        let identity = storage::load_identity(&a.identity_path).unwrap();
+        let mut inner = a.state().check.inner.lock().unwrap();
+        inner.stored.report_ids_used.clear();
+        inner.stored.reports_day.clone_from(&day_d);
+        inner.stored.reports_today = 3;
+        a.state().check.save_locked(&identity, &mut inner);
+    }
+    a.stop().await;
+    a.start(&[]).await;
+    assert_eq!(
+        a.state()
+            .check
+            .inner
+            .lock()
+            .unwrap()
+            .stored
+            .report_ids_used
+            .get(&day_d),
+        Some(&3)
+    );
+    // First new report on D+1, then the clock back to D: the next id there is D-3.
+    a.set_now_days(1, 3600);
+    let day_d1 = a.today();
+    a.pass().await;
+    assert_eq!(a.report_ids(), [format!("{day_d1}-0")]);
+    a.drain_reports().await;
+    a.set_now_today(3600);
+    a.push_got(1);
+    assert_eq!(a.send_now_outcome().await, "waiting");
+    assert_eq!(a.report_ids(), [format!("{day_d}-3")]);
+    a.stop().await;
+}

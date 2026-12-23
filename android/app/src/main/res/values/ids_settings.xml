@@ -5,6 +5,8 @@
     <item name="settings_find_paths" type="id" />
     <item name="settings_protect_links" type="id" />
     <item name="settings_change_keys" type="id" />
+    <item name="settings_show_names" type="id" />
+    <item name="settings_keep_running" type="id" />
     <item name="settings_blocked_people" type="id" />
     <item name="settings_mailbox" type="id" />
     <item name="settings_feeds" type="id" />

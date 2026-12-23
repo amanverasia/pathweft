@@ -12,6 +12,8 @@
     <item name="delivery_check_sent_header" type="id" />
     <item name="delivery_check_sent_body" type="id" />
     <item name="delivery_check_sent_participants" type="id" />
+    <item name="delivery_check_send_now" type="id" />
+    <item name="delivery_check_send_status" type="id" />
 
     <string name="delivery_check_title">Help test delivery</string>
     <string name="delivery_check_off">For testers. Sends test messages to other testers who turned this on, and sends the results to the Pathweft team.</string>
@@ -85,6 +87,14 @@
     <string name="delivery_check_taking_part">Taking part with: %1$s (names as on this phone, never sent).</string>
     <string name="delivery_check_taking_part_none">Taking part with: nobody yet (names as on this phone, never sent).</string>
     <string name="delivery_check_not_taking_part">Not taking part: %1$s (has not turned it on, or has an older version).</string>
+    <string name="delivery_check_send_now">Send now</string>
+    <string name="delivery_check_sending">Sending…</string>
+    <string name="delivery_check_send_sent">Sent.</string>
+    <string name="delivery_check_send_nothing_new">Nothing new to send.</string>
+    <string name="delivery_check_send_limit">Already sent 8 times today. The rest goes tomorrow.</string>
+    <string name="delivery_check_send_no_network">No connection you allow for this right now. Your phone tries again by itself.</string>
+    <string name="delivery_check_send_failed">Could not send. Your phone tries again by itself.</string>
+    <string name="delivery_check_send_not_on">Turn Pathweft on first.</string>
     <string name="delivery_check_last_sent_line">Results last sent %1$s.</string>
     <string name="delivery_check_not_sent_line">Results not sent yet.</string>
     <string name="delivery_check_dur_s">%1$d s</string>

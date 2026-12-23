@@ -15,6 +15,7 @@ class QrFrameDecoder(private val prefixes: List<String>) {
 
     private fun maxChars(prefix: String) = when (prefix) {
         INTERNET_INVITE_PREFIX -> MAX_INTERNET_INVITE_CHARS
+        INVITE_LINK_PREFIX -> MAX_PASTED_CHARS
         FEED_PREFIX -> MAX_FEED_CARD_CHARS
         INVITE_PREFIX -> MAX_INVITE_CARD_CHARS
         GROUP_INVITE_PREFIX -> MAX_GROUP_INVITE_CHARS
@@ -47,7 +48,7 @@ class QrFrameDecoder(private val prefixes: List<String>) {
     internal fun kindOf(text: String): String? {
         val prefix = prefixes.firstOrNull { text.startsWith(it) && text.length <= maxChars(it) } ?: return null
         return when (prefix) {
-            INTERNET_INVITE_PREFIX -> ScannerActivity.KIND_INTERNET_INVITE
+            INTERNET_INVITE_PREFIX, INVITE_LINK_PREFIX -> ScannerActivity.KIND_INTERNET_INVITE
             FEED_PREFIX -> ScannerActivity.KIND_FEED
             INVITE_PREFIX -> ScannerActivity.KIND_MAILBOX_INVITE
             GROUP_INVITE_PREFIX -> ScannerActivity.KIND_GROUP_INVITE
@@ -56,10 +57,15 @@ class QrFrameDecoder(private val prefixes: List<String>) {
     }
 
     companion object {
-        internal fun person() = QrFrameDecoder(listOf(CARD_PREFIX, INTERNET_INVITE_PREFIX))
+        internal fun person() = QrFrameDecoder(listOf(CARD_PREFIX, INTERNET_INVITE_PREFIX, INVITE_LINK_PREFIX))
+
+        /** An invite scan: the old invite text, or an invite link shown as a QR code by another app. */
+        internal fun invite() = QrFrameDecoder(listOf(INTERNET_INVITE_PREFIX, INVITE_LINK_PREFIX))
 
         const val MAX_INTERNET_INVITE_CHARS = 4096
         const val INTERNET_INVITE_PREFIX = "pathweft:internet-invite/1/"
+        /** The opened end of an invite link (see InviteLink); the full form is checked there, not here. */
+        const val INVITE_LINK_PREFIX = "https://pathweft.com/i#"
         const val CARD_PREFIX = "pathweft:contact/"
         const val FEED_PREFIX = "pathweft:feed/"
         const val INVITE_PREFIX = "pathweft:mailbox-invite/"

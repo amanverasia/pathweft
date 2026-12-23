@@ -5,16 +5,30 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.RemoteInput
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 
-/** No message text, names, group IDs or contact IDs in the notification or launch intent. */
+/** A saved snapshot and what its notice may say. With the names switch off the plan is the generic notice of today. */
+internal data class SavedNotice(val token: String, val plan: NoticeReply.Plan)
+
+/**
+ * No message text, group IDs or contact IDs in the notification or launch intent. Names appear only while the
+ * owner turned "Show names in notifications" on (D-96), and then only the one covered chat's saved name.
+ */
 internal object ChatNotifications {
     private const val MESSAGES = 3
     private const val INVITES = 4
+    private const val NOT_KEPT_ID = 6
     @Volatile var focused: ChatKey? = null
+
+    /** Guards [id3Posts] and [removalGeneration], and serialises posting on id 3 with removing it. */
+    private val postLock = Any()
+    private var id3Posts = 0
+    private var removalGeneration = 0
+    private val mainHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
 
     private fun discard(context: Context) {
         context.getSharedPreferences("chat_read", 0).edit().remove(MessageNotice.PREF).apply()
@@ -22,7 +36,72 @@ internal object ChatNotifications {
 
     fun clear(context: Context, invitation: Boolean) {
         if (!invitation) discard(context)
-        context.getSystemService(NotificationManager::class.java).cancel(if (invitation) INVITES else MESSAGES)
+        if (invitation) context.getSystemService(NotificationManager::class.java).cancel(INVITES)
+        else cancelMessage(context)
+    }
+
+    /**
+     * Really remove the message notice (id 3) — the one way every id-3 cancellation goes. On Android 17 a
+     * notice that got a direct reply (LIFETIME_EXTENDED_BY_DIRECT_REPLY) survives the first cancel: an update
+     * enqueued just before it is posted only ~200 ms later, the cancel is judged by the old record, refused,
+     * and the old notice (with its spent actions) is put back. So: cancel at once (normal notices vanish
+     * then); after 400 ms, if no newer id-3 notice was posted by us since and id 3 is still showing, post a
+     * silent nameless update (no actions; a group summary, muted by GROUP_ALERT_CHILDREN so it never sounds),
+     * and 600 ms after that cancel
+     * again; if it is still showing 600 ms later, repeat once. Raising [id3Posts] on every real id-3 post
+     * and checking it under the same lock means a newer alert is never replaced or removed. Below API 35 the
+     * plain cancel suffices. Only the newest pending removal runs.
+     */
+    fun cancelMessage(context: Context) {
+        val manager = context.getSystemService(NotificationManager::class.java)
+        val (generation, posts) = synchronized(postLock) {
+            manager.cancel(MESSAGES)
+            ++removalGeneration to id3Posts
+        }
+        if (Build.VERSION.SDK_INT < 35) return
+        mainHandler.postDelayed({ updateThenCancel(context, generation, posts, round = 1) }, 400)
+    }
+
+    private fun updateThenCancel(context: Context, generation: Int, posts: Int, round: Int) {
+        val manager = context.getSystemService(NotificationManager::class.java)
+        val proceed = synchronized(postLock) {
+            if (generation != removalGeneration || posts != id3Posts) return@synchronized false
+            if (!isMessageShowing(context)) return@synchronized false
+            val open = PendingIntent.getActivity(context, MESSAGES, Intent(context, InboxActivity::class.java),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+            val update = Notification.Builder(context, "chat_messages")
+                .setSmallIcon(R.drawable.ic_pathweft)
+                .setContentTitle(context.getString(R.string.inbox_new_message))
+                .setContentText(context.getString(R.string.inbox_open))
+                .setVisibility(PRIVATE_VISIBILITY)
+                .setOnlyAlertOnce(true)
+                .setGroup("pathweft_messages")
+                .setGroupSummary(true)
+                .setGroupAlertBehavior(Notification.GROUP_ALERT_CHILDREN)
+                .setContentIntent(open)
+                .setAutoCancel(true)
+                .build()
+            try { manager.notify(MESSAGES, update) } catch (_: SecurityException) { /* Permission changed. */ }
+            true
+        }
+        if (!proceed) return
+        mainHandler.postDelayed({ cancelAgain(context, generation, posts, round) }, 600)
+    }
+
+    private fun cancelAgain(context: Context, generation: Int, posts: Int, round: Int) {
+        val manager = context.getSystemService(NotificationManager::class.java)
+        val proceed = synchronized(postLock) {
+            if (generation != removalGeneration || posts != id3Posts) return@synchronized false
+            manager.cancel(MESSAGES)
+            true
+        }
+        if (!proceed || round >= 2) return
+        mainHandler.postDelayed({
+            val stillShowing = synchronized(postLock) {
+                generation == removalGeneration && posts == id3Posts && isMessageShowing(context)
+            }
+            if (stillShowing) updateThenCancel(context, generation, posts, round + 1)
+        }, 600)
     }
 
     const val PRIVATE_VISIBILITY = Notification.VISIBILITY_SECRET
@@ -32,17 +111,21 @@ internal object ChatNotifications {
     fun request(context: Context) = post(context, invitation = false, request = true)
 
     // An action is optional. Failure to save its snapshot must never suppress the alert.
-    fun postMessage(save: () -> String?, discard: () -> Unit, notify: (String?) -> Unit) {
-        val token = runCatching { save() }.getOrNull()
-        if (token == null) runCatching { discard() }
-        notify(token)
+    fun postMessage(save: () -> SavedNotice?, discard: () -> Unit, notify: (SavedNotice?) -> Unit) {
+        val saved = runCatching { save() }.getOrNull()
+        if (saved == null) runCatching { discard() }
+        notify(saved)
     }
 
-    fun post(context: Context, invitation: Boolean, request: Boolean = false, save: (() -> String?)? = null) {
-        if (Build.VERSION.SDK_INT >= 33 &&
-            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
+    private fun allowed(context: Context): Boolean =
+        !(Build.VERSION.SDK_INT >= 33 &&
+            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) &&
+            context.getSystemService(NotificationManager::class.java).areNotificationsEnabled()
+
+    fun post(context: Context, invitation: Boolean, request: Boolean = false, silent: Boolean = false,
+             save: (() -> SavedNotice?)? = null) {
+        if (!allowed(context)) return
         val manager = context.getSystemService(NotificationManager::class.java)
-        if (!manager.areNotificationsEnabled()) return
         val id = if (request) 5 else if (invitation) INVITES else MESSAGES
         val channel = if (request) "internet_requests" else if (invitation) "chat_invitations" else "chat_messages"
         val category = if (request) R.string.internet_incoming else if (invitation) R.string.inbox_invites else R.string.inbox_messages
@@ -59,15 +142,115 @@ internal object ChatNotifications {
             .setVisibility(PRIVATE_VISIBILITY)
             .setContentIntent(open)
             .setAutoCancel(true)
-        fun notify(token: String?) {
-            if (token != null) {
+            .setOnlyAlertOnce(silent)
+        fun notify(saved: SavedNotice?) {
+            val plan = saved?.plan
+            val drawn = NoticeReply.rendered(plan)
+            if (plan != null) when (drawn.kind) {
+                NoticeReply.TitleKind.GENERIC -> {}
+                NoticeReply.TitleKind.FROM ->
+                    builder.setContentTitle(context.getString(R.string.inbox_new_from, plan.name))
+                NoticeReply.TitleKind.IN ->
+                    builder.setContentTitle(context.getString(R.string.inbox_new_in, plan.name))
+                NoticeReply.TitleKind.MULTI ->
+                    builder.setContentTitle(context.getString(R.string.inbox_new_multi, plan.chats))
+            }
+            val token = saved?.token
+            if (token != null && NoticeReply.NoticeAction.MARK_READ in drawn.actions) {
                 val read = Intent(context, MarkReadReceiver::class.java).setAction(token)
                 val action = PendingIntent.getBroadcast(context, id, read, PendingIntent.FLAG_IMMUTABLE)
                 builder.addAction(Notification.Action.Builder(null, context.getString(R.string.inbox_mark_read), action).build())
             }
-            try { manager.notify(id, builder.build()) } catch (_: SecurityException) { /* Permission changed. */ }
+            if (token != null && NoticeReply.NoticeAction.REPLY in drawn.actions) {
+                val reply = Intent(context, ReplyReceiver::class.java).setAction(token)
+                // RemoteInput needs a mutable PendingIntent; before API 31 that is the default when no flag is set.
+                val flags = (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0) or
+                    PendingIntent.FLAG_UPDATE_CURRENT
+                val replyAction = PendingIntent.getBroadcast(context, id, reply, flags)
+                val remote = RemoteInput.Builder(NoticeReply.REPLY_KEY)
+                    .setLabel(context.getString(R.string.inbox_reply)).build()
+                val replyBuilder = Notification.Action.Builder(null, context.getString(R.string.inbox_reply), replyAction)
+                    .addRemoteInput(remote)
+                if (Build.VERSION.SDK_INT >= 28) replyBuilder.setAllowGeneratedReplies(false)
+                if (Build.VERSION.SDK_INT >= 31) replyBuilder.setAuthenticationRequired(true)
+                builder.addAction(replyBuilder.build())
+            }
+            val built = builder.build()
+            try {
+                if (id == MESSAGES) synchronized(postLock) { id3Posts++; manager.notify(id, built) }
+                else manager.notify(id, built)
+            } catch (_: SecurityException) { /* Permission changed. */ }
+            if (id == MESSAGES) ReplyDrafts.setFailedToken(context, null)
+            // The switch may have gone off while the snapshot was being saved: a named notice must not stay up.
+            if (drawn.kind != NoticeReply.TitleKind.GENERIC && !NoticeNames.on(context)) cancelMessage(context)
         }
         if (id == MESSAGES) postMessage({ save?.invoke() }, { discard(context) }, ::notify)
         else notify(null)
+    }
+
+    /** The message notice is showing right now (so a silent repost would not bring back a swiped-away alert). */
+    fun isMessageShowing(context: Context): Boolean = runCatching {
+        context.getSystemService(NotificationManager::class.java)
+            .activeNotifications.any { it.id == MESSAGES }
+    }.getOrDefault(false)
+
+    /** The failure mark, treated as absent when no notice with id 3 is showing (tapped away, reboot, …),
+     * so a stale mark can never hide a later failure notice. */
+    private fun currentFailedToken(context: Context): String? {
+        val marked = ReplyDrafts.failedToken(context) ?: return null
+        if (isMessageShowing(context)) return marked
+        ReplyDrafts.setFailedToken(context, null)
+        return null
+    }
+
+    /**
+     * A reply that was not sent: no actions, so Android does not keep showing its spinner. A tap opens Chats.
+     * The notice is tagged with its reply's token: another reply's result may replace or cancel it only if it
+     * belongs to that reply too (see [NoticeReply.ownsShownNotice]).
+     */
+    fun postReplyFailed(context: Context, token: String, kind: NoticeReply.FailureKind) {
+        // NOT_KEPT goes on its own id, so showing it beside a newer alert does not remove that alert — and it
+        // is never held back by ownership: every not-kept reply shows its notice again, with sound.
+        val notKept = kind == NoticeReply.FailureKind.NOT_KEPT
+        val failedId = if (notKept) NOT_KEPT_ID else MESSAGES
+        if (!notKept && !NoticeReply.ownsShownNotice(currentFailedToken(context), token)) return
+        if (!allowed(context)) return
+        val manager = context.getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(NotificationChannel("chat_messages",
+            context.getString(R.string.inbox_messages), NotificationManager.IMPORTANCE_DEFAULT))
+        val open = PendingIntent.getActivity(context, failedId, Intent(context, InboxActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        // Tapped, swiped away or cleared: the failure mark goes with the notice.
+        val cleared = Intent(context, ClearFailedReceiver::class.java).setAction(token)
+        val delete = PendingIntent.getBroadcast(context, failedId, cleared,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val notice = Notification.Builder(context, "chat_messages")
+            .setSmallIcon(R.drawable.ic_pathweft)
+            .setContentTitle(context.getString(when (kind) {
+                NoticeReply.FailureKind.RETRY -> R.string.inbox_reply_failed
+                NoticeReply.FailureKind.GONE -> R.string.inbox_reply_gone
+                NoticeReply.FailureKind.NOT_KEPT -> R.string.inbox_reply_not_kept
+            }))
+            .setContentText(context.getString(R.string.inbox_open))
+            .setVisibility(PRIVATE_VISIBILITY)
+            .setContentIntent(open)
+            .setDeleteIntent(delete)
+            .setAutoCancel(true)
+            .build()
+        try {
+            if (notKept) manager.notify(failedId, notice)
+            else synchronized(postLock) { id3Posts++; manager.notify(failedId, notice) }
+            if (!notKept) ReplyDrafts.setFailedToken(context, token)
+        } catch (_: SecurityException) { /* Permission changed. */ }
+    }
+
+    /** A "Reply not sent" notice is the one showing on id 3 right now. */
+    fun failureNoticeShowing(context: Context): Boolean = currentFailedToken(context) != null
+
+    /** Cancel the message notice (id 3), but only if a showing "Reply not sent" notice belongs to this reply. */
+    fun cancelFor(context: Context, token: String) {
+        if (!NoticeReply.ownsShownNotice(currentFailedToken(context), token)) return
+        cancelMessage(context)
+        ReplyDrafts.setFailedToken(context, null)
     }
 }

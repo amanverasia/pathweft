@@ -44,14 +44,17 @@ class AddPersonModelTest {
         assertEquals(AddTarget.FAR_APART, rows[1].target)
         assertEquals("We’re far apart", rows[1].title)
         assertEquals("I got an invite", rows.single { it.target == AddTarget.GOT_INVITE }.title)
-        assertEquals("Paste their message here.", rows.single { it.target == AddTarget.GOT_INVITE }.text)
+        assertEquals("Open the link they sent, or paste their message here.",
+            rows.single { it.target == AddTarget.GOT_INVITE }.text)
         assertEquals(AddTarget.INTERNET, rows.last().target)
         for (row in rows) {
             assertEquals("${row.title}, ${row.text}", row.description)
             if (row.target != AddTarget.INTERNET) assertEquals(Tone.NORMAL, row.tone)
         }
-        // No text may promise a link (the link is a later version).
-        for (row in rows) assertFalse(row.title + row.text, "link" in (row.title + row.text).lowercase())
+        // Step 3 (design 4.4): the far-apart card and I got an invite both name the link.
+        val far = rows.single { it.target == AddTarget.FAR_APART }
+        assertTrue(far.text.contains("invite link"))
+        assertFalse(far.text.contains("paste"))
         return rows
     }
 
@@ -73,9 +76,9 @@ class AddPersonModelTest {
             rows.map { it.target })
         val far = rows[1].text
         assertEquals(when (model.state) {
-            "on" -> "Send an invite in any app."
-            "off" -> "Send an invite. Asks to turn on internet chat first."
-            else -> "Send an invite. Works when internet chat shows On."
+            "on" -> "Send an invite link in any app."
+            "off" -> "Send an invite link. Asks to turn on internet chat first."
+            else -> "Send an invite link. Works when internet chat shows On."
         }, far)
         assertEquals("Internet chat", rows.last().title)
         assertEquals(label, rows.last().text)

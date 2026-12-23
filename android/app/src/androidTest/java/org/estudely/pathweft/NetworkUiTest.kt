@@ -98,7 +98,7 @@ class NetworkUiTest {
         launch()
         for (place in listOf("nav_network", "nav_chats", "nav_apps", "nav_settings")) find(res(place), place)
         find(res("nav_settings"), "Settings").click()
-        find(res("settings_raw"), "the place Settings").click()
+        scrollTo("settings_raw", "the place Settings").click()
         find(res("start_network"), "today's main screen, now \"Log, fixed routes and raw settings\" below Settings")
         device.pressBack()
         find(res("settings_list"), "back in Settings")

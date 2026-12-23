@@ -51,7 +51,7 @@ class ScannerActivity : Activity() {
         }
         decoder = when (kind) {
             KIND_PERSON -> QrFrameDecoder.person()
-            KIND_INTERNET_INVITE -> QrFrameDecoder(QrFrameDecoder.INTERNET_INVITE_PREFIX)
+            KIND_INTERNET_INVITE -> QrFrameDecoder.invite()
             KIND_FEED -> QrFrameDecoder(QrFrameDecoder.FEED_PREFIX)
             KIND_MAILBOX_INVITE -> QrFrameDecoder(QrFrameDecoder.INVITE_PREFIX)
             KIND_GROUP_INVITE -> QrFrameDecoder(QrFrameDecoder.GROUP_INVITE_PREFIX)

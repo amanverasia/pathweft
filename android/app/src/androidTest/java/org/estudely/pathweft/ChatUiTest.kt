@@ -19,6 +19,7 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.FixMethodOrder
@@ -251,6 +252,39 @@ class ChatUiTest {
             find(res("group_chat_root"), "still the chat")
         } finally {
             NodeController.submit("group_forget", JSONObject().put("group", group)).get(10, TimeUnit.SECONDS)
+        }
+    }
+
+    /** D-96: a reply that could not be sent is kept for its chat and waits in the empty write box. */
+    @Test fun f_keptReplyTextWaitsInTheWriteBox() {
+        val peer = anna()
+        await("the own identity") { NodeController.publicIdentity.optString("id").length == 64 }
+        val owner = NodeController.publicIdentity.getString("id")
+        val key = ChatKey(peer.getString("id"), false)
+        assertTrue(ReplyDrafts.put(context, owner, key, "Kept reply text") is NoticeReply.KeepResult.Kept)
+        try {
+            open(GroupChatActivity.EXTRA_CONTACT, peer.getString("id"), "Anna")
+            assertTrue(device.wait(Until.hasObject(res("group_chat_input").text("Kept reply text")), 10_000))
+            assertTrue("shown, so removed", ReplyDrafts.take(context, owner, key).isEmpty())
+        } finally {
+            ReplyDrafts.remove(context, key)
+        }
+    }
+
+    /** D-96 (item 4): a kept text seeded while the chat is already open fills the empty box on the next read. */
+    @Test fun g_keptReplyTextSeededWhileOpenFillsTheBox() {
+        val peer = anna()
+        startNetwork()
+        open(GroupChatActivity.EXTRA_CONTACT, peer.getString("id"), "Anna")
+        await("the own identity") { NodeController.publicIdentity.optString("id").length == 64 }
+        val owner = NodeController.publicIdentity.getString("id")
+        val key = ChatKey(peer.getString("id"), false)
+        try {
+            assertTrue(ReplyDrafts.put(context, owner, key, "Seeded while open") is NoticeReply.KeepResult.Kept)
+            assertTrue(device.wait(Until.hasObject(res("group_chat_input").text("Seeded while open")), 15_000))
+            assertTrue("shown, so removed", ReplyDrafts.take(context, owner, key).isEmpty())
+        } finally {
+            ReplyDrafts.remove(context, key)
         }
     }
 

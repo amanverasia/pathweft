@@ -42,6 +42,27 @@
         <activity android:name=".AddPersonActivity" android:theme="@style/PathweftNetworkTheme" android:exported="false" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
         <activity android:name=".TogetherActivity" android:theme="@style/PathweftNetworkTheme" android:exported="false" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
         <activity android:name=".InternetInviteActivity" android:exported="false" android:theme="@style/PathweftNetworkTheme" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
+        <!-- Invite links (step 3): the only exported entry besides the launcher is this NoDisplay
+             trampoline. It hands the parsed link to InviteOpenActivity through process memory only
+             (Android keeps the first intent of a task) and finishes at once: not in recents, no state.
+             Its empty taskAffinity keeps it out of Pathweft's own task, so after a cold start that
+             task's base intent is the clean InviteOpenActivity intent (no data, nothing excluded)
+             and the task stays in recents; autoRemoveFromRecents drops this trampoline's own task
+             when it finishes. The page itself stays reachable from recents so the person can call
+             the sender and return. -->
+        <activity android:name=".InviteLinkEntryActivity" android:exported="true"
+            android:taskAffinity="" android:autoRemoveFromRecents="true"
+            android:excludeFromRecents="true" android:noHistory="true"
+            android:theme="@android:style/Theme.NoDisplay">
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="pathweft.com" android:path="/i" />
+            </intent-filter>
+        </activity>
+        <activity android:name=".InviteOpenActivity" android:exported="false" android:launchMode="singleTop"
+            android:theme="@style/PathweftNetworkTheme" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
         <activity android:name=".InternetSettingsActivity" android:exported="false" android:theme="@style/PathweftNetworkTheme" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
         <activity android:name=".InternetRequestsActivity" android:exported="false" android:theme="@style/PathweftNetworkTheme" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
         <activity android:name=".SettingsPlaceActivity" android:exported="false" android:theme="@style/PathweftNetworkTheme"
@@ -78,6 +99,8 @@
         <service android:name=".PathweftService" android:exported="false"
             android:foregroundServiceType="connectedDevice" />
         <receiver android:name=".MarkReadReceiver" android:exported="false" />
+        <receiver android:name=".ReplyReceiver" android:exported="false" />
+        <receiver android:name=".ClearFailedReceiver" android:exported="false" />
         <receiver android:name=".BootReceiver" android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />

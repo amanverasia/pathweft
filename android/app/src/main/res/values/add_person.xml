@@ -2,11 +2,11 @@
     <string name="add_person_together_title">We’re together</string>
     <string name="add_person_together_text">Scan each other’s code. The safest way.</string>
     <string name="add_person_far_title">We’re far apart</string>
-    <string name="add_person_far_on_text">Send an invite in any app.</string>
-    <string name="add_person_far_off_text">Send an invite. Asks to turn on internet chat first.</string>
-    <string name="add_person_far_wait_text">Send an invite. Works when internet chat shows On.</string>
+    <string name="add_person_far_on_text">Send an invite link in any app.</string>
+    <string name="add_person_far_off_text">Send an invite link. Asks to turn on internet chat first.</string>
+    <string name="add_person_far_wait_text">Send an invite link. Works when internet chat shows On.</string>
     <string name="add_person_got_invite_title">I got an invite</string>
-    <string name="add_person_got_invite_text">Paste their message here.</string>
+    <string name="add_person_got_invite_text">Open the link they sent, or paste their message here.</string>
     <string name="add_person_review">Review</string>
 
     <string name="together_intro">Let them scan your code, then scan theirs.</string>

@@ -52,8 +52,6 @@ internal fun clearPendingInternetRevoke(activity: Activity, key: String) {
 class ContactDialogs(
     private val activity: Activity,
     private val scan: () -> Unit = {},
-    /** Called before a pasted or scanned internet invite is looked at, so Pathweft can start for it. */
-    private val onInvite: () -> Unit = {},
 ) {
     private fun request(operation: String, payload: JSONObject, action: (JSONObject) -> Unit) {
         NodeController.submit(operation, payload) { response ->
@@ -161,11 +159,14 @@ class ContactDialogs(
             activity.notice(R.string.internet_too_large)
             return
         }
+        // An invite link or the old invite text, alone or inside a longer message: both open the
+        // invite page (InviteOpenActivity), which does its own checks and consent.
+        val parsedLink = InviteLink.inMessage(card)
         val invite = inviteToken(card)
-        if (invite != null) {
-            onInvite()
-            inspect(invite)
-        }
+        // The invite page has its own Turn on card, so nothing here starts Pathweft for an invite.
+        if (parsedLink != null) activity.openInviteLink(parsedLink)
+        else if (invite != null) InviteLink.fromInvite(null, invite)?.let { activity.openInviteLink(it) }
+        else if (InviteLink.looksLike(card)) activity.notice(R.string.invite_link_bad)
         else request("contact_parse", JSONObject().put("peer", card)) { peer ->
             // Read current internet state from disk/bridge so the switch never starts from a stale default.
             NodeController.internetAsk("internet_status") { reply ->
@@ -174,25 +175,6 @@ class ContactDialogs(
                         reply.optJSONObject("result")?.let { InternetModel(it).enabled } ?: NodeController.internet.enabled
                     } else NodeController.internet.enabled
                     confirm(peer, enabled)
-                }
-            }
-        }
-    }
-
-    private fun inspect(invite: String, offerEnable: Boolean = true) {
-        fun enable() = activity.explainInternet { inspect(invite, offerEnable = false) }
-        NodeController.internetAsk("internet_invite_inspect", JSONObject().put("text", invite)) { reply ->
-            activity.ifOpen {
-                val error = reply.optString("error")
-                when {
-                    reply.optBoolean("ok") -> activity.internetCall("internet_status") {
-                        // Inspection can succeed even before this phone has enrolled.
-                        val model = InternetModel(it)
-                        if (offerEnable && model.state == "off") enable()
-                        else activity.showApproval(reply.getJSONObject("result"), model, invite) {}
-                    }
-                    offerEnable && error == "internet:off" -> enable()
-                    else -> activity.notice(internetError(error))
                 }
             }
         }

@@ -5,6 +5,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.window.OnBackInvokedDispatcher
+import android.text.InputFilter
 import android.text.SpannableStringBuilder
 import android.text.style.TtsSpan
 import android.view.Gravity
@@ -17,8 +18,12 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import org.json.JSONObject
 
+/** The request page's opening line: when this phone typed a name for the invite, the request says so. */
+internal fun requestIntroText(inviteName: String?, unnamed: String, namedTemplate: String): String =
+    if (inviteName.isNullOrEmpty()) unnamed else String.format(namedTemplate, FeedText.bidiWrap(inviteName))
+
 /**
- * Waiting connection requests, and relay changes that need agreeing (design 4.8, without the invite name yet):
+ * Waiting connection requests, and relay changes that need agreeing (design 4.8):
  * with one request waiting it opens directly; with several, a list leads to the same page. The safety code check
  * (spoken digit groups) and the approval itself stay exactly as in the old dialog.
  */
@@ -208,16 +213,46 @@ internal class InternetRequestsActivity : InternetPage() {
             if (index > 0) spoken.append(", ")
             spoken.append(digits, TtsSpan.DigitsBuilder(digits).build(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
+        // The name typed for this invite on the invite page, kept with the invite ID on this phone.
+        // A contact who already has a name saved here sees that name filled in; editing it is honoured
+        // (cleaned to a label at Approve), never quietly ignored.
+        val inviteName = InviteNames.read(this, row.optString("invite"))
+        val requestKey = row.optString("public_key")
+        val savedName = ContactNames.read(this)[requestKey]
+        val initialName = savedName ?: inviteName.orEmpty()
+        // Like the contact card flow: an invite name too close to another contact's stays out of the
+        // field, with the different-key warning, and Approve refuses to save that name.
+        val allNames = ContactNames.read(this)
+        val initialConflict = if (savedName == null)
+            inviteNameConflict(savedContactKeysOf(this), allNames, requestKey, inviteName) else null
+        val initialOwnClash = savedName == null && initialConflict == null &&
+            inviteOwnNameClash(inviteName, ContactNames.own(this))
         val field = EditText(this).apply {
             id = R.id.internet_request_name
             setHint(R.string.internet_name)
+            filters = arrayOf(InputFilter.LengthFilter(Contacts.MAX_NAME))
             minimumHeight = look.px(52f)
+            setText(if (initialConflict == null && !initialOwnClash) initialName else "")
+        }
+        val conflictLine = look.internetRunning(look.wait).apply {
+            visibility = View.GONE
+            setPadding(0, look.px(10f), 0, 0)
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            if (initialConflict != null) {
+                text = getString(R.string.invite_name_conflict,
+                    FeedText.bidiWrap(allNames[initialConflict].orEmpty()), SavedMessages.shortId(initialConflict))
+                visibility = View.VISIBLE
+            } else if (initialOwnClash) {
+                text = getString(R.string.invite_own_name_warning)
+                visibility = View.VISIBLE
+            }
         }
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(look.px(20f), look.px(14f), look.px(20f), 0)
             addView(look.internetRunning(look.ink).apply {
-                text = getString(R.string.internet_someone)
+                text = requestIntroText(inviteName, getString(R.string.internet_someone),
+                    getString(R.string.internet_request_for_named))
                 setPadding(0, 0, 0, look.px(14f))
             })
             addView(look.label(15.5f, look.soft).apply {
@@ -233,10 +268,12 @@ internal class InternetRequestsActivity : InternetPage() {
                 accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             addView(look.internetRunning(look.soft).apply {
-                text = getString(R.string.internet_match)
+                text = requestIntroText(inviteName, getString(R.string.internet_match),
+                    getString(R.string.internet_request_match_named))
                 setPadding(0, 0, 0, look.px(14f))
             })
             addView(field, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(conflictLine)
             addView(look.internetRunning(look.soft).apply {
                 text = listOfNotNull(getString(R.string.internet_theirs, row.hosts()),
                     getString(R.string.internet_new).takeIf { row.getJSONArray("new_relays").length() > 0 }).joinToString(" ")
@@ -255,12 +292,50 @@ internal class InternetRequestsActivity : InternetPage() {
             deciding = true
             applyButtons()
             val name = field.text.toString().trim()
+            // A saved name cleared in the field is never silently dropped: it is refilled and said.
+            if (approve && name.isEmpty()) {
+                val savedNow = ContactNames.read(applicationContext)[requestKey]
+                if (savedNow != null) {
+                    deciding = false
+                    applyButtons()
+                    field.setText(savedNow)
+                    field.error = getString(R.string.internet_saved_name_stays)
+                    return
+                }
+            }
+            if (approve && name.isNotEmpty()) {
+                val currentNames = ContactNames.read(applicationContext)
+                val conflictKey = inviteNameConflict(savedContactKeysOf(applicationContext), currentNames,
+                    requestKey, name)
+                if (conflictKey != null) {
+                    deciding = false
+                    applyButtons()
+                    field.error = getString(R.string.contact_name_taken,
+                        FeedText.bidiWrap(currentNames[conflictKey].orEmpty()))
+                    conflictLine.text = getString(R.string.invite_name_conflict,
+                        FeedText.bidiWrap(currentNames[conflictKey].orEmpty()), SavedMessages.shortId(conflictKey))
+                    conflictLine.visibility = View.VISIBLE
+                    return
+                }
+                // A contact already saved under this phone's own name can still be approved as-is.
+                if (name != currentNames[requestKey] &&
+                    inviteOwnNameClash(name, ContactNames.own(applicationContext))) {
+                    deciding = false
+                    applyButtons()
+                    field.error = getString(R.string.invite_own_name_warning)
+                    conflictLine.text = getString(R.string.invite_own_name_warning)
+                    conflictLine.visibility = View.VISIBLE
+                    return
+                }
+            }
             fun succeeded(result: JSONObject) {
                 if (!approve) {
                     notice(R.string.internet_declined)
                 } else {
                     val key = result.getString("public_key")
-                    if (name.isNotEmpty()) ContactNames.save(applicationContext, key, name)
+                    // What is in the field at Approve is honoured, cleaned to a label first; left
+                    // untouched, that is the already-saved or invite name just as it was filled in.
+                    Contacts.label(name)?.let { ContactNames.save(applicationContext, key, it) }
                     notice(R.string.internet_approved)
                 }
                 // Never straight to the next request: the list, even when one is left.
@@ -295,6 +370,7 @@ internal class InternetRequestsActivity : InternetPage() {
             setPadding(look.px(20f), look.px(18f), look.px(20f), 0)
             val decline = look.internetTextButton(context, getString(R.string.internet_decline), look.wait) { decide(false) }
             val approve = look.internetFilledButton(context, getString(R.string.internet_approve)) { decide(true) }
+                .apply { filterTouchesWhenObscured = true }
             declineButton = decline
             approveButton = approve
             decline.isEnabled = false

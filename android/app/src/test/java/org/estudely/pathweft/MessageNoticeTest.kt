@@ -62,14 +62,21 @@ class MessageNoticeTest {
 
     @Test fun failedSnapshotStillPostsPlainAlertAndDiscardsPreviousAction() {
         for (fail in listOf(false, true)) {
-            val posted = mutableListOf<String?>()
+            val posted = mutableListOf<SavedNotice?>()
             var discarded = false
             ChatNotifications.postMessage({ if (fail) error("unavailable") else null }, { discarded = true }) {
                 posted.add(it)
             }
             assertTrue(discarded)
-            assertEquals(listOf<String?>(null), posted)
+            assertEquals(listOf<SavedNotice?>(null), posted)
         }
+        // A saved snapshot goes through with its plan, and the previous action is kept.
+        val saved = SavedNotice("token", NoticeReply.plan(false, "token", false, listOf(personal to "Anna")))
+        val posted = mutableListOf<SavedNotice?>()
+        var discarded = false
+        ChatNotifications.postMessage({ saved }, { discarded = true }) { posted.add(it) }
+        assertFalse(discarded)
+        assertEquals(listOf(saved), posted)
     }
 
     @Test fun broadcastUsesOnlyOpaqueActionWithoutExtras() {
@@ -82,5 +89,57 @@ class MessageNoticeTest {
         val broadcast = compact.substringAfter("valread=").substringBefore("valaction=")
         assertEquals("Intent(context,MarkReadReceiver::class.java).setAction(token)", broadcast)
         assertTrue(compact.contains("PendingIntent.getBroadcast(context,id,read,PendingIntent.FLAG_IMMUTABLE)"))
+        // The Reply broadcast is the same shape: an explicit intent whose only payload is the opaque token as the
+        // action. No name or ID is put into it, and it must be mutable for RemoteInput (from API 31).
+        val reply = compact.substringAfter("valreply=").substringBefore("//RemoteInputneeds")
+        assertEquals("Intent(context,ReplyReceiver::class.java).setAction(token)", reply)
+        assertFalse(reply.contains("putExtra"))
+        assertTrue(compact.contains("PendingIntent.getBroadcast(context,id,reply,flags)"))
+        assertTrue(compact.contains("if(Build.VERSION.SDK_INT>=31)PendingIntent.FLAG_MUTABLEelse0"))
+        assertTrue(compact.contains("setAllowGeneratedReplies(false)"))
+        assertTrue(compact.contains("setAuthenticationRequired(true)"))
+        assertTrue(compact.contains("RemoteInput.Builder(NoticeReply.REPLY_KEY)"))
+        val manifest = File("src/main/AndroidManifest.xml").readText()
+        assertTrue(manifest.contains("<receiver android:name=\".ReplyReceiver\" android:exported=\"false\""))
+        assertTrue(manifest.contains("<receiver android:name=\".ClearFailedReceiver\" android:exported=\"false\""))
+        assertTrue(compact.contains("setDeleteIntent(delete)"))
+        // Id 3 removal (Android 17): cancel at once, then at +400 ms a silent group-summary update, then
+        // 600 ms later cancel again, guarded by the id-3 post counter under one lock. No timeout alarm.
+        assertTrue(compact.contains("manager.cancel(MESSAGES)"))
+        assertTrue(compact.contains("postDelayed({updateThenCancel(context,generation,posts,round=1)},400)"))
+        assertTrue(compact.contains("setGroupSummary(true)"))
+        assertTrue(compact.contains("setGroupAlertBehavior(Notification.GROUP_ALERT_CHILDREN)"))
+        assertTrue(compact.contains("setOnlyAlertOnce(true)"))
+        assertFalse(compact.contains("setTimeoutAfter"))
+        assertTrue(compact.contains("Build.VERSION.SDK_INT<35"))
+        assertTrue(compact.contains("Intent(context,ClearFailedReceiver::class.java).setAction(token)"))
+        // The receiver reads the typed text from the RemoteInput results, under the token only, and logs nothing.
+        val receiver = File("src/main/java/org/estudely/pathweft/MessageNotice.kt").readText()
+            .substringAfter("class ReplyReceiver")
+        assertTrue(receiver.contains("RemoteInput.getResultsFromIntent(intent)"))
+        assertTrue(receiver.contains("getCharSequence(NoticeReply.REPLY_KEY)"))
+        assertFalse(receiver.contains("Log."))
+    }
+
+    @Test fun removingAChatFromTheSnapshotLeavesTheOthersWithoutItsName() {
+        val notice = MessageNotice()
+        notice.include(personal, setOf("p1"), emptySet())
+        notice.includeName(personal, "Anna")
+        notice.include(group, setOf("g1"), emptySet())
+        notice.includeName(group, "Walkers")
+        val encoded = notice.encode()
+        val remainder = MessageNotice.removeChat(encoded, personal)!!
+        assertEquals(mapOf(group to setOf("g1")), MessageNotice.covered(remainder, notice.token))
+        assertEquals(mapOf(group to "Walkers"), MessageNotice.savedNames(remainder))
+        // The notice rebuilt from the remainder names only the remaining chat and replies only to it.
+        val plan = NoticeReply.plan(true, notice.token, false,
+            MessageNotice.covered(remainder, notice.token)!!.keys.map { it to MessageNotice.savedNames(remainder)[it] })
+        assertEquals(NoticeReply.TitleKind.IN, plan.kind)
+        assertEquals("Walkers", plan.name)
+        assertTrue(plan.reply)
+        // Removing the last covered chat leaves nothing: the notice goes entirely.
+        assertNull(MessageNotice.removeChat(remainder, group))
+        assertNull(MessageNotice.removeChat(null, group))
+        assertNull(MessageNotice.removeChat("garbage", group))
     }
 }

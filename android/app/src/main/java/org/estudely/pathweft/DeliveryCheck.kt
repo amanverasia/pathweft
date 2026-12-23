@@ -36,6 +36,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -188,6 +189,14 @@ internal enum class DeliveryCheckMsg(val resource: String) {
     NOT_TAKING_PART("delivery_check_not_taking_part"),
     LAST_SENT_LINE("delivery_check_last_sent_line"),
     NOT_SENT_LINE("delivery_check_not_sent_line"),
+    SEND_NOW("delivery_check_send_now"),
+    SENDING("delivery_check_sending"),
+    SEND_SENT("delivery_check_send_sent"),
+    SEND_NOTHING_NEW("delivery_check_send_nothing_new"),
+    SEND_LIMIT("delivery_check_send_limit"),
+    SEND_NO_NETWORK("delivery_check_send_no_network"),
+    SEND_FAILED("delivery_check_send_failed"),
+    SEND_NOT_ON("delivery_check_send_not_on"),
     DUR_S("delivery_check_dur_s"),
     DUR_MIN("delivery_check_dur_min"),
     DUR_H("delivery_check_dur_h"),
@@ -261,6 +270,14 @@ internal val DELIVERY_CHECK_STRINGS: Map<DeliveryCheckMsg, Int> = mapOf(
     DeliveryCheckMsg.NOT_TAKING_PART to R.string.delivery_check_not_taking_part,
     DeliveryCheckMsg.LAST_SENT_LINE to R.string.delivery_check_last_sent_line,
     DeliveryCheckMsg.NOT_SENT_LINE to R.string.delivery_check_not_sent_line,
+    DeliveryCheckMsg.SEND_NOW to R.string.delivery_check_send_now,
+    DeliveryCheckMsg.SENDING to R.string.delivery_check_sending,
+    DeliveryCheckMsg.SEND_SENT to R.string.delivery_check_send_sent,
+    DeliveryCheckMsg.SEND_NOTHING_NEW to R.string.delivery_check_send_nothing_new,
+    DeliveryCheckMsg.SEND_LIMIT to R.string.delivery_check_send_limit,
+    DeliveryCheckMsg.SEND_NO_NETWORK to R.string.delivery_check_send_no_network,
+    DeliveryCheckMsg.SEND_FAILED to R.string.delivery_check_send_failed,
+    DeliveryCheckMsg.SEND_NOT_ON to R.string.delivery_check_send_not_on,
     DeliveryCheckMsg.DUR_S to R.string.delivery_check_dur_s,
     DeliveryCheckMsg.DUR_MIN to R.string.delivery_check_dur_min,
     DeliveryCheckMsg.DUR_H to R.string.delivery_check_dur_h,
@@ -746,7 +763,21 @@ internal interface DeliveryCheckBridge {
     fun checkNextUpload(): JSONObject
     fun checkUploaded(id: String?, deletion: Boolean, ok: Boolean): JSONObject
     fun internetStatus(): JSONObject
+
+    /** "Send now" (D-94): the native reply carries only an outcome. Default: not available. */
+    fun checkSendNow(): JSONObject = JSONObject().put("ok", false).put("error", "unknown native operation")
 }
+
+/**
+ * What one manual "Send now" press ended with, for the one line under the button.
+ * [NOT_ON] means Pathweft itself is not running ("Turn Pathweft on first."); [CHECK_OFF]
+ * means the delivery check was switched off (or became unavailable) meanwhile, so the page
+ * simply shows its normal off state instead of that line.
+ */
+internal enum class DeliveryCheckSendNowOutcome { SENT, NOTHING_NEW, LIMIT, NO_NETWORK, UPLOAD_FAILED, NOT_ON, CHECK_OFF }
+
+/** How one upload round ended; the scheduled round ignores it, "Send now" maps it to a line. */
+internal enum class DeliveryCheckRoundResult { UPLOADED, NO_NETWORK, FAILED, NONE, ABORTED }
 
 private object NodeDeliveryCheckBridge : DeliveryCheckBridge {
     private const val BRIDGE_WAIT_SECONDS = 30L
@@ -771,6 +802,8 @@ private object NodeDeliveryCheckBridge : DeliveryCheckBridge {
     override fun checkSet(payload: JSONObject): JSONObject = askSync("check_set", payload)
 
     override fun checkNextUpload(): JSONObject = askSync("check_next_upload")
+
+    override fun checkSendNow(): JSONObject = askSync("check_send_now")
 
     override fun checkUploaded(id: String?, deletion: Boolean, ok: Boolean): JSONObject {
         val payload = JSONObject().put("deletion", deletion).put("ok", ok)
@@ -887,38 +920,48 @@ internal class DeliveryCheckWorker(
         }
     }
 
-    internal fun runRoundLocked(expectedGen: Long, forceFreshDelete: Boolean) {
+    /**
+     * One upload round. The returned end is the round's real end: [DeliveryCheckRoundResult.UPLOADED]
+     * only when at least one report PUT succeeded and nothing was left; a failure, a lost eligible
+     * network or an abort after an earlier success (or after only a deletion) is reported as such.
+     * The scheduled round ignores the result; what it does (uploads, pauses, reports) is unchanged.
+     */
+    internal fun runRoundLocked(expectedGen: Long, forceFreshDelete: Boolean): DeliveryCheckRoundResult {
         synchronized(roundLock) {
             try {
                 val appKey = appKeyProvider()
-                if (!DeliveryCheckKey.isValid(appKey)) return
+                if (!DeliveryCheckKey.isValid(appKey)) return DeliveryCheckRoundResult.ABORTED
                 if (forceFreshDelete) backoff.reset()
-                if (!backoff.canRun(nowMs())) return
+                if (!backoff.canRun(nowMs())) return DeliveryCheckRoundResult.ABORTED
 
                 val bridge = bridgeProvider()
-                if (!bridge.isRunning()) return
+                if (!bridge.isRunning()) return DeliveryCheckRoundResult.ABORTED
                 val status = DeliveryCheckStatus.parse(bridge.checkStatus(), appKey)
-                if (!status.on && !status.deletePending) return
+                if (!status.on && !status.deletePending) return DeliveryCheckRoundResult.NONE
 
                 var completed = 0
+                var putsSucceeded = 0
                 while (completed < MAX_REQUESTS_PER_ROUND) {
-                    if (generation.get() != expectedGen) return
+                    if (generation.get() != expectedGen) return DeliveryCheckRoundResult.ABORTED
                     val netReply = bridge.internetStatus()
-                    if (!netReply.optBoolean("ok", false)) return
-                    if (!DeliveryCheckNetwork.isEligible(netReply.optJSONObject("result"))) return
+                    // A failing or timed-out internet_status is a failed send, not "no connection allowed".
+                    if (!netReply.optBoolean("ok", false)) return DeliveryCheckRoundResult.FAILED
+                    if (!DeliveryCheckNetwork.isEligible(netReply.optJSONObject("result"))) return DeliveryCheckRoundResult.NO_NETWORK
 
                     val nextReply = bridge.checkNextUpload()
-                    if (!nextReply.optBoolean("ok", false)) return
-                    val next = nextReply.optJSONObject("result") ?: return
+                    if (!nextReply.optBoolean("ok", false)) return DeliveryCheckRoundResult.FAILED
+                    val next = nextReply.optJSONObject("result") ?: return DeliveryCheckRoundResult.FAILED
                     val action = next.optString("action", "none")
-                    if (action == "none" || action.isEmpty()) return
+                    if (action == "none" || action.isEmpty()) {
+                        return if (putsSucceeded > 0) DeliveryCheckRoundResult.UPLOADED else DeliveryCheckRoundResult.NONE
+                    }
 
                     if (completed > 0) {
-                        if (!sleeper(BETWEEN_REQUESTS_MS)) return
-                        if (generation.get() != expectedGen) return
+                        if (!sleeper(BETWEEN_REQUESTS_MS)) return DeliveryCheckRoundResult.ABORTED
+                        if (generation.get() != expectedGen) return DeliveryCheckRoundResult.ABORTED
                         val recheckNet = bridge.internetStatus()
-                        if (!recheckNet.optBoolean("ok", false)) return
-                        if (!DeliveryCheckNetwork.isEligible(recheckNet.optJSONObject("result"))) return
+                        if (!recheckNet.optBoolean("ok", false)) return DeliveryCheckRoundResult.FAILED
+                        if (!DeliveryCheckNetwork.isEligible(recheckNet.optJSONObject("result"))) return DeliveryCheckRoundResult.NO_NETWORK
                     }
 
                     val request = parseAction(next)
@@ -927,7 +970,7 @@ internal class DeliveryCheckWorker(
                         val id = next.optString("id", "").takeIf { it.isNotEmpty() }
                         runCatching { bridge.checkUploaded(id, isDelete, false) }
                         if (generation.get() == expectedGen) backoff.onFailure(nowMs())
-                        return
+                        return DeliveryCheckRoundResult.FAILED
                     }
 
                     val ok = try {
@@ -942,13 +985,146 @@ internal class DeliveryCheckWorker(
                     if (ok) {
                         backoff.onSuccess()
                         completed++
+                        if (request.method == DeliveryCheckMethod.PUT) putsSucceeded++
                     } else {
                         if (!cancelled) backoff.onFailure(nowMs())
-                        return
+                        return if (cancelled) DeliveryCheckRoundResult.ABORTED else DeliveryCheckRoundResult.FAILED
                     }
                 }
+                // The per-round cap ended the round with possibly more left: not "everything uploaded".
+                return DeliveryCheckRoundResult.FAILED
             } catch (_: Throwable) {
                 // Never throw out of the worker.
+                return DeliveryCheckRoundResult.ABORTED
+            }
+        }
+    }
+
+    private val sendNowInFlight = AtomicBoolean(false)
+    private val sendNowListenersLock = Any()
+    private val sendNowListeners = mutableListOf<(DeliveryCheckSendNowOutcome) -> Unit>()
+
+    fun isSendNowInFlight(): Boolean = sendNowInFlight.get()
+
+    /**
+     * Attach to the press already running (a recreated "What is sent" page showing Sending…).
+     * Returns false when none runs; the callback then never fires and no second send starts.
+     */
+    fun addSendNowListener(onDone: (DeliveryCheckSendNowOutcome) -> Unit): Boolean =
+        synchronized(sendNowListenersLock) {
+            if (!sendNowInFlight.get()) {
+                false
+            } else {
+                sendNowListeners.add(onDone)
+                true
+            }
+        }
+
+    /**
+     * "Send now" on the worker's single executor thread: clear the failure pause, ask the node
+     * to build a report (`check_send_now`), then run one normal round under the same network
+     * rules. The generation is read here, at the press, and passed in: if it changed (or a
+     * switch-off is pending) before the queued task starts, nothing is asked of the node at all.
+     * Returns false (and does nothing) when a send-now already runs, so a double tap cannot
+     * send twice. Callbacks run on the worker thread, after the in-flight flag is cleared.
+     */
+    fun sendNow(onDone: (DeliveryCheckSendNowOutcome) -> Unit): Boolean {
+        val gen = generation.get()
+        if (!sendNowInFlight.compareAndSet(false, true)) return false
+        synchronized(sendNowListenersLock) { sendNowListeners.add(onDone) }
+        try {
+            executor.execute {
+                val outcome = try {
+                    runSendNow(gen)
+                } catch (_: Throwable) {
+                    DeliveryCheckSendNowOutcome.UPLOAD_FAILED
+                }
+                // Clear the in-flight flag and take the listeners BEFORE calling them, so a
+                // callback that presses again (or a test awaiting it) cannot race the flag.
+                val listeners = synchronized(sendNowListenersLock) {
+                    sendNowInFlight.set(false)
+                    val taken = sendNowListeners.toList()
+                    sendNowListeners.clear()
+                    taken
+                }
+                listeners.forEach { listener -> runCatching { listener(outcome) } }
+            }
+        } catch (_: Throwable) {
+            synchronized(sendNowListenersLock) {
+                sendNowInFlight.set(false)
+                sendNowListeners.clear()
+            }
+            runCatching { onDone(DeliveryCheckSendNowOutcome.NOT_ON) }
+        }
+        return true
+    }
+
+    private fun DeliveryCheckRoundResult.toSendNowOutcome(): DeliveryCheckSendNowOutcome = when (this) {
+        DeliveryCheckRoundResult.UPLOADED -> DeliveryCheckSendNowOutcome.SENT
+        DeliveryCheckRoundResult.NO_NETWORK -> DeliveryCheckSendNowOutcome.NO_NETWORK
+        else -> DeliveryCheckSendNowOutcome.UPLOAD_FAILED
+    }
+
+    private fun runSendNow(gen: Long): DeliveryCheckSendNowOutcome = synchronized(roundLock) {
+        // Gave up before asking the node anything: switched off (or stopping) since the press.
+        if (generation.get() != gen || pendingSwitchOff.get() > 0) {
+            return@synchronized DeliveryCheckSendNowOutcome.CHECK_OFF
+        }
+        // The press itself clears the failure pause, before anything is asked of the node.
+        backoff.reset()
+        val appKey = appKeyProvider()
+        if (!DeliveryCheckKey.isValid(appKey)) return@synchronized DeliveryCheckSendNowOutcome.CHECK_OFF
+        val bridge = bridgeProvider()
+        if (!bridge.isRunning()) return@synchronized DeliveryCheckSendNowOutcome.NOT_ON
+        val reply = try {
+            bridge.checkSendNow()
+        } catch (_: Throwable) {
+            return@synchronized DeliveryCheckSendNowOutcome.UPLOAD_FAILED
+        }
+        if (generation.get() != gen) return@synchronized DeliveryCheckSendNowOutcome.CHECK_OFF
+        if (!reply.optBoolean("ok", false)) return@synchronized DeliveryCheckSendNowOutcome.UPLOAD_FAILED
+        val outcome = reply.optJSONObject("result")?.optString("outcome", "") ?: ""
+        when (outcome) {
+            "unavailable" -> return@synchronized DeliveryCheckSendNowOutcome.CHECK_OFF
+            "made", "waiting", "nothing_new", "limit" -> Unit
+            else -> return@synchronized DeliveryCheckSendNowOutcome.UPLOAD_FAILED
+        }
+        // One normal round, on this thread, so it never runs beside another round.
+        val round = runRoundLocked(gen, forceFreshDelete = false)
+        if (generation.get() != gen) return@synchronized DeliveryCheckSendNowOutcome.CHECK_OFF
+        when (outcome) {
+            "nothing_new" -> DeliveryCheckSendNowOutcome.NOTHING_NEW
+            "limit" -> DeliveryCheckSendNowOutcome.LIMIT
+            "made" -> round.toSendNowOutcome()
+            else -> {
+                // "waiting", and the round uploaded everything that waited: ask once more, so
+                // rows that finished meanwhile are covered by "Sent." too. Once only.
+                if (round != DeliveryCheckRoundResult.UPLOADED) {
+                    round.toSendNowOutcome()
+                } else {
+                    val again = try {
+                        bridge.checkSendNow()
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (generation.get() != gen) {
+                        DeliveryCheckSendNowOutcome.CHECK_OFF
+                    } else if (again == null || !again.optBoolean("ok", false)) {
+                        // Everything waiting was uploaded; the re-ask itself failing changes that not.
+                        DeliveryCheckSendNowOutcome.SENT
+                    } else if (again.optJSONObject("result")?.optString("outcome", "") == "limit") {
+                        DeliveryCheckSendNowOutcome.LIMIT
+                    } else if (again.optJSONObject("result")?.optString("outcome", "") == "made") {
+                        val second = runRoundLocked(gen, forceFreshDelete = false)
+                        if (generation.get() != gen) {
+                            DeliveryCheckSendNowOutcome.CHECK_OFF
+                        } else {
+                            second.toSendNowOutcome()
+                        }
+                    } else {
+                        DeliveryCheckSendNowOutcome.SENT
+                    }
+                }
             }
         }
     }
@@ -1073,6 +1249,16 @@ internal object DeliveryCheck {
     fun turnOff(deleteResults: Boolean, onDone: (DeliveryCheckStatus) -> Unit) {
         worker.switchOff(buildSetPayload(on = false, deleteResults = deleteResults), deleteResults, onDone)
     }
+
+    /** "Send now" from the "What is sent" page; false when one is already running. */
+    fun sendNow(onDone: (DeliveryCheckSendNowOutcome) -> Unit): Boolean = worker.sendNow(onDone)
+
+    /** Whether a "Send now" press is running (a recreated page then shows Sending…). */
+    fun isSendNowInFlight(): Boolean = worker.isSendNowInFlight()
+
+    /** Attach to the running press and get its result; false when none runs. */
+    fun addSendNowListener(onDone: (DeliveryCheckSendNowOutcome) -> Unit): Boolean =
+        worker.addSendNowListener(onDone)
 
     fun settingsItems(
         status: DeliveryCheckStatus,
@@ -1289,6 +1475,9 @@ internal class DeliveryCheckSentActivity : InternetPage() {
     private val texts by lazy { ResourceDeliveryCheckTexts(resources) }
     private var generation = 0
     private var lastRendered: DeliveryCheckReportView? = null
+    private var sending = false
+    private var sendToken = 0
+    private var sendStatusText: String? = null
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -1298,6 +1487,21 @@ internal class DeliveryCheckSentActivity : InternetPage() {
     override fun onResume() {
         super.onResume()
         generation++
+        // A recreated page (rotation, dark mode, font size) rejoins a press still running:
+        // it shows Sending… and gets that press's result, without starting a second send.
+        if (DeliveryCheck.isSendNowInFlight()) {
+            sending = true
+            // Raise the token only when registration succeeded: if it failed (the press just
+            // finished), a result already posted for the old token must not be dropped, and
+            // lastRendered is cleared so load() redraws the (enabled) button.
+            val candidate = sendToken + 1
+            if (registerSendNowListener(candidate)) {
+                sendToken = candidate
+            } else {
+                sending = false
+                lastRendered = null
+            }
+        }
         load()
     }
 
@@ -1369,6 +1573,8 @@ internal class DeliveryCheckSentActivity : InternetPage() {
 
     private fun renderUnavailable() {
         lastRendered = null
+        sending = false
+        sendStatusText = null
         column.removeAllViews()
         column.addView(look.internetRunning(look.soft).apply {
             id = R.id.delivery_check_sent_body
@@ -1410,5 +1616,123 @@ internal class DeliveryCheckSentActivity : InternetPage() {
             text = view.participantsParagraph
             setPadding(hPad, look.px(16f), hPad, look.px(16f))
         })
+        // "Send now" (D-94): only on this page, which loads only while the switch is on.
+        val sendButton = look.internetFilledButton(this, getString(if (sending) R.string.delivery_check_sending else R.string.delivery_check_send_now)) {
+            onSendNowClicked()
+        }.apply {
+            id = R.id.delivery_check_send_now
+            isEnabled = !sending
+        }
+        column.addView(
+            sendButton,
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                setMargins(hPad, look.px(4f), hPad, 0)
+            },
+        )
+        column.addView(look.internetRunning(look.ink).apply {
+            id = R.id.delivery_check_send_status
+            accessibilityLiveRegion = android.view.View.ACCESSIBILITY_LIVE_REGION_POLITE
+            sendStatusText?.let { line ->
+                text = line
+                setPadding(hPad, look.px(12f), hPad, look.px(16f))
+            }
+        })
+    }
+
+    /** The worker callback for one press/token: weak reference only, so a page that is gone
+     * (left, rotated, recreated) is never leaked; the recreated page registers its own. */
+    private fun sendNowCallback(token: Int): (DeliveryCheckSendNowOutcome) -> Unit {
+        val page = WeakReference(this)
+        return { outcome ->
+            val activity = page.get()
+            if (activity != null) {
+                activity.runOnUiThread {
+                    if (activity.isFinishing || activity.isDestroyed || activity.sendToken != token) return@runOnUiThread
+                    activity.handleSendNowFinished(outcome)
+                }
+            }
+        }
+    }
+
+    private fun registerSendNowListener(token: Int): Boolean =
+        DeliveryCheck.addSendNowListener(sendNowCallback(token))
+
+    /** On the UI thread: show the outcome line (or the normal off state) and refresh. */
+    private fun handleSendNowFinished(outcome: DeliveryCheckSendNowOutcome) {
+        sending = false
+        when (outcome) {
+            // The delivery check itself was switched off meanwhile: no line, just the page's
+            // normal off state.
+            DeliveryCheckSendNowOutcome.CHECK_OFF -> {
+                sendStatusText = null
+                // Force the redraw: with the view unchanged render() would return early and
+                // leave the disabled "Sending…" button standing with no press running.
+                lastRendered = null
+                load()
+            }
+            // Pathweft is not on: the line must stay readable, so do not reload the page to
+            // its off-or-unavailable state over it.
+            DeliveryCheckSendNowOutcome.NOT_ON -> showSendStatus(texts.text(DeliveryCheckMsg.SEND_NOT_ON))
+            else -> {
+                val line = texts.text(
+                    when (outcome) {
+                        DeliveryCheckSendNowOutcome.SENT -> DeliveryCheckMsg.SEND_SENT
+                        DeliveryCheckSendNowOutcome.NOTHING_NEW -> DeliveryCheckMsg.SEND_NOTHING_NEW
+                        DeliveryCheckSendNowOutcome.LIMIT -> DeliveryCheckMsg.SEND_LIMIT
+                        DeliveryCheckSendNowOutcome.NO_NETWORK -> DeliveryCheckMsg.SEND_NO_NETWORK
+                        else -> DeliveryCheckMsg.SEND_FAILED
+                    },
+                )
+                showSendStatus(line)
+                // Refresh the page (new report, last-sent line); the status line survives a
+                // rebuild through sendStatusText.
+                load()
+            }
+        }
+    }
+
+    private fun showSendStatus(line: String) {
+        sendStatusText = line
+        findViewById<android.widget.TextView>(R.id.delivery_check_send_now)?.apply {
+            isEnabled = true
+            text = getString(R.string.delivery_check_send_now)
+        }
+        findViewById<android.widget.TextView>(R.id.delivery_check_send_status)?.apply {
+            text = line
+            setPadding(look.px(20f), look.px(12f), look.px(20f), look.px(16f))
+        }
+    }
+
+    private fun onSendNowClicked() {
+        if (sending) return
+        sending = true
+        val token = ++sendToken
+        sendStatusText = null
+        findViewById<android.widget.TextView>(R.id.delivery_check_send_now)?.apply {
+            isEnabled = false
+            text = getString(R.string.delivery_check_sending)
+        }
+        findViewById<android.widget.TextView>(R.id.delivery_check_send_status)?.apply {
+            text = ""
+            setPadding(0, 0, 0, 0)
+        }
+        val accepted = DeliveryCheck.sendNow(sendNowCallback(token))
+        if (!accepted) {
+            // Another press (from a recreated page) is already running: keep showing Sending…
+            // until its result reaches the listener registered in onResume.
+            if (!DeliveryCheck.isSendNowInFlight()) {
+                sending = false
+                findViewById<android.widget.TextView>(R.id.delivery_check_send_now)?.apply {
+                    isEnabled = true
+                    text = getString(R.string.delivery_check_send_now)
+                }
+            } else if (!registerSendNowListener(token)) {
+                sending = false
+                findViewById<android.widget.TextView>(R.id.delivery_check_send_now)?.apply {
+                    isEnabled = true
+                    text = getString(R.string.delivery_check_send_now)
+                }
+            }
+        }
     }
 }

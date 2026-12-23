@@ -5,6 +5,8 @@ import org.json.JSONObject
 /** Display models for the scoped group page and the owner's separate personal chat page. */
 internal object GroupChat {
     const val MAX_BYTES = 512
+    /** D-54: as long as the node allows. The chat's personal sends and a notice reply queue with the same lifetime. */
+    const val PERSONAL_TTL_MS = 7 * 24 * 60 * 60 * 1_000
 
     fun nameProblem(name: String): String? = when {
         name.length !in 1..48 || name.any { it !in ' '..'~' } ->

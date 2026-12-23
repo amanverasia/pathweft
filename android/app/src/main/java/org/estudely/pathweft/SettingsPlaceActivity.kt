@@ -15,6 +15,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONObject
+import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 
 /**
@@ -52,6 +53,14 @@ class SettingsPlaceActivity : Activity() {
     private var readingDeliveryCheck = false
     private var deliveryCheckSheet: String? = null
     private var deliveryCheckDelete = true
+    /** What Android says about Pathweft in the background; read off the drawing path, again on every resume. */
+    private var keepRunningState = KeepRunningState.UNKNOWN
+    private var keepRunningAt = 0L
+    private var readingKeepRunning = false
+    private var keepRunningDialog: AlertDialog? = null
+    private val keepRunningWorker = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "keep-running").apply { isDaemon = true }
+    }
     /** Grows whenever the screen comes to the front or leaves it; an answer that belongs to an earlier one is dropped. */
     private var generation = 0
 
@@ -101,6 +110,8 @@ class SettingsPlaceActivity : Activity() {
         badgesAt = 0
         // delivery check (D-94)
         deliveryCheckAt = 0
+        // The battery state may have changed while Android's pages were open: read it again.
+        keepRunningAt = 0
         handler.post(tick)
     }
 
@@ -109,6 +120,7 @@ class SettingsPlaceActivity : Activity() {
         readingBlocked = false
         // delivery check (D-94)
         readingDeliveryCheck = false
+        readingKeepRunning = false
         handler.removeCallbacks(tick)
         super.onPause()
     }
@@ -116,6 +128,9 @@ class SettingsPlaceActivity : Activity() {
     override fun onDestroy() {
         // delivery check (D-94)
         DeliveryCheckDialogs.dismiss()
+        keepRunningDialog?.dismiss()
+        keepRunningDialog = null
+        keepRunningWorker.shutdownNow()
         super.onDestroy()
     }
 
@@ -152,6 +167,26 @@ class SettingsPlaceActivity : Activity() {
             badgesAt = now
             Places.badges(this) { unread, asking -> if (seq == generation) nav.showCounts(unread, asking, ResourceTexts(resources)) }
         }
+        if (!readingKeepRunning && now - keepRunningAt >= KEEP_RUNNING_MS) {
+            readingKeepRunning = true
+            keepRunningAt = now
+            try {
+                keepRunningWorker.execute {
+                    val state = KeepRunning.read(this@SettingsPlaceActivity)
+                    runOnUiThread {
+                        if (seq != generation || isFinishing || isDestroyed) return@runOnUiThread
+                        readingKeepRunning = false
+                        if (state != keepRunningState) {
+                            keepRunningState = state
+                            show()
+                        }
+                    }
+                }
+            } catch (_: RejectedExecutionException) {
+                readingKeepRunning = false
+                keepRunningAt = now - KEEP_RUNNING_MS + RETRY_MS
+            }
+        }
         // delivery check (D-94)
         if (!readingDeliveryCheck && now - deliveryCheckAt >= DELIVERY_CHECK_MS) {
             readingDeliveryCheck = true
@@ -179,6 +214,7 @@ class SettingsPlaceActivity : Activity() {
             settings = settings,
             status = lastStatus,
             startByItself = StartByItself.on(this),
+            showNames = NoticeNames.on(this),
             ownId = NodeController.publicIdentity.optString("id"),
             blocked = blocked,
             version = BuildConfig.VERSION_NAME,
@@ -189,6 +225,7 @@ class SettingsPlaceActivity : Activity() {
             // delivery check (D-94)
             deliveryCheck = if (running || DeliveryCheck.bridgeForTest != null) deliveryCheckStatus else DeliveryCheckStatus.UNAVAILABLE,
             deliveryCheckTexts = deliveryCheckTexts,
+            keepRunning = keepRunningState,
         )
         // A change shows at once. It counts until what is saved says the same, or for a while: a refused change is
         // also reported when it fails (see toggle).
@@ -222,6 +259,15 @@ class SettingsPlaceActivity : Activity() {
                         Toast.makeText(this@SettingsPlaceActivity, R.string.settings_not_saved, Toast.LENGTH_LONG).show()
                     }
                 }
+                // D-96: a plain app preference. Turning it off removes a message notice that is showing at once;
+                // the chats stay unread and no name was in today's notice.
+                switch == SettingsSwitch.SHOW_NAMES -> {
+                    if (!NoticeNames.set(this@SettingsPlaceActivity, on)) {
+                        Toast.makeText(this@SettingsPlaceActivity, R.string.settings_not_saved, Toast.LENGTH_LONG).show()
+                    } else if (!on) {
+                        ChatNotifications.clear(this@SettingsPlaceActivity, invitation = false)
+                    }
+                }
                 // Turning it off strands secure messages from contacts that already have a session, so ask first.
                 switch == SettingsSwitch.CHANGE_KEYS && !on -> {
                     AlertDialog.Builder(this@SettingsPlaceActivity).setTitle(R.string.settings_keys_off_title)
@@ -245,6 +291,10 @@ class SettingsPlaceActivity : Activity() {
             }
         }
 
+        override fun keepRunning() {
+            showKeepRunningSheet()
+        }
+
         override fun open(target: SettingsTarget) {
             try {
                 when (target) {
@@ -264,6 +314,26 @@ class SettingsPlaceActivity : Activity() {
                 }
             } catch (_: RejectedExecutionException) { busy() }
         }
+    }
+
+    /** The sheet behind "Keep Pathweft running": what to choose in Android's pages, and the way there. */
+    private fun showKeepRunningSheet() {
+        if (isFinishing || isDestroyed) return
+        val allowed = keepRunningState == KeepRunningState.ALLOWED
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(texts.text(SettingsMsg.KEEP_RUNNING))
+            .setMessage(texts.text(KeepRunning.dialogMessage(Build.VERSION.SDK_INT, allowed)))
+            .setPositiveButton(texts.text(SettingsMsg.KEEP_RUNNING_OPEN)) { _, _ ->
+                if (!KeepRunning.openSettings(this) && !isFinishing && !isDestroyed) {
+                    Toast.makeText(this, texts.text(SettingsMsg.KEEP_RUNNING_FAILED), Toast.LENGTH_LONG).show()
+                }
+            }
+            .setNegativeButton(texts.text(SettingsMsg.KEEP_RUNNING_NOT_NOW), null)
+            .create()
+        dialog.setOnDismissListener { if (keepRunningDialog === dialog) keepRunningDialog = null }
+        keepRunningDialog?.dismiss()
+        keepRunningDialog = dialog
+        dialog.show()
     }
 
     // delivery check (D-94)
@@ -369,6 +439,7 @@ class SettingsPlaceActivity : Activity() {
         const val BADGES_MS = 10_000L
         // delivery check (D-94)
         const val DELIVERY_CHECK_MS = 5_000L
+        const val KEEP_RUNNING_MS = 5_000L
         /** A node switch restarts a running node; after this long the saved value is shown again in any case. */
         const val PENDING_MS = 20_000L
     }

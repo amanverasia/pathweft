@@ -9,6 +9,19 @@
     <string name="settings_protect_links_text">Encrypts each hop. Devices without it are refused</string>
     <string name="settings_change_keys">Change keys as you write</string>
     <string name="settings_change_keys_text">Experimental, not yet checked by outside experts</string>
+    <string name="settings_show_names">Show names in notifications</string>
+    <string name="settings_show_names_text">Says who wrote, never what. You can then reply from the notification. Apps that may read your notifications, or a watch, see the names too.</string>
+    <string name="settings_keep_running">Keep Pathweft running</string>
+    <string name="settings_keep_running_stopped">Android stops Pathweft in the background. Messages may not arrive.</string>
+    <string name="settings_keep_running_may_pause">Android may pause Pathweft to save battery. Tap to allow it to keep running.</string>
+    <string name="settings_keep_running_allowed">Android lets Pathweft keep running.</string>
+    <string name="settings_keep_running_unknown">Check Android\'s battery setting for Pathweft.</string>
+    <string name="settings_keep_running_dialog">In the next page, open Battery (on some phones App battery usage) and choose Unrestricted. This can use more battery.</string>
+    <string name="settings_keep_running_dialog_legacy">In the next page, open Battery, then Battery optimization, and choose Don\'t optimize for Pathweft. This can use more battery.</string>
+    <string name="settings_keep_running_dialog_allowed">Android already lets Pathweft keep running. The next page shows Pathweft\'s battery setting if you want to check it.</string>
+    <string name="settings_keep_running_open">Open settings</string>
+    <string name="settings_keep_running_not_now">Not now</string>
+    <string name="settings_keep_running_failed">Could not open Android settings. Try again.</string>
 
     <string name="settings_blocked">Blocked people</string>
     <string name="settings_none">None</string>
