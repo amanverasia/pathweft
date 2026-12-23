@@ -1,0 +1,8 @@
+[{
+  "relation": ["delegate_permission/common.handle_all_urls"],
+  "target": {
+    "namespace": "android_app",
+    "package_name": "com.pathweft.app",
+    "sha256_cert_fingerprints": ["9C:F9:43:2F:42:70:F8:C3:A5:4C:67:7B:34:9B:31:9E:A2:98:1D:93:FB:22:7E:1F:48:3F:A4:7D:E6:80:44:7D"]
+  }
+}]
