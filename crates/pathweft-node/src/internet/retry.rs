@@ -55,6 +55,7 @@ pub enum Status {
     NeedsExchange,
 }
 pub enum Outcome {
+    Deferred,
     Accepted,
     Transient { retry_after: u64 },
     Permanent,
@@ -136,6 +137,41 @@ impl Schedule {
             Status::Pending
         }
     }
+    /// Test only: the schedule's state for the bridge diagnostics, with no ids.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn diagnostics(&self, now: u64) -> serde_json::Value {
+        let host = |url: &str| {
+            url.split("://")
+                .nth(1)
+                .unwrap_or(url)
+                .split('/')
+                .next()
+                .unwrap_or(url)
+                .to_string()
+        };
+        let replicas = self
+            .replicas
+            .iter()
+            .map(|(url, replica)| {
+                serde_json::json!({
+                    "host": host(url),
+                    "accepted": replica.accepted,
+                    "blocked": replica.blocked,
+                    "failures": replica.failures,
+                    "until_next": replica.next.saturating_sub(now),
+                    "outstanding": replica.outstanding.is_some(),
+                })
+            })
+            .collect::<Vec<_>>();
+        serde_json::json!({
+            "status": format!("{:?}", self.status(now)),
+            "replicas": replicas,
+            "query_in": self.query.map(|query| query.saturating_sub(now)),
+            "redelivery_in": self.redelivery.map(|at| at.saturating_sub(now)),
+            "delivered": self.delivered,
+            "cancelled": self.cancelled,
+        })
+    }
     /// Call only after the authoritative outbox checks the expected source and message.
     pub fn authenticated_receipt(&mut self) {
         if self.cancelled {
@@ -212,7 +248,9 @@ impl Schedule {
         }
         let late = now >= *deadline;
         r.outstanding = None;
-        match if late {
+        // A Deferred attempt made no relay reply to distrust: it is a local
+        // decision, so a late one still counts no failure.
+        match if late && !matches!(outcome, Outcome::Deferred) {
             Outcome::Transient { retry_after: 0 }
         } else {
             outcome
@@ -221,12 +259,36 @@ impl Schedule {
                 r.accepted = true;
                 self.query.get_or_insert(now.saturating_add(1800));
             }
+            Outcome::Deferred => r.next = now.saturating_add(1),
             Outcome::Permanent => r.blocked = true,
+            Outcome::Transient { retry_after } if retry_after > 0 => {
+                r.next = now.saturating_add(retry_after);
+            }
             Outcome::Transient { retry_after } => {
                 let base = [30, 120, 600, 1800, 7200, 21600][r.failures.min(5)];
                 let delay = base * (100 + i64::from(jitter.clamp(-20, 20))) / 100;
                 r.failures = r.failures.saturating_add(1);
                 r.next = now.saturating_add(retry_after.max(delay as u64));
+            }
+        }
+    }
+    /// A local failure (history or disk) after `begin` and before the write: no replica is blamed
+    /// or counted, and the late-reply rule does not apply. Every replica still owed waits until
+    /// `until`, so one failing copy does not dial its other relays in the meantime.
+    pub fn local_failure(&mut self, op: &str, id: &str, generation: u64, until: u64) {
+        if generation != self.generation {
+            return;
+        }
+        if let Some(r) = self.replicas.get_mut(op)
+            && r.outstanding
+                .as_ref()
+                .is_some_and(|(expected, _)| expected == id)
+        {
+            r.outstanding = None;
+        }
+        for r in self.replicas.values_mut() {
+            if !r.accepted && !r.blocked && r.outstanding.is_none() {
+                r.next = r.next.max(until);
             }
         }
     }
@@ -262,5 +324,42 @@ impl Schedule {
         } else {
             Probe::Query
         })
+    }
+}
+
+#[cfg(test)]
+mod local_failure_tests {
+    use super::*;
+
+    #[test]
+    fn a_local_failure_holds_every_replica_and_blames_none() {
+        let ops = ["a", "b", "c"].map(String::from);
+        let mut s = Schedule::new(ops.clone(), 1, 10_000);
+        assert_eq!(s.due(100).len(), 3);
+        s.begin("a", "e1".into(), 1, 100, true).unwrap();
+        // Past the 15 s reply deadline: a relay result would be rewritten as a late failure.
+        s.local_failure("a", "e1", 1, 200);
+        assert!(s.due(199).is_empty());
+        assert_eq!(s.due(200).len(), 3);
+        assert!(
+            s.replicas
+                .values()
+                .all(|r| r.failures == 0 && r.outstanding.is_none())
+        );
+        // A stale generation changes nothing.
+        s.local_failure("a", "e1", 2, 9_000);
+        assert_eq!(s.due(200).len(), 3);
+    }
+
+    #[test]
+    fn a_late_deferred_attempt_counts_no_failure() {
+        let mut s = Schedule::new(["a".into()], 1, 10_000);
+        s.begin("a", "e1".into(), 1, 100, true).unwrap();
+        // Past the 15 s reply deadline. Deferred is a local decision, not a
+        // relay reply, so it must not become a 30 s failure.
+        s.result("a", "e1", 1, 200, Outcome::Deferred, 0);
+        assert_eq!(s.replicas["a"].failures, 0);
+        assert_eq!(s.due(201), ["a"]);
+        assert_eq!(s.due(229), ["a"]);
     }
 }

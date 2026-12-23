@@ -760,12 +760,42 @@ mod tests {
         )
     }
 
+    // Same rule as pathweft-node's test ports (separate crate, no shared helper):
+    // a port below the ephemeral range, scanned from a pseudo-random start, so
+    // another test's outgoing connection cannot take it between the probe here
+    // and the bind by the bridge. Recently handed-out ports are not repeated.
     async fn free_port() -> SocketAddr {
-        TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap()
+        use std::collections::HashSet;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{LazyLock, Mutex as StdMutex2};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        static GIVEN: LazyLock<StdMutex2<HashSet<u16>>> =
+            LazyLock::new(|| StdMutex2::new(HashSet::new()));
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        const FIRST: u16 = 12000;
+        const LAST: u16 = 30000;
+        let mut given = GIVEN.lock().unwrap();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        let seed =
+            nanos ^ u64::from(std::process::id()) << 32 ^ CALLS.fetch_add(1, Ordering::Relaxed);
+        let len = u64::from(LAST - FIRST + 1);
+        let start = (seed % len) as u16;
+        for step in 0..LAST - FIRST + 1 {
+            let port = FIRST + (start + step) % (LAST - FIRST + 1);
+            if given.contains(&port) {
+                continue;
+            }
+            if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                if given.len() >= 256 {
+                    given.clear();
+                }
+                given.insert(port);
+                return SocketAddr::from(([127, 0, 0, 1], port));
+            }
+        }
+        panic!("no free loopback port in {FIRST}..={LAST}");
     }
 
     async fn wait_until(mut check: impl FnMut() -> bool) {

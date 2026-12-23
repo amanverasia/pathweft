@@ -1,7 +1,18 @@
 use super::*;
 use internet_settings::Policy;
-use pathweft_node::internet::{lab::LabRelay, qualify::Qualification};
+use pathweft_node::internet::{
+    checkpoint::{Partition, Scan},
+    connector::{ConnectorMode, DirectConnector, RelayConnector},
+    core_adapter::CoreAuthSigner,
+    journal::{Delivery, IngressDispatcher, Pending, Store, VerifiedWork, WorkJournal},
+    lab::LabRelay,
+    qualify::Qualification,
+    relay_pool::RelayPool,
+    relay_session::{EventVerifier, Ingress, Limits, NostrSigner, Reply, Session},
+    url_policy::ApprovedRelay,
+};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::PathBuf,
     sync::atomic::Ordering,
@@ -21,6 +32,98 @@ fn wait(mut f: impl FnMut() -> bool) {
         assert!(
             start.elapsed() < Duration::from_secs(50),
             "condition timed out"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+/// One overall limit for a live run: a total deadline and a cap on attempted
+/// publications. The mock run passes `none()`, so its behaviour is unchanged.
+struct RunLimit {
+    deadline: Option<Instant>,
+    publications: Option<usize>,
+}
+
+impl RunLimit {
+    fn none() -> Self {
+        Self {
+            deadline: None,
+            publications: None,
+        }
+    }
+    /// Ten minutes for the whole live run, and at most 120 attempted
+    /// publications. Run 4 finished with 22 accepted sends in total (pairing
+    /// included), so 120 leaves room for roughly five times that many attempts,
+    /// retries and acknowledgements, while still stopping a runaway early.
+    /// The cap covers the publisher's book only: the relay approval check
+    /// writes one synthetic event per unchecked relay outside it (qualify.rs).
+    fn live() -> Self {
+        Self {
+            deadline: Some(Instant::now() + Duration::from_secs(600)),
+            publications: Some(120),
+        }
+    }
+    /// The seconds a step may wait: its own limit or what is left of the total.
+    fn secs(&self, secs: u64) -> u64 {
+        match self.deadline {
+            Some(deadline) => {
+                secs.min(deadline.saturating_duration_since(Instant::now()).as_secs())
+            }
+            None => secs,
+        }
+    }
+    /// Whether a run limit asks for publication counts at all.
+    fn counts(&self) -> bool {
+        self.publications.is_some()
+    }
+    /// Panics, naming only the step, when the total deadline has passed.
+    #[track_caller]
+    fn check_time(&self, step: &str) {
+        if let Some(deadline) = self.deadline {
+            assert!(Instant::now() < deadline, "timed out waiting for {step}");
+        }
+    }
+    /// Panics, naming only the step, when the publication cap is exceeded.
+    #[track_caller]
+    fn check_publications(&self, step: &str, publications: usize) {
+        if let Some(cap) = self.publications
+            && let Err(over) = check_publication_cap(publications, cap)
+        {
+            panic!("{over} waiting for {step}");
+        }
+    }
+    #[track_caller]
+    fn check(&self, step: &str, publications: usize) {
+        self.check_time(step);
+        self.check_publications(step, publications);
+    }
+}
+
+/// A bounded wait that names the step it is waiting for.
+#[track_caller]
+fn wait_step(step: &str, secs: u64, mut f: impl FnMut() -> bool) {
+    wait_step_limited(&RunLimit::none(), step, secs, || (f(), 0));
+}
+
+/// As `wait_step`, but the predicate also returns the publications so far, and
+/// the run limit is checked on every pass.
+#[track_caller]
+fn wait_step_limited(
+    limit: &RunLimit,
+    step: &str,
+    secs: u64,
+    mut f: impl FnMut() -> (bool, usize),
+) {
+    let start = Instant::now();
+    let allowed = limit.secs(secs);
+    loop {
+        let (done, publications) = f();
+        limit.check(step, publications);
+        if done {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(allowed),
+            "timed out after {allowed}s waiting for {step}"
         );
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -99,7 +202,22 @@ impl Phone {
         Self::setup_ordered(lab, open, 0..lab.relays.len())
     }
     fn setup_ordered(lab: &Lab, open: bool, order: impl IntoIterator<Item = usize>) -> Self {
+        Self::setup_with(lab, open, order, false)
+    }
+    /// As `setup`, with the internet-groups features on (test-only opt-in, D-87).
+    fn setup_groups(lab: &Lab, open: bool) -> Self {
+        Self::setup_with(lab, open, 0..lab.relays.len(), true)
+    }
+    fn setup_with(
+        lab: &Lab,
+        open: bool,
+        order: impl IntoIterator<Item = usize>,
+        internet_groups: bool,
+    ) -> Self {
         let mut s = Self::new();
+        if internet_groups {
+            s.b.internet_groups(true);
+        }
         let root = s.dir.join("internet");
         let mut p = Policy::load(&root).unwrap();
         p.custom_only = true;
@@ -139,6 +257,18 @@ impl Phone {
     }
     fn rows(&mut self, peer: &Phone) -> Value {
         self.call("personal_messages", json!({"contact":peer.own["id"]}))["messages"].clone()
+    }
+    /// Test-only opt-in to internet groups; call before `start`.
+    fn internet_groups(&mut self) {
+        self.b.internet_groups(true);
+    }
+    /// A7: hold internet membership summary starts.
+    fn hold_internet_starts(&self, hold: bool) {
+        self.b.hold_internet_starts(hold);
+    }
+    /// Cancel the group control rows queued by local membership writes.
+    fn cancel_group_logs(&self) -> usize {
+        self.b.cancel_group_logs()
     }
 }
 #[test]
@@ -280,7 +410,23 @@ fn recheck_without_eligibility_change_keeps_revision() {
 fn pair(lab: &Lab) -> (Phone, Phone) {
     pair_phones(Phone::online(lab), Phone::online(lab))
 }
-fn pair_phones(mut a: Phone, mut b: Phone) -> (Phone, Phone) {
+fn pair_phones(a: Phone, b: Phone) -> (Phone, Phone) {
+    pair_within(a, b, 50)
+}
+/// Start pairing two bridges: the invite exchange is done, not yet the active confirmation.
+fn pair_begin(a: Phone, b: Phone, secs: u64) -> (Phone, Phone) {
+    pair_begin_limited(a, b, secs, &RunLimit::none(), 0)
+}
+
+/// As `pair_begin`, with a run limit and the publications of any idle phones as
+/// `base`, so the cap counts the whole run while only two phones are borrowed.
+fn pair_begin_limited(
+    mut a: Phone,
+    mut b: Phone,
+    secs: u64,
+    limit: &RunLimit,
+    base: usize,
+) -> (Phone, Phone) {
     let invite = a.create();
     let preview = b.call("internet_invite_inspect", json!({"text":invite["text"]}));
     assert!(preview["public_key"] == a.own["public_key"]);
@@ -288,7 +434,20 @@ fn pair_phones(mut a: Phone, mut b: Phone) -> (Phone, Phone) {
         "internet_invite_accept",
         json!({"text":invite["text"],"public_key":preview["public_key"]}),
     );
-    wait(|| a.status()["requests"] == 1);
+    wait_step_limited(
+        limit,
+        "the invite request reaches the inviter",
+        secs,
+        || {
+            let done = a.status()["requests"] == 1;
+            let count = if limit.counts() {
+                base + publication_count(&mut [&mut a, &mut b])
+            } else {
+                0
+            };
+            (done, count)
+        },
+    );
     let req = a.call("internet_requests", json!({}))["requests"][0].clone();
     assert!(req["code"] == preview["code"]);
     assert!(req["public_key"] == b.own["public_key"]);
@@ -296,11 +455,34 @@ fn pair_phones(mut a: Phone, mut b: Phone) -> (Phone, Phone) {
         "internet_request_decide",
         json!({"id":req["id"],"approve":true}),
     );
-    wait(|| {
-        a.status()["contacts"][0]["state"] == "active"
-            && b.status()["contacts"][0]["state"] == "active"
+    (a, b)
+}
+/// Pair two bridges, waiting at most `secs` for each step.
+fn pair_within(a: Phone, b: Phone, secs: u64) -> (Phone, Phone) {
+    let (mut a, mut b) = pair_begin(a, b, secs);
+    wait_step("both contacts become active", secs, || {
+        contacts_active(&mut a, &mut b)
     });
     (a, b)
+}
+fn contacts_active(a: &mut Phone, b: &mut Phone) -> bool {
+    is_active(a, b) && is_active(b, a)
+}
+fn is_active(p: &mut Phone, peer: &Phone) -> bool {
+    p.status()["contacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["public_key"] == peer.own["public_key"] && c["state"] == "active")
+}
+/// A bridge on the lab relays with internet groups on and the A7 start hold set before internet
+/// is enabled.
+fn online_groups(lab: &Lab) -> Phone {
+    let mut s = Phone::setup_groups(lab, true);
+    s.hold_internet_starts(true);
+    s.enable(true);
+    wait(|| s.status()["state"] == "on");
+    s
 }
 #[test]
 fn invite_and_receipt_beyond_first_five_custom_relays() {
@@ -672,6 +854,122 @@ fn removing_an_advertised_relay_moves_the_contact_after_their_consent() {
     assert_eq!(settled(&mut a, &b), vec!["over the relays A still uses"]);
 }
 
+#[test]
+fn default_relay_growth_is_silent_but_custom_only_still_asks() {
+    // D-90: paired on one relay, two more defaults become usable on both
+    // phones. Both end up with the longer list with no decision command.
+    let lab = Lab::new();
+    let mut a = Phone::setup_ordered(&lab, true, [0]);
+    a.enable(true);
+    wait(|| a.status()["state"] == "on");
+    let mut b = Phone::setup_ordered(&lab, true, [0]);
+    b.enable(true);
+    wait(|| b.status()["state"] == "on");
+    let (mut a, mut b) = pair_phones(a, b);
+    let custom = "wss://relay-0.example.org/".to_string();
+    let remote = |phone: &Phone| {
+        let host = phone.b.host.as_ref().unwrap();
+        let store = host.internet.as_ref().unwrap().store.clone();
+        host.runtime
+            .block_on(store.snapshot(now()))
+            .unwrap()
+            .bindings[0]
+            .remote
+            .relays
+            .clone()
+    };
+    let retries_empty = |phone: &Phone| {
+        let host = phone.b.host.as_ref().unwrap();
+        let store = host.internet.as_ref().unwrap().store.clone();
+        host.runtime
+            .block_on(store.retries(now()))
+            .unwrap()
+            .is_empty()
+    };
+    assert_eq!(remote(&a), vec![custom.clone()]);
+    assert_eq!(remote(&b), vec![custom.clone()]);
+    let defaults = ["wss://nos.lol/", "wss://relay.primal.net/"];
+    let mut expected = vec![custom.clone()];
+    expected.extend(defaults.iter().map(|d| d.to_string()));
+    expected.sort();
+    for phone in [&mut a, &mut b] {
+        let mut map = std::collections::HashMap::new();
+        map.insert(custom.clone(), lab.relays[0].port);
+        map.insert(defaults[0].to_string(), lab.relays[0].port);
+        map.insert(defaults[1].to_string(), lab.relays[1].port);
+        phone
+            .b
+            .host
+            .as_ref()
+            .unwrap()
+            .internet
+            .as_ref()
+            .unwrap()
+            .lab(map);
+        let root = phone.dir.join("internet");
+        let mut p = Policy::load(&root).unwrap();
+        p.custom_only = false;
+        for r in &mut p.relays {
+            if defaults.contains(&r.url.as_str()) {
+                r.record(Some(Qualification::Open), now());
+            }
+        }
+        p.save(&root).unwrap();
+    }
+    wait_long(120, || remote(&a) == expected && remote(&b) == expected);
+    assert_eq!(a.status()["relay_changes"], 0);
+    assert_eq!(b.status()["relay_changes"], 0);
+    wait_long(60, || retries_empty(&a) && retries_empty(&b));
+    // The message path afterwards uses the new relays.
+    let id = queue(&mut b, &a, "over the longer list");
+    wait(|| b.status()["messages"][&id] == "delivered");
+    assert_eq!(settled(&mut a, &b), vec!["over the longer list"]);
+    // Custom-only on B still asks, even for another default relay.
+    let root = b.dir.join("internet");
+    let mut p = Policy::load(&root).unwrap();
+    p.custom_only = true;
+    p.save(&root).unwrap();
+    wait(|| b.status()["custom_only"] == true);
+    let third = "wss://nostr.mom/";
+    let mut map = std::collections::HashMap::new();
+    map.insert(custom.clone(), lab.relays[0].port);
+    for d in defaults {
+        map.insert(d.to_string(), lab.relays[0].port);
+    }
+    map.insert(third.to_string(), lab.relays[1].port);
+    a.b.host
+        .as_ref()
+        .unwrap()
+        .internet
+        .as_ref()
+        .unwrap()
+        .lab(map);
+    let root = a.dir.join("internet");
+    let mut p = Policy::load(&root).unwrap();
+    for r in &mut p.relays {
+        if r.url == third {
+            r.record(Some(Qualification::Open), now());
+        }
+    }
+    p.save(&root).unwrap();
+    let mut four = expected.clone();
+    four.push(third.to_string());
+    four.sort();
+    let pin: PublicKey = serde_json::from_value(b.own["public_key"].clone()).unwrap();
+    let host = a.b.host.as_ref().unwrap();
+    let store = host.internet.as_ref().unwrap().store.clone();
+    host.runtime
+        .block_on(store.renew(pin, four.clone(), false, now()))
+        .unwrap();
+    a.network("6", false);
+    wait_long(60, || b.status()["relay_changes"] == 1);
+    std::thread::sleep(Duration::from_secs(6));
+    assert_eq!(b.status()["relay_changes"], 1, "custom-only still asks");
+    assert_eq!(remote(&b), expected, "nothing moved before consent");
+    let changes = b.call("internet_relay_changes", json!({}));
+    assert_eq!(changes["changes"][0]["relays"], json!(four));
+}
+
 #[track_caller]
 fn wait_long(secs: u64, mut f: impl FnMut() -> bool) {
     let start = Instant::now();
@@ -689,10 +987,7 @@ fn wait_long(secs: u64, mut f: impl FnMut() -> bool) {
 #[test]
 #[ignore]
 fn live_two_bridges_through_default_relays() {
-    assert!(
-        std::env::var_os("PW_LIVE_RELAYS").is_some(),
-        "set PW_LIVE_RELAYS=1"
-    );
+    assert!(internet::live_relays(), "set PW_LIVE_RELAYS=1");
     let mut phones = [Phone::new(), Phone::new()];
     for p in &mut phones {
         p.start();
@@ -1047,4 +1342,1553 @@ fn a_restart_with_internet_off_pins_internet_contacts_without_a_status_poll() {
     .to_string();
     let dir = a.dir.clone();
     wait(|| a.b.dispatch(&dir, "request", &queue).unwrap().ok);
+}
+
+// ---- Group copies and receipts over internet relays (opt-in) ----
+
+const PHONE_NAMES: [&str; 3] = ["A", "B", "C"];
+
+/// One member's copy: its outbox state and its internet_status group_deliveries status, each as
+/// a timeline of changes since the send.
+#[derive(Default)]
+struct CopyTrace {
+    member: String,
+    member_id: String,
+    outbox: Vec<(Duration, String)>,
+    status: Vec<(Duration, String)>,
+    delivered: Option<Duration>,
+}
+
+fn note(change: &mut Vec<(Duration, String)>, at: Duration, value: String) {
+    if change.last().map(|(_, last)| last) != Some(&value) {
+        change.push((at, value));
+    }
+}
+
+fn timeline(change: &[(Duration, String)]) -> String {
+    if change.is_empty() {
+        return "-".into();
+    }
+    change
+        .iter()
+        .map(|(at, value)| format!("{value}@{:.1}s", at.as_secs_f64()))
+        .collect::<Vec<_>>()
+        .join(" -> ")
+}
+
+fn at_time(at: Option<Duration>) -> String {
+    at.map_or_else(|| "-".into(), |at| format!("{:.1}s", at.as_secs_f64()))
+}
+
+fn phone_index(phones: &[&mut Phone], member: &Value) -> Option<usize> {
+    (0..phones.len()).find(|&i| phones[i].own["id"] == *member)
+}
+
+/// Every nonzero number in an object, dropping zero and empty entries (no ids are added).
+fn nonzero(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (key, value) in map {
+                let value = nonzero(value);
+                let keep = match &value {
+                    Value::Null => false,
+                    Value::Object(inner) => !inner.is_empty(),
+                    Value::Array(inner) => !inner.is_empty(),
+                    Value::Number(n) => n.as_u64() != Some(0),
+                    Value::String(s) => !s.is_empty(),
+                    Value::Bool(b) => *b,
+                };
+                if keep {
+                    out.insert(key.clone(), value);
+                }
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+/// Internet counters the node status carries at the top level, only the nonzero ones.
+fn internet_counters(status: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(map) = status.as_object() {
+        for (key, value) in map {
+            if let Some(n) = value.as_u64().filter(|n| *n != 0) {
+                out.insert(key.clone(), json!(n));
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+/// Event names only, with counts.
+fn event_counts(events: &Value) -> Value {
+    let mut counts = std::collections::BTreeMap::new();
+    for event in events.as_array().into_iter().flatten() {
+        if let Some(name) = event["event"].as_str() {
+            *counts.entry(name.to_string()).or_insert(0u64) += 1;
+        }
+    }
+    json!(counts)
+}
+
+fn host_of(url: &str) -> String {
+    url.split("://")
+        .nth(1)
+        .unwrap_or(url)
+        .split('/')
+        .next()
+        .unwrap_or(url)
+        .to_string()
+}
+
+fn public_of(p: &Phone) -> PublicKey {
+    serde_json::from_value(p.own["public_key"].clone()).unwrap()
+}
+
+fn node_of(p: &Phone) -> NodeId {
+    serde_json::from_value(p.own["id"].clone()).unwrap()
+}
+
+fn names_by_key(phones: &[&mut Phone]) -> BTreeMap<PublicKey, &'static str> {
+    phones
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (public_of(p), PHONE_NAMES[i]))
+        .collect()
+}
+
+fn names_by_node(phones: &[&mut Phone]) -> BTreeMap<NodeId, &'static str> {
+    phones
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (node_of(p), PHONE_NAMES[i]))
+        .collect()
+}
+
+fn book_of(phones: &mut [&mut Phone], i: usize, nodes: &BTreeMap<NodeId, &'static str>) -> Value {
+    let host = phones[i].b.host.as_ref().unwrap();
+    let journal = host.internet.as_ref().unwrap().journal();
+    host.runtime
+        .block_on(pathweft_node::internet::publisher::book_report(
+            &journal,
+            now(),
+            nodes,
+        ))
+        .unwrap()
+}
+
+fn number(value: &Value) -> String {
+    value.as_u64().map_or_else(|| "-".into(), |n| n.to_string())
+}
+
+/// Attempted publications in book transitions, and refused handshakes counted
+/// separately: a deferred handshake sent no event, so it is not a publication.
+fn attempt_counts(rows: &[Value]) -> (usize, usize) {
+    let mut publications = 0;
+    let mut refused = 0;
+    for row in rows {
+        let outcome = row["outcome"].as_str().unwrap_or("");
+        let detail = row["detail"].as_str().unwrap_or("");
+        if outcome == "deferred" && detail.contains("handshake") {
+            refused += 1;
+        } else {
+            publications += 1;
+        }
+    }
+    (publications, refused)
+}
+
+/// The publication check, pure so it can be shown to fail in a unit test.
+fn check_publication_cap(publications: usize, cap: usize) -> Result<(), String> {
+    if publications > cap {
+        Err(format!(
+            "{publications} publications, over the cap of {cap}"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Every phone's book transitions, in order.
+fn transitions_of(phones: &mut [&mut Phone]) -> Vec<Vec<Value>> {
+    let nodes = names_by_node(phones);
+    (0..phones.len())
+        .map(|i| {
+            book_of(phones, i, &nodes)["transitions"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// Every phone's transitions after its baseline, still grouped by phone.
+fn transitions_since(phones: &mut [&mut Phone], baseline: &[usize]) -> Vec<Vec<Value>> {
+    transitions_of(phones)
+        .into_iter()
+        .enumerate()
+        .map(|(i, rows)| rows.into_iter().skip(baseline[i]).collect())
+        .collect()
+}
+
+/// Attempted publications across all phones, from the start of their books.
+fn publication_count(phones: &mut [&mut Phone]) -> usize {
+    transitions_of(phones)
+        .iter()
+        .map(|rows| attempt_counts(rows).0)
+        .sum()
+}
+
+/// Relay traffic for the group sends, from the book transitions: a row the
+/// relay accepted, or a "deadline" row (the relay stored the event but its
+/// answer came after the 15 s attempt limit). A deadline row counts only
+/// because every copy is asserted delivered first.
+#[derive(Default, Debug, PartialEq, Eq)]
+struct GroupTraffic {
+    copy_pairs: BTreeSet<(usize, String)>,
+    receipt_phones: BTreeSet<usize>,
+    accepted_copies: usize,
+    deadline_copies: usize,
+    accepted_receipts: usize,
+    deadline_receipts: usize,
+}
+
+impl GroupTraffic {
+    fn receipt_rows(&self) -> usize {
+        self.accepted_receipts + self.deadline_receipts
+    }
+}
+
+/// How a transition row counts as relay traffic: "accepted", or "deadline".
+fn traffic_word(row: &Value) -> Option<&'static str> {
+    match row["outcome"].as_str() {
+        Some("accepted") => Some("accepted"),
+        Some("transient") if row["detail"] == "deadline" => Some("deadline"),
+        _ => None,
+    }
+}
+
+/// Collect relay traffic per phone index. Copy rows name their member; receipt
+/// rows do not, so receipts are only known per phone. A deadline row counts
+/// only when `delivered` says every copy was proven delivered.
+fn group_traffic(rows_by_phone: &[Vec<Value>], delivered: bool) -> GroupTraffic {
+    let mut traffic = GroupTraffic::default();
+    for (phone, rows) in rows_by_phone.iter().enumerate() {
+        for row in rows {
+            let Some(word) = traffic_word(row) else {
+                continue;
+            };
+            if word == "deadline" && !delivered {
+                continue;
+            }
+            match row["kind"].as_str() {
+                Some("group copy") => {
+                    if word == "accepted" {
+                        traffic.accepted_copies += 1;
+                    } else {
+                        traffic.deadline_copies += 1;
+                    }
+                    traffic
+                        .copy_pairs
+                        .insert((phone, row["member"].as_str().unwrap_or("-").to_string()));
+                }
+                Some("group receipt") => {
+                    if word == "accepted" {
+                        traffic.accepted_receipts += 1;
+                    } else {
+                        traffic.deadline_receipts += 1;
+                    }
+                    traffic.receipt_phones.insert(phone);
+                }
+                _ => {}
+            }
+        }
+    }
+    traffic
+}
+
+/// What the traffic does not prove yet: copy pairs with no row, receipt phones
+/// with no row, and receipt rows short of the expected total.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct GroupGaps {
+    copy_pairs: Vec<(usize, String)>,
+    receipt_phones: Vec<usize>,
+    receipt_rows: usize,
+}
+
+impl GroupGaps {
+    fn is_empty(&self) -> bool {
+        self.copy_pairs.is_empty() && self.receipt_phones.is_empty() && self.receipt_rows == 0
+    }
+}
+
+fn group_gaps(
+    traffic: &GroupTraffic,
+    expected_copy_pairs: &BTreeSet<(usize, String)>,
+    expected_receipt_phones: &BTreeSet<usize>,
+    expected_receipts: usize,
+) -> GroupGaps {
+    GroupGaps {
+        copy_pairs: expected_copy_pairs
+            .difference(&traffic.copy_pairs)
+            .cloned()
+            .collect(),
+        receipt_phones: expected_receipt_phones
+            .difference(&traffic.receipt_phones)
+            .copied()
+            .collect(),
+        receipt_rows: expected_receipts.saturating_sub(traffic.receipt_rows()),
+    }
+}
+
+/// A deadline row counts as relay traffic, because its copy was delivered.
+#[test]
+fn a_deadline_row_proves_relay_traffic() {
+    let rows = vec![vec![
+        json!({"kind":"group copy","member":"B","outcome":"transient","detail":"deadline"}),
+    ]];
+    let traffic = group_traffic(&rows, true);
+    assert_eq!((traffic.accepted_copies, traffic.deadline_copies), (0, 1));
+    let expected = BTreeSet::from([(0, "B".to_string())]);
+    assert!(group_gaps(&traffic, &expected, &BTreeSet::new(), 0).is_empty());
+    // The same row proves nothing when the copy is not known to be delivered.
+    assert_eq!(group_traffic(&rows, false).deadline_copies, 0);
+}
+
+/// Enough rows in total do not hide one copy pair with no row at all.
+#[test]
+fn enough_rows_do_not_hide_a_missing_copy_pair() {
+    let rows = vec![vec![
+        json!({"kind":"group copy","member":"B","outcome":"accepted","detail":""}),
+        json!({"kind":"group copy","member":"B","outcome":"accepted","detail":""}),
+        json!({"kind":"group copy","member":"B","outcome":"accepted","detail":""}),
+    ]];
+    let traffic = group_traffic(&rows, true);
+    let expected = BTreeSet::from([(0, "B".to_string()), (0, "C".to_string())]);
+    let gaps = group_gaps(&traffic, &expected, &BTreeSet::new(), 0);
+    assert_eq!(gaps.copy_pairs, vec![(0, "C".to_string())]);
+}
+
+#[test]
+fn a_missing_receipt_phone_or_total_fails() {
+    let rows = vec![vec![
+        json!({"kind":"group receipt","outcome":"accepted","detail":""}),
+        json!({"kind":"group receipt","outcome":"transient","detail":"deadline"}),
+    ]];
+    let traffic = group_traffic(&rows, true);
+    let phones = BTreeSet::from([0, 1]);
+    let gaps = group_gaps(&traffic, &BTreeSet::new(), &phones, 4);
+    assert_eq!(gaps.receipt_phones, vec![1]);
+    assert_eq!(gaps.receipt_rows, 2);
+}
+
+/// The publication cap for the two group sends.
+///
+/// Four copies and their four receipts are eight packets. A packet's schedule
+/// keeps at most three relays and completes after two accepted writes, so
+/// allow three attempts per packet for the first round. Add one retry per
+/// packet, and 16 for hellos, session acknowledgements, membership control rows
+/// and a second retry. The mock run has two relays and the live run up to three
+/// replicas: `packets * relays.clamp(1, 3) + packets + 16`, so 40 there and 48
+/// live.
+fn group_publication_cap(copies: usize, relays: usize) -> usize {
+    let packets = 2 * copies;
+    packets * relays.clamp(1, 3) + packets + 16
+}
+
+#[test]
+fn the_group_publication_cap_can_fail() {
+    let rows = vec![
+        json!({"kind":"group copy","outcome":"accepted","detail":""}),
+        json!({"kind":"group copy","outcome":"deferred","detail":"connect handshake http 403"}),
+        json!({"kind":"group receipt","outcome":"transient","detail":"publish rate-limited"}),
+    ];
+    assert_eq!(attempt_counts(&rows), (2, 1));
+    let cap = group_publication_cap(1, 1);
+    assert!(check_publication_cap(cap, cap).is_ok());
+    assert!(check_publication_cap(cap + 1, cap).is_err());
+}
+
+/// Everything a phone can say about one moment: relays and bindings, the publisher book, the
+/// return queue and counters. No ids, keys, message text or URLs beyond relay hosts.
+fn print_phones(phones: &mut [&mut Phone], tag: &str) {
+    let by_key = names_by_key(phones);
+    let by_node = names_by_node(phones);
+    eprintln!("---- phones {tag} ----");
+    for i in 0..phones.len() {
+        let internet = phones[i].status();
+        let report = book_of(phones, i, &by_node);
+        let mut budgets: BTreeMap<String, u64> = report["budgets"]
+            .as_object()
+            .map(|map| {
+                map.iter()
+                    .map(|(host, pause)| (host.clone(), pause.as_u64().unwrap_or(0)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        eprintln!(
+            "phone {}: internet state {} reason {} degraded {} relay_changes {}",
+            PHONE_NAMES[i],
+            internet["state"],
+            internet["network"]["reason"],
+            internet["degraded"],
+            internet["relay_changes"]
+        );
+        // How each relay's publications went, from the recorded transitions:
+        // accepted on a fresh connection, reused, redialled, or a refused handshake.
+        let mut uses: BTreeMap<String, [u64; 4]> = BTreeMap::new();
+        for row in report["transitions"].as_array().into_iter().flatten() {
+            let host = row["host"].as_str().unwrap_or("?");
+            let outcome = row["outcome"].as_str().unwrap_or("");
+            let detail = row["detail"].as_str().unwrap_or("");
+            let slot = if outcome == "deferred" && detail.contains("handshake") {
+                3
+            } else if outcome == "accepted" {
+                if detail.contains("redialled") {
+                    2
+                } else if detail.contains("reused") {
+                    1
+                } else {
+                    0
+                }
+            } else {
+                continue;
+            };
+            uses.entry(host.to_string()).or_default()[slot] += 1;
+        }
+        for relay in internet["relays"].as_array().into_iter().flatten() {
+            let host = relay["host"].as_str().unwrap_or("?");
+            eprintln!(
+                "  relay {host}: in_use {} verdict {} retry_after {} budget_pause {}s",
+                relay["in_use"],
+                relay["verdict"],
+                number(&relay["retry_after"]),
+                budgets.remove(host).unwrap_or(0)
+            );
+            if let Some(n) = uses.get(host) {
+                eprintln!(
+                    "    accepted fresh {} reused {} redialled {} paused (429/503) {}",
+                    n[0], n[1], n[2], n[3]
+                );
+            }
+        }
+        for (host, pause) in budgets {
+            eprintln!("  relay {host}: budget_pause {pause}s");
+        }
+        let (snap, updates) = {
+            let host = phones[i].b.host.as_ref().unwrap();
+            let store = host.internet.as_ref().unwrap().store.clone();
+            (
+                host.runtime.block_on(store.snapshot(now())).unwrap(),
+                host.runtime.block_on(store.relay_updates(now())).unwrap(),
+            )
+        };
+        if snap.bindings.is_empty() {
+            eprintln!("  bindings: none");
+        }
+        for binding in &snap.bindings {
+            let name = by_key.get(&binding.remote.identity).copied().unwrap_or("?");
+            let local: Vec<_> = binding
+                .local
+                .relays
+                .iter()
+                .map(|url| host_of(url))
+                .collect();
+            let remote: Vec<_> = binding
+                .remote
+                .relays
+                .iter()
+                .map(|url| host_of(url))
+                .collect();
+            let proposed: Option<Vec<_>> = updates
+                .iter()
+                .find(|update| update.identity == binding.remote.identity)
+                .map(|update| update.relays.iter().map(|url| host_of(url)).collect());
+            eprintln!(
+                "  binding {name}: local relays {local:?} remote relays {remote:?} proposed {proposed:?}"
+            );
+        }
+        for schedule in report["schedules"].as_array().into_iter().flatten() {
+            let detail = &schedule["detail"];
+            let replicas = detail["replicas"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|replica| {
+                    format!(
+                        "{} accepted={} blocked={} failures={} next={}s",
+                        replica["host"],
+                        replica["accepted"],
+                        replica["blocked"],
+                        replica["failures"],
+                        number(&replica["until_next"])
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            eprintln!(
+                "  schedule {} {}: status {} query_in {}s redelivery_in {}s; {replicas}",
+                schedule["kind"],
+                schedule["member"],
+                detail["status"],
+                number(&detail["query_in"]),
+                number(&detail["redelivery_in"])
+            );
+        }
+        let waiting = {
+            let host = phones[i].b.host.as_ref().unwrap();
+            let journal = host.internet.as_ref().unwrap().journal();
+            host.runtime
+                .block_on(pathweft_node::internet::endpoint::returns_waiting(&journal))
+                .unwrap()
+        };
+        eprintln!("  returns waiting: {waiting}");
+        let status = phones[i].call("request", json!({"command":"status"}));
+        eprintln!("  group_network {}", nonzero(&status["group_network"]));
+        eprintln!("  group_messages {}", nonzero(&status["group_messages"]));
+        eprintln!("  internet counters {}", internet_counters(&status));
+        let events = phones[i].call("events", json!({}));
+        eprintln!("  events {}", event_counts(&events["events"]));
+    }
+    eprintln!(
+        "  relay readers: connected is relay in_use; read errors, back-off, live subscription and last scan are not exposed"
+    );
+}
+
+/// Transitions since the send: relay outcomes from each phone's book, then stored and delivered.
+#[allow(clippy::needless_range_loop)]
+fn send_transitions(
+    phones: &mut [&mut Phone],
+    sender: usize,
+    sent_at: u64,
+    traces: &[CopyTrace],
+    stored: &[Option<Duration>; 3],
+) -> Vec<(Duration, String)> {
+    let nodes = names_by_node(phones);
+    let mut out = vec![];
+    for i in 0..phones.len() {
+        let report = book_of(phones, i, &nodes);
+        for row in report["transitions"].as_array().into_iter().flatten() {
+            let at = row["at"].as_u64().unwrap_or(0);
+            if at < sent_at {
+                continue;
+            }
+            let kind = row["kind"].as_str().unwrap_or("?");
+            let member = row["member"].as_str().unwrap_or("-");
+            let host = row["host"].as_str().unwrap_or("?");
+            let outcome = row["outcome"].as_str().unwrap_or("?");
+            let detail = row["detail"].as_str().unwrap_or("");
+            let suffix = if detail.is_empty() {
+                String::new()
+            } else {
+                format!(" [{detail}]")
+            };
+            let text = match kind {
+                "group copy" => format!(
+                    "{} copy to {member} {outcome} by {host}{suffix}",
+                    PHONE_NAMES[i]
+                ),
+                "group receipt" => {
+                    format!("{} receipt {outcome} by {host}{suffix}", PHONE_NAMES[i])
+                }
+                _ => format!("{} {kind} {outcome} by {host}{suffix}", PHONE_NAMES[i]),
+            };
+            out.push((Duration::from_secs(at.saturating_sub(sent_at)), text));
+        }
+    }
+    for trace in traces {
+        if let Some(at) = trace.delivered {
+            out.push((
+                at,
+                format!(
+                    "{} marked delivered for {}",
+                    PHONE_NAMES[sender], trace.member
+                ),
+            ));
+        }
+    }
+    for (i, at) in stored.iter().enumerate() {
+        if let Some(at) = at {
+            out.push((*at, format!("{} stored it", PHONE_NAMES[i])));
+        }
+    }
+    out.sort_by_key(|(at, _)| *at);
+    out
+}
+
+/// One compact diagnostic block, with no ids, keys, URLs beyond relay hosts, or message text.
+fn print_group_send(
+    phones: &mut [&mut Phone],
+    sender: usize,
+    step: &str,
+    elapsed: Duration,
+    sent_at: u64,
+    traces: &[CopyTrace],
+    stored: &[Option<Duration>; 3],
+) {
+    eprintln!(
+        "---- group send {step}: sender {}, {:.1}s ----",
+        PHONE_NAMES[sender],
+        elapsed.as_secs_f64()
+    );
+    for trace in traces {
+        eprintln!(
+            "copy to {}: outbox {} (delivered at {})",
+            trace.member,
+            timeline(&trace.outbox),
+            at_time(trace.delivered)
+        );
+        eprintln!(
+            "copy to {}: group_deliveries {}",
+            trace.member,
+            timeline(&trace.status)
+        );
+    }
+    for i in 0..3 {
+        if i != sender {
+            eprintln!(
+                "recipient {}: stored {} at {}",
+                PHONE_NAMES[i],
+                stored[i].is_some(),
+                at_time(stored[i])
+            );
+        }
+    }
+    print_phones(phones, "after the send");
+    eprintln!("---- transitions since the send ----");
+    for (at, text) in send_transitions(phones, sender, sent_at, traces, stored) {
+        eprintln!("  {:.1}s {text}", at.as_secs_f64());
+    }
+}
+
+/// A group message, sent by the owner, with the per-copy delivery times. On success and on a
+/// timeout it prints the state of each copy, each recipient and each phone.
+#[allow(clippy::too_many_arguments)]
+fn send_group_message(
+    a: &mut Phone,
+    b: &mut Phone,
+    c: &mut Phone,
+    sender: usize,
+    group: &Value,
+    text: &str,
+    members: usize,
+    secs: u64,
+    step: &str,
+    limit: &RunLimit,
+) -> (String, Vec<Duration>) {
+    let mut phones = [a, b, c];
+    // Start the event record at the send.
+    for phone in phones.iter_mut() {
+        phone.call("events", json!({}));
+    }
+    let sent = phones[sender].call(
+        "request",
+        json!({"command":"group_message_send","group":group,"text":text}),
+    );
+    assert_eq!(
+        sent["fanout_copies"].as_u64(),
+        Some(members as u64),
+        "{step}: wrong fan-out"
+    );
+    let id = sent["message_id"].as_str().unwrap().to_string();
+    let sent_at = now();
+    let start = Instant::now();
+    let allowed = limit.secs(secs);
+    let mut traces: Vec<CopyTrace> = (0..members).map(|_| CopyTrace::default()).collect();
+    let mut at: Vec<Option<Duration>> = vec![None; members];
+    let mut stored: [Option<Duration>; 3] = [None; 3];
+    let mut last_count: Option<Instant> = None;
+    loop {
+        let elapsed = start.elapsed();
+        if let Some(rec) = outbox_record(&mut *phones[sender], group, &id) {
+            let deliveries = rec["deliveries"].as_array().unwrap();
+            assert_eq!(deliveries.len(), members, "{step}: one copy per member");
+            for (i, delivery) in deliveries.iter().enumerate() {
+                if traces[i].member.is_empty() {
+                    let member = phone_index(&phones, &delivery["member"])
+                        .expect("a copy is addressed to one of the three phones");
+                    traces[i].member = PHONE_NAMES[member].to_string();
+                    traces[i].member_id = delivery["member"].as_str().unwrap_or_default().into();
+                }
+                note(
+                    &mut traces[i].outbox,
+                    elapsed,
+                    delivery["state"].as_str().unwrap_or("?").into(),
+                );
+                if delivery["state"] == "delivered" && at[i].is_none() {
+                    at[i] = Some(elapsed);
+                    traces[i].delivered = Some(elapsed);
+                }
+            }
+        }
+        let status = phones[sender].status();
+        let deliveries = status.get("group_deliveries").and_then(|map| map.get(&id));
+        for trace in traces.iter_mut() {
+            if trace.member_id.is_empty() {
+                continue;
+            }
+            let state = deliveries
+                .and_then(|map| map.get(&trace.member_id))
+                .and_then(Value::as_str)
+                .unwrap_or("none");
+            note(&mut trace.status, elapsed, state.into());
+        }
+        for recipient in 0..3 {
+            if recipient == sender || stored[recipient].is_some() {
+                continue;
+            }
+            let rows = phones[recipient]
+                .call("request", json!({"command":"group_messages","group":group}));
+            let has = rows["messages"].as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|row| row["message_id"].as_str() == Some(id.as_str()))
+            });
+            if has {
+                stored[recipient] = Some(elapsed);
+            }
+        }
+        if at.iter().all(Option::is_some) {
+            print_group_send(
+                &mut phones,
+                sender,
+                step,
+                elapsed,
+                sent_at,
+                &traces,
+                &stored,
+            );
+            break;
+        }
+        limit.check_time(step);
+        // Counting clones the books, so at most once a second, and only when
+        // the run has a cap.
+        if limit.counts()
+            && last_count.is_none_or(|last: Instant| last.elapsed() >= Duration::from_secs(1))
+        {
+            limit.check_publications(step, publication_count(&mut phones));
+            last_count = Some(Instant::now());
+        }
+        if elapsed >= Duration::from_secs(allowed) {
+            print_group_send(
+                &mut phones,
+                sender,
+                step,
+                elapsed,
+                sent_at,
+                &traces,
+                &stored,
+            );
+            panic!("timed out after {allowed}s waiting for {step}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    (id, at.into_iter().map(Option::unwrap).collect())
+}
+
+fn outbox_record(p: &mut Phone, group: &Value, id: &str) -> Option<Value> {
+    let out = p.call(
+        "request",
+        json!({"command":"group_message_outbox","group":group}),
+    );
+    out["records"]
+        .as_array()?
+        .iter()
+        .find(|r| r["message_id"].as_str() == Some(id))
+        .cloned()
+}
+
+fn stored_once(p: &mut Phone, group: &Value, id: &str) {
+    let rows = p.call("request", json!({"command":"group_messages","group":group}));
+    let count = rows["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["message_id"].as_str() == Some(id))
+        .count();
+    assert_eq!(count, 1, "a recipient did not store the copy exactly once");
+}
+
+struct RelayCheck {
+    relays: Vec<String>,
+    pairing: Duration,
+    copy_times: Vec<Duration>,
+    wraps: Vec<usize>,
+    copies: usize,
+    publications: usize,
+    refused: usize,
+    cap: usize,
+    accepted_copies: usize,
+    deadline_copies: usize,
+    accepted_receipts: usize,
+    deadline_receipts: usize,
+    summaries: Vec<u64>,
+    cancelled: usize,
+}
+
+/// The live relay check body, shared by the mock and the live test. It pairs three already
+/// online bridges (all with internet groups on and the A7 start hold set), makes a 3-person
+/// group locally, sends a short and a near-maximum text, and checks the delivery result.
+fn group_relay_check(
+    a: Phone,
+    b: Phone,
+    mut c: Phone,
+    secs: u64,
+    lab: Option<&Lab>,
+    default_only: bool,
+    limit: &RunLimit,
+) -> RelayCheck {
+    let pairing = Instant::now();
+    // Start all three exchanges first; their active confirmations then overlap.
+    // The idle phone's publications are passed as the base, so the cap counts
+    // the whole run while a pairing borrows only two phones.
+    let base = publication_count(&mut [&mut c]);
+    let (a, mut b) = pair_begin_limited(a, b, secs, limit, base);
+    let base = publication_count(&mut [&mut b]);
+    let (mut a, c) = pair_begin_limited(a, c, secs, limit, base);
+    let base = publication_count(&mut [&mut a]);
+    let (mut b, mut c) = pair_begin_limited(b, c, secs, limit, base);
+    wait_step_limited(limit, "all three contacts become active", secs, || {
+        let done = is_active(&mut a, &b)
+            && is_active(&mut b, &a)
+            && is_active(&mut a, &c)
+            && is_active(&mut c, &a)
+            && is_active(&mut b, &c)
+            && is_active(&mut c, &b);
+        let count = if limit.counts() {
+            publication_count(&mut [&mut a, &mut b, &mut c])
+        } else {
+            0
+        };
+        (done, count)
+    });
+    let pairing = pairing.elapsed();
+    print_phones(&mut [&mut a, &mut b, &mut c], "after pairing");
+
+    let mut relays: Vec<String> = a.status()["relays"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["in_use"] == true)
+        .filter_map(|r| r["host"].as_str().map(str::to_owned))
+        .collect();
+    relays.sort();
+    relays.dedup();
+    assert!(!relays.is_empty(), "no relay is in use");
+    assert!(
+        !relays.iter().any(|h| h.contains("damus")),
+        "the excluded relay is in use"
+    );
+    if default_only {
+        assert_eq!(
+            a.status()["custom_only"],
+            false,
+            "the live run uses the default relays"
+        );
+    }
+
+    // A 3-person group made locally: the membership log is handed over by export and ingest,
+    // so no membership packet needs a relay. Internet is off meanwhile, so the control rows the
+    // local membership writes queue can be cancelled before any of them reaches a relay.
+    for p in [&mut a, &mut b, &mut c] {
+        p.enable(false);
+    }
+    wait_step_limited(
+        limit,
+        "internet is off while the group is made",
+        secs,
+        || {
+            let done = [&mut a, &mut b, &mut c]
+                .into_iter()
+                .all(|p| p.status()["state"] == "off");
+            let count = if limit.counts() {
+                publication_count(&mut [&mut a, &mut b, &mut c])
+            } else {
+                0
+            };
+            (done, count)
+        },
+    );
+    let group = a.call(
+        "request",
+        json!({"command":"group_create","name":"Relay check","channel":"test.groups"}),
+    )["group"]
+        .clone();
+    for p in [&mut b, &mut c] {
+        a.call(
+            "request",
+            json!({"command":"group_add","group":group,"contact":p.own["id"],"label":""}),
+        );
+    }
+    let events =
+        a.call("request", json!({"command":"group_export","group":group}))["events"].clone();
+    for p in [&mut b, &mut c] {
+        for event in events.as_array().unwrap() {
+            p.call(
+                "request",
+                json!({"command":"group_ingest","group":group,"contact":a.own["id"],
+                    "events":[event.clone()]}),
+            );
+        }
+    }
+    let cancelled: usize = [&a, &b, &c].into_iter().map(Phone::cancel_group_logs).sum();
+    assert!(
+        cancelled > 0,
+        "no membership row was waiting to be cancelled"
+    );
+    for p in [&mut a, &mut b, &mut c] {
+        p.enable(true);
+    }
+    wait_step_limited(limit, "internet is on again", secs, || {
+        let done = [&mut a, &mut b, &mut c]
+            .into_iter()
+            .all(|p| p.status()["state"] == "on");
+        let count = if limit.counts() {
+            publication_count(&mut [&mut a, &mut b, &mut c])
+        } else {
+            0
+        };
+        (done, count)
+    });
+    print_phones(&mut [&mut a, &mut b, &mut c], "before the send");
+    for p in [&mut b, &mut c] {
+        p.call("request", json!({"command":"group_messages","group":group}));
+    }
+
+    let baseline: Vec<usize> = lab
+        .map(|l| {
+            l.relays
+                .iter()
+                .map(|r| r.events.lock().unwrap().len())
+                .collect()
+        })
+        .unwrap_or_default();
+    // The book transitions before the group send: only later rows are counted.
+    let transition_baseline: Vec<usize> = transitions_of(&mut [&mut a, &mut b, &mut c])
+        .iter()
+        .map(Vec::len)
+        .collect();
+
+    let (short, short_times) = send_group_message(
+        &mut a,
+        &mut b,
+        &mut c,
+        0,
+        &group,
+        "short group text",
+        2,
+        secs,
+        "A's short copy",
+        limit,
+    );
+    let (long, long_times) = send_group_message(
+        &mut a,
+        &mut b,
+        &mut c,
+        1,
+        &group,
+        &"b".repeat(511),
+        2,
+        secs,
+        "B's near-maximum copy",
+        limit,
+    );
+
+    // A's copy is stored once by B and C; B's by A and C.
+    stored_once(&mut b, &group, &short);
+    stored_once(&mut c, &group, &short);
+    stored_once(&mut a, &group, &long);
+    stored_once(&mut c, &group, &long);
+
+    // Each sender's outbox shows delivered for both members. A delivered copy
+    // is answered with one receipt, so the receipt total equals the copy total
+    // and is not counted separately.
+    let member_index: BTreeMap<String, usize> = [&a, &b, &c]
+        .into_iter()
+        .enumerate()
+        .map(|(i, p)| (p.own["id"].as_str().unwrap_or_default().to_string(), i))
+        .collect();
+    let mut copies = 0;
+    let mut expected_copy_pairs = BTreeSet::new();
+    let mut expected_receipt_phones = BTreeSet::new();
+    for (sender, p, id) in [(0, &mut a, &short), (1, &mut b, &long)] {
+        let rec = outbox_record(p, &group, id).expect("the sent record is in the outbox");
+        let deliveries = rec["deliveries"].as_array().unwrap();
+        assert_eq!(deliveries.len(), 2, "a sender has one copy per member");
+        assert!(
+            deliveries.iter().all(|d| d["state"] == "delivered"),
+            "a sender's outbox is not delivered for both members"
+        );
+        for delivery in deliveries {
+            let member = member_index
+                .get(delivery["member"].as_str().unwrap_or_default())
+                .copied()
+                .expect("a copy is addressed to one of the three phones");
+            expected_copy_pairs.insert((sender, PHONE_NAMES[member].to_string()));
+            expected_receipt_phones.insert(member);
+        }
+        copies += deliveries.len();
+    }
+    assert_eq!(copies, 4);
+    // Wait up to 10 s for the books to prove the traffic: every copy pair and
+    // receipt phone has a row, and the receipt rows reach their total. A copy
+    // row counts when accepted or when its answer came after the 15 s attempt
+    // limit ("deadline"), because every copy above is delivered. Receipt rows
+    // cannot name their pair, so receipts are checked per phone.
+    let evidence = Instant::now();
+    let (rows_by_phone, traffic) = loop {
+        let rows_by_phone = transitions_since(&mut [&mut a, &mut b, &mut c], &transition_baseline);
+        let traffic = group_traffic(&rows_by_phone, true);
+        let gaps = group_gaps(
+            &traffic,
+            &expected_copy_pairs,
+            &expected_receipt_phones,
+            copies,
+        );
+        if gaps.is_empty() {
+            break (rows_by_phone, traffic);
+        }
+        limit.check_time("the group relay transitions");
+        assert!(
+            evidence.elapsed() < Duration::from_secs(10),
+            "after 10s, group relay traffic is missing: {gaps:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    // The publication count is read after that wait, from its final rows.
+    let rows: Vec<Value> = rows_by_phone.into_iter().flatten().collect();
+    let (publications, refused) = attempt_counts(&rows);
+    let cap = group_publication_cap(copies, relays.len());
+    assert!(
+        check_publication_cap(publications, cap).is_ok(),
+        "the group send made {publications} publications, over the cap of {cap} (refused handshakes {refused})"
+    );
+
+    // No group summary may be left: the A7 hold suppresses every start.
+    let mut summaries = vec![];
+    for p in [&mut a, &mut b, &mut c] {
+        let status = p.call("request", json!({"command":"status"}));
+        summaries.push(
+            status["group_network"]["summaries_sent"]
+                .as_u64()
+                .unwrap_or(0),
+        );
+    }
+    assert!(
+        summaries.iter().all(|&n| n == 0),
+        "a group summary was sent: {summaries:?}"
+    );
+
+    // Wrap sizes and relay event count, where a lab relay can be read.
+    let wraps: Vec<usize> = lab
+        .map(|l| {
+            l.relays
+                .iter()
+                .enumerate()
+                .flat_map(|(i, r)| {
+                    let events = r.events.lock().unwrap();
+                    events
+                        .iter()
+                        .skip(baseline[i])
+                        .map(|e| serde_json::to_string(e).unwrap().len())
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if lab.is_some() {
+        // Informational only: these events also include personal traffic (hello and
+        // session acknowledgements), which is why the packet budget is counted above.
+        eprintln!("relay events after the sends: {}", wraps.len());
+    }
+    let mut copy_times = short_times;
+    copy_times.extend(long_times);
+    RelayCheck {
+        relays,
+        pairing,
+        copy_times,
+        wraps,
+        copies,
+        publications,
+        refused,
+        cap,
+        accepted_copies: traffic.accepted_copies,
+        deadline_copies: traffic.deadline_copies,
+        accepted_receipts: traffic.accepted_receipts,
+        deadline_receipts: traffic.deadline_receipts,
+        summaries,
+        cancelled,
+    }
+}
+
+fn report(check: &RelayCheck) {
+    eprintln!("relay hosts used: {}", check.relays.join(", "));
+    eprintln!("pairing: {:?}", check.pairing);
+    for (i, at) in check.copy_times.iter().enumerate() {
+        eprintln!("copy {} delivered: {:?}", i + 1, at);
+    }
+    if check.wraps.is_empty() {
+        eprintln!("wrap sizes: not available");
+    } else {
+        eprintln!("wrap sizes: {:?}", check.wraps);
+    }
+    eprintln!(
+        "group packets: {} copies, each delivered with a receipt",
+        check.copies
+    );
+    eprintln!(
+        "group publications: {} (cap {}), refused handshakes {}",
+        check.publications, check.cap, check.refused
+    );
+    eprintln!(
+        "group traffic rows: copies accepted {} deadline {}; receipts accepted {} deadline {} (a deadline row counts only because every copy is delivered)",
+        check.accepted_copies,
+        check.deadline_copies,
+        check.accepted_receipts,
+        check.deadline_receipts
+    );
+    eprintln!(
+        "group summaries sent: {:?}; membership rows cancelled: {}",
+        check.summaries, check.cancelled
+    );
+}
+
+/// The live check on the mock relays: the same body as the live test, so its logic runs in
+/// every test run.
+#[test]
+fn group_copies_and_receipts_through_mock_relays() {
+    let lab = Lab::new();
+    let (a, b, c) = (
+        online_groups(&lab),
+        online_groups(&lab),
+        online_groups(&lab),
+    );
+    let started = Instant::now();
+    // 120 s per step, not 50: about 35 s is the whole test alone and a single
+    // copy takes 1 to 9 s, but under the suite's load a step can pass 60 s
+    // only after counted 30 s retries.
+    let check = group_relay_check(a, b, c, 120, Some(&lab), false, &RunLimit::none());
+    report(&check);
+    eprintln!("mock group relay check took: {:?}", started.elapsed());
+}
+
+/// Three bridges through the default public relays: throwaway identities, a 3-person group made
+/// locally, a short and a near-maximum text. Opt-in only:
+/// `PW_LIVE_RELAYS=1 cargo test -p pathweft-android --lib live_group_through_default_relays -- --ignored`
+#[test]
+#[ignore]
+fn live_group_through_default_relays() {
+    assert!(internet::live_relays(), "set PW_LIVE_RELAYS=1");
+    assert!(
+        !internet_settings::DEFAULT_RELAYS
+            .iter()
+            .any(|url| url.contains("relay.damus.io")),
+        "the excluded relay must not be a default relay"
+    );
+    let limit = RunLimit::live();
+    let mut phones = [Phone::new(), Phone::new(), Phone::new()];
+    for p in &mut phones {
+        p.internet_groups();
+        p.start();
+        p.network("1", false);
+        // A7: before internet is enabled.
+        p.hold_internet_starts(true);
+        p.enable(true);
+    }
+    wait_step_limited(&limit, "all three internet services are on", 300, || {
+        let done = phones.iter_mut().all(|p| p.status()["state"] == "on");
+        let count = if limit.counts() {
+            let mut refs: Vec<&mut Phone> = phones.iter_mut().collect();
+            publication_count(&mut refs)
+        } else {
+            0
+        };
+        (done, count)
+    });
+    let [a, b, c] = phones;
+    let check = group_relay_check(a, b, c, 300, None, true, &limit);
+    report(&check);
+}
+
+// ---- Publication failure detail and one-relay probe ----
+
+#[derive(Default)]
+struct ProbeVerifier {
+    seen: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ids: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+impl EventVerifier for ProbeVerifier {
+    async fn verify(&self, event: Value, _now: u64) -> anyhow::Result<Option<VerifiedWork>> {
+        // A relay may send the same stored event on the live and the history
+        // subscription; count each event once.
+        let id = event["id"].as_str().unwrap_or_default().to_string();
+        if self.ids.lock().unwrap().insert(id) {
+            self.seen.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(None)
+    }
+}
+
+struct ProbeDispatcher;
+
+impl IngressDispatcher for ProbeDispatcher {
+    async fn completed(&self, _pending: &Pending) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    async fn dispatch(&self, _pending: &Pending) -> anyhow::Result<Delivery> {
+        Ok(Delivery::Delivered)
+    }
+}
+
+fn fixed_error(error: &anyhow::Error) -> String {
+    error
+        .to_string()
+        .chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .take(48)
+        .collect()
+}
+
+fn probe_event(secret: &[u8; 32], recipient: &[u8; 32], at: u64) -> Value {
+    let gift = pathweft_core::internet::nip59::wrap(
+        secret,
+        recipient,
+        &pathweft_core::internet::records::Body::Data(vec![0x5a; 96]),
+        at,
+    )
+    .unwrap();
+    serde_json::from_str(gift.event_json().unwrap()).unwrap()
+}
+
+/// The recorded publication detail: an HTTP handshake status, an OK=false prefix, no prefix, and
+/// a relay close code.
+#[test]
+fn publication_failure_details_are_recorded() {
+    let lab = Lab::new();
+    let dir = std::env::temp_dir().join(format!("pw-detail-{}", Uuid::new_v4()));
+    let _guard = ProbeDir(dir.clone());
+    let secret = loop {
+        let secret = pathweft_core::random_secret();
+        if pathweft_core::internet::keys::public_key(&secret).is_ok() {
+            break secret;
+        }
+    };
+    let wrap_secret = *secret;
+    let signer = CoreAuthSigner::new(secret).unwrap();
+    let recipient_secret = loop {
+        let secret = pathweft_core::random_secret();
+        if pathweft_core::internet::keys::public_key(&secret).is_ok() {
+            break secret;
+        }
+    };
+    let recipient = pathweft_core::internet::keys::public_key(&recipient_secret).unwrap();
+    let store = Store::new(&dir, [1; 32]);
+    let journal = WorkJournal::new(store);
+    let verifier = ProbeVerifier::default();
+    let dispatcher = ProbeDispatcher;
+    let relay = ApprovedRelay::lab(lab.relays[0].port);
+    let pool = RelayPool::new(ConnectorMode::Direct, 1, "lab".into());
+    let run = |mode: usize| {
+        lab.relays[0].refusals.store(mode, Ordering::Relaxed);
+        let event = probe_event(&wrap_secret, &recipient, now());
+        lab._rt.block_on(async {
+            let connection = match DirectConnector
+                .connect(&relay, signer.pubkey(), pool.token())
+                .await
+            {
+                Ok(connection) => connection,
+                Err(error) => return (Err(error.to_string()), String::new()),
+            };
+            let mut session = Session::new(connection);
+            let input = Ingress {
+                verifier: &verifier,
+                journal: &journal,
+                dispatcher: &dispatcher,
+                clock: now,
+            };
+            let reply = session.publish(event, &signer, &input).await;
+            (
+                reply.map_err(|error| error.to_string()),
+                session.failure_detail(),
+            )
+        })
+    };
+
+    {
+        let mut handshake = lab.relays[0].handshake.lock().unwrap();
+        handshake.remaining = 1;
+        handshake.status = 403;
+        handshake.retry_after = None;
+    }
+    let (reply, _) = run(0);
+    assert!(
+        reply.unwrap_err().contains("handshake http 403"),
+        "handshake status is not recorded"
+    );
+
+    let (reply, detail) = run(1);
+    assert_eq!(reply.unwrap(), Reply::Transient);
+    assert_eq!(detail, "error");
+
+    let (reply, detail) = run(5);
+    assert_eq!(reply.unwrap(), Reply::Transient);
+    assert_eq!(detail, "rate-limited");
+
+    let (reply, detail) = run(9);
+    assert_eq!(reply.unwrap(), Reply::Transient);
+    assert_eq!(detail, "no-prefix len=0");
+
+    let (reply, detail) = run(10);
+    assert!(reply.is_err(), "a relay close ends the publish");
+    assert!(
+        detail.contains("close=1008"),
+        "close code not recorded: {detail}"
+    );
+}
+
+/// Removes a probe's scratch folder when it goes out of scope, panic included.
+struct ProbeDir(PathBuf);
+
+impl Drop for ProbeDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// What one run of the shared probe body measured.
+struct ProbeOutcome {
+    publishes: Vec<anyhow::Result<Reply>>,
+    reads: Vec<usize>,
+    dir: PathBuf,
+}
+
+/// One publish on a fresh connection, with one honest line: round, stage, result, failure
+/// detail, frame kinds, and elapsed time from before the connect. Never says "ok" for an error.
+async fn probe_publish(
+    relay: &ApprovedRelay,
+    pool: &RelayPool,
+    signer: &CoreAuthSigner,
+    secret: &[u8; 32],
+    recipient: &[u8; 32],
+    dir: &std::path::Path,
+    round: usize,
+) -> anyhow::Result<Reply> {
+    let event = probe_event(secret, recipient, now());
+    let store = Store::new(&dir.join(format!("write{round}")), [1; 32]);
+    let journal = WorkJournal::new(store);
+    let verifier = ProbeVerifier::default();
+    let dispatcher = ProbeDispatcher;
+    let input = Ingress {
+        verifier: &verifier,
+        journal: &journal,
+        dispatcher: &dispatcher,
+        clock: now,
+    };
+    let start = Instant::now();
+    let connection = match DirectConnector
+        .connect(relay, signer.pubkey(), pool.token())
+        .await
+    {
+        Ok(connection) => connection,
+        Err(error) => {
+            println!(
+                "publish {round}: stage connect result {} detail - frames - time_ms {}",
+                fixed_error(&error),
+                start.elapsed().as_millis()
+            );
+            return Err(error);
+        }
+    };
+    let mut session = Session::new(connection);
+    let reply = session.publish(event, signer, &input).await;
+    let detail = session.failure_detail();
+    let frames = session.frame_log();
+    let result = match &reply {
+        Ok(Reply::Accepted) => "Accepted".to_string(),
+        Ok(Reply::Transient) => "Transient".to_string(),
+        Ok(Reply::Permanent) => "Permanent".to_string(),
+        Ok(other) => format!("{other:?}"),
+        Err(error) => fixed_error(error),
+    };
+    println!(
+        "publish {round}: stage publish result {result} detail {} frames {} time_ms {}",
+        if detail.is_empty() { "-" } else { &detail },
+        if frames.is_empty() { "-" } else { &frames },
+        start.elapsed().as_millis()
+    );
+    reply
+}
+
+/// The probe body shared by the live check and the lab test: 4 publishes, then 3 read
+/// connections that each count stored events by `#p` and stay held while 2 more events are
+/// published. At most 6 events and 4 connections at once. The scratch folder is removed on
+/// every path and its path is returned so a test can assert it is gone.
+fn probe_relay(relay: &ApprovedRelay, wait: Duration) -> ProbeOutcome {
+    let pool = RelayPool::new(ConnectorMode::Direct, 1, "probe".into());
+    let secret = loop {
+        let secret = pathweft_core::random_secret();
+        if pathweft_core::internet::keys::public_key(&secret).is_ok() {
+            break secret;
+        }
+    };
+    let wrap_secret = *secret;
+    let signer = CoreAuthSigner::new(secret).unwrap();
+    let recipient_secret = loop {
+        let secret = pathweft_core::random_secret();
+        if pathweft_core::internet::keys::public_key(&secret).is_ok() {
+            break secret;
+        }
+    };
+    let recipient = pathweft_core::internet::keys::public_key(&recipient_secret).unwrap();
+    let dir = std::env::temp_dir().join(format!("pw-probe-{}", Uuid::new_v4()));
+    let guard = ProbeDir(dir.clone());
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    let (publishes, reads) = runtime.block_on(async {
+        let mut publishes = vec![];
+        for round in 1..=4 {
+            publishes.push(
+                probe_publish(relay, &pool, &signer, &wrap_secret, &recipient, &dir, round).await,
+            );
+            if round < 4 {
+                tokio::time::sleep(wait).await;
+            }
+        }
+        tokio::time::sleep(wait).await;
+
+        // Three read connections: fetch our own events by #p and hold them open.
+        let mut readers = vec![];
+        let mut reads = vec![];
+        for r in 0..3 {
+            let store = Store::new(&dir.join(format!("read{r}")), [2 + r as u8; 32]);
+            let journal = WorkJournal::new(store.clone());
+            let verifier = ProbeVerifier::default();
+            let seen = verifier.seen.clone();
+            let dispatcher = ProbeDispatcher;
+            let input = Ingress {
+                verifier: &verifier,
+                journal: &journal,
+                dispatcher: &dispatcher,
+                clock: now,
+            };
+            let connection = match DirectConnector
+                .connect(relay, signer.pubkey(), pool.token())
+                .await
+            {
+                Ok(connection) => connection,
+                Err(error) => {
+                    println!("read {r}: connect failed: {}", fixed_error(&error));
+                    reads.push(0);
+                    continue;
+                }
+            };
+            let mut session = Session::new(connection);
+            let partition = Partition {
+                relay: relay.approved_url().to_string(),
+                keys: vec![recipient],
+                mode: ConnectorMode::Direct,
+                generation: pool.token().number(),
+                key_mode: "probe".into(),
+            };
+            let mut scan =
+                match Scan::begin(&store, partition, pool.token(), now(), true, true, 8192).await {
+                    Ok(scan) => scan,
+                    Err(error) => {
+                        println!("read {r}: scan failed: {}", fixed_error(&error));
+                        reads.push(0);
+                        continue;
+                    }
+                };
+            let limits = Limits {
+                slots: 2,
+                bytes: 8192,
+                page: 256,
+                suspect_cap: None,
+            };
+            if let Err(error) = session
+                .catch_up(&mut scan, &store, limits, &signer, &input)
+                .await
+            {
+                println!("read {r}: catch-up failed: {}", fixed_error(&error));
+                reads.push(0);
+                continue;
+            }
+            let stored = seen.load(Ordering::Relaxed);
+            println!("read {r}: {stored} of 4 stored");
+            reads.push(stored);
+            readers.push(session);
+        }
+        println!("holding {} read connections", readers.len());
+        for round in 5..=6 {
+            publishes.push(
+                probe_publish(relay, &pool, &signer, &wrap_secret, &recipient, &dir, round).await,
+            );
+            if round < 6 {
+                tokio::time::sleep(wait).await;
+            }
+        }
+        drop(readers);
+        (publishes, reads)
+    });
+    drop(guard);
+    ProbeOutcome {
+        publishes,
+        reads,
+        dir,
+    }
+}
+
+/// One owner-approved relay, synthetic wraps only: 6 publishes in all (4 on separate
+/// connections 5 s apart, then 2 more while read connections are held), and 3 read connections
+/// that each count their own stored events by `#p`. At most 6 events and 4 connections at once.
+/// `PW_LIVE_RELAYS=1 PW_PROBE_RELAY=nos.lol cargo test -p pathweft-android --lib live_probe_one_relay -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn live_probe_one_relay() {
+    assert!(internet::live_relays(), "set PW_LIVE_RELAYS=1");
+    let host = std::env::var("PW_PROBE_RELAY").expect("set PW_PROBE_RELAY=<host>");
+    let host = host.trim();
+    assert!(
+        internet_settings::DEFAULT_RELAYS
+            .iter()
+            .any(|url| host_of(url) == host),
+        "PW_PROBE_RELAY must be one of the default relay hosts"
+    );
+    assert!(!host.contains("damus"), "never relay.damus.io");
+    let url = format!("wss://{host}/");
+    let relay = ApprovedRelay::new(&url, std::slice::from_ref(&url), "probe".into(), None).unwrap();
+    let outcome = probe_relay(&relay, Duration::from_secs(5));
+    println!(
+        "probe finished: {} publishes, {} read connections",
+        outcome.publishes.len(),
+        outcome.reads.len()
+    );
+}
+
+/// The same probe body against a local lab relay with a short wait: every publish is accepted
+/// and each reader gets the 4 events stored before it connected. The lab relay cannot send an
+/// AUTH challenge, so that path is not exercised here.
+#[test]
+fn probe_relay_against_the_lab() {
+    let lab = Lab::new();
+    let port = lab.relays[0].port;
+    let url = format!("ws://127.0.0.1:{port}/");
+    let relay = ApprovedRelay::lab_on(&url, port, "probe".into());
+    let outcome = probe_relay(&relay, Duration::from_millis(50));
+    assert_eq!(outcome.publishes.len(), 6);
+    for (round, reply) in outcome.publishes.iter().enumerate() {
+        assert_eq!(
+            reply.as_ref().expect("a publish failed"),
+            &Reply::Accepted,
+            "publish {}",
+            round + 1
+        );
+    }
+    assert_eq!(
+        outcome.reads,
+        vec![4, 4, 4],
+        "each reader saw 4 stored events"
+    );
+    assert!(!outcome.dir.exists(), "temp folder left behind");
 }

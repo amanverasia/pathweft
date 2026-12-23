@@ -89,6 +89,8 @@ internal object GroupChat {
     data class Page(
         val messages: List<Message>, val older: Int?, val lastArrived: String? = null, val earlier: Int? = null,
         val earlierIds: Set<String>? = null,
+        /** Before this message index, or at the end. Consecutive returns can share an index. */
+        val returnGaps: List<Int> = emptyList(),
     )
 
     fun page(result: JSONObject, start: Int): Page {
@@ -118,7 +120,10 @@ internal object GroupChat {
         val earlierIds = if (earlier == null) null else result.optJSONArray("earlier_ids")?.let { ids ->
             (0 until ids.length()).mapNotNull { ids.optString(it).ifEmpty { null } }.toSet()
         }
-        return Page(messages, older, lastArrived, earlier, earlierIds)
+        val gaps = result.optJSONArray("return_gaps")?.let { positions ->
+            List(positions.length()) { positions.optInt(it, -1) }.filter { it in 0..messages.size }
+        }.orEmpty()
+        return Page(messages, older, lastArrived, earlier, earlierIds, gaps)
     }
 
     /**

@@ -118,6 +118,9 @@ pub struct TransportStore {
     queue: Arc<Queue>,
     pub(super) id: Arc<Identity>,
     pub(super) random: Random,
+    pub(super) internet_groups: bool,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) group_delay: Option<u64>,
 }
 impl TransportStore {
     /// Root must be private and dedicated to internet state (including journal).
@@ -142,7 +145,26 @@ impl TransportStore {
             queue,
             id,
             random,
+            internet_groups: true,
+            #[cfg(any(test, feature = "test-support"))]
+            group_delay: None,
         }
+    }
+    /// D-87: the bit promises copies, membership and invitations together.
+    /// On by default since 0.3.14; a lab node can still opt out.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_internet_groups(mut self, enabled: bool) -> Self {
+        self.internet_groups = enabled;
+        self
+    }
+    /// Test only: make the group fan-out spread deterministic (0 = no delay).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_group_delay(mut self, delay: u64) -> Self {
+        self.group_delay = Some(delay);
+        self
+    }
+    pub(super) fn capabilities(&self) -> u16 {
+        if self.internet_groups { 3 } else { 1 }
     }
     pub(crate) fn attach(&self, node: &Arc<crate::node::State>) {
         *self.queue.node.lock().unwrap() = Arc::downgrade(node);

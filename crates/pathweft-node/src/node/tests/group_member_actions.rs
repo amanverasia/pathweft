@@ -133,6 +133,140 @@ fn kinds(rows: &[(String, String)]) -> Vec<&str> {
     kinds
 }
 
+/// No group copy of `peer` waits for anybody any more.
+pub(super) async fn drained(peer: &Peer) {
+    timeout(Duration::from_secs(60), async {
+        loop {
+            let listed = request(peer, Request::Outbox).await;
+            if listed["entries"].as_array().unwrap().iter().all(|entry| {
+                entry["kind"] != "group_log"
+                    || !["queued", "in_flight", "unconfirmed"]
+                        .contains(&entry["state"].as_str().unwrap())
+            }) {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{}'s group copies never arrived", peer.name));
+}
+
+/// Wait until `peer`'s exchange worker has nothing queued and no send in progress.
+pub(super) async fn wait_worker_idle(peer: &Peer) {
+    timeout(Duration::from_secs(30), async {
+        while !peer.node().state.group_network.worker_idle_test() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{}'s exchange worker never went idle", peer.name));
+}
+
+/// How many of `peer`'s group copies still wait for anybody.
+async fn live_group_copies(peer: &Peer) -> usize {
+    let listed = request(peer, Request::Outbox).await;
+    listed["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| {
+            entry["kind"] == "group_log"
+                && ["queued", "in_flight", "unconfirmed"]
+                    .contains(&entry["state"].as_str().unwrap())
+        })
+        .count()
+}
+
+/// Hold the summaries of every peer but `hub`, then wait until the exchange among them is
+/// settled: every summary sent was processed, no exchange worker is in the middle of a send,
+/// `hub` has nothing queued, and its group copies are delivered. Only then stop `stopping`,
+/// and wait for `hub`'s worker to be idle, so a summary `hub` still had to answer cannot queue
+/// a group copy for a peer that is gone. `others` are the peers still running afterwards;
+/// together with `hub` and `stopping` they must be the whole exchange, because the summary
+/// counters are per node. `quiet` first silences automatic catch-up and shortens the exchange
+/// interval, for a test that is about neither catch-up nor pacing.
+///
+/// Group copies still waiting in the other peers' own outboxes are not waited for: only the
+/// hub's copies must be gone. A send that failed after its frame went out, or a frame lost on
+/// the way, leaves the two totals apart, so it can only cause a false timeout, never a false
+/// pass.
+pub(super) async fn stop_after_settling(
+    hub: &Peer,
+    others: &[&Peer],
+    stopping: &mut [&mut Peer],
+    quiet: bool,
+) {
+    for peer in others
+        .iter()
+        .copied()
+        .chain(stopping.iter().map(|peer| &**peer))
+    {
+        peer.node().state.group_network.hold_announces_test(true);
+    }
+    if quiet {
+        for peer in std::iter::once(hub)
+            .chain(others.iter().copied())
+            .chain(stopping.iter().map(|peer| &**peer))
+        {
+            peer.node().state.quiet_catchup_for_test();
+            peer.node().state.group_network.set_interval_ms(5);
+        }
+    }
+    // Every condition is checked together, after the outbox snapshot, and the summary counts
+    // must be the same before and after it: while copies drain, B may still announce its own
+    // summary, and a held peer may take in B's and queue an answer it will never send.
+    //
+    // Nothing can start after the last check: the other peers are held, so they send no
+    // summary, and the check needs every sent summary processed with no worker mid-send, so
+    // none is in flight. B is held only for the short moment of the stops, to keep its own
+    // announcements from waking a peer's catch-up into asking again. That clears no summary B
+    // still has to answer: at the last check B was idle and no peer summary was in flight, and
+    // a held peer sends none afterwards.
+    let counts = |stopping: &[&mut Peer]| {
+        let mut nets = vec![&hub.node().state.group_network];
+        nets.extend(others.iter().map(|peer| &peer.node().state.group_network));
+        nets.extend(stopping.iter().map(|peer| &peer.node().state.group_network));
+        let (sent, processed) = groupnet::Network::summary_counts(&nets);
+        (sent, processed, groupnet::Network::summaries_settled(&nets))
+    };
+    let started = Instant::now();
+    let mut last = (0u64, 0u64, false, 0usize);
+    loop {
+        let (sent, processed, settled) = counts(stopping);
+        let idle = hub.node().state.group_network.exchanges_idle();
+        last = (sent, processed, idle, last.3);
+        if settled && idle {
+            let copies = live_group_copies(hub).await;
+            let (sent_after, processed_after, settled_after) = counts(stopping);
+            let idle_after = hub.node().state.group_network.exchanges_idle();
+            last = (sent_after, processed_after, idle_after, copies);
+            if copies == 0
+                && settled_after
+                && idle_after
+                && (sent_after, processed_after) == (sent, processed)
+            {
+                break;
+            }
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the group exchange never settled within 30 s: summaries sent {}, processed {}, hub idle {}, waiting group copies {}",
+            last.0,
+            last.1,
+            last.2,
+            last.3
+        );
+        sleep(Duration::from_millis(10)).await;
+    }
+    hub.node().state.group_network.hold_announces_test(true);
+    for peer in stopping.iter_mut() {
+        peer.stop().await;
+    }
+    hub.node().state.group_network.hold_announces_test(false);
+    wait_worker_idle(hub).await;
+}
+
 /// The rows of `peer`'s invitations for `group` in one direction, as (peer key, phase).
 async fn invitations(peer: &Peer, group: NodeId, outbound: bool) -> Vec<(String, String)> {
     let rows = request(peer, Request::GroupInvitations).await;
@@ -464,8 +598,10 @@ async fn deleting_a_contact_cancels_what_waits_for_them_and_revokes_their_mailbo
     })
     .await
     .expect("B's copies of the group never reached A and C");
-    a.stop().await;
-    c.stop().await;
+    // Nothing A or C already announced may still wait at B when they stop: B would answer it
+    // into an outbox that can never deliver, and the exact rows compared below would grow.
+    // This test is about the outbox, not catch-up or pacing.
+    stop_after_settling(&b, &[], &mut [&mut a, &mut c], true).await;
     let invite = request(
         &relay,
         Request::MailboxInviteNew {

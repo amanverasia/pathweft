@@ -49,7 +49,11 @@ impl Node {
         self.id.public_key()
     }
     fn store(&self) -> TransportStore {
-        TransportStore::with_random(&self.root, self.id.clone(), random)
+        TransportStore::with_random(&self.root, self.id.clone(), random).with_internet_groups(true)
+    }
+    /// The same store with internet groups explicitly off, as a lab node or an older app version has it.
+    fn store_off(&self) -> TransportStore {
+        TransportStore::with_random(&self.root, self.id.clone(), random).with_internet_groups(false)
     }
     async fn deliver(&self, w: &ControlWork) -> Result<Option<ControlWork>> {
         self.deliver_at(w, NOW).await
@@ -167,6 +171,94 @@ async fn restart_every_transition_and_rotate() -> Result<()> {
     Ok(())
 }
 #[tokio::test]
+async fn a_replayed_introduction_saves_nothing() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    // One live store per node: the revision counter belongs to the shared queue.
+    let (_ha, _hb) = (a.store(), b.store());
+    let i = a.store().invite_create(relays(), 3600, NOW).await?;
+    let intro = b
+        .store()
+        .invite_accept(&i.text, a.pin(), relays(), NOW)
+        .await?;
+    a.deliver(&intro).await?;
+    let revision = a.store().revision();
+    // The same introduction again is a duplicate: no request is added and nothing is saved.
+    a.deliver(&intro).await?;
+    assert_eq!(a.store().revision(), revision, "a replayed introduction");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_replayed_approval_saves_nothing() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    let (_ha, _hb) = (a.store(), b.store());
+    let i = a.store().invite_create(relays(), 3600, NOW).await?;
+    let intro = b
+        .store()
+        .invite_accept(&i.text, a.pin(), relays(), NOW)
+        .await?;
+    a.deliver(&intro).await?;
+    a.deliver(&b.store().retries(NOW).await?[0]).await?;
+    let id = a.store().requests(NOW).await?[0].id;
+    let approval = a.store().request_approve(id, NOW).await?;
+    b.deliver(&approval).await?;
+    let revision = b.store().revision();
+    // A replayed approval is still answered, but changes no stored state.
+    assert!(b.deliver(&approval).await?.is_some());
+    assert_eq!(b.store().revision(), revision, "a replayed approval");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unchanged_update_saves_nothing_but_a_real_change_persists() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    let (_ha, _hb) = (a.store(), b.store());
+    let i = a.store().invite_create(relays(), 3600, NOW).await?;
+    let intro = b
+        .store()
+        .invite_accept(&i.text, a.pin(), relays(), NOW)
+        .await?;
+    a.deliver(&intro).await?;
+    a.deliver(&b.store().retries(NOW).await?[0]).await?;
+    let id = a.store().requests(NOW).await?[0].id;
+    let approval = a.store().request_approve(id, NOW).await?;
+    let confirm = b.deliver(&approval).await?.unwrap();
+    a.deliver(&confirm).await?;
+    let update = a.store().renew(b.pin(), relays(), true, NOW).await?;
+    let ack = b.deliver(&update).await?.unwrap();
+    a.deliver(&ack).await?;
+    // A descriptor B already holds, sent again: unchanged.
+    let snap = b.store().snapshot(NOW).await?;
+    let recipient = snap.bindings[0].local.receiving_key;
+    let author = snap.bindings[0].remote.receiving_key;
+    let current = a.store().snapshot(NOW).await?.bindings.remove(0).local;
+    let bytes = current.sign(&a.id, NOW)?;
+    let unchanged = || VerifiedControl {
+        author,
+        recipient,
+        body: Body::Update(bytes.clone()),
+        created_at: NOW,
+    };
+    // The first repeat may answer a lost echo; the next one changes nothing.
+    b.store().receive(unchanged(), false, NOW).await?;
+    let revision = b.store().revision();
+    assert!(b.store().receive(unchanged(), false, NOW).await?.is_none());
+    assert_eq!(b.store().revision(), revision, "an unchanged update saved");
+    // A real update is on disk after the store is reloaded.
+    let before = b.store().snapshot(NOW).await?.bindings[0].remote.generation;
+    let update = a.store().renew(b.pin(), relays(), true, NOW + 1).await?;
+    b.deliver_at(&update, NOW + 1).await?;
+    let after = b.store().snapshot(NOW + 1).await?.bindings[0]
+        .remote
+        .generation;
+    assert!(after > before, "the real update was not persisted");
+    Ok(())
+}
+
+#[tokio::test]
 async fn limits_decline_revoke_and_expiry() -> Result<()> {
     let a = Node::new().await;
     for n in 0..5 {
@@ -237,6 +329,102 @@ async fn invalid_proof_pin_block_revoke_missing_state() -> Result<()> {
     Ok(())
 }
 #[tokio::test]
+async fn group_internet_defaults_on_and_an_explicit_off_still_means_off() -> Result<()> {
+    use crate::internet::{authorized::StoreRoutes, service::RouteSource};
+    let a = Node::new().await;
+    let b = Node::new().await;
+    // The shipped default now advertises bit 1 (D-87 on for 0.3.14).
+    assert_eq!(TransportStore::new(&a.root, a.id.clone()).capabilities(), 3);
+    let off =
+        TransportStore::with_random(&a.root, a.id.clone(), random).with_internet_groups(false);
+    off.pin(b.pin()).await?;
+    b.store().pin(a.pin()).await?;
+    let our = off.descriptor_export(b.pin(), relays(), NOW).await?;
+    assert_eq!(Descriptor::import(&our, NOW)?.capabilities, 1);
+    // An explicitly off store also switches the live verifier off, so group
+    // payloads arriving over the internet are refused there.
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    assert!(!CoreEventVerifier::live(off.clone(), tx).internet_groups);
+    let their = b.store().descriptor_export(a.pin(), relays(), NOW).await?;
+    assert_eq!(Descriptor::import(&their, NOW)?.capabilities, 3);
+    off.descriptor_import(b.pin(), their, true, NOW).await?;
+    let on = StoreRoutes::new(a.store());
+    let delays: std::collections::BTreeSet<_> = (0..256).map(|_| on.group_delay()).collect();
+    assert!(delays.len() > 1 && delays.iter().all(|d| *d <= 15));
+    on.refresh(NOW).await?;
+    assert!(!on.group_support(b.pin().node_id(), NOW));
+    a.store().renew(b.pin(), relays(), false, NOW).await?;
+    on.refresh(NOW).await?;
+    assert!(on.group_support(b.pin().node_id(), NOW));
+    let disabled = StoreRoutes::new(off.clone());
+    disabled.refresh(NOW).await?;
+    assert!(!disabled.group_support(b.pin().node_id(), NOW));
+    off.renew(b.pin(), relays(), false, NOW).await?;
+    assert_eq!(off.snapshot(NOW).await?.bindings[0].local.capabilities, 1);
+    Ok(())
+}
+
+/// A group copy and a membership batch arriving over the internet at a store with internet
+/// groups explicitly off are refused by the verifier, leaving no control and no store change;
+/// the same events at an on store are accepted, so the refusal is the setting, not the wraps.
+#[tokio::test]
+async fn group_payloads_are_refused_at_an_off_store_and_leave_nothing() -> Result<()> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use pathweft_core::{GroupMessageCopy, group::GroupMessage};
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair_off(&a, &b).await?;
+    let snap = a.store_off().snapshot(NOW).await?;
+    let r = snap.peers.last().unwrap();
+    let group = a.id.id();
+    let message = GroupMessage::sign(
+        &a.id,
+        *group.as_bytes(),
+        1,
+        &[],
+        &[[1; 8]],
+        [7; 16],
+        "hello",
+    )?;
+    let copy = GroupMessageCopy::new(uuid::Uuid::new_v4(), group, message.wire())?;
+    let payloads = [
+        Payload::GroupMsg(copy),
+        Payload::GroupEvents {
+            group_id: group,
+            events: vec![URL_SAFE_NO_PAD.encode([1, 2, 3])],
+        },
+    ];
+    for payload in payloads {
+        let packet = a.id.seal(b.pin(), payload)?;
+        let event = wrap(&ControlWork {
+            signer: r.receiving_secret.clone(),
+            recipient: r.sender_transport_key,
+            relays: relays(),
+            body: Body::Data(carrier::encode_carrier(&packet)?),
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let off = CoreEventVerifier::live(b.store_off(), tx.clone());
+        assert!(
+            !off.internet_groups,
+            "the off store switches its verifier off"
+        );
+        let revision = b.store_off().revision();
+        assert!(off.verify(event.clone(), NOW).await?.is_none());
+        assert!(
+            rx.try_recv().is_err(),
+            "no control is queued for a refused payload"
+        );
+        assert_eq!(b.store_off().revision(), revision, "nothing is left behind");
+        let on = CoreEventVerifier::live(b.store(), tx);
+        assert!(
+            on.verify(event, NOW).await?.is_some(),
+            "the same wrap passes when on"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn descriptor_history_consent_and_overlap() -> Result<()> {
     let a = Node::new().await;
     let b = Node::new().await;
@@ -256,10 +444,16 @@ async fn descriptor_history_consent_and_overlap() -> Result<()> {
             .descriptor_import(a.pin(), first.clone(), true, NOW)
             .await?;
     }
+    use crate::internet::{authorized::StoreRoutes, service::RouteSource};
+    let routes = StoreRoutes::new(b.store());
+    routes.refresh(NOW).await?;
+    assert!(routes.group_support(a.pin().node_id(), NOW));
+    let initial = routes.version();
     let mut d = Descriptor::import(&first, NOW)?;
     let base = d.generation;
     assert!(renewal_due(d.expires, d.expires - 7 * 86400));
-    d.capabilities = 3;
+    assert_eq!(d.capabilities, 3);
+    d.capabilities = 1;
     assert!(
         b.store()
             .descriptor_import(a.pin(), d.export(&a.id, NOW)?, true, NOW)
@@ -278,6 +472,12 @@ async fn descriptor_history_consent_and_overlap() -> Result<()> {
     b.store()
         .descriptor_import(a.pin(), second, true, NOW)
         .await?;
+    routes.refresh(NOW).await?;
+    assert_ne!(routes.version(), initial);
+    assert!(!routes.group_support(a.pin().node_id(), NOW));
+    let ours = StoreRoutes::new(a.store());
+    ours.refresh(NOW).await?;
+    assert!(ours.group_support(b.pin().node_id(), NOW));
     assert!(
         b.store()
             .descriptor_import(a.pin(), first, true, NOW)
@@ -287,6 +487,8 @@ async fn descriptor_history_consent_and_overlap() -> Result<()> {
     a.store().renew(b.pin(), relays(), true, NOW).await?;
     assert_eq!(a.store().snapshot(NOW + HORIZON).await?.peers.len(), 1);
     a.store().revoke_contact(b.pin(), false).await?;
+    ours.refresh(NOW).await?;
+    assert!(!ours.group_support(b.pin().node_id(), NOW));
     let fresh = a.store().descriptor_export(b.pin(), relays(), NOW).await?;
     assert_eq!(Descriptor::import(&fresh, NOW)?.generation, base + 2);
     Ok(())
@@ -423,23 +625,40 @@ async fn a_confirmation_after_the_invite_expired_still_completes_the_pairing() -
 }
 
 async fn pair(a: &Node, b: &Node) -> Result<()> {
-    let i = a.store().invite_create(relays(), 3600, NOW).await?;
-    let intro = b
-        .store()
-        .invite_accept(&i.text, a.pin(), relays(), NOW)
-        .await?;
+    let (sa, sb) = (a.store(), b.store());
+    pair_with(a, b, &sa, &sb).await
+}
+/// Pair using the given stores, so a test can pair with internet groups off.
+async fn pair_with(a: &Node, b: &Node, sa: &TransportStore, sb: &TransportStore) -> Result<()> {
+    let i = sa.invite_create(relays(), 3600, NOW).await?;
+    let intro = sb.invite_accept(&i.text, a.pin(), relays(), NOW).await?;
     a.deliver(&intro).await?;
-    let id = a.store().requests(NOW).await?[0].id;
-    let approval = a
-        .store()
-        .request_decide(id, Some(relays()), NOW)
-        .await?
-        .unwrap();
+    let id = sa.requests(NOW).await?[0].id;
+    let approval = sa.request_decide(id, Some(relays()), NOW).await?.unwrap();
     let confirm = b.deliver(&approval).await?.unwrap();
     assert!(a.deliver(&confirm).await?.is_none());
-    assert!(a.store().retries(NOW).await?.is_empty());
-    assert!(b.store().retries(NOW).await?.is_empty());
+    assert!(sa.retries(NOW).await?.is_empty());
+    assert!(sb.retries(NOW).await?.is_empty());
     Ok(())
+}
+/// A pair whose descriptors were issued with internet groups off.
+async fn pair_off(a: &Node, b: &Node) -> Result<()> {
+    let (sa, sb) = (a.store_off(), b.store_off());
+    pair_with(a, b, &sa, &sb).await
+}
+async fn binding_caps(n: &Node) -> (u16, u16) {
+    let snap = n.store().snapshot(NOW).await.unwrap();
+    let b = &snap.bindings[0];
+    (b.local.capabilities, b.remote.capabilities)
+}
+async fn caps_for(n: &Node, peer: PublicKey) -> (u16, u16) {
+    let snap = n.store().snapshot(NOW).await.unwrap();
+    let b = snap
+        .bindings
+        .iter()
+        .find(|b| b.remote.identity == peer)
+        .unwrap();
+    (b.local.capabilities, b.remote.capabilities)
 }
 
 #[tokio::test]
@@ -539,6 +758,1017 @@ async fn relay_change_waits_for_owner_consent() -> Result<()> {
     );
     let routes = b.store().snapshot(NOW).await?;
     assert_eq!(routes.bindings[0].remote.relays, other);
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_default_relay_change_is_accepted_without_asking() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair(&a, &b).await?;
+    let url = |name: &str| format!("wss://{name}.org/");
+    let longer = vec![url("a"), url("b"), url("c")];
+    let update = a.store().renew(b.pin(), longer.clone(), false, NOW).await?;
+    assert!(b.deliver(&update).await?.is_none());
+    assert_eq!(b.store().relay_updates(NOW).await?.len(), 1);
+    // Not allowed yet: nothing qualifies, nothing is written, still held.
+    let revision = b.store().revision();
+    assert!(
+        b.store()
+            .accept_default_relay_changes(vec![], usize::MAX, NOW)
+            .await?
+            .0
+            .is_empty()
+    );
+    assert_eq!(b.store().revision(), revision, "no qualifying change wrote");
+    assert_eq!(b.store().relay_updates(NOW).await?.len(), 1);
+    assert_eq!(
+        a.store().retries(NOW).await?.len(),
+        1,
+        "sender still retries"
+    );
+    // The next pass with the defaults allowed accepts without a decision.
+    let (got, _) = b
+        .store()
+        .accept_default_relay_changes(vec![url("b"), url("c")], usize::MAX, NOW)
+        .await?;
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].0, a.pin());
+    assert!(b.store().relay_updates(NOW).await?.is_empty());
+    let routes = b.store().snapshot(NOW).await?;
+    assert_eq!(routes.bindings[0].remote.relays, longer);
+    // The confirmation reaches the sender, which stops retrying.
+    assert!(a.deliver(&got[0].1).await?.is_none());
+    assert!(a.store().retries(NOW).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_change_with_a_custom_relay_still_asks() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair(&a, &b).await?;
+    let url = |name: &str| format!("wss://{name}.org/");
+    // One allowed default and one relay nobody allowed.
+    let update = a
+        .store()
+        .renew(b.pin(), vec![url("a"), url("b"), url("custom")], false, NOW)
+        .await?;
+    assert!(b.deliver(&update).await?.is_none());
+    let revision = b.store().revision();
+    assert!(
+        b.store()
+            .accept_default_relay_changes(vec![url("b"), url("c")], usize::MAX, NOW)
+            .await?
+            .0
+            .is_empty()
+    );
+    assert_eq!(b.store().revision(), revision);
+    assert_eq!(b.store().relay_updates(NOW).await?.len(), 1, "still asked");
+    let routes = b.store().snapshot(NOW).await?;
+    assert_eq!(routes.bindings[0].remote.relays, relays());
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_drop_only_relay_change_is_accepted_without_asking() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair(&a, &b).await?;
+    let url = |name: &str| format!("wss://{name}.org/");
+    let two = vec![url("a"), url("b")];
+    let update = a.store().renew(b.pin(), two, false, NOW).await?;
+    assert!(b.deliver(&update).await?.is_none());
+    let ack = b
+        .store()
+        .relay_update_decide(a.pin(), true, NOW)
+        .await?
+        .unwrap();
+    assert!(a.deliver(&ack).await?.is_none());
+    // Dropping a relay names nothing new: accepted whenever the silent
+    // pass is enabled, but an empty allowed list disables the pass.
+    let update = a.store().renew(b.pin(), relays(), false, NOW).await?;
+    assert!(b.deliver(&update).await?.is_none());
+    assert!(
+        b.store()
+            .accept_default_relay_changes(vec![], usize::MAX, NOW)
+            .await?
+            .0
+            .is_empty()
+    );
+    assert_eq!(b.store().relay_updates(NOW).await?.len(), 1);
+    let (got, _) = b
+        .store()
+        .accept_default_relay_changes(vec![url("b")], usize::MAX, NOW)
+        .await?;
+    assert_eq!(got.len(), 1);
+    assert!(b.store().relay_updates(NOW).await?.is_empty());
+    assert_eq!(
+        b.store().snapshot(NOW).await?.bindings[0].remote.relays,
+        relays()
+    );
+    assert!(a.deliver(&got[0].1).await?.is_none());
+    assert!(a.store().retries(NOW).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn declined_relay_change_is_not_silently_accepted_on_resend() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair(&a, &b).await?;
+    let url = |name: &str| format!("wss://{name}.org/");
+    let update = a
+        .store()
+        .renew(b.pin(), vec![url("a"), url("b")], false, NOW)
+        .await?;
+    assert!(b.deliver(&update).await?.is_none());
+    assert!(
+        b.store()
+            .relay_update_decide(a.pin(), false, NOW)
+            .await?
+            .is_none()
+    );
+    let allowed = vec![url("b")];
+    // The sender retries the refused update: dropped, never held again.
+    let retry = a.store().retries(NOW).await?;
+    assert!(b.deliver(&retry[0]).await?.is_none());
+    assert!(
+        b.store()
+            .accept_default_relay_changes(allowed.clone(), usize::MAX, NOW)
+            .await?
+            .0
+            .is_empty()
+    );
+    // Near expiry the same update is held for a fresh decision (as today),
+    // but the silent pass must still refuse it: the owner declined it.
+    let later = NOW + 24 * 86400;
+    let retry = a.store().retries(later).await?;
+    assert!(b.deliver_at(&retry[0], later).await?.is_none());
+    assert_eq!(b.store().relay_updates(later).await?.len(), 1);
+    assert!(
+        b.store()
+            .accept_default_relay_changes(allowed, usize::MAX, later)
+            .await?
+            .0
+            .is_empty()
+    );
+    assert_eq!(
+        b.store().relay_updates(later).await?.len(),
+        1,
+        "still asked"
+    );
+    assert_eq!(
+        b.store().snapshot(later).await?.bindings[0].remote.relays,
+        relays()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn declined_relays_stay_refused_when_resigned_with_a_new_sequence() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair(&a, &b).await?;
+    let url = |name: &str| format!("wss://{name}.org/");
+    let refused = vec![url("a"), url("b")];
+    let update = a
+        .store()
+        .renew(b.pin(), refused.clone(), false, NOW)
+        .await?;
+    assert!(b.deliver(&update).await?.is_none());
+    assert!(
+        b.store()
+            .relay_update_decide(a.pin(), false, NOW)
+            .await?
+            .is_none()
+    );
+    // A renewal re-signs the refused relays with the next sequence. It is
+    // held for the owner again (the pair no longer matches), but the silent
+    // pass must still refuse it by relay list.
+    let update = a.store().renew(b.pin(), refused, false, NOW).await?;
+    assert!(b.deliver(&update).await?.is_none());
+    assert_eq!(b.store().relay_updates(NOW).await?.len(), 1, "asks again");
+    assert!(
+        b.store()
+            .accept_default_relay_changes(vec![url("b")], usize::MAX, NOW)
+            .await?
+            .0
+            .is_empty()
+    );
+    assert_eq!(b.store().relay_updates(NOW).await?.len(), 1);
+    assert_eq!(
+        b.store().snapshot(NOW).await?.bindings[0].remote.relays,
+        relays()
+    );
+    // A different default set may go through silently, but a silent
+    // acceptance never forgets the refusal: the once-refused set still
+    // asks afterwards.
+    let other = vec![url("a"), url("c")];
+    let update = a.store().renew(b.pin(), other.clone(), false, NOW).await?;
+    assert!(b.deliver(&update).await?.is_none());
+    let (got, _) = b
+        .store()
+        .accept_default_relay_changes(vec![url("b"), url("c")], usize::MAX, NOW)
+        .await?;
+    assert_eq!(got.len(), 1);
+    assert!(a.deliver(&got[0].1).await?.is_none());
+    let update = a
+        .store()
+        .renew(b.pin(), vec![url("a"), url("b")], false, NOW)
+        .await?;
+    assert!(b.deliver(&update).await?.is_none());
+    assert!(
+        b.store()
+            .accept_default_relay_changes(vec![url("b")], usize::MAX, NOW)
+            .await?
+            .0
+            .is_empty(),
+        "refused relays stay refused after a different silent acceptance"
+    );
+    assert_eq!(b.store().relay_updates(NOW).await?.len(), 1, "still asks");
+    assert_eq!(
+        b.store().snapshot(NOW).await?.bindings[0].remote.relays,
+        other
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_declined_refusal_asks_permanently() -> Result<()> {
+    // A refusal stored by 0.3.13 has the pair but no relay list: some
+    // refused relays are unknown, so this contact asks for every change
+    // permanently. Refusing again only updates the pair, and approving
+    // by hand leaves the refusal untouched.
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair(&a, &b).await?;
+    let url = |name: &str| format!("wss://{name}.org/");
+    let update = a
+        .store()
+        .renew(b.pin(), vec![url("a"), url("b")], false, NOW)
+        .await?;
+    assert!(b.deliver(&update).await?.is_none());
+    assert!(
+        b.store()
+            .relay_update_decide(a.pin(), false, NOW)
+            .await?
+            .is_none()
+    );
+    let pin = a.pin();
+    b.store()
+        .transaction(NOW, true, move |_, st| {
+            st.contacts.get_mut(&pin).unwrap().declined_relays.clear();
+            Ok(())
+        })
+        .await?;
+    // Re-signed refused relays and a different set both ask.
+    let update = a
+        .store()
+        .renew(b.pin(), vec![url("a"), url("b")], false, NOW)
+        .await?;
+    assert!(b.deliver(&update).await?.is_none());
+    assert!(
+        b.store()
+            .accept_default_relay_changes(vec![url("b")], usize::MAX, NOW)
+            .await?
+            .0
+            .is_empty()
+    );
+    let update = a
+        .store()
+        .renew(b.pin(), vec![url("a"), url("c")], false, NOW)
+        .await?;
+    assert!(b.deliver(&update).await?.is_none());
+    assert!(
+        b.store()
+            .accept_default_relay_changes(vec![url("b"), url("c")], usize::MAX, NOW)
+            .await?
+            .0
+            .is_empty()
+    );
+    // Refusing again only updates the pair; the list stays empty.
+    assert!(
+        b.store()
+            .relay_update_decide(a.pin(), false, NOW)
+            .await?
+            .is_none()
+    );
+    let pin = a.pin();
+    let stored = b
+        .store()
+        .transaction(NOW, false, move |_, st| {
+            let c = &st.contacts[&pin];
+            Ok((c.declined.is_some(), c.declined_relays.clone()))
+        })
+        .await?;
+    assert_eq!(stored, (true, vec![]), "further refusal leaves always-ask");
+    let update = a
+        .store()
+        .renew(b.pin(), vec![url("a"), url("b")], false, NOW)
+        .await?;
+    assert!(b.deliver(&update).await?.is_none());
+    assert!(
+        b.store()
+            .accept_default_relay_changes(vec![url("b")], usize::MAX, NOW)
+            .await?
+            .0
+            .is_empty(),
+        "still asks after a further refusal"
+    );
+    // Approving by hand also leaves the refusal untouched.
+    let ack = b
+        .store()
+        .relay_update_decide(a.pin(), true, NOW)
+        .await?
+        .unwrap();
+    assert!(a.deliver(&ack).await?.is_none());
+    let pin = a.pin();
+    let stored = b
+        .store()
+        .transaction(NOW, false, move |_, st| {
+            let c = &st.contacts[&pin];
+            Ok((c.declined.is_some(), c.declined_relays.clone()))
+        })
+        .await?;
+    assert_eq!(
+        stored,
+        (true, vec![]),
+        "approval leaves always-ask untouched"
+    );
+    let update = a.store().renew(b.pin(), relays(), false, NOW).await?;
+    assert!(b.deliver(&update).await?.is_none());
+    let ack = b
+        .store()
+        .relay_update_decide(a.pin(), true, NOW)
+        .await?
+        .unwrap();
+    assert!(a.deliver(&ack).await?.is_none());
+    let update = a
+        .store()
+        .renew(b.pin(), vec![url("a"), url("c")], false, NOW)
+        .await?;
+    assert!(b.deliver(&update).await?.is_none());
+    assert!(
+        b.store()
+            .accept_default_relay_changes(vec![url("b"), url("c")], usize::MAX, NOW)
+            .await?
+            .0
+            .is_empty(),
+        "still asks after further approvals"
+    );
+    assert_eq!(b.store().relay_updates(NOW).await?.len(), 1);
+    assert_eq!(
+        b.store().snapshot(NOW).await?.bindings[0].remote.relays,
+        relays()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn refused_superset_and_subset_changes_stay_refused() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair(&a, &b).await?;
+    let url = |name: &str| format!("wss://{name}.org/");
+    let update = a
+        .store()
+        .renew(b.pin(), vec![url("a"), url("b")], false, NOW)
+        .await?;
+    assert!(b.deliver(&update).await?.is_none());
+    assert!(
+        b.store()
+            .relay_update_decide(a.pin(), false, NOW)
+            .await?
+            .is_none()
+    );
+    // A superset naming a refused relay (b) is not silently accepted.
+    let update = a
+        .store()
+        .renew(b.pin(), vec![url("a"), url("b"), url("c")], false, NOW)
+        .await?;
+    assert!(b.deliver(&update).await?.is_none());
+    assert!(
+        b.store()
+            .accept_default_relay_changes(vec![url("b"), url("c")], usize::MAX, NOW)
+            .await?
+            .0
+            .is_empty()
+    );
+    assert_eq!(b.store().relay_updates(NOW).await?.len(), 1);
+    assert_eq!(
+        b.store().snapshot(NOW).await?.bindings[0].remote.relays,
+        relays()
+    );
+    // Refusing the superset adds c to the remembered relays; a subset of
+    // the remembered list naming a refused relay still asks.
+    assert!(
+        b.store()
+            .relay_update_decide(a.pin(), false, NOW)
+            .await?
+            .is_none()
+    );
+    let update = a
+        .store()
+        .renew(b.pin(), vec![url("a"), url("b")], false, NOW)
+        .await?;
+    assert!(b.deliver(&update).await?.is_none());
+    assert!(
+        b.store()
+            .accept_default_relay_changes(vec![url("b"), url("c")], usize::MAX, NOW)
+            .await?
+            .0
+            .is_empty()
+    );
+    assert_eq!(b.store().relay_updates(NOW).await?.len(), 1);
+    assert_eq!(
+        b.store().snapshot(NOW).await?.bindings[0].remote.relays,
+        relays()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn refused_removal_renews_as_refused() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair(&a, &b).await?;
+    let url = |name: &str| format!("wss://{name}.org/");
+    let three = vec![url("a"), url("b"), url("c")];
+    let update = a.store().renew(b.pin(), three.clone(), false, NOW).await?;
+    assert!(b.deliver(&update).await?.is_none());
+    let ack = b
+        .store()
+        .relay_update_decide(a.pin(), true, NOW)
+        .await?
+        .unwrap();
+    assert!(a.deliver(&ack).await?.is_none());
+    // The owner refuses a change that only removes a relay, and a renewal
+    // re-signs that removal: every relay of the change was refused, so
+    // the silent pass refuses it even though it names nothing new.
+    let two = vec![url("a"), url("b")];
+    let update = a.store().renew(b.pin(), two.clone(), false, NOW).await?;
+    assert!(b.deliver(&update).await?.is_none());
+    assert!(
+        b.store()
+            .relay_update_decide(a.pin(), false, NOW)
+            .await?
+            .is_none()
+    );
+    let update = a.store().renew(b.pin(), two, false, NOW).await?;
+    assert!(b.deliver(&update).await?.is_none());
+    assert_eq!(b.store().relay_updates(NOW).await?.len(), 1, "asks again");
+    assert!(
+        b.store()
+            .accept_default_relay_changes(vec![url("b"), url("c")], usize::MAX, NOW)
+            .await?
+            .0
+            .is_empty()
+    );
+    assert_eq!(b.store().relay_updates(NOW).await?.len(), 1);
+    assert_eq!(
+        b.store().snapshot(NOW).await?.bindings[0].remote.relays,
+        three
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn manual_approval_removes_only_its_own_relays_from_the_refusal() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair(&a, &b).await?;
+    let url = |name: &str| format!("wss://{name}.org/");
+    let update = a
+        .store()
+        .renew(b.pin(), vec![url("a"), url("b")], false, NOW)
+        .await?;
+    assert!(b.deliver(&update).await?.is_none());
+    assert!(
+        b.store()
+            .relay_update_decide(a.pin(), false, NOW)
+            .await?
+            .is_none()
+    );
+    // Manual approval of {a,c} removes only a and c from the refusal:
+    // b stays refused.
+    let update = a
+        .store()
+        .renew(b.pin(), vec![url("a"), url("c")], false, NOW)
+        .await?;
+    assert!(b.deliver(&update).await?.is_none());
+    let ack = b
+        .store()
+        .relay_update_decide(a.pin(), true, NOW)
+        .await?
+        .unwrap();
+    assert!(a.deliver(&ack).await?.is_none());
+    let update = a
+        .store()
+        .renew(b.pin(), vec![url("a"), url("b")], false, NOW)
+        .await?;
+    assert!(b.deliver(&update).await?.is_none());
+    assert!(
+        b.store()
+            .accept_default_relay_changes(vec![url("b")], usize::MAX, NOW)
+            .await?
+            .0
+            .is_empty(),
+        "b is still refused"
+    );
+    // Manual approval of b itself empties the list and clears the refusal.
+    let ack = b
+        .store()
+        .relay_update_decide(a.pin(), true, NOW)
+        .await?
+        .unwrap();
+    assert!(a.deliver(&ack).await?.is_none());
+    let update = a.store().renew(b.pin(), relays(), false, NOW).await?;
+    assert!(b.deliver(&update).await?.is_none());
+    let (got, _) = b
+        .store()
+        .accept_default_relay_changes(vec![url("b")], usize::MAX, NOW)
+        .await?;
+    assert_eq!(got.len(), 1);
+    assert!(a.deliver(&got[0].1).await?.is_none());
+    let update = a
+        .store()
+        .renew(b.pin(), vec![url("a"), url("b")], false, NOW)
+        .await?;
+    assert!(b.deliver(&update).await?.is_none());
+    let (got, _) = b
+        .store()
+        .accept_default_relay_changes(vec![url("b")], usize::MAX, NOW)
+        .await?;
+    assert_eq!(got.len(), 1, "refusal cleared by approving b itself");
+    assert_eq!(
+        b.store().snapshot(NOW).await?.bindings[0].remote.relays,
+        vec![url("a"), url("b")]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn refusal_list_is_bounded_at_32_and_then_asks_for_everything() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair(&a, &b).await?;
+    let url = |name: &str| format!("wss://{name}.org/");
+    // Refuse {a, x1} .. {a, x31}: the remembered list holds 32 relays.
+    for i in 1..=31 {
+        let update = a
+            .store()
+            .renew(
+                b.pin(),
+                vec![url("a"), format!("wss://x{i}.org/")],
+                false,
+                NOW,
+            )
+            .await?;
+        assert!(b.deliver(&update).await?.is_none());
+        assert!(
+            b.store()
+                .relay_update_decide(a.pin(), false, NOW)
+                .await?
+                .is_none(),
+            "refusal {i} held"
+        );
+    }
+    // One more distinct relay would exceed the bound: the stored list
+    // becomes empty, which means always ask.
+    let update = a
+        .store()
+        .renew(
+            b.pin(),
+            vec![url("a"), "wss://x32.org/".to_string()],
+            false,
+            NOW,
+        )
+        .await?;
+    assert!(b.deliver(&update).await?.is_none());
+    assert!(
+        b.store()
+            .relay_update_decide(a.pin(), false, NOW)
+            .await?
+            .is_none()
+    );
+    let pin = a.pin();
+    let stored = b
+        .store()
+        .transaction(NOW, false, move |_, st| {
+            let c = &st.contacts[&pin];
+            Ok((c.declined.is_some(), c.declined_relays.clone()))
+        })
+        .await?;
+    assert_eq!(
+        stored,
+        (true, vec![]),
+        "bound overflow stores an empty list"
+    );
+    // Always ask, even for a relay never refused before.
+    let update = a
+        .store()
+        .renew(b.pin(), vec![url("a"), url("new")], false, NOW)
+        .await?;
+    assert!(b.deliver(&update).await?.is_none());
+    assert!(
+        b.store()
+            .accept_default_relay_changes(vec![url("new")], usize::MAX, NOW)
+            .await?
+            .0
+            .is_empty()
+    );
+    assert_eq!(b.store().relay_updates(NOW).await?.len(), 1);
+    // Refusing again only updates the pair: the list stays empty, so
+    // the first refused relay (x1) still asks.
+    assert!(
+        b.store()
+            .relay_update_decide(a.pin(), false, NOW)
+            .await?
+            .is_none()
+    );
+    let pin = a.pin();
+    let stored = b
+        .store()
+        .transaction(NOW, false, move |_, st| {
+            let c = &st.contacts[&pin];
+            Ok((c.declined.is_some(), c.declined_relays.clone()))
+        })
+        .await?;
+    assert_eq!(
+        stored,
+        (true, vec![]),
+        "further refusal leaves the list empty"
+    );
+    let update = a
+        .store()
+        .renew(b.pin(), vec![url("a"), url("x1")], false, NOW)
+        .await?;
+    assert!(b.deliver(&update).await?.is_none());
+    assert!(
+        b.store()
+            .accept_default_relay_changes(vec![url("x1")], usize::MAX, NOW)
+            .await?
+            .0
+            .is_empty(),
+        "first refused relay still asks after a further refusal"
+    );
+    assert_eq!(b.store().relay_updates(NOW).await?.len(), 1);
+    // Approving by hand also leaves the empty-list refusal untouched.
+    let ack = b
+        .store()
+        .relay_update_decide(a.pin(), true, NOW)
+        .await?
+        .unwrap();
+    assert!(a.deliver(&ack).await?.is_none());
+    let pin = a.pin();
+    let stored = b
+        .store()
+        .transaction(NOW, false, move |_, st| {
+            let c = &st.contacts[&pin];
+            Ok((c.declined.is_some(), c.declined_relays.clone()))
+        })
+        .await?;
+    assert_eq!(
+        stored,
+        (true, vec![]),
+        "approval leaves always-ask untouched"
+    );
+    let update = a.store().renew(b.pin(), relays(), false, NOW).await?;
+    assert!(b.deliver(&update).await?.is_none());
+    let ack = b
+        .store()
+        .relay_update_decide(a.pin(), true, NOW)
+        .await?
+        .unwrap();
+    assert!(a.deliver(&ack).await?.is_none());
+    let update = a
+        .store()
+        .renew(b.pin(), vec![url("a"), url("x1")], false, NOW)
+        .await?;
+    assert!(b.deliver(&update).await?.is_none());
+    assert!(
+        b.store()
+            .accept_default_relay_changes(vec![url("x1")], usize::MAX, NOW)
+            .await?
+            .0
+            .is_empty(),
+        "first refused relay still asks after further approvals"
+    );
+    assert_eq!(b.store().relay_updates(NOW).await?.len(), 1);
+    assert_eq!(
+        b.store().snapshot(NOW).await?.bindings[0].remote.relays,
+        relays()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_manual_approval_leaves_the_refusal_unchanged() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair(&a, &b).await?;
+    let url = |name: &str| format!("wss://{name}.org/");
+    let update = a
+        .store()
+        .renew(b.pin(), vec![url("a"), url("b")], false, NOW)
+        .await?;
+    assert!(b.deliver(&update).await?.is_none());
+    assert!(
+        b.store()
+            .relay_update_decide(a.pin(), false, NOW)
+            .await?
+            .is_none()
+    );
+    let pin = a.pin();
+    let before = b
+        .store()
+        .transaction(NOW, false, move |_, st| {
+            let c = &st.contacts[&pin];
+            Ok((c.declined, c.declined_relays.clone()))
+        })
+        .await?;
+    assert_eq!(before.1, vec![url("a"), url("b")]);
+    assert!(before.0.is_some());
+    // A new change is held, then approved only after it has expired:
+    // the approval fails (nothing is accepted or confirmed) and the
+    // stored refusal is exactly as it was.
+    let update = a
+        .store()
+        .renew(b.pin(), vec![url("a"), url("c")], false, NOW)
+        .await?;
+    assert!(b.deliver(&update).await?.is_none());
+    let later = NOW + 31 * 86400;
+    assert!(
+        b.store()
+            .relay_update_decide(a.pin(), true, later)
+            .await?
+            .is_none(),
+        "expired change cannot be approved"
+    );
+    assert!(b.store().relay_updates(later).await?.is_empty());
+    let pin = a.pin();
+    let after = b
+        .store()
+        .transaction(later, false, move |_, st| {
+            let c = &st.contacts[&pin];
+            Ok((c.declined, c.declined_relays.clone()))
+        })
+        .await?;
+    assert_eq!(
+        after, before,
+        "failed approval leaves the refusal unchanged"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn silent_pass_respects_the_caller_limit() -> Result<()> {
+    let (a, b, c) = (Node::new().await, Node::new().await, Node::new().await);
+    pair(&a, &b).await?;
+    pair(&c, &b).await?;
+    let url = |name: &str| format!("wss://{name}.org/");
+    let update = a
+        .store()
+        .renew(b.pin(), vec![url("a"), url("b")], false, NOW)
+        .await?;
+    assert!(b.deliver(&update).await?.is_none());
+    let update = c
+        .store()
+        .renew(b.pin(), vec![url("a"), url("c")], false, NOW)
+        .await?;
+    assert!(b.deliver(&update).await?.is_none());
+    assert_eq!(b.store().relay_updates(NOW).await?.len(), 2);
+    let (got, more) = b
+        .store()
+        .accept_default_relay_changes(vec![url("b"), url("c")], 1, NOW)
+        .await?;
+    assert_eq!(got.len(), 1, "at most the limit is accepted");
+    assert!(more, "the rest is reported left behind");
+    assert_eq!(b.store().relay_updates(NOW).await?.len(), 1);
+    let (got, more) = b
+        .store()
+        .accept_default_relay_changes(vec![url("b"), url("c")], 16, NOW)
+        .await?;
+    assert_eq!(got.len(), 1);
+    assert!(!more);
+    assert!(b.store().relay_updates(NOW).await?.is_empty());
+    let snap = b.store().snapshot(NOW).await?;
+    let mut lists: Vec<_> = snap
+        .bindings
+        .iter()
+        .map(|x| x.remote.relays.clone())
+        .collect();
+    lists.sort();
+    assert_eq!(
+        lists,
+        vec![vec![url("a"), url("b")], vec![url("a"), url("c")]]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_change_with_expired_current_descriptor_is_not_silently_accepted() -> Result<()> {
+    // The accepted descriptor has expired while the held change and our
+    // own descriptor are still valid. Without the current-pair guard in
+    // `qualifies` this change would be silently accepted.
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair(&a, &b).await?;
+    let url = |name: &str| format!("wss://{name}.org/");
+    let day = 86400;
+    // B renews its own descriptor at +20d (valid to +50d); A's accepted
+    // descriptor on B still expires at +30d.
+    let t20 = NOW + 20 * day;
+    let update = b.store().renew(a.pin(), relays(), false, t20).await?;
+    let echo = a.deliver_at(&update, t20).await?.unwrap();
+    assert!(b.deliver_at(&echo, t20).await?.is_none());
+    // At +25d A proposes a longer list (valid to +55d): held on B.
+    let t25 = NOW + 25 * day;
+    let update = a
+        .store()
+        .renew(b.pin(), vec![url("a"), url("b")], false, t25)
+        .await?;
+    assert!(b.deliver_at(&update, t25).await?.is_none());
+    assert_eq!(b.store().relay_updates(t25).await?.len(), 1);
+    // At +35d the accepted descriptor is expired: no silent acceptance,
+    // and the still-valid held change remains listed for the owner.
+    let t35 = NOW + 35 * day;
+    assert!(
+        b.store()
+            .accept_default_relay_changes(vec![url("b")], usize::MAX, t35)
+            .await?
+            .0
+            .is_empty()
+    );
+    assert_eq!(b.store().relay_updates(t35).await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_change_for_a_blocked_contact_is_not_silently_accepted() -> Result<()> {
+    // The blocked flag normally clears any held change (revoke), and a
+    // node-level block is applied by reconcile_blocks at the start of
+    // every transaction, so this state is constructed directly to prove
+    // the `current` guard in `qualifies`: without it the blocked
+    // contact's proposal would be taken and discarded when the other
+    // contact's acceptance triggers the save.
+    let (a, b, c) = (Node::new().await, Node::new().await, Node::new().await);
+    pair(&a, &b).await?;
+    pair(&c, &b).await?;
+    let url = |name: &str| format!("wss://{name}.org/");
+    let update = a
+        .store()
+        .renew(b.pin(), vec![url("a"), url("b")], false, NOW)
+        .await?;
+    assert!(b.deliver(&update).await?.is_none());
+    let update = c
+        .store()
+        .renew(b.pin(), vec![url("a"), url("c")], false, NOW)
+        .await?;
+    assert!(b.deliver(&update).await?.is_none());
+    assert_eq!(b.store().relay_updates(NOW).await?.len(), 2);
+    let pin = a.pin();
+    b.store()
+        .transaction(NOW, true, move |_, st| {
+            st.contacts.get_mut(&pin).unwrap().blocked = true;
+            Ok(())
+        })
+        .await?;
+    let (got, _) = b
+        .store()
+        .accept_default_relay_changes(vec![url("b"), url("c")], usize::MAX, NOW)
+        .await?;
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].0, c.pin(), "only the unblocked contact is accepted");
+    let held = b.store().relay_updates(NOW).await?;
+    assert_eq!(held.len(), 1, "blocked contact's change is still held");
+    assert_eq!(held[0].identity, a.pin());
+    let snap = b.store().snapshot(NOW).await?;
+    assert!(
+        snap.bindings.iter().all(|x| x.remote.identity != a.pin()),
+        "blocked contact has no binding"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn blocked_or_expired_contact_change_is_never_silently_accepted() -> Result<()> {
+    let (a, b) = (Node::new().await, Node::new().await);
+    pair(&a, &b).await?;
+    let url = |name: &str| format!("wss://{name}.org/");
+    let update = a
+        .store()
+        .renew(b.pin(), vec![url("a"), url("b")], false, NOW)
+        .await?;
+    assert!(b.deliver(&update).await?.is_none());
+    b.store().revoke_contact(a.pin(), true).await?;
+    assert!(
+        b.store()
+            .accept_default_relay_changes(vec![url("b")], usize::MAX, NOW)
+            .await?
+            .0
+            .is_empty()
+    );
+    assert!(b.store().snapshot(NOW).await?.bindings.is_empty());
+    // Expired: a proposal held past its descriptor expiry is not accepted.
+    let (c, d) = (Node::new().await, Node::new().await);
+    pair(&c, &d).await?;
+    let update = c
+        .store()
+        .renew(d.pin(), vec![url("a"), url("b")], false, NOW)
+        .await?;
+    assert!(d.deliver(&update).await?.is_none());
+    let later = NOW + 31 * 86400;
+    assert!(
+        d.store()
+            .accept_default_relay_changes(vec![url("b")], usize::MAX, later)
+            .await?
+            .0
+            .is_empty()
+    );
+    assert!(d.store().relay_updates(later).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn silent_pass_never_approves_invites_or_first_pairing() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    let i = a.store().invite_create(relays(), 3600, NOW).await?;
+    let intro = b
+        .store()
+        .invite_accept(&i.text, a.pin(), relays(), NOW)
+        .await?;
+    // The import side: nothing to accept silently, still waiting for them.
+    assert!(
+        b.store()
+            .accept_default_relay_changes(relays(), usize::MAX, NOW)
+            .await?
+            .0
+            .is_empty()
+    );
+    assert_eq!(b.store().snapshot(NOW).await?.pending.len(), 1);
+    a.deliver(&intro).await?;
+    // The inviter side: the introduction still needs the owner's decision.
+    assert!(
+        a.store()
+            .accept_default_relay_changes(relays(), usize::MAX, NOW)
+            .await?
+            .0
+            .is_empty()
+    );
+    assert_eq!(a.store().requests(NOW).await?.len(), 1);
+    // The owner approves the request. On A the pairing now waits for B's
+    // first update (exchange in Reply, approval retried until then).
+    let id = a.store().requests(NOW).await?[0].id;
+    let approval = a
+        .store()
+        .request_decide(id, Some(relays()), NOW)
+        .await?
+        .unwrap();
+    let confirm = b.deliver(&approval).await?.unwrap();
+    assert!(
+        !a.store().retries(NOW).await?.is_empty(),
+        "pairing still in flight on a"
+    );
+    // Before that first update confirms the pairing, B proposes a relay
+    // change: held on A. The silent pass must not accept it, or it would
+    // meddle with a pairing completion that belongs to the update path.
+    let url = |name: &str| format!("wss://{name}.org/");
+    let moved = b
+        .store()
+        .renew(a.pin(), vec![url("a"), url("b")], false, NOW)
+        .await?;
+    assert!(a.deliver(&moved).await?.is_none());
+    assert_eq!(a.store().relay_updates(NOW).await?.len(), 1);
+    assert!(
+        a.store()
+            .accept_default_relay_changes(vec![url("b")], usize::MAX, NOW)
+            .await?
+            .0
+            .is_empty()
+    );
+    assert_eq!(
+        a.store().relay_updates(NOW).await?.len(),
+        1,
+        "held change untouched while pairing waits"
+    );
+    assert!(
+        !a.store().retries(NOW).await?.is_empty(),
+        "pairing still waiting for the first update"
+    );
+    // The first update completes the pairing the normal way; only then
+    // may the silent pass take the held change.
+    assert!(a.deliver(&confirm).await?.is_none());
+    assert!(a.store().retries(NOW).await?.is_empty());
+    let (got, _) = a
+        .store()
+        .accept_default_relay_changes(vec![url("b")], usize::MAX, NOW)
+        .await?;
+    assert_eq!(got.len(), 1);
+    assert!(b.deliver(&got[0].1).await?.is_none());
+    assert!(b.store().retries(NOW).await?.is_empty());
     Ok(())
 }
 
@@ -711,6 +1941,259 @@ async fn renewal_retries_until_the_peer_confirms() -> Result<()> {
     let later = NOW + 31 * 86400;
     assert_eq!(a.store().snapshot(later).await?.peers.len(), 1);
     assert_eq!(b.store().snapshot(later).await?.peers.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn capability_change_renews_both_sides() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair_off(&a, &b).await?;
+    assert_eq!(binding_caps(&a).await, (1, 1));
+    // An app update reopens both stores with internet groups on.
+    let (sa, sb) = (a.store(), b.store());
+    let (ua, ub) = (sa.renew_due(NOW).await?, sb.renew_due(NOW).await?);
+    assert_eq!((ua.len(), ub.len()), (1, 1));
+    // One change is one renewal, not one a minute.
+    assert!(sa.renew_due(NOW).await?.is_empty());
+    assert!(sb.renew_due(NOW).await?.is_empty());
+    let echo_b = b.deliver(&ua[0]).await?.unwrap();
+    let echo_a = a.deliver(&ub[0]).await?.unwrap();
+    assert!(a.deliver(&echo_b).await?.is_none());
+    assert!(b.deliver(&echo_a).await?.is_none());
+    assert_eq!(binding_caps(&a).await, (3, 3));
+    assert_eq!(binding_caps(&b).await, (3, 3));
+    // Renewing the descriptor is not a relay change: nobody is asked.
+    assert!(sa.relay_updates(NOW).await?.is_empty());
+    assert!(sb.relay_updates(NOW).await?.is_empty());
+    // Settled: the next tick neither renews nor writes.
+    let revision = sa.revision();
+    assert!(sa.renew_due(NOW).await?.is_empty());
+    assert_eq!(sa.revision(), revision);
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_sided_capability_change_is_accepted_without_asking() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair_off(&a, &b).await?;
+    // Only a gets the update that turns internet groups on.
+    let sa = a.store();
+    let sb = b.store_off();
+    let update = sa.renew_due(NOW).await?;
+    assert_eq!(update.len(), 1);
+    let echo = b.deliver(&update[0]).await?.unwrap();
+    assert!(a.deliver(&echo).await?.is_none());
+    // b accepts the new capabilities without asking its owner.
+    assert!(b.store().relay_updates(NOW).await?.is_empty());
+    assert_eq!(binding_caps(&a).await, (3, 1));
+    assert_eq!(binding_caps(&b).await, (1, 3));
+    // Neither side keeps renewing: each advertises what its own store offers.
+    assert!(sa.renew_due(NOW).await?.is_empty());
+    assert!(sb.renew_due(NOW).await?.is_empty());
+    // A real relay change is still held for the owner's consent.
+    let moved = sa
+        .renew(b.pin(), vec!["wss://b.org/".into()], false, NOW)
+        .await?;
+    assert!(b.deliver(&moved).await?.is_none());
+    assert_eq!(b.store().relay_updates(NOW).await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn crossed_capability_renewals_settle() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair_off(&a, &b).await?;
+    let (sa, sb) = (a.store(), b.store());
+    // Both renew at the same moment, before either update is delivered.
+    let (ua, ub) = (sa.renew_due(NOW).await?, sb.renew_due(NOW).await?);
+    assert_eq!((ua.len(), ub.len()), (1, 1));
+    let echo_b = b.deliver(&ua[0]).await?.unwrap();
+    let echo_a = a.deliver(&ub[0]).await?.unwrap();
+    // Each echo repeats the descriptor the other side now holds.
+    assert!(a.deliver(&echo_b).await?.is_none());
+    assert!(b.deliver(&echo_a).await?.is_none());
+    assert_eq!(binding_caps(&a).await, (3, 3));
+    assert_eq!(binding_caps(&b).await, (3, 3));
+    // updating cleared on both: no retries are left and nothing renews.
+    assert!(sa.retries(NOW).await?.is_empty());
+    assert!(sb.retries(NOW).await?.is_empty());
+    assert!(sa.renew_due(NOW).await?.is_empty());
+    assert!(sb.renew_due(NOW).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn descriptor_export_after_the_setting_is_turned_on_has_the_new_capability() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair_off(&a, &b).await?;
+    let text = a.store().descriptor_export(b.pin(), relays(), NOW).await?;
+    assert_eq!(Descriptor::import(&text, NOW)?.capabilities, 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn turning_capabilities_off_renews_back_to_one() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair(&a, &b).await?;
+    assert_eq!(binding_caps(&a).await, (3, 3));
+    // The setting is turned off again: both stores advertise 1.
+    let (sa, sb) = (a.store_off(), b.store_off());
+    let (ua, ub) = (sa.renew_due(NOW).await?, sb.renew_due(NOW).await?);
+    assert_eq!((ua.len(), ub.len()), (1, 1));
+    let echo_b = b.deliver(&ua[0]).await?.unwrap();
+    let echo_a = a.deliver(&ub[0]).await?.unwrap();
+    assert!(a.deliver(&echo_b).await?.is_none());
+    assert!(b.deliver(&echo_a).await?.is_none());
+    assert_eq!(binding_caps(&a).await, (1, 1));
+    assert_eq!(binding_caps(&b).await, (1, 1));
+    assert!(sa.renew_due(NOW).await?.is_empty());
+    assert!(sb.renew_due(NOW).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_capability_renewal_after_an_unconfirmed_rotation_uses_the_seal() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair_off(&a, &b).await?;
+    // Rotate the key and lose the update: b still knows the old generation.
+    a.store_off().renew(b.pin(), relays(), true, NOW).await?;
+    // A week later the stuck update no longer blocks a renewal, and the
+    // advertised capabilities changed in the meantime.
+    let t = NOW + 7 * 86400 + 1;
+    let renewed = a.store().renew_due(t).await?;
+    assert_eq!(renewed.len(), 1);
+    // b accepts it: signed with the generation b holds, not the rotated one.
+    assert!(b.deliver_at(&renewed[0], t).await?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_failing_contact_does_not_stop_or_half_change_another() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    let c = Node::new().await;
+    pair_off(&a, &b).await?;
+    pair_off(&a, &c).await?;
+    // A real failure: generation 0 cannot be derived. It is planted as the
+    // seal an unconfirmed rotation would leave.
+    let pin = b.pin();
+    a.store_off()
+        .transaction(NOW, true, move |_, st| {
+            st.contacts.get_mut(&pin).unwrap().seal = Some(0);
+            Ok(())
+        })
+        .await?;
+    let sa = a.store();
+    let renewed = sa.renew_due(NOW).await?;
+    assert_eq!(renewed.len(), 1);
+    // The failing contact is untouched: no new descriptor, nothing to retry.
+    assert_eq!(caps_for(&a, b.pin()).await, (1, 1));
+    assert_eq!(sa.retries(NOW).await?.len(), 1);
+    // The healthy contact renewed.
+    assert_eq!(caps_for(&a, c.pin()).await, (3, 1));
+    // With every contact failing, nothing is written or bumped each minute.
+    let pin = c.pin();
+    sa.transaction(NOW, true, move |_, st| {
+        st.contacts.get_mut(&pin).unwrap().seal = Some(0);
+        Ok(())
+    })
+    .await?;
+    let revision = sa.revision();
+    assert!(sa.renew_due(NOW).await?.is_empty());
+    assert_eq!(sa.revision(), revision);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_export_that_issues_a_descriptor_is_delivered_by_retries() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair_off(&a, &b).await?;
+    let sa = a.store();
+    // The export issues a new descriptor because the capabilities changed.
+    let text = sa.descriptor_export(b.pin(), relays(), NOW).await?;
+    assert_eq!(Descriptor::import(&text, NOW)?.capabilities, 3);
+    let retry = sa.retries(NOW).await?;
+    assert_eq!(retry.len(), 1);
+    let echo = b.deliver(&retry[0]).await?.unwrap();
+    assert!(a.deliver(&echo).await?.is_none());
+    assert!(sa.retries(NOW + 60).await?.is_empty());
+    // A first export for a contact with no peer starts no useless retries.
+    let c = Node::new().await;
+    let d = Node::new().await;
+    c.store().pin(d.pin()).await?;
+    c.store().descriptor_export(d.pin(), relays(), NOW).await?;
+    assert!(c.store().retries(NOW).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_renewal_when_both_stores_stay_off() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair_off(&a, &b).await?;
+    let (sa, sb) = (a.store_off(), b.store_off());
+    let revision = sa.revision();
+    assert!(sa.renew_due(NOW).await?.is_empty());
+    assert!(sb.renew_due(NOW).await?.is_empty());
+    assert_eq!(sa.revision(), revision);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unconfirmed_update_blocks_a_capability_renewal() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair_off(&a, &b).await?;
+    let sa = a.store();
+    let first = sa.renew_due(NOW).await?;
+    assert_eq!(first.len(), 1);
+    // Still in flight: even a new capability change (turning it back off)
+    // waits for the peer's confirmation.
+    assert!(a.store_off().renew_due(NOW + 60).await?.is_empty());
+    let echo = b.deliver(&first[0]).await?.unwrap();
+    assert!(a.deliver(&echo).await?.is_none());
+    // Confirmed: the pending capability change renews now.
+    assert_eq!(a.store_off().renew_due(NOW + 120).await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_and_refused_relay_changes_survive_a_capability_renewal() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair_off(&a, &b).await?;
+    let other = vec!["wss://b.org/".to_string()];
+    let moved = a.store_off().renew(b.pin(), other, false, NOW).await?;
+    assert!(b.deliver(&moved).await?.is_none());
+    assert_eq!(b.store().relay_updates(NOW).await?.len(), 1);
+    // b's capabilities change: the held relay change stays held.
+    let renew = b.store().renew_due(NOW).await?;
+    assert_eq!(renew.len(), 1);
+    let echo = a.deliver(&renew[0]).await?.unwrap();
+    assert!(b.deliver(&echo).await?.is_none());
+    assert_eq!(b.store().relay_updates(NOW).await?.len(), 1);
+    // Refuse it, then change capabilities again (after the week's escape):
+    // the refusal is remembered instead of asking again.
+    assert!(
+        b.store()
+            .relay_update_decide(a.pin(), false, NOW)
+            .await?
+            .is_none()
+    );
+    assert!(b.store().relay_updates(NOW).await?.is_empty());
+    let t = NOW + 7 * 86400 + 1;
+    let back = b.store_off().renew_due(t).await?;
+    assert_eq!(back.len(), 1);
+    let echo = a.deliver_at(&back[0], t).await?.unwrap();
+    assert!(b.deliver_at(&echo, t).await?.is_none());
+    assert!(b.store().relay_updates(t).await?.is_empty());
     Ok(())
 }
 
@@ -1012,4 +2495,89 @@ async fn control_loop_retries_every_update_on_start_then_only_the_dropped_one() 
         [work[0].recipient, work[1].recipient],
     )
     .await
+}
+
+/// A verified control event for `w`, so a replay can reach `receive` even when the
+/// verifier would not hand the same wrap over twice.
+fn control(w: &ControlWork, now: u64) -> VerifiedControl {
+    let body = match &w.body {
+        Body::Introduction(b) => Body::Introduction(b.clone()),
+        Body::Approval(b) => Body::Approval(b.clone()),
+        Body::Update(b) => Body::Update(b.clone()),
+        Body::Data(_) => unreachable!("a control never carries data"),
+    };
+    VerifiedControl {
+        author: keys::public_key(&w.signer).unwrap(),
+        recipient: w.recipient,
+        body,
+        created_at: now,
+    }
+}
+
+/// Run one operation and require the saved state to have changed exactly when the
+/// store revision moved. This checks the dirty flag of every path at once.
+async fn checked<T>(node: &Node, f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    let store = node.store();
+    let before_revision = store.revision();
+    let before = serde_json::to_vec(&store.load()?)?;
+    let out = f.await?;
+    let after_revision = store.revision();
+    let after = serde_json::to_vec(&store.load()?)?;
+    assert_eq!(
+        before != after,
+        before_revision != after_revision,
+        "state changed: {}, revision changed: {}",
+        before != after,
+        before_revision != after_revision
+    );
+    Ok(out)
+}
+
+#[tokio::test]
+async fn every_control_save_matches_the_state_it_changed() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    let i = a.store().invite_create(relays(), 3600, NOW).await?;
+    let intro = b
+        .store()
+        .invite_accept(&i.text, a.pin(), relays(), NOW)
+        .await?;
+    checked(&a, a.deliver(&intro)).await?;
+    checked(&a, a.deliver(&intro)).await?; // a duplicate introduction
+    checked(&a, a.deliver(&b.store().retries(NOW).await?[0])).await?;
+    let id = a.store().requests(NOW).await?[0].id;
+    let approval = a.store().request_approve(id, NOW).await?;
+    let confirm = checked(&b, b.deliver(&approval)).await?.unwrap();
+    checked(&b, b.deliver(&approval)).await?; // a replayed approval
+    checked(&a, a.deliver(&confirm)).await?;
+    let update = a.store().renew(b.pin(), relays(), true, NOW).await?;
+    let ack = checked(&b, b.deliver(&update)).await?.unwrap();
+    checked(&a, a.deliver(&ack)).await?;
+    // An update B already holds: its first repeat answers a lost echo, the next is a no-op.
+    let snap = b.store().snapshot(NOW).await?;
+    let recipient = snap.bindings[0].local.receiving_key;
+    let author = snap.bindings[0].remote.receiving_key;
+    let current = a.store().snapshot(NOW).await?.bindings.remove(0).local;
+    let bytes = current.sign(&a.id, NOW)?;
+    let unchanged = || VerifiedControl {
+        author,
+        recipient,
+        body: Body::Update(bytes.clone()),
+        created_at: NOW,
+    };
+    checked(&b, b.store().receive(unchanged(), false, NOW)).await?;
+    checked(&b, b.store().receive(unchanged(), false, NOW)).await?;
+    // A relay change waits for consent: holding it saves, a replay saves nothing.
+    let proposal = a
+        .store()
+        .renew(b.pin(), vec!["wss://b.example.org/".into()], false, NOW + 1)
+        .await?;
+    checked(&b, b.deliver_at(&proposal, NOW + 1)).await?;
+    checked(
+        &b,
+        b.store()
+            .receive(control(&proposal, NOW + 1), false, NOW + 1),
+    )
+    .await?;
+    Ok(())
 }

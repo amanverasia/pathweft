@@ -63,6 +63,11 @@ class GroupActionsUiTest {
     }
 
     @After fun restore() {
+        // A test that failed after blocking somebody (a_ blocks Anna) must not leave them blocked for the next
+        // class, whose first rows expect nobody blocked. Best effort only: never mask the test's own failure.
+        runCatching {
+            ContactBlocks.parseBlockedIds(submit("contact_blocks")).forEach { runCatching { unblock(it) } }
+        }
         shell("cmd uimode night no")
         shell("settings put system font_scale 1.0")
         shell("wm density reset")
@@ -317,10 +322,12 @@ class GroupActionsUiTest {
         yes("Remove")
         gone(res("group_member_row").descStartsWith("Ravi"), "Ravi's row is gone")
 
-        // (5) Ravi invited again: he has no direct link, so the invitation waits until the phones meet.
+        // (5) Ravi invited again: he has no direct link and no internet connection, and the group has room, so with
+        // internet groups on the waiting invitation says to meet nearby, then how to reach him from afar.
         inviteAgain("Ravi")
-        find(res("group_invite_status").textStartsWith("Your invitation to Ravi waits until your phone and Ravi’s phone meet."),
-            "the waiting invitation")
+        find(res("group_invite_status").text("Your invitation to Ravi waits until your phone and Ravi’s phone meet nearby.\n\n" +
+            "If Ravi is far away, connect with them over the internet (Add a person → Invite someone). " +
+            "The invitation then goes through internet relays."), "the waiting invitation")
 
         // (1) The only admin cannot leave, and is told why and how.
         reachable(res("group_actions_leave"), "Leave group").click()
@@ -435,7 +442,11 @@ class GroupActionsUiTest {
                 (0 until rows.length()).map(rows::getJSONObject)
                     .count { it.optBoolean("outbound") && it.optString("phase") in GroupsUse.WAITING_PHASES }
             }
-        fun line(name: String) = find(res("group_invite_status").textStartsWith("Your invitation to $name waits"), "the invitation to $name")
+        // Nobody here has a direct link or an internet connection, and both groups stay within the internet lane's
+        // eight, so each line is the meet-nearby sentence plus the far-away hint (internet groups on).
+        fun line(name: String) = find(res("group_invite_status").text("Your invitation to $name waits until your phone and $name’s phone meet nearby.\n\n" +
+            "If $name is far away, connect with them over the internet (Add a person → Invite someone). " +
+            "The invitation then goes through internet relays."), "the invitation to $name")
         fun invite(group: String, person: Peer) = assertTrue(NodeController.submitChat(JSONObject().put("command", "group_add")
             .put("group", group).put("contact", person.id)) {}.get(30, TimeUnit.SECONDS).optBoolean("ok"))
         fun made(name: String) = submit("group_create", JSONObject().put("name", name).put("channel", AppAccessProtocol.CHAT_CHANNEL))
@@ -534,7 +545,9 @@ class GroupActionsUiTest {
         yes("Remove")
         gone(res("group_member_row").descStartsWith("Ravi"), "Ravi's row is gone")
         inviteAgain("Ravi")
-        find(res("group_invite_status").textStartsWith("Your invitation to Ravi waits"), "the waiting invitation")
+        find(res("group_invite_status").text("Your invitation to Ravi waits until your phone and Ravi’s phone meet nearby.\n\n" +
+            "If Ravi is far away, connect with them over the internet (Add a person → Invite someone). " +
+            "The invitation then goes through internet relays."), "the waiting invitation")
         picture("invite-waits-$look")
         reachable(res("group_actions_leave"), "Leave group").click()
         picture("only-admin-$look")

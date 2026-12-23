@@ -134,6 +134,17 @@ pub struct Session {
     authenticated: bool,
     auth_epoch: u64,
     retried: bool,
+    /// Test only: the last OK=false prefix ("no-prefix" when it had none) and its length.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) last_reason: Option<String>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) last_reason_len: usize,
+    /// Test only: the close code the relay sent, if any.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) last_close: Option<u16>,
+    /// Test only: fixed frame-kind words seen during the current publish, in order.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) frames: Vec<&'static str>,
 }
 impl Session {
     pub fn new(connection: Connection) -> Self {
@@ -155,10 +166,45 @@ impl Session {
             authenticated: false,
             auth_epoch: 0,
             retried: false,
+            #[cfg(any(test, feature = "test-support"))]
+            last_reason: None,
+            #[cfg(any(test, feature = "test-support"))]
+            last_reason_len: 0,
+            #[cfg(any(test, feature = "test-support"))]
+            last_close: None,
+            #[cfg(any(test, feature = "test-support"))]
+            frames: Vec::new(),
         }
     }
     pub fn state(&self) -> State {
         self.state
+    }
+    /// Test only: the relay's OK=false prefix (or "no-prefix len=N") and any close code.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn failure_detail(&self) -> String {
+        let mut out = match &self.last_reason {
+            Some(reason) if reason == "no-prefix" => {
+                format!("no-prefix len={}", self.last_reason_len)
+            }
+            Some(reason) => reason.clone(),
+            None => String::new(),
+        };
+        if let Some(code) = self.last_close {
+            out.push_str(&format!(" close={code}"));
+        }
+        out
+    }
+    /// Test only: record one fixed frame-kind word, capped so a long exchange stays short.
+    #[cfg(any(test, feature = "test-support"))]
+    fn note_frame(&mut self, kind: &'static str) {
+        if self.frames.len() < 16 {
+            self.frames.push(kind);
+        }
+    }
+    /// Test only: the frame kinds seen during the current publish, in order, space separated.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn frame_log(&self) -> String {
+        self.frames.join(" ")
     }
     pub fn pause(&mut self) {
         self.transition(State::Paused)
@@ -211,6 +257,13 @@ impl Session {
                 Some(Ok(Message::Text(s))) => return parse(s.as_bytes()).map(Some),
                 Some(Ok(Message::Pong(data))) if barrier == Some(&data[..]) => return Ok(None),
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                Some(Ok(Message::Close(_frame))) => {
+                    #[cfg(any(test, feature = "test-support"))]
+                    {
+                        self.last_close = _frame.map(|frame| u16::from(frame.code));
+                    }
+                    bail!("socket closed or invalid frame")
+                }
                 _ => bail!("socket closed or invalid frame"),
             }
         }
@@ -313,7 +366,16 @@ impl Session {
         let mut retried_epoch: Option<u64> = None;
         let mut live_reauth_epoch: Option<u64> = None;
         let mut live_degraded = false;
-        let mut reauth_deadline: Option<Instant> = None;
+        // A Listen that starts with a login still pending must not wait forever.
+        let mut reauth_deadline: Option<Instant> = (matches!(op, Operation::Listen)
+            && self.auth_id.is_some())
+        .then(|| Instant::now() + Duration::from_secs(30));
+        // An EOSE counts only if its REQ was sent after the newest login
+        // finished (no login pending and auth_epoch == op_epoch). Otherwise
+        // remember it and send the same REQ again once both are done.
+        let mut eose_in = false;
+        // A barrier pong arrived while a login was pending; finish after it.
+        let mut pong = false;
         let mut count = 0;
         loop {
             let frame_res = if let Some(deadline) = reauth_deadline {
@@ -328,13 +390,20 @@ impl Session {
                 if live_reauth_epoch.is_some() {
                     continue;
                 }
-                ensure!(self.auth_id.is_none(), "pending AUTH");
+                if self.auth_id.is_some() {
+                    // The barrier round trip is done, but the login answer it
+                    // is waiting for can still arrive. Keep reading.
+                    pong = true;
+                    continue;
+                }
                 return Ok(Reply::Received);
             };
             let a = frame.as_array().ok_or_else(|| anyhow!("frame"))?;
             let now = (input.clock)();
             match a.as_slice() {
                 [Value::String(k), Value::String(c)] if k == "AUTH" => {
+                    #[cfg(any(test, feature = "test-support"))]
+                    self.note_frame("auth-challenge");
                     self.auth(c, now, signer).await?;
                     if matches!(op, Operation::Listen) && reauth_deadline.is_none() {
                         reauth_deadline = Some(Instant::now() + Duration::from_secs(30));
@@ -347,6 +416,8 @@ impl Session {
                     Value::String(reason),
                 ] if k == "OK" => {
                     if self.auth_id.as_deref() == Some(e) {
+                        #[cfg(any(test, feature = "test-support"))]
+                        self.note_frame(if *ok { "auth-ok" } else { "auth-refused" });
                         self.auth_id = None;
                         if !ok {
                             self.transition(State::NeedsExchange);
@@ -354,25 +425,49 @@ impl Session {
                         }
                         self.authenticated = true;
                         self.auth_epoch = self.auth_epoch.saturating_add(1);
-                        self.transition(if live_degraded {
-                            State::Degraded
-                        } else {
-                            self.resume
-                        });
+                        if live_degraded || self.state == State::Authenticating {
+                            self.transition(if live_degraded {
+                                State::Degraded
+                            } else {
+                                self.resume
+                            });
+                        }
                         if live_reauth_epoch.is_none() {
                             reauth_deadline = None;
                         }
                     } else if e == id && matches!(op, Operation::Publish(..)) {
+                        #[cfg(any(test, feature = "test-support"))]
+                        self.note_frame(if *ok { "event-ok" } else { "event-refused" });
+                        #[cfg(any(test, feature = "test-support"))]
+                        if !*ok {
+                            self.last_reason_len = reason.len();
+                            self.last_reason = Some(reason_prefix(reason).to_owned());
+                        }
                         if *ok {
-                            ensure!(!denied && self.auth_id.is_none(), "unconfirmed auth");
+                            // A relay may accept the EVENT before answering our AUTH
+                            // (some challenge on connect but do not require a login to
+                            // write). The OK for our own id is an acceptance. Keep
+                            // auth_id so a late AUTH answer is still matched, but do
+                            // not leave the session in Authenticating meanwhile.
+                            ensure!(!denied, "unconfirmed auth");
+                            if self.state == State::Authenticating {
+                                self.transition(if live_degraded {
+                                    State::Degraded
+                                } else {
+                                    self.resume
+                                });
+                            }
                             return Ok(Reply::Accepted);
                         }
-                        if let Some(seconds) = reason
-                            .strip_prefix("rate-limited:")
-                            .and_then(|v| v.trim().strip_prefix("retry-after="))
-                            .and_then(|v| v.parse().ok())
-                        {
-                            self.retry_after = seconds;
+                        if let Some(detail) = reason.strip_prefix("rate-limited:") {
+                            self.retry_after = detail
+                                .trim()
+                                .strip_prefix("retry-after=")
+                                .and_then(|v| v.parse::<u64>().ok())
+                                .filter(|&v| v > 0)
+                                .unwrap_or(60)
+                                .min(3600);
+                            return Ok(Reply::Transient);
                         }
                         if reason.starts_with("auth-required:") {
                             if retried_epoch == Some(self.auth_epoch) {
@@ -429,22 +524,21 @@ impl Session {
                     }
                 }
                 [Value::String(k), Value::String(sub)] if k == "EOSE" => {
-                    if sub == id && matches!(op, Operation::Live(..)) {
+                    if sub == id && matches!(op, Operation::Live(..) | Operation::History(..)) {
                         if live_reauth_epoch.is_some() {
                             self.send(&json!(["CLOSE", id]).to_string()).await?;
                             op_closed = true;
-                        } else {
-                            ensure!(!denied && self.auth_id.is_none(), "live unconfirmed");
-                            return Ok(Reply::Received);
-                        }
-                    } else if sub == id && matches!(op, Operation::History(..)) {
-                        if live_reauth_epoch.is_some() {
-                            self.send(&json!(["CLOSE", id]).to_string()).await?;
-                            op_closed = true;
-                        } else {
-                            ensure!(!denied && self.auth_id.is_none(), "unauthenticated");
+                        } else if self.auth_id.is_none() && self.auth_epoch == op_epoch {
+                            ensure!(!denied, "unconfirmed read auth");
+                            if matches!(op, Operation::Live(..)) {
+                                return Ok(Reply::Received);
+                            }
                             self.send(&json!(["CLOSE", id]).to_string()).await?;
                             return Ok(Reply::End(count));
+                        } else {
+                            // The relay may have evaluated this REQ before the
+                            // newest login finished; its EOSE is not coverage.
+                            eose_in = true;
                         }
                     }
                 }
@@ -504,6 +598,23 @@ impl Session {
                 }
                 continue;
             }
+            if eose_in && self.auth_id.is_none() && self.auth_epoch > op_epoch {
+                ensure!(!self.retried, "auth loop");
+                self.retried = true;
+                retried_epoch = Some(self.auth_epoch);
+                op_epoch = self.auth_epoch;
+                eose_in = false;
+                denied = false;
+                op_closed = false;
+                if matches!(op, Operation::History(..)) {
+                    // Only the second request's events count for page_done.
+                    count = 0;
+                }
+                self.send(cmd).await?;
+            }
+            if pong && self.auth_id.is_none() {
+                return Ok(Reply::Received);
+            }
             if denied {
                 if retried_epoch == Some(self.auth_epoch) {
                     bail!("auth loop");
@@ -529,8 +640,19 @@ impl Session {
         signer: &impl NostrSigner,
         input: &Ingress<'_, V, D>,
     ) -> Result<Reply> {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.last_reason = None;
+            self.last_reason_len = 0;
+            self.last_close = None;
+            // Start this publish's frame record fresh, keeping only the challenges
+            // this connection already received.
+            self.frames.retain(|kind| *kind == "auth-challenge");
+        }
         let id = event["id"].as_str().ok_or_else(|| anyhow!("event id"))?;
         ensure!(event["kind"] == 1059, "kind");
+        // A kept session must not carry a rate limit from an earlier publish.
+        self.retry_after = 0;
         let reply = self
             .exchange(
                 Operation::Publish(id, &self.publish_limits.command(&event)?),
@@ -745,6 +867,25 @@ pub struct PublishLimits {
     pub command: Option<usize>,
     pub content: Option<usize>,
 }
+/// A short, safe word for the prefix of an OK=false reason: only `a-z` and `-`,
+/// at most 16 characters. Anything else (a status number, a hex id, an
+/// upper-case word, a long prefix) becomes the fixed word "opaque"; a reason
+/// with no colon is "no-prefix".
+#[cfg(any(test, feature = "test-support"))]
+fn reason_prefix(reason: &str) -> &str {
+    let Some((prefix, _)) = reason.split_once(':') else {
+        return "no-prefix";
+    };
+    if !prefix.is_empty()
+        && prefix.len() <= 16
+        && prefix.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+    {
+        prefix
+    } else {
+        "opaque"
+    }
+}
+
 impl PublishLimits {
     pub fn qualifies(&self) -> bool {
         self.command.is_some_and(|n| n >= 32768) && self.content.is_some_and(|n| n >= 28672)
@@ -763,5 +904,22 @@ impl PublishLimits {
             "command cap"
         );
         Ok(cmd)
+    }
+}
+
+#[cfg(test)]
+mod reason_prefix_tests {
+    use super::reason_prefix;
+
+    #[test]
+    fn a_reason_prefix_is_a_short_lower_case_word() {
+        assert_eq!(reason_prefix("rate-limited: 5 a minute"), "rate-limited");
+        assert_eq!(reason_prefix("auth-required: login"), "auth-required");
+        assert_eq!(reason_prefix("error"), "no-prefix");
+        assert_eq!(reason_prefix(": empty"), "opaque");
+        assert_eq!(reason_prefix("deadbeef01: looks like a hex id"), "opaque");
+        assert_eq!(reason_prefix("Upper: case"), "opaque");
+        assert_eq!(reason_prefix("under_score: punctuation"), "opaque");
+        assert_eq!(reason_prefix("seventeen-chars-x: too long"), "opaque");
     }
 }

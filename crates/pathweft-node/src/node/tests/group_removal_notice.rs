@@ -6,7 +6,9 @@
 //!
 //! The three nodes are as on phones: B created the group with A and C, who know each other only
 //! through B; B made A an admin, and A removes C.
-use super::group_member_actions::{log, members, role, speed_up, wait_members, waiting_for};
+use super::group_member_actions::{
+    drained, log, members, role, speed_up, stop_after_settling, wait_members, waiting_for,
+};
 use super::group_messages::{group_of, messages, request, send, wait_message};
 use super::*;
 use crate::groups::Operation;
@@ -51,25 +53,6 @@ async fn promote(a: &Peer, b: &Peer, group: NodeId) {
     .await
     .expect("A never saw that it is an admin");
     drained(b).await;
-}
-
-/// No group copy of `peer` waits for anybody any more.
-async fn drained(peer: &Peer) {
-    timeout(Duration::from_secs(60), async {
-        loop {
-            let listed = request(peer, Request::Outbox).await;
-            if listed["entries"].as_array().unwrap().iter().all(|entry| {
-                entry["kind"] != "group_log"
-                    || !["queued", "in_flight", "unconfirmed"]
-                        .contains(&entry["state"].as_str().unwrap())
-            }) {
-                break;
-            }
-            sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("{}'s group copies never arrived", peer.name));
 }
 
 /// `peer` owes nobody anything in `group` (its owed marks are cleared once the copies are queued).
@@ -588,6 +571,17 @@ async fn a_removal_is_passed_on_once_and_repeats_change_nothing() {
     }
 }
 
+/// The summary `peer` would send about `group` to `to`.
+async fn summary_of(peer: &Peer, to: NodeId, group: NodeId) -> Payload {
+    let value = peer
+        .node()
+        .state
+        .group_operation_raw(Some(group), Operation::Summary { peer: to })
+        .await
+        .unwrap();
+    serde_json::from_value(value["have"].clone()).unwrap()
+}
+
 struct OwedRemoval {
     b: Peer,
     release: Arc<Notify>,
@@ -596,6 +590,7 @@ struct OwedRemoval {
     c: NodeId,
     removal: Event,
     undo: Event,
+    summary: Payload,
 }
 
 /// Leave a passed-on removal for the next explicit retry. Optionally keep
@@ -604,6 +599,13 @@ async fn owed_removal(rejoin: bool, with_promotion: bool) -> OwedRemoval {
     use pathweft_core::group::EventBody;
     let (mut a, b, mut c, group) = trio(rejoin).await;
     nothing_owed(&b, group).await;
+    let a_identity = Arc::clone(&a.node().state.identity);
+    let c_identity = Arc::clone(&c.node().state.identity);
+    let summary = summary_of(&c, b.id, group).await;
+    // No exchange or outbox copy may still be in flight when the outbox worker is paused: an
+    // answer to a late summary would otherwise add a copy the test does not expect. A and C are
+    // held first, so they cannot start a new exchange while what they already sent settles.
+    stop_after_settling(&b, &[], &mut [&mut a, &mut c], true).await;
     let release = b.pause_outbox_worker().await;
     let state = &b.node().state;
     let tip = if with_promotion {
@@ -625,7 +627,7 @@ async fn owed_removal(rejoin: bool, with_promotion: bool) -> OwedRemoval {
             .id()
     };
     let removal = Event::sign(
-        &a.node().state.identity,
+        &a_identity,
         *group.as_bytes(),
         &[tip],
         EventBody::Remove(c.id),
@@ -633,11 +635,11 @@ async fn owed_removal(rejoin: bool, with_promotion: bool) -> OwedRemoval {
     .unwrap();
     let undo = if rejoin {
         Event::sign(
-            &a.node().state.identity,
+            &a_identity,
             *group.as_bytes(),
             &[removal.id()],
             EventBody::Add {
-                identity: c.node().state.identity.public_key(),
+                identity: c_identity.public_key(),
                 replaces: None,
                 label: "c".into(),
             },
@@ -652,8 +654,6 @@ async fn owed_removal(rejoin: bool, with_promotion: bool) -> OwedRemoval {
     }
     .unwrap();
     // Keep summaries and their catch-up answers out of the paused outbox.
-    a.stop().await;
-    c.stop().await;
     let intake = state
         .group_operation_raw(
             Some(group),
@@ -673,6 +673,7 @@ async fn owed_removal(rejoin: bool, with_promotion: bool) -> OwedRemoval {
         c: c.id,
         removal,
         undo,
+        summary,
     }
 }
 
@@ -687,6 +688,7 @@ async fn queued_removal_undone(rejoin: bool) {
         c,
         removal,
         undo,
+        summary: _,
     } = owed_removal(rejoin, false).await;
     let intake = |event: &Event| {
         b.node().state.group_operation_raw(
@@ -863,6 +865,7 @@ async fn removal_has_its_own_batch_and_cancellation_preserves_the_other_copy() {
         c,
         removal,
         undo,
+        summary: _,
     } = owed_removal(true, true).await;
     let state = &b.node().state;
     assert_eq!(owed_to(&b, group, c).await.len(), 2);
@@ -889,7 +892,11 @@ async fn removal_has_its_own_batch_and_cancellation_preserves_the_other_copy() {
         )
         .await
         .unwrap();
-    let waiting = waiting_for(&b, c).await;
+    let waiting: Vec<_> = waiting_for(&b, c)
+        .await
+        .into_iter()
+        .filter(|(_, kind)| kind == "group_log")
+        .collect();
     assert_eq!(waiting.len(), 1);
     let id = waiting[0].0.parse().unwrap();
     let remaining = events(
@@ -907,6 +914,559 @@ async fn removal_has_its_own_batch_and_cancellation_preserves_the_other_copy() {
             .id(),
         removal.parents()[0]
     );
+    release.notify_one();
+    b.stop().await;
+}
+
+/// What B owes C is queued and settled, then taken out of the outbox again: the tests below are
+/// about the copy the answer or the publication queues.
+async fn clear_owed_copy(state: &State) {
+    state.retry_owed().await;
+    let ids: Vec<Uuid> = state
+        .outbox
+        .lock()
+        .unwrap()
+        .removal_notices()
+        .iter()
+        .map(|entry| entry.packet.id)
+        .collect();
+    for id in ids {
+        state.outbox.lock().unwrap().cancel_removal(id).unwrap();
+    }
+}
+
+fn removal_notice_of(state: &State, to: NodeId, removal: &Event) -> Uuid {
+    let wire = URL_SAFE_NO_PAD.encode(removal.wire());
+    state
+        .outbox
+        .lock()
+        .unwrap()
+        .removal_notices()
+        .iter()
+        .find(|entry| {
+            entry
+                .group_events(&state.identity, state.contact(&to).unwrap())
+                .unwrap()
+                .1
+                == [wire.clone()]
+        })
+        .unwrap_or_else(|| panic!("no removal notice for {wire}"))
+        .packet
+        .id
+}
+
+/// Waiting group copies for `to`, as (envelope, is a removal notice), in outbox order.
+fn waiting_group_entries(state: &State, to: NodeId) -> Vec<(Uuid, bool)> {
+    let notices: Vec<Uuid> = state
+        .outbox
+        .lock()
+        .unwrap()
+        .removal_notices()
+        .iter()
+        .map(|entry| entry.packet.id)
+        .collect();
+    state.outbox.lock().unwrap().list()["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| {
+            row["kind"] == "group_log"
+                && row["recipient"] == json!(to)
+                && ["queued", "in_flight", "unconfirmed"].contains(&row["state"].as_str().unwrap())
+        })
+        .map(|row| {
+            let id: Uuid = row["message_id"].as_str().unwrap().parse().unwrap();
+            (id, notices.contains(&id))
+        })
+        .collect()
+}
+
+/// The waiting group copies for `to` themselves, in outbox order.
+fn waiting_group_copies(state: &State, to: NodeId) -> Vec<outbox::Entry> {
+    let ids: Vec<Uuid> = waiting_group_entries(state, to)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let outbox = state.outbox.lock().unwrap();
+    ids.into_iter()
+        .map(|id| outbox.group_entry_for_receipt(id, to).unwrap().clone())
+        .collect()
+}
+
+/// A summary that claims the peer holds only the create event, so an answer has history to send.
+fn claims_only_create(group: NodeId) -> Payload {
+    Payload::GroupHave {
+        group_id: group,
+        tips: vec![group],
+        count: 1,
+        digest: [9; 32],
+        version_hint: 1,
+        after: [0; 32],
+    }
+}
+
+#[tokio::test]
+async fn an_answer_removal_is_cancelled_when_the_removal_is_undone() {
+    let OwedRemoval {
+        mut b,
+        release,
+        group,
+        a,
+        c,
+        removal,
+        undo,
+        summary,
+    } = owed_removal(true, false).await;
+    let state = &b.node().state;
+    clear_owed_copy(state).await;
+    // Another copy for C, not a removal, waits in the same outbox.
+    let other = URL_SAFE_NO_PAD.encode(hex::decode(&log(&b, group).await[0]).unwrap());
+    let other = state
+        .queue_group(
+            c,
+            Payload::GroupEvents {
+                group_id: group,
+                events: vec![other],
+            },
+        )
+        .await
+        .unwrap();
+    state.answer_group(c, group, summary).await.unwrap();
+    let id = removal_notice_of(state, c, &removal);
+    let waiting = waiting_group_entries(state, c);
+    assert!(
+        waiting.iter().any(|(_, notice)| !notice),
+        "the answer queued no history copy"
+    );
+    assert!(
+        waiting.iter().any(|(_, notice)| *notice),
+        "the answer queued no removal notice"
+    );
+    {
+        let outbox = state.outbox.lock().unwrap();
+        for (copy, notice) in waiting {
+            let entry = outbox.group_entry_for_receipt(copy, c).unwrap();
+            assert_eq!(
+                entry.removal_answer, notice,
+                "only a removal notice is a removal answer"
+            );
+        }
+    }
+    state
+        .group_operation_raw(
+            Some(group),
+            Operation::NetworkEvents {
+                sender: a,
+                events: vec![URL_SAFE_NO_PAD.encode(undo.wire())],
+            },
+        )
+        .await
+        .unwrap();
+    state.sweep_removal_notices();
+    let now = outbox::now_ms().unwrap();
+    {
+        let outbox = state.outbox.lock().unwrap();
+        assert!(
+            !outbox.group_copy_live(id, now),
+            "the stale answer removal still waits"
+        );
+        assert!(
+            outbox.group_copy_live(other, now),
+            "the other waiting copy for C was cancelled"
+        );
+    }
+    release.notify_one();
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn a_published_removal_is_cancelled_when_the_removal_is_undone() {
+    let OwedRemoval {
+        mut b,
+        release,
+        group,
+        a,
+        c,
+        removal,
+        undo,
+        summary: _,
+    } = owed_removal(true, false).await;
+    let state = &b.node().state;
+    clear_owed_copy(state).await;
+    let other = URL_SAFE_NO_PAD.encode(hex::decode(&log(&b, group).await[0]).unwrap());
+    let other = state
+        .queue_group(
+            c,
+            Payload::GroupEvents {
+                group_id: group,
+                events: vec![other],
+            },
+        )
+        .await
+        .unwrap();
+    state
+        .publish_group(json!({
+            "recipients":[c],
+            "removed":[c],
+            "payload":Payload::GroupEvents {
+                group_id: group,
+                events: vec![URL_SAFE_NO_PAD.encode(removal.wire())],
+            },
+            "events":[hex::encode(removal.id())],
+        }))
+        .await;
+    let id = removal_notice_of(state, c, &removal);
+    state
+        .group_operation_raw(
+            Some(group),
+            Operation::NetworkEvents {
+                sender: a,
+                events: vec![URL_SAFE_NO_PAD.encode(undo.wire())],
+            },
+        )
+        .await
+        .unwrap();
+    state.sweep_removal_notices();
+    let now = outbox::now_ms().unwrap();
+    {
+        let outbox = state.outbox.lock().unwrap();
+        assert!(
+            !outbox.group_copy_live(id, now),
+            "the stale published removal still waits"
+        );
+        assert!(
+            outbox.group_copy_live(other, now),
+            "the other waiting copy for C was cancelled"
+        );
+    }
+    release.notify_one();
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn an_answer_removal_that_still_holds_is_not_cancelled() {
+    let OwedRemoval {
+        mut b,
+        release,
+        group,
+        c,
+        removal,
+        summary,
+        ..
+    } = owed_removal(true, false).await;
+    let state = &b.node().state;
+    clear_owed_copy(state).await;
+    state.answer_group(c, group, summary).await.unwrap();
+    let id = removal_notice_of(state, c, &removal);
+    state.sweep_removal_notices();
+    {
+        let outbox = state.outbox.lock().unwrap();
+        assert!(
+            outbox.group_copy_live(id, outbox::now_ms().unwrap()),
+            "a removal that still holds was cancelled"
+        );
+    }
+    release.notify_one();
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn a_published_removal_that_still_holds_is_not_cancelled() {
+    let OwedRemoval {
+        mut b,
+        release,
+        group,
+        c,
+        removal,
+        ..
+    } = owed_removal(true, false).await;
+    let state = &b.node().state;
+    clear_owed_copy(state).await;
+    state
+        .publish_group(json!({
+            "recipients":[c],
+            "removed":[c],
+            "payload":Payload::GroupEvents {
+                group_id: group,
+                events: vec![URL_SAFE_NO_PAD.encode(removal.wire())],
+            },
+            "events":[hex::encode(removal.id())],
+        }))
+        .await;
+    let id = removal_notice_of(state, c, &removal);
+    state.sweep_removal_notices();
+    {
+        let outbox = state.outbox.lock().unwrap();
+        assert!(
+            outbox.group_copy_live(id, outbox::now_ms().unwrap()),
+            "a removal that still holds was cancelled"
+        );
+    }
+    release.notify_one();
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn an_answer_removal_is_cancelled_between_queueing_and_its_recheck() {
+    let OwedRemoval {
+        mut b,
+        release,
+        group,
+        a,
+        c,
+        undo,
+        ..
+    } = owed_removal(true, false).await;
+    let state = &b.node().state;
+    clear_owed_copy(state).await;
+    let arrived = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let answer = groupnet::REMOVAL_QUEUED.scope(
+        (arrived.clone(), resume.clone()),
+        state.answer_group(c, group, claims_only_create(group)),
+    );
+    let change = async {
+        timeout(Duration::from_secs(10), arrived.notified())
+            .await
+            .unwrap();
+        let id = readmit_before_sweep(state, group, a, &undo).await;
+        resume.notify_one();
+        id
+    };
+    let (answer, id) = tokio::join!(answer, change);
+    answer.unwrap();
+    // The recheck after queueing cancelled it; no sweep ran.
+    assert_cancelled(state, id, c);
+    let waiting = waiting_group_entries(state, c);
+    assert!(
+        waiting.iter().any(|(_, notice)| !notice),
+        "the answer's history copy was lost"
+    );
+    release.notify_one();
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn a_published_removal_is_cancelled_between_queueing_and_its_recheck() {
+    let OwedRemoval {
+        mut b,
+        release,
+        group,
+        a,
+        c,
+        removal,
+        undo,
+        ..
+    } = owed_removal(true, false).await;
+    let state = &b.node().state;
+    clear_owed_copy(state).await;
+    let arrived = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let publish = groupnet::REMOVAL_QUEUED.scope(
+        (arrived.clone(), resume.clone()),
+        state.publish_group(json!({
+            "recipients":[c],
+            "removed":[c],
+            "payload":Payload::GroupEvents {
+                group_id: group,
+                events: vec![URL_SAFE_NO_PAD.encode(removal.wire())],
+            },
+            "events":[hex::encode(removal.id())],
+        })),
+    );
+    let change = async {
+        timeout(Duration::from_secs(10), arrived.notified())
+            .await
+            .unwrap();
+        let id = readmit_before_sweep(state, group, a, &undo).await;
+        resume.notify_one();
+        id
+    };
+    let ((), id) = tokio::join!(publish, change);
+    assert_cancelled(state, id, c);
+    release.notify_one();
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn a_removed_peer_far_behind_reaches_its_removal_on_the_next_page() {
+    use pathweft_core::group::EventBody;
+    let (mut a, mut b, mut c, group) = trio(false).await;
+    nothing_owed(&b, group).await;
+    let a_identity = Arc::clone(&a.node().state.identity);
+    let summary = summary_of(&c, b.id, group).await;
+    let (a_id, c_id) = (a.id, c.id);
+    // C keeps running to take in the first page, but sends B no summary any more: B must not
+    // answer on its own, or the final check could pass for the wrong reason. A's summaries are
+    // answered and B's copies delivered before A stops, while C can still take them. Catch-up
+    // is still running here, so it is not silenced.
+    stop_after_settling(&b, &[&c], &mut [&mut a], false).await;
+    let release = b.pause_outbox_worker().await;
+    let state = &b.node().state;
+    let received = || {
+        b.node().status()["group_network"]["summaries_received"]
+            .as_u64()
+            .unwrap()
+    };
+    let received_before = received();
+    // A chain of eleven events after A's promotion, then C's removal: more history than one
+    // answer page holds, so the removal is last in order.
+    let tip = log(&b, group)
+        .await
+        .iter()
+        .map(|wire| Event::decode(&hex::decode(wire).unwrap()).unwrap())
+        .find(|event| matches!(event.body(), EventBody::Promote(peer) if *peer == a_id))
+        .unwrap()
+        .id();
+    let mut parent = tip;
+    let mut events = Vec::new();
+    for index in 0..11 {
+        let event = Event::sign(
+            &a_identity,
+            *group.as_bytes(),
+            &[parent],
+            EventBody::Add {
+                identity: Identity::generate().unwrap().public_key(),
+                replaces: None,
+                label: format!("extra{index}"),
+            },
+        )
+        .unwrap();
+        parent = event.id();
+        events.push(URL_SAFE_NO_PAD.encode(event.wire()));
+    }
+    let removal = Event::sign(
+        &a_identity,
+        *group.as_bytes(),
+        &[parent],
+        EventBody::Remove(c_id),
+    )
+    .unwrap();
+    events.push(URL_SAFE_NO_PAD.encode(removal.wire()));
+    for batch in events.chunks(pathweft_core::MAX_GROUP_EVENTS) {
+        state
+            .group_operation_raw(
+                Some(group),
+                Operation::NetworkEvents {
+                    sender: a_id,
+                    events: batch.to_vec(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    clear_owed_copy(state).await;
+    state
+        .answer_group(c_id, group, summary.clone())
+        .await
+        .unwrap();
+    let removal_wire = URL_SAFE_NO_PAD.encode(removal.wire());
+    assert!(
+        !state
+            .outbox
+            .lock()
+            .unwrap()
+            .removal_notices()
+            .iter()
+            .any(|entry| entry
+                .group_events(&state.identity, state.contact(&c_id).unwrap())
+                .unwrap()
+                .1
+                == [removal_wire.clone()]),
+        "the removal fitted into the first page"
+    );
+    // The next summary carries the last event of this page as its cursor.
+    let answer = state
+        .group_operation_raw(
+            Some(group),
+            Operation::NetworkHave {
+                sender: c_id,
+                summary: summary.clone(),
+                answer: true,
+            },
+        )
+        .await
+        .unwrap();
+    let page: Vec<String> = serde_json::from_value(answer["events"].clone()).unwrap();
+    // Four copies: three full batches and a short one. The removal would be the fifth.
+    assert_eq!(page.len(), 11);
+    // The first page's copies are delivered (or gone) before the next page can be queued.
+    let copies = waiting_group_copies(state, c_id);
+    assert_eq!(copies.len(), 4);
+    let key = state.contact(&c_id).unwrap();
+    let batches: Vec<(Envelope, Uuid, Vec<String>)> = copies
+        .iter()
+        .map(|entry| {
+            let (_, events) = entry.group_events(&state.identity, key).unwrap();
+            (entry.packet.clone(), entry.message_id(), events)
+        })
+        .collect();
+    for entry in &copies {
+        state
+            .outbox
+            .lock()
+            .unwrap()
+            .cancel(entry.message_id())
+            .unwrap();
+    }
+    // C takes in the page as its peer would, so its own exchange keeps the last event as the
+    // page cursor.
+    for (packet, id, events) in batches {
+        c.node()
+            .state
+            .receive_group_payload(
+                b.id,
+                &packet,
+                id,
+                Payload::GroupEvents {
+                    group_id: group,
+                    events,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    // C's real cursor on its ORIGINAL summary: B must page by `after`, not by the summary's tip,
+    // because that tip makes the whole first page look known.
+    let next = c.node().state.with_cursor(b.id, group, summary.clone());
+    let cursor = Event::decode(&URL_SAFE_NO_PAD.decode(page.last().unwrap()).unwrap())
+        .unwrap()
+        .id();
+    assert_eq!(
+        c.node().state.group_network.exchange_cursor(b.id, group),
+        cursor,
+        "C's page cursor is not the last event it took in"
+    );
+    let Payload::GroupHave { after, .. } = &next else {
+        unreachable!()
+    };
+    assert_eq!(after, &cursor, "C's summary lost its cursor");
+    // The contrast: the same stale summary without the cursor gives the first page again.
+    let repeated = state
+        .group_operation_raw(
+            Some(group),
+            Operation::NetworkHave {
+                sender: c_id,
+                summary: summary.clone(),
+                answer: true,
+            },
+        )
+        .await
+        .unwrap();
+    let repeated: Vec<String> = serde_json::from_value(repeated["events"].clone()).unwrap();
+    assert_eq!(
+        repeated, page,
+        "the stale summary without its cursor repeats the first page"
+    );
+    c.stop().await;
+    assert_eq!(
+        received(),
+        received_before,
+        "C announced to B between the page and the final answer"
+    );
+    state.answer_group(c_id, group, next).await.unwrap();
+    removal_notice_of(state, c_id, &removal);
     release.notify_one();
     b.stop().await;
 }
@@ -997,4 +1557,92 @@ async fn a_return_reaches_the_removed_person_on_the_existing_link() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_return_reaches_the_removed_person_after_the_member_restarts() {
     return_through_member(true).await;
+}
+
+/// A stale summary from C that waits at B is answered, and the copy that answer queues for C
+/// is delivered, before C stops. The old order (stop C, then wait for B) left that copy in an
+/// outbox that could never reach the stopped peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_summary_waiting_at_b_is_answered_and_drained_before_c_stops() {
+    use pathweft_core::group::EventBody;
+    let (mut a, mut b, mut c, group) = trio(false).await;
+    nothing_owed(&b, group).await;
+    for peer in [&a, &b, &c] {
+        peer.node().state.quiet_catchup_for_test();
+    }
+    // A and C send nothing automatic; the stale summary is sent by hand below.
+    a.node().state.group_network.hold_announces_test(true);
+    c.node().state.group_network.hold_announces_test(true);
+    // C's summary as it is now: it will not name the promotion B writes next.
+    let stale = summary_of(&c, b.id, group).await;
+    // B's normal copy of the promotion reaches C first, so B's outbox for C is empty.
+    b.node()
+        .state
+        .group_operation_raw(Some(group), Operation::Write(EventBody::Promote(c.id)))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(30), async {
+        while !waiting_for(&b, c.id).await.is_empty() {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("B's normal copies never reached C");
+    // B holds its answer, so C's stale summary waits there; a fresh answer record for C
+    // makes the before/after check below mean something.
+    b.node().state.group_network.hold_announces_test(true);
+    b.node().state.group_network.forget_peer_group(c.id, group);
+    let completed = b.node().state.group_network.completed_len(c.id, group);
+    let answered = b.node().state.group_network.answered(c.id, group);
+    c.node()
+        .state
+        .send_group_control(b.id, stale)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(30), async {
+        while !b.node().state.group_network.pending_summary(c.id, group) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("C's stale summary never waited at B");
+    // B's outbox waits, so the copy that the answer queues can be seen.
+    let release = b.pause_outbox_worker().await;
+    b.node().state.group_network.hold_announces_test(false);
+    // The hold does not wake the exchange worker by itself.
+    b.node().state.group_network.set_interval_ms(5);
+    if timeout(Duration::from_secs(30), async {
+        while waiting_for(&b, c.id).await.is_empty() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_err()
+    {
+        panic!(
+            "B's answer to C queued no copy: pending {}, answered {}, completed {}, waiting {:?}",
+            b.node().state.group_network.pending_summary(c.id, group),
+            b.node().state.group_network.answered(c.id, group),
+            b.node().state.group_network.completed_len(c.id, group),
+            waiting_for(&b, c.id).await,
+        );
+    }
+    release.notify_one();
+    stop_after_settling(&b, &[], &mut [&mut c, &mut a], true).await;
+    assert!(
+        b.node().state.group_network.answered(c.id, group),
+        "B never answered C's stale summary"
+    );
+    assert!(
+        b.node().state.group_network.completed_len(c.id, group) > completed,
+        "B's answer to C was not recorded: {} was {}",
+        answered,
+        completed
+    );
+    assert_eq!(
+        waiting_for(&b, c.id).await,
+        [],
+        "a group copy waits for a stopped C"
+    );
+    b.stop().await;
 }

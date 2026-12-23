@@ -18,7 +18,8 @@ internal enum class GroupActionsMsg {
     BLOCK_TITLE, BLOCK_MESSAGE, BLOCK_ACTION, BLOCKED,
     UNBLOCK_TITLE, UNBLOCK_MESSAGE, UNBLOCK_ACTION, UNBLOCKED,
     LEAVE, LEAVE_TITLE, LEAVE_MESSAGE, LEAVE_MESSAGE_APP, LEAVE_ACTION, LEFT, ONLY_ADMIN_TITLE, ONLY_ADMIN_MESSAGE,
-    NOT_MEMBER, MEMBER_BLOCKED, INVITE_WAITS_TO_MEET, INVITE_ON_ITS_WAY, INVITE_WAITS, INVITE_REACHED, INVITE_REACHED_SOMEONE,
+    NOT_MEMBER, MEMBER_BLOCKED, INVITE_WAITS_TO_MEET, INVITE_WAITS_TO_MEET_NEARBY, INVITE_ON_ITS_WAY, INVITE_WAITS, INVITE_REACHED, INVITE_REACHED_SOMEONE,
+    INVITE_INTERNET, INVITE_FAR_HINT, INVITE_NEEDS_UPDATE, INVITE_TOO_LONG, INVITE_REACHED_INTERNET, INTERNET_OFF,
     INVITE_FULL_TITLE, INVITE_GROUP_FULL, INVITE_MEMBERS_FULL, INVITE_PHONE_FULL, INVITE_ALREADY_TITLE, INVITE_ALREADY,
     CHAT_LEFT,
     DELETE_CONTACT_TITLE, DELETE_CONTACT_MESSAGE, DELETE_CONTACT_ACTION, DELETE_CONTACT_DONE,
@@ -61,9 +62,17 @@ internal enum class GroupLeave {
 /**
  * An invitation this phone sent for a group and that waits for an answer: whom it invites, its phase (`outbound`:
  * not on the other phone yet; `delivered`), and whether that person's phone is next to this one now. [direct] is
- * null when it is not known. [offer] is null in the one `invitation` of an answer from before E-74.
+ * null when it is not known. [offer] is null in the one `invitation` of an answer from before E-74. 5C (A11): [lane]
+ * is the lane of the last request ("internet" or "nearby", null from an older node); [internetReachable] says that an
+ * invitation to them can go over the internet (null when not asked); [proofTooLong] that the group's history is too
+ * long for that (A10). 5E: [internetNeedsUpdate] that they are an internet contact whose side does not advertise
+ * internet groups yet (an old app, or an update that has not reached us).
  */
-internal data class GroupActionsInvitation(val contact: String, val phase: String, val direct: Boolean?, val offer: String? = null)
+internal data class GroupActionsInvitation(
+    val contact: String, val phase: String, val direct: Boolean?, val offer: String? = null,
+    val lane: String? = null, val internetReachable: Boolean? = null, val proofTooLong: Boolean = false,
+    val internetNeedsUpdate: Boolean = false,
+)
 
 /** The line on a group's page for one invitation that waits (E-74), by its offer; [person] is null when not known. */
 internal data class GroupInviteLine(val offer: String, val person: String?, val text: String)
@@ -186,7 +195,13 @@ internal object GroupActionsModel {
         val contact = row.optString("contact").takeIf { AppAccessProtocol.isValidNodeId(it) } ?: return null
         val phase = row.optString("phase").takeIf { it.isNotEmpty() } ?: return null
         val direct = if (row.has("direct") && !row.isNull("direct")) row.optBoolean("direct") else null
-        return GroupActionsInvitation(contact, phase, direct, row.optString("offer").takeIf { it.isNotEmpty() })
+        val reachable = if (row.has("internet_reachable") && !row.isNull("internet_reachable")) row.optBoolean("internet_reachable") else null
+        return GroupActionsInvitation(
+            contact, phase, direct, row.optString("offer").takeIf { it.isNotEmpty() },
+            lane = row.optString("lane").takeIf { it.isNotEmpty() }, internetReachable = reachable,
+            proofTooLong = row.optBoolean("internet_proof_too_long"),
+            internetNeedsUpdate = row.optBoolean("internet_needs_update"),
+        )
     }
 
     /**
@@ -197,14 +212,24 @@ internal object GroupActionsModel {
      */
     fun waitingLines(
         waiting: List<GroupsUse.PendingInvite>, sent: List<GroupActionsInvitation>, name: (String) -> String,
-        texts: GroupActionsTexts,
+        texts: GroupActionsTexts, internetChatOn: Boolean = true, internetContact: (String) -> Boolean = { false },
+        internetGroups: Boolean = GroupsUse.INTERNET_GROUPS, memberCount: Int? = null,
     ): List<GroupInviteLine> {
         // The one invitation of an older answer names no offer: it is the one that waits when only one waits.
         val older = sent.singleOrNull()?.takeIf { it.offer == null && waiting.size == 1 }
+        // The node refuses the internet lane unless members + this offer + the offers ahead of it
+        // fit in MOST_INTERNET_GROUP_MEMBERS. Its order (delivered, then sent over the internet,
+        // then expiry and offer id) is not in these rows, so every other waiting offer counts as
+        // ahead here: the hint then shows only when the lane is open under either counting.
+        val internetRoom = memberCount != null &&
+            memberCount + waiting.size <= GroupPagesModel.MOST_INTERNET_GROUP_MEMBERS
         return waiting.map { pending ->
             val invitation = sent.firstOrNull { it.offer == pending.offer } ?: older
             val person = invitation?.let { name(it.contact) }
-            GroupInviteLine(pending.offer, person, invitationText(pending.phase, invitation?.direct, person, texts))
+            GroupInviteLine(pending.offer, person,
+                invitationText(pending.phase, invitation?.direct, person, texts, invitation, internetGroups = internetGroups,
+                    internetChatOn = internetChatOn, internetContact = invitation?.let { internetContact(it.contact) } == true,
+                    internetRoom = internetRoom))
         }.sortedWith(compareBy({ it.person == null }, { it.person?.lowercase() }, { it.offer }))
     }
 
@@ -229,14 +254,69 @@ internal object GroupActionsModel {
     }
 
     /**
-     * The line below "Invite a person" for one invitation in [phase], to [person] (null when not known). Membership goes
-     * only straight between two phones, so while it has not reached them (`outbound`) and their phone is not next to
-     * this one ([direct] false) it says that it waits until the two phones meet.
+     * Whether an invitation to [contact] can go over the internet, from the `result` of
+     * `{"command":"network","contact":…}` (5C, A11): the node marks their row `internet_reachable` only when it can.
+     * Null when there is no row for them.
      */
-    fun invitationText(phase: String, direct: Boolean?, person: String?, texts: GroupActionsTexts): String = when {
+    fun internetReachable(network: JSONObject?, contact: String): Boolean? {
+        val people = network?.optJSONArray("people") ?: return null
+        for (index in 0 until people.length()) {
+            val row = people.optJSONObject(index) ?: continue
+            if (row.optString("id") == contact) return row.optBoolean("internet_reachable")
+        }
+        return null
+    }
+
+    /**
+     * Whether [contact] is an internet contact whose side does not advertise internet group work yet (an old app,
+     * or an update that has not reached us), from the `result` of
+     * `{"command":"network","contact":…}` (5E): the node marks their row `internet_needs_update`. Null when there is
+     * no row for them.
+     */
+    fun internetNeedsUpdate(network: JSONObject?, contact: String): Boolean? {
+        val people = network?.optJSONArray("people") ?: return null
+        for (index in 0 until people.length()) {
+            val row = people.optJSONObject(index) ?: continue
+            if (row.optString("id") == contact) return row.optBoolean("internet_needs_update")
+        }
+        return null
+    }
+
+    /**
+     * The line below "Invite a person" for one invitation in [phase], to [person] (null when not known). Nearby,
+     * membership goes only straight between two phones, so while it has not reached them (`outbound`) and their phone is
+     * not next to this one ([direct] false) it says that it waits until the two phones meet. 5C (A11): one whose last
+     * request went over the internet ([sent]'s lane) says so; one to an internet contact whose group history is too long
+     * for the internet says that it goes when they meet; and once groups can use the internet ([internetGroups],
+     * D-87) the "meet" line for somebody who is not connected over the internet says how to reach them from afar.
+     */
+    fun invitationText(
+        phase: String, direct: Boolean?, person: String?, texts: GroupActionsTexts, sent: GroupActionsInvitation? = null,
+        internetGroups: Boolean = GroupsUse.INTERNET_GROUPS, internetChatOn: Boolean = true, internetContact: Boolean = false,
+        internetRoom: Boolean = false,
+    ): String = when {
+        phase == "delivered" && person != null && sent?.lane == "internet" -> texts.text(GroupActionsMsg.INVITE_REACHED_INTERNET, person)
         phase == "delivered" && person != null -> texts.text(GroupActionsMsg.INVITE_REACHED, person)
         phase == "delivered" -> texts.text(GroupActionsMsg.INVITE_REACHED_SOMEONE)
         person == null -> texts.text(GroupActionsMsg.INVITE_WAITS)
+        sent?.lane == "internet" -> texts.text(GroupActionsMsg.INVITE_INTERNET, person)
+        direct == true -> texts.text(GroupActionsMsg.INVITE_ON_ITS_WAY, person)
+        sent?.proofTooLong == true && sent.internetReachable == true -> texts.text(GroupActionsMsg.INVITE_TOO_LONG, person)
+        // Connecting would not help an invitation whose history is too long for the internet anyway. An internet
+        // contact (reachable) gets no hint: they are already reachable that way. One whose app may be too old is told
+        // that instead, and when this phone's internet chat is off, how to turn it on (5C-2, 5E). "Turn on" only for
+        // somebody we have an internet connection with: without a binding it cannot help, so the hint stays. The
+        // far-away hint itself only when the group still fits the internet lane ([internetRoom], from
+        // waitingLines' member and offer counts); without room the plain meet line stands alone.
+        direct == false && internetGroups && sent?.internetReachable != true && sent?.proofTooLong != true -> when {
+            sent?.internetNeedsUpdate == true ->
+                texts.text(GroupActionsMsg.INVITE_WAITS_TO_MEET, person) + "\n\n" + texts.text(GroupActionsMsg.INVITE_NEEDS_UPDATE, person)
+            !internetChatOn && internetContact ->
+                texts.text(GroupActionsMsg.INVITE_WAITS_TO_MEET, person) + "\n\n" + texts.text(GroupActionsMsg.INTERNET_OFF)
+            internetRoom ->
+                texts.text(GroupActionsMsg.INVITE_WAITS_TO_MEET_NEARBY, person) + "\n\n" + texts.text(GroupActionsMsg.INVITE_FAR_HINT, person)
+            else -> texts.text(GroupActionsMsg.INVITE_WAITS_TO_MEET, person)
+        }
         direct == false -> texts.text(GroupActionsMsg.INVITE_WAITS_TO_MEET, person)
         else -> texts.text(GroupActionsMsg.INVITE_ON_ITS_WAY, person)
     }

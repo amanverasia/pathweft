@@ -73,6 +73,15 @@ struct Stage {
     page: u16,
     proof: Vec<String>,
     preview: Option<Value>,
+    /// A request for this stage went over the internet. Saved, so a restart keeps the
+    /// offer order and the lane. An older build cannot read a stage with this field; that is
+    /// accepted, as for `held_for_internet` (Play cannot downgrade).
+    #[serde(default, skip_serializing_if = "is_false")]
+    internet_sent: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl Stage {
@@ -98,6 +107,23 @@ impl Stage {
                 | Phase::Expired
                 | Phase::Joined
         )
+    }
+
+    /// The request this stage sends next, if any: its own offer while outbound, or the page it
+    /// is collecting and then the signed decision it owes. A queued request is written only
+    /// while this still names it, so a decision changed after queuing withdraws the old one.
+    fn current_request(&self) -> Option<(Kind, u16)> {
+        if self.outbound {
+            return (self.phase == Phase::Outbound).then_some((Kind::Offer, 0));
+        }
+        let kind = match self.phase {
+            Phase::Collecting => return Some((Kind::Fetch, self.page)),
+            Phase::Accepted => Kind::Accept,
+            Phase::Declined | Phase::NeedsAdmin => Kind::Decline,
+            _ => return None,
+        };
+        let decision = self.decision.as_ref()?;
+        (decision.packet_kind == kind).then_some((kind, 0))
     }
 
     fn decision_body(&self, owner: PublicKey) -> Result<Vec<u8>> {
@@ -152,33 +178,90 @@ impl Stage {
     }
 }
 
+/// What the internet route check and the invitation list need from a stage, without its proof
+/// or preview: a row can be built under the stage locks and checked after they are released.
+#[derive(Clone)]
+struct StageView {
+    peer: PublicKey,
+    group: NodeId,
+    offer: Uuid,
+    outbound: bool,
+    phase: Phase,
+    expires_ms: u64,
+    has_signed_offer: bool,
+    proof_len: usize,
+    request: Option<(Kind, u16)>,
+    internet_sent: bool,
+}
+
+impl StageView {
+    fn of(stage: &Stage) -> Self {
+        Self {
+            peer: stage.peer,
+            group: stage.group(),
+            offer: stage.offer(),
+            outbound: stage.outbound,
+            phase: stage.phase,
+            expires_ms: stage.reference.expires_ms,
+            has_signed_offer: stage.signed_offer.is_some(),
+            proof_len: stage.proof.len(),
+            request: stage.current_request(),
+            internet_sent: stage.internet_sent,
+        }
+    }
+}
+
 #[derive(Default)]
 struct PageRate(VecDeque<Instant>);
 
 impl PageRate {
-    fn allows(&self, now: Instant) -> bool {
+    /// Requests taken within the last hour.
+    fn within_hour(&self, now: Instant) -> usize {
         self.0
             .iter()
             .filter(|old| now.duration_since(**old) < HOUR)
             .count()
-            < crate::groups::BATCH_LIMIT
+    }
+
+    fn allows(&self, now: Instant) -> bool {
+        self.within_hour(now) < crate::groups::BATCH_LIMIT
             && self
                 .0
                 .back()
                 .is_none_or(|last| now.duration_since(*last) >= SPACING)
     }
 
+    /// The hourly allowance only, for requests that arrive over the internet: a relay may
+    /// deliver a batch at once, so the spacing between two exchanges does not apply.
+    fn allows_burst(&self, now: Instant) -> bool {
+        self.within_hour(now) < crate::groups::BATCH_LIMIT
+    }
+
+    /// Nearby exchanges: the hourly allowance and the spacing.
     fn take(&mut self, now: Instant) -> bool {
+        self.record(now, true)
+    }
+
+    /// Internet requests: the hourly allowance only, in the same record as nearby ones.
+    fn take_burst(&mut self, now: Instant) -> bool {
+        self.record(now, false)
+    }
+
+    fn record(&mut self, now: Instant, spacing: bool) -> bool {
         self.0.retain(|old| now.duration_since(*old) < HOUR);
-        if !self.allows(now) {
-            return false;
+        let allowed = if spacing {
+            self.allows(now)
+        } else {
+            self.allows_burst(now)
+        };
+        if allowed {
+            self.0.push_back(now);
         }
-        self.0.push_back(now);
-        true
+        allowed
     }
 }
 
-fn pace(rates: &Mutex<BTreeMap<NodeId, PageRate>>, peer: NodeId) -> Result<()> {
+fn pace_with(rates: &Mutex<BTreeMap<NodeId, PageRate>>, peer: NodeId, spacing: bool) -> Result<()> {
     let now = Instant::now();
     let mut rates = rates.lock().unwrap();
     rates.retain(|_, rate| {
@@ -186,11 +269,25 @@ fn pace(rates: &Mutex<BTreeMap<NodeId, PageRate>>, peer: NodeId) -> Result<()> {
             .back()
             .is_some_and(|last| now.duration_since(*last) < HOUR)
     });
-    ensure!(
-        rates.entry(peer).or_default().take(now),
-        "invitation exchange is paced"
-    );
+    let allowed = if spacing {
+        rates.entry(peer).or_default().take(now)
+    } else {
+        rates.entry(peer).or_default().take_burst(now)
+    };
+    ensure!(allowed, "invitation exchange is paced");
     Ok(())
+}
+
+/// The nearby lane: the hourly allowance and the spacing between exchanges.
+fn pace(rates: &Mutex<BTreeMap<NodeId, PageRate>>, peer: NodeId) -> Result<()> {
+    pace_with(rates, peer, true)
+}
+
+/// The internet lane: a relay may deliver several requests together after a phone was
+/// offline, so only the hourly allowance applies. It is the same per-peer record as `pace`,
+/// so both lanes together stay within `BATCH_LIMIT` an hour.
+fn pace_internet(rates: &Mutex<BTreeMap<NodeId, PageRate>>, peer: NodeId) -> Result<()> {
+    pace_with(rates, peer, false)
 }
 
 pub(super) struct Invitations {
@@ -210,6 +307,10 @@ pub(super) struct Invitations {
     // `polls` serializes all local exchanges, so only one adapter response can be due.
     pending_reply: Mutex<Option<PendingReply>>,
     pub(super) adapter_ready: Notify,
+    /// 5C (A8, A11): per stage, the lane of its last request, and the request that went over the
+    /// internet and still waits for its answer (in memory only: after a restart the schedule
+    /// starts again).
+    internet: Mutex<BTreeMap<(NodeId, Uuid), internet::Track>>,
 }
 
 struct PendingReply {
@@ -329,6 +430,7 @@ impl Invitations {
             polls: tokio::sync::Mutex::new(()),
             pending_reply: Mutex::default(),
             adapter_ready: Notify::new(),
+            internet: Mutex::default(),
         }
     }
 
@@ -589,6 +691,19 @@ impl State {
                 STAGE_BYTES,
             )?;
         }
+        Ok(())
+    }
+
+    /// Save a stage that is already closed (a pending Decline), without reviving it: its
+    /// place and its closed marker stay as they are.
+    fn save_closed_stage(&self, stage: Stage) -> Result<()> {
+        let marker = stage.marker();
+        self.write_stage(&self.closed_stage_path(marker)?, &stage)?;
+        self.invitations
+            .closed
+            .lock()
+            .unwrap()
+            .insert((marker.group, marker.offer), stage);
         Ok(())
     }
 
@@ -992,6 +1107,7 @@ impl State {
             page: 0,
             proof: serde_json::from_value(staged["proof"].clone())?,
             preview: None,
+            internet_sent: false,
         };
         let mut body = stage.reference.expires_ms.to_be_bytes().to_vec();
         body.extend(hex::decode(staged["add"].as_str().context("missing add")?)?);
@@ -1121,6 +1237,7 @@ impl State {
             page: 0,
             proof: Vec::new(),
             preview: None,
+            internet_sent: false,
         };
         self.reserve_stage(stage.clone(), now)?;
         drop(_operation);
@@ -1134,15 +1251,41 @@ impl State {
         if let Ok(now) = self.invite_now() {
             self.reap_stages(now)?;
         }
-        let stages = self.invitations.stages.lock().unwrap();
-        let closed = self.invitations.closed.lock().unwrap();
+        // Build the stage-only fields while the locks are held, without cloning the stages
+        // (and their proofs). The lane is worked out afterwards, so no std lock is held while
+        // another one is taken.
         let owner_key = self.identity.public_key();
-        let rows: Vec<_> = stages.values().chain(closed.values()).map(|stage| json!({
-            "group":stage.group(), "offer":stage.offer(), "peer":stage.peer,
-            "outbound":stage.outbound,"phase":stage.phase,"expires_ms":stage.reference.expires_ms,
-            "add_event_id":stage.add(owner_key).ok().map(hex::encode),
-            "preview":stage.preview,
-        })).collect();
+        let mut rows: Vec<(Value, StageView)> = {
+            let stages = self.invitations.stages.lock().unwrap();
+            let closed = self.invitations.closed.lock().unwrap();
+            stages
+                .values()
+                .chain(closed.values())
+                .map(|stage| {
+                    let row = json!({
+                        "group":stage.group(), "offer":stage.offer(), "peer":stage.peer,
+                        "outbound":stage.outbound,"phase":stage.phase,
+                        "expires_ms":stage.reference.expires_ms,
+                        "add_event_id":stage.add(owner_key).ok().map(hex::encode),
+                        "preview":stage.preview,
+                    });
+                    (row, StageView::of(stage))
+                })
+                .collect()
+        };
+        for (row, stage) in &mut rows {
+            // With internet groups off, the row keeps exactly the fields it had before 5C.
+            let internet = self.internet_membership(stage.peer.node_id())
+                || self.invitations.tracked_lane(stage.group, stage.offer)
+                    == Some(internet::Lane::Internet)
+                || stage.internet_sent;
+            if internet {
+                row["lane"] = json!(self.lane_of(stage));
+                row["internet_proof_too_long"] =
+                    json!(stage.outbound && stage.proof_len > internet::INTERNET_PROOF_EVENTS);
+            }
+        }
+        let rows: Vec<Value> = rows.into_iter().map(|(row, _)| row).collect();
         Ok(json!({
             "invitations":rows,
             "refused":self.invitations.refused.load(Ordering::Relaxed),
@@ -1410,7 +1553,9 @@ impl State {
     ) -> Result<Vec<Vec<u8>>> {
         let request = self.open_invite_packet(bytes, key)?;
         let body = self.verify_invite(&request, proof, key)?;
-        let responses = self.process_invitation(key, request, &body).await?;
+        let responses = self
+            .process_invitation(key, request, &body, internet::Lane::Nearby)
+            .await?;
         self.refuse_blocked(&key.node_id())?;
         let mut packets = vec![self.make_invite_proof(proof.group, proof.offer, key, binding)?];
         for response in responses {
@@ -1594,6 +1739,7 @@ impl State {
         peer: PublicKey,
         request: Invitation,
         body: &[u8],
+        lane: internet::Lane,
     ) -> Result<Vec<Invitation>> {
         let _operation = self.invitations.operations.lock().await;
         let now = self.invite_now()?;
@@ -1644,6 +1790,7 @@ impl State {
                     preview: None,
                     outbound: false,
                     unsolicited: true,
+                    internet_sent: false,
                 },
                 now,
             )?;
@@ -1665,6 +1812,23 @@ impl State {
             })
             .context("no matching outgoing invitation")?;
         self.require_live(stage.reference.expires_ms, now)?;
+        // 4.1 rule 3: a full group takes no further internet request from a non-member, so no
+        // page or add is produced for the 9th person. A repeated Accept for an offer already
+        // published (or refused as stale) is still answered: its reply may have been lost.
+        if lane == internet::Lane::Internet
+            && matches!(request.packet_kind, Kind::Fetch | Kind::Accept)
+            && self
+                .groups
+                .group_members(request.group)
+                .is_some_and(|members| {
+                    members.len() >= internet::INTERNET_GROUP_MAX
+                        && !members.contains(&peer.node_id())
+                })
+            && !(request.packet_kind == Kind::Accept
+                && matches!(stage.phase, Phase::Published | Phase::Stale))
+        {
+            bail!("the group is full");
+        }
         match request.packet_kind {
             Kind::Fetch => {
                 let index = u16::from_be_bytes(body.try_into().unwrap());
@@ -1689,10 +1853,24 @@ impl State {
                     final_page: end == stage.proof.len(),
                     events: wires.iter().map(Vec::as_slice).collect(),
                 };
-                Ok(vec![
-                    offer.clone(),
-                    self.sign_invite(&stage, Kind::Page, &page.encode()?)?,
-                ])
+                let page = self.sign_invite(&stage, Kind::Page, &page.encode()?)?;
+                if lane == internet::Lane::Internet {
+                    // A10: one reply per request, the page only (the invitee holds the signed
+                    // offer), and no proof longer than 24 events over the internet.
+                    ensure!(
+                        stage.proof.len() <= internet::INTERNET_PROOF_EVENTS,
+                        "invitation proof is too long for the internet"
+                    );
+                    // A8.4: an offer gets no answer, so its first Fetch shows it arrived.
+                    if stage.phase == Phase::Outbound {
+                        stage.phase = Phase::Delivered;
+                        self.save_stage(stage.clone())?;
+                    }
+                    self.invitations
+                        .lane(&stage, internet::Lane::Internet, true);
+                    return Ok(vec![page]);
+                }
+                Ok(vec![offer.clone(), page])
             }
             Kind::Accept => {
                 ensure!(
@@ -1828,16 +2006,49 @@ impl State {
             pace(&self.invitations.outbound_rate, peer)?;
             self.exchange_invite(&stage, route, request).await?
         } else {
-            ensure!(pinned && self.protected_links, "no direct invitation route");
-            self.seek_group_adapter(peer).await;
-            let (_, handle) = self
+            if pinned && self.protected_links {
+                self.seek_group_adapter(peer).await;
+            }
+            match self
                 .links
                 .group_adapter(peer)
-                .context("no direct invitation route")?;
-            pace(&self.invitations.outbound_rate, peer)?;
-            self.exchange_adapter_invite(handle, &stage, request)
-                .await?
+                .filter(|_| pinned && self.protected_links)
+            {
+                Some((_, handle)) => {
+                    pace(&self.invitations.outbound_rate, peer)?;
+                    self.exchange_adapter_invite(handle, &stage, request)
+                        .await?
+                }
+                // 5C (A8.1): no route and no adapter: the request goes over the internet, and
+                // its answer comes back as a separate packet.
+                None => return self.internet_invite_request(&stage, request).await,
+            }
         };
+        self.invitations.lane(
+            &stage,
+            internet::Lane::Nearby,
+            self.internet_membership(peer),
+        );
+        let result = self.apply_invite_answer(&stage, kind, &responses).await;
+        if result.is_ok() {
+            // A8.5: an answer on this lane ends the re-issue schedule too.
+            self.invitations.clear_waiting(stage.group(), stage.offer());
+        }
+        result
+    }
+
+    /// The checks and state changes for the answer to a request, shared by the nearby exchange
+    /// and by answers that arrive over the internet (A8.3). `before` is the stage as it was when
+    /// the request went out for the nearby exchange, but for an internet answer it is the stage
+    /// as it is when the answer arrives; an answer for a stage that has moved on since is
+    /// refused.
+    async fn apply_invite_answer(
+        &self,
+        before: &Stage,
+        kind: Kind,
+        responses: &[Invitation],
+    ) -> Result<()> {
+        let stage = before;
         let _operation = self.invitations.operations.lock().await;
         let now = self.invite_now()?;
         let mut stage = self
@@ -1851,7 +2062,7 @@ impl State {
             "inviter is blocked"
         );
         let owner = self.identity.public_key();
-        match (kind, responses.as_slice()) {
+        match (kind, responses) {
             (Kind::Fetch, [offer, page])
                 if offer.packet_kind == Kind::Offer && page.packet_kind == Kind::Page =>
             {
@@ -2066,9 +2277,12 @@ impl State {
         for stage in stages.into_iter().chain(closed) {
             let _ = self.poll_invitation(&stage).await;
         }
+        // Tracks of stages that closed are no longer useful; do this with no lock held.
+        self.invitations.trim_tracks();
     }
 }
 
+mod internet;
 #[cfg(test)]
 mod several_tests;
 
@@ -2394,7 +2608,7 @@ mod tests {
         let body = signed.verify(a.key, r.key, None).unwrap();
         assert!(
             state
-                .process_invitation(a.key, signed, &body)
+                .process_invitation(a.key, signed, &body, internet::Lane::Nearby)
                 .await
                 .is_err()
         );
@@ -3412,7 +3626,7 @@ mod tests {
         state.open_invitations_at(floor - 1).unwrap();
         assert!(state.invite_now().is_ok());
         let error = state
-            .process_invitation(admin.key, replay, &body)
+            .process_invitation(admin.key, replay, &body, internet::Lane::Nearby)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("closed"), "{error}");
@@ -3911,6 +4125,24 @@ mod tests {
     }
 
     #[test]
+    fn invitation_burst_pacer_skips_only_the_spacing() {
+        let mut rate = PageRate::default();
+        let start = Instant::now();
+        // A batch of requests arrives together: no spacing between them.
+        assert!(rate.take_burst(start));
+        assert!(rate.take_burst(start));
+        for _ in 2..crate::groups::BATCH_LIMIT {
+            assert!(rate.take_burst(start));
+        }
+        // The hour's allowance is shared and still holds.
+        assert!(!rate.take_burst(start));
+        assert!(rate.take_burst(start + HOUR));
+        // The nearby lane in the same record still waits for the spacing.
+        assert!(!rate.take(start + HOUR));
+        assert!(rate.take(start + HOUR + SPACING));
+    }
+
+    #[test]
     fn invitation_clock_rejects_unset_and_rollback_until_it_catches_up() {
         let floor = sessions::CLOCK_SET_MS + MAX_WAIT_MS;
         for raw in [0, floor - 1] {
@@ -3974,6 +4206,7 @@ mod tests {
                 "channel": "c".repeat(pathweft_core::MAX_CHANNEL_BYTES),
                 "members": vec![recipient.id(); pathweft_core::group::MAX_MEMBERS]
             })),
+            internet_sent: true,
         };
         let bytes = serde_json::to_vec(&stage).unwrap();
         println!("invitation staging bytes: {}", bytes.len());

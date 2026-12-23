@@ -123,13 +123,14 @@ impl Live {
 /// `kind: 7997` `pw1.` carrier, enforces endpoint-only ingress, authenticates
 /// the Pathweft envelope (and any nested `Payload::Redelivery` packet) against
 /// the pinned `sender_public_key` via `Identity::open`, and enforces the Phase 2
-/// personal payload allowlist before returning `VerifiedWork`. (Double Ratchet
+/// endpoint payload allowlist before returning `VerifiedWork`. (Double Ratchet
 /// decryption of `Payload::Secure` and endpoint session/inbox commits stay in
 /// the Phase 2 endpoint dispatcher.)
 pub struct CoreEventVerifier {
     local_identity: Arc<Identity>,
     live: Option<Live>,
     routes: BTreeMap<[u8; 32], PeerRoute>,
+    pub(super) internet_groups: bool,
 }
 
 impl CoreEventVerifier {
@@ -138,6 +139,7 @@ impl CoreEventVerifier {
             local_identity,
             live: None,
             routes: BTreeMap::new(),
+            internet_groups: false,
         }
     }
 
@@ -147,6 +149,7 @@ impl CoreEventVerifier {
         controls: tokio::sync::mpsc::Sender<VerifiedControl>,
     ) -> Self {
         let mut v = Self::new(store.id.clone());
+        v.internet_groups = store.internet_groups;
         v.live = Some(Live {
             store,
             controls,
@@ -257,6 +260,16 @@ impl EventVerifier for CoreEventVerifier {
             return Ok(None);
         };
         let message_id = match payload {
+            Payload::GroupMsg(_)
+            | Payload::GroupMsgReceipt(_)
+            | Payload::GroupMsgReceiptRequest(_)
+            | Payload::GroupEvents { .. }
+            | Payload::GroupHave { .. }
+            | Payload::GroupInvitation(_)
+                if self.internet_groups =>
+            {
+                envelope.id
+            }
             Payload::Text { .. }
             | Payload::Receipt { .. }
             | Payload::ReceiptRequest { .. }
@@ -273,9 +286,22 @@ impl EventVerifier for CoreEventVerifier {
                 let Ok(inner) = self.local_identity.open(route.sender_public_key, &packet) else {
                     return Ok(None);
                 };
+                if !self.internet_groups
+                    && matches!(
+                        inner,
+                        Payload::GroupMsg(_)
+                            | Payload::GroupEvents { .. }
+                            | Payload::GroupHave { .. }
+                    )
+                {
+                    return Ok(None);
+                }
                 if !matches!(
                     inner,
                     Payload::Text { .. }
+                        | Payload::GroupMsg(_)
+                        | Payload::GroupEvents { .. }
+                        | Payload::GroupHave { .. }
                         | Payload::Hello { .. }
                         | Payload::Secure { .. }
                         | Payload::SessionReset { .. }

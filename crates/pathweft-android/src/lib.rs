@@ -237,6 +237,9 @@ struct Bridge {
     internet_limits: Arc<Mutex<internet::Limits>>,
     host: Option<Host>,
     events: Arc<Mutex<EventBuffer>>,
+    /// Test only: opt in to the internet-groups features (D-87 keeps them off in production).
+    #[cfg(test)]
+    internet_groups: bool,
 }
 
 fn identity(directory: &Path) -> Result<Identity> {
@@ -257,6 +260,43 @@ fn saved_identity(directory: &Path, filename: &str) -> Result<Identity> {
 }
 
 impl Bridge {
+    /// Test only: turn the internet-groups features on before the node starts.
+    #[cfg(test)]
+    fn internet_groups(&mut self, on: bool) {
+        self.internet_groups = on;
+    }
+
+    /// What `InternetHost::start` needs for the internet-groups opt-in.
+    #[cfg(test)]
+    fn groups_opt_in(&self) -> internet::Groups {
+        self.internet_groups
+    }
+    #[cfg(not(test))]
+    fn groups_opt_in(&self) -> internet::Groups {
+        internet::Groups
+    }
+
+    /// Test only: hold internet membership summary starts (design A7).
+    #[cfg(test)]
+    fn hold_internet_starts(&self, hold: bool) {
+        self.host
+            .as_ref()
+            .expect("node is stopped")
+            .node
+            .hold_internet_starts(hold);
+    }
+
+    /// Test only: cancel the group control rows queued by local membership writes.
+    #[cfg(test)]
+    fn cancel_group_logs(&self) -> usize {
+        self.host
+            .as_ref()
+            .expect("node is stopped")
+            .node
+            .cancel_group_logs_for_test()
+            .unwrap()
+    }
+
     fn dispatch(&mut self, directory: &Path, operation: &str, payload: &str) -> Result<Response> {
         if operation.starts_with("internet_") {
             return Ok(internet::dispatch(self, directory, operation, payload));
@@ -403,6 +443,7 @@ impl Bridge {
                     identity,
                     self.network.clone(),
                     self.internet_limits.clone(),
+                    self.groups_opt_in(),
                 ));
                 self.host = Some(Host {
                     internet,

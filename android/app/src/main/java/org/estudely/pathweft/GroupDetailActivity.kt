@@ -9,6 +9,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.Gravity
 import android.view.View
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.Button
@@ -37,6 +38,8 @@ class GroupDetailActivity : Activity() {
     private lateinit var body: LinearLayout
     private lateinit var reachLine: TextView
     private lateinit var aboutLine: TextView
+    private lateinit var internetLimitNote: TextView
+    private lateinit var internetOffNote: TextView
     private lateinit var openChat: ActionButton
     private lateinit var invite: ActionButton
     private lateinit var inviteRows: KeyedRows<GroupInviteLine>
@@ -110,9 +113,26 @@ class GroupDetailActivity : Activity() {
             visibility = View.GONE
         }
         aboutLine = look.pageNote(this).apply { setPadding(look.px(20f), 0, look.px(20f), 0); visibility = View.GONE }
+        internetLimitNote = look.pageNote(this).apply { setPadding(look.px(20f), 0, look.px(20f), 0); visibility = View.GONE }
+        internetOffNote = look.pageNote(this).apply {
+            setPadding(look.px(20f), 0, look.px(20f), 0)
+            visibility = View.GONE
+            // Only this note opens Settings → Internet chat; a tap does nothing else.
+            setOnClickListener { startActivity(Intent(this@GroupDetailActivity, InternetSettingsActivity::class.java)) }
+            // TalkBack hears what the tap does, as for a row's tap (no "button" role: other notes have none).
+            accessibilityDelegate = object : View.AccessibilityDelegate() {
+                override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
+                    super.onInitializeAccessibilityNodeInfo(host, info)
+                    info.addAction(AccessibilityNodeInfo.AccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK,
+                        getString(R.string.group_actions_open_internet_settings)))
+                }
+            }
+        }
         problem = look.pageNote(this).apply { setTextColor(look.wait); visibility = View.GONE }
         body.addView(reachLine)
         body.addView(aboutLine)
+        body.addView(internetLimitNote)
+        body.addView(internetOffNote)
         body.addView(problem)
         openChat = ActionButton(this, look, R.string.group_chat_open, R.drawable.ic_chat).apply {
             id = R.id.group_chat_open
@@ -284,6 +304,12 @@ class GroupDetailActivity : Activity() {
         val chat = shown.channel == AppAccessProtocol.CHAT_CHANNEL
         // A group of the built-in chat that the person left stays readable until it is forgotten (E-66).
         aboutLine.showText(GroupsUse.aboutLine(shown)?.let { getString(it) })
+        // Notes only when they apply (5E): too many members for internet delivery, or internet chat off with an
+        // internet contact in the group. The second opens Settings → Internet chat.
+        val internetNotes = GroupPagesModel.internetNotes(shown, reach.takeIf { shown.ownerIsMember }, NodeController.internet, texts,
+            actionTexts, blocked = blocked)
+        internetLimitNote.showText(internetNotes.firstOrNull { !it.internetSettings }?.text)
+        internetOffNote.showText(internetNotes.firstOrNull { it.internetSettings }?.text)
         val builtIn = shown.ownerIsMember && chat
         openChat.visibility = if (chat) View.VISIBLE else View.GONE
         // Who is in reach is asked only of a member: the node reports nobody's reach to somebody who left.
@@ -298,7 +324,9 @@ class GroupDetailActivity : Activity() {
         val person = { id: String -> shown.members.firstOrNull { it.id == id }?.let { GroupPagesModel.memberName(it, pinned.ids, pinned.names) }
             ?: pinned.names[id]?.let { FeedText.clean(it, GroupsUse.NAME_CAP) }?.takeIf { it.isNotBlank() } ?: SavedMessages.shortId(id) }
         // An invitation goes only straight between two phones: without a direct link it waits until they meet.
-        inviteRows.show(if (builtIn) GroupActionsModel.waitingLines(shown.pendingInvites, invitations, person, actionTexts) else emptyList())
+        inviteRows.show(if (builtIn) GroupActionsModel.waitingLines(shown.pendingInvites, invitations, person, actionTexts,
+            NodeController.internet.enabled, { id -> NodeController.internet.bound(id) },
+            memberCount = shown.members.size) else emptyList())
         keyRows.show(if (keysError.isEmpty()) shown.keyChanges else emptyList())
         val anyKeys = shown.keyChanges.isNotEmpty() || keysError.isNotEmpty()
         keysHeading.visibility = if (anyKeys) View.VISIBLE else View.GONE

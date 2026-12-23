@@ -49,8 +49,10 @@ internal data class ChatPersonReach(val path: Path?, val looking: Boolean, val r
     }
 }
 
-/** How many of the other members of a group are in reach now (`group_reach`). */
-internal data class ChatGroupReach(val total: Int, val inReach: Int) {
+/** How many of the other members of a group are in reach now (`group_reach`), and how many only by internet relay. */
+internal data class ChatGroupReach(
+    val total: Int, val inReach: Int, val byInternet: Int = 0, val internetOverLimit: Boolean = false,
+) {
     companion object {
         fun parse(result: JSONObject): ChatGroupReach? {
             val members = result.optJSONArray("members")
@@ -58,7 +60,13 @@ internal data class ChatGroupReach(val total: Int, val inReach: Int) {
             val listed = List(members?.length() ?: 0) { members!!.optJSONObject(it) }.filterNotNull()
             val total = (if (result.has("total")) result.optInt("total") else listed.size).coerceAtLeast(0)
             val inReach = if (result.has("in_reach")) result.optInt("in_reach") else listed.count { it.optBoolean("in_reach") }
-            return ChatGroupReach(total, inReach.coerceIn(0, total))
+            val overLimit = result.optBoolean("internet_over_limit")
+            // A member counts by internet only when the node calls them reachable, they have no nearby path,
+            // and the group is not too large for internet delivery (5E).
+            val byInternet = if (overLimit) 0 else listed.count {
+                it.optString("internet") == "reachable" && !it.optBoolean("in_reach")
+            }
+            return ChatGroupReach(total, inReach.coerceIn(0, total), byInternet, overLimit)
         }
     }
 }
@@ -189,8 +197,8 @@ internal enum class ChatMsg {
     DESC_INTERNET,
     LINK_INTERNET,
     HEADER_DIRECT, HEADER_HOPS, HEADER_THROUGH_OTHERS, HEADER_IN_REACH, HEADER_FIXED, HEADER_WITH_LINK, HEADER_LOOKING, HEADER_NO_PATH,
-    HEADER_LAST_REACHED, HEADER_OFF, HEADER_MEMBERS, HEADER_ALONE, YESTERDAY,
-    DESC_IN_REACH_PATH, DESC_AWAY, DESC_AWAY_LOOKING, DESC_AWAY_REACHED, DESC_OFF, DESC_GROUP, DESC_GROUP_ALONE,
+    HEADER_LAST_REACHED, HEADER_OFF, HEADER_MEMBERS, HEADER_MEMBERS_INTERNET, HEADER_ALONE, YESTERDAY,
+    DESC_IN_REACH_PATH, DESC_AWAY, DESC_AWAY_LOOKING, DESC_AWAY_REACHED, DESC_OFF, DESC_GROUP, DESC_GROUP_INTERNET, DESC_GROUP_ALONE,
     PATH_DIRECT, PATH_ONE_DEVICE, PATH_OTHER_DEVICES, PATH_THROUGH_OTHERS, PATH_FIXED, PATH_WITH_LINK,
     LINK_BLUETOOTH, LINK_SAME_WIFI, LINK_WIFI_AWARE, LINK_WIFI_DIRECT, LINK_DIRECT_WIFI, LINK_OTHER,
     STATUS_WAITING, STATUS_ON_ITS_WAY, STATUS_DELIVERED, STATUS_DELIVERED_SOME, STATUS_NOT_DELIVERED, STATUS_NOT_CONFIRMED, STATUS_CANCELLED,
@@ -198,11 +206,12 @@ internal enum class ChatMsg {
     SENT, SENT_BLUETOOTH, SENT_WIFI, SENT_OTHER, SENT_FIXED, SENT_MAILBOX,
     THROUGH_DIRECT, THROUGH_ONE, THROUGH_MANY, THROUGH_OTHERS, THROUGH_UNKNOWN,
     CONFIRMED, NOT_CONFIRMED, WAITS_FOR_PATH, ABOUT_TO_GO_OUT, EXPIRED, GAVE_UP, CANCELLED, STATE_UNKNOWN,
-    MEMBER_ON_ITS_WAY, MEMBER_WAITING, MEMBER_EXPIRED, MEMBER_CANCELLED, MEMBER_REMOVED, MEMBER_SKIPPED, MEMBER_UNKNOWN,
+    MEMBER_ON_ITS_WAY, MEMBER_WAITING, MEMBER_WAITING_RECIPIENT, MEMBER_INTERNET_NONE, MEMBER_INTERNET_SIZE,
+    MEMBER_EXPIRED, MEMBER_CANCELLED, MEMBER_REMOVED, MEMBER_SKIPPED, MEMBER_UNKNOWN,
     DETAIL_SENT, DETAIL_SENT_AT, DETAIL_MAILBOX, DETAIL_MAILBOX_AT, DETAIL_THROUGH, DETAIL_CONFIRMED,
     OVER_BLUETOOTH, OVER_WIFI, OVER_OTHER, OVER_FIXED,
     SEALED, SEALED_UNKNOWN, CONFIRMED_AFTER, GOES_OUT_BY_ITSELF, RECEIVED, HISTORY_UNAVAILABLE, SAVED_HERE_ONLY,
-    RECEIPTS, RETRACTED, YOU, EMPTY, NO_PEERS, OLDER, NEWER, HINT, HOLD_HINT,
+    RECEIPTS, RETRACTED, YOU, EMPTY, NO_PEERS, RETURN_GAP, OLDER, NEWER, HINT, HOLD_HINT,
     DESC_SAY, TAP_OPEN, TAP_CLOSE, TAP_OPEN_RECEIVED, TAP_CLOSE_RECEIVED,
 }
 
@@ -213,6 +222,7 @@ internal val CHAT_SHARED_TEXTS: Map<ChatMsg, String> = mapOf(
     ChatMsg.YOU to "group_chat_author",
     ChatMsg.EMPTY to "group_chat_empty",
     ChatMsg.NO_PEERS to "group_chat_no_peers",
+    ChatMsg.RETURN_GAP to "group_chat_return_gap",
     ChatMsg.OLDER to "group_chat_older",
     ChatMsg.NEWER to "group_chat_newer",
 )
@@ -262,6 +272,9 @@ internal object ChatModel {
             val reach = input.members ?: return ChatHeader(title, ChatHeaderLine.None, null, title)
             if (reach.total == 0) return ChatHeader(title, ChatHeaderLine.None, texts.text(ChatMsg.HEADER_ALONE), texts.text(ChatMsg.DESC_GROUP_ALONE, title))
             val dots = if (reach.total <= MOST_DOTS) List(reach.total) { it < reach.inReach } else emptyList()
+            if (reach.byInternet > 0) return ChatHeader(title, ChatHeaderLine.Members(dots),
+                texts.text(ChatMsg.HEADER_MEMBERS_INTERNET, reach.inReach, reach.total, reach.byInternet),
+                texts.text(ChatMsg.DESC_GROUP_INTERNET, title, reach.inReach, reach.total, reach.byInternet))
             return ChatHeader(title, ChatHeaderLine.Members(dots), texts.text(ChatMsg.HEADER_MEMBERS, reach.inReach, reach.total),
                 texts.text(ChatMsg.DESC_GROUP, title, reach.inReach, reach.total))
         }
@@ -341,7 +354,17 @@ internal object ChatModel {
         if (page.messages.isEmpty()) items += ChatItem.Note("empty", texts.text(if (input.alone) ChatMsg.NO_PEERS else ChatMsg.EMPTY))
         val seen = HashMap<String, Int>()
         var before: String? = null
-        for (message in page.messages) {
+        val gaps = if (input.group) page.returnGaps.groupingBy { it }.eachCount() else emptyMap()
+        // Keyed by the message below the divider, so a new arrival does not rebuild it (E-83 L6).
+        fun showGaps(index: Int) {
+            val below = page.messages.getOrNull(index)?.let { "${it.author}:${it.id}" } ?: "end"
+            repeat(gaps[index] ?: 0) { number ->
+                items += ChatItem.Note("gap:$below:$number", texts.text(ChatMsg.RETURN_GAP))
+                before = null
+            }
+        }
+        for ((index, message) in page.messages.withIndex()) {
+            showGaps(index)
             val base = "${message.author}:${message.id}"
             val copy = seen.merge(base, 1, Int::plus)!!
             val key = if (copy == 1) base else "$base:$copy"
@@ -349,6 +372,7 @@ internal object ChatModel {
             if (message.id in input.opened) trace(input, message, key, title, clock, texts)?.let { items += it }
             before = message.author
         }
+        showGaps(page.messages.size)
         // Only below the newest message, where the person reads and where every one of them is above (E-72).
         if (input.group && input.earlier > 0 && !input.newer && page.messages.isNotEmpty()) {
             items += ChatItem.Earlier("earlier", texts.plural(ChatPlural.EARLIER, input.earlier, input.earlier))
@@ -379,7 +403,7 @@ internal object ChatModel {
         val time = if (message.timeMs > 0) clock.short(message.timeMs) else ""
         val detail = input.internet.detail(message.id, message.state, input.id, noPath(input))
         val (status, tone) = if (!mine || retracted) null to ChatTone.SOFT
-            else if (input.group) groupStatus(message.deliveries, texts)
+            else if (input.group) groupStatus(message.deliveries, texts, input.internet, message.id)
             else if (detail == ChatMsg.INTERNET_LEFT) texts.text(ChatMsg.STATUS_WAITING_RECIPIENT) to ChatTone.LIVE
             else if (detail != null) texts.text(ChatMsg.STATUS_WAITING) to ChatTone.ATTENTION
             else personalStatus(message.state, texts, message.gaveUp || (message.state == "expired" && message.left != null), noPath(input))
@@ -433,15 +457,28 @@ internal object ChatModel {
         else -> null to ChatTone.SOFT
     }
 
-    /** The same for a group, over the copies of all members. Only confirmed copies count as delivered. */
-    fun groupStatus(copies: List<GroupChat.Copy>?, texts: ChatTexts): Pair<String?, ChatTone> {
+    /**
+     * The same for a group, over the copies of all members. Only confirmed copies count as delivered. When nobody has
+     * it yet and every copy still out is at an internet relay (5E, `group_deliveries`), it says that instead.
+     */
+    fun groupStatus(
+        copies: List<GroupChat.Copy>?, texts: ChatTexts, internet: InternetModel? = null, message: String? = null,
+    ): Pair<String?, ChatTone> {
         if (copies == null) return null to ChatTone.SOFT
         if (copies.isEmpty()) return texts.text(ChatMsg.STATUS_SAVED_HERE) to ChatTone.SOFT
         val delivered = copies.count { it.state == "delivered" }
         val moving = copies.any { it.state == "in_flight" || it.state == "unconfirmed" }
         val waiting = copies.any { it.state == "queued" }
+        // Every copy still out waits for its recipient at a relay: only an internet status says so, and a copy that
+        // the group outbox calls delivered, expired, cancelled or skipped keeps its own text (5E). A copy handed to a
+        // relay is "unconfirmed", so it counts too; an in_flight copy never does, and keeps "On its way".
+        val relayModel = internet
+        val atRelays = message != null && relayModel != null && copies.all { it.state == "delivered" ||
+            (it.state in setOf("queued", "unconfirmed") &&
+                relayModel.groupDelivery(message, it.member) == "waiting_for_recipient") }
         return when {
             delivered == copies.size -> texts.text(ChatMsg.STATUS_DELIVERED) to ChatTone.SOFT
+            delivered == 0 && atRelays -> texts.text(ChatMsg.STATUS_WAITING_RECIPIENT) to ChatTone.LIVE
             delivered == 0 && moving -> texts.text(ChatMsg.STATUS_ON_ITS_WAY) to ChatTone.LIVE
             delivered == 0 && waiting -> texts.text(ChatMsg.STATUS_WAITING) to ChatTone.ATTENTION
             delivered == 0 -> texts.text(ChatMsg.STATUS_NOT_DELIVERED) to ChatTone.ATTENTION
@@ -475,7 +512,7 @@ internal object ChatModel {
         }
         val copies = message.deliveries
         val steps = copies.orEmpty().sortedWith(compareBy({ member(it.member, input).lowercase() }, { it.member }))
-            .map { memberStep(it, member(it.member, input), sealed, clock, texts) }
+            .map { memberStep(it, member(it.member, input), sealed, clock, texts, input.internet, message.id) }
         val footer = sentences(listOfNotNull(sealedText,
             when {
                 copies == null -> texts.text(ChatMsg.HISTORY_UNAVAILABLE)
@@ -539,8 +576,25 @@ internal object ChatModel {
         }
     }
 
-    private fun memberStep(copy: GroupChat.Copy, name: String, sealed: Long?, clock: Clock, texts: ChatTexts): ChatStep {
-        val (dot, line) = when (copy.state) {
+    private fun memberStep(
+        copy: GroupChat.Copy, name: String, sealed: Long?, clock: Clock, texts: ChatTexts,
+        internet: InternetModel? = null, message: String? = null,
+    ): ChatStep {
+        // What the internet says about this member's copy (5E). The group outbox wins: a copy it calls delivered,
+        // expired or cancelled keeps its own text, and a nearby exchange in flight is "on its way". A copy handed to a
+        // relay is "unconfirmed" (the core's `internet_started`), so "waiting for recipient" covers that too;
+        // "no_relay" and "size_failure" are said only while the copy is still queued.
+        val relayed = if (message == null) null else internet?.groupDelivery(message, copy.member)
+        val internetLine = relayed?.let {
+            when {
+                it == "waiting_for_recipient" && copy.state in setOf("queued", "unconfirmed") ->
+                    texts.text(ChatMsg.MEMBER_WAITING_RECIPIENT, name)
+                it == "no_relay" && copy.state == "queued" -> texts.text(ChatMsg.MEMBER_INTERNET_NONE, name)
+                it == "size_failure" && copy.state == "queued" -> texts.text(ChatMsg.MEMBER_INTERNET_SIZE, name)
+                else -> null
+            }
+        }
+        val (dot, line) = if (internetLine != null) ChatDot.RING_WAIT to internetLine else when (copy.state) {
             "delivered" -> ChatDot.FILLED to texts.text(ChatMsg.CONFIRMED, name)
             "in_flight", "unconfirmed" -> ChatDot.RING_LIVE to texts.text(ChatMsg.MEMBER_ON_ITS_WAY, name)
             "queued" -> ChatDot.RING_WAIT to texts.text(ChatMsg.MEMBER_WAITING, name)
@@ -567,7 +621,9 @@ internal object ChatModel {
             listOfNotNull(base, through(left, texts)?.second?.let { texts.text(ChatMsg.DETAIL_THROUGH, it.lowercase()) }).joinToString("")
         }
         val confirmed = copy.confirmedMs?.takeIf { copy.state == "delivered" }?.let { texts.text(ChatMsg.DETAIL_CONFIRMED, clock.precise(it, sealed)) }
-        val detail = listOfNotNull(sent, confirmed).takeIf { it.isNotEmpty() }?.let { sentences(it) }
+        val relayDetail = if (internetLine != null && relayed == "waiting_for_recipient") texts.text(ChatMsg.INTERNET_LEFT) else null
+        val detail = if (relayDetail != null) relayDetail
+            else listOfNotNull(sent, confirmed).takeIf { it.isNotEmpty() }?.let { sentences(it) }
         return ChatStep(dot, null, line, detail)
     }
 

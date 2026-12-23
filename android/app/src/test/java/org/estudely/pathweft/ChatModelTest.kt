@@ -2,6 +2,7 @@ package org.estudely.pathweft
 
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -72,9 +73,71 @@ class ChatModelTest {
     private fun inGroup(
         page: GroupChat.Page? = GroupChat.Page(emptyList(), null), members: ChatGroupReach? = null, opened: Set<String> = emptySet(),
         alone: Boolean = false, earlier: Int = 0, older: Boolean = false, newer: Boolean = false, holdHint: Boolean = false,
+        internet: InternetModel = InternetModel(),
     ) = ChatModel.build(ChatInput(id = group, group = true, name = "Lake trip", me = me, names = names, page = page, running = true,
         members = members, opened = opened, alone = alone, nowMs = now, times = times, earlier = earlier, older = older,
-        newer = newer, internet = InternetModel(), holdHint = holdHint), ChatXmlTexts)
+        newer = newer, internet = internet, holdHint = holdHint), ChatXmlTexts)
+
+    private fun returnedChat(gaps: String? = null): List<String> {
+        val result = JSONObject().put("messages", org.json.JSONArray().apply {
+            for (n in 1..3) put(JSONObject().put("kind", "message").put("message_id", "m$n")
+                .put("author", anna).put("text", "Message $n"))
+        })
+        if (gaps != null) result.put("return_gaps", org.json.JSONArray(gaps))
+        val items = inGroup(GroupChat.page(result, 0)).items
+        assertEquals(items.size, items.map { it.key }.distinct().size)
+        return items.map {
+            when (it) {
+                is ChatItem.Say -> it.id
+                is ChatItem.Note -> {
+                    assertEquals(ChatXmlTexts.text(ChatMsg.RETURN_GAP), it.text)
+                    "gap"
+                }
+                else -> error("Unexpected chat row")
+            }
+        }
+    }
+
+    @Test fun noReturnLeavesChatAlone() {
+        assertEquals(listOf("m1", "m2", "m3"), returnedChat())
+    }
+
+    @Test fun returnSeparatesOldAndNewMessages() {
+        assertEquals(listOf("m1", "gap", "m2", "m3"), returnedChat("[1]"))
+    }
+
+    @Test fun eachReturnGetsItsOwnRowEvenWithoutMessagesBetweenReturns() {
+        assertEquals(listOf("m1", "gap", "m2", "gap", "m3"), returnedChat("[1,2]"))
+        assertEquals(listOf("m1", "gap", "gap", "m2", "m3"), returnedChat("[1,1]"))
+    }
+
+    @Test fun returnBeforeAnyNewPostIsAtTheEnd() {
+        assertEquals(listOf("m1", "m2", "m3", "gap"), returnedChat("[3]"))
+    }
+
+    private fun gapKeys(count: Int, gaps: String): List<String> {
+        val result = JSONObject().put("messages", org.json.JSONArray().apply {
+            for (n in 1..count) put(JSONObject().put("kind", "message").put("message_id", "m$n")
+                .put("author", anna).put("text", "Message $n"))
+        }).put("return_gaps", org.json.JSONArray(gaps))
+        return inGroup(GroupChat.page(result, 0)).items.filterIsInstance<ChatItem.Note>()
+            .filter { it.text == ChatXmlTexts.text(ChatMsg.RETURN_GAP) }.map { it.key }
+    }
+
+    @Test fun anEmptyChatAfterAReturnShowsTheEmptyNoteAndTheDivider() {
+        val items = inGroup(GroupChat.page(JSONObject().put("messages", org.json.JSONArray())
+            .put("return_gaps", org.json.JSONArray("[0]")), 0)).items
+        val notes = items.filterIsInstance<ChatItem.Note>().map { it.text }
+        assertEquals(listOf(ChatXmlTexts.text(ChatMsg.EMPTY), ChatXmlTexts.text(ChatMsg.RETURN_GAP)), notes)
+    }
+
+    @Test fun aDividerKeepsItsKeyWhenANewerMessageArrives() {
+        // The divider stays above m2; a newer m3 must not change its key, so the row is not rebuilt.
+        assertEquals(gapKeys(2, "[1]"), gapKeys(3, "[1]"))
+        // At the end it is keyed as such until the first message after the return arrives.
+        assertEquals(1, gapKeys(2, "[2]").size)
+        assertNotEquals(gapKeys(2, "[2]"), gapKeys(3, "[2]"))
+    }
 
     private fun path(over: String, fewest: Int? = null, most: Int? = null, transport: String? = null) =
         ChatPersonReach(ChatPersonReach.Path(over, fewest, most, transport), false, null)
@@ -237,6 +300,39 @@ class ChatModelTest {
         assertEquals("Message Lake trip", inGroup().hint)
     }
 
+    /** 5E: the header counts members reachable only by internet relay, and says so; with none it is as before. */
+    @Test fun aGroupHeaderCountsMembersReachableByInternet() {
+        with(inGroup(members = ChatGroupReach(5, 2, byInternet = 1)).header) {
+            assertEquals("2 of 5 in reach · 1 by internet", text)
+            assertEquals("Lake trip, 2 of 5 members in reach, 1 by internet", description)
+        }
+        // Nobody nearby at all: the internet count is the whole line, not "Nobody in reach".
+        with(inGroup(members = ChatGroupReach(4, 0, byInternet = 3)).header) {
+            assertEquals("0 of 4 in reach · 3 by internet", text)
+        }
+        // With no internet member (field absent, or the group over the limit), today's text.
+        assertEquals("2 of 5 in reach", inGroup(members = ChatGroupReach(5, 2)).header.text)
+        assertEquals("2 of 5 in reach", inGroup(members = ChatGroupReach(5, 2, internetOverLimit = true)).header.text)
+        assertEquals("Lake trip, 2 of 5 members in reach", inGroup(members = ChatGroupReach(5, 2)).header.description)
+    }
+
+    @Test fun groupReachReadsInternetMembersAndTheSizeLimit() {
+        fun row(id: String, inReach: Boolean, internet: String? = null) =
+            JSONObject().put("id", id).put("in_reach", inReach).also { if (internet != null) it.put("internet", internet) }
+        val result = JSONObject().put("total", 4).put("in_reach", 1).put("members", org.json.JSONArray()
+            .put(row(anna, true, "reachable")).put(row(ravi, false, "reachable"))
+            .put(row(meera, false, "needs_update")).put(row(jonas, false)))
+        assertEquals(ChatGroupReach(4, 1, byInternet = 1), ChatGroupReach.parse(result))
+        // A member in reach nearby is not counted again, and needs_update is not counted at all.
+        assertEquals(0, ChatGroupReach.parse(JSONObject().put("members", org.json.JSONArray()
+            .put(row(anna, true, "reachable")).put(row(meera, false, "needs_update"))))!!.byInternet)
+        // Over the limit: nobody counts as reached by internet.
+        result.put("internet_over_limit", true)
+        assertEquals(ChatGroupReach(4, 1, byInternet = 0, internetOverLimit = true), ChatGroupReach.parse(result))
+        // Field absent: as today.
+        assertEquals(ChatGroupReach(2, 1), ChatGroupReach.parse(JSONObject().put("total", 2).put("in_reach", 1)))
+    }
+
     // What the node says, with the engine part (D-56) and without it.
 
     @Test fun theRowOfThePersonWithANewerAndAnOlderNode() {
@@ -357,8 +453,90 @@ class ChatModelTest {
         assertEquals("12:31, delivered to 1 of 2" to ChatTone.SOFT, small(copies("delivered", "skipped")))
     }
 
-    @Test fun aReceivedMessageCanBeReadAndReportedButNotOpened() {
-        val screen = personal(page = page(message("r", author = anna, text = "Are you at the campsite already?", at = "2026-12-16T12:04:00Z",
+    /** The internet status map (5E): when every copy still out is at a relay, the bubble says so. */
+    private fun relayed(vararg statuses: Pair<String, String>): InternetModel = InternetModel(JSONObject()
+        .put("enabled", true).put("state", "on")
+        .put("group_deliveries", JSONObject().put("m", JSONObject().apply { statuses.forEach { (who, what) -> put(who, what) } })))
+
+    @Test fun aGroupBubbleSaysWhenEveryWaitingCopyIsAtARelay() {
+        fun small(copies: List<GroupChat.Copy>, internet: InternetModel = InternetModel()) =
+            inGroup(page = page(message("m", deliveries = copies)), internet = internet).say("m").let { it.small to it.tone }
+        val two = listOf(GroupChat.Copy(ravi, "queued"), GroupChat.Copy(jonas, "queued"))
+        assertEquals("12:31, waiting for recipient" to ChatTone.LIVE,
+            small(two, relayed(ravi to "waiting_for_recipient", jonas to "waiting_for_recipient")))
+        // One only pending (or with no value), or internet off: today's "waiting".
+        assertEquals("12:31, waiting" to ChatTone.ATTENTION, small(two, relayed(ravi to "waiting_for_recipient", jonas to "pending")))
+        assertEquals("12:31, waiting" to ChatTone.ATTENTION, small(two, relayed(ravi to "waiting_for_recipient")))
+        assertEquals("12:31, waiting" to ChatTone.ATTENTION, small(two))
+        // A nearby exchange in flight wins over the internet text.
+        assertEquals("12:31, on its way" to ChatTone.LIVE,
+            small(listOf(GroupChat.Copy(ravi, "in_flight"), GroupChat.Copy(jonas, "queued")),
+                relayed(ravi to "waiting_for_recipient", jonas to "waiting_for_recipient")))
+        // A copy handed to a relay is "unconfirmed", and counts as waiting for its recipient too.
+        assertEquals("12:31, waiting for recipient" to ChatTone.LIVE,
+            small(listOf(GroupChat.Copy(ravi, "unconfirmed"), GroupChat.Copy(jonas, "queued")),
+                relayed(ravi to "waiting_for_recipient", jonas to "waiting_for_recipient")))
+        // One unconfirmed at a relay and one in flight: the nearby exchange wins.
+        assertEquals("12:31, on its way" to ChatTone.LIVE,
+            small(listOf(GroupChat.Copy(ravi, "unconfirmed"), GroupChat.Copy(jonas, "in_flight")),
+                relayed(ravi to "waiting_for_recipient", jonas to "waiting_for_recipient")))
+        // An unconfirmed copy with no internet status, or only pending, is on its way as before.
+        assertEquals("12:31, on its way" to ChatTone.LIVE, small(listOf(GroupChat.Copy(ravi, "unconfirmed"))))
+        assertEquals("12:31, on its way" to ChatTone.LIVE,
+            small(listOf(GroupChat.Copy(ravi, "unconfirmed")), relayed(ravi to "pending")))
+        // A copy the group outbox calls expired keeps its own text: today's "waiting" from the queued one, not the relay line.
+        assertEquals("12:31, waiting" to ChatTone.ATTENTION,
+            small(listOf(GroupChat.Copy(ravi, "expired"), GroupChat.Copy(jonas, "queued")),
+                relayed(ravi to "waiting_for_recipient", jonas to "waiting_for_recipient")))
+        // Somebody already has it: the delivered count stays.
+        assertEquals("12:31, delivered to 1 of 2" to ChatTone.ATTENTION,
+            small(listOf(GroupChat.Copy(ravi, "delivered"), GroupChat.Copy(jonas, "queued")),
+                relayed(jonas to "waiting_for_recipient")))
+        // A removed or cancelled copy breaks the relay line: today's text stays.
+        assertEquals("12:31, waiting" to ChatTone.ATTENTION,
+            small(listOf(GroupChat.Copy(ravi, "cancelled"), GroupChat.Copy(jonas, "queued")),
+                relayed(ravi to "waiting_for_recipient", jonas to "waiting_for_recipient")))
+        assertEquals("12:31, on its way" to ChatTone.LIVE,
+            small(listOf(GroupChat.Copy(ravi, "cancelled_removed"), GroupChat.Copy(jonas, "unconfirmed")),
+                relayed(ravi to "waiting_for_recipient", jonas to "waiting_for_recipient")))
+        // Malformed group_deliveries: no crash, and today's text.
+        val malformed = InternetModel(JSONObject().put("enabled", true).put("state", "on")
+            .put("group_deliveries", JSONObject().put("m", "not an object")
+                .put("n", JSONObject().put(ravi, 42).put(jonas, JSONObject()))))
+        assertEquals("12:31, waiting" to ChatTone.ATTENTION,
+            small(listOf(GroupChat.Copy(ravi, "queued"), GroupChat.Copy(jonas, "queued")), malformed))
+        assertEquals("12:31, on its way" to ChatTone.LIVE,
+            small(listOf(GroupChat.Copy(ravi, "unconfirmed"), GroupChat.Copy(jonas, "unconfirmed")), malformed))
+    }
+
+    @Test fun aGroupMemberStepSaysWhatTheInternetRelaySays() {
+        fun step(state: String, status: String? = null, internet: InternetModel? = null, id: String = "m") =
+            inGroup(page = page(message(id, deliveries = listOf(GroupChat.Copy(ravi, state)))),
+                opened = setOf(id), internet = internet ?: relayed()).trace(id).steps.single()
+        val waiting = step("queued", internet = relayed(ravi to "waiting_for_recipient"))
+        assertEquals(ChatStep(ChatDot.RING_WAIT, null, "Ravi: waiting for recipient",
+            "Left at internet relays. Delivered appears when their device confirms it."), waiting)
+        assertEquals("Ravi: no internet relay available", step("queued", internet = relayed(ravi to "no_relay")).text)
+        assertEquals("Ravi: too large for the internet relays", step("queued", internet = relayed(ravi to "size_failure")).text)
+        // pending, or no value: today.
+        assertEquals("Ravi: waiting for a path", step("queued", internet = relayed(ravi to "pending")).text)
+        assertEquals("Ravi: waiting for a path", step("queued").text)
+        assertTrue("Ravi: waiting for recipient", step("unconfirmed", internet = relayed(ravi to "waiting_for_recipient")).text
+            .startsWith("Ravi: waiting for recipient"))
+        // no_relay and size_failure are said only while the copy is still queued.
+        assertEquals("Ravi: on its way", step("unconfirmed", internet = relayed(ravi to "no_relay")).text)
+        assertEquals("Ravi: on its way", step("unconfirmed", internet = relayed(ravi to "size_failure")).text)
+        // The group outbox wins: delivered, expired, cancelled.
+        assertEquals("Ravi’s device confirmed it", step("delivered", internet = relayed(ravi to "waiting_for_recipient")).text)
+        assertEquals("Ravi: not delivered in time", step("expired", internet = relayed(ravi to "waiting_for_recipient")).text)
+        assertEquals("Ravi: cancelled", step("cancelled", internet = relayed(ravi to "waiting_for_recipient")).text)
+        // A nearby exchange in flight wins.
+        assertEquals("Ravi: on its way", step("in_flight", internet = relayed(ravi to "waiting_for_recipient")).text)
+        // Another message's status does not apply.
+        assertEquals("Ravi: waiting for a path", step("queued", internet = relayed(ravi to "waiting_for_recipient"), id = "other").text)
+    }
+
+    @Test fun aReceivedMessageCanBeReadAndReportedButNotOpened() {        val screen = personal(page = page(message("r", author = anna, text = "Are you at the campsite already?", at = "2026-12-16T12:04:00Z",
             warnings = listOf(SavedMessages.PLAIN_AFTER_SECURE_WARNING))))
         with(screen.say("r")) {
             assertFalse(mine)

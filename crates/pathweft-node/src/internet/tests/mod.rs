@@ -6,7 +6,10 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::net::{TcpListener, TcpStream};
@@ -157,11 +160,11 @@ impl IngressDispatcher for Lab {
     async fn completed(&self, _: &Pending) -> Result<bool> {
         Ok(false)
     }
-    async fn dispatch(&self, p: &Pending) -> Result<()> {
+    async fn dispatch(&self, p: &Pending) -> Result<Delivery> {
         if !p.receipt_only {
             self.calls.fetch_add(1, Ordering::SeqCst);
         }
-        Ok(())
+        Ok(Delivery::Delivered)
     }
 }
 fn event(t: u64) -> Value {
@@ -288,6 +291,535 @@ async fn auth_ok_requires_operation_retry() {
         );
     }
 }
+/// A session connected to the mock relay, which may ask for a login.
+async fn relay_session(lab: &Lab, relay: &crate::internet::lab::LabRelay) -> Session {
+    let connection = DirectConnector
+        .connect(&ApprovedRelay::lab(relay.port), [7; 32], lab.pool.token())
+        .await
+        .unwrap();
+    Session::new(connection)
+}
+
+#[tokio::test]
+async fn handshake_refusal_is_typed_and_keeps_only_whole_seconds() {
+    let lab = Lab::new();
+    for (status, header, expected) in [
+        (429u16, Some("90"), Some(90)),
+        (503, None, None),
+        (429, Some("Wed, 21 Oct 2015 07:28:00 GMT"), None),
+        (429, Some("12.5"), None),
+        (429, Some("junk"), None),
+    ] {
+        let relay = crate::internet::lab::LabRelay::new().await;
+        {
+            let mut h = relay.handshake.lock().unwrap();
+            h.remaining = 1;
+            h.status = status;
+            h.retry_after = header.map(str::to_owned);
+        }
+        let result = DirectConnector
+            .connect(&ApprovedRelay::lab(relay.port), [7; 32], lab.pool.token())
+            .await;
+        let err = match result {
+            Ok(_) => panic!("handshake accepted"),
+            Err(e) => e,
+        };
+        let refused = err.downcast_ref::<HandshakeRefused>().unwrap();
+        assert_eq!(refused.status, status);
+        assert_eq!(refused.retry_after, expected);
+        assert_eq!(err.to_string(), format!("handshake http {status}"));
+    }
+    // Other statuses keep today's ordinary handshake error.
+    let relay = crate::internet::lab::LabRelay::new().await;
+    {
+        let mut h = relay.handshake.lock().unwrap();
+        h.remaining = 1;
+        h.status = 403;
+    }
+    let result = DirectConnector
+        .connect(&ApprovedRelay::lab(relay.port), [7; 32], lab.pool.token())
+        .await;
+    let err = match result {
+        Ok(_) => panic!("handshake accepted"),
+        Err(e) => e,
+    };
+    assert!(err.downcast_ref::<HandshakeRefused>().is_none());
+}
+
+#[tokio::test]
+async fn retry_after_does_not_leak_into_the_next_publish() {
+    let lab = Lab::new();
+    let relay = crate::internet::lab::LabRelay::new().await;
+    relay.refusals.store(6, Ordering::Relaxed);
+    let mut s = relay_session(&lab, &relay).await;
+    assert_eq!(
+        s.publish(event(T), &lab, &lab.input()).await.unwrap(),
+        Reply::Transient
+    );
+    assert_eq!(s.retry_after, 90);
+    relay.refusals.store(0, Ordering::Relaxed);
+    assert_eq!(
+        s.publish(event(T + 1), &lab, &lab.input()).await.unwrap(),
+        Reply::Accepted
+    );
+    assert_eq!(s.retry_after, 0);
+}
+
+/// Brings up a session with `slots - 1` live subscriptions and returns it
+/// with its peer and the live sub ids.
+async fn live_session(lab: &Lab, mut scan: Scan, slots: usize) -> (Session, Peer, Vec<String>) {
+    let (mut s, mut p) = pair(lab).await;
+    let input = lab.input();
+    let (res, ids) = tokio::join!(
+        s.catch_up(
+            &mut scan,
+            &lab.store,
+            Limits {
+                slots,
+                bytes: 8192,
+                page: 256,
+                suspect_cap: None,
+            },
+            lab,
+            &input,
+        ),
+        async {
+            let mut ids = vec![];
+            loop {
+                let m = p.next().await.unwrap().unwrap();
+                match m {
+                    Message::Text(t) => {
+                        let f = parse(t.as_bytes()).unwrap();
+                        if f[0] == "REQ" {
+                            if f[2]["until"].is_null() {
+                                ids.push(f[1].as_str().unwrap().to_owned());
+                            }
+                            send(&mut p, json!(["EOSE", f[1]])).await;
+                            if !f[2]["until"].is_null() {
+                                assert_eq!(read(&mut p).await[0], "CLOSE");
+                            }
+                        }
+                    }
+                    Message::Ping(_) => {
+                        p.flush().await.unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            ids
+        }
+    );
+    res.unwrap();
+    (s, p, ids)
+}
+
+#[tokio::test]
+async fn event_ok_before_auth_ok_is_accepted() {
+    let lab = Lab::new();
+    let relay = crate::internet::lab::LabRelay::new().await;
+    relay.login.store(1, Ordering::Relaxed);
+    let mut s = relay_session(&lab, &relay).await;
+    assert_eq!(
+        s.publish(event(T), &lab, &lab.input()).await.unwrap(),
+        Reply::Accepted
+    );
+    assert_eq!(relay.attempts.load(Ordering::Relaxed), 1);
+    assert_eq!(relay.events.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_late_auth_ok_keeps_the_session_usable() {
+    let lab = Lab::new();
+    let relay = crate::internet::lab::LabRelay::new().await;
+    relay.login.store(1, Ordering::Relaxed);
+    let mut s = relay_session(&lab, &relay).await;
+    assert_eq!(
+        s.publish(event(T), &lab, &lab.input()).await.unwrap(),
+        Reply::Accepted
+    );
+    // The relay's OK for our AUTH is still unread; the next publish must
+    // consume it and then accept its own event.
+    assert_eq!(
+        s.publish(event(T + 1), &lab, &lab.input()).await.unwrap(),
+        Reply::Accepted
+    );
+    assert_eq!(relay.auths.load(Ordering::Relaxed), 1);
+    assert_eq!(relay.attempts.load(Ordering::Relaxed), 2);
+    assert_eq!(relay.events.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_late_auth_refusal_does_not_undo_an_accepted_publish() {
+    let lab = Lab::new();
+    let relay = crate::internet::lab::LabRelay::new().await;
+    relay.login.store(2, Ordering::Relaxed);
+    let mut s = relay_session(&lab, &relay).await;
+    assert_eq!(
+        s.publish(event(T), &lab, &lab.input()).await.unwrap(),
+        Reply::Accepted
+    );
+    // The next operation reads the late refusal and behaves as today.
+    let err = s.listen(&lab, &lab.input()).await.unwrap_err();
+    assert!(err.to_string().contains("auth denied"), "{err}");
+    assert_eq!(s.state(), State::NeedsExchange);
+    assert!(s.publish(event(T + 1), &lab, &lab.input()).await.is_err());
+}
+
+#[tokio::test]
+async fn catch_up_retries_after_eose_before_login() {
+    let lab = Lab::new();
+    let relay = crate::internet::lab::LabRelay::new().await;
+    relay.login.store(3, Ordering::Relaxed);
+    relay.events.lock().unwrap().push(event(T));
+    let mut s = relay_session(&lab, &relay).await;
+    let mut scan = lab.scan(T).await;
+    lab.run(&mut s, &mut scan, 256).await.unwrap();
+    assert_eq!(scan.checkpoint, Some(T));
+    // Live, its repeat after the login, then history.
+    assert_eq!(relay.requests.load(Ordering::Relaxed), 3);
+}
+
+/// Accepts every event with its own work identity, so a test can count them.
+struct Every;
+impl EventVerifier for Every {
+    async fn verify(&self, event: Value, _: u64) -> Result<Option<VerifiedWork>> {
+        let n = event["created_at"].as_u64().unwrap_or(0) as u8;
+        let mut w = work(n);
+        w.sender[0] = n;
+        w.packet[0] = n;
+        w.hash[0] = n;
+        w.source[0] = n;
+        w.message[0] = n;
+        w.replay = format!("ciphertext-{n}");
+        Ok(Some(w))
+    }
+}
+
+#[tokio::test]
+async fn events_hidden_before_login_all_arrive_after_it() {
+    let lab = Lab::new();
+    let relay = crate::internet::lab::LabRelay::new().await;
+    relay.login.store(4, Ordering::Relaxed);
+    relay.events.lock().unwrap().push(event(T));
+    relay.events.lock().unwrap().push(event(T + 1));
+    let mut s = relay_session(&lab, &relay).await;
+    let mut scan = lab.scan(T).await;
+    let every = Every;
+    let input = Ingress {
+        verifier: &every,
+        journal: &lab.journal,
+        dispatcher: &lab,
+        clock: || T,
+    };
+    s.catch_up(
+        &mut scan,
+        &lab.store,
+        Limits {
+            slots: 2,
+            bytes: 8192,
+            page: 256,
+            suspect_cap: None,
+        },
+        &lab,
+        &input,
+    )
+    .await
+    .unwrap();
+    assert_eq!(lab.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(relay.connections.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn history_count_restarts_after_a_login_retry() {
+    let lab = Lab::new();
+    let mut scan = lab.scan(T).await;
+    let (mut s, mut p) = pair(&lab).await;
+    let (res, ()) = tokio::join!(lab.run(&mut s, &mut scan, 3), async {
+        let live = read(&mut p).await;
+        assert_eq!(live[0], "REQ");
+        send(&mut p, json!(["EOSE", live[1]])).await;
+        let h = read(&mut p).await;
+        assert_eq!(h[0], "REQ");
+        for _ in 0..2 {
+            send(&mut p, json!(["EVENT", h[1], event(T)])).await;
+        }
+        send(&mut p, json!(["AUTH", "late"])).await;
+        let auth = read(&mut p).await;
+        assert_eq!(auth[1]["kind"], 22242);
+        // EOSE before the login answer: it is not coverage.
+        send(&mut p, json!(["EOSE", h[1]])).await;
+        send(&mut p, json!(["OK", auth[1]["id"], true, ""])).await;
+        // The same request is sent once more and its EOSE is the answer.
+        assert_eq!(read(&mut p).await, h);
+        for _ in 0..2 {
+            send(&mut p, json!(["EVENT", h[1], event(T)])).await;
+        }
+        send(&mut p, json!(["EOSE", h[1]])).await;
+        // Two events are below the page of three, so no split follows.
+        assert_eq!(read(&mut p).await[0], "CLOSE");
+        assert!(matches!(p.next().await, Some(Ok(Message::Ping(_)))));
+        p.flush().await.unwrap();
+    });
+    res.unwrap();
+}
+
+#[tokio::test]
+async fn refused_login_after_eose_keeps_todays_result() {
+    let lab = Lab::new();
+    let relay = crate::internet::lab::LabRelay::new().await;
+    relay.login.store(5, Ordering::Relaxed);
+    let mut s = relay_session(&lab, &relay).await;
+    let mut scan = lab.scan(T).await;
+    let err = lab.run(&mut s, &mut scan, 256).await.unwrap_err();
+    assert!(err.to_string().contains("auth denied"), "{err}");
+    assert_eq!(s.state(), State::NeedsExchange);
+}
+
+#[tokio::test]
+async fn unanswered_login_ends_at_the_deadline() {
+    let lab = Lab::new();
+    let mut scan = lab.scan(T).await;
+    let (mut s, mut p) = pair(&lab).await;
+    let (res, ()) = tokio::join!(lab.run(&mut s, &mut scan, 256), async {
+        let live = read(&mut p).await;
+        send(&mut p, json!(["AUTH", "never"])).await;
+        read(&mut p).await;
+        send(&mut p, json!(["EOSE", live[1]])).await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(31)).await;
+        tokio::time::resume();
+    });
+    let err = res.unwrap_err();
+    assert!(err.to_string().contains("deadline"), "{err}");
+}
+
+#[tokio::test]
+async fn auth_ok_before_eose_repeats_the_live_request() {
+    let lab = Lab::new();
+    let mut scan = lab.scan(T).await;
+    let (mut s, mut p) = pair(&lab).await;
+    let (res, ()) = tokio::join!(lab.run(&mut s, &mut scan, 256), async {
+        let live = read(&mut p).await;
+        send(&mut p, json!(["AUTH", "first"])).await;
+        let auth = read(&mut p).await;
+        send(&mut p, json!(["OK", auth[1]["id"], true, ""])).await;
+        // The first REQ's EOSE comes after the login finished.
+        send(&mut p, json!(["EOSE", live[1]])).await;
+        assert_eq!(read(&mut p).await, live);
+        send(&mut p, json!(["EOSE", live[1]])).await;
+        let h = read(&mut p).await;
+        send(&mut p, json!(["EOSE", h[1]])).await;
+        barrier(&mut p).await;
+    });
+    res.unwrap();
+}
+
+#[tokio::test]
+async fn auth_ok_before_eose_repeats_the_history_request() {
+    let lab = Lab::new();
+    let mut scan = lab.scan(T).await;
+    let (mut s, mut p) = pair(&lab).await;
+    let (res, ()) = tokio::join!(lab.run(&mut s, &mut scan, 3), async {
+        let live = read(&mut p).await;
+        send(&mut p, json!(["EOSE", live[1]])).await;
+        let h = read(&mut p).await;
+        send(&mut p, json!(["EVENT", h[1], event(T)])).await;
+        send(&mut p, json!(["AUTH", "first"])).await;
+        let auth = read(&mut p).await;
+        send(&mut p, json!(["OK", auth[1]["id"], true, ""])).await;
+        send(&mut p, json!(["EOSE", h[1]])).await;
+        assert_eq!(read(&mut p).await, h);
+        send(&mut p, json!(["EVENT", h[1], event(T)])).await;
+        send(&mut p, json!(["EOSE", h[1]])).await;
+        assert_eq!(read(&mut p).await[0], "CLOSE");
+        assert!(matches!(p.next().await, Some(Ok(Message::Ping(_)))));
+        p.flush().await.unwrap();
+    });
+    res.unwrap();
+}
+
+#[tokio::test]
+async fn a_second_challenge_during_the_repeat_sends_one_more() {
+    let lab = Lab::new();
+    let mut scan = lab.scan(T).await;
+    let (mut s, mut p) = pair(&lab).await;
+    let (res, ()) = tokio::join!(lab.run(&mut s, &mut scan, 256), async {
+        let live = read(&mut p).await;
+        send(&mut p, json!(["AUTH", "first"])).await;
+        let a1 = read(&mut p).await;
+        send(&mut p, json!(["OK", a1[1]["id"], true, ""])).await;
+        send(&mut p, json!(["EOSE", live[1]])).await;
+        assert_eq!(read(&mut p).await, live);
+        send(&mut p, json!(["AUTH", "second"])).await;
+        let a2 = read(&mut p).await;
+        // The repeat's EOSE arrives while the second login is pending.
+        send(&mut p, json!(["EOSE", live[1]])).await;
+        send(&mut p, json!(["OK", a2[1]["id"], true, ""])).await;
+        assert_eq!(read(&mut p).await, live);
+        send(&mut p, json!(["EOSE", live[1]])).await;
+        let h = read(&mut p).await;
+        send(&mut p, json!(["EOSE", h[1]])).await;
+        barrier(&mut p).await;
+    });
+    res.unwrap();
+}
+
+#[tokio::test]
+async fn listen_after_an_unanswered_login_ends_at_the_deadline() {
+    let lab = Lab::new();
+    let (mut s, mut p) = pair(&lab).await;
+    let input = lab.input();
+    let (res, ()) = tokio::join!(s.publish(event(T), &lab, &input), async {
+        let ev = read(&mut p).await;
+        assert_eq!(ev[0], "EVENT");
+        send(&mut p, json!(["AUTH", "never"])).await;
+        read(&mut p).await;
+        send(&mut p, json!(["OK", ev[1]["id"], true, ""])).await;
+    });
+    assert_eq!(res.unwrap(), Reply::Accepted);
+    let (res, ()) = tokio::join!(s.listen(&lab, &input), async {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(31)).await;
+        tokio::time::resume();
+    });
+    let err = res.unwrap_err();
+    assert!(err.to_string().contains("deadline"), "{err}");
+}
+
+#[tokio::test]
+async fn no_login_sends_one_request_per_operation() {
+    let lab = Lab::new();
+    let mut scan = lab.scan(T).await;
+    let (mut s, mut p) = pair(&lab).await;
+    let (res, ()) = tokio::join!(lab.run(&mut s, &mut scan, 256), async {
+        let live = read(&mut p).await;
+        assert_eq!(live[0], "REQ");
+        send(&mut p, json!(["EOSE", live[1]])).await;
+        let h = read(&mut p).await;
+        assert_eq!(h[0], "REQ");
+        send(&mut p, json!(["EOSE", h[1]])).await;
+        assert_eq!(read(&mut p).await[0], "CLOSE");
+        assert!(matches!(p.next().await, Some(Ok(Message::Ping(_)))));
+        p.flush().await.unwrap();
+    });
+    res.unwrap();
+}
+
+#[tokio::test]
+async fn publish_is_degraded_when_a_live_auth_is_required_during_it() {
+    for two in [false, true] {
+        let lab = Lab::new();
+        let mut scan = if two {
+            two_key_scan(&lab, T).await
+        } else {
+            lab.scan(T).await
+        };
+        if two {
+            // Split the live page so two subscriptions are established.
+            scan.live_refused(&lab.store, 0).await.unwrap();
+            assert_eq!(scan.live.len(), 2);
+        }
+        let slots = if two { 3 } else { 2 };
+        let (mut s, mut p, ids) = live_session(&lab, scan, slots).await;
+        assert_eq!(ids.len(), slots - 1);
+        let input = lab.input();
+        let (res, ()) = tokio::join!(s.publish(event(T), &lab, &input), async {
+            let ev = read(&mut p).await;
+            assert_eq!(ev[0], "EVENT");
+            send(&mut p, json!(["AUTH", "during"])).await;
+            read(&mut p).await;
+            send(&mut p, json!(["CLOSED", ids[0], "auth-required:"])).await;
+            send(&mut p, json!(["OK", ev[1]["id"], true, ""])).await;
+            // publish() closes whatever live subs are left after Degraded.
+            for _ in 1..ids.len() {
+                let m = tokio::time::timeout(Duration::from_secs(1), read(&mut p))
+                    .await
+                    .unwrap();
+                assert_eq!(m[0], "CLOSE");
+            }
+        });
+        assert_eq!(res.unwrap(), Reply::Accepted);
+        assert_eq!(s.state(), State::Degraded);
+    }
+}
+
+#[tokio::test]
+async fn an_event_ok_after_an_auth_required_refusal_is_not_accepted() {
+    let lab = Lab::new();
+    let input = lab.input();
+    let (mut s, mut p) = pair(&lab).await;
+    let (res, ()) = tokio::join!(s.publish(event(T), &lab, &input), async {
+        read(&mut p).await;
+        send(&mut p, json!(["AUTH", "late"])).await;
+        read(&mut p).await;
+        send(&mut p, json!(["OK", "wrap", false, "auth-required:"])).await;
+        // The event's OK comes before the login answer.
+        send(&mut p, json!(["OK", "wrap", true, ""])).await;
+    });
+    let err = res.unwrap_err();
+    assert!(err.to_string().contains("unconfirmed auth"), "{err}");
+}
+
+#[tokio::test]
+async fn barrier_waits_for_a_pending_login() {
+    for ok in [true, false] {
+        let lab = Lab::new();
+        let mut scan = lab.scan(T).await;
+        let (mut s, mut p) = pair(&lab).await;
+        let (res, ()) = tokio::join!(lab.run(&mut s, &mut scan, 256), async {
+            let live = read(&mut p).await;
+            send(&mut p, json!(["EOSE", live[1]])).await;
+            let h = read(&mut p).await;
+            send(&mut p, json!(["EOSE", h[1]])).await;
+            assert_eq!(read(&mut p).await[0], "CLOSE");
+            assert!(matches!(p.next().await, Some(Ok(Message::Ping(_)))));
+            send(&mut p, json!(["AUTH", "barrier"])).await;
+            let auth = read(&mut p).await;
+            // The pong is read while the login is still pending.
+            p.flush().await.unwrap();
+            send(
+                &mut p,
+                json!(["OK", auth[1]["id"], ok, if ok { "" } else { "error:" }]),
+            )
+            .await;
+        });
+        if ok {
+            res.unwrap();
+        } else {
+            let err = res.unwrap_err();
+            assert!(err.to_string().contains("auth denied"), "{err}");
+            assert_eq!(s.state(), State::NeedsExchange);
+        }
+    }
+}
+
+#[tokio::test]
+async fn eose_then_auth_required_repeats_once_for_one_login() {
+    let lab = Lab::new();
+    let mut scan = lab.scan(T).await;
+    let (mut s, mut p) = pair(&lab).await;
+    let (res, ()) = tokio::join!(lab.run(&mut s, &mut scan, 256), async {
+        let live = read(&mut p).await;
+        send(&mut p, json!(["AUTH", "one"])).await;
+        let auth = read(&mut p).await;
+        send(&mut p, json!(["EOSE", live[1]])).await;
+        send(&mut p, json!(["CLOSED", live[1], "auth-required:"])).await;
+        send(&mut p, json!(["OK", auth[1]["id"], true, ""])).await;
+        assert_eq!(read(&mut p).await, live);
+        send(&mut p, json!(["EOSE", live[1]])).await;
+        // A second repeat would be another live REQ here.
+        let h = read(&mut p).await;
+        assert_eq!(h[0], "REQ");
+        assert!(!h[2]["until"].is_null());
+        send(&mut p, json!(["EOSE", h[1]])).await;
+        assert_eq!(read(&mut p).await[0], "CLOSE");
+        assert!(matches!(p.next().await, Some(Ok(Message::Ping(_)))));
+        p.flush().await.unwrap();
+    });
+    res.unwrap();
+}
+
 #[tokio::test]
 async fn live_history_race_reconnect_and_split() {
     let lab = Lab::new();
@@ -367,7 +899,7 @@ async fn pending_recovery_conflict_and_throttling() {
         async fn completed(&self, _: &Pending) -> Result<bool> {
             Ok(false)
         }
-        async fn dispatch(&self, _: &Pending) -> Result<()> {
+        async fn dispatch(&self, _: &Pending) -> Result<Delivery> {
             bail!("power loss")
         }
     }
@@ -389,6 +921,1188 @@ async fn pending_recovery_conflict_and_throttling() {
         Disposition::Conflict
     );
     assert_eq!(lab.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_held_copy_arriving_through_a_reader_is_delivered_and_the_checkpoint_moves() {
+    struct TwoCopies {
+        b_calls: AtomicUsize,
+    }
+    impl NostrSigner for TwoCopies {
+        fn pubkey(&self) -> [u8; 32] {
+            [7; 32]
+        }
+        async fn sign(&self, mut unsigned: Value) -> Result<Value> {
+            unsigned["pubkey"] = json!(hex::encode(self.pubkey()));
+            unsigned["id"] = json!("auth");
+            unsigned["sig"] = json!("fixture");
+            Ok(unsigned)
+        }
+    }
+    impl EventVerifier for TwoCopies {
+        async fn verify(&self, event: Value, _: u64) -> Result<Option<VerifiedWork>> {
+            Ok((event["id"] == "copy-b").then(copy_b))
+        }
+    }
+    impl IngressDispatcher for TwoCopies {
+        async fn completed(&self, _: &Pending) -> Result<bool> {
+            Ok(false)
+        }
+        async fn dispatch(&self, p: &Pending) -> Result<Delivery> {
+            if p.work.outer == work(1).outer {
+                bail!("stale sender key");
+            }
+            self.b_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Delivery::Delivered)
+        }
+    }
+    let lab = Lab::new();
+    // Copy A (old sender key) is pending and failing.
+    let fail_all = Counter::new();
+    fail_all.fail.store(usize::MAX, Ordering::SeqCst);
+    assert!(lab.journal.ingest(work(1), T, &fail_all).await.is_err());
+    let two = TwoCopies {
+        b_calls: AtomicUsize::new(0),
+    };
+    let mut scan = lab.scan(T).await;
+    let (mut s, mut p) = pair(&lab).await;
+    let input = Ingress {
+        verifier: &two,
+        journal: &lab.journal,
+        dispatcher: &two,
+        clock: || T,
+    };
+    let (res, _) = tokio::join!(
+        s.catch_up(
+            &mut scan,
+            &lab.store,
+            Limits {
+                slots: 2,
+                bytes: 8192,
+                page: 256,
+                suspect_cap: None,
+            },
+            &two,
+            &input,
+        ),
+        async {
+            live(&mut p).await;
+            let h = read(&mut p).await;
+            let mut ev = event(T);
+            ev["id"] = json!("copy-b");
+            send(&mut p, json!(["EVENT", h[1], ev])).await;
+            send(&mut p, json!(["EOSE", h[1]])).await;
+            barrier(&mut p).await;
+        }
+    );
+    res.unwrap();
+    // B was held against the failing A and delivered in the same pass; the
+    // checkpoint moved past it instead of losing it.
+    assert_eq!(two.b_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(lab.scan(T).await.checkpoint, Some(T));
+}
+
+/// A dispatcher that stays inside `dispatch` until the test releases it, so
+/// the claim of one message can be held while another reader arrives.
+struct Gate {
+    entered: tokio::sync::Semaphore,
+    release: tokio::sync::Semaphore,
+    calls: AtomicUsize,
+    fail: AtomicUsize,
+}
+impl Gate {
+    fn new() -> Self {
+        Self {
+            entered: tokio::sync::Semaphore::new(0),
+            release: tokio::sync::Semaphore::new(0),
+            calls: AtomicUsize::new(0),
+            fail: AtomicUsize::new(0),
+        }
+    }
+    async fn entered(&self) {
+        self.entered.acquire().await.unwrap().forget();
+    }
+    fn release(&self, n: usize) {
+        self.release.add_permits(n);
+    }
+}
+impl IngressDispatcher for Gate {
+    async fn completed(&self, _: &Pending) -> Result<bool> {
+        Ok(false)
+    }
+    async fn dispatch(&self, _: &Pending) -> Result<Delivery> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        self.entered.add_permits(1);
+        self.release.acquire().await.unwrap().forget();
+        if call <= self.fail.load(Ordering::SeqCst) {
+            bail!("dispatch failed")
+        }
+        Ok(Delivery::Delivered)
+    }
+}
+
+/// A dispatcher that never blocks. The first `fail` calls fail, later ones
+/// succeed.
+struct Counter {
+    calls: AtomicUsize,
+    fail: AtomicUsize,
+    dropped: AtomicUsize,
+}
+impl Counter {
+    fn new() -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            fail: AtomicUsize::new(0),
+            dropped: AtomicUsize::new(0),
+        }
+    }
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+impl IngressDispatcher for Counter {
+    async fn completed(&self, _: &Pending) -> Result<bool> {
+        Ok(false)
+    }
+    async fn dispatch(&self, _: &Pending) -> Result<Delivery> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if call <= self.fail.load(Ordering::SeqCst) {
+            bail!("dispatch failed")
+        }
+        if call <= self.dropped.load(Ordering::SeqCst) {
+            return Ok(Delivery::Dropped);
+        }
+        Ok(Delivery::Delivered)
+    }
+}
+
+/// A dispatcher keyed by outer id: one outer always fails, one drops, the
+/// rest deliver (and remember delivery, so `completed` answers true after).
+struct Router {
+    fail_outer: [u8; 32],
+    drop_outer: [u8; 32],
+    calls: std::sync::Mutex<std::collections::BTreeMap<[u8; 32], usize>>,
+    done: std::sync::Mutex<std::collections::BTreeSet<[u8; 32]>>,
+}
+impl Router {
+    fn new(fail_outer: [u8; 32], drop_outer: [u8; 32]) -> Self {
+        Self {
+            fail_outer,
+            drop_outer,
+            calls: Default::default(),
+            done: Default::default(),
+        }
+    }
+    fn calls(&self, outer: &[u8; 32]) -> usize {
+        self.calls.lock().unwrap().get(outer).copied().unwrap_or(0)
+    }
+    fn delivered(&self, outer: &[u8; 32]) -> bool {
+        self.done.lock().unwrap().contains(outer)
+    }
+}
+impl IngressDispatcher for Router {
+    async fn completed(&self, p: &Pending) -> Result<bool> {
+        Ok(self.delivered(&p.work.outer))
+    }
+    async fn dispatch(&self, p: &Pending) -> Result<Delivery> {
+        *self.calls.lock().unwrap().entry(p.work.outer).or_insert(0) += 1;
+        if p.work.outer == self.fail_outer {
+            bail!("stale outer");
+        }
+        if p.work.outer == self.drop_outer {
+            return Ok(Delivery::Dropped);
+        }
+        self.done.lock().unwrap().insert(p.work.outer);
+        Ok(Delivery::Delivered)
+    }
+}
+
+/// Copy B of the message in `work(1)`, under a rotated sender key.
+fn copy_b() -> VerifiedWork {
+    let mut w = work(9);
+    w.sender = [8; 32];
+    w.packet = [8; 16];
+    w.hash = [8; 32];
+    w
+}
+
+async fn one_waiter(lab: &Lab) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while lab.store.claim_waiters() != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("one reader waits for the claim");
+}
+
+#[tokio::test]
+async fn a_second_reader_waits_for_the_claim_and_records_both_outer_ids() {
+    let lab = Lab::new();
+    let gate = Arc::new(Gate::new());
+    let first = tokio::spawn({
+        let (journal, gate) = (lab.journal.clone(), gate.clone());
+        async move { journal.ingest(work(1), T, &*gate).await }
+    });
+    gate.entered().await;
+    let mut duplicate = work(1);
+    duplicate.outer = [9; 32];
+    let second = tokio::spawn({
+        let (journal, gate, duplicate) = (lab.journal.clone(), gate.clone(), duplicate.clone());
+        async move { journal.ingest(duplicate, T, &*gate).await }
+    });
+    one_waiter(&lab).await;
+    gate.release(1);
+    assert_eq!(first.await.unwrap().unwrap(), Disposition::Applied);
+    assert_eq!(second.await.unwrap().unwrap(), Disposition::Repeated);
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    // At T+61 the 60-second inner window is over: only a recorded outer id
+    // can still make this a repeat.
+    assert_eq!(
+        lab.journal.ingest(duplicate, T + 61, &*gate).await.unwrap(),
+        Disposition::Repeated
+    );
+}
+
+#[tokio::test]
+async fn a_failed_first_dispatch_is_finished_by_the_second_reader() {
+    let lab = Lab::new();
+    let gate = Arc::new(Gate::new());
+    gate.fail.store(1, Ordering::SeqCst);
+    let first = tokio::spawn({
+        let (journal, gate) = (lab.journal.clone(), gate.clone());
+        async move { journal.ingest(work(1), T, &*gate).await }
+    });
+    gate.entered().await;
+    let mut duplicate = work(1);
+    duplicate.outer = [9; 32];
+    let second = tokio::spawn({
+        let (journal, gate, duplicate) = (lab.journal.clone(), gate.clone(), duplicate.clone());
+        async move { journal.ingest(duplicate, T, &*gate).await }
+    });
+    one_waiter(&lab).await;
+    gate.release(1);
+    assert!(first.await.unwrap().is_err());
+    gate.entered().await;
+    gate.release(1);
+    assert_eq!(second.await.unwrap().unwrap(), Disposition::Repeated);
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 2);
+    // The pending entry is gone and both outer ids are recorded, so later
+    // copies are merely repeated.
+    for copy in [work(1), duplicate] {
+        assert_eq!(
+            lab.journal.ingest(copy, T + 61, &*gate).await.unwrap(),
+            Disposition::Repeated
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_new_copy_is_dispatched_after_its_old_work_is_dropped() {
+    let lab = Lab::new();
+    let d = Counter::new();
+    d.fail.store(1, Ordering::SeqCst);
+    d.dropped.store(2, Ordering::SeqCst);
+    assert!(lab.journal.ingest(work(1), T, &d).await.is_err());
+    // The old copy is pending. Its route is gone, so finishing it succeeds
+    // without delivering; the new copy under the new key must still go out,
+    // even inside the 60 s window.
+    let mut newer = work(1);
+    newer.outer = [9; 32];
+    newer.sender = [8; 32];
+    newer.packet = [8; 16];
+    newer.hash = [8; 32];
+    // The inner row is kept with time 0 (never delivered), so this copy is
+    // ordinary work again, not receipt-only recovery: nothing was ever
+    // delivered for it to ask about.
+    assert_eq!(
+        lab.journal.ingest(newer, T + 10, &d).await.unwrap(),
+        Disposition::Applied
+    );
+    assert_eq!(d.calls(), 3);
+}
+
+#[tokio::test]
+async fn a_drop_in_recovery_keeps_the_repeat_window_for_the_next_copy() {
+    let lab = Lab::new();
+    let d = Counter::new();
+    assert_eq!(
+        lab.journal.ingest(work(1), T, &d).await.unwrap(),
+        Disposition::Applied
+    );
+    let mut p2 = work(1);
+    p2.outer = [2; 32];
+    p2.packet = [2; 16];
+    p2.hash = [2; 32];
+    d.fail.store(2, Ordering::SeqCst);
+    assert!(lab.journal.ingest(p2, T + 61, &d).await.is_err());
+    d.dropped.store(3, Ordering::SeqCst);
+    lab.journal.recover(&d).await.unwrap();
+    // The message was delivered earlier, so the recovery copy's drop does
+    // not reset the inner time: a copy one second later is inside the
+    // window from the recovery copy and is a repeat. Past the window it
+    // dispatches again.
+    let mut p3 = work(1);
+    p3.outer = [3; 32];
+    p3.packet = [3; 16];
+    p3.hash = [3; 32];
+    assert_eq!(
+        lab.journal.ingest(p3.clone(), T + 62, &d).await.unwrap(),
+        Disposition::Repeated
+    );
+    assert_eq!(d.calls(), 3);
+    let mut p4 = work(1);
+    p4.outer = [4; 32];
+    p4.packet = [4; 16];
+    p4.hash = [4; 32];
+    assert_eq!(
+        lab.journal.ingest(p4, T + 122, &d).await.unwrap(),
+        Disposition::Recovery
+    );
+    assert_eq!(d.calls(), 4);
+}
+
+#[tokio::test]
+async fn a_first_dispatch_drop_does_not_suppress_the_next_copy() {
+    let lab = Lab::new();
+    let d = Counter::new();
+    d.dropped.store(1, Ordering::SeqCst);
+    assert_eq!(
+        lab.journal.ingest(work(1), T, &d).await.unwrap(),
+        Disposition::Applied
+    );
+    let mut newer = work(1);
+    newer.outer = [9; 32];
+    newer.packet = [9; 16];
+    newer.hash = [9; 32];
+    // Nothing was delivered (the first copy dropped and zeroed the inner
+    // time), so this is ordinary work, not recovery.
+    assert_eq!(
+        lab.journal.ingest(newer, T + 10, &d).await.unwrap(),
+        Disposition::Applied
+    );
+    assert_eq!(d.calls(), 2);
+}
+
+#[tokio::test]
+async fn two_drops_do_not_suppress_a_third_copy_within_the_window() {
+    let lab = Lab::new();
+    let d = Counter::new();
+    // Calls 1-2 drop, call 3 delivers.
+    d.dropped.store(2, Ordering::SeqCst);
+    assert_eq!(
+        lab.journal.ingest(work(1), T, &d).await.unwrap(),
+        Disposition::Applied
+    );
+    // A second relay's copy drops too. Nothing was delivered, so this is
+    // ordinary work again (not recovery), and its drop zeroes the inner
+    // time again instead of starting a 60 s repeat window.
+    assert_eq!(
+        lab.journal.ingest(work(2), T + 2, &d).await.unwrap(),
+        Disposition::Applied
+    );
+    // Within 60 s of both drops a copy that has a route is delivered, not
+    // refused as a repeat.
+    assert_eq!(
+        lab.journal.ingest(work(3), T + 4, &d).await.unwrap(),
+        Disposition::Applied
+    );
+    assert_eq!(d.calls(), 3);
+}
+
+#[tokio::test]
+async fn a_failed_dispatch_of_the_copy_after_a_drop_is_counted_and_recoverable() {
+    let lab = Lab::new();
+    let d = Counter::new();
+    d.dropped.store(1, Ordering::SeqCst);
+    assert_eq!(
+        lab.journal.ingest(work(1), T, &d).await.unwrap(),
+        Disposition::Applied
+    );
+    d.fail.store(2, Ordering::SeqCst);
+    let mut newer = work(1);
+    newer.outer = [9; 32];
+    newer.packet = [9; 16];
+    newer.hash = [9; 32];
+    assert!(lab.journal.ingest(newer, T + 10, &d).await.is_err());
+    assert_eq!(
+        lab.journal
+            .failure_count(&digest(&(work(1).source, work(1).message)).unwrap()),
+        1
+    );
+    assert!(lab.journal.retry_soon());
+    // The entry is still pending: recovery delivers it (call 3).
+    assert!(lab.journal.recover(&d).await.is_ok());
+    assert_eq!(d.calls(), 3);
+    assert!(!lab.journal.retry_soon());
+}
+
+#[tokio::test]
+async fn the_same_outer_after_a_drop_is_a_repeat() {
+    let lab = Lab::new();
+    let d = Counter::new();
+    d.dropped.store(1, Ordering::SeqCst);
+    assert_eq!(
+        lab.journal.ingest(work(1), T, &d).await.unwrap(),
+        Disposition::Applied
+    );
+    assert_eq!(
+        lab.journal.ingest(work(1), T + 10, &d).await.unwrap(),
+        Disposition::Repeated
+    );
+    assert_eq!(d.calls(), 1);
+}
+
+#[tokio::test]
+async fn a_drop_keeps_other_packets_and_the_inner_row() {
+    let lab = Lab::new();
+    let d = Counter::new();
+    let p1 = work(1);
+    assert_eq!(
+        lab.journal.ingest(p1.clone(), T, &d).await.unwrap(),
+        Disposition::Applied
+    );
+    let mut p2 = work(1);
+    p2.outer = [2; 32];
+    p2.packet = [2; 16];
+    p2.hash = [2; 32];
+    d.fail.store(2, Ordering::SeqCst);
+    assert!(lab.journal.ingest(p2, T + 61, &d).await.is_err());
+    // P2 is pending and its route is gone. A copy carrying P1 must not see an
+    // inner row removed from under the packet P1 still points at; its outer id
+    // was already delivered, so it is a repeat.
+    d.dropped.store(3, Ordering::SeqCst);
+    assert_eq!(
+        lab.journal.ingest(p1, T + 62, &d).await.unwrap(),
+        Disposition::Repeated
+    );
+    assert_eq!(d.calls(), 3);
+}
+
+#[tokio::test]
+async fn after_a_drop_a_conflict_then_a_good_copy_keeps_the_inner_row() {
+    let lab = Lab::new();
+    let d = Counter::new();
+    let p1 = work(1);
+    assert_eq!(
+        lab.journal.ingest(p1.clone(), T, &d).await.unwrap(),
+        Disposition::Applied
+    );
+    let mut p2 = work(1);
+    p2.outer = [2; 32];
+    p2.packet = [2; 16];
+    p2.hash = [2; 32];
+    d.fail.store(2, Ordering::SeqCst);
+    assert!(lab.journal.ingest(p2.clone(), T + 61, &d).await.is_err());
+    d.dropped.store(3, Ordering::SeqCst);
+    let mut conflict = p2;
+    conflict.outer = [3; 32];
+    conflict.hash = [3; 32];
+    assert_eq!(
+        lab.journal.ingest(conflict, T + 62, &d).await.unwrap(),
+        Disposition::Conflict
+    );
+    // The conflict recorded nothing, and the recovery copy's drop did not
+    // reset the inner row (its message was delivered earlier): inside the
+    // window from that recovery copy a good copy is a repeat, past it it
+    // dispatches.
+    let mut good = work(1);
+    good.outer = [4; 32];
+    good.packet = [4; 16];
+    good.hash = [4; 32];
+    assert_eq!(
+        lab.journal.ingest(good.clone(), T + 63, &d).await.unwrap(),
+        Disposition::Repeated
+    );
+    assert_eq!(d.calls(), 3);
+    let mut later = work(1);
+    later.outer = [5; 32];
+    later.packet = [5; 16];
+    later.hash = [5; 32];
+    assert_eq!(
+        lab.journal.ingest(later, T + 122, &d).await.unwrap(),
+        Disposition::Recovery
+    );
+    assert_eq!(d.calls(), 4);
+}
+
+#[tokio::test]
+async fn a_new_copy_after_delivery_is_not_dispatched_again() {
+    let lab = Lab::new();
+    let d = Counter::new();
+    d.fail.store(1, Ordering::SeqCst);
+    assert!(lab.journal.ingest(work(1), T, &d).await.is_err());
+    let mut newer = work(1);
+    newer.outer = [9; 32];
+    newer.sender = [8; 32];
+    newer.packet = [8; 16];
+    newer.hash = [8; 32];
+    // Finishing the old copy delivers it (call 2): this copy is a repeat even
+    // though it is more than 60 s old.
+    assert_eq!(
+        lab.journal.ingest(newer, T + 61, &d).await.unwrap(),
+        Disposition::Repeated
+    );
+    assert_eq!(d.calls(), 2);
+}
+
+#[tokio::test]
+async fn a_failed_finish_keeps_and_tries_the_new_copy() {
+    let lab = Lab::new();
+    let d = Counter::new();
+    d.fail.store(2, Ordering::SeqCst);
+    assert!(lab.journal.ingest(work(1), T, &d).await.is_err());
+    let mut newer = work(1);
+    newer.outer = [9; 32];
+    newer.sender = [8; 32];
+    newer.packet = [8; 16];
+    newer.hash = [8; 32];
+    // The old copy fails its finish, so the new copy is kept as an alternate
+    // and tried in the same pass: it delivers, and the entry is finished.
+    assert_eq!(
+        lab.journal.ingest(newer.clone(), T + 10, &d).await.unwrap(),
+        Disposition::Applied
+    );
+    assert_eq!(d.calls(), 3);
+    assert_eq!(
+        lab.journal
+            .failure_count(&digest(&(newer.source, newer.message)).unwrap()),
+        0
+    );
+    // Delivered at most once: reading the same copy again is a repeat.
+    assert_eq!(
+        lab.journal.ingest(newer, T + 10, &d).await.unwrap(),
+        Disposition::Repeated
+    );
+    assert_eq!(d.calls(), 3);
+}
+
+#[tokio::test]
+async fn the_same_pass_attempt_asks_first_and_does_not_redispatch_a_done_copy() {
+    // The old copy's second dispatch records it done at the endpoint and
+    // then fails (the interrupted-pass shape): finishing the old work
+    // errors, the new copy is held, and the same-pass attempt must ask
+    // `completed` first, find the done copy, and end the entry without
+    // dispatching the new copy.
+    struct DoneOnSecondFail {
+        done: std::sync::Mutex<std::collections::BTreeSet<[u8; 32]>>,
+        old_calls: AtomicUsize,
+        new_calls: AtomicUsize,
+    }
+    impl IngressDispatcher for DoneOnSecondFail {
+        async fn completed(&self, p: &Pending) -> Result<bool> {
+            Ok(self.done.lock().unwrap().contains(&p.work.outer))
+        }
+        async fn dispatch(&self, p: &Pending) -> Result<Delivery> {
+            if p.work.outer == copy_b().outer {
+                self.new_calls.fetch_add(1, Ordering::SeqCst);
+                bail!("the new copy must not be dispatched");
+            }
+            let call = self.old_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call >= 2 {
+                self.done.lock().unwrap().insert(p.work.outer);
+            }
+            bail!("stale outer")
+        }
+    }
+    let lab = Lab::new();
+    let d = DoneOnSecondFail {
+        done: Default::default(),
+        old_calls: AtomicUsize::new(0),
+        new_calls: AtomicUsize::new(0),
+    };
+    assert!(lab.journal.ingest(work(1), T, &d).await.is_err());
+    assert_eq!(
+        lab.journal.ingest(copy_b(), T, &d).await.unwrap(),
+        Disposition::Applied
+    );
+    assert_eq!(d.old_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(d.new_calls.load(Ordering::SeqCst), 0);
+    // The entry ended in that same pass: recovery dispatches nothing.
+    lab.journal.recover(&d).await.unwrap();
+    assert_eq!(d.old_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(d.new_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_repeated_failing_event_does_not_fail_the_read_and_others_arrive() {
+    let lab = Lab::new();
+    let d = Counter::new();
+    d.fail.store(usize::MAX, Ordering::SeqCst);
+    // The first dispatch of newly taken work may still fail.
+    assert!(lab.journal.ingest(work(1), T, &d).await.is_err());
+    // Reading the same event again finishes old work; its failure is held.
+    assert_eq!(
+        lab.journal.ingest(work(1), T, &d).await.unwrap(),
+        Disposition::Held
+    );
+    // Another message still arrives.
+    let mut other = work(2);
+    other.message = [2; 16];
+    other.packet = [2; 16];
+    other.hash = [2; 32];
+    assert_eq!(
+        lab.journal.ingest(other, T, &lab).await.unwrap(),
+        Disposition::Applied
+    );
+    // The first entry is still pending and does not end the read.
+    assert_eq!(
+        lab.journal.ingest(work(1), T, &d).await.unwrap(),
+        Disposition::Held
+    );
+}
+
+#[tokio::test]
+async fn a_held_copy_is_dispatched_by_recover_after_the_old_copy_drops() {
+    let lab = Lab::new();
+    let fail_all = Counter::new();
+    fail_all.fail.store(usize::MAX, Ordering::SeqCst);
+    assert!(lab.journal.ingest(work(1), T, &fail_all).await.is_err());
+    assert_eq!(
+        lab.journal.ingest(copy_b(), T, &fail_all).await.unwrap(),
+        Disposition::Held
+    );
+    // The old key's route is gone (A drops); the kept copy under the new key
+    // is dispatched by recovery and delivered exactly once.
+    let r = Router::new([0; 32], work(1).outer);
+    lab.journal.recover(&r).await.unwrap();
+    assert_eq!(r.calls(&work(1).outer), 1);
+    assert_eq!(r.calls(&copy_b().outer), 1);
+    assert!(r.delivered(&copy_b().outer));
+    lab.journal.recover(&r).await.unwrap();
+    assert_eq!(r.calls(&copy_b().outer), 1);
+}
+
+#[tokio::test]
+async fn held_alternates_survive_reopening_the_journal() {
+    let lab = Lab::new();
+    let fail_all = Counter::new();
+    fail_all.fail.store(usize::MAX, Ordering::SeqCst);
+    assert!(lab.journal.ingest(work(1), T, &fail_all).await.is_err());
+    assert_eq!(
+        lab.journal.ingest(copy_b(), T, &fail_all).await.unwrap(),
+        Disposition::Held
+    );
+    // A new journal handle over the same store (a restart): the alternate is
+    // still on disk and is dispatched after A drops.
+    let reopened = WorkJournal::new(lab.store.clone());
+    let r = Router::new([0; 32], work(1).outer);
+    reopened.recover(&r).await.unwrap();
+    assert_eq!(r.calls(&copy_b().outer), 1);
+    assert!(r.delivered(&copy_b().outer));
+}
+
+#[tokio::test]
+async fn a_good_copy_is_not_hidden_by_a_failing_copy_from_the_same_sender() {
+    let lab = Lab::new();
+    let r = Router::new(work(1).outer, [0; 32]);
+    assert!(lab.journal.ingest(work(1), T, &r).await.is_err());
+    // Same sender key, another packet of the same message: A fails for ever,
+    // B is good and is delivered in the same pass that holds it.
+    let mut b = work(2);
+    b.packet = [2; 16];
+    b.hash = [2; 32];
+    assert_eq!(
+        lab.journal.ingest(b.clone(), T, &r).await.unwrap(),
+        Disposition::Applied
+    );
+    assert_eq!(r.calls(&b.outer), 1);
+    assert!(r.delivered(&b.outer));
+    lab.journal.recover(&r).await.unwrap();
+    assert_eq!(r.calls(&b.outer), 1, "delivered at most once");
+}
+
+#[tokio::test]
+async fn alternates_are_not_dispatched_once_a_copy_is_delivered() {
+    let lab = Lab::new();
+    let fail_all = Counter::new();
+    fail_all.fail.store(usize::MAX, Ordering::SeqCst);
+    assert!(lab.journal.ingest(work(1), T, &fail_all).await.is_err());
+    let b = copy_b();
+    assert_eq!(
+        lab.journal.ingest(b.clone(), T, &fail_all).await.unwrap(),
+        Disposition::Held
+    );
+    let mut c = work(8);
+    c.sender = [9; 32];
+    c.packet = [9; 16];
+    c.hash = [9; 32];
+    assert_eq!(
+        lab.journal.ingest(c.clone(), T, &fail_all).await.unwrap(),
+        Disposition::Held
+    );
+    let r = Router::new([0; 32], [0; 32]);
+    lab.journal.recover(&r).await.unwrap();
+    assert_eq!(r.calls(&work(1).outer), 1);
+    assert_eq!(r.calls(&b.outer), 0, "alternates finish as repeats");
+    assert_eq!(r.calls(&c.outer), 0);
+    // Their indices were recorded: a later read is a repeat, not a dispatch,
+    // even once the 60 s window has passed.
+    assert_eq!(
+        lab.journal.ingest(b.clone(), T + 61, &r).await.unwrap(),
+        Disposition::Repeated
+    );
+    assert_eq!(
+        lab.journal.ingest(c.clone(), T + 61, &r).await.unwrap(),
+        Disposition::Repeated
+    );
+    assert_eq!(r.calls(&b.outer), 0);
+    assert_eq!(r.calls(&c.outer), 0);
+}
+
+#[tokio::test]
+async fn a_fifth_copy_replaces_the_oldest_alternate_and_delivers_once() {
+    let alt = |outer: u8, sender: u8, packet: u8, hash: u8| {
+        let mut w = work(outer);
+        w.sender = [sender; 32];
+        w.packet = [packet; 16];
+        w.hash = [hash; 32];
+        w
+    };
+    let (b, c, d, e) = (
+        alt(9, 8, 8, 8),
+        alt(8, 9, 9, 9),
+        alt(7, 10, 10, 10),
+        alt(6, 11, 11, 11),
+    );
+    // Seed the pending work plus three alternates, then a fifth copy, all
+    // failing: the fifth is accepted without error (the reader's checkpoint
+    // moves on), replacing the oldest alternate.
+    async fn seeded(lab: &Lab, kept: [&VerifiedWork; 3], fifth: &VerifiedWork) {
+        let fail_all = Counter::new();
+        fail_all.fail.store(usize::MAX, Ordering::SeqCst);
+        assert!(lab.journal.ingest(work(1), T, &fail_all).await.is_err());
+        for copy in kept {
+            assert_eq!(
+                lab.journal
+                    .ingest(copy.clone(), T, &fail_all)
+                    .await
+                    .unwrap(),
+                Disposition::Held
+            );
+        }
+        assert_eq!(
+            lab.journal
+                .ingest(fifth.clone(), T, &fail_all)
+                .await
+                .unwrap(),
+            Disposition::Held
+        );
+    }
+    // The oldest alternate (B) is the one replaced: with A dropped, C is the
+    // first kept copy tried and delivered; B is never dispatched.
+    let lab = Lab::new();
+    seeded(&lab, [&b, &c, &d], &e).await;
+    let r = Router::new([0; 32], work(1).outer);
+    lab.journal.recover(&r).await.unwrap();
+    assert_eq!(r.calls(&work(1).outer), 1);
+    assert_eq!(r.calls(&b.outer), 0, "the replaced oldest alternate");
+    assert_eq!(r.calls(&c.outer), 1);
+    assert!(r.delivered(&c.outer));
+    assert_eq!(r.calls(&e.outer), 0);
+    // When the fifth copy is the good one, it is delivered exactly once and
+    // the entry ends.
+    struct OnlyFifth {
+        calls: AtomicUsize,
+    }
+    impl IngressDispatcher for OnlyFifth {
+        async fn completed(&self, _: &Pending) -> Result<bool> {
+            Ok(false)
+        }
+        async fn dispatch(&self, p: &Pending) -> Result<Delivery> {
+            if p.work.outer == [6; 32] {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                return Ok(Delivery::Delivered);
+            }
+            bail!("stale outer");
+        }
+    }
+    let lab = Lab::new();
+    seeded(&lab, [&b, &c, &d], &e).await;
+    let only = OnlyFifth {
+        calls: AtomicUsize::new(0),
+    };
+    lab.journal.recover(&only).await.unwrap();
+    assert_eq!(only.calls.load(Ordering::SeqCst), 1);
+    lab.journal.recover(&only).await.unwrap();
+    assert_eq!(
+        only.calls.load(Ordering::SeqCst),
+        1,
+        "delivered at most once"
+    );
+}
+
+#[tokio::test]
+async fn a_dropped_recovery_copy_does_not_reopen_the_repeat_window() {
+    let lab = Lab::new();
+    let d = Counter::new();
+    assert_eq!(
+        lab.journal.ingest(work(1), T, &d).await.unwrap(),
+        Disposition::Applied
+    );
+    // A recovery copy (the message was delivered earlier) whose route is gone.
+    let mut recovery = work(2);
+    recovery.packet = [2; 16];
+    recovery.hash = [2; 32];
+    d.dropped.store(2, Ordering::SeqCst);
+    assert_eq!(
+        lab.journal.ingest(recovery, T + 61, &d).await.unwrap(),
+        Disposition::Recovery
+    );
+    assert_eq!(d.calls(), 2);
+    // The inner time was not reset to 0: inside the window from the
+    // recovery copy another copy is still a repeat, not a new dispatch.
+    let mut again = work(3);
+    again.packet = [3; 16];
+    again.hash = [3; 32];
+    assert_eq!(
+        lab.journal.ingest(again, T + 62, &d).await.unwrap(),
+        Disposition::Repeated
+    );
+    assert_eq!(d.calls(), 2);
+}
+
+#[tokio::test]
+async fn an_interrupted_alternate_ends_the_entry_without_redispatching_the_pending_work() {
+    struct CancelOnB {
+        done: std::sync::Mutex<std::collections::BTreeSet<[u8; 32]>>,
+    }
+    impl IngressDispatcher for CancelOnB {
+        async fn completed(&self, p: &Pending) -> Result<bool> {
+            Ok(self.done.lock().unwrap().contains(&p.work.outer))
+        }
+        async fn dispatch(&self, p: &Pending) -> Result<Delivery> {
+            if p.work.outer == work(1).outer {
+                bail!("stale");
+            }
+            // The endpoint stores B as done, then the task is cancelled
+            // before the journal finishes the entry.
+            self.done.lock().unwrap().insert(p.work.outer);
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+    }
+    let lab = Lab::new();
+    let fail_all = Counter::new();
+    fail_all.fail.store(usize::MAX, Ordering::SeqCst);
+    assert!(lab.journal.ingest(work(1), T, &fail_all).await.is_err());
+    assert_eq!(
+        lab.journal.ingest(copy_b(), T, &fail_all).await.unwrap(),
+        Disposition::Held
+    );
+    let cancel = Arc::new(CancelOnB {
+        done: Default::default(),
+    });
+    let journal = lab.journal.clone();
+    let task = tokio::spawn({
+        let cancel = cancel.clone();
+        async move { journal.recover(&*cancel).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !cancel.done.lock().unwrap().contains(&copy_b().outer) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
+    assert!(task.await.is_err());
+    // Recovery asks about every copy first: B is already done at the
+    // endpoint, so the entry ends without dispatching A again.
+    let r = Router::new([0; 32], [0; 32]);
+    r.done.lock().unwrap().insert(copy_b().outer);
+    lab.journal.recover(&r).await.unwrap();
+    assert_eq!(r.calls(&work(1).outer), 0);
+    lab.journal.recover(&r).await.unwrap();
+    assert_eq!(r.calls(&work(1).outer), 0);
+}
+
+#[tokio::test]
+async fn a_replaced_alternate_is_not_a_repeat_when_its_copy_returns_after_a_drop() {
+    struct DropAll;
+    impl IngressDispatcher for DropAll {
+        async fn completed(&self, _: &Pending) -> Result<bool> {
+            Ok(false)
+        }
+        async fn dispatch(&self, _: &Pending) -> Result<Delivery> {
+            Ok(Delivery::Dropped)
+        }
+    }
+    let lab = Lab::new();
+    let fail_all = Counter::new();
+    fail_all.fail.store(usize::MAX, Ordering::SeqCst);
+    assert!(lab.journal.ingest(work(1), T, &fail_all).await.is_err());
+    let alt = |outer: u8, sender: u8, packet: u8, hash: u8| {
+        let mut w = work(outer);
+        w.sender = [sender; 32];
+        w.packet = [packet; 16];
+        w.hash = [hash; 32];
+        w
+    };
+    let (b, c, d, e) = (
+        alt(9, 8, 8, 8),
+        alt(8, 9, 9, 9),
+        alt(7, 10, 10, 10),
+        alt(6, 11, 11, 11),
+    );
+    for kept in [&b, &c, &d, &e] {
+        assert_eq!(
+            lab.journal
+                .ingest(kept.clone(), T, &fail_all)
+                .await
+                .unwrap(),
+            Disposition::Held
+        );
+    }
+    // Every kept copy drops: nothing was delivered. The replaced copy B
+    // must not be called a repeat when it comes again (its packets row
+    // stays for the Conflict check; C's outer row, never replaced, stays).
+    lab.journal.recover(&DropAll).await.unwrap();
+    let r = Router::new([0; 32], [0; 32]);
+    // Nothing was delivered (every copy dropped, inner time zeroed), so B
+    // is ordinary work again, not receipt-only recovery.
+    assert_eq!(
+        lab.journal.ingest(b.clone(), T, &r).await.unwrap(),
+        Disposition::Applied
+    );
+    assert_eq!(r.calls(&b.outer), 1);
+    assert!(r.delivered(&b.outer));
+    assert_eq!(
+        lab.journal.ingest(c.clone(), T, &r).await.unwrap(),
+        Disposition::Repeated
+    );
+    assert_eq!(r.calls(&c.outer), 0);
+}
+
+#[tokio::test]
+async fn an_already_delivered_copy_is_not_kept_on_a_recovery_entry() {
+    let lab = Lab::new();
+    let first = Router::new([0; 32], [0; 32]);
+    assert_eq!(
+        lab.journal.ingest(work(1), T, &first).await.unwrap(),
+        Disposition::Applied
+    );
+    let mut recovery = work(2);
+    recovery.packet = [2; 16];
+    recovery.hash = [2; 32];
+    let failing = Router::new(recovery.outer, [0; 32]);
+    assert!(
+        lab.journal
+            .ingest(recovery.clone(), T + 61, &failing)
+            .await
+            .is_err()
+    );
+    // The old copy's outer id is already indexed from its delivery and it
+    // is not part of this entry: it is a repeat, kept nowhere.
+    assert_eq!(
+        lab.journal.ingest(work(1), T + 62, &failing).await.unwrap(),
+        Disposition::Repeated
+    );
+    assert_eq!(failing.calls(&work(1).outer), 0);
+    let r = Router::new([0; 32], [0; 32]);
+    lab.journal.recover(&r).await.unwrap();
+    assert_eq!(r.calls(&recovery.outer), 1);
+    assert!(r.delivered(&recovery.outer));
+    assert_eq!(r.calls(&work(1).outer), 0);
+}
+
+#[tokio::test]
+async fn a_conflicting_copy_arriving_while_work_is_pending_is_a_conflict() {
+    let lab = Lab::new();
+    let fail_all = Counter::new();
+    fail_all.fail.store(usize::MAX, Ordering::SeqCst);
+    assert!(lab.journal.ingest(work(1), T, &fail_all).await.is_err());
+    // Same sender and packet label as the pending work, another hash: the
+    // Conflict check through `hold` catches it.
+    let mut conflict = work(1);
+    conflict.outer = [9; 32];
+    conflict.hash = [9; 32];
+    assert_eq!(
+        lab.journal.ingest(conflict, T, &fail_all).await.unwrap(),
+        Disposition::Conflict
+    );
+    let r = Router::new([0; 32], [0; 32]);
+    lab.journal.recover(&r).await.unwrap();
+    assert_eq!(r.calls(&work(1).outer), 1);
+    assert_eq!(r.calls(&[9; 32]), 0);
+}
+
+#[tokio::test]
+async fn the_record_limit_inside_hold_errors_and_loses_nothing() {
+    let lab = Lab::new();
+    // Five records: the pending work's three indices plus its entry fit,
+    // keeping one more copy (two indices plus the alternate) does not.
+    let limited = WorkJournal::new(lab.store.limited(32 * 1024 * 1024, 5));
+    let fail_all = Counter::new();
+    fail_all.fail.store(usize::MAX, Ordering::SeqCst);
+    assert!(limited.ingest(work(1), T, &fail_all).await.is_err());
+    assert!(limited.ingest(copy_b(), T, &fail_all).await.is_err());
+    // Nothing was kept: recovery on an unlimited handle delivers only the
+    // pending work, and B is delivered when read again past the window.
+    let r = Router::new([0; 32], [0; 32]);
+    lab.journal.recover(&r).await.unwrap();
+    assert_eq!(r.calls(&work(1).outer), 1);
+    assert_eq!(r.calls(&copy_b().outer), 0);
+    assert_eq!(
+        lab.journal.ingest(copy_b(), T + 61, &r).await.unwrap(),
+        Disposition::Recovery
+    );
+    assert_eq!(r.calls(&copy_b().outer), 1);
+    assert!(r.delivered(&copy_b().outer));
+}
+
+#[tokio::test]
+async fn a_conflicting_copy_is_still_a_conflict() {
+    let lab = Lab::new();
+    let d = Counter::new();
+    d.fail.store(1, Ordering::SeqCst);
+    assert!(lab.journal.ingest(work(1), T, &d).await.is_err());
+    let mut conflict = work(1);
+    conflict.outer = [9; 32];
+    conflict.hash = [9; 32];
+    d.fail.store(0, Ordering::SeqCst);
+    assert_eq!(
+        lab.journal.ingest(conflict, T + 61, &d).await.unwrap(),
+        Disposition::Conflict
+    );
+    assert_eq!(d.calls(), 2);
+}
+
+#[tokio::test]
+async fn a_poisoned_entry_does_not_block_recovery_forever() {
+    struct Selective {
+        poison: [u8; 32],
+        poison_calls: AtomicUsize,
+        good_calls: AtomicUsize,
+    }
+    impl IngressDispatcher for Selective {
+        async fn completed(&self, _: &Pending) -> Result<bool> {
+            Ok(false)
+        }
+        async fn dispatch(&self, p: &Pending) -> Result<Delivery> {
+            if p.work.outer == self.poison {
+                self.poison_calls.fetch_add(1, Ordering::SeqCst);
+                bail!("poisoned work")
+            }
+            self.good_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Delivery::Delivered)
+        }
+    }
+    let lab = Lab::new();
+    let mut poison = work(2);
+    poison.message = [2; 16];
+    poison.packet = [2; 16];
+    poison.hash = [2; 32];
+    let mut good = work(3);
+    good.message = [3; 16];
+    good.packet = [3; 16];
+    good.hash = [3; 32];
+    let failing = Counter::new();
+    failing.fail.store(usize::MAX, Ordering::SeqCst);
+    // Seed the pending entries through another journal handle, so their first
+    // dispatch failures do not preload the counts this test watches.
+    let seed = WorkJournal::new(lab.store.clone());
+    assert!(seed.ingest(poison.clone(), T, &failing).await.is_err());
+    assert!(seed.ingest(good, T, &failing).await.is_err());
+    let d = Selective {
+        poison: poison.outer,
+        poison_calls: AtomicUsize::new(0),
+        good_calls: AtomicUsize::new(0),
+    };
+    for pass in 1..=5 {
+        // An entry failure never fails recovery now.
+        assert!(lab.journal.recover(&d).await.is_ok(), "pass {pass}");
+        assert_eq!(
+            lab.journal.retry_soon(),
+            pass < 5,
+            "short interval after pass {pass}"
+        );
+        // A new endpoint generation builds a new journal and starts clean.
+        assert!(!WorkJournal::new(lab.store.clone()).retry_soon());
+    }
+    assert_eq!(d.good_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(d.poison_calls.load(Ordering::SeqCst), 5);
+    // The poisoned entry is still pending and tried on every later pass.
+    assert!(lab.journal.recover(&d).await.is_ok());
+    assert_eq!(d.poison_calls.load(Ordering::SeqCst), 6);
+    assert_eq!(d.good_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_cancelled_first_reader_lets_an_already_waiting_second_go_on() {
+    let lab = Lab::new();
+    let gate = Arc::new(Gate::new());
+    let first = tokio::spawn({
+        let (journal, gate) = (lab.journal.clone(), gate.clone());
+        async move { journal.ingest(work(1), T, &*gate).await }
+    });
+    gate.entered().await;
+    let second = tokio::spawn({
+        let (journal, gate) = (lab.journal.clone(), gate.clone());
+        async move { journal.ingest(work(1), T, &*gate).await }
+    });
+    one_waiter(&lab).await;
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    gate.entered().await;
+    gate.release(1);
+    assert_eq!(second.await.unwrap().unwrap(), Disposition::Repeated);
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(lab.store.claims_len(), 0);
+}
+
+#[tokio::test]
+async fn a_cancelled_waiter_leaves_no_claim_entry() {
+    let lab = Lab::new();
+    let gate = Arc::new(Gate::new());
+    let first = tokio::spawn({
+        let (journal, gate) = (lab.journal.clone(), gate.clone());
+        async move { journal.ingest(work(1), T, &*gate).await }
+    });
+    gate.entered().await;
+    let second = tokio::spawn({
+        let (journal, gate) = (lab.journal.clone(), gate.clone());
+        async move { journal.ingest(work(1), T, &*gate).await }
+    });
+    one_waiter(&lab).await;
+    second.abort();
+    assert!(second.await.unwrap_err().is_cancelled());
+    gate.release(1);
+    assert_eq!(first.await.unwrap().unwrap(), Disposition::Applied);
+    assert_eq!(lab.store.claim_waiters(), 0);
+    assert_eq!(lab.store.claims_len(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_for_a_claim_is_bounded() {
+    let lab = Lab::new();
+    let gate = Arc::new(Gate::new());
+    let first = tokio::spawn({
+        let (journal, gate) = (lab.journal.clone(), gate.clone());
+        async move { journal.ingest(work(1), T, &*gate).await }
+    });
+    gate.entered().await;
+    let second = tokio::spawn({
+        let (journal, gate) = (lab.journal.clone(), gate.clone());
+        async move { journal.ingest(work(1), T, &*gate).await }
+    });
+    tokio::task::yield_now().await;
+    assert_eq!(lab.store.claim_waiters(), 1);
+    tokio::time::advance(CLAIM_WAIT).await;
+    assert_eq!(
+        second.await.unwrap().unwrap_err().to_string(),
+        "work in progress"
+    );
+    assert_eq!(lab.store.claim_waiters(), 0);
+    // A claim timeout is not a failure of the entry.
+    assert_eq!(
+        lab.journal
+            .failure_count(&digest(&(work(1).source, work(1).message)).unwrap()),
+        0
+    );
+    gate.release(1);
+    assert_eq!(first.await.unwrap().unwrap(), Disposition::Applied);
+    assert_eq!(lab.store.claims_len(), 0);
 }
 
 #[tokio::test]
@@ -909,7 +2623,7 @@ async fn crash_after_endpoint_commit_recovers_without_dispatch() {
                 .update("endpoint".into(), |done: &mut bool| Ok(*done))
                 .await
         }
-        async fn dispatch(&self, _: &Pending) -> Result<()> {
+        async fn dispatch(&self, _: &Pending) -> Result<Delivery> {
             self.1.fetch_add(1, Ordering::SeqCst);
             self.0
                 .update("endpoint".into(), |done: &mut bool| {
@@ -938,7 +2652,7 @@ async fn dispatcher_can_reenter_and_recovery_cannot_double_claim() {
         async fn completed(&self, _: &Pending) -> Result<bool> {
             Ok(false)
         }
-        async fn dispatch(&self, _: &Pending) -> Result<()> {
+        async fn dispatch(&self, _: &Pending) -> Result<Delivery> {
             let lab = self.0;
             let mut other = work(2);
             other.message = [2; 16];
@@ -950,8 +2664,8 @@ async fn dispatcher_can_reenter_and_recovery_cannot_double_claim() {
                 concurrent.recover(lab)
             );
             assert_eq!(a?, Disposition::Applied);
-            assert!(b.is_err() && c.is_err());
-            Ok(())
+            assert!(b.is_ok() && c.is_ok());
+            Ok(Delivery::Delivered)
         }
     }
     let lab = Lab::new();
@@ -973,7 +2687,7 @@ async fn full_journal_pauses_history_and_retains_pending_and_replay() {
         async fn completed(&self, _: &Pending) -> Result<bool> {
             Ok(false)
         }
-        async fn dispatch(&self, _: &Pending) -> Result<()> {
+        async fn dispatch(&self, _: &Pending) -> Result<Delivery> {
             bail!("interrupted")
         }
     }
@@ -1047,13 +2761,13 @@ async fn real_crypto_loopback_end_to_end_and_forwarding_trap() {
             let guard = self.dispatched.lock().await;
             Ok(guard.iter().any(|(id, _)| *id == pending.work.outer))
         }
-        async fn dispatch(&self, pending: &Pending) -> Result<()> {
+        async fn dispatch(&self, pending: &Pending) -> Result<Delivery> {
             let envelope: Envelope = serde_json::from_str(&pending.work.replay)?;
             self.dispatched
                 .lock()
                 .await
                 .push((pending.work.outer, envelope));
-            Ok(())
+            Ok(Delivery::Delivered)
         }
     }
 
@@ -1323,9 +3037,9 @@ async fn unauthenticated_envelope_cannot_poison_dedup() {
             let guard = self.dispatched.lock().await;
             Ok(guard.iter().any(|p| p.work.outer == pending.work.outer))
         }
-        async fn dispatch(&self, pending: &Pending) -> Result<()> {
+        async fn dispatch(&self, pending: &Pending) -> Result<Delivery> {
             self.dispatched.lock().await.push(pending.clone());
-            Ok(())
+            Ok(Delivery::Delivered)
         }
     }
 
@@ -1453,9 +3167,9 @@ async fn redelivery_deduplicates_inner_message_and_rejects_disallowed_payloads()
             let guard = self.dispatched.lock().await;
             Ok(guard.iter().any(|p| p.work.outer == pending.work.outer))
         }
-        async fn dispatch(&self, pending: &Pending) -> Result<()> {
+        async fn dispatch(&self, pending: &Pending) -> Result<Delivery> {
             self.dispatched.lock().await.push(pending.clone());
-            Ok(())
+            Ok(Delivery::Delivered)
         }
     }
 
@@ -1637,6 +3351,94 @@ async fn redelivery_deduplicates_inner_message_and_rejects_disallowed_payloads()
         assert!(
             verifier
                 .verify(wrap_env(&env), now)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_group_invitation_needs_internet_groups_and_is_never_redelivered() {
+    use super::core_adapter::{CoreEventVerifier, PeerRoute};
+    use pathweft_core::{
+        Identity, Payload,
+        group_invite::{Invitation, InvitationKind},
+        internet::{carrier, keys, nip59, records::Body},
+    };
+    use std::sync::Arc;
+    use zeroize::Zeroizing;
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let alice = Arc::new(Identity::generate().unwrap());
+    let bob = Arc::new(Identity::generate().unwrap());
+    let alice_master = keys::TransportMasterSecret::restore(&[0x51; 32]);
+    let bob_master = keys::TransportMasterSecret::restore(&[0x61; 32]);
+    let (alice_rx_secret, alice_rx_pub) = alice_master
+        .derive(alice.id(), keys::Purpose::Pairwise(bob.id()), 1)
+        .unwrap();
+    let (bob_rx_secret, bob_rx_pub) = bob_master
+        .derive(bob.id(), keys::Purpose::Pairwise(alice.id()), 1)
+        .unwrap();
+    let mut verifier = CoreEventVerifier::new(bob.clone());
+    verifier
+        .add_route(PeerRoute {
+            receiving_secret: Zeroizing::new(*bob_rx_secret),
+            sender_transport_key: alice_rx_pub,
+            sender_public_key: alice.public_key(),
+        })
+        .unwrap();
+    let wrap_env = |env: &pathweft_core::Envelope| -> Value {
+        let gift = nip59::wrap(
+            &alice_rx_secret,
+            &bob_rx_pub,
+            &Body::Data(carrier::encode_carrier(env).unwrap()),
+            now,
+        )
+        .unwrap();
+        parse(gift.event_json().unwrap().as_bytes()).unwrap()
+    };
+    let invite = Invitation::sign(
+        &alice,
+        bob.public_key(),
+        alice.id(),
+        uuid::Uuid::new_v4(),
+        InvitationKind::Offer,
+        &[0; 41],
+        None,
+    )
+    .unwrap();
+    let plain = alice
+        .seal(bob.public_key(), Payload::GroupInvitation(invite))
+        .unwrap();
+    // Off: refused. On: accepted.
+    assert!(
+        verifier
+            .verify(wrap_env(&plain), now)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    verifier.internet_groups = true;
+    assert!(
+        verifier
+            .verify(wrap_env(&plain), now)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // Inside a Redelivery it is refused either way.
+    let redelivery = alice
+        .seal(bob.public_key(), Payload::Redelivery { packet: plain })
+        .unwrap();
+    for internet_groups in [true, false] {
+        verifier.internet_groups = internet_groups;
+        assert!(
+            verifier
+                .verify(wrap_env(&redelivery), now)
                 .await
                 .unwrap()
                 .is_none()

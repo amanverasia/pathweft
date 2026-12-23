@@ -61,5 +61,6 @@
     <string name="group_forget_action">Forget group</string>
     <string name="app_groups_intro">Let this app create groups, invite the contacts you approved, and read, send and manage messages in its own groups. You still accept invitations and key changes in Pathweft. The app never sees routes or who you blocked.</string>
     <string name="app_groups_switch">Groups</string>
+    <string name="group_chat_return_gap">You were away from this group. Messages from that time aren’t shown here.</string>
     <string name="group_return_note">You were out of this group.\n%1$s added you again.</string>
 </resources>

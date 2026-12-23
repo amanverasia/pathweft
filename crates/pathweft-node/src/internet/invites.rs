@@ -176,6 +176,7 @@ impl State {
             body: Body::Introduction(intro),
         })
     }
+    /// Record an introduction for an open invite. Returns whether anything was added.
     fn request(
         &mut self,
         s: &TransportStore,
@@ -183,7 +184,7 @@ impl State {
         author: Key,
         b: Vec<u8>,
         now: u64,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let idx = self
             .invites
             .iter()
@@ -195,7 +196,7 @@ impl State {
             .any(|r| r.intro == b && r.author == author)
             || i.declined.contains(&intro_hash(&b))
         {
-            return Ok(());
+            return Ok(false);
         }
         ensure!(
             i.requests.len() < 4
@@ -205,7 +206,7 @@ impl State {
         let intro = Body::Introduction(b);
         let d = intro.verify_intro(&i.signed.0, author, now)?;
         if i.declined_pins.contains(&d.identity) {
-            return Ok(());
+            return Ok(false);
         }
         self.allowed(d.identity)?;
         ensure!(
@@ -225,7 +226,7 @@ impl State {
             author,
             intro,
         });
-        Ok(())
+        Ok(true)
     }
 }
 /// Minimum seconds between unsolicited echoes to one contact. The control id
@@ -273,7 +274,7 @@ impl TransportStore {
                 invite_id: id,
                 dedicated_inbox_key: inbox,
                 relays,
-                capabilities: 1,
+                capabilities: s.capabilities(),
                 created: now,
                 expires,
                 secret: secret.then(s.random),
@@ -573,7 +574,7 @@ impl TransportStore {
         approve_relays: bool,
         now: u64,
     ) -> Result<Option<ControlWork>> {
-        self.transaction(now, true, move |s, st| {
+        self.transaction(now, false, move |s, st| {
             let VerifiedControl {
                 recipient,
                 author,
@@ -581,12 +582,15 @@ impl TransportStore {
                 created_at,
             } = event;
             if let Body::Introduction(b) = body {
-                st.request(s, recipient, author, b, now)?;
+                if st.request(s, recipient, author, b, now)? {
+                    s.save(st)?;
+                }
                 return Ok(None);
             }
             let pin = st.find_pair(recipient, now)?;
             let c = st.contacts.get_mut(&pin).unwrap();
             let ours = c.ours.as_ref().unwrap().live(now)?;
+            let mut dirty = false;
             let changed = match body {
                 Body::Approval(b) => {
                     let e = st
@@ -623,6 +627,7 @@ impl TransportStore {
                             c.accept(&d, approval[67..].to_vec())?;
                             // Keep only the authenticated reply for duplicate confirmation.
                             e.phase = Phase::Accepted { approval };
+                            dirty = true;
                         }
                         Phase::Reply { .. } => bail!("unexpected approval"),
                     }
@@ -648,12 +653,20 @@ impl TransportStore {
                         {
                             return Ok(None);
                         }
-                        c.proposed = Some(super::descriptors::Signed {
+                        let proposed = super::descriptors::Signed {
                             created: d.created,
                             bytes: b,
-                        });
+                        };
+                        // A replay of the same held descriptor saves nothing.
+                        if c.proposed.as_ref().is_none_or(|p| {
+                            p.created != proposed.created || p.bytes != proposed.bytes
+                        }) {
+                            c.proposed = Some(proposed);
+                            s.save(st)?;
+                        }
                         return Ok(None);
                     }
+                    let incomplete = c.incomplete;
                     let changed = c.accept(&d, b)?;
                     // The first update after our approval confirms the pairing.
                     let pairing = st
@@ -662,6 +675,7 @@ impl TransportStore {
                         .any(|e| e.pin == pin && matches!(e.phase, Phase::Reply { .. }));
                     st.exchanges
                         .retain(|e| e.pin != pin || !matches!(e.phase, Phase::Reply { .. }));
+                    dirty |= changed || pairing || incomplete;
                     if changed {
                         // A held relay change no longer advances past this one.
                         c.proposed = None;
@@ -672,12 +686,14 @@ impl TransportStore {
                         // unless it predates our update (a replay or a stale echo).
                         if created_at.saturating_add(CONFIRM_SKEW) >= c.updating_since {
                             c.confirm_update();
+                            dirty = true;
                         }
                         false
                     } else if !pairing && now >= c.echoed_at.saturating_add(ECHO_INTERVAL) {
                         // A repeat of an update we already hold means our echo
                         // was lost: answer again, at most once per interval.
                         c.echoed_at = now;
+                        dirty = true;
                         true
                     } else {
                         false
@@ -685,9 +701,13 @@ impl TransportStore {
                 }
                 _ => bail!("wrong control"),
             };
+            if dirty {
+                s.save(st)?;
+            }
             if !changed {
                 return Ok(None);
             }
+            let c = st.contacts.get(&pin).unwrap();
             let (_, d) = c.current(now)?;
             let body = Body::Update(c.ours.as_ref().unwrap().bytes.clone());
             let generation = c.seal_generation(&ours);

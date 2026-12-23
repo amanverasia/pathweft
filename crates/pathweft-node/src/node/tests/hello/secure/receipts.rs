@@ -985,6 +985,15 @@ async fn a_hundred_failed_direct_sends_to_an_offline_peer_leave_the_session_byte
     let (a, mut b) = established_pair().await;
     let before = session_bytes(&a, b.id);
     b.stop().await;
+    // B's port is free now and another test could take it: point the route at a closed port so
+    // every send fails for the same reason (no connection), not by reaching someone else.
+    a.node()
+        .request(Request::Route {
+            to: b.id,
+            via: "127.0.0.1:1".parse().unwrap(),
+            expected_peer: None,
+        })
+        .await;
     for index in 0..100 {
         let response = send_direct(&a, &b, &format!("offline {index}"), 100).await;
         assert!(!response.ok, "send {index} cannot be confirmed");
@@ -1002,6 +1011,13 @@ async fn a_hundred_failed_direct_sends_to_an_offline_peer_leave_the_session_byte
     assert_eq!(counter(&a, "pending"), 0);
     assert_eq!(a.events_named("send_rolled_back").len(), 100);
     // The peer returns: the next send takes the very next number and is read (no gap at all).
+    a.node()
+        .request(Request::Route {
+            to: b.id,
+            via: b.addr,
+            expected_peer: None,
+        })
+        .await;
     b.start_direct(&[&a], true).await;
     let response = send_direct(&a, &b, "after the outage", 5_000).await;
     assert!(response.ok, "{:?}", response.error);

@@ -6,7 +6,7 @@
 
 Pathweft is a private chat app. Devices send each other encrypted messages directly, over Bluetooth LE, a shared Wi-Fi network or, on Android 13 and later, Wi-Fi without a router, and pass messages on for each other. Nearby, it needs no server, no account and no internet connection. For people far away, optional internet chat carries the same encrypted messages through free public relays. Relaying is on by default and can be turned off. Other apps can use the network through an app interface.
 
-The Android app is in Google Play internal testing. This is the source of Pathweft 0.3.13: the Android app (`com.pathweft.app`), the desktop node and command-line tool `pathweft` for macOS and Linux, their Bluetooth LE adapters, and the Rust libraries they share.
+The Android app is in Google Play internal testing. This is the source of Pathweft 0.3.14: the Android app (`com.pathweft.app`), the desktop node and command-line tool `pathweft` for macOS and Linux, their Bluetooth LE adapters, and the Rust libraries they share.
 
 ## Status
 
@@ -24,7 +24,8 @@ Pathweft is an early version.
 - In 0.3.9: **optional internet chat** — off until you turn it on. One-to-one messages to people far away go through free public relays, which can see your IP address, when you send or check for messages, how much data you exchange and the inbox keys you use, but cannot read what you write. Nearby paths are tried first.
 - In 0.3.11: **chatting over the internet made simple, and a first-run guide** — a short guide on first launch shows how to add people, chat nearby and turn on internet chat. **Add a person → Invite someone** turns on internet chat in the same step and shares an invite as a normal message; the other person pastes the whole message under **Paste a card or invite**. In person, you still scan each other's QR code. People you connect with over the internet are saved as contacts, and groups move up in Chats when a message arrives.
 - In 0.3.12: on a fresh install, **Add a person starts Pathweft when it is needed** — the guide's Add your first person, Invite someone and checking a pasted invite start it, after Android's permission questions, instead of asking you to turn Pathweft on first. Just opening Add a person leaves a network you turned off as it is.
-- New in 0.3.13: **returning to a group** — someone who left a group, or was removed, can be invited back and keeps their earlier messages; a person who was removed now hears when they are added again. After rejoining, the first message waits a moment while Pathweft checks with the others, then sends by itself. Message notifications have a **Mark as read** button.
+- In 0.3.13: **returning to a group** — someone who left a group, or was removed, can be invited back and keeps their earlier messages; a person who was removed now hears when they are added again. After rejoining, the first message waits a moment while Pathweft checks with the others, then sends by itself. Message notifications have a **Mark as read** button.
+- New in 0.3.14: **groups over the internet** — in groups of up to 8 people, group messages, invitations and member changes also reach people far away, if you both use internet chat and are connected with an internet invite. Your phone sends a separate encrypted copy to each of them; a relay may guess that the copies belong to a group, but cannot see its name, members or messages. Everyone in the group needs 0.3.14. Internet messages arrive more reliably, and when a contact moves to other default relays, the app no longer asks you. This passed the automated checks and one test of three simulated phones over the public relays; it has not been tested on real phones yet.
 - No LoRa, iOS, range or battery results yet.
 
 ## Run the local demos

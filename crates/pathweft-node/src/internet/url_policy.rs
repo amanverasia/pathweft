@@ -111,6 +111,11 @@ impl ApprovedRelay {
     pub fn host(&self) -> &str {
         &self.host
     }
+    /// Test only: the approved URL, as a connection reports it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn approved_url(&self) -> &str {
+        &self.url
+    }
     pub fn validate(&self, ips: &[IpAddr]) -> Result<SocketAddr> {
         #[cfg(any(test, feature = "test-support"))]
         if self.lab {

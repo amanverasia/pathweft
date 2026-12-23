@@ -40,6 +40,22 @@ internal class InternetModel(val data: JSONObject = JSONObject()) {
     val requests = data.optInt("requests")
     val changes = data.optInt("relay_changes")
     val attention = state in setOf("needs_enrollment", "no_relay") || state == "waiting_network" && reason == "blocked"
+    /** A member is an internet contact of this phone: an active binding, also while internet chat is off. */
+    fun bound(id: String): Boolean = contacts[id]?.optString("state") == "active"
+    /** The bridge's bounded map of group message ID to each member's internet copy status (5E, `group_deliveries`). */
+    private val groupDeliveries: Map<String, Map<String, String>> = data.optJSONObject("group_deliveries")?.let { rows ->
+        rows.keys().asSequence().associateWith { id ->
+            val members = rows.optJSONObject(id) ?: JSONObject()
+            members.keys().asSequence().associateWith { member -> members.optString(member) }
+        }
+    }.orEmpty()
+
+    /**
+     * What the internet says about one member's copy of a group message (5E): `pending`, `waiting_for_recipient`,
+     * `no_relay`, `size_failure`, or null when there is nothing (also while internet chat is off, so nothing changes).
+     */
+    fun groupDelivery(message: String, member: String): String? =
+        if (!enabled) null else groupDeliveries[message]?.get(member)?.takeIf { it.isNotEmpty() }
     val label = when (state) {
         "on" -> InternetMsg.DEGRADED.takeIf { data.optBoolean("degraded") }
         "waiting_network" -> when (reason) {

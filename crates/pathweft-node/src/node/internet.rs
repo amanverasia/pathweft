@@ -1,27 +1,655 @@
 //! The endpoint is deliberately separate from received_on and from hop routing.
 use super::*;
 use crate::internet::retry::Probe;
+use crate::internet::service::RouteAnswer;
+use pathweft_core::group_invite::InvitationKind;
 use std::cell::RefCell;
 
 // Scoped to one destination dispatch, including across task migrations. This
 // capability is only consulted by the typed receipt and session-ack senders.
-tokio::task_local! { static RETURN: RefCell<Vec<(Envelope,Option<Uuid>)>>; }
+pub(crate) type Reply = (Envelope, Option<Uuid>, Option<NodeId>);
+/// Returned when an incoming internet group packet was checked against a stale
+/// `StoreRoutes` snapshot so the dispatcher refreshes and retries instead of
+/// silently dropping it.
+#[derive(Debug)]
+pub(crate) struct RoutesStale;
+impl std::fmt::Display for RoutesStale {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("internet routes stale")
+    }
+}
+impl std::error::Error for RoutesStale {}
+tokio::task_local! { static RETURN: RefCell<Vec<Reply>>; }
+pub(super) fn group_reply(packet: Envelope, delivery: Uuid, group: NodeId) {
+    RETURN.with(|v| v.borrow_mut().push((packet, Some(delivery), Some(group))));
+}
+
+#[derive(Clone)]
+pub(crate) struct GroupRow {
+    pub group: NodeId,
+    pub message: [u8; 32],
+    pub delivery: Uuid,
+    pub packet: Envelope,
+    pub expires: u64,
+    pub hops: u8,
+}
+
+pub(super) fn has_group_reply() -> bool {
+    RETURN
+        .try_with(|v| v.borrow().iter().any(|r| r.2.is_some()))
+        .unwrap_or(false)
+}
+/// Test only: run `f` as if it handled an internet packet (inside the endpoint's reply scope).
+#[cfg(test)]
+pub(super) async fn as_internet<T>(f: impl std::future::Future<Output = T>) -> T {
+    RETURN.scope(RefCell::new(Vec::new()), f).await
+}
+
 pub(super) fn internet_origin() -> bool {
     RETURN.try_with(|_| ()).is_ok()
+}
+
+/// A2: at most this many one-shot internet sends wait for each peer, and in all.
+pub(crate) const SENDS_PER_PEER: usize = 4;
+pub(crate) const SENDS_TOTAL: usize = 64;
+/// A2: an unwritten one-shot send is dropped after an hour (seconds).
+pub(crate) const SEND_LIFE_S: u64 = 3600;
+
+/// Drop expired sends, then: is there room for one more to `peer`?
+fn send_room(sends: &mut VecDeque<InternetSend>, peer: NodeId, now: u64) -> bool {
+    sends.retain(|s| s.expires > now);
+    sends.len() < SENDS_TOTAL
+        && sends
+            .iter()
+            .filter(|s| s.packet.destination == peer)
+            .count()
+            < SENDS_PER_PEER
+}
+
+/// A2: a node-made sealed envelope for an internet peer that is not an outbox row (a group
+/// summary in 5B, an invitation request in 5C). Kept in memory only, never receipted or
+/// redelivered.
+#[derive(Clone)]
+pub(crate) struct InternetSend {
+    pub packet: Envelope,
+    /// The group the packet speaks for, so the guard can re-check membership (review A M1).
+    pub group: NodeId,
+    /// For an invitation request (5C): which request it is, so the guard can re-check the stage.
+    pub request: Option<InternetRequest>,
+    pub expires: u64,
+}
+
+/// 5C (A8.1): the invitation request a queued send carries: its offer, kind and `Fetch` page.
+#[derive(Clone, Copy)]
+pub(crate) struct InternetRequest {
+    pub offer: Uuid,
+    pub kind: InvitationKind,
+    pub page: u16,
 }
 
 impl Node {
     pub(crate) fn internet_state(&self) -> Arc<State> {
         self.state.clone()
     }
+
+    /// A7: hold internet membership summary starts (the live relay check counts only copies and
+    /// receipts). Test builds only.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hold_internet_starts(&self, hold: bool) {
+        self.state
+            .hold_internet_starts
+            .store(hold, Ordering::Relaxed);
+    }
+
+    /// Cancel the waiting group control rows of a group whose members a test gave the log to by
+    /// hand, so the membership traffic does not count against the live relay check. Test builds only.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn cancel_group_logs_for_test(&self) -> anyhow::Result<usize> {
+        self.state
+            .outbox
+            .lock()
+            .unwrap()
+            .cancel_group_logs_for_test(crate::outbox::now_ms()?)
+    }
 }
 
 impl State {
+    pub(crate) fn install_group_endpoint(
+        &self,
+        endpoint: &Arc<crate::internet::endpoint::Endpoint>,
+    ) {
+        *self.group_endpoint.lock().unwrap() = Arc::downgrade(endpoint);
+        self.groupmsg.wake.notify_one();
+        self.internet_reachable_changed();
+    }
+    pub(crate) fn internet_group(&self, group: NodeId, peer: NodeId) -> bool {
+        self.internet_group_answer(group, peer) == RouteAnswer::Allowed
+    }
+    /// The single answer for a group copy: the route answer first, so an untrusted cache is
+    /// always `Unknown`, then the local reasons (contact, membership, group size).
+    pub(super) fn internet_group_answer(&self, group: NodeId, peer: NodeId) -> RouteAnswer {
+        let route = self.internet_route_answer(peer);
+        if route == RouteAnswer::Unknown {
+            return RouteAnswer::Unknown;
+        }
+        if self.internet_peer(peer).is_none()
+            || self.group_copy_allowed(group, peer).is_err()
+            || !self
+                .groups
+                .group_members(group)
+                .is_some_and(|m| m.len() <= 8)
+        {
+            return RouteAnswer::Refused;
+        }
+        route
+    }
+    fn internet_route_answer(&self, peer: NodeId) -> RouteAnswer {
+        let Some(e) = self.group_endpoint.lock().unwrap().upgrade() else {
+            // A worker being replaced is not a refusal: wait for the new one.
+            return RouteAnswer::Unknown;
+        };
+        // Groups off is a definite refusal, current worker or not: group payloads
+        // must not wait for a refresh that cannot allow them.
+        if !e.routes.internet_groups() {
+            return RouteAnswer::Refused;
+        }
+        if !e.current() {
+            return RouteAnswer::Unknown;
+        }
+        e.routes.group_route(peer, (e.clock)())
+    }
+    /// Act on one route answer for a received group payload: take it, drop it with a counter,
+    /// or delay it. A stale cache is never a refusal.
+    fn internet_take(&self, answer: RouteAnswer) -> Result<bool> {
+        match answer {
+            RouteAnswer::Allowed => Ok(true),
+            RouteAnswer::Refused => {
+                self.group_network.drop("internet_unauthorized");
+                Ok(false)
+            }
+            RouteAnswer::Unknown => Err(RoutesStale.into()),
+        }
+    }
+    /// 5E: the common part of the member and contact labels. `None` when there is nothing to
+    /// say (D-87 off, no active binding, or the member is blocked).
+    fn internet_group_label(&self, peer: NodeId) -> Option<&'static str> {
+        let e = self.group_endpoint.lock().unwrap().upgrade()?;
+        if !e.current() || !e.routes.internet_groups() || self.internet_peer(peer).is_none() {
+            return None;
+        }
+        let now = (e.clock)();
+        let support = e.routes.group_support(peer, now);
+        let lacks_groups = e.routes.peer_lacks_groups(peer, now);
+        crate::internet::service::group_reach_label(support, lacks_groups)
+    }
+    /// 5E: the internet label for one other member of `group`. `reachable` is the rule of
+    /// `internet_group` without its group-size part.
+    pub(crate) fn internet_group_member(
+        &self,
+        group: NodeId,
+        peer: NodeId,
+    ) -> Option<&'static str> {
+        match self.internet_group_label(peer)? {
+            "reachable" if self.group_copy_allowed(group, peer).is_ok() => Some("reachable"),
+            "reachable" => None,
+            label => Some(label),
+        }
+    }
+    /// 5E: the same labels for a contact row of the Network screen (no group).
+    pub(crate) fn internet_contact_reach(&self, peer: NodeId) -> Option<&'static str> {
+        self.internet_group_label(peer)
+    }
+    /// 5E: one saved copy is worth showing: a chat message record, not expired, asked for, and
+    /// not finished.
+    fn internet_copy_shown(
+        kind: crate::groups::message_outbox::Kind,
+        expires_at_ms: u64,
+        now: u64,
+        wanted: bool,
+        state: crate::groups::message_outbox::State,
+    ) -> bool {
+        kind == crate::groups::message_outbox::Kind::Message
+            && expires_at_ms / 1000 > now
+            && wanted
+            && !state.terminal()
+    }
+    /// 5E: every saved group copy by delivery id, with its message and member, for the delivery
+    /// ids the journal still holds. Read only.
+    pub(crate) fn group_delivery_copies(
+        &self,
+        wanted: &std::collections::BTreeSet<Uuid>,
+        now: u64,
+    ) -> std::collections::BTreeMap<Uuid, crate::internet::publisher::GroupCopy> {
+        self.with_boxes(|boxes| {
+            let mut copies = std::collections::BTreeMap::new();
+            for group in boxes.groups() {
+                let Some(outbox) = boxes.get(group) else {
+                    continue;
+                };
+                for record in outbox.records() {
+                    for row in &record.deliveries {
+                        if !Self::internet_copy_shown(
+                            record.kind,
+                            record.expires_at_ms,
+                            now,
+                            wanted.contains(&row.delivery_id),
+                            row.state,
+                        ) {
+                            continue;
+                        }
+                        copies.insert(
+                            row.delivery_id,
+                            crate::internet::publisher::GroupCopy {
+                                message: record.message,
+                                recipient: row.recipient,
+                                created_at_ms: record.created_at_ms,
+                                seq: record.seq,
+                                finished: row.state.terminal(),
+                            },
+                        );
+                    }
+                }
+            }
+            copies
+        })
+    }
+    /// 4.1 rules 1–3 for membership traffic (5B): internet chat on with a current worker, an
+    /// active binding to this pinned, unblocked contact, and capability bit 1 both ways (D-87).
+    pub(crate) fn internet_membership(&self, peer: NodeId) -> bool {
+        self.internet_membership_answer(peer) == RouteAnswer::Allowed
+    }
+    /// 4.1 rules 1–3 as one answer: an untrusted cache is `Unknown`, never a refusal.
+    pub(super) fn internet_membership_answer(&self, peer: NodeId) -> RouteAnswer {
+        #[cfg(test)]
+        if self.stale_membership_before_lock.load(Ordering::Relaxed)
+            && !self.membership_locked.load(Ordering::Relaxed)
+        {
+            return RouteAnswer::Unknown;
+        }
+        #[cfg(test)]
+        if self.revoked_after_lock.load(Ordering::Relaxed)
+            && self.membership_locked.load(Ordering::Relaxed)
+        {
+            return RouteAnswer::Refused;
+        }
+        #[cfg(test)]
+        if self.stale_membership_after_filter.load(Ordering::Relaxed)
+            && self.receipt_filter_ran.load(Ordering::Relaxed)
+        {
+            return RouteAnswer::Unknown;
+        }
+        #[cfg(test)]
+        if self.hold_internet_membership.load(Ordering::Relaxed) {
+            return RouteAnswer::Refused;
+        }
+        let route = self.internet_route_answer(peer);
+        if route == RouteAnswer::Unknown {
+            return RouteAnswer::Unknown;
+        }
+        if self.internet_peer(peer).is_none() {
+            return RouteAnswer::Refused;
+        }
+        route
+    }
+
+    /// The internet worker's clock in seconds, while a worker is installed.
+    pub(super) fn internet_clock(&self) -> Option<u64> {
+        self.group_endpoint
+            .lock()
+            .unwrap()
+            .upgrade()
+            .map(|e| (e.clock)())
+    }
+
+    /// A2: is there room to queue one more one-shot send to `peer`? Asked before anything is
+    /// sealed, so a refusal spends no ratchet step.
+    pub(super) fn internet_send_room(&self, peer: NodeId) -> bool {
+        let Some(now) = self.internet_clock() else {
+            return false;
+        };
+        send_room(&mut self.internet_sends.lock().unwrap(), peer, now)
+    }
+
+    /// A2: queue a sealed one-shot send and wake the publisher. False when there is no room (the
+    /// caller gives the message number back).
+    pub(super) fn queue_internet_send(&self, packet: Envelope, group: NodeId) -> bool {
+        self.queue_internet(packet, group, None)
+    }
+
+    /// 5C (A8.1): queue an invitation request.
+    pub(super) fn queue_internet_invitation(
+        &self,
+        packet: Envelope,
+        group: NodeId,
+        request: InternetRequest,
+    ) -> bool {
+        self.queue_internet(packet, group, Some(request))
+    }
+
+    fn queue_internet(
+        &self,
+        packet: Envelope,
+        group: NodeId,
+        request: Option<InternetRequest>,
+    ) -> bool {
+        let Some(now) = self.internet_clock() else {
+            return false;
+        };
+        // The room check and the push share one lock, so concurrent senders cannot overshoot the
+        // bounds (review B L1).
+        {
+            let mut sends = self.internet_sends.lock().unwrap();
+            if !send_room(&mut sends, packet.destination, now) {
+                return false;
+            }
+            sends.push_back(InternetSend {
+                packet,
+                group,
+                request,
+                expires: now.saturating_add(SEND_LIFE_S),
+            });
+        }
+        self.group_publication.notify_one();
+        true
+    }
+
+    /// 4.1 rules 1–5 for a summary to `peer` about `group`: reachable over the internet, still a
+    /// member the group may exchange with, and a group of at most 8. Checked when the summary is
+    /// queued and again before every write (review A M1, review B L2).
+    pub(super) fn internet_summary_allowed(&self, peer: NodeId, group: NodeId) -> bool {
+        self.internet_membership(peer)
+            && self.group_exchange_contact(group, peer).is_ok()
+            && self
+                .groups
+                .group_members(group)
+                .is_some_and(|m| m.len() <= 8 && m.contains(&peer))
+    }
+
+    /// A2: the one-shot sends that are still due, oldest first. Expired ones leave here.
+    pub(crate) fn internet_sends(&self, now: u64) -> Vec<InternetSend> {
+        let mut sends = self.internet_sends.lock().unwrap();
+        sends.retain(|s| s.expires > now);
+        sends.iter().cloned().collect()
+    }
+
+    /// A2: a one-shot send leaves the queue once written, or when its guard fails.
+    pub(crate) fn finish_internet_send(&self, id: Uuid) {
+        self.internet_sends
+            .lock()
+            .unwrap()
+            .retain(|s| s.packet.id != id);
+    }
+
+    /// A2 guard: the summary may still go to its peer (4.1 rules 1–5), or the invitation request
+    /// may still be written (5C).
+    pub(crate) fn internet_send_due(&self, send: &InternetSend) -> bool {
+        match &send.request {
+            Some(request) => self.internet_invitation_due(send.group, request),
+            None => self.internet_summary_allowed(send.packet.destination, send.group),
+        }
+    }
+
+    pub(crate) fn internet_log_rows(&self) -> Vec<outbox::Entry> {
+        self.outbox
+            .lock()
+            .unwrap()
+            .internet_log_rows()
+            .cloned()
+            .collect()
+    }
+
+    /// A3: may this pinned-contact group control row go over the internet now? Read again just
+    /// before every write. The publisher uses `internet_log_due_as`.
+    #[cfg(test)]
+    pub(crate) fn internet_log_due(&self, id: Uuid, now_ms: u64) -> bool {
+        self.internet_log_due_as(id, now_ms, false)
+    }
+
+    /// As `internet_log_due`; `counted` says the row's first internet publication was already
+    /// counted against the cap, so it keeps its place there.
+    pub(crate) fn internet_log_due_as(&self, id: Uuid, now_ms: u64, counted: bool) -> bool {
+        let Some(entry) = self
+            .outbox
+            .lock()
+            .unwrap()
+            .internet_log_rows()
+            .find(|e| e.packet.id == id)
+            .cloned()
+        else {
+            return false;
+        };
+        if !entry.internet_log_live(now_ms)
+            || entry.state == outbox::DeliveryState::InFlight
+            || !entry.internet_attempted()
+        {
+            return false;
+        }
+        let peer = entry.packet.destination;
+        // Rule 1–3: internet on, active binding, bit 1 both ways.
+        if !self.internet_membership(peer) {
+            return false;
+        }
+        let Ok(key) = self.group_contact(peer) else {
+            return false;
+        };
+        let Ok(group) = entry.group_id(&self.identity, key) else {
+            return false;
+        };
+        let Some(members) = self.groups.group_members(group) else {
+            return false;
+        };
+        // Rule 2: a current member, or for an E-70 notice, a removal that still holds. The
+        // admin's own batch to the member it removes is an ordinary row: it qualifies while it
+        // carries that removal and the removal still holds, as a notice would.
+        let allowed = if entry.removal_notice {
+            matches!(self.removal_holds(&entry), Ok(true))
+        } else {
+            self.group_exchange_contact(group, peer).is_ok()
+                && (members.contains(&peer) || self.carries_held_removal(&entry, key, group, peer))
+        };
+        // Rule 3: at most 8 members. Rule 4: no direct group route, or its last local attempt
+        // failed (a multi-hop route never carries group rows, so it does not hold this back).
+        allowed
+            && members.len() <= 8
+            && (self.group_direct_hop(peer).is_none() || entry.local_attempt_failed())
+            && (counted || self.internet_log_cap(&entry, peer, group))
+    }
+
+    /// Does this group control row carry only `peer`'s own removal, still held? Anything else in
+    /// it (a later event) would tell a removed member more than its removal, so it does not count.
+    fn carries_held_removal(
+        &self,
+        entry: &outbox::Entry,
+        key: PublicKey,
+        group: NodeId,
+        peer: NodeId,
+    ) -> bool {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let Ok((_, events)) = entry.group_events(&self.identity, key) else {
+            return false;
+        };
+        !events.is_empty()
+            && events.iter().all(|wire| {
+                URL_SAFE_NO_PAD
+                    .decode(wire)
+                    .ok()
+                    .and_then(|bytes| pathweft_core::group::Event::decode(&bytes).ok())
+                    .is_some_and(|event| {
+                        *event.body() == pathweft_core::group::EventBody::Remove(peer)
+                            && self.groups.removal_holds(group, peer, event.id())
+                    })
+            })
+    }
+
+    /// A3 rule 5 / A5 per-pair cap: a row already counted keeps its place; a new one waits for
+    /// room (it is never cancelled, and can still go locally). E-70 notices are exempt, except
+    /// the ones an answer to the removed peer's summary made: that peer can cause those again.
+    fn internet_log_cap(&self, entry: &outbox::Entry, peer: NodeId, group: NodeId) -> bool {
+        (entry.removal_notice && !entry.removal_answer)
+            || self.internet_cap_room(peer, group, entry.packet.id)
+    }
+
+    /// A5: a group control row's first internet publication counts against the pair's cap
+    /// (E-70 notices do not, except summary answers).
+    pub(crate) fn count_internet_log(&self, id: Uuid) {
+        let Some(entry) = self
+            .outbox
+            .lock()
+            .unwrap()
+            .internet_log_rows()
+            .find(|e| e.packet.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        let peer = entry.packet.destination;
+        if entry.removal_notice && !entry.removal_answer {
+            return;
+        }
+        let Ok(key) = self.group_contact(peer) else {
+            return;
+        };
+        if let Ok(group) = entry.group_id(&self.identity, key) {
+            self.count_internet_item(peer, group, id);
+        }
+    }
+
+    pub(super) fn local_group_route(&self, peer: NodeId) -> bool {
+        let configured = self.router.lock().unwrap().next_hop(&peer).is_some();
+        configured
+            || self.links.group_adapter(peer).is_some()
+            || self
+                .discovery
+                .as_ref()
+                .is_some_and(|rt| rt.engine.lock().unwrap().has_route(peer))
+    }
+
+    pub(crate) fn live_group_deliveries(&self, now: u64) -> std::collections::BTreeSet<Uuid> {
+        self.with_boxes(|boxes| {
+            let mut ids = std::collections::BTreeSet::new();
+            for group in boxes.groups() {
+                if let Some(outbox) = boxes.get(group) {
+                    for record in outbox
+                        .records()
+                        .iter()
+                        .filter(|r| r.expires_at_ms / 1000 > now)
+                    {
+                        ids.extend(
+                            record
+                                .deliveries
+                                .iter()
+                                .filter(|d| !d.state.terminal())
+                                .map(|d| d.delivery_id),
+                        );
+                    }
+                }
+            }
+            ids
+        })
+    }
+    pub(crate) fn internet_group_rows(&self) -> Vec<GroupRow> {
+        let mut rows = vec![];
+        self.with_boxes(|boxes| {
+            for group in boxes.groups() {
+                let Some(outbox) = boxes.get(group) else {
+                    continue;
+                };
+                for record in outbox.records() {
+                    for row in &record.deliveries {
+                        if let Some(packet) = &row.packet
+                            && row.path.is_contact()
+                            && row.last_attempt_ms.is_some()
+                        {
+                            rows.push(GroupRow {
+                                group,
+                                message: record.message,
+                                delivery: row.delivery_id,
+                                packet: packet.clone(),
+                                expires: record.expires_at_ms / 1000,
+                                hops: record.hops,
+                            });
+                        }
+                    }
+                }
+            }
+        });
+        rows
+    }
+    pub(crate) fn group_due(&self, row: &GroupRow) -> bool {
+        use crate::groups::message_outbox::Reason;
+        let peer = row.packet.destination;
+        if !self.internet_group(row.group, peer) {
+            return false;
+        }
+        let local = self.local_group_route(peer);
+        self.with_boxes(|boxes| {
+            boxes
+                .get(row.group)
+                .and_then(|b| b.record(&row.message))
+                .and_then(|r| r.row(peer))
+                .is_some_and(|d| {
+                    d.packet.as_ref().is_some_and(|p| p.id == row.packet.id)
+                        && d.path.is_contact()
+                        && !d.state.terminal()
+                        && d.reason.is_some()
+                        && (!local
+                            || matches!(
+                                d.reason,
+                                Some(
+                                    Reason::ConnectFailed
+                                        | Reason::WriteFailed
+                                        | Reason::ReceiptTimeout
+                                )
+                            ))
+                })
+        })
+    }
+    pub(crate) fn start_group_write(&self, row: &GroupRow) -> Result<bool> {
+        let Some(_guard) = self
+            .groups
+            .try_live_message_guard(self.identity.id(), row.group)?
+        else {
+            return Ok(false);
+        };
+        if !self.group_due(row) {
+            return Ok(false);
+        }
+        self.with_boxes(|b| {
+            b.internet_started(
+                row.group,
+                &row.message,
+                row.packet.destination,
+                row.packet.id,
+            )
+        })
+    }
+    pub(crate) fn group_probes(&self, row: &GroupRow, probe: Probe) -> Result<Vec<Envelope>> {
+        let key = self.group_copy_allowed(row.group, row.packet.destination)?;
+        let mut query = self.identity.seal(
+            key,
+            Payload::GroupMsgReceiptRequest(pathweft_core::GroupMessageReceipt {
+                group_id: row.group,
+                message_id: row.delivery,
+            }),
+        )?;
+        query.remaining_hops = row.hops;
+        let mut packets = vec![query];
+        if probe == Probe::QueryAndRedeliver
+            && let Some(mut p) = redelivery_packet(&self.identity, key, row.packet.clone(), true)
+        {
+            p.remaining_hops = row.hops;
+            packets.push(p);
+        }
+        Ok(packets)
+    }
     pub(crate) fn internet_identity(&self) -> Arc<Identity> {
         self.identity.clone()
     }
-    pub(crate) fn internet_notifications(&self) -> tokio::sync::mpsc::Receiver<Uuid> {
-        self.outbox.lock().unwrap().subscribe_internet()
+    pub(crate) fn internet_notifications(
+        &self,
+        group_hints: bool,
+    ) -> tokio::sync::mpsc::Receiver<Uuid> {
+        self.outbox.lock().unwrap().subscribe_internet(group_hints)
     }
     pub(crate) fn internet_rows(&self) -> Vec<outbox::Entry> {
         self.outbox
@@ -177,12 +805,27 @@ impl State {
                 && (self.discovery.is_none() || e.internet_attempted())
         })
     }
-    pub(super) fn internet_receipt_target(&self, source: NodeId, id: Uuid) -> bool {
+    /// Whether `id` names a membership log row this node sent to `source`, with no
+    /// membership read: the caller takes the three-way answer itself.
+    pub(super) fn internet_receipt_log_target(&self, source: NodeId, id: Uuid) -> bool {
         self.outbox
             .lock()
             .unwrap()
+            .internet_log_rows()
+            .any(|e| e.message_id() == id && e.packet.destination == source)
+    }
+    pub(super) fn internet_receipt_target(&self, source: NodeId, id: Uuid) -> bool {
+        // Lock order: `internet_membership` takes contacts and blocks, which come before the
+        // outbox everywhere else, so it must not run under the outbox lock (5B-1 review H1).
+        let member = self.internet_membership(source);
+        let outbox = self.outbox.lock().unwrap();
+        outbox
             .internet_rows()
             .any(|e| e.message_id() == id && e.packet.destination == source)
+            || (member
+                && outbox
+                    .internet_log_rows()
+                    .any(|e| e.message_id() == id && e.packet.destination == source))
     }
     pub(super) fn internet_known(&self, source: NodeId, id: Uuid) -> Result<bool> {
         Ok(self
@@ -198,7 +841,7 @@ impl State {
         receipt_for: Option<Uuid>,
     ) -> Result<bool> {
         if internet_origin() {
-            RETURN.with(|v| v.borrow_mut().push((packet, receipt_for)));
+            RETURN.with(|v| v.borrow_mut().push((packet, receipt_for, None)));
             Ok(true)
         } else {
             self.originate(packet, None).await
@@ -243,10 +886,32 @@ impl State {
         Ok(packets)
     }
 
-    pub(crate) async fn receive_internet(
+    /// A plain `GroupEvents` or `GroupHave` over the internet, as the local direct path takes
+    /// it. A summary has no receipt to repeat, so a replay of the same envelope is dropped by
+    /// the router's seen set. A taken batch is receipted through the endpoint.
+    async fn internet_group_log(
         &self,
-        packet: Envelope,
-    ) -> Result<Vec<(Envelope, Option<Uuid>)>> {
+        key: PublicKey,
+        packet: &Envelope,
+        body: Payload,
+    ) -> Result<()> {
+        let scope = groupnet::group_id(&body);
+        if matches!(body, Payload::GroupHave { .. })
+            && !self.router.lock().unwrap().confirm_delivery(packet.id)
+        {
+            return Ok(());
+        }
+        if self
+            .receive_group(packet.source, packet, packet.id, body, true)
+            .await?
+            .receipt()
+        {
+            self.group_receipt(key, packet.id, None, scope).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn receive_internet(&self, packet: Envelope) -> Result<Vec<Reply>> {
         RETURN
             .scope(RefCell::new(Vec::new()), async {
                 self.internet_destination(packet).await?;
@@ -281,6 +946,41 @@ impl State {
             body = inner;
         }
         match body {
+            Payload::GroupMsg(ref c) => {
+                if self.internet_take(self.internet_group_answer(c.group_id, source))? {
+                    self.receive_group_family(key, &packet, body, groupmsg::CatchupLane::NonDirect)
+                        .await
+                } else {
+                    Ok(())
+                }
+            }
+            Payload::GroupMsgReceipt(ref r) | Payload::GroupMsgReceiptRequest(ref r)
+                if retry.is_none() =>
+            {
+                if self.internet_take(self.internet_group_answer(r.group_id, source))? {
+                    self.receive_group_family(key, &packet, body, groupmsg::CatchupLane::NonDirect)
+                        .await
+                } else {
+                    Ok(())
+                }
+            }
+            // 5B (A4): membership from a pinned internet contact with bit 1 counts as direct.
+            // Authorised by the group code's own checks (not 4.1 rule 4), so D-81 still works.
+            Payload::GroupEvents { .. } | Payload::GroupHave { .. } => {
+                if self.internet_take(self.internet_membership_answer(source))? {
+                    self.internet_group_log(key, &packet, body).await
+                } else {
+                    Ok(())
+                }
+            }
+            // 5C (A8.2, A9): a plain invitation request or answer, never inside a redelivery.
+            Payload::GroupInvitation(invite) if retry.is_none() => {
+                if self.internet_take(self.internet_membership_answer(source))? {
+                    self.internet_invitation(key, &packet, invite).await
+                } else {
+                    Ok(())
+                }
+            }
             Payload::Text { .. } => self.accept_text(key, &packet, retry).await,
             Payload::Hello { id, hk_public } => {
                 self.accept_hello(key, &packet, retry, id, hk_public).await
@@ -302,6 +1002,13 @@ impl State {
             {
                 self.accept_receipt(message_id, source, packet.id)
             }
+            Payload::ReceiptRequest { message_id }
+                if retry.is_none()
+                    && self.internet_membership(source)
+                    && self.group_network.knows_receipt(source, message_id) =>
+            {
+                self.group_receipt(key, message_id, None, None).await
+            }
             Payload::ReceiptRequest { message_id } if retry.is_none() => {
                 let mut known = self.internet_known(source, message_id)?;
                 if !known && let Some(sessions) = &self.sessions {
@@ -314,5 +1021,37 @@ impl State {
             }
             _ => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::groups::message_outbox::{Kind, State as OutboxState};
+
+    #[test]
+    fn internet_copy_shown_filters_kind_expiry_wanted_and_finished() {
+        let shown = State::internet_copy_shown;
+        assert!(shown(Kind::Message, 10_000, 5, true, OutboxState::Queued));
+        // A retraction record has no chat delivery row.
+        assert!(!shown(Kind::Retract, 10_000, 5, true, OutboxState::Queued));
+        // Expired at or before now, as live_group_deliveries counts it.
+        assert!(!shown(Kind::Message, 5_000, 5, true, OutboxState::Queued));
+        assert!(!shown(Kind::Message, 10_000, 5, false, OutboxState::Queued));
+        // A finished copy is known only from the group outbox, so it is never shown.
+        assert!(!shown(
+            Kind::Message,
+            10_000,
+            5,
+            true,
+            OutboxState::Delivered
+        ));
+        assert!(!shown(
+            Kind::Message,
+            10_000,
+            5,
+            true,
+            OutboxState::Cancelled
+        ));
     }
 }

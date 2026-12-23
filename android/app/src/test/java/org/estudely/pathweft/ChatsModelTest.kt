@@ -436,6 +436,19 @@ class ChatsModelTest {
         assertNull(GroupReach.parse(null))
         assertNull(GroupReach.parse(JSONObject("{}")))
         assertNull(GroupReach.parse(JSONObject("""{"total":-1}""")))
+        // 5E: internet reachability per member, and the group's size limit.
+        val internet = GroupReach.parse(JSONObject("""{"total":3,"in_reach":1,"members":[
+            {"id":"$ravi","in_reach":true,"internet":"reachable"},
+            {"id":"$anna","in_reach":false,"internet":"reachable"},
+            {"id":"$meera","in_reach":false,"internet":"needs_update"}]}"""))!!
+        assertEquals("reachable", internet.member(anna)!!.internet)
+        assertEquals(1, internet.byInternet)
+        assertFalse(internet.internetOverLimit)
+        val over = GroupReach.parse(JSONObject("""{"total":3,"in_reach":1,"internet_over_limit":true,"members":[
+            {"id":"$anna","in_reach":false,"internet":"reachable"}]}"""))!!
+        assertTrue(over.internetOverLimit)
+        assertEquals("over the limit nobody counts by internet", 0, over.byInternet)
+        assertEquals(0, GroupReach.parse(JSONObject("""{"total":1,"in_reach":0,"members":[{"id":"$anna"}]}"""))!!.byInternet)
     }
 
     @Test fun theOwnMessageStateComesFromTheInboxRow() {

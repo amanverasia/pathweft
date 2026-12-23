@@ -9,10 +9,51 @@ use tokio::{
 };
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, client_async_tls_with_config,
-    tungstenite::protocol::WebSocketConfig,
+    tungstenite::{Error as WsError, http::HeaderMap, protocol::WebSocketConfig},
 };
 
 pub(super) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+/// A relay refused the WebSocket handshake with a status that asks us to wait.
+/// Only the status and a whole-second Retry-After are kept, never header text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandshakeRefused {
+    pub status: u16,
+    pub retry_after: Option<u64>,
+}
+impl std::fmt::Display for HandshakeRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "handshake http {}", self.status)
+    }
+}
+impl std::error::Error for HandshakeRefused {}
+fn handshake_error(e: WsError) -> anyhow::Error {
+    let WsError::Http(response) = e else {
+        return anyhow!("handshake");
+    };
+    let status = response.status().as_u16();
+    if !matches!(status, 429 | 503) {
+        // A test-support build names the status, still as a plain error: only
+        // 429 and 503 are typed refusals. A normal build keeps the bare text.
+        #[cfg(any(test, feature = "test-support"))]
+        return anyhow!("handshake http {status}");
+        #[cfg(not(any(test, feature = "test-support")))]
+        return anyhow!("handshake");
+    }
+    HandshakeRefused {
+        status,
+        retry_after: retry_after(response.headers()),
+    }
+    .into()
+}
+/// Retry-After is either whole seconds or an HTTP date. Dates (and anything
+/// else that is not a plain number) are ignored.
+fn retry_after(headers: &HeaderMap) -> Option<u64> {
+    let value = headers.get("retry-after")?.to_str().ok()?.trim();
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ConnectorMode {
     Direct,
@@ -76,7 +117,7 @@ impl RelayConnector for DirectConnector {
             let (socket, response) =
                 client_async_tls_with_config(&handshake[..], pinned(r).await?, Some(cfg), None)
                     .await
-                    .map_err(|_| anyhow!("handshake"))?;
+                    .map_err(handshake_error)?;
             ensure!(
                 !response.headers().contains_key("sec-websocket-extensions"),
                 "extensions"

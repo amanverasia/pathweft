@@ -46,6 +46,7 @@ internal val CHATS_STRINGS: Map<ChatsMsg, Int> = mapOf(
     ChatsMsg.MEMBER_BLOCKED to R.string.chats_member_blocked,
     ChatsMsg.MEMBER_IN_REACH to R.string.chats_member_in_reach,
     ChatsMsg.MEMBER_NO_PATH to R.string.chats_member_no_path,
+    ChatsMsg.MEMBER_NEEDS_UPDATE to R.string.chats_member_needs_update,
     ChatsMsg.MEMBER_INTRODUCED to R.string.chats_member_introduced,
     ChatsMsg.MEMBER_NOT_CONTACT to R.string.chats_member_not_contact,
     ChatsMsg.MEMBER_INTRODUCED_BY_YOU to R.string.chats_member_introduced_by_you,
@@ -57,6 +58,9 @@ internal val CHATS_STRINGS: Map<ChatsMsg, Int> = mapOf(
     ChatsMsg.LINK_DIRECT_WIFI to R.string.chats_link_direct_wifi,
     ChatsMsg.LINK_FIXED to R.string.chats_link_fixed,
     ChatsMsg.LINK_OTHER to R.string.chats_link_other,
+    ChatsMsg.LINK_INTERNET to R.string.chats_link_internet,
+    ChatsMsg.GROUP_INTERNET_LIMIT to R.string.chats_group_internet_limit,
+    ChatsMsg.MEMBERS_IN_REACH_INTERNET to R.string.chats_members_in_reach_internet,
     ChatsMsg.APP_UNKNOWN to R.string.chats_app_unknown,
     ChatsMsg.APP_CHAT to R.string.chats_app_chat,
     ChatsMsg.APP_NAMED to R.string.chats_app_named,
@@ -65,6 +69,7 @@ internal val CHATS_STRINGS: Map<ChatsMsg, Int> = mapOf(
 internal val CHATS_PLURALS: Map<ChatsPlural, Int> = mapOf(
     ChatsPlural.NEED_INVITATIONS to R.plurals.chats_need_invitations,
     ChatsPlural.MEMBERS_IN_REACH to R.plurals.chats_members_in_reach,
+    ChatsPlural.MEMBERS_BY_INTERNET to R.plurals.chats_members_by_internet,
     ChatsPlural.UNREAD to R.plurals.chats_unread,
     ChatsPlural.KEY_CHANGES to R.plurals.chats_key_changes,
 )

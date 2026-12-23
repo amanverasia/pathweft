@@ -195,6 +195,18 @@ fn concurrent_add(owner: &Identity, root: &Event, member: PublicKey, index: usiz
     .unwrap()
 }
 
+fn hold(log: &mut Group, event: Event) {
+    let arrival = log.next_arrival().unwrap();
+    log.held.insert(
+        event.id(),
+        Held {
+            event,
+            arrival,
+            signature_checked: true,
+        },
+    );
+}
+
 #[test]
 fn group_store_keeps_accepted_and_evicts_oldest_rejection() {
     let owner = identity(1);
@@ -292,13 +304,151 @@ fn group_answer_carries_at_most_twelve_events_and_nothing_for_an_equal_log() {
         version_hint: 1,
         after: [0; 32],
     };
-    let answer = log.answer(group, &summary, None);
+    let answer = log.answer(group, &summary, None, &[]);
     assert_eq!(answer["events"].as_array().unwrap().len(), 12);
     assert_eq!(answer["local"], json!(log.summary(group)));
-    assert_eq!(log.answer(group, &log.summary(group), None)["equal"], true);
+    assert_eq!(
+        log.answer(group, &log.summary(group), None, &[])["equal"],
+        true
+    );
 }
 
-struct Directory(PathBuf);
+#[test]
+fn group_answer_pages_by_copies_and_the_next_summary_reaches_the_removal() {
+    let owner = identity(1);
+    let member = identity(2);
+    let root = create(&owner);
+    let group = id(root.id());
+    let mut log = Group::default();
+    send(&mut log, group, owner.id(), now(0), root.wire()).unwrap();
+    // Eleven history events, the last of which adds `member`, then its removal.
+    let mut parent = root.id();
+    for index in 0..11 {
+        let added = if index == 10 {
+            member.public_key()
+        } else {
+            identity(10 + index).public_key()
+        };
+        let event = Event::sign(
+            &owner,
+            *group.as_bytes(),
+            &[parent],
+            EventBody::Add {
+                identity: added,
+                replaces: None,
+                label: format!("m{index}"),
+            },
+        )
+        .unwrap();
+        parent = event.id();
+        hold(&mut log, event);
+    }
+    let removal = Event::sign(
+        &owner,
+        *group.as_bytes(),
+        &[parent],
+        EventBody::Remove(member.id()),
+    )
+    .unwrap();
+    hold(&mut log, removal.clone());
+    log.recompute(root.id());
+    let removals = log.removals_of(member.id());
+    assert_eq!(removals, vec![removal.id()]);
+    let ancestry = log.removal_ancestry(&removals);
+    let summary = Payload::GroupHave {
+        group_id: group,
+        tips: vec![group],
+        count: 1,
+        digest: [1; 32],
+        version_hint: 1,
+        after: [0; 32],
+    };
+    let events = |answer: &Value| -> Vec<String> {
+        serde_json::from_value(answer["events"].clone()).unwrap()
+    };
+    let copies = |events: &[String]| {
+        group_batches(
+            events
+                .iter()
+                .map(|wire| Event::decode(&URL_SAFE_NO_PAD.decode(wire).unwrap()).unwrap()),
+            |event| removals.contains(&event.id()),
+        )
+        .len()
+    };
+    let answer = log.answer(group, &summary, Some(&ancestry), &removals);
+    let first = events(&answer);
+    // The history fills the four copies, so the removal waits for the next page.
+    assert_eq!(first.len(), 11);
+    assert_eq!(answer["removal"], json!([]));
+    assert_eq!(copies(&first), crate::outbox::GROUP_LIVE_PER_PEER);
+    let cursor = Event::decode(&URL_SAFE_NO_PAD.decode(first.last().unwrap()).unwrap())
+        .unwrap()
+        .id();
+    let mut next = summary;
+    let Payload::GroupHave { after, .. } = &mut next else {
+        unreachable!()
+    };
+    *after = cursor;
+    let answer = log.answer(group, &next, Some(&ancestry), &removals);
+    assert_eq!(events(&answer), [URL_SAFE_NO_PAD.encode(removal.wire())]);
+    assert_eq!(
+        answer["removal"],
+        json!([URL_SAFE_NO_PAD.encode(removal.wire())])
+    );
+}
+
+#[test]
+fn group_answer_counts_each_removal_as_its_own_copy() {
+    let owner = identity(1);
+    let root = create(&owner);
+    let group = id(root.id());
+    let mut log = Group::default();
+    send(&mut log, group, owner.id(), now(0), root.wire()).unwrap();
+    let mut parent = root.id();
+    for index in 0..10 {
+        let event = Event::sign(
+            &owner,
+            *group.as_bytes(),
+            &[parent],
+            EventBody::Add {
+                identity: identity(10 + index).public_key(),
+                replaces: None,
+                label: format!("m{index}"),
+            },
+        )
+        .unwrap();
+        parent = event.id();
+        hold(&mut log, event);
+    }
+    log.recompute(root.id());
+    // Two of the first events count as removals: each is a copy of its own.
+    let order = export_order(&log);
+    let removals: Vec<EventId> = order
+        .iter()
+        .skip(1)
+        .take(2)
+        .map(|event| event.id())
+        .collect();
+    let summary = Payload::GroupHave {
+        group_id: group,
+        tips: vec![group],
+        count: 1,
+        digest: [1; 32],
+        version_hint: 1,
+        after: [0; 32],
+    };
+    let answer = log.answer(group, &summary, None, &removals);
+    let events: Vec<String> = serde_json::from_value(answer["events"].clone()).unwrap();
+    let held: Vec<Event> = events
+        .iter()
+        .map(|wire| Event::decode(&URL_SAFE_NO_PAD.decode(wire).unwrap()).unwrap())
+        .collect();
+    assert_eq!(
+        group_batches(held, |event| removals.contains(&event.id())).len(),
+        crate::outbox::GROUP_LIVE_PER_PEER
+    );
+    assert_eq!(answer["removal"].as_array().unwrap().len(), 2);
+}
 
 impl Directory {
     fn new() -> Self {
@@ -313,6 +463,8 @@ impl Drop for Directory {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
+
+struct Directory(PathBuf);
 
 #[derive(Deserialize)]
 struct Transcript {
@@ -1061,7 +1213,7 @@ fn group_page_cursor_reaches_an_event_beyond_the_first_answer_page() {
         let mut cursor = [0; 32];
         for round in 0..4_u64 {
             let summary = with_after(asker.summary(group), cursor);
-            let answer = sender.answer(group, &summary, None);
+            let answer = sender.answer(group, &summary, None, &[]);
             let page: Vec<Vec<u8>> = answer["events"]
                 .as_array()
                 .unwrap()
@@ -1122,12 +1274,12 @@ fn group_page_cursor_wraps_once_when_nothing_is_left_behind_it() {
         after: events.last().unwrap().id(),
     };
     // The cursor is on the last event: the answer starts again from the front, once.
-    let answer = log.answer(group, &summary, None);
+    let answer = log.answer(group, &summary, None, &[]);
     assert_eq!(answer["events"].as_array().unwrap().len(), 6);
     // An unknown cursor means the start as well.
     let unknown = with_after(summary, [7; 32]);
     assert_eq!(
-        log.answer(group, &unknown, None)["events"]
+        log.answer(group, &unknown, None, &[])["events"]
             .as_array()
             .unwrap()
             .len(),

@@ -11,7 +11,7 @@ use std::{
 
 pub type Outcome<T> = Result<T, &'static str>;
 pub const FAILED: &str = "failed";
-const DEFAULT_RELAYS: [&str; 4] = [
+pub(super) const DEFAULT_RELAYS: [&str; 4] = [
     "wss://nos.lol/",
     "wss://relay.primal.net/",
     "wss://nostr.mom/",
@@ -278,6 +278,23 @@ impl Policy {
         relays.sort_unstable();
         relays
     }
+    /// Built-in default relays a peer's held relay change may silently
+    /// name (D-90): the entry must still be present (a removed or
+    /// not-yet-loaded default is re-added unchecked) and usable, which is
+    /// the same `Open` verdict `eligible` requires. None while internet
+    /// chat is off or custom-only is on.
+    pub fn default_allowed(&self) -> Vec<String> {
+        if !self.enabled || self.custom_only {
+            return vec![];
+        }
+        self.relays
+            .iter()
+            .filter(|r| {
+                DEFAULT_RELAYS.contains(&r.url.as_str()) && r.check.verdict == Verdict::Open
+            })
+            .map(|r| r.url.clone())
+            .collect()
+    }
     pub fn selection(&self) -> RelaySelectionPolicy {
         let urls = |source| {
             self.relays
@@ -324,6 +341,38 @@ fn migration_selection_and_retry() {
     assert!(!Policy::load(&dir).unwrap().enabled);
     assert!(dir.join("settings.json.bad").exists());
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn default_allowed_follows_the_policy() {
+    let dir = std::env::temp_dir().join(format!("pw-android-{}", uuid::Uuid::new_v4()));
+    let mut p = Policy::load(&dir).unwrap();
+    assert!(
+        p.default_allowed().is_empty(),
+        "unchecked defaults are not usable"
+    );
+    p.enabled = true;
+    p.relays[0].record(Some(Qualification::Open), 100);
+    assert_eq!(p.default_allowed(), vec![DEFAULT_RELAYS[0]]);
+    // A usable custom relay is never a default.
+    p.add("wss://custom.example.org/".into()).unwrap();
+    let custom = p.relays.last_mut().unwrap();
+    custom.record(Some(Qualification::Open), 100);
+    assert_eq!(p.default_allowed(), vec![DEFAULT_RELAYS[0]]);
+    // A default that stops being open stops being allowed.
+    p.relays[0].record(Some(Qualification::Refused("no".into())), 200);
+    assert!(p.default_allowed().is_empty());
+    p.relays[0].record(Some(Qualification::Open), 300);
+    p.custom_only = true;
+    assert!(
+        p.default_allowed().is_empty(),
+        "custom-only asks for defaults"
+    );
+    p.custom_only = false;
+    p.enabled = false;
+    assert!(p.default_allowed().is_empty(), "off allows nothing");
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[cfg(test)]

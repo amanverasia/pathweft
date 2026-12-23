@@ -305,6 +305,11 @@ pub(crate) struct Entry {
     /// A standalone owed removal. The IDs stay inside the sealed group payload.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) removal_notice: bool,
+    /// This removal notice came from an answer to the removed peer's summary, so it counts
+    /// against the internet cap: the peer can make the node answer again. Owed and published
+    /// notices stay uncounted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) removal_answer: bool,
     /// E-38 (D-48), group-scoped rows only: how many recovery rounds went out, a round being the
     /// ratcheted receipt request plus the packet again (two ratchet steps). Counted by
     /// [`Outbox::scoped_round`] only when a round is about to spend steps, never for a wait for a
@@ -539,6 +544,21 @@ impl Entry {
     }
     pub(crate) fn internet_live(&self, now: u64) -> bool {
         self.personal() && self.is_waiting() && now < self.expires_at_ms && self.mailbox.is_none()
+    }
+    /// 5B (A3): a pinned contact's group control copy (an unscoped `group_log` row) that the
+    /// internet may still carry. Its own guard (`State::internet_log_due_as`) decides each write.
+    pub(crate) fn internet_log_live(&self, now: u64) -> bool {
+        self.is_contact_group_control()
+            && self.is_waiting()
+            && now < self.expires_at_ms
+            && self.mailbox.is_none()
+    }
+    /// A3 rule 4: the last local attempt could not reach the peer.
+    pub(crate) fn local_attempt_failed(&self) -> bool {
+        matches!(
+            self.last_error,
+            Some(Failure::ConnectFailed | Failure::WriteFailed)
+        )
     }
     pub(crate) fn internet_attempted(&self) -> bool {
         self.last_error.is_some()
@@ -791,12 +811,19 @@ pub(crate) struct Outbox {
     /// How long an attached deposit may wait for the relay (`DROP_OFF_FALLBACK_MS`; a test lowers it).
     drop_off_fallback_ms: u64,
     internet: Option<tokio::sync::mpsc::Sender<Uuid>>,
+    /// Whether group control rows wake the internet worker (internet groups on and a peer with
+    /// bit 1); otherwise every local retry would cost an internet pass and a journal write.
+    internet_group_hints: bool,
 }
 
 impl Outbox {
-    pub(crate) fn subscribe_internet(&mut self) -> tokio::sync::mpsc::Receiver<Uuid> {
+    pub(crate) fn subscribe_internet(
+        &mut self,
+        group_hints: bool,
+    ) -> tokio::sync::mpsc::Receiver<Uuid> {
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         self.internet = Some(tx);
+        self.internet_group_hints = group_hints;
         rx
     }
 
@@ -807,7 +834,7 @@ impl Outbox {
             return;
         }
         for row in &next.entries {
-            if row.personal()
+            if (row.personal() || (self.internet_group_hints && row.is_contact_group_control()))
                 && self
                     .document
                     .entries
@@ -829,6 +856,15 @@ impl Outbox {
             .entries
             .iter()
             .filter(|e| e.personal() && !self.failed)
+    }
+
+    /// 5B (A3): pinned-contact group control rows, kept apart from `internet_rows` so personal
+    /// rules (`internet_eligible`, the bridge's message status) never see them.
+    pub(crate) fn internet_log_rows(&self) -> impl Iterator<Item = &Entry> {
+        self.document
+            .entries
+            .iter()
+            .filter(|e| e.is_contact_group_control() && !self.failed)
     }
 
     pub fn path_for(control: &Path) -> Result<PathBuf> {
@@ -888,6 +924,7 @@ impl Outbox {
             give_up_tries: DIRECT_GIVE_UP_TRIES,
             drop_off_fallback_ms: DROP_OFF_FALLBACK_MS,
             internet: None,
+            internet_group_hints: false,
         };
         let mut next = outbox.document.clone();
         let mut changed = normalised;
@@ -1647,6 +1684,7 @@ impl Outbox {
             None,
             Some(group),
             false,
+            false,
         )?;
         Ok(summary)
     }
@@ -1660,9 +1698,10 @@ impl Outbox {
         now: u64,
         reserve_free: usize,
     ) -> Result<Value> {
-        self.enqueue_group_copy(owner, packet, inner, now, reserve_free, false)
+        self.enqueue_group_copy(owner, packet, inner, now, reserve_free, false, false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn enqueue_group_copy(
         &mut self,
         owner: &Identity,
@@ -1671,6 +1710,7 @@ impl Outbox {
         now: u64,
         reserve_free: usize,
         removal_notice: bool,
+        removal_answer: bool,
     ) -> Result<Value> {
         ensure!(
             self.group_room(packet.destination, now, reserve_free) > 0,
@@ -1690,6 +1730,7 @@ impl Outbox {
             None,
             None,
             removal_notice,
+            removal_answer,
         )?;
         Ok(summary)
     }
@@ -1765,6 +1806,7 @@ impl Outbox {
             Some(channel),
             None,
             false,
+            false,
         )
     }
 
@@ -1791,6 +1833,7 @@ impl Outbox {
             None,
             Some(channel),
             None,
+            false,
             false,
         )
     }
@@ -1974,7 +2017,7 @@ impl Outbox {
         message_id: Option<Uuid>,
     ) -> Result<Value> {
         let (summary, _) = self.enqueue_entry_with_channel(
-            packet, ttl_ms, now, mailbox, inner, kind, message_id, None, None, false,
+            packet, ttl_ms, now, mailbox, inner, kind, message_id, None, None, false, false,
         )?;
         Ok(summary)
     }
@@ -1992,6 +2035,7 @@ impl Outbox {
         channel: Option<AppChannel>,
         group_scope: Option<NodeId>,
         removal_notice: bool,
+        removal_answer: bool,
     ) -> Result<(Value, Value)> {
         let max_ttl = if kind == EntryKind::Message {
             MAX_WAIT_MS
@@ -2033,6 +2077,7 @@ impl Outbox {
             drop_off_ms: None,
             group_scope,
             removal_notice,
+            removal_answer,
             scoped_rounds: 0,
             control_resend_started_ms: None,
             left: None,
@@ -2310,6 +2355,25 @@ impl Outbox {
                 && entry.kind.carries_message()
                 && entry.is_waiting()
             {
+                entry.state = DeliveryState::Cancelled;
+                entry.note_finished(now);
+                cancelled += 1;
+            }
+        }
+        if cancelled > 0 {
+            self.commit(next)?;
+        }
+        Ok(cancelled)
+    }
+
+    /// Test only: cancel every waiting pinned-contact group control row (the copies of a group
+    /// that a test handed to its members by hand).
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn cancel_group_logs_for_test(&mut self, now: u64) -> Result<usize> {
+        let mut next = self.document.clone();
+        let mut cancelled = 0;
+        for entry in &mut next.entries {
+            if entry.is_contact_group_control() && entry.is_waiting() {
                 entry.state = DeliveryState::Cancelled;
                 entry.note_finished(now);
                 cancelled += 1;
@@ -3848,6 +3912,24 @@ mod tests {
             error.contains("outbox scope does not match file version"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn an_outbox_file_without_the_removal_answer_field_loads() {
+        let (_directory, owner, peer, mut outbox) = fixture();
+        outbox
+            .enqueue_group_copy(&owner, packet(&owner, &peer), None, 1000, 0, true, true)
+            .unwrap();
+        rewrite(&outbox, |document| {
+            let entry = &mut document["entries"][0];
+            assert_eq!(entry["removal_answer"], json!(true));
+            entry.as_object_mut().unwrap().remove("removal_answer");
+        });
+        let reopened = Outbox::open(outbox.path.clone(), owner.id(), 1000).unwrap();
+        let notices = reopened.removal_notices();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].removal_notice);
+        assert!(!notices[0].removal_answer);
     }
 
     fn file_version(outbox: &Outbox) -> u64 {

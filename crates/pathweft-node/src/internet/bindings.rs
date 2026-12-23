@@ -83,6 +83,9 @@ impl TransportStore {
 
     fn build_snapshot(&self, st: &State, now: u64) -> Result<Snapshot> {
         let mut out = Snapshot {
+            // Read before the data below. The state was loaded under this store's
+            // disk permit, so no save can be in between; a save after this point
+            // only makes the snapshot look older than the store, never newer.
             revision: self.revision(),
             bindings: vec![],
             index: Default::default(),

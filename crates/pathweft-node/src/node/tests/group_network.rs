@@ -1139,6 +1139,8 @@ async fn group_network_removed_member_gets_only_its_removal_from_a_summary() {
     };
     let queued = to_b();
     let status = a.node().status()["group_network"].clone();
+    // Hold A's outbox so the answer's copies can be inspected while they wait.
+    let release = a.pause_outbox_worker().await;
     // B claims to hold only the create event.
     raw(&b, &a, crafted_summary(group, 3)).await;
     timeout(Duration::from_secs(8), async {
@@ -1171,8 +1173,38 @@ async fn group_network_removed_member_gets_only_its_removal_from_a_summary() {
     sleep(Duration::from_millis(300)).await;
     let after = a.node().status()["group_network"].clone();
     assert_eq!(after["summaries_sent"], status["summaries_sent"]);
-    assert_eq!(to_b(), queued + 1);
+    // The history and the removal are separate copies: the removal notice can be cancelled
+    // without losing the history the removed member needs to check it.
+    assert_eq!(to_b(), queued + 2);
+    let notices: Vec<Uuid> = a
+        .node()
+        .state
+        .outbox
+        .lock()
+        .unwrap()
+        .removal_notices()
+        .iter()
+        .map(|entry| entry.packet.id)
+        .collect();
+    let copies: Vec<(Uuid, bool)> = a.node().state.outbox.lock().unwrap().list()["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| {
+            row["kind"] == "group_log"
+                && row["recipient"] == json!(b.id)
+                && ["queued", "in_flight", "unconfirmed"].contains(&row["state"].as_str().unwrap())
+        })
+        .map(|row| {
+            let id: Uuid = row["message_id"].as_str().unwrap().parse().unwrap();
+            (id, notices.contains(&id))
+        })
+        .collect();
+    let tail = &copies[copies.len() - 2..];
+    assert!(!tail[0].1, "the history copy is a removal notice");
+    assert!(tail[1].1, "the removal copy is not a removal notice");
     assert!(!a.node().state.group_network.pending_summary(b.id, group));
+    release.notify_one();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

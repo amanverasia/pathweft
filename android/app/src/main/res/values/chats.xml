@@ -32,6 +32,10 @@
         <item quantity="one">%1$d of %2$d member in reach</item>
         <item quantity="other">%1$d of %2$d members in reach</item>
     </plurals>
+    <plurals name="chats_members_by_internet">
+        <item quantity="one">%1$d member reachable by internet</item>
+        <item quantity="other">%1$d members reachable by internet</item>
+    </plurals>
     <string name="chats_group">group</string>
     <string name="chats_only_you">only you so far</string>
     <string name="chats_no_messages">No messages yet</string>
@@ -60,6 +64,7 @@
     <string name="chats_member_blocked">Blocked by you. They still get your group messages.</string>
     <string name="chats_member_in_reach">In reach</string>
     <string name="chats_member_no_path">No path right now</string>
+    <string name="chats_member_needs_update">Nearby only for now, may need an app update</string>
     <string name="chats_member_introduced">Not a contact, introduced by %1$s</string>
     <string name="chats_member_not_contact">Not a contact</string>
     <string name="chats_member_introduced_by_you">Not a contact, introduced by you</string>
@@ -75,4 +80,6 @@
     <string name="chats_app_chat">Chat, built in (%1$s)</string>
     <string name="chats_app_named">%1$s (%2$s)</string>
     <string name="chats_link_internet">Internet relay</string>
+    <string name="chats_group_internet_limit">Internet delivery works in groups of up to 8 people. This group uses nearby connections only.</string>
+    <string name="chats_members_in_reach_internet" tools:ignore="PluralsCandidate">%1$d of %2$d members in reach · %3$d by internet</string>
 </resources>

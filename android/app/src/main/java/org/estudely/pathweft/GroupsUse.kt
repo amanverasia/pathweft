@@ -254,6 +254,13 @@ internal object GroupsUse {
         )
     }
 
+    /**
+     * Whether groups can use internet chat in this build (D-87): on from 0.3.14, together with the node's internet
+     * groups setting. When the node has it off, group payloads are refused there; this flag decides only what the
+     * group pages suggest, so the two are turned on and off in the same release.
+     */
+    const val INTERNET_GROUPS = true
+
     /** The phases of an invitation this device sent that still waits: not on the other device yet, or delivered there. */
     val WAITING_PHASES = setOf("outbound", "delivered")
 

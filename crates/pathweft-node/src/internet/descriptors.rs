@@ -14,7 +14,7 @@ use pathweft_core::{
 };
 use serde::{Deserialize, Serialize};
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Signed {
     pub bytes: Vec<u8>,
     pub created: u64,
@@ -27,7 +27,7 @@ impl Signed {
         Ok(Descriptor::decode(&self.bytes, now)?)
     }
 }
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Contact {
     pub ours: Option<Signed>,
     pub peer: Option<Signed>,
@@ -64,6 +64,19 @@ pub(super) struct Contact {
     /// refused: its retries are dropped instead of asking again every minute.
     #[serde(default)]
     pub declined: Option<(u64, u64)>,
+    /// Relays named by descriptors the owner refused, accumulated sorted
+    /// without duplicates. Bounded at 32 entries: a refusal that would
+    /// exceed the bound stores an empty list instead. Empty while
+    /// `declined` is set means some refused relays are unknown: always
+    /// ask, permanently for as long as this contact record exists. A
+    /// later refusal then only updates the pair, and a later approval
+    /// leaves both fields untouched, so the state never ends (a record
+    /// stored before this field existed, or bound overflow, both land
+    /// here). A renewal re-signs refused relays with a new sequence, so
+    /// the pair alone cannot hold the refusal against the silent pass.
+    /// An older binary ignores the field, a newer defaults it.
+    #[serde(default)]
+    pub declined_relays: Vec<String>,
 }
 impl Contact {
     pub fn check(&self, d: &Descriptor) -> Result<bool> {
@@ -218,7 +231,7 @@ impl State {
             sequence,
             receiving_key,
             relays,
-            capabilities: 1,
+            capabilities: s.capabilities(),
             created: now,
             expires: now.saturating_add(30 * 86400),
         };
@@ -324,11 +337,20 @@ impl TransportStore {
             if let Some(local) = &c.ours
                 && let Ok(d) = local.live(now)
                 && d.relays == relays
+                && d.capabilities == s.capabilities()
             {
                 return Ok(d.export(&s.id, now)?);
             }
+            // An authorized contact already has a peer that knows an older
+            // descriptor: deliver the new one like any update. A first export
+            // has no peer to update yet. (Read before `busy`, which reborrows.)
+            let in_flight = c.authorized && c.ours.is_some();
             ensure!(!st.busy(pin), "exchange pending");
-            Ok(st.issue(s, pin, relays, false, now)?.export(&s.id, now)?)
+            let d = st.issue(s, pin, relays, false, now)?;
+            if in_flight {
+                st.contacts.get_mut(&pin).unwrap().start_update(now);
+            }
+            Ok(d.export(&s.id, now)?)
         })
         .await
     }
@@ -386,10 +408,12 @@ impl TransportStore {
         })
         .await
     }
-    /// Renew every binding within seven days of expiry, keeping its key and
-    /// relays. The update is retried by `retries` until the peer confirms.
+    /// Renew every binding within seven days of expiry, or whose own current
+    /// descriptor advertises capabilities other than this store's (for example
+    /// after internet groups is turned on or off), keeping its key and relays.
+    /// The update is retried by `retries` until the peer confirms.
     pub async fn renew_due(&self, now: u64) -> Result<Vec<ControlWork>> {
-        fn due(st: &State, now: u64) -> Vec<PublicKey> {
+        fn due(s: &TransportStore, st: &State, now: u64) -> Vec<PublicKey> {
             st.contacts
                 .iter()
                 .filter(|(pin, c)| {
@@ -397,8 +421,9 @@ impl TransportStore {
                     // badly skewed peer clock) must not stop the next one.
                     (!c.updating || now >= c.updating_since.saturating_add(7 * 86400))
                         && !st.busy(**pin)
-                        && c.current(now)
-                            .is_ok_and(|(o, _)| renewal_due(o.expires, now))
+                        && c.current(now).is_ok_and(|(o, _)| {
+                            renewal_due(o.expires, now) || o.capabilities != s.capabilities()
+                        })
                 })
                 .map(|(pin, _)| *pin)
                 .collect()
@@ -406,20 +431,35 @@ impl TransportStore {
         // Read first: the 60 s tick must not fsync or bump the revision
         // when nothing is due.
         if self
-            .transaction(now, false, move |_, st| Ok(due(st, now)))
+            .transaction(now, false, move |s, st| Ok(due(s, st, now)))
             .await?
             .is_empty()
         {
             return Ok(vec![]);
         }
-        self.transaction(now, true, move |s, st| {
-            let due = due(st, now);
+        self.transaction(now, false, move |s, st| {
+            let due = due(s, st, now);
             let mut out = vec![];
             for pin in due {
-                let (old, peer) = st.contacts[&pin].current(now)?;
-                let d = st.issue(s, pin, old.relays.clone(), false, now)?;
-                st.contacts.get_mut(&pin).unwrap().start_update(now);
-                out.push(st.work(&peer, old.generation, Body::Update(d.sign(&s.id, now)?))?);
+                // One contact that cannot renew must not stop the others, and
+                // must leave no half-applied renewal behind.
+                let saved = st.contacts[&pin].clone();
+                let renewed = (|| {
+                    let (old, peer) = st.contacts[&pin].current(now)?;
+                    let generation = st.contacts[&pin].seal_generation(&old);
+                    let d = st.issue(s, pin, old.relays.clone(), false, now)?;
+                    st.contacts.get_mut(&pin).unwrap().start_update(now);
+                    st.work(&peer, generation, Body::Update(d.sign(&s.id, now)?))
+                })();
+                match renewed {
+                    Ok(w) => out.push(w),
+                    Err(_) => *st.contacts.get_mut(&pin).unwrap() = saved,
+                }
+            }
+            // Only a successful renewal writes: if every contact fails, the
+            // minute tick must not fsync or bump the revision.
+            if !out.is_empty() {
+                s.save(st)?;
             }
             Ok(out)
         })
@@ -543,7 +583,13 @@ impl TransportStore {
         })
         .await
     }
-    /// Approve (and confirm) or discard a held relay change.
+    /// Approve (and confirm) or discard a held relay change. Refusing
+    /// adds the change's relays to the remembered list (bounded at 32;
+    /// past that the list is stored empty). Approving removes only the
+    /// approved change's relays and clears the remembered pair only when
+    /// that empties a non-empty list. A refusal already stored with an
+    /// empty list is permanent for this contact record: refusing again
+    /// only updates the pair, and approving leaves it untouched.
     pub async fn relay_update_decide(
         &self,
         pin: PublicKey,
@@ -555,27 +601,193 @@ impl TransportStore {
             let p = c.proposed.take().ok_or(anyhow!("no relay change"))?;
             if !approve {
                 // The peer retries an unconfirmed update; the same one must not
-                // come back as a new question. A later change asks again.
+                // come back as a new question. A later change asks again. The
+                // refusal adds its relays to the remembered list (bounded:
+                // past 32 entries the list is stored empty, which means
+                // always ask). Against a refusal already stored with an
+                // empty list, only the pair is updated: the list stays
+                // empty, so always-ask never ends for this contact.
+                let always_ask = c.declined.is_some() && c.declined_relays.is_empty();
                 if let Ok(d) = p.historical() {
                     c.declined = Some((d.generation, d.sequence));
+                    if !always_ask {
+                        let mut relays = c.declined_relays.clone();
+                        relays.extend(d.relays.iter().cloned());
+                        relays.sort_unstable();
+                        relays.dedup();
+                        if relays.len() > 32 {
+                            c.declined_relays.clear();
+                        } else {
+                            c.declined_relays = relays;
+                        }
+                    }
                 }
                 return Ok(None);
             }
-            // An expired or superseded change is discarded, not kept listed.
-            let Ok(d) = p.live(now) else {
-                return Ok(None);
-            };
-            if d.identity != pin || d.target != st.owner.node_id() || c.accept(&d, p.bytes).is_err()
-            {
-                return Ok(None);
+            let approved = p.historical().map(|d| d.relays).unwrap_or_default();
+            match approve_held(st, pin, p, now) {
+                Ok(Some(work)) => {
+                    // The owner approved by hand: only this change's relays
+                    // leave the remembered refusal, and the pair is cleared
+                    // only when that empties a non-empty list. Against a
+                    // refusal stored with an empty list, both fields stay
+                    // untouched: always-ask never ends for this contact.
+                    let c = st.contacts.get_mut(&pin).unwrap();
+                    if !c.declined_relays.is_empty() {
+                        c.declined_relays.retain(|r| !approved.contains(r));
+                        if c.declined_relays.is_empty() {
+                            c.declined = None;
+                        }
+                    }
+                    Ok(Some(work))
+                }
+                other => other,
             }
-            let (ours, peer) = c.current(now)?;
-            let body = Body::Update(c.ours.as_ref().unwrap().bytes.clone());
-            let generation = st.contacts[&pin].seal_generation(&ours);
-            Ok(Some(st.work(&peer, generation, body)?))
         })
         .await
     }
+    /// Accept held relay changes whose newly named relays are all in
+    /// `allowed`, without asking the owner (D-90). The caller passes the
+    /// built-in default relays this phone's policy currently allows; the
+    /// default list itself stays in the caller. An empty list disables the
+    /// silent pass entirely (internet chat off, custom-only, or no default
+    /// has passed its check yet). A change
+    /// that only drops relays names nothing new, so it qualifies whenever
+    /// the pass is enabled. At most `limit` contacts are accepted; the
+    /// rest stay proposed for the next pass. Returns the confirmation
+    /// work per accepted contact and whether any qualifying change was
+    /// left behind by the limit. A silent acceptance never touches a
+    /// stored refusal. A stored refusal with an empty list means always
+    /// ask and never ends for this contact record: no manual decision
+    /// clears it (see `relay_update_decide`).
+    pub async fn accept_default_relay_changes(
+        &self,
+        allowed: Vec<String>,
+        limit: usize,
+        now: u64,
+    ) -> Result<(Vec<(PublicKey, ControlWork)>, bool)> {
+        if allowed.is_empty() {
+            return Ok((vec![], false));
+        }
+        fn candidates(st: &State, allowed: &[String], now: u64) -> Vec<PublicKey> {
+            st.contacts
+                .iter()
+                .filter(|(pin, c)| qualifies(st, **pin, c, now, allowed))
+                .map(|(pin, _)| *pin)
+                .collect()
+        }
+        // Read first: the host asks every minute; nothing qualifying must
+        // not fsync or bump the revision. This only gates the write below;
+        // the write re-derives qualification from the proposal it accepts,
+        // so a newer proposal cannot slip in between the two transactions.
+        let read = allowed.clone();
+        if self
+            .transaction(now, false, move |_, st| Ok(candidates(st, &read, now)))
+            .await?
+            .is_empty()
+        {
+            return Ok((vec![], false));
+        }
+        self.transaction(now, false, move |s, st| {
+            let mut out = vec![];
+            let mut more = false;
+            for pin in candidates(st, &allowed, now) {
+                if out.len() >= limit {
+                    more = true;
+                    break;
+                }
+                let saved = st.contacts[&pin].clone();
+                let Some(p) = st.contacts.get_mut(&pin).unwrap().proposed.take() else {
+                    continue;
+                };
+                // One contact that cannot be accepted must not stop the others.
+                match approve_held(st, pin, p, now) {
+                    Ok(Some(work)) => out.push((pin, work)),
+                    Ok(None) => {}
+                    Err(_) => *st.contacts.get_mut(&pin).unwrap() = saved,
+                }
+            }
+            // Only an acceptance writes: if every candidate was superseded
+            // in between, the minute tick must not fsync or bump the revision.
+            if !out.is_empty() {
+                s.save(st)?;
+            }
+            Ok((out, more))
+        })
+        .await
+    }
+}
+
+/// Does a held relay change name only relays the caller already allows?
+/// Relays the accepted descriptor already names need no new consent. A
+/// stored refusal blocks silent acceptance when its relay list is empty
+/// (an old record, or more refusals than the bound holds: always ask,
+/// permanently for as long as this contact record exists — a later
+/// refusal only updates the pair and a later approval leaves it
+/// untouched), or when any newly named relay was refused before, or when
+/// every relay of
+/// the change was refused before (a refused removal, renewed). Relays
+/// already accepted never block by themselves. The prompt path is
+/// separate: asking again keeps the (generation, sequence) rule.
+fn qualifies(st: &State, pin: PublicKey, c: &Contact, now: u64, allowed: &[String]) -> bool {
+    let Some(p) = &c.proposed else {
+        return false;
+    };
+    // A pairing still in flight (awaiting the peer's first update) or any
+    // other pending exchange is completed by its own path, never silently.
+    if st.busy(pin) {
+        return false;
+    }
+    let Ok(d) = p.live(now) else {
+        return false;
+    };
+    if d.identity != pin || d.target != st.owner.node_id() {
+        return false;
+    }
+    if c.declined == Some((d.generation, d.sequence)) {
+        return false;
+    }
+    // Blocked, revoked or expired contacts have no current pair to advance.
+    let Ok((_, old)) = c.current(now) else {
+        return false;
+    };
+    if c.declined.is_some()
+        && (c.declined_relays.is_empty()
+            || d.relays
+                .iter()
+                .any(|r| !old.relays.contains(r) && c.declined_relays.contains(r))
+            || d.relays.iter().all(|r| c.declined_relays.contains(r)))
+    {
+        return false;
+    }
+    d.relays
+        .iter()
+        .filter(|r| !old.relays.contains(*r))
+        .all(|r| allowed.contains(r))
+}
+
+/// Accept one held descriptor and build its confirmation, exactly as a
+/// manual approval does. The caller has already taken the proposal.
+fn approve_held(
+    st: &mut State,
+    pin: PublicKey,
+    p: Signed,
+    now: u64,
+) -> Result<Option<ControlWork>> {
+    // An expired or superseded change is discarded, not kept listed.
+    let Ok(d) = p.live(now) else {
+        return Ok(None);
+    };
+    {
+        let c = st.contacts.get_mut(&pin).ok_or(anyhow!("unknown pin"))?;
+        if d.identity != pin || d.target != st.owner.node_id() || c.accept(&d, p.bytes).is_err() {
+            return Ok(None);
+        }
+    }
+    let (ours, peer) = st.contacts[&pin].current(now)?;
+    let body = Body::Update(st.contacts[&pin].ours.as_ref().unwrap().bytes.clone());
+    let generation = st.contacts[&pin].seal_generation(&ours);
+    Ok(Some(st.work(&peer, generation, body)?))
 }
 pub fn renewal_due(expires: u64, now: u64) -> bool {
     expires <= now.saturating_add(7 * 86400)

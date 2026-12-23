@@ -333,6 +333,66 @@ mod tests {
     use super::*;
     use crate::Payload;
 
+    /// 5C (A9): the internet lane sends no link proof. A proof signed for a link never verifies
+    /// without it, and every other kind is signed without a binding, so it verifies the same
+    /// way whichever lane carried it, and never as a link proof.
+    #[test]
+    fn only_the_link_proof_is_bound_to_a_link() {
+        let sender = Identity::generate().unwrap();
+        let recipient = Identity::generate().unwrap();
+        let link = LinkBinding::for_test(1);
+        let challenges = [7; 64];
+        let (to, group, offer) = (recipient.public_key(), sender.id(), Uuid::new_v4());
+        let proof = Invitation::sign(
+            &sender,
+            to,
+            group,
+            offer,
+            InvitationKind::LinkProof,
+            &[],
+            Some(InvitationBinding::Protected(&link)),
+        )
+        .unwrap();
+        assert!(proof.verify(sender.public_key(), to, None).is_err());
+        assert!(
+            proof
+                .verify(
+                    sender.public_key(),
+                    to,
+                    Some(InvitationBinding::DirectContact(&challenges))
+                )
+                .is_err()
+        );
+        // A body of a valid size for each kind. A page is signed the same way (no binding);
+        // it needs real events, which the node tests cover.
+        for (kind, body) in [
+            (InvitationKind::Offer, vec![2; 41]),
+            (InvitationKind::Fetch, vec![0; 2]),
+            (InvitationKind::Accept, vec![3; 64]),
+            (InvitationKind::Decline, vec![4; 64]),
+            (InvitationKind::Published, vec![5; 65]),
+            (InvitationKind::NeedsAdmin, vec![6; 64]),
+            (InvitationKind::Closed, vec![7; 64]),
+            (InvitationKind::Stale, vec![8; 64]),
+        ] {
+            let packet = Invitation::sign(&sender, to, group, offer, kind, &body, None).unwrap();
+            assert_eq!(packet.verify(sender.public_key(), to, None).unwrap(), body);
+            for binding in [
+                InvitationBinding::Protected(&link),
+                InvitationBinding::DirectContact(&challenges),
+            ] {
+                assert!(
+                    packet
+                        .verify(sender.public_key(), to, Some(binding))
+                        .is_err()
+                );
+            }
+            // Signed for someone else, it does not verify for this recipient.
+            let other = Identity::generate().unwrap().public_key();
+            assert!(packet.verify(sender.public_key(), other, None).is_err());
+        }
+    }
+
     #[test]
     fn invitation_proof_is_bound_to_exact_endpoints_offer_and_link() {
         let sender = Identity::generate().unwrap();

@@ -50,9 +50,24 @@
 
     <!-- One line for each invitation this phone sent for a group that waits (E-74: up to four in a group). -->
     <string name="group_actions_invite_waits_to_meet">Your invitation to %1$s waits until your phone and %1$s’s phone meet. An invitation goes only straight from one phone to the other, not through other devices.</string>
+    <!-- Above the far-away hint: with it, the invitation can instead go over the internet. -->
+    <string name="group_actions_invite_waits_to_meet_nearby">Your invitation to %1$s waits until your phone and %1$s’s phone meet nearby.</string>
     <string name="group_actions_invite_on_its_way">Your invitation to %1$s waits to reach their phone. Keep both phones near each other with Pathweft on.</string>
     <string name="group_actions_invite_waits">Your invitation waits to reach them. Keep both phones near each other with Pathweft on.</string>
     <string name="group_actions_invite_reached">Your invitation to %1$s reached their phone. They see it in Chats and on the Network screen.</string>
+    <!-- 5C (A11): an invitation to an internet contact, which goes through internet relays. -->
+    <string name="group_actions_invite_internet">Your invitation to %1$s goes through internet relays. It can take a while: both phones need to be online for a few exchanges before %1$s can accept it.</string>
+    <!-- 5C: below the "meet" line for a contact who is not connected over the internet, once groups can use it (D-87). -->
+    <string name="group_actions_invite_far_hint">If %1$s is far away, connect with them over the internet (Add a person → Invite someone). The invitation then goes through internet relays.</string>
+    <!-- 5E: an internet contact whose app is too old for internet group work, and internet chat turned off here. -->
+    <string name="group_actions_invite_needs_update">You can’t invite %1$s over the internet yet. They may need to update Pathweft or turn on internet chat.</string>
+    <string name="group_actions_internet_off">Turn on internet chat to reach members who are far away.</string>
+    <!-- What TalkBack says the tap on the note above does. -->
+    <string name="group_actions_open_internet_settings">Open Internet chat settings</string>
+    <!-- 5C (A10): the group's history is longer than an invitation over the internet may carry. -->
+    <string name="group_actions_invite_too_long">This group’s history is too long to send over the internet. Your invitation to %1$s goes when your phones meet.</string>
+    <!-- 5C (A8.4): an invitation over the internet counts as reached at the first page request; accepting can take longer. -->
+    <string name="group_actions_invite_reached_internet">Your invitation to %1$s reached their phone. They see it in Chats. Over the internet it can take a while before they can accept it.</string>
     <string name="group_actions_invite_reached_someone">Your invitation reached them. They see it in Chats and on the Network screen.</string>
     <!-- Invite a person when the node would refuse one more invitation: the group's limit (group_limit), its places
          (member_limit: members and waiting invitations together), or this phone's (pending_invitations, which also

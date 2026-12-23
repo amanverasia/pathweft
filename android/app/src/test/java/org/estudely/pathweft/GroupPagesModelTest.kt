@@ -72,6 +72,27 @@ class GroupPagesModelTest {
         assertEquals(ReachLine("1 of 1 member in reach", Ink.LIVE), GroupPagesModel.reach(GroupReach(1, 1, emptyList()), texts))
     }
 
+    /** 5E: nobody nearby but somebody by internet: the line says how many, with the right plural, not "Nobody". */
+    @Test fun theReachLineCountsMembersReachableByInternet() {
+        fun reach(vararg members: GroupReach.Member, over: Boolean = false) =
+            GroupPagesModel.reach(GroupReach(members.size, members.count { it.inReach }, members.toList(), over), texts)
+        val one = GroupReach.Member(bob, true, false, null, internet = "reachable")
+        val two = GroupReach.Member(carol, true, false, null, internet = "reachable")
+        assertEquals(ReachLine("1 member reachable by internet", Ink.LIVE), reach(one))
+        assertEquals(ReachLine("2 members reachable by internet", Ink.LIVE), reach(one, two))
+        // needs_update does not count; over the limit nobody does; a nearby member keeps today's line.
+        assertEquals(ReachLine("Nobody in reach right now", Ink.WAIT),
+            reach(GroupReach.Member(bob, true, false, null, internet = "needs_update")))
+        assertEquals(ReachLine("Nobody in reach right now", Ink.WAIT), reach(one, over = true))
+        assertEquals(ReachLine("1 of 2 members in reach · 1 by internet", Ink.LIVE),
+            reach(GroupReach.Member(bob, true, true, "bluetooth"), one))
+        // Some nearby and some by internet: the same counts as the chat header.
+        assertEquals(ReachLine("1 of 5 members in reach · 3 by internet", Ink.LIVE),
+            reach(GroupReach.Member(bob, true, true, "bluetooth"), one, two,
+                GroupReach.Member(dave, true, false, null, internet = "reachable"),
+                GroupReach.Member(me, true, false, null, internet = "needs_update")))
+    }
+
     private fun detail(): GroupsUse.Detail = GroupsUse.parseDetail(JSONObject()
         .put("group", group).put("name", "Lake trip").put("channel", AppAccessProtocol.CHAT_CHANNEL).put("owner_is_member", true)
         .put("members", JSONArray()
@@ -100,6 +121,81 @@ class GroupPagesModelTest {
         assertTrue(lines[2].attention)
         assertEquals("No path right now · Not a contact, introduced by Bob", lines[3].text)
         assertEquals(false, lines[3].dot)
+    }
+
+    /** 5E: a member not nearby says whether internet relays can reach them; nearby and the limit keep today's words. */
+    @Test fun memberRowsSayWhenInternetRelaysReachAMember() {
+        fun daveLine(vararg members: GroupReach.Member, over: Boolean = false): MemberLine {
+            val reach = GroupReach(members.size, members.count { it.inReach }, members.toList(), over)
+            return GroupPagesModel.members(detail(), me, reach, emptySet(), emptyMap(), texts).single { it.id == dave }
+        }
+        val relay = daveLine(GroupReach.Member(dave, false, false, null, internet = "reachable"))
+        assertEquals("Internet relay · Not a contact, introduced by Bob", relay.text)
+        // No dot: the empty ring means "no path", and an internet relay is a way to leave a copy, not nearby reach.
+        assertNull("no dot style claims internet reach", relay.dot)
+        assertEquals("Nearby only for now, may need an app update · Not a contact, introduced by Bob",
+            daveLine(GroupReach.Member(dave, false, false, null, internet = "needs_update")).text)
+        // The field absent: today.
+        assertEquals("No path right now · Not a contact, introduced by Bob", daveLine(GroupReach.Member(dave, false, false, null)).text)
+        // A nearby path wins (D-77), also over an internet row.
+        val nearby = daveLine(GroupReach.Member(dave, false, true, "bluetooth", internet = "reachable"))
+        assertEquals("In reach · Bluetooth · Not a contact, introduced by Bob", nearby.text)
+        assertEquals(true, nearby.dot)
+        // Over the 8-member limit: a reachable member keeps today's text and dot, and needs_update is not said either.
+        val over = daveLine(GroupReach.Member(dave, false, false, null, internet = "reachable"), over = true)
+        assertEquals("No path right now · Not a contact, introduced by Bob", over.text)
+        assertEquals(false, over.dot)
+        assertEquals("No path right now · Not a contact, introduced by Bob",
+            daveLine(GroupReach.Member(dave, false, false, null, internet = "needs_update"), over = true).text)
+    }
+
+    /** 5E: the notes show only when they apply, and the internet-off one is the one that opens the settings. */
+    @Test fun internetNotesOnlyWhenTheyApply() {
+        fun notes(
+            internet: InternetModel, over: Boolean = false, internetGroups: Boolean = true,
+            shown: GroupsUse.Detail = detail(), blocked: Set<String> = emptySet(),
+        ) = GroupPagesModel.internetNotes(shown, GroupReach(2, 0, emptyList(), over), internet, texts, GroupActionsXmlTexts,
+            internetGroups, blocked)
+        val contacts = JSONArray().put(JSONObject().put("contact", bob).put("state", "active"))
+        val on = InternetModel(JSONObject().put("enabled", true).put("state", "on").put("contacts", contacts))
+        assertEquals(emptyList<GroupPagesModel.GroupNote>(), notes(on))
+        val off = InternetModel(JSONObject().put("enabled", false).put("state", "off").put("contacts", contacts))
+        val offNote = GroupPagesModel.GroupNote("Turn on internet chat to reach members who are far away.", true)
+        assertEquals(listOf(offNote), notes(off))
+        // "Turn on" only when the person turned internet chat off: a network that waits, has no relay or is starting
+        // still has it on, so the note would be wrong.
+        for (state in listOf("waiting_network", "no_relay", "starting", "checking")) {
+            val model = InternetModel(JSONObject().put("enabled", true).put("state", state).put("contacts", contacts))
+            assertTrue(state, model.enabled)
+            assertEquals(state, emptyList<GroupPagesModel.GroupNote>(), notes(model))
+        }
+        // Nothing about the internet is suggested while groups cannot use it (D-87), whatever the data says.
+        assertEquals(emptyList<GroupPagesModel.GroupNote>(), notes(off, internetGroups = false))
+        assertEquals(emptyList<GroupPagesModel.GroupNote>(), notes(on, over = true, internetGroups = false))
+        // No active internet contact: no note. A setting-up one does not count.
+        val settingUp = InternetModel(JSONObject().put("enabled", false).put("state", "off")
+            .put("contacts", JSONArray().put(JSONObject().put("contact", bob).put("state", "setting_up"))))
+        assertEquals(emptyList<GroupPagesModel.GroupNote>(), notes(settingUp))
+        val limitNote = GroupPagesModel.GroupNote(
+            "Internet delivery works in groups of up to 8 people. This group uses nearby connections only.")
+        assertEquals(listOf(limitNote), notes(on, over = true))
+        // Over the limit with internet chat off: only the limit note, never "turn on".
+        assertEquals(listOf(limitNote), notes(off, over = true))
+        // Over the core's 8 members (this phone included) without the node's field: nothing at all.
+        fun groupOf(count: Int) = detailOf(*Array(count) { index -> when (index) {
+            0 -> member(me, "self")
+            1 -> member(bob, "routed")
+            else -> member("%064x".format(index), "routed")
+        } })
+        assertEquals(emptyList<GroupPagesModel.GroupNote>(), notes(off, shown = groupOf(9)))
+        assertEquals(listOf(offNote), notes(off, shown = groupOf(8)))
+        // Not a member: no "turn on".
+        assertEquals(emptyList<GroupPagesModel.GroupNote>(),
+            notes(off, shown = detailOf(member(me, "self"), member(bob, "routed"), ownerIsMember = false)))
+        // The only bound member is blocked, in the log or in the block list: no "turn on".
+        assertEquals(emptyList<GroupPagesModel.GroupNote>(), notes(off, shown = detailOf(member(me, "self"), member(bob, "blocked"))))
+        assertEquals(emptyList<GroupPagesModel.GroupNote>(), notes(off, shown = detailOf(member(me, "self"), member(bob, "routed")),
+            blocked = setOf(bob)))
     }
 
     @Test fun withoutAReachAnswerMembersKeepTheExchangeStateAndHaveNoDot() {

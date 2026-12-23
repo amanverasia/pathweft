@@ -231,6 +231,7 @@ type EnvelopeKey = (Uuid, NodeId, NodeId, FrameKind);
 struct Seen {
     first: Instant,
     repeats: u8,
+    internet: bool,
     serial: u64,
 }
 
@@ -461,7 +462,7 @@ impl Runtime {
             .is_some_and(|seen| now.saturating_duration_since(seen.first) < HOUR);
         if live {
             let repeats = log.seen[&key].repeats;
-            if repeats >= REPEATS_ANSWERED {
+            if internet_origin() || log.seen[&key].internet || repeats >= REPEATS_ANSWERED {
                 return Gate::Replayed;
             }
             // A repeat charges nothing; only a pause still applies.
@@ -481,6 +482,7 @@ impl Runtime {
                 Seen {
                     first: now,
                     repeats: 0,
+                    internet: internet_origin(),
                     serial,
                 },
             );
@@ -1205,11 +1207,19 @@ impl State {
                 let since = since.as_deref().map(parse_message_id).transpose()?;
                 let page = self
                     .groups
-                    .chat_page(identity, group, blocked.clone(), start, limit, since)
+                    .chat_page(
+                        identity,
+                        group,
+                        blocked.clone(),
+                        start,
+                        limit,
+                        since,
+                        own_chat,
+                    )
                     .await
                     .context("group history unavailable")?;
                 if own_chat {
-                    arrivals = Some((page.last_arrived, page.earlier));
+                    arrivals = Some((page.last_arrived, page.earlier, page.return_gaps));
                 }
                 (page.rows, page.next)
             }
@@ -1283,7 +1293,10 @@ impl State {
             return rows.pop().context("message unavailable");
         }
         let mut reply = json!({"messages": rows, "next_start": next});
-        if let Some((last_arrived, earlier)) = arrivals {
+        if let Some((last_arrived, earlier, gaps)) = arrivals {
+            if !gaps.is_empty() {
+                reply["return_gaps"] = json!(gaps);
+            }
             if let Some(id) = last_arrived {
                 reply["last_arrived"] = json!(hex::encode(id));
             }
@@ -1982,7 +1995,7 @@ impl State {
         .unwrap_or_default()
     }
 
-    async fn group_message_work(&self, work: Work, now: u64) -> Result<()> {
+    pub(super) async fn group_message_work(&self, work: Work, now: u64) -> Result<()> {
         let Work {
             group,
             message,
@@ -2025,12 +2038,22 @@ impl State {
             return Ok(());
         }
         // Unknown support leaves the copy queued and unsealed (GM-R7).
-        if !self.groupmsg.supports(recipient) {
+        let internet = self.internet_group(group, recipient);
+        if !internet && !self.groupmsg.supports(recipient) {
             self.send_capability_probe(key, recipient).await;
             self.with_boxes(|boxes| {
-                boxes.wait(group, &message, recipient, Reason::CapabilityUnknown, now)
+                boxes.wait_without_support(
+                    group,
+                    &message,
+                    recipient,
+                    Reason::CapabilityUnknown,
+                    now,
+                )
             })?;
             return Ok(());
+        }
+        if internet && matches!(phase, Phase::Recover) && !self.local_group_route(recipient) {
+            return self.with_boxes(|boxes| boxes.wait_for_local_route(work, now));
         }
         match phase {
             Phase::Seal => self.group_copy_seal_and_write(work, key, now).await,
@@ -2165,6 +2188,18 @@ impl State {
         let Some((wire, hops, delivery)) = self.live_copy_wire(work)? else {
             return Ok(false);
         };
+        if !self.groupmsg.supports(recipient) && !self.internet_group(group, recipient) {
+            self.with_boxes(|boxes| {
+                boxes.wait(
+                    group,
+                    &work.message,
+                    recipient,
+                    Reason::CapabilityUnknown,
+                    outbox::now_ms()?,
+                )
+            })?;
+            return Ok(false);
+        }
         let copy = GroupMessageCopy::new(delivery, group, &wire)?;
         let payload = Payload::GroupMsg(copy);
         let mut sealed = None;
@@ -2304,6 +2339,13 @@ impl State {
                     .counters
                     .written
                     .fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(reason)
+                if !written.load(Ordering::SeqCst) && self.internet_group(group, recipient) =>
+            {
+                self.with_boxes(|boxes| boxes.hold_for_internet(work, before, reason, after))?;
+                self.group_publication.notify_one();
                 Ok(())
             }
             Err(reason) if !written.load(Ordering::SeqCst) => self.with_boxes(|boxes| {
@@ -2639,7 +2681,9 @@ impl State {
             if live.contains(&header.ratchet_pub) {
                 continue;
             }
-            if self.group_copy_allowed(group, contact).is_err() {
+            if (!self.groupmsg.supports(contact) && !self.internet_group(group, contact))
+                || self.group_copy_allowed(group, contact).is_err()
+            {
                 continue;
             }
             let Some(_transaction) = self
@@ -3238,7 +3282,12 @@ impl State {
         let mut packet = self.identity.seal(key, payload)?;
         packet.remaining_hops = pathweft_core::DEFAULT_HOPS;
         let written = AtomicBool::new(false);
-        let result = self.group_copy_transmit(&packet, &written).await;
+        let result = if internet_origin() {
+            super::internet::group_reply(packet, delivery, group);
+            Ok(())
+        } else {
+            self.group_copy_transmit(&packet, &written).await
+        };
         if result.is_err() && !written.load(Ordering::SeqCst) {
             self.rollback_unsent_counted(peer, unsent, false).await;
         } else if result.is_ok() {

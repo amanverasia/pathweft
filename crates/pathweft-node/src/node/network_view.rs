@@ -565,6 +565,15 @@ impl State {
                 if let Some(count) = waiting.get(id) {
                     row["waiting"] = json!(count);
                 }
+                // 5C (A11): an invitation to them can go over the internet (4.1 rules 1–3).
+                // Shown only when true; no node lock is held here.
+                if self.internet_membership(*id) {
+                    row["internet_reachable"] = json!(true);
+                } else if self.internet_contact_reach(*id) == Some("needs_update") {
+                    // 5E: a binding exists but their app does not advertise group support.
+                    // Never together with internet_reachable.
+                    row["internet_needs_update"] = json!(true);
+                }
                 row
             })
             .collect();
@@ -599,6 +608,7 @@ impl State {
         ensure!(members.contains(&owner), "not a member of this group");
         let pinned: HashSet<NodeId> = self.contacts.read().unwrap().keys().copied().collect();
         let now = outbox::now_ms().unwrap_or(0);
+        let member_count = members.len();
         let mut rows = Vec::new();
         for id in members.into_iter().filter(|id| *id != owner) {
             let contact = pinned.contains(&id);
@@ -628,10 +638,24 @@ impl State {
                     row["transport"] = json!(transport);
                 }
             }
+            // 5E: only with internet groups on, only for other members, and only when there is
+            // something to say. No other lock is held here.
+            if let Some(internet) = self.internet_group_member(group, id) {
+                row["internet"] = json!(internet);
+            }
             rows.push(row);
         }
         let in_reach = rows.iter().filter(|row| row["in_reach"] == true).count();
         let mut reach = json!({"total": rows.len(), "in_reach": in_reach, "members": rows});
+        // 5E: above the size the internet lane allows, one note for the details screen. Members
+        // keep their own label.
+        let labels_internet = reach["members"].as_array().is_some_and(|rows| {
+            rows.iter()
+                .any(|row| matches!(row["internet"].as_str(), Some("reachable" | "needs_update")))
+        });
+        if member_count > 8 && labels_internet {
+            reach["internet_over_limit"] = json!(true);
+        }
         // Recheck the debt after inspecting the collection. The worker can
         // save its result and drop the collection during a reach query.
         let checking = self.checking_numbers(group);

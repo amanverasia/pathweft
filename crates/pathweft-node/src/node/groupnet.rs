@@ -1,5 +1,5 @@
 use super::*;
-use crate::groups::Operation;
+use crate::groups::{Operation, group_batches};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
@@ -132,6 +132,15 @@ pub(super) struct Network {
     pub(super) sent: AtomicU64,
     pub(super) received: AtomicU64,
     pub(super) have_sent: AtomicU64,
+    /// 5B: summaries placed in the one-shot internet queue, and batch receipts sent back
+    /// through the internet endpoint (counts only, no identifiers).
+    pub(super) internet_have_sent: AtomicU64,
+    pub(super) internet_receipts_sent: AtomicU64,
+    /// 5B-2: internet summary starts that announced, and those skipped by the saved pacing.
+    pub(super) internet_starts: AtomicU64,
+    pub(super) internet_starts_paced: AtomicU64,
+    /// 5B-2: summaries not queued because the pair's hourly cap was full.
+    pub(super) internet_capped: AtomicU64,
     /// Proof-only dials the exchange job has run.
     #[cfg(test)]
     pub(super) proof_dials: AtomicU64,
@@ -143,6 +152,9 @@ pub(super) struct Network {
     /// `have_received` is counted before the async lookup can queue an answer.
     #[cfg(test)]
     have_processed: AtomicU64,
+    /// Readiness requests answered with an ack (a test reads it).
+    #[cfg(test)]
+    pub(super) acks_requested: AtomicU64,
     dropped: Mutex<std::collections::BTreeMap<String, u64>>,
     /// Fingerprints of the answers already completed for a peer and group. They outlive the
     /// exchange row, which the worker drops when it is idle, so an unchanged summary that comes
@@ -165,6 +177,10 @@ pub(super) struct Network {
     /// Tests only: keep automatic catch-up readiness announcements out of a live-path test.
     #[cfg(test)]
     suppress_catchup_announce: AtomicBool,
+    /// Tests only: hold every automatic summary of this node, so a test can keep a peer silent
+    /// while it takes in events.
+    #[cfg(test)]
+    hold_announces: AtomicBool,
     /// The worker can have taken a summary out of the queue but not sent it yet.
     #[cfg(test)]
     driving_exchanges: AtomicBool,
@@ -180,6 +196,11 @@ pub(super) struct Network {
 /// once with the acknowledgement marker so the requester gets the supplier's own evidence.
 const MEMBERSHIP_REQUEST: [u8; 32] = [0x52; 32];
 const MEMBERSHIP_ACK: [u8; 32] = [0x41; 32];
+
+/// Whether a summary's page cursor is a session readiness request or acknowledgement.
+pub(super) fn readiness_cursor(cursor: &[u8; 32]) -> bool {
+    *cursor == MEMBERSHIP_REQUEST || *cursor == MEMBERSHIP_ACK
+}
 
 #[derive(Clone, Copy, Default)]
 struct ReadyEvidence {
@@ -320,6 +341,20 @@ pub(super) fn removed_by(value: &Value) -> Option<(NodeId, Vec<NodeId>, Payload)
     ))
 }
 
+/// The removal event ID when this payload is exactly one event, and that event removes `peer`.
+/// Only then may the copy be a removal notice: `removal_holds` reads one event.
+fn removal_of(payload: &Payload, peer: NodeId) -> Option<[u8; 32]> {
+    let Payload::GroupEvents { events, .. } = payload else {
+        return None;
+    };
+    let [wire] = events.as_slice() else {
+        return None;
+    };
+    let event = pathweft_core::group::Event::decode(&URL_SAFE_NO_PAD.decode(wire).ok()?).ok()?;
+    matches!(event.body(), pathweft_core::group::EventBody::Remove(target) if *target == peer)
+        .then(|| event.id())
+}
+
 #[derive(Default, Deserialize)]
 struct Intake {
     drop: Option<String>,
@@ -375,6 +410,9 @@ struct Answer {
     equal: bool,
     #[serde(default)]
     events: Vec<String>,
+    /// The answer events that remove this peer, in the same order as `events`.
+    #[serde(default)]
+    removal: Vec<String>,
     have: Option<Payload>,
     local: Option<Payload>,
 }
@@ -420,6 +458,11 @@ impl Network {
             sent: AtomicU64::default(),
             received: AtomicU64::default(),
             have_sent: AtomicU64::default(),
+            internet_have_sent: AtomicU64::default(),
+            internet_receipts_sent: AtomicU64::default(),
+            internet_starts: AtomicU64::default(),
+            internet_starts_paced: AtomicU64::default(),
+            internet_capped: AtomicU64::default(),
             #[cfg(test)]
             proof_dials: AtomicU64::default(),
             #[cfg(test)]
@@ -427,6 +470,8 @@ impl Network {
             have_received: AtomicU64::default(),
             #[cfg(test)]
             have_processed: AtomicU64::default(),
+            #[cfg(test)]
+            acks_requested: AtomicU64::default(),
             dropped: Mutex::default(),
             completed: Mutex::default(),
             ready_evidence: Mutex::default(),
@@ -439,6 +484,8 @@ impl Network {
             hold_quiescence_for: Mutex::default(),
             #[cfg(test)]
             suppress_catchup_announce: AtomicBool::new(false),
+            #[cfg(test)]
+            hold_announces: AtomicBool::new(false),
             #[cfg(test)]
             driving_exchanges: AtomicBool::new(false),
             receipt_path,
@@ -453,6 +500,11 @@ impl Network {
             "received":self.received.load(Ordering::Relaxed),
             "summaries_sent":self.have_sent.load(Ordering::Relaxed),
             "summaries_received":self.have_received.load(Ordering::Relaxed),
+            "internet_summaries_sent":self.internet_have_sent.load(Ordering::Relaxed),
+            "internet_receipts_sent":self.internet_receipts_sent.load(Ordering::Relaxed),
+            "internet_starts":self.internet_starts.load(Ordering::Relaxed),
+            "internet_starts_paced":self.internet_starts_paced.load(Ordering::Relaxed),
+            "internet_capped":self.internet_capped.load(Ordering::Relaxed),
             "dropped":*self.dropped.lock().unwrap()
         })
     }
@@ -628,7 +680,9 @@ impl Network {
     /// while we wait for the peer's membership evidence.
     pub(super) fn announce_membership(&self, peer: NodeId, group: NodeId) {
         #[cfg(test)]
-        if self.suppress_catchup_announce.load(Ordering::Relaxed) {
+        if self.suppress_catchup_announce.load(Ordering::Relaxed)
+            || self.hold_announces.load(Ordering::Relaxed)
+        {
             return;
         }
         let mut exchanges = self.exchanges.lock().unwrap();
@@ -681,6 +735,8 @@ impl Network {
                 .take(Instant::now(), self.membership_retry_interval())
         {
             exchanges.entry((peer, group)).or_default().membership_ack = true;
+            #[cfg(test)]
+            self.acks_requested.fetch_add(1, Ordering::Relaxed);
             self.wake.notify_one();
         }
     }
@@ -867,6 +923,21 @@ impl Network {
         }
     }
 
+    /// Tests only: hold every automatic summary, dropping ones already queued. The exchange
+    /// flags stay cleared while the hold is set, so no summary goes out until it is released.
+    #[cfg(test)]
+    pub(super) fn hold_announces_test(&self, hold: bool) {
+        self.hold_announces.store(hold, Ordering::Relaxed);
+        if hold {
+            for exchange in self.exchanges.lock().unwrap().values_mut() {
+                exchange.summary = None;
+                exchange.announce = false;
+                exchange.membership_announce = false;
+                exchange.membership_ack = false;
+            }
+        }
+    }
+
     /// Tests only: no exchange has an answer or an announcement waiting to be sent.
     #[cfg(test)]
     pub(super) fn exchanges_idle(&self) -> bool {
@@ -876,6 +947,53 @@ impl Network {
                 && !exchange.membership_announce
                 && !exchange.membership_ack
         })
+    }
+
+    /// Tests only: nothing is queued and no worker pass is still sending.
+    #[cfg(test)]
+    pub(super) fn worker_idle_test(&self) -> bool {
+        self.exchanges_idle() && !self.driving_exchanges.load(Ordering::Acquire)
+    }
+
+    /// Whether automatic summaries are held (a test hook; always false in a real build).
+    fn announces_held(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.hold_announces.load(Ordering::Relaxed)
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    /// Tests with several peers: the summaries sent and processed among `nets` so far. The
+    /// counters are per node, so `nets` must be the whole exchange: a summary sent outside it,
+    /// or one dropped on the way, keeps the two totals apart.
+    #[cfg(test)]
+    pub(super) fn summary_counts(nets: &[&Network]) -> (u64, u64) {
+        let sent = nets
+            .iter()
+            .map(|net| net.have_sent.load(Ordering::Relaxed))
+            .sum();
+        let processed = nets
+            .iter()
+            .map(|net| net.have_processed.load(Ordering::Acquire))
+            .sum();
+        (sent, processed)
+    }
+
+    /// Tests with several peers: every summary sent among `nets` was processed, and no
+    /// exchange worker of `nets` is in the middle of sending one. Queued summaries are not
+    /// checked here: a held node may keep one that it will never send.
+    #[cfg(test)]
+    pub(super) fn summaries_settled(nets: &[&Network]) -> bool {
+        let (sent, processed) = Self::summary_counts(nets);
+        sent == processed
+            && nets.iter().all(|net| {
+                !net.driving_exchanges.load(Ordering::Acquire)
+                    && net.peers.lock().unwrap().is_empty()
+            })
     }
 
     /// Tests with just two peers: wait for both receivers to queue any
@@ -959,8 +1077,20 @@ impl Network {
     }
 
     pub(super) fn session_established(&self, peer: NodeId) {
-        // A new session: a copy lost on the old one deserves another answer, and the page walk
-        // starts again from the front.
+        self.session_reset(peer);
+        self.peers.lock().unwrap().insert(peer);
+        self.wake.notify_one();
+    }
+
+    /// Test only: whether the established lane (not the paced reset) ran for `peer`.
+    #[cfg(test)]
+    pub(super) fn peer_established(&self, peer: NodeId) -> bool {
+        self.peers.lock().unwrap().contains(&peer)
+    }
+
+    /// A new session: a copy lost on the old one deserves another answer, and the page walk
+    /// starts again from the front. Over the internet the starts that follow are paced (A5).
+    pub(super) fn session_reset(&self, peer: NodeId) {
         self.completed
             .lock()
             .unwrap()
@@ -975,8 +1105,6 @@ impl Network {
                 exchange.cursor = [0; 32];
             }
         }
-        self.peers.lock().unwrap().insert(peer);
-        self.wake.notify_one();
     }
 
     /// Ask the exchange job for one proof-only dial of this pair (see `Exchange::proof_dial`).
@@ -991,12 +1119,15 @@ impl Network {
     }
 
     pub(super) fn announce(&self, peer: NodeId, group: NodeId) {
-        self.exchanges
-            .lock()
-            .unwrap()
-            .entry((peer, group))
-            .or_default()
-            .announce = true;
+        let mut exchanges = self.exchanges.lock().unwrap();
+        // Checked under the same lock the hold takes, so a hold can never leave
+        // this flag set behind it.
+        #[cfg(test)]
+        if self.hold_announces.load(Ordering::Relaxed) {
+            return;
+        }
+        exchanges.entry((peer, group)).or_default().announce = true;
+        drop(exchanges);
         self.wake.notify_one();
     }
 
@@ -1066,11 +1197,17 @@ impl State {
             if self.group_contact(peer).is_err() {
                 continue;
             }
-            if self
-                .queue_group(peer, publication.payload.clone())
-                .await
-                .is_err()
-            {
+            let removal = removal_of(&publication.payload, peer);
+            let copy = if let Some(id) = removal {
+                let Payload::GroupEvents { events, .. } = &publication.payload else {
+                    continue;
+                };
+                self.queue_group_batch(group, peer, events, Some(id), false)
+                    .await
+            } else {
+                self.queue_group(peer, publication.payload.clone()).await
+            };
+            if copy.is_err() {
                 self.group_network.drop("publish_skipped");
             } else {
                 queued.push(peer);
@@ -1111,35 +1248,22 @@ impl State {
                 }
                 let mut sent = Vec::new();
                 // A stale removal must be cancellable without losing other owed events.
-                let chunks = rows
-                    .chunk_by(|a, b| !a.removal && !b.removal)
-                    .flat_map(|run| run.chunks(pathweft_core::MAX_GROUP_EVENTS));
-                for chunk in chunks {
+                for chunk in group_batches(rows, |row| row.removal) {
                     let first = &chunk[0];
-                    let payload = Payload::GroupEvents {
-                        group_id: group,
-                        events: chunk.iter().map(|row| row.wire.clone()).collect(),
-                    };
-                    let Ok(envelope) = self.queue_group_copy(peer, payload, first.removal).await
+                    let removal = first.removal.then(|| {
+                        let mut id = [0; 32];
+                        // An unreadable id cannot match a held removal, so it is cancelled.
+                        hex::decode_to_slice(&first.id, &mut id)
+                            .map(|()| id)
+                            .unwrap_or(id)
+                    });
+                    let events: Vec<String> = chunk.iter().map(|row| row.wire.clone()).collect();
+                    let Ok(_) = self
+                        .queue_group_batch(group, peer, &events, removal, false)
+                        .await
                     else {
                         break;
                     };
-                    #[cfg(test)]
-                    if first.removal
-                        && let Ok((arrived, release)) = REMOVAL_QUEUED.try_with(Clone::clone)
-                    {
-                        arrived.notify_one();
-                        release.notified().await;
-                    }
-                    // The log may have changed while the packet was being prepared.
-                    if first.removal {
-                        let mut id = [0; 32];
-                        if hex::decode_to_slice(&first.id, &mut id).is_err()
-                            || !self.groups.removal_holds(group, peer, id)
-                        {
-                            self.cancel_removal_notice(envelope);
-                        }
-                    }
                     sent.extend(chunk.iter().map(|row| row.id.clone()));
                 }
                 self.settle_owed(group, vec![peer], sent).await;
@@ -1202,7 +1326,7 @@ impl State {
 
     /// Queue one sealed group copy for `peer` and return its envelope ID.
     pub(super) async fn queue_group(&self, peer: NodeId, payload: Payload) -> Result<Uuid> {
-        self.queue_group_copy(peer, payload, false).await
+        self.queue_group_copy(peer, payload, false, false).await
     }
 
     async fn queue_group_copy(
@@ -1210,6 +1334,7 @@ impl State {
         peer: NodeId,
         payload: Payload,
         removal_notice: bool,
+        removal_answer: bool,
     ) -> Result<Uuid> {
         if self.contact(&peer).is_none() {
             ensure!(!removal_notice, "removal contact no longer pinned");
@@ -1254,12 +1379,51 @@ impl State {
                 outbox::now_ms()?,
                 GROUP_RESERVE_SLOTS,
                 removal_notice,
+                removal_answer,
             )?
         };
         drop(prepared.guard);
         self.emit("queued", summary);
         self.outbox_wake.notify_one();
         Ok(id)
+    }
+
+    /// Queue one batch for `peer`. A removal event goes alone and as a removal notice, and is
+    /// cancelled again if its removal no longer holds once the copy is in the outbox.
+    async fn queue_group_batch(
+        &self,
+        group: NodeId,
+        peer: NodeId,
+        events: &[String],
+        removal: Option<[u8; 32]>,
+        removal_answer: bool,
+    ) -> Result<Uuid> {
+        let payload = Payload::GroupEvents {
+            group_id: group,
+            events: events.to_vec(),
+        };
+        let envelope = self
+            .queue_group_copy(
+                peer,
+                payload,
+                removal.is_some(),
+                removal_answer && removal.is_some(),
+            )
+            .await?;
+        #[cfg(test)]
+        if removal.is_some()
+            && let Ok((arrived, release)) = REMOVAL_QUEUED.try_with(Clone::clone)
+        {
+            arrived.notify_one();
+            release.notified().await;
+        }
+        // The log may have changed while the packet was being prepared.
+        if let Some(id) = removal
+            && !self.groups.removal_holds(group, peer, id)
+        {
+            self.cancel_removal_notice(envelope);
+        }
+        Ok(envelope)
     }
 
     pub(super) fn group_hop(&self, packet: &mut Envelope) -> Result<Option<RouteHop>> {
@@ -1441,7 +1605,11 @@ impl State {
         let key = self.group_exchange_contact(group, peer)?;
         // No route: refuse before a message number is spent.
         self.seek_group_adapter(peer).await;
-        ensure!(self.group_route_exists(peer), "no direct contact route");
+        if !self.group_route_exists(peer) {
+            return self
+                .send_group_control_internet(peer, group, key, payload)
+                .await;
+        }
         let PreparedText { packet, unsent, .. } = self
             .prepare_text(peer, key, payload, &Destination::Direct)
             .await?;
@@ -1466,6 +1634,51 @@ impl State {
         Ok(())
     }
 
+    /// 5B (A2): a summary to a pinned contact with no direct route goes through the one-shot
+    /// internet queue when the contact is reachable over the internet (4.1 rules 1–5). The
+    /// readiness cursors never go over the internet before 5D (A5). Room is checked before
+    /// anything is sealed; a packet that still cannot be queued gives its number back.
+    async fn send_group_control_internet(
+        &self,
+        peer: NodeId,
+        group: NodeId,
+        key: PublicKey,
+        payload: Payload,
+    ) -> Result<()> {
+        let cursor = match &payload {
+            Payload::GroupHave { after, .. } => *after,
+            _ => bail!("no direct contact route"),
+        };
+        ensure!(!readiness_cursor(&cursor), "no direct contact route");
+        ensure!(
+            self.internet_summary_allowed(peer, group) && self.internet_send_room(peer),
+            "no direct contact route"
+        );
+        // A5 cap: over it, the summary is not queued; it counts as sent, so it is not retried.
+        let item = Uuid::new_v4();
+        if !self.internet_cap_room(peer, group, item) {
+            self.group_network
+                .internet_capped
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        let PreparedText { packet, unsent, .. } = self
+            .prepare_text(peer, key, payload, &Destination::Direct)
+            .await?;
+        if !self.queue_internet_send(packet, group) {
+            self.rollback_unsent(peer, unsent).await;
+            bail!("no direct contact route");
+        }
+        self.count_internet_item(peer, group, item);
+        self.note_internet_summary(peer, group);
+        self.group_network.sent.fetch_add(1, Ordering::Relaxed);
+        self.group_network.have_sent.fetch_add(1, Ordering::Relaxed);
+        self.group_network
+            .internet_have_sent
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
     pub(super) async fn group_receipt(
         &self,
         key: PublicKey,
@@ -1477,8 +1690,19 @@ impl State {
         if self.group_reply_contact(group, peer).is_err() {
             return Ok(());
         }
-        // No route: nothing to send, and no message number to spend on a receipt.
-        if !self.group_route_exists(peer) {
+        // 5B (A4): a batch taken over the internet is receipted through the endpoint, only to
+        // its sender. Otherwise: no route, nothing to send, and no message number to spend.
+        let internet = super::internet::internet_origin();
+        if internet {
+            // Every internet caller must have taken the membership answer first
+            // (under the session lock for a secure duplicate or request, or by
+            // its own gate): only a definite refusal stops these receipts, so a
+            // since-staled cache cannot swallow one already decided. An ungated
+            // caller with a stale cache would pass here; there is none.
+            if self.internet_membership_answer(peer) == RouteAnswer::Refused {
+                return Ok(());
+            }
+        } else if !self.group_route_exists(peer) {
             return Ok(());
         }
         let mut unsent = None;
@@ -1501,14 +1725,22 @@ impl State {
         };
         let mut packet = self.identity.seal(key, payload)?;
         let written = AtomicBool::new(false);
-        let result = async {
-            let hop = self
-                .group_hop(&mut packet)?
-                .context("no direct contact route")?;
-            self.transmit_group(&packet, hop, Some(&written), group)
-                .await
-        }
-        .await;
+        let result = if internet {
+            self.endpoint_reply(packet, Some(id)).await.map(|_| {
+                self.group_network
+                    .internet_receipts_sent
+                    .fetch_add(1, Ordering::Relaxed);
+            })
+        } else {
+            async {
+                let hop = self
+                    .group_hop(&mut packet)?
+                    .context("no direct contact route")?;
+                self.transmit_group(&packet, hop, Some(&written), group)
+                    .await
+            }
+            .await
+        };
         if result.is_err() && !written.load(Ordering::SeqCst) {
             // A receipt is not counted in `secure_sent`.
             self.rollback_unsent_counted(peer, unsent, false).await;
@@ -1535,10 +1767,19 @@ impl State {
         peer: NodeId,
         packet: &Envelope,
         id: Uuid,
-        payload: Payload,
+        mut payload: Payload,
         direct: bool,
     ) -> Result<Taken> {
         self.group_network.received.fetch_add(1, Ordering::Relaxed);
+        // Readiness cursors belong to a live session: over the internet a summary is only a
+        // summary (5B-1 review A L1), so a request or acknowledgement starts no readiness work.
+        // Here, so plain, Secure and redelivered summaries are all covered (5B-2 review 1).
+        if super::internet::internet_origin()
+            && let Payload::GroupHave { after, .. } = &mut payload
+            && readiness_cursor(after)
+        {
+            *after = [0; 32];
+        }
         if self.group_contact(peer).is_err() {
             self.group_network.drop(if self.is_blocked(&peer) {
                 "blocked"
@@ -1793,18 +2034,27 @@ impl State {
                 events.retain(|event| !exchange.queued.contains_key(event));
             }
         }
-        for chunk in events.chunks(pathweft_core::MAX_GROUP_EVENTS) {
-            let payload = Payload::GroupEvents {
-                group_id: group,
-                events: chunk.to_vec(),
+        let mut rows = Vec::with_capacity(events.len());
+        for event in events {
+            let removal = if answer.removal.contains(&event) {
+                Some(pathweft_core::group::Event::decode(&URL_SAFE_NO_PAD.decode(&event)?)?.id())
+            } else {
+                None
             };
-            let queued = self.queue_group(peer, payload).await;
+            rows.push((event, removal));
+        }
+        for chunk in group_batches(rows, |row| row.1.is_some()) {
+            let first = &chunk[0];
+            let events: Vec<String> = chunk.iter().map(|row| row.0.clone()).collect();
+            let queued = self
+                .queue_group_batch(group, peer, &events, first.1, true)
+                .await;
             let mut exchanges = self.group_network.exchanges.lock().unwrap();
             let exchange = exchanges.entry((peer, group)).or_default();
             if let Ok(copy) = queued {
                 exchange
                     .queued
-                    .extend(chunk.iter().map(|event| (event.clone(), copy)));
+                    .extend(chunk.iter().map(|row| (row.0.clone(), copy)));
             } else {
                 // A full outbox can clear later. Retry with the summary, unless a newer one
                 // arrived meanwhile; what is already queued is not queued again.
@@ -1886,7 +2136,10 @@ impl State {
                     } else if self.group_contact(peer).is_err() {
                         return false;
                     }
-                    let summary = if exchange.next_answer.is_none_or(|at| at <= now) {
+                    let held = self.group_network.announces_held();
+                    let summary = if held {
+                        None
+                    } else if exchange.next_answer.is_none_or(|at| at <= now) {
                         let summary = exchange.summary.take();
                         if summary.is_some() {
                             exchange.next_answer = Some(now + interval);
@@ -1897,14 +2150,16 @@ impl State {
                     };
                     let announce = exchange.announce
                         && exchange.next_announce.is_none_or(|at| at <= now)
-                        && summary.is_none();
+                        && summary.is_none()
+                        && !held;
                     if announce {
                         exchange.announce = false;
                         exchange.next_announce = Some(now + interval);
                     }
-                    let membership_ack = std::mem::take(&mut exchange.membership_ack);
-                    let membership_announce =
-                        std::mem::take(&mut exchange.membership_announce) && !membership_ack;
+                    let membership_ack = std::mem::take(&mut exchange.membership_ack) && !held;
+                    let membership_announce = std::mem::take(&mut exchange.membership_announce)
+                        && !membership_ack
+                        && !held;
                     let proof_dial = std::mem::take(&mut exchange.proof_dial);
                     let keep_until = [exchange.next_answer, exchange.next_announce]
                         .into_iter()

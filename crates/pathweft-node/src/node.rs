@@ -1,8 +1,10 @@
-mod internet;
+pub(crate) mod internet;
+pub(crate) mod internet_pacing;
 use crate::apps::{AppOperation, AppPass, AppRequest, Grant, Registry};
 use crate::blocks::BlockList;
 use crate::feednet::{self, FeedRuntime, FeedsConfig};
 use crate::inbox::{Acceptance, Inbox, ReceiptSlot, Scope, ShareFull};
+use crate::internet::service::RouteAnswer;
 use crate::mailbox::advertisements::{Advertisements, Status as AdvertisementStatus};
 use crate::mailbox::{
     self, Deposit, DropTarget, MailboxConfig, MailboxRelay, MailboxRoute, PickupConfig,
@@ -416,6 +418,10 @@ enum SecureOutcome {
     Done {
         answer: Option<Uuid>,
         group: Option<NodeId>,
+        /// The membership answer taken under the session lock already decided this
+        /// answer is a stored group receipt (a duplicate or a receipt request): the
+        /// caller sends it as one without asking again.
+        group_receipt: bool,
         via: Option<u32>,
         ack_due: Option<u32>,
     },
@@ -466,8 +472,13 @@ enum Body {
     },
     /// A delivery confirmation, already applied (before the session commit).
     Receipt,
-    /// A question about the message with this id.
-    Request(Uuid),
+    /// A question about the message with this id. `group` is the decision taken under
+    /// the session lock: the id names a stored group receipt and (over the internet)
+    /// the membership answer allowed it.
+    Request {
+        message_id: Uuid,
+        group: bool,
+    },
     /// A payload-free `SessionAck` (never stored, never receipted; may have promoted a pending).
     SessionAck,
     Group {
@@ -523,6 +534,8 @@ enum SecureStep {
     /// `via` is the session record whose `seen_labels` owns the label, if still present.
     Duplicate {
         answer: Option<Uuid>,
+        /// Decided once, under the lock: `answer` is a stored group receipt.
+        group: bool,
         via: Option<u32>,
     },
     Deferred {
@@ -1067,6 +1080,35 @@ pub(crate) struct State {
     contacts: Arc<RwLock<HashMap<NodeId, PublicKey>>>,
     /// Persistent personal block list (`<control_socket>.blocks.json`).
     blocks: Mutex<BlockList>,
+    pub(crate) pending_group_replies:
+        Mutex<std::collections::VecDeque<([u8; 32], internet::Reply)>>,
+    pub(crate) group_publication: tokio::sync::Notify,
+    /// 5B (A2): one-shot internet sends (group summaries), memory only.
+    internet_sends: Mutex<std::collections::VecDeque<internet::InternetSend>>,
+    /// Test only: hold all internet membership traffic (copy-only tests keep exact counts).
+    #[cfg(test)]
+    pub(crate) hold_internet_membership: AtomicBool,
+    /// Test only: the contact's session lock is held by `secure_step`.
+    #[cfg(test)]
+    pub(crate) membership_locked: AtomicBool,
+    /// Test only: answer Unknown before the session lock, Allowed after it.
+    #[cfg(test)]
+    pub(crate) stale_membership_before_lock: AtomicBool,
+    /// Test only: answer Refused once the session lock is held.
+    #[cfg(test)]
+    pub(crate) revoked_after_lock: AtomicBool,
+    /// Test only: answer Unknown once the plaintext filter has run for a log
+    /// receipt (`receipt_filter_ran`), however the lock is held.
+    #[cfg(test)]
+    pub(crate) stale_membership_after_filter: AtomicBool,
+    #[cfg(test)]
+    pub(crate) receipt_filter_ran: AtomicBool,
+    /// 5B-2 (A5): saved summary pacing and the per-pair cap, plus the reachable set.
+    internet_pacing: Mutex<internet_pacing::PacingState>,
+    /// A7: hold internet summary starts (the live relay check counts only copies and receipts).
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) hold_internet_starts: AtomicBool,
+    group_endpoint: Mutex<std::sync::Weak<crate::internet::endpoint::Endpoint>>,
     internet_store: Mutex<Option<crate::internet::transport_store::TransportStore>>,
     // Take before writing contacts. Explicit adds transfer ownership to the owner.
     internet_only: Mutex<HashSet<NodeId>>,
@@ -1388,6 +1430,25 @@ impl State {
             router: Mutex::new(router),
             contacts: Arc::new(RwLock::new(contacts)),
             blocks: Mutex::new(blocks),
+            pending_group_replies: Default::default(),
+            group_publication: Default::default(),
+            internet_sends: Mutex::default(),
+            #[cfg(test)]
+            hold_internet_membership: AtomicBool::new(false),
+            #[cfg(test)]
+            membership_locked: AtomicBool::new(false),
+            #[cfg(test)]
+            stale_membership_before_lock: AtomicBool::new(false),
+            #[cfg(test)]
+            revoked_after_lock: AtomicBool::new(false),
+            #[cfg(test)]
+            stale_membership_after_filter: AtomicBool::new(false),
+            #[cfg(test)]
+            receipt_filter_ran: AtomicBool::new(false),
+            internet_pacing: Mutex::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            hold_internet_starts: AtomicBool::new(false),
+            group_endpoint: Mutex::default(),
             internet_store: Mutex::default(),
             internet_only: Mutex::default(),
             drops: Mutex::new(drops),
@@ -4554,6 +4615,12 @@ impl State {
                 #[cfg(test)]
                 self.crash_at(CrashPoint::BeforeReceipt)?;
                 self.group_message_receipt(key, group, id, via).await?;
+                // A receipt on this record already proves the next ratchet
+                // key and clears ack_due in encrypt_on_locked. If it could
+                // not be minted, let the owed ack use the single reply slot.
+                if internet::has_group_reply() {
+                    return Ok(());
+                }
             }
             if let Some(record_id) = ack_due {
                 self.send_session_ack(key, packet.source, record_id).await?;
@@ -4579,6 +4646,7 @@ impl State {
         if let SecureOutcome::Done {
             answer,
             group,
+            group_receipt,
             via,
             ack_due,
         } = outcome
@@ -4593,12 +4661,21 @@ impl State {
                     .receipt(packet.source, id)
                     .is_some();
                 if internet_origin() {
-                    if self.internet_known(packet.source, id)? {
+                    // A carried `group_receipt` was decided under the lock; do not ask
+                    // again here, where a since-staled cache would swallow it.
+                    if group.is_some()
+                        || group_receipt
+                        || (self.internet_membership(packet.source)
+                            && self.group_network.knows_receipt(packet.source, id))
+                    {
+                        self.group_receipt(key, id, via, group).await?;
+                    } else if self.internet_known(packet.source, id)? {
                         self.answer_receipt(key, packet.source, id, via).await?;
                     }
                 } else if contact_mailbox {
                     self.answer_contact_mailbox(key, id, via).await?;
                 } else if group.is_some()
+                    || group_receipt
                     || (packet.remaining_hops == 0
                         && self.group_network.knows_receipt(packet.source, id))
                 {
@@ -4650,7 +4727,8 @@ impl State {
         link: Option<&LinkContext>,
     ) -> Result<SecureOutcome> {
         let contact = packet.source;
-        let group_direct = !internet_origin() && endpoint == Some(true);
+        // No membership read here: over the internet the answer is taken once, under
+        // the session lock in `secure_step`, and carried out in the step.
         let Some(sessions) = &self.sessions else {
             // Peers only send Secure after they received a Hello from us, which a node with the
             // switch off never sends: a defensive path. Nothing stored, no receipt.
@@ -4701,6 +4779,7 @@ impl State {
             SecureStep::IgnoredMailboxCopy => Ok(SecureOutcome::Done {
                 answer: None,
                 group: None,
+                group_receipt: false,
                 via: None,
                 ack_due: None,
             }),
@@ -4749,12 +4828,13 @@ impl State {
                 };
                 Ok(SecureOutcome::Undecryptable { ack })
             }
-            SecureStep::Duplicate { answer, via } => {
+            SecureStep::Duplicate { answer, group, via } => {
                 self.router.lock().unwrap().confirm_delivery(packet.id);
                 self.counters.duplicates.fetch_add(1, Ordering::Relaxed);
                 Ok(SecureOutcome::Done {
                     answer,
                     group: None,
+                    group_receipt: group,
                     via,
                     ack_due: None,
                 })
@@ -4806,7 +4886,15 @@ impl State {
                     self.hello_wake.notify_one();
                 }
                 if started.is_some() || promoted.is_some() || ack_due_session.is_some() {
-                    self.group_network.session_established(contact);
+                    if internet_origin()
+                        && self.internet_membership_answer(contact) != RouteAnswer::Refused
+                    {
+                        // A5 start 3: over the internet, each shared group starts paced.
+                        self.group_network.session_reset(contact);
+                        self.internet_session_started(contact);
+                    } else {
+                        self.group_network.session_established(contact);
+                    }
                 }
                 let via = Some(via);
                 match body {
@@ -4822,12 +4910,14 @@ impl State {
                     Body::Group { group, answer } => Ok(SecureOutcome::Done {
                         answer,
                         group: Some(group),
+                        group_receipt: false,
                         via,
                         ack_due: ack_due_session,
                     }),
                     Body::ContactMailbox(answer) => Ok(SecureOutcome::Done {
                         answer,
                         group: None,
+                        group_receipt: false,
                         via,
                         ack_due: ack_due_session,
                     }),
@@ -4839,6 +4929,7 @@ impl State {
                         Ok(SecureOutcome::Done {
                             answer: None,
                             group: None,
+                            group_receipt: false,
                             via,
                             ack_due: ack_due_session,
                         })
@@ -4851,13 +4942,13 @@ impl State {
                         Ok(SecureOutcome::Done {
                             answer: None,
                             group: None,
+                            group_receipt: false,
                             via,
                             ack_due: ack_due_session,
                         })
                     }
-                    Body::Request(message_id) => {
-                        let known_group =
-                            group_direct && self.group_network.knows_receipt(contact, message_id);
+                    Body::Request { message_id, group } => {
+                        let known_group = group;
                         let known = known_group
                             || self
                                 .drops
@@ -4877,6 +4968,7 @@ impl State {
                         Ok(SecureOutcome::Done {
                             answer: known.then_some(message_id),
                             group: None,
+                            group_receipt: known_group,
                             via,
                             ack_due: ack_due_session,
                         })
@@ -4888,6 +4980,7 @@ impl State {
                                 return Ok(SecureOutcome::Done {
                                     answer: None,
                                     group: None,
+                                    group_receipt: false,
                                     via,
                                     ack_due: ack_due_session,
                                 });
@@ -4900,6 +4993,7 @@ impl State {
                                 return Ok(SecureOutcome::Done {
                                     answer: Some(id),
                                     group: None,
+                                    group_receipt: false,
                                     via,
                                     ack_due: ack_due_session,
                                 });
@@ -4929,6 +5023,7 @@ impl State {
                         Ok(SecureOutcome::Done {
                             answer: Some(id),
                             group: None,
+                            group_receipt: false,
                             via,
                             ack_due: ack_due_session,
                         })
@@ -4960,12 +5055,28 @@ impl State {
         link: Option<&LinkContext>,
         redelivery: bool,
     ) -> Result<SecureStep> {
-        let group_direct = !internet_origin() && endpoint == Some(true);
+        // 5B (A4): over the internet, a reachable pinned contact with bit 1 counts as direct for
+        // membership traffic (batches, summaries and their receipts); copies keep their own gate.
+        // The internet answer is taken ONCE, inside the filter below and under the session lock,
+        // so this value and the filter can never disagree. A stale answer there is RoutesStale
+        // for group payloads only, with nothing committed.
+        let group_direct = AtomicBool::new(endpoint == Some(true));
         let label = Label {
             ratchet_pub: header.ratchet_pub,
             n: header.n,
         };
         let guard = sessions.lock(packet.source).await?;
+        #[cfg(test)]
+        let _membership_lock = {
+            self.membership_locked.store(true, Ordering::Relaxed);
+            struct Held<'a>(&'a AtomicBool);
+            impl Drop for Held<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Relaxed);
+                }
+            }
+            Held(&self.membership_locked)
+        };
         // A blocked contact is still decrypted on a copy, but only the typed group-message
         // family may go on to commit the ratchet (D-42). Everything else, including a duplicate,
         // a restart, a failure to decrypt (which would send a reset) and a session ack, stops
@@ -4986,6 +5097,14 @@ impl State {
             .groups
             .allows_unscoped_group_receipt(packet.source, &self.contacts.read().unwrap());
         let group_refusal = AtomicBool::new(false);
+        let routes_stale = AtomicBool::new(false);
+        // Set by the filter when a receipt request names a stored group receipt and
+        // the membership answer allowed it.
+        let request_group = AtomicBool::new(false);
+        // Set by the filter when a receipt names a membership log row and the
+        // answer allowed it: the receipt arm confirms on this alone, with no
+        // second membership read or outbox scan.
+        let receipt_log = AtomicBool::new(false);
         // A blocked contact's group-family payload crosses the block only while a group joins the
         // two of us (D-42, D-45a): the same rule as for a capability probe. Without one it is
         // dropped with nothing saved, a first flight and a restart included. Asked once, before
@@ -4996,6 +5115,62 @@ impl State {
             blocked && self.groups.shares_group(self.identity.id(), packet.source);
         let ignore = |bytes: &[u8]| match Inner::from_authenticated_bytes(bytes) {
             inner if internet_origin() => {
+                // One answer per group-family payload: take it, count a real refusal, or
+                // remember that the cache was unknown so the caller can delay it.
+                let filter = |answer: RouteAnswer| -> bool {
+                    match answer {
+                        RouteAnswer::Allowed => false,
+                        RouteAnswer::Refused => {
+                            self.group_network.drop("internet_unauthorized");
+                            true
+                        }
+                        RouteAnswer::Unknown => {
+                            routes_stale.store(true, Ordering::Relaxed);
+                            true
+                        }
+                    }
+                };
+                if !blocked && let Ok(ref value) = inner {
+                    match value {
+                        Inner::GroupMsg(c) => {
+                            return filter(self.internet_group_answer(c.group_id, packet.source));
+                        }
+                        Inner::GroupMsgReceipt(r) | Inner::GroupMsgReceiptRequest(r) => {
+                            return filter(self.internet_group_answer(r.group_id, packet.source));
+                        }
+                        Inner::GroupEvents { .. } | Inner::GroupHave { .. } => {
+                            let answer = self.internet_membership_answer(packet.source);
+                            group_direct.store(answer == RouteAnswer::Allowed, Ordering::Relaxed);
+                            return filter(answer);
+                        }
+                        Inner::Receipt { message_id } => {
+                            // A receipt for a membership log row does group work:
+                            // the three-way answer, here under the lock. Personal
+                            // receipts keep their present behaviour below.
+                            if self.internet_receipt_log_target(packet.source, *message_id) {
+                                let answer = self.internet_membership_answer(packet.source);
+                                #[cfg(test)]
+                                self.receipt_filter_ran.store(true, Ordering::Relaxed);
+                                receipt_log
+                                    .store(answer == RouteAnswer::Allowed, Ordering::Relaxed);
+                                return filter(answer);
+                            }
+                            return false;
+                        }
+                        Inner::ReceiptRequest { message_id } => {
+                            // Only a request naming a stored group receipt does group
+                            // work and may go stale; any other request never waits.
+                            if self.group_network.knows_receipt(packet.source, *message_id) {
+                                let answer = self.internet_membership_answer(packet.source);
+                                request_group
+                                    .store(answer == RouteAnswer::Allowed, Ordering::Relaxed);
+                                return filter(answer);
+                            }
+                            return false;
+                        }
+                        _ => {}
+                    }
+                }
                 blocked
                     || !matches!(
                         inner,
@@ -5046,6 +5221,9 @@ impl State {
             Received::Filtered if group_refusal.load(Ordering::Relaxed) => {
                 return Ok(self.secure_group_refusal(packet.source));
             }
+            Received::Filtered if routes_stale.load(Ordering::Relaxed) => {
+                return Err(internet::RoutesStale.into());
+            }
             Received::Filtered if blocked => return Ok(SecureStep::Blocked),
             Received::Filtered => return Ok(SecureStep::IgnoredMailboxCopy),
             Received::Duplicate { .. }
@@ -5069,15 +5247,47 @@ impl State {
                     .lock()
                     .unwrap()
                     .message_for_label(packet.source, &label)?;
-                let answer = answer.or(mailbox_duplicate).or_else(|| {
-                    group_direct
-                        .then(|| {
-                            self.group_network
-                                .receipt_for_envelope(packet.source, packet.id)
-                        })
-                        .flatten()
-                });
-                return Ok(SecureStep::Duplicate { answer, via });
+                let answer = answer.or(mailbox_duplicate);
+                // A duplicate is never decrypted, so the filter above did not run and
+                // `group_direct` was never set from the membership answer. Over the
+                // internet, look the stored group receipt up first and take the answer
+                // only when there is one (still under the session lock): a duplicate
+                // without one is never delayed as stale.
+                // `group` carries the decision out: the caller must not ask again
+                // after the lock, where a since-staled cache would swallow it.
+                let (answer, group) = match (answer, internet_origin()) {
+                    (Some(id), _) => (Some(id), false),
+                    (None, false) => {
+                        let receipt = group_direct
+                            .load(Ordering::Relaxed)
+                            .then(|| {
+                                self.group_network
+                                    .receipt_for_envelope(packet.source, packet.id)
+                            })
+                            .flatten();
+                        let group = receipt.is_some();
+                        (receipt, group)
+                    }
+                    (None, true) => {
+                        match self
+                            .group_network
+                            .receipt_for_envelope(packet.source, packet.id)
+                        {
+                            None => (None, false),
+                            Some(receipt) => match self.internet_membership_answer(packet.source) {
+                                RouteAnswer::Allowed => (Some(receipt), true),
+                                RouteAnswer::Refused => {
+                                    self.group_network.drop("internet_unauthorized");
+                                    (None, false)
+                                }
+                                RouteAnswer::Unknown => {
+                                    return Err(internet::RoutesStale.into());
+                                }
+                            },
+                        }
+                    }
+                };
+                return Ok(SecureStep::Duplicate { answer, group, via });
             }
             Received::Deferred { reason } => {
                 return Ok(SecureStep::Deferred {
@@ -5194,14 +5404,28 @@ impl State {
                 // and its key is gone), so the confirmation must be durable first. A crash in
                 // between leaves the session uncommitted and the redelivered receipt decrypts and
                 // confirms again, harmlessly. Never stored in the inbox.
-                if !internet_origin() || self.internet_receipt_target(packet.source, message_id) {
+                // A log row confirmed here was allowed by the filter's answer,
+                // carried out in `receipt_log`; the personal-row half below is
+                // unchanged (and short-circuited away for a log row).
+                if !internet_origin()
+                    || receipt_log.load(Ordering::Relaxed)
+                    || self.internet_receipt_target(packet.source, message_id)
+                {
                     self.accept_receipt(message_id, packet.source, packet.id)?;
                 }
                 #[cfg(test)]
                 self.crash_at(CrashPoint::AfterReceiptConfirm)?;
                 Body::Receipt
             }
-            Inner::ReceiptRequest { message_id } => Body::Request(message_id),
+            Inner::ReceiptRequest { message_id } => Body::Request {
+                message_id,
+                group: if internet_origin() {
+                    request_group.load(Ordering::Relaxed)
+                } else {
+                    endpoint == Some(true)
+                        && self.group_network.knows_receipt(packet.source, message_id)
+                },
+            },
             Inner::SessionAck {} => Body::SessionAck,
             event @ Inner::GroupEvents { .. } => {
                 let (id, payload) = event
@@ -5211,7 +5435,7 @@ impl State {
                 if self.group_exchange_contact(group, packet.source).is_err() {
                     return Ok(self.secure_group_refusal(packet.source));
                 }
-                if group_direct && !self.groups.knows_group(group) {
+                if group_direct.load(Ordering::Relaxed) && !self.groups.knows_group(group) {
                     // E-64: a batch for a group this node does not hold yet (an invitee whose
                     // join is still being saved) is dropped as on the plain path, but its message
                     // key is not used up. The sender resends this same sealed copy until it is
@@ -5222,7 +5446,13 @@ impl State {
                     return Ok(SecureStep::GroupNotHeld);
                 }
                 let taken = self
-                    .receive_group(packet.source, packet, id, payload, group_direct)
+                    .receive_group(
+                        packet.source,
+                        packet,
+                        id,
+                        payload,
+                        group_direct.load(Ordering::Relaxed),
+                    )
                     .await?;
                 if self.group_exchange_contact(group, packet.source).is_err() {
                     return Ok(self.secure_group_refusal(packet.source));
@@ -5260,8 +5490,14 @@ impl State {
                 {
                     return Ok(self.secure_group_refusal(packet.source));
                 }
-                self.receive_group(packet.source, packet, packet.id, payload, group_direct)
-                    .await?;
+                self.receive_group(
+                    packet.source,
+                    packet,
+                    packet.id,
+                    payload,
+                    group_direct.load(Ordering::Relaxed),
+                )
+                .await?;
                 if self
                     .group_exchange_contact(group_id, packet.source)
                     .is_err()
@@ -11112,6 +11348,9 @@ mod tests {
     mod contact_mailbox_reasons;
     mod contact_mailbox_review;
     mod internet_chat;
+    mod internet_group_invitations;
+    mod internet_group_membership;
+    mod internet_group_pacing;
     mod mailbox_ordering_start;
     use super::*;
     use tokio::net::UnixStream;

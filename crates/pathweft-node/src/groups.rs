@@ -1344,6 +1344,20 @@ impl Groups {
         self.held.lock().unwrap().iter().copied().collect()
     }
 
+    /// A fingerprint of `group`'s accepted events that survives a restart (unlike `revision`):
+    /// the first eight bytes of SHA-256 over the sorted accepted event IDs. 5B-2 pacing uses it
+    /// to tell whether the log changed since the last internet summary.
+    pub(crate) fn group_fingerprint(&self, group: NodeId) -> Option<u64> {
+        self.known.lock().unwrap().get(&group).map(|known| {
+            let mut digest = Sha256::new();
+            for id in &known.resolved {
+                digest.update(id);
+            }
+            let bytes = digest.finalize();
+            u64::from_be_bytes(bytes[..8].try_into().unwrap())
+        })
+    }
+
     /// Current in-memory membership revision of `group`, if its log is remembered.
     pub(crate) fn group_revision(&self, group: NodeId) -> Option<u64> {
         self.known
@@ -2517,7 +2531,7 @@ impl Groups {
                         {
                             return Ok(json!({"drop":"non_member"}));
                         }
-                        Some(log.removal_ancestry(&removals))
+                        Some((log.removal_ancestry(&removals), removals))
                     };
                     let mut rate = log.rates.get(sender).cloned().unwrap_or_default();
                     rate.refresh(now);
@@ -2538,7 +2552,12 @@ impl Groups {
                         return Ok(json!({"drop":"bad_summary"}));
                     }
                     if *answer {
-                        return Ok(log.answer(group, summary, removal.as_ref()));
+                        let only = removal.as_ref().map(|(only, _)| only);
+                        let removes = removal
+                            .as_ref()
+                            .map(|(_, removes)| removes.as_slice())
+                            .unwrap_or_default();
+                        return Ok(log.answer(group, summary, only, removes));
                     }
                     // A removed peer is never "equal": an equal log would be acknowledged with
                     // this node's own summary, whose tips can name events after the removal.
@@ -3205,7 +3224,15 @@ impl Group {
     /// The events `peer` misses, after its summary, in this node's order, one page at a time.
     /// `only` limits the answer to a removed peer's removal ancestry (E-70): then this node's own
     /// summary is never offered back, because its tips can name events after the removal.
-    fn answer(&self, group: NodeId, peer: &Payload, only: Option<&BTreeSet<EventId>>) -> Value {
+    /// `removes` names the events among them that remove the peer, so each can be queued alone as
+    /// a notice that is cancelled if the removal stops holding.
+    fn answer(
+        &self,
+        group: NodeId,
+        peer: &Payload,
+        only: Option<&BTreeSet<EventId>>,
+        removes: &[EventId],
+    ) -> Value {
         let Payload::GroupHave { tips, after, .. } = peer else {
             return json!({"drop":"bad_summary"});
         };
@@ -3238,24 +3265,63 @@ impl Group {
                 .position(|event| event.id() == *after)
                 .map_or(0, |index| index + 1)
         };
-        let page = |range: &[&Event]| -> Vec<String> {
-            range
+        let page = |range: &[&Event]| -> (Vec<String>, Vec<String>) {
+            let mut chosen: Vec<&Event> = Vec::new();
+            for event in range.iter().filter(|event| {
+                !known.contains(&event.id()) && only.is_none_or(|only| only.contains(&event.id()))
+            }) {
+                chosen.push(event);
+                // Count the copies the node will make, not just events: a removal is one copy
+                // alone, other events share a batch of MAX_BATCH. The outbox keeps at most
+                // GROUP_LIVE_PER_PEER for one peer, so a page that would need more must stop
+                // here; the next summary, carrying this page's last event as its cursor, goes on.
+                if group_batches(chosen.clone(), |event| removes.contains(&event.id())).len()
+                    > crate::outbox::GROUP_LIVE_PER_PEER
+                {
+                    chosen.pop();
+                    break;
+                }
+            }
+            let events = chosen
                 .iter()
-                .filter(|event| {
-                    !known.contains(&event.id())
-                        && only.is_none_or(|only| only.contains(&event.id()))
-                })
-                .take(MAX_BATCH * crate::outbox::GROUP_LIVE_PER_PEER)
                 .map(|event| URL_SAFE_NO_PAD.encode(event.wire()))
-                .collect()
+                .collect();
+            let removal = chosen
+                .iter()
+                .filter(|event| removes.contains(&event.id()))
+                .map(|event| URL_SAFE_NO_PAD.encode(event.wire()))
+                .collect();
+            (events, removal)
         };
-        let mut events = page(&order[start..]);
+        let (mut events, mut removal) = page(&order[start..]);
         if events.is_empty() && start > 0 {
-            events = page(&order[..start]);
+            (events, removal) = page(&order[..start]);
         }
         let offer = unknown_tip && only.is_none();
-        json!({"events":events,"local":have,"have":offer.then_some(have.clone())})
+        json!({"events":events,"removal":removal,"local":have,"have":offer.then_some(have.clone())})
     }
+}
+
+/// Split rows into outbox batches, in order: each removal alone (its notice can be cancelled
+/// without losing the rest), other events up to `MAX_BATCH` together. The answer page and the
+/// node's queueing share it, so the events a page holds and the copies it makes cannot disagree.
+pub(crate) fn group_batches<T>(
+    rows: impl IntoIterator<Item = T>,
+    removal: impl Fn(&T) -> bool,
+) -> Vec<Vec<T>> {
+    let mut batches: Vec<Vec<T>> = Vec::new();
+    for row in rows {
+        let joins = !removal(&row)
+            && batches.last().is_some_and(|last| {
+                last.len() < pathweft_core::MAX_GROUP_EVENTS && !removal(&last[0])
+            });
+        if joins {
+            batches.last_mut().unwrap().push(row);
+        } else {
+            batches.push(vec![row]);
+        }
+    }
+    batches
 }
 
 fn same_log(left: &Payload, right: &Payload) -> bool {

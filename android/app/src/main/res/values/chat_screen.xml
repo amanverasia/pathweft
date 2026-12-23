@@ -15,6 +15,7 @@
     <string name="chat_screen_header_last_reached">No path, last reached %1$s</string>
     <string name="chat_screen_header_off">Pathweft is off</string>
     <string name="chat_screen_header_members" tools:ignore="PluralsCandidate">%1$d of %2$d in reach</string>
+    <string name="chat_screen_header_members_internet" tools:ignore="PluralsCandidate">%1$d of %2$d in reach · %3$d by internet</string>
     <string name="chat_screen_header_alone">No other members yet</string>
     <string name="chat_screen_yesterday">yesterday</string>
 
@@ -25,6 +26,7 @@
     <string name="chat_screen_desc_away_reached">%1$s, no path right now, last reached %2$s</string>
     <string name="chat_screen_desc_off">%1$s. Pathweft is off</string>
     <string name="chat_screen_desc_group" tools:ignore="PluralsCandidate">%1$s, %2$d of %3$d members in reach</string>
+    <string name="chat_screen_desc_group_internet" tools:ignore="PluralsCandidate">%1$s, %2$d of %3$d members in reach, %4$d by internet</string>
     <string name="chat_screen_desc_group_alone">%1$s, no other members yet</string>
     <string name="chat_screen_path_direct">direct</string>
     <string name="chat_screen_path_one_device" tools:ignore="PluralsCandidate">%1$d hops, through another device</string>
@@ -76,6 +78,9 @@
     <string name="chat_screen_state_unknown">Status unavailable</string>
     <string name="chat_screen_member_on_its_way">%1$s: on its way</string>
     <string name="chat_screen_member_waiting">%1$s: waiting for a path</string>
+    <string name="chat_screen_member_waiting_recipient">%1$s: waiting for recipient</string>
+    <string name="chat_screen_member_internet_none">%1$s: no internet relay available</string>
+    <string name="chat_screen_member_internet_size">%1$s: too large for the internet relays</string>
     <string name="chat_screen_member_expired">%1$s: not delivered in time</string>
     <string name="chat_screen_member_cancelled">%1$s: cancelled</string>
     <string name="chat_screen_member_removed">%1$s: no longer a member</string>

@@ -126,8 +126,7 @@ class InternetModelTest {
         assertEquals(R.string.internet_failed, internetError("internet:unexpected detail"))
     }
 
-    @Test fun onlyNodeReceiptsDeliver() {
-        val model = InternetModel(JSONObject(fixture))
+    @Test fun onlyNodeReceiptsDeliver() {        val model = InternetModel(JSONObject(fixture))
         val id = "<message uuid>"
         for (state in listOf("queued", "in_flight", "unconfirmed"))
             assertEquals(ChatMsg.INTERNET_LEFT, model.detail(id, state, "other", true))
@@ -147,5 +146,25 @@ class InternetModelTest {
         assertNull(model.detail(id, "queued", "other", false))
         model.data.put("state", "waiting_network").getJSONObject("network").put("reason", "cellular")
         assertEquals(ChatMsg.INTERNET_COST, InternetModel(model.data).detail(id, "queued", "other", true))
+    }
+
+    /** 5E: the bridge's bounded group delivery map, read per message and member, only while internet chat is on. */
+    @Test fun groupDeliveryStatusIsReadPerMessageAndMember() {
+        val data = JSONObject(fixture).put("group_deliveries", JSONObject()
+            .put("m1", JSONObject().put("<member a>", "waiting_for_recipient").put("<member b>", "no_relay"))
+            .put("m2", JSONObject().put("<member a>", "size_failure")))
+        val model = InternetModel(data)
+        assertEquals("waiting_for_recipient", model.groupDelivery("m1", "<member a>"))
+        assertEquals("no_relay", model.groupDelivery("m1", "<member b>"))
+        assertEquals("size_failure", model.groupDelivery("m2", "<member a>"))
+        assertNull("another message", model.groupDelivery("m2", "<member b>"))
+        assertNull("another member", model.groupDelivery("m1", "<member c>"))
+        assertNull("no such message", model.groupDelivery("m3", "<member a>"))
+        // The field absent, and internet chat off: nothing changes on screen.
+        assertNull(InternetModel(JSONObject(fixture)).groupDelivery("m1", "<member a>"))
+        data.put("enabled", false)
+        assertNull(InternetModel(data).groupDelivery("m1", "<member a>"))
+        assertTrue("a binding is known also while internet chat is off", InternetModel(data).bound("<node id>"))
+        assertFalse(InternetModel(data).bound("<nobody>"))
     }
 }

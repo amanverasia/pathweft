@@ -1209,7 +1209,7 @@ fn chat_pages_count_only_visible_rows_and_keep_retractions_in_place() {
     let blocks = [node(3)];
     let ChatPage {
         rows: page, next, ..
-    } = store.chat_page(&w.me, &blocks, 0, 2, None).unwrap();
+    } = store.chat_page(&w.me, &blocks, 0, 2, None, None).unwrap();
     assert_eq!(next, Some(2));
     assert_eq!(page.len(), 2);
     assert_eq!(page[0].id, middle.id);
@@ -1217,7 +1217,7 @@ fn chat_pages_count_only_visible_rows_and_keep_retractions_in_place() {
     assert_eq!(page[1].text.as_deref(), Some("last"));
     let ChatPage {
         rows: page, next, ..
-    } = store.chat_page(&w.me, &blocks, 2, 2, None).unwrap();
+    } = store.chat_page(&w.me, &blocks, 2, 2, None, None).unwrap();
     assert_eq!(next, None);
     assert_eq!(page.len(), 1);
     assert_eq!(page[0].id, first.id);
@@ -1249,7 +1249,124 @@ fn reply(w: &World, signer: u8, seq: u64, seen: &[&GroupMessage], text: &str) ->
 }
 
 fn chat(store: &MessageStore, w: &World, blocked: &[NodeId], since: Option<MessageId>) -> ChatPage {
-    store.chat_page(&w.me, blocked, 0, 256, since).unwrap()
+    store
+        .chat_page(&w.me, blocked, 0, 256, since, None)
+        .unwrap()
+}
+
+#[test]
+fn return_gaps_follow_cited_periods_across_page_edges() {
+    let mut w = World::as_member(2);
+    let added = w.add(2);
+    let mut store = w.store();
+    let old = w.message(1, 1, &[], &[prefix(&added)], "before");
+    stored(w.take(&mut store, old.wire()));
+    let gaps = |w: &World, store: &MessageStore, start| {
+        let membership = Membership::new(w.group, &w.log);
+        store
+            .chat_page(&w.me, &[], start, 1, None, Some(&membership))
+            .unwrap()
+            .return_gaps
+    };
+    assert!(gaps(&w, &store, 0).is_empty());
+    w.event(1, EventBody::Remove(node(2)));
+    assert!(gaps(&w, &store, 0).is_empty());
+    let back = w.add(2);
+    assert_eq!(gaps(&w, &store, 0), [1]);
+    let new = w.message(1, 2, &[], &[prefix(&back)], "after");
+    stored(w.take(&mut store, new.wire()));
+    assert_eq!(gaps(&w, &store, 0), [0]);
+    assert!(gaps(&w, &store, 1).is_empty());
+    w.event(1, EventBody::Remove(node(2)));
+    w.add(2);
+    assert_eq!(gaps(&w, &store, 0), [0, 1]);
+    assert!(gaps(&w, &store, 1).is_empty());
+}
+
+fn gaps_at(w: &World, store: &MessageStore, start: usize, limit: usize) -> Vec<usize> {
+    let membership = Membership::new(w.group, &w.log);
+    store
+        .chat_page(&w.me, &[], start, limit, None, Some(&membership))
+        .unwrap()
+        .return_gaps
+}
+
+/// Two absences, a post after each return, read one row at a time and all at once (E-83 L6).
+/// The second absence arrives as a removal and a re-add together, as for a removal the person
+/// never confirmed. Each divider sits on exactly one page, above the first post after it.
+#[test]
+fn return_gaps_place_each_absence_above_the_post_that_follows_it_on_every_page() {
+    let mut w = World::as_member(2);
+    let added = w.add(2);
+    let mut store = w.store();
+    let old = w.message(1, 1, &[], &[prefix(&added)], "before");
+    stored(w.take(&mut store, old.wire()));
+    w.event(1, EventBody::Remove(node(2)));
+    let back = w.add(2);
+    let first = w.message(1, 2, &[], &[prefix(&back)], "after the first return");
+    stored(w.take(&mut store, first.wire()));
+    w.event(1, EventBody::Remove(node(2)));
+    let again = w.add(2);
+    let second = w.message(1, 3, &[], &[prefix(&again)], "after the second return");
+    stored(w.take(&mut store, second.wire()));
+    // Rows oldest to newest: before, first, second.
+    assert_eq!(gaps_at(&w, &store, 0, 3), [1, 2]);
+    // Newest page alone: only the second divider; the first sits on an older page.
+    assert_eq!(gaps_at(&w, &store, 0, 1), [0]);
+    assert_eq!(gaps_at(&w, &store, 1, 1), [0]);
+    assert!(gaps_at(&w, &store, 2, 1).is_empty());
+    // Two rows a page: the first divider is between the two rows of the older page.
+    assert_eq!(gaps_at(&w, &store, 0, 2), [0, 1]);
+    assert!(gaps_at(&w, &store, 2, 2).is_empty());
+}
+
+/// Leaving by choice is an absence like a removal; a later post citing the old log is not
+/// moved below the divider, and a post written before the leave never gets one.
+#[test]
+fn return_gaps_count_a_voluntary_leave() {
+    let mut w = World::as_member(2);
+    let added = w.add(2);
+    let mut store = w.store();
+    let old = w.message(1, 1, &[], &[prefix(&added)], "before");
+    stored(w.take(&mut store, old.wire()));
+    w.event(2, EventBody::Leave);
+    assert!(
+        gaps_at(&w, &store, 0, 10).is_empty(),
+        "still out: no divider yet"
+    );
+    let back = w.add(2);
+    assert_eq!(
+        gaps_at(&w, &store, 0, 10),
+        [1],
+        "back, nothing new yet: divider at the end"
+    );
+    let new = w.message(1, 2, &[], &[prefix(&back)], "after");
+    stored(w.take(&mut store, new.wire()));
+    assert_eq!(gaps_at(&w, &store, 0, 10), [1]);
+}
+
+/// Two concurrent re-adds end one absence: one divider, not two.
+#[test]
+fn return_gaps_show_one_divider_for_concurrent_re_adds() {
+    let mut w = World::as_member(2);
+    let added = w.add(2);
+    let mut store = w.store();
+    let old = w.message(1, 1, &[], &[prefix(&added)], "before");
+    stored(w.take(&mut store, old.wire()));
+    w.event(1, EventBody::Remove(node(2)));
+    let parents = w.parents();
+    let body = |label: &str| EventBody::Add {
+        identity: identity(2).public_key(),
+        replaces: None,
+        label: label.into(),
+    };
+    let one = w.event_at(1, &parents, body("m2a"));
+    let two = w.event_at(1, &parents, body("m2b"));
+    let mut tips = vec![prefix(&one), prefix(&two)];
+    tips.sort_unstable();
+    let new = w.message(1, 2, &[], &tips, "after");
+    stored(w.take(&mut store, new.wire()));
+    assert_eq!(gaps_at(&w, &store, 0, 10), [1]);
 }
 
 fn ids(page: &ChatPage) -> Vec<MessageId> {
@@ -1425,7 +1542,7 @@ fn every_page_is_a_slice_of_one_order() {
         let mut pages = Vec::new();
         let mut start = Some(0);
         while let Some(at) = start {
-            let page = store.chat_page(&w.me, &[], at, limit, None).unwrap();
+            let page = store.chat_page(&w.me, &[], at, limit, None, None).unwrap();
             pages.push(ids(&page));
             start = page.next;
         }
@@ -2681,7 +2798,7 @@ fn rejected_and_invalid_leaves_are_held_and_forwarded_but_never_block_a_send() {
             version_hint: 1,
             after,
         };
-        let answer = w.log.answer(w.group, &summary, None);
+        let answer = w.log.answer(w.group, &summary, None, &[]);
         for wire in answer["events"].as_array().unwrap() {
             let bytes = URL_SAFE_NO_PAD.decode(wire.as_str().unwrap()).unwrap();
             let event = Event::decode(&bytes).unwrap();

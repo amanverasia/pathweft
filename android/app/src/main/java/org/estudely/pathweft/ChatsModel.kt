@@ -16,10 +16,27 @@ import java.time.format.TextStyle
  * The node's answer to `{"command":"group_reach","group":…}`: the other members of a group, and whether each is in
  * reach now by the same rule as the Network screen. [total] counts the other members, not this phone.
  */
-internal data class GroupReach(val total: Int, val inReach: Int, val members: List<Member>) {
-    data class Member(val id: String, val contact: Boolean, val inReach: Boolean, val over: String?, val transport: String? = null)
+internal data class GroupReach(
+    val total: Int, val inReach: Int, val members: List<Member>,
+    /** The node said the group is too large for internet delivery (5E): nobody counts as reached by internet. */
+    val internetOverLimit: Boolean = false,
+) {
+    /**
+     * [Member.internet] is the node's word that a member can take copies over internet relays ("reachable") or that
+     * their side does not advertise internet groups yet ("needs_update"): their app may be old, or their update may
+     * not have reached us. Only a reachable member without a nearby path counts, and only while the group is within
+     * the internet size limit.
+     */
+    data class Member(
+        val id: String, val contact: Boolean, val inReach: Boolean, val over: String?, val transport: String? = null,
+        val internet: String? = null,
+    )
 
     fun member(id: String): Member? = members.firstOrNull { it.id == id }
+
+    /** How many members are reached by internet relays and not nearby now. */
+    val byInternet: Int
+        get() = if (internetOverLimit) 0 else members.count { it.internet == "reachable" && !it.inReach }
 
     companion object {
         /** The `result` of the reply. Null when it says nothing usable, so that no dot is drawn from a guess. */
@@ -30,12 +47,13 @@ internal data class GroupReach(val total: Int, val inReach: Int, val members: Li
                 val id = row?.optString("id").orEmpty()
                 if (row == null || id.isEmpty()) null
                 else Member(id, row.optBoolean("contact"), row.optBoolean("in_reach"),
-                    row.optNonEmptyString("over"), row.optNonEmptyString("transport"))
+                    row.optNonEmptyString("over"), row.optNonEmptyString("transport"),
+                    row.optNonEmptyString("internet"))
             }
             val total = if (result.has("total")) result.optInt("total") else members.size
             val inReach = if (result.has("in_reach")) result.optInt("in_reach") else members.count { it.inReach }
             if (total < 0 || inReach < 0) return null
-            return GroupReach(total, inReach.coerceAtMost(total), members)
+            return GroupReach(total, inReach.coerceAtMost(total), members, result.optBoolean("internet_over_limit"))
         }
 
         /**
@@ -150,12 +168,13 @@ internal enum class ChatsMsg {
     // The group pages (GroupPagesModel).
     GROUP_CALLED, INVITATION_FROM, INVITATION_TO, GROUP_NO_NAME, GROUP_MEMBER, GROUP_NOT_MEMBER, GROUP_ONLY_YOU, GROUP_NOBODY_IN_REACH,
     MEMBER_YOU, MEMBER_ADMIN, MEMBER_THIS_PHONE, MEMBER_BLOCKED, MEMBER_IN_REACH, MEMBER_NO_PATH, MEMBER_INTRODUCED,
-    MEMBER_NOT_CONTACT, MEMBER_INTRODUCED_BY_YOU, MEMBER_KEY,
-    LINK_BLUETOOTH, LINK_SAME_WIFI, LINK_WIFI_AWARE, LINK_WIFI_DIRECT, LINK_DIRECT_WIFI, LINK_FIXED, LINK_OTHER,
+    MEMBER_NOT_CONTACT, MEMBER_INTRODUCED_BY_YOU, MEMBER_KEY, MEMBER_NEEDS_UPDATE,
+    LINK_BLUETOOTH, LINK_SAME_WIFI, LINK_WIFI_AWARE, LINK_WIFI_DIRECT, LINK_DIRECT_WIFI, LINK_FIXED, LINK_OTHER, LINK_INTERNET,
     APP_UNKNOWN, APP_CHAT, APP_NAMED,
+    GROUP_INTERNET_LIMIT, MEMBERS_IN_REACH_INTERNET,
 }
 
-internal enum class ChatsPlural { NEED_INVITATIONS, MEMBERS_IN_REACH, UNREAD, KEY_CHANGES }
+internal enum class ChatsPlural { NEED_INVITATIONS, MEMBERS_IN_REACH, MEMBERS_BY_INTERNET, UNREAD, KEY_CHANGES }
 
 internal interface ChatsTexts {
     fun text(id: ChatsMsg, vararg args: Any): String

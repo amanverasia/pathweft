@@ -1454,7 +1454,15 @@ async fn catchup_scoped_supplier_hides_a_blocked_author_but_applies_their_admin_
     request(&t.c, Request::ContactUnblock { contact: t.a.id }).await;
     let chat = reader
         .groups
-        .chat_page(Arc::clone(&reader.identity), group, vec![], 0, 20, None)
+        .chat_page(
+            Arc::clone(&reader.identity),
+            group,
+            vec![],
+            0,
+            20,
+            None,
+            false,
+        )
         .await
         .unwrap()
         .rows;

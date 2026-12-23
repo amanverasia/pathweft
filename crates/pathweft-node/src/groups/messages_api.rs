@@ -448,7 +448,9 @@ impl Groups {
         .await
     }
 
-    /// One page in chat order (E-72). `since`: see [`messages::ChatPage::earlier`].
+    /// One page in chat order (E-72). `since`: see [`messages::ChatPage::earlier`]. `return_gaps`:
+    /// see [`messages::ChatPage::return_gaps`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn chat_page(
         &self,
         identity: Arc<Identity>,
@@ -457,12 +459,23 @@ impl Groups {
         start: usize,
         limit: usize,
         since: Option<MessageId>,
+        return_gaps: bool,
     ) -> Result<messages::ChatPage> {
         self.message_job(
             identity,
             group,
             || false,
-            move |store, env, _| store.chat_page(env.identity, &blocked, start, limit, since),
+            move |store, env, _| {
+                // Only the built-in chat shows return dividers (E-83 L6); other readers skip the work.
+                store.chat_page(
+                    env.identity,
+                    &blocked,
+                    start,
+                    limit,
+                    since,
+                    return_gaps.then_some(env.membership),
+                )
+            },
         )
         .await
     }

@@ -545,7 +545,7 @@ class GroupChatActivity : Activity() {
     private fun completion(draft: String?): (JSONObject) -> Unit = { reply ->
         runOnUiThread {
             if (isDestroyed || isFinishing) return@runOnUiThread
-            if (key.group) NodeController.groupPostShown(key.id)
+            if (key.group) NodeController.groupPostShown(key.id, reply)
             writing = false
             showNumberCheck(false)
             write.enable(page != null && !notMember)

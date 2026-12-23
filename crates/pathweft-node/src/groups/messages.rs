@@ -297,6 +297,68 @@ impl<'a> Membership<'a> {
         Ok(view)
     }
 
+    /// Compare signed membership views, never wall clocks or per-author numbers.
+    /// Use effective exits, since concurrent adds can change who introduced a member.
+    /// Only completed absences count, even when reading a group after another exit.
+    fn return_gaps(
+        &self,
+        owner: NodeId,
+        rows: &[&Record],
+        first: usize,
+        end: usize,
+        latest: bool,
+    ) -> Vec<usize> {
+        use pathweft_core::group::Report;
+        let mut exits = Vec::new();
+        let mut away = None;
+        for (id, effect) in &self.resolution.membership_effects {
+            match effect {
+                Report::MemberRemoved { member, .. } if *member == owner => away = Some(*id),
+                Report::MemberAdded { member, .. } if *member == owner => exits.extend(away.take()),
+                _ => {}
+            }
+        }
+        if exits.is_empty() {
+            return Vec::new();
+        }
+        let mut resolver = pathweft_core::group::Resolver::default();
+        for event in &self.checked {
+            resolver.seed_checked(event);
+        }
+        let mut periods = BTreeMap::new();
+        let mut placed = 0;
+        let mut gaps = Vec::new();
+        // Scan the whole visible order up to this page. A boundary belongs to
+        // the page with the first post after it, including at offset zero.
+        for (index, record) in rows[..end].iter().enumerate() {
+            let tips = &record.signed.header().log_tips;
+            let period = *periods.entry(tips).or_insert_with(|| {
+                let Ok((view, _)) = self.history.resolution_at(self.group, tips, &mut resolver)
+                else {
+                    return 0;
+                };
+                let periods = super::messages_api::membership_periods(&view);
+                periods.get(&owner).map_or(0, |held| {
+                    exits
+                        .iter()
+                        .rposition(|exit| held.contains(exit))
+                        .map_or(0, |i| i + 1)
+                })
+            });
+            if index >= first {
+                gaps.extend((placed..period).map(|_| index - first));
+            }
+            placed = placed.max(period);
+            if placed == exits.len() {
+                break;
+            }
+        }
+        if latest {
+            gaps.extend((placed..exits.len()).map(|_| end - first));
+        }
+        gaps
+    }
+
     /// The tips a send cites (spec §13, "Step 2 as built"): the accepted open branches, plus the
     /// rejected events that must be named for a receiver to resolve the membership this node
     /// holds. Every trial resolution starts from the signature checks already made.
@@ -497,6 +559,8 @@ pub(crate) struct ChatRow {
 /// One page of the chat in chat order (E-72, `chat_order.rs`).
 pub(crate) struct ChatPage {
     pub(crate) rows: Vec<ChatRow>,
+    /// Insert before this zero-based row, or after the newest row at rows.len().
+    pub(crate) return_gaps: Vec<usize>,
     /// The `start` of the next, older page.
     pub(crate) next: Option<usize>,
     /// The visible row that arrived last, which a chat passes back as `since`.
@@ -1069,6 +1133,7 @@ impl MessageStore {
         start: usize,
         limit: usize,
         since: Option<MessageId>,
+        membership: Option<&Membership>,
     ) -> Result<ChatPage> {
         let rows: Vec<&Record> = self
             .in_chat_order()
@@ -1112,7 +1177,11 @@ impl MessageStore {
                 Ok(row)
             })
             .collect::<Result<_>>()?;
+        let return_gaps = membership.map_or_else(Vec::new, |membership| {
+            membership.return_gaps(identity.id(), &rows, first, end, start == 0)
+        });
         Ok(ChatPage {
+            return_gaps,
             rows: page,
             next,
             last_arrived,
@@ -1130,7 +1199,7 @@ impl MessageStore {
         identity: &Identity,
         blocked: &[NodeId],
     ) -> Result<(Option<ChatRow>, Vec<MessageId>, Option<u64>)> {
-        let mut latest = self.chat_page(identity, blocked, 0, 1, None)?.rows;
+        let mut latest = self.chat_page(identity, blocked, 0, 1, None, None)?.rows;
         let newest_ms = self
             .records
             .values()

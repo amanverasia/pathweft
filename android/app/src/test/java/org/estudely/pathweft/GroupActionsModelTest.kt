@@ -184,6 +184,7 @@ class GroupActionsModelTest {
         val waiting = GroupActionsModel.parseInvitations(JSONObject().put("invitation",
             JSONObject().put("contact", bob).put("phase", "outbound").put("direct", false))).single()
         assertEquals(GroupActionsInvitation(bob, "outbound", false), waiting)
+        // No member or offer counts here, so no far-away hint: the plain meet line stands alone.
         assertEquals("Your invitation to Anna waits until your phone and Anna’s phone meet. An invitation goes only " +
             "straight from one phone to the other, not through other devices.", GroupActionsModel.invitationText("outbound", false, "Anna", texts))
         assertTrue(GroupActionsModel.invitationText("outbound", true, "Anna", texts).startsWith("Your invitation to Anna waits to reach their phone."))
@@ -200,6 +201,61 @@ class GroupActionsModelTest {
             JSONObject().put("contact", "x").put("phase", "outbound"))))
         assertEquals(emptyList<GroupActionsInvitation>(), GroupActionsModel.parseInvitations(JSONObject().put("invitation",
             JSONObject().put("contact", bob))))
+    }
+
+    /** 5C (A11): the node's internet fields are read from each invitation row and from the contact's network row. */
+    @Test fun theInternetFieldsOfAnInvitationAreRead() {
+        val sent = GroupActionsModel.parseInvitations(JSONObject().put("invitations", JSONArray()
+            .put(JSONObject().put("offer", "o1").put("contact", bob).put("phase", "outbound").put("direct", false)
+                .put("lane", "internet").put("internet_reachable", true).put("internet_proof_too_long", false))
+            .put(JSONObject().put("offer", "o2").put("contact", carol).put("phase", "outbound")
+                .put("lane", "nearby").put("internet_proof_too_long", true))
+            .put(JSONObject().put("offer", "o3").put("contact", dave).put("phase", "outbound"))))
+        assertEquals(GroupActionsInvitation(bob, "outbound", false, "o1", "internet", true, false), sent[0])
+        assertEquals(GroupActionsInvitation(carol, "outbound", null, "o2", "nearby", null, true), sent[1])
+        assertEquals("an older node names no lane", GroupActionsInvitation(dave, "outbound", null, "o3"), sent[2])
+        fun network(row: JSONObject) = JSONObject().put("people", JSONArray().put(row))
+        assertEquals(true, GroupActionsModel.internetReachable(network(JSONObject().put("id", bob).put("internet_reachable", true)), bob))
+        assertEquals(false, GroupActionsModel.internetReachable(network(JSONObject().put("id", bob)), bob))
+        assertNull(GroupActionsModel.internetReachable(network(JSONObject().put("id", carol).put("internet_reachable", true)), bob))
+        assertNull(GroupActionsModel.internetReachable(null, bob))
+    }
+
+    /** 5C (A10, A11): the line for an invitation over the internet, one too long for it, and the far-away hint. */
+    @Test fun anInvitationLineSaysWhichLaneItTakes() {
+        fun sent(lane: String? = null, reachable: Boolean? = null, tooLong: Boolean = false) =
+            GroupActionsInvitation(bob, "outbound", false, "o1", lane, reachable, tooLong)
+        val internet = "Your invitation to Anna goes through internet relays. It can take a while: both phones need to be " +
+            "online for a few exchanges before Anna can accept it."
+        assertEquals(internet, GroupActionsModel.invitationText("outbound", false, "Anna", texts, sent("internet", true)))
+        assertEquals("the lane counts even when their phone is near", internet,
+            GroupActionsModel.invitationText("outbound", true, "Anna", texts, sent("internet", true)))
+        assertEquals("reached over the internet, accepting can still take a while",
+            "Your invitation to Anna reached their phone. They see it in Chats. Over the internet it can take a while before they can accept it.",
+            GroupActionsModel.invitationText("delivered", null, "Anna", texts, sent("internet", true)))
+        assertTrue("reached nearby keeps its line",
+            GroupActionsModel.invitationText("delivered", null, "Anna", texts, sent("nearby")).startsWith("Your invitation to Anna reached their phone. They see it in Chats and"))
+        val tooLong = "This group’s history is too long to send over the internet. Your invitation to Anna goes when your phones meet."
+        assertEquals(tooLong, GroupActionsModel.invitationText("outbound", false, "Anna", texts, sent("nearby", true, tooLong = true)))
+        assertTrue("their phone being near wins over too long",
+            GroupActionsModel.invitationText("outbound", true, "Anna", texts, sent("nearby", true, tooLong = true))
+                .startsWith("Your invitation to Anna waits to reach their phone."))
+        assertTrue("too long only matters for an internet contact",
+            GroupActionsModel.invitationText("outbound", false, "Anna", texts, sent("nearby", null, tooLong = true))
+                .startsWith("Your invitation to Anna waits until your phone and Anna’s phone meet."))
+        val hint = "If Anna is far away, connect with them over the internet (Add a person → Invite someone). " +
+            "The invitation then goes through internet relays."
+        val far = GroupActionsModel.invitationText("outbound", false, "Anna", texts, sent("nearby"), internetGroups = true, internetRoom = true)
+        assertTrue(far, far.startsWith("Your invitation to Anna waits until your phone and Anna’s phone meet nearby.") && far.endsWith("\n\n$hint"))
+        assertFalse("no hint before groups can use the internet (D-87)",
+            GroupActionsModel.invitationText("outbound", false, "Anna", texts, sent("nearby"), internetGroups = false, internetRoom = true).contains(hint))
+        assertTrue("this build offers internet groups", GroupsUse.INTERNET_GROUPS)
+        assertFalse("no hint for an internet contact",
+            GroupActionsModel.invitationText("outbound", false, "Anna", texts, sent("nearby", true), internetGroups = true, internetRoom = true).contains(hint))
+        assertFalse("no hint when the history is too long for the internet anyway",
+            GroupActionsModel.invitationText("outbound", false, "Anna", texts, sent("nearby", null, tooLong = true), internetGroups = true, internetRoom = true).contains(hint))
+        assertFalse("no hint when their phone is near",
+            GroupActionsModel.invitationText("outbound", true, "Anna", texts, sent("nearby"), internetGroups = true, internetRoom = true).contains(hint))
     }
 
     /** E-74: one line for each invitation that waits, named where the person is known, ordered by name. */
@@ -353,5 +409,84 @@ class GroupActionsModelTest {
         assertEquals("the saved settings are not changed in place", 2, settings.getJSONArray("contacts").length())
         // Settings without routes keep having none.
         assertFalse(GroupActionsModel.settingsWithoutContact(JSONObject().put("contacts", JSONArray().put("key-b")), "key-b", bob).has("routes"))
+    }
+
+    /** 5E: an internet contact who may need an app update, and this phone's internet chat being off, change only the hint. */
+    @Test fun theFarAwayHintIsReplacedForAnOldAppOrInternetChatOff() {
+        fun sent(reachable: Boolean? = null, needsUpdate: Boolean = false) =
+            GroupActionsInvitation(bob, "outbound", false, "o1", "nearby", reachable, internetNeedsUpdate = needsUpdate)
+        val meets = "Your invitation to Anna waits until your phone and Anna’s phone meet. An invitation goes only straight from one phone to the other, not through other devices."
+        val nearby = "Your invitation to Anna waits until your phone and Anna’s phone meet nearby."
+        val hint = "If Anna is far away, connect with them over the internet (Add a person → Invite someone). " +
+            "The invitation then goes through internet relays."
+        val needs = "$meets\n\nYou can’t invite Anna over the internet yet. They may need to update Pathweft or turn on internet chat."
+        val off = "$meets\n\nTurn on internet chat to reach members who are far away."
+        assertEquals(needs, GroupActionsModel.invitationText("outbound", false, "Anna", texts, sent(needsUpdate = true), internetGroups = true))
+        // "Turn on" only for somebody this phone has an internet connection with; without one it cannot help.
+        assertEquals(off, GroupActionsModel.invitationText("outbound", false, "Anna", texts, sent(), internetGroups = true,
+            internetChatOn = false, internetContact = true))
+        assertEquals("$nearby\n\n$hint", GroupActionsModel.invitationText("outbound", false, "Anna", texts, sent(),
+            internetGroups = true, internetChatOn = false, internetContact = false, internetRoom = true))
+        // The turn-on note only when the person turned internet chat off: a waiting network, no relay or a starting
+        // node still has it on (InternetModel.enabled), so the hint stays.
+        for (state in listOf("waiting_network", "no_relay", "starting", "checking")) {
+            val model = InternetModel(JSONObject().put("enabled", true).put("state", state))
+            assertTrue(state, model.enabled)
+            assertEquals("$nearby\n\n$hint",
+                GroupActionsModel.invitationText("outbound", false, "Anna", texts, sent(), internetGroups = true,
+                    internetChatOn = model.enabled, internetContact = true, internetRoom = true))
+        }
+        assertEquals(off, GroupActionsModel.invitationText("outbound", false, "Anna", texts, sent(), internetGroups = true,
+            internetChatOn = InternetModel(JSONObject().put("enabled", false).put("state", "off")).enabled, internetContact = true))
+        // The same per invitation through waitingLines: bound gets the note, not bound keeps the hint.
+        val waiting = listOf(GroupsUse.PendingInvite("o1", "outbound"))
+        val one = listOf(GroupActionsInvitation(bob, "outbound", false, "o1"))
+        fun waitingLine(chatOn: Boolean, bound: Set<String>) =
+            GroupActionsModel.waitingLines(waiting, one, { "Anna" }, texts, chatOn, { it in bound }, internetGroups = true, memberCount = 2).single().text
+        assertEquals(off, waitingLine(false, setOf(bob)))
+        assertEquals("$nearby\n\n$hint", waitingLine(false, emptySet()))
+        assertEquals("$nearby\n\n$hint", waitingLine(true, setOf(bob)))
+        assertEquals("$nearby\n\n$hint",
+            GroupActionsModel.invitationText("outbound", false, "Anna", texts, sent(), internetGroups = true, internetChatOn = true, internetRoom = true))
+        // An active internet contact gets no hint, and no "needs update" either.
+        assertEquals(meets, GroupActionsModel.invitationText("outbound", false, "Anna", texts, sent(reachable = true), internetGroups = true))
+        // The field absent, or groups not using the internet: the plain line. By default groups
+        // use the internet now, so the hint follows the meet line.
+        assertEquals(meets, GroupActionsModel.invitationText("outbound", false, "Anna", texts, sent(), internetGroups = false))
+        // No counts known: no hint, even though groups use the internet by default.
+        assertEquals(meets, GroupActionsModel.invitationText("outbound", false, "Anna", texts))
+        // The network row is read for both marks.
+        fun network(row: JSONObject) = JSONObject().put("people", JSONArray().put(row))
+        assertEquals(true, GroupActionsModel.internetNeedsUpdate(network(JSONObject().put("id", bob).put("internet_needs_update", true)), bob))
+        assertEquals(false, GroupActionsModel.internetNeedsUpdate(network(JSONObject().put("id", bob)), bob))
+        assertNull(GroupActionsModel.internetNeedsUpdate(network(JSONObject().put("id", carol)), bob))
+        assertNull(GroupActionsModel.internetNeedsUpdate(null, bob))
+        // The confirmed invitation row carries the mark too.
+        val parsed = GroupActionsModel.parseInvitations(JSONObject().put("invitations", JSONArray().put(
+            JSONObject().put("offer", "o1").put("contact", bob).put("phase", "outbound").put("internet_needs_update", true)))).single()
+        assertEquals(GroupActionsInvitation(bob, "outbound", null, "o1", internetNeedsUpdate = true), parsed)
+    }
+
+    /** The far-away hint only when members + this offer + the other waiting offers fit the internet lane (at most 8). */
+    @Test fun theFarAwayHintNeedsRoomInTheGroup() {
+        val meets = "Your invitation to Anna waits until your phone and Anna’s phone meet. An invitation goes only " +
+            "straight from one phone to the other, not through other devices."
+        val nearby = "Your invitation to Anna waits until your phone and Anna’s phone meet nearby."
+        val hint = "If Anna is far away, connect with them over the internet (Add a person → Invite someone). " +
+            "The invitation then goes through internet relays."
+        fun lines(offers: List<Pair<String, String>>, memberCount: Int?) =
+            GroupActionsModel.waitingLines(
+                offers.map { GroupsUse.PendingInvite(it.first, "outbound") },
+                offers.map { GroupActionsInvitation(it.second, "outbound", false, it.first, "nearby") },
+                { "Anna" }, texts, memberCount = memberCount).map { it.text }
+        // A group of 8 has no room for this offer on the internet lane.
+        assertEquals(listOf(meets), lines(listOf("o1" to bob), 8))
+        // Seven members plus another open offer: every other waiting offer counts as ahead here.
+        val two = lines(listOf("o1" to bob, "o2" to carol), 7)
+        assertTrue(two.toString(), two.size == 2 && two.all { it == meets })
+        // Seven members and no other offer: the hint shows, under the nearby first line.
+        assertEquals(listOf("$nearby\n\n$hint"), lines(listOf("o1" to bob), 7))
+        // Unknown member count: no hint.
+        assertEquals(listOf(meets), lines(listOf("o1" to bob), null))
     }
 }

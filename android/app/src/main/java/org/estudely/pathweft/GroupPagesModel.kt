@@ -24,6 +24,12 @@ internal data class ReachLine(val text: String, val ink: Ink)
 
 internal object GroupPagesModel {
     /**
+     * The core's internet group limit: at most 8 members, this phone included
+     * (`group_members(...).len() <= 8` in `crates/pathweft-node/src/node/internet.rs`, `internet_group`).
+     */
+    const val MOST_INTERNET_GROUP_MEMBERS = 8
+
+    /**
      * [groupNames] are the names of the groups on this phone: a sent invitation carries no preview of its own. For a
      * sent invitation the node's row names the invited contact where an incoming one names the inviter.
      */
@@ -55,8 +61,42 @@ internal object GroupPagesModel {
     fun reach(reach: GroupReach?, texts: ChatsTexts): ReachLine? = when {
         reach == null -> null
         reach.total == 0 -> ReachLine(texts.text(ChatsMsg.GROUP_ONLY_YOU), Ink.SOFT)
+        // Nobody nearby but somebody by internet: not "Nobody in reach right now".
+        reach.inReach == 0 && reach.byInternet > 0 ->
+            ReachLine(texts.plural(ChatsPlural.MEMBERS_BY_INTERNET, reach.byInternet, reach.byInternet), Ink.LIVE)
         reach.inReach == 0 -> ReachLine(texts.text(ChatsMsg.GROUP_NOBODY_IN_REACH), Ink.WAIT)
+        // Some nearby and some only by internet: the same counts as the chat header.
+        reach.byInternet > 0 -> ReachLine(texts.text(ChatsMsg.MEMBERS_IN_REACH_INTERNET, reach.inReach, reach.total, reach.byInternet), Ink.LIVE)
         else -> ReachLine(texts.plural(ChatsPlural.MEMBERS_IN_REACH, reach.total, reach.inReach, reach.total), Ink.LIVE)
+    }
+
+    /** A line under the group's facts; [internetSettings] makes it open Settings → Internet chat. */
+    data class GroupNote(val text: String, val internetSettings: Boolean = false)
+
+    /**
+     * The notes about internet delivery that apply (5E): the group is too large for it, or this phone's internet chat
+     * is off while a member is an internet contact. A note that does not apply is not shown. With [internetGroups]
+     * false (D-87) nothing is suggested at all.
+     */
+    fun internetNotes(
+        detail: GroupsUse.Detail, reach: GroupReach?, internet: InternetModel, texts: ChatsTexts,
+        actionsTexts: GroupActionsTexts, internetGroups: Boolean = GroupsUse.INTERNET_GROUPS,
+        blocked: Set<String> = emptySet(),
+    ): List<GroupNote> {
+        // Before groups can use the internet (D-87) nothing about it is suggested, as in invitationText.
+        if (!internetGroups) return emptyList()
+        val notes = mutableListOf<GroupNote>()
+        if (reach?.internetOverLimit == true) notes += GroupNote(texts.text(ChatsMsg.GROUP_INTERNET_LIMIT))
+        // "Turn on" only when it can help: the person is a member, the group is within the core's limit (this phone
+        // included, so the count is every member row), internet delivery is not over the limit, and a member who is
+        // an internet contact is not blocked.
+        val boundUnblocked = detail.ownerIsMember && reach?.internetOverLimit != true &&
+            detail.members.size <= MOST_INTERNET_GROUP_MEMBERS && detail.members.any {
+                it.exchange != "blocked" && it.id !in blocked && internet.bound(it.id)
+            }
+        if (!internet.enabled && boundUnblocked)
+            notes += GroupNote(actionsTexts.text(GroupActionsMsg.INTERNET_OFF), internetSettings = true)
+        return notes
     }
 
     /**
@@ -77,6 +117,9 @@ internal object GroupPagesModel {
         val memberReach = if (aboutReach) reach?.member(member.id) else null
         val reached = memberReach?.inReach
         val isBlocked = !self && (member.exchange == "blocked" || member.id in blocked)
+        // A member reached only by internet relay is not nearby: no dot claims a nearby path for them (5E).
+        val internetRelay = !self && !isBlocked && reached == false && reach?.internetOverLimit != true &&
+            memberReach?.internet == "reachable"
         val parts = mutableListOf<String>()
         if (member.role == "admin") parts += texts.text(ChatsMsg.MEMBER_ADMIN)
         when {
@@ -87,7 +130,13 @@ internal object GroupPagesModel {
                 parts += texts.text(ChatsMsg.MEMBER_IN_REACH)
                 memberReach.over?.let { parts += linkLabel(it, memberReach.transport, texts) }
             }
-            reached == false -> parts += texts.text(ChatsMsg.MEMBER_NO_PATH)
+            reached == false -> parts += when {
+                // A nearby path always wins (D-77). Internet labels only when the node sent them (5E), and the
+                // needs-update one only while the group is within the internet limit.
+                internetRelay -> texts.text(ChatsMsg.LINK_INTERNET)
+                reach?.internetOverLimit != true && memberReach.internet == "needs_update" -> texts.text(ChatsMsg.MEMBER_NEEDS_UPDATE)
+                else -> texts.text(ChatsMsg.MEMBER_NO_PATH)
+            }
             else -> parts += GroupsUse.exchangeText(member.exchange)
         }
         if (!self && member.id !in pinned) {
@@ -100,7 +149,7 @@ internal object GroupPagesModel {
         }
         GroupsUse.keyStateText(member.keyState)?.let { parts += texts.text(ChatsMsg.MEMBER_KEY, it) }
         val attention = member.keyState == "pending" || member.exchange == "key_not_approved"
-        MemberLine(member.id, name, parts.joinToString(" · "), reached.takeIf { !isBlocked }, self, attention,
+        MemberLine(member.id, name, parts.joinToString(" · "), reached.takeIf { !isBlocked && !internetRelay }, self, attention,
             ChatsModel.sentences(name, *parts.toTypedArray()))
     }.sortedWith(compareBy({ !it.self }, { it.name.lowercase() }, { it.id }))
 

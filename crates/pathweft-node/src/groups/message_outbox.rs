@@ -359,6 +359,13 @@ pub(crate) struct Delivery {
     /// final admission we still know in memory if no copy could have escaped.
     #[serde(skip)]
     preparing_first_write: bool,
+    #[serde(skip)]
+    internet_hold_since: Option<u64>,
+    /// This packet waited for the internet lane (`hold_for_internet`). Saved, so after a restart a
+    /// copy left without internet support can still give its place back (5B-1 re-check L4).
+    /// Written only when set, so other files stay the same.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    held_for_internet: bool,
 }
 
 impl Delivery {
@@ -382,6 +389,8 @@ impl Delivery {
             confirmed_ms: None,
             writing: false,
             preparing_first_write: false,
+            internet_hold_since: None,
+            held_for_internet: false,
         }
     }
 
@@ -472,6 +481,8 @@ impl Delivery {
     /// `RESEAL_PAUSES_MS` for why).
     fn give_up_packet(&mut self, now: u64) {
         self.packet = None;
+        self.internet_hold_since = None;
+        self.held_for_internet = false;
         self.receipt_queries = 0;
         self.redeliveries = 0;
         self.reseals = self.reseals.saturating_add(1);
@@ -1005,6 +1016,15 @@ impl GroupOutboxes {
             .cloned()
             .unwrap_or_else(|| GroupOutbox::empty(self.owner, group));
         let value = change(&mut next)?;
+        // The internet hold means nothing once a row is final or has no packet: keep the saved
+        // file as older builds read it (5B-2 review 7).
+        for record in &mut next.records {
+            for row in &mut record.deliveries {
+                if row.state.terminal() || row.packet.is_none() {
+                    row.held_for_internet = false;
+                }
+            }
+        }
         let bytes = next.serialized();
         ensure!(
             bytes.len() <= MAX_FILE_BYTES,
@@ -1260,6 +1280,8 @@ impl GroupOutboxes {
                     row.packet.is_some() || held_by_others < WINDOW,
                     "the group's window of sealed copies is full"
                 );
+                row.internet_hold_since = None;
+                row.held_for_internet = false;
                 row.packet = Some(packet);
                 row.path = path;
                 if first_flight.is_some() {
@@ -1314,6 +1336,151 @@ impl GroupOutboxes {
         }
         row.preparing_first_write = false;
         true
+    }
+
+    /// Local retries must not spend ratchet steps while only the relay lane
+    /// is usable. Yield a slot under pressure, keeping the delivery ID and
+    /// internet schedule across the normal bounded reseal.
+    pub(crate) fn wait_for_local_route(&mut self, work: Work, now: u64) -> Result<()> {
+        let Some(outbox) = self.groups.get_mut(&work.group) else {
+            return Ok(());
+        };
+        let pressure = outbox.window_used() >= WINDOW
+            && outbox.records.iter().any(|r| {
+                r.deliveries
+                    .iter()
+                    .any(|d| d.next_attempt_ms <= now && d.phase(true) == Some(Phase::Seal))
+            });
+        let Some(row) = outbox
+            .record_mut(&work.message)
+            .and_then(|r| r.row_mut(work.recipient))
+        else {
+            return Ok(());
+        };
+        if row.state != State::Unconfirmed {
+            return Ok(());
+        }
+        if pressure
+            && row
+                .last_attempt_ms
+                .is_some_and(|t| now.saturating_sub(t) >= RECOVERY_CAP_MS)
+        {
+            return self.release(work.group, &work.message, work.recipient, now);
+        }
+        row.next_attempt_ms = now.saturating_add(RECOVERY_CAP_MS);
+        Ok(())
+    }
+
+    /// Keep the same packet available for both lanes after local failure.
+    /// The group's window is full and another row is due to be sealed.
+    fn seal_pressure(&self, group: NodeId, now: u64) -> bool {
+        self.get(group).is_some_and(|outbox| {
+            outbox.window_used() >= WINDOW
+                && outbox.records.iter().any(|r| {
+                    r.deliveries
+                        .iter()
+                        .any(|d| d.next_attempt_ms <= now && d.phase(true) == Some(Phase::Seal))
+                })
+        })
+    }
+
+    /// A copy held for the internet lane (`hold_for_internet` started its clock; after a restart
+    /// the saved `held_for_internet` starts it again),
+    /// now without support (internet off, binding gone, bit 1 dropped) and never confirmed
+    /// nearby. As in `hold_for_internet`, it gives its packet back after `RECOVERY_CAP_MS`, but
+    /// only while the window is full and another row is due to seal, so a reseal is spent only
+    /// under pressure (5A re-check B N1). A copy that never waited for the internet just backs off,
+    /// as before 5A (5B-1 review B M2).
+    pub(crate) fn wait_without_support(
+        &mut self,
+        group: NodeId,
+        message: &[u8; 32],
+        recipient: NodeId,
+        reason: Reason,
+        now: u64,
+    ) -> Result<()> {
+        let pressure = self.seal_pressure(group, now);
+        self.with_row(group, message, recipient, |row, _| {
+            if row.state.terminal() {
+                return Ok(None);
+            }
+            row.reason = Some(reason);
+            row.attempts = row.attempts.saturating_add(1);
+            // After a restart the clock is gone: a saved hold starts it again from now.
+            if row.held_for_internet {
+                row.internet_hold_since.get_or_insert(now);
+            }
+            if row.packet.is_some()
+                && row
+                    .internet_hold_since
+                    .is_some_and(|since| now.saturating_sub(since) >= RECOVERY_CAP_MS)
+                && pressure
+            {
+                row.give_up_packet(now);
+            } else {
+                row.backoff(now);
+            }
+            Ok(Some(()))
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn hold_for_internet(
+        &mut self,
+        work: Work,
+        before: bool,
+        reason: Reason,
+        now: u64,
+    ) -> Result<()> {
+        // Local attempts update last_attempt_ms, so measure from the first
+        // failed attempt for this packet even when no relay can be dialled.
+        let pressure = self.seal_pressure(work.group, now);
+        self.with_row(work.group, &work.message, work.recipient, |row, _| {
+            if row.state != State::InFlight {
+                return Ok(None);
+            }
+            row.writing = false;
+            row.preparing_first_write = false;
+            row.written = before;
+            row.state = if before {
+                State::Unconfirmed
+            } else {
+                State::Queued
+            };
+            row.reason = Some(reason);
+            row.held_for_internet = true;
+            if now.saturating_sub(*row.internet_hold_since.get_or_insert(now)) >= RECOVERY_CAP_MS
+                && pressure
+            {
+                row.give_up_packet(now);
+            } else {
+                row.backoff(now);
+            }
+            Ok(Some(()))
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn internet_started(
+        &mut self,
+        group: NodeId,
+        message: &[u8; 32],
+        peer: NodeId,
+        packet: Uuid,
+    ) -> Result<bool> {
+        Ok(self
+            .with_row(group, message, peer, |row, _| {
+                if row.state.terminal()
+                    || row.writing
+                    || row.packet.as_ref().map(|p| p.id) != Some(packet)
+                {
+                    return Ok(None);
+                }
+                row.written = true;
+                row.state = State::Unconfirmed;
+                Ok(Some(()))
+            })?
+            .is_some())
     }
 
     /// The write was proven not to have started: back to queued with a backoff.
@@ -2096,6 +2263,206 @@ mod tests {
             .begin_write(work.group, &work.message, work.recipient, now)
             .unwrap()
             .is_some()
+    }
+
+    #[test]
+    fn group_internet_queued_copies_yield_under_window_pressure() {
+        let dir = Dir::new("internet-pressure");
+        let me = identity();
+        let to = identity();
+        let group = me.id();
+        let mut boxes = GroupOutboxes::open(&dir.control(), group).unwrap();
+        let people = peers(2);
+        let mut held = vec![];
+        for seed in 1..=8 {
+            let message = queue(&mut boxes, &me, group, seed, &people[..1]);
+            let work = Work {
+                group,
+                message,
+                recipient: people[0],
+                phase: Phase::Seal,
+            };
+            assert!(seal_and_begin(&mut boxes, &me, &to, work, 5000));
+            boxes
+                .hold_for_internet(work, false, Reason::NoRoute, 5000)
+                .unwrap();
+            held.push(work);
+        }
+        let next = queue(&mut boxes, &me, group, 9, &people[1..]);
+        assert_eq!(boxes.window_used(group), WINDOW);
+        for work in held {
+            let now = 5000 + RECOVERY_CAP_MS;
+            boxes
+                .begin_write(group, &work.message, work.recipient, now)
+                .unwrap()
+                .unwrap();
+            boxes
+                .hold_for_internet(work, false, Reason::NoRoute, now)
+                .unwrap();
+        }
+        assert!(boxes.reserve_seal(group, &next, people[1]).unwrap());
+    }
+
+    /// 5A re-check B N1: copies sealed for the internet, then left without support, give their
+    /// window places back after `RECOVERY_CAP_MS`, but only while another row waits to be sealed.
+    #[test]
+    fn copies_left_without_internet_support_yield_their_places_only_under_pressure() {
+        for pressure in [false, true] {
+            let dir = Dir::new("internet-support-gone");
+            let me = identity();
+            let to = identity();
+            let group = me.id();
+            let mut boxes = GroupOutboxes::open(&dir.control(), group).unwrap();
+            let people = peers(2);
+            let mut held = vec![];
+            for seed in 1..=8 {
+                let message = queue(&mut boxes, &me, group, seed, &people[..1]);
+                let work = Work {
+                    group,
+                    message,
+                    recipient: people[0],
+                    phase: Phase::Seal,
+                };
+                assert!(seal_and_begin(&mut boxes, &me, &to, work, 5000));
+                // Written over the internet, never confirmed.
+                boxes
+                    .hold_for_internet(work, true, Reason::NoRoute, 5000)
+                    .unwrap();
+                held.push(work);
+            }
+            let next = pressure.then(|| queue(&mut boxes, &me, group, 9, &people[1..]));
+            assert_eq!(boxes.window_used(group), WINDOW);
+            // Support is gone: before the cap nothing is given back.
+            for work in &held {
+                boxes
+                    .wait_without_support(
+                        group,
+                        &work.message,
+                        work.recipient,
+                        Reason::CapabilityUnknown,
+                        5000 + RECOVERY_CAP_MS - 1,
+                    )
+                    .unwrap();
+            }
+            assert_eq!(boxes.window_used(group), WINDOW);
+            for work in &held {
+                boxes
+                    .wait_without_support(
+                        group,
+                        &work.message,
+                        work.recipient,
+                        Reason::CapabilityUnknown,
+                        5000 + RECOVERY_CAP_MS,
+                    )
+                    .unwrap();
+            }
+            match next {
+                Some(next) => assert!(boxes.reserve_seal(group, &next, people[1]).unwrap()),
+                None => assert_eq!(boxes.window_used(group), WINDOW),
+            }
+        }
+    }
+
+    #[test]
+    fn a_copy_held_for_the_internet_still_yields_its_place_after_a_restart() {
+        let dir = Dir::new("internet-hold-restart");
+        let me = identity();
+        let to = identity();
+        let group = me.id();
+        let people = peers(2);
+        let mut held = vec![];
+        {
+            let mut boxes = GroupOutboxes::open(&dir.control(), group).unwrap();
+            for seed in 1..=8 {
+                let message = queue(&mut boxes, &me, group, seed, &people[..1]);
+                let work = Work {
+                    group,
+                    message,
+                    recipient: people[0],
+                    phase: Phase::Seal,
+                };
+                assert!(seal_and_begin(&mut boxes, &me, &to, work, 5000));
+                boxes
+                    .hold_for_internet(work, true, Reason::NoRoute, 5000)
+                    .unwrap();
+                held.push(work);
+            }
+        }
+        // The process restarts: the hold clock was in memory only.
+        let mut boxes = GroupOutboxes::open(&dir.control(), group).unwrap();
+        let next = queue(&mut boxes, &me, group, 9, &people[1..]);
+        assert_eq!(boxes.window_used(group), WINDOW);
+        let later = 900_000;
+        for at in [later, later + RECOVERY_CAP_MS] {
+            for work in &held {
+                boxes
+                    .wait_without_support(
+                        group,
+                        &work.message,
+                        work.recipient,
+                        Reason::CapabilityUnknown,
+                        at,
+                    )
+                    .unwrap();
+            }
+            if at == later {
+                // The clock starts again at the first pass after the restart.
+                assert_eq!(boxes.window_used(group), WINDOW);
+            }
+        }
+        assert!(boxes.reserve_seal(group, &next, people[1]).unwrap());
+    }
+
+    #[test]
+    fn copies_that_never_waited_for_the_internet_keep_their_places() {
+        let dir = Dir::new("never-internet");
+        let me = identity();
+        let to = identity();
+        let group = me.id();
+        let mut boxes = GroupOutboxes::open(&dir.control(), group).unwrap();
+        let people = peers(2);
+        let mut held = vec![];
+        for seed in 1..=8 {
+            let message = queue(&mut boxes, &me, group, seed, &people[..1]);
+            let work = Work {
+                group,
+                message,
+                recipient: people[0],
+                phase: Phase::Seal,
+            };
+            // Sealed and waiting for a local route; the internet lane never held it.
+            assert!(boxes.reserve_seal(group, &message, work.recipient).unwrap());
+            assert!(
+                boxes
+                    .sealed(
+                        group,
+                        &message,
+                        work.recipient,
+                        big_envelope(&me, &to),
+                        None,
+                        Via::Contact,
+                    )
+                    .unwrap()
+            );
+            held.push(work);
+        }
+        let _next = queue(&mut boxes, &me, group, 9, &people[1..]);
+        assert_eq!(boxes.window_used(group), WINDOW);
+        // Under pressure and long past the cap, a copy without support still keeps its packet.
+        for at in [5000, 5000 + RECOVERY_CAP_MS * 4] {
+            for work in &held {
+                boxes
+                    .wait_without_support(
+                        group,
+                        &work.message,
+                        work.recipient,
+                        Reason::CapabilityUnknown,
+                        at,
+                    )
+                    .unwrap();
+            }
+        }
+        assert_eq!(boxes.window_used(group), WINDOW);
     }
 
     #[test]

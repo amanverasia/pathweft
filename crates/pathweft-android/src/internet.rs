@@ -190,6 +190,35 @@ fn confirmation_capacity_preserves_unpublished_work() {
     assert!(input.controls.is_empty());
 }
 
+#[cfg(test)]
+#[test]
+fn group_deliveries_show_only_when_the_node_sends_them_and_never_delivered() {
+    use std::collections::BTreeMap;
+    let member = Identity::generate().unwrap().public_key().node_id();
+    let other = Identity::generate().unwrap().public_key().node_id();
+    let message = "ab".repeat(32);
+    let mut cache = StatusCache::default();
+    let quiet = status(&Policy::default(), None, Some(&cache), &Inputs::default());
+    assert!(quiet.get("group_deliveries").is_none());
+    cache.service.group_deliveries = Some(BTreeMap::from([(
+        message.clone(),
+        BTreeMap::from([
+            (member, MessageStatus::WaitingForRecipient),
+            (other, MessageStatus::Delivered),
+        ]),
+    )]));
+    let shown = status(&Policy::default(), None, Some(&cache), &Inputs::default());
+    assert_eq!(
+        shown["group_deliveries"][&message][member.to_string()],
+        "waiting_for_recipient"
+    );
+    assert!(
+        shown["group_deliveries"][&message]
+            .get(other.to_string())
+            .is_none()
+    );
+}
+
 // A node restart must not bypass the app's check or manual sync limits.
 #[derive(Default)]
 pub(super) struct Limits {
@@ -208,6 +237,12 @@ struct Inputs {
     #[cfg(test)]
     lab: std::collections::HashMap<String, u16>,
 }
+/// The live tests opt in to real public relays with exactly `PW_LIVE_RELAYS=1`.
+#[cfg(test)]
+pub(super) fn live_relays() -> bool {
+    std::env::var("PW_LIVE_RELAYS").as_deref() == Ok("1")
+}
+
 impl Inputs {
     fn prune_controls(&mut self, at: u64) {
         self.controls.retain_mut(|c| {
@@ -244,7 +279,7 @@ impl Inputs {
                 return Ok(ApprovedRelay::lab_on(url, *port, handle));
             }
             // The ignored live test opts in to real public relays.
-            if std::env::var_os("PW_LIVE_RELAYS").is_some() {
+            if live_relays() {
                 return approved(url, handle);
             }
             Err("bad_relay_url")
@@ -263,6 +298,8 @@ pub(super) struct Shared {
 }
 pub(super) struct InternetHost {
     pub(super) store: TransportStore,
+    #[cfg(test)]
+    journal: Store,
     shared: Arc<Shared>,
     task: JoinHandle<()>,
 }
@@ -282,6 +319,15 @@ pub(super) fn stopped_change(
     })
 }
 
+/// The internet-groups opt-in passed to `InternetHost::start`: a test build
+/// passes the bridge's switch, a release build passes a zero-sized marker so
+/// the production signature carries no unused switch.
+#[cfg(test)]
+pub(super) type Groups = bool;
+#[cfg(not(test))]
+#[derive(Clone, Copy)]
+pub(super) struct Groups;
+
 impl InternetHost {
     pub(super) fn withdraw(&self, id: pathweft_core::NodeId) {
         let mut input = self.shared.inputs.blocking_lock();
@@ -298,10 +344,17 @@ impl InternetHost {
         own: Identity,
         facts: Option<NetworkFacts>,
         limits: Arc<Mutex<Limits>>,
+        groups: Groups,
     ) -> Self {
         let root = dir.join("internet");
         let journal = Store::new(&root.join("journal"), *own.id().as_bytes());
+        #[cfg(test)]
+        let test_journal = journal.clone();
         let store = TransportStore::new(&root.join("auth"), Arc::new(own));
+        #[cfg(test)]
+        let store = store.with_internet_groups(groups).with_group_delay(0);
+        #[cfg(not(test))]
+        let _ = groups;
         let service = InternetService::new(
             node,
             journal,
@@ -314,9 +367,16 @@ impl InternetHost {
         let task = runtime.spawn(run(shared.clone(), service, store.clone(), root, limits));
         Self {
             store,
+            #[cfg(test)]
+            journal: test_journal,
             shared,
             task,
         }
+    }
+    /// Test only: the journal handle, for reading the publisher and return queues.
+    #[cfg(test)]
+    pub(super) fn journal(&self) -> Store {
+        self.journal.clone()
     }
     pub(super) async fn stop(self) {
         self.shared.inputs.lock().await.closed = true;
@@ -409,7 +469,7 @@ async fn run(
     let mut installed = None;
     let mut check_policy = None;
     loop {
-        let Some((p, facts, refresh_routes)) = read_policy(&shared, &root).await else {
+        let Some((p, facts, mut refresh_routes)) = read_policy(&shared, &root).await else {
             break;
         };
         let at = now();
@@ -442,8 +502,53 @@ async fn run(
         let mut update = None;
         if p.enrolled && refreshed.is_none_or(|(v, t)| v != revision || at.saturating_sub(t) >= 60)
         {
+            // D-90: silently accept held relay changes that only name
+            // default relays this policy allows, before they are counted
+            // below. The policy snapshot is only used while holding the
+            // inputs lock (the bridge commands hold it across their store
+            // transactions too, so the lock order is unchanged), and the
+            // pass is skipped while a settings change is in flight or the
+            // control queue is full, so a confirmation is never dropped.
+            // A skipped pass stays unrefreshed and runs on the next loop.
+            let mut settled = false;
+            {
+                let mut input = shared.inputs.lock().await;
+                if input.closed {
+                    break;
+                }
+                if !input.changed {
+                    input.prune_controls(at);
+                    // At most the free places: the store accepts no more
+                    // than that, and anything left qualifying stays
+                    // proposed (the pass then stays unrefreshed and runs
+                    // again on a later loop, not in a busy retry).
+                    let free = 32usize.saturating_sub(input.controls.len());
+                    if free > 0 {
+                        settled = true;
+                        if let Ok((works, more)) = store
+                            .accept_default_relay_changes(p.default_allowed(), free, at)
+                            .await
+                        {
+                            settled = !more;
+                            for (pin, work) in works {
+                                input.controls.retain(|c| c.pin != pin);
+                                input.controls.push_back(Pending {
+                                    pin,
+                                    work,
+                                    expires: at.saturating_add(PENDING_TTL),
+                                    receipt: None,
+                                });
+                                input.refresh_routes = true;
+                                refresh_routes = true;
+                            }
+                        }
+                    }
+                }
+            }
             update = Some(summary(&store, at).await);
-            refreshed = Some((revision, at));
+            if settled {
+                refreshed = Some((revision, at));
+            }
         }
         let (valid, urls) = {
             let mut cache = shared.cache.lock().unwrap();
@@ -654,17 +759,36 @@ fn status(
     }).collect();
     let mut messages = json!({});
     for (id, s) in &c.service.messages {
-        messages[id.to_string()] = json!(match s {
-            MessageStatus::Pending => "pending",
-            MessageStatus::WaitingForRecipient => "waiting_for_recipient",
-            MessageStatus::Delivered => "delivered",
-            MessageStatus::SizeFailure => "size_failure",
-            MessageStatus::NoRelayAvailable => "no_relay",
-        });
+        messages[id.to_string()] = json!(message_status(s));
     }
-    json!({"state":state,"enabled":p.enabled,"mobile_data":p.mobile_data,"custom_only":p.custom_only,"revision":p.revision,
+    let mut out = json!({"state":state,"enabled":p.enabled,"mobile_data":p.mobile_data,"custom_only":p.custom_only,"revision":p.revision,
         "network":{"known":network.is_some(),"eligible":reason=="ok","reason":reason},"degraded":c.service.degraded,
-        "relays":relays,"contacts":c.summary.contacts,"invites":c.summary.invites,"requests":c.summary.requests,"relay_changes":c.summary.changes,"messages":messages})
+        "relays":relays,"contacts":c.summary.contacts,"invites":c.summary.invites,"requests":c.summary.requests,"relay_changes":c.summary.changes,"messages":messages});
+    // 5E: present only with internet groups on (the node then sends the map). Never "delivered":
+    // a group delivery is known only from the group outbox.
+    if let Some(groups) = &c.service.group_deliveries {
+        let mut deliveries = serde_json::Map::new();
+        for (message, members) in groups {
+            let mut row = serde_json::Map::new();
+            for (member, status) in members {
+                if *status != MessageStatus::Delivered {
+                    row.insert(member.to_string(), json!(message_status(status)));
+                }
+            }
+            deliveries.insert(message.clone(), Value::Object(row));
+        }
+        out["group_deliveries"] = Value::Object(deliveries);
+    }
+    out
+}
+fn message_status(status: &MessageStatus) -> &'static str {
+    match status {
+        MessageStatus::Pending => "pending",
+        MessageStatus::WaitingForRecipient => "waiting_for_recipient",
+        MessageStatus::Delivered => "delivered",
+        MessageStatus::SizeFailure => "size_failure",
+        MessageStatus::NoRelayAvailable => "no_relay",
+    }
 }
 fn parse<T: DeserializeOwned>(s: &str) -> Outcome<T> {
     serde_json::from_str(s).map_err(|_| FAILED)
@@ -780,15 +904,18 @@ fn command(bridge: &mut Bridge, dir: &Path, op: &str, payload: &str) -> Outcome<
             p.enrolled = enroll;
             Ok(json!({"enrolled":enroll,"revision":p.save(&root)?}))
         })();
+        let groups = bridge.groups_opt_in();
         if let Some(h) = bridge.host.as_mut() {
-            h.internet = Some(InternetHost::start(
+            let internet = InternetHost::start(
                 &h.runtime,
                 &h.node,
                 dir,
                 own,
                 bridge.network.clone(),
                 bridge.internet_limits.clone(),
-            ));
+                groups,
+            );
+            h.internet = Some(internet);
         }
         return result;
     }

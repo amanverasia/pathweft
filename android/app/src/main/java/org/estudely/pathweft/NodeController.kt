@@ -866,8 +866,8 @@ object NodeController {
     }
 
     /** The screen showed the answer of the group's post: a later screen does not get it again. */
-    internal fun groupPostShown(group: String) {
-        pendingPosts[group]?.let { pending -> if (synchronized(pending) { pending.reply != null }) pendingPosts.remove(group, pending) }
+    internal fun groupPostShown(group: String, shown: JSONObject) {
+        pendingPosts[group]?.let { pending -> if (synchronized(pending) { pending.reply === shown }) pendingPosts.remove(group, pending) }
     }
 
     /** The built-in chat is part of this installation. It cannot choose a channel or claim
@@ -1021,7 +1021,9 @@ object NodeController {
      * E-66, D-62 item 5, E-74: the invitations this phone sent for [group] that wait, from the `group_invitations`
      * answer [listed]: each with its offer, whom it invites, its phase, and, while it has not reached them, whether
      * their phone is next to this one now: membership goes only straight between two phones. Asked with `network` for
-     * that one contact and without `watching`, so nobody is looked for because of it. Null when the list is unreadable.
+     * that one contact and without `watching`, so nobody is looked for because of it. 5C (A11): also the lane of the
+     * last request, whether the history is too long for the internet, and whether the internet can reach them. Null
+     * when the list is unreadable.
      */
     private fun sentInvitations(group: String, listed: JSONObject): JSONArray? {
         val rows = listed.optJSONObject("result")?.optJSONArray("invitations") ?: return null
@@ -1031,9 +1033,12 @@ object NodeController {
             val id = native("contact_parse", JSONObject().put("peer", row.optString("peer")))
                 .optJSONObject("result")?.optString("id")?.takeIf { it.isNotEmpty() } ?: continue
             val invitation = JSONObject().put("offer", row.optString("offer")).put("contact", id).put("phase", phase)
+                .put("lane", row.optString("lane")).put("internet_proof_too_long", row.optBoolean("internet_proof_too_long"))
             if (phase == "outbound") {
                 val network = native("request", JSONObject().put("command", "network").put("contact", id))
                 GroupActionsModel.directPath(network.optJSONObject("result"), id)?.let { invitation.put("direct", it) }
+                GroupActionsModel.internetReachable(network.optJSONObject("result"), id)?.let { invitation.put("internet_reachable", it) }
+                GroupActionsModel.internetNeedsUpdate(network.optJSONObject("result"), id)?.let { invitation.put("internet_needs_update", it) }
             }
             out.put(invitation)
         }

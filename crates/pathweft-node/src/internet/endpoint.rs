@@ -2,7 +2,7 @@
 //! receipt slots and session store are the shared cross-transport replay log.
 use super::{
     HORIZON,
-    journal::{IngressDispatcher, Pending, Store, digest},
+    journal::{Delivery, IngressDispatcher, Pending, Store, digest},
     relay_pool::Generation,
     service::RouteSource,
 };
@@ -63,9 +63,26 @@ pub(super) struct Returns {
     done: BTreeMap<String, u64>,
     #[serde(default)]
     answered: BTreeMap<String, u64>,
+    #[serde(default)]
+    groups: BTreeMap<Uuid, pathweft_core::NodeId>,
     pub packets: BTreeMap<Uuid, (Envelope, u64)>,
 }
-pub(super) struct Endpoint {
+
+/// Test only: how many replies are waiting in the endpoint's return queue.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn returns_waiting(store: &super::journal::Store) -> anyhow::Result<usize> {
+    store
+        .guarded("returns".into(), None, |q: &mut Returns| {
+            Ok(q.packets.len())
+        })
+        .await
+}
+pub(crate) struct Endpoint {
+    #[cfg(test)]
+    pub fail_group_commit: std::sync::atomic::AtomicBool,
+    /// Test only: runs between a route refresh and the receive it authorizes.
+    #[cfg(test)]
+    pub dispatch_hook: std::sync::Mutex<Option<DispatchHook>>,
     pub node: Arc<State>,
     pub store: Store,
     pub routes: Arc<dyn RouteSource>,
@@ -73,11 +90,17 @@ pub(super) struct Endpoint {
     pub policy: Generation,
     pub clock: fn() -> u64,
 }
+#[cfg(test)]
+pub type DispatchHook =
+    Box<dyn Fn() -> crate::internet::service::BoxFuture<'static, Result<()>> + Send + Sync>;
 impl Endpoint {
     pub fn current(&self) -> bool {
         self.policy.current() && self.routes.version() == self.version
     }
-    pub async fn replies(&self, remove: Vec<Uuid>) -> Result<Vec<(Envelope, u64)>> {
+    pub async fn replies(
+        &self,
+        remove: Vec<Uuid>,
+    ) -> Result<Vec<(Envelope, u64, Option<pathweft_core::NodeId>)>> {
         let now = (self.clock)();
         self.store
             .guarded(
@@ -87,7 +110,11 @@ impl Endpoint {
                     q.packets
                         .retain(|id, (_, until)| *until > now && !remove.contains(id));
                     q.done.retain(|_, until| *until > now);
-                    Ok(q.packets.values().cloned().collect())
+                    q.groups.retain(|id, _| q.packets.contains_key(id));
+                    Ok(q.packets
+                        .values()
+                        .map(|(p, e)| (p.clone(), *e, q.groups.get(&p.id).copied()))
+                        .collect())
                 },
             )
             .await
@@ -103,21 +130,81 @@ impl IngressDispatcher for Endpoint {
             })
             .await
     }
-    async fn dispatch(&self, p: &Pending) -> Result<()> {
+    async fn dispatch(&self, p: &Pending) -> Result<Delivery> {
         // The verifier may have seen a newer store snapshot than this endpoint.
         // Catch up first so a new route fails as stale and is retried, not dropped.
         self.routes.refresh((self.clock)()).await?;
-        ensure!(self.current(), "stale");
+        if !self.current() {
+            return Err(crate::node::internet::RoutesStale.into());
+        }
         let packet: Envelope = serde_json::from_str(&p.work.replay)?;
         let peer = packet.source;
         if !self.routes.routes().iter().any(|r| {
             r.sender_transport_key == p.work.sender
                 && self.node.internet_peer(peer) == Some(r.sender_public_key)
         }) {
-            return Ok(());
+            // The sender's route is gone: nothing durable was delivered.
+            return Ok(Delivery::Dropped);
         }
-        let replies = self.node.receive_internet(packet).await?;
-        ensure!(self.current(), "stale");
+        // A session commit is irreversible. Keep its one encrypted answer
+        // across worker replacement until the return journal commits it.
+        let outer = p.work.outer;
+        let cached = self
+            .node
+            .pending_group_replies
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| r.0 == outer)
+            .map(|r| r.1.clone());
+        let replies = if let Some(reply) = cached {
+            vec![reply]
+        } else {
+            let mut attempt = 0u8;
+            let replies = loop {
+                #[cfg(test)]
+                {
+                    let hook = self.dispatch_hook.lock().unwrap().as_ref().map(|h| h());
+                    if let Some(pending) = hook {
+                        pending.await?;
+                    }
+                }
+                match self.node.receive_internet(packet.clone()).await {
+                    Ok(replies) => break replies,
+                    Err(err)
+                        if err
+                            .downcast_ref::<crate::node::internet::RoutesStale>()
+                            .is_some()
+                            && attempt < 2 =>
+                    {
+                        attempt += 1;
+                        self.routes.refresh((self.clock)()).await?;
+                        if !self.current() {
+                            return Err(crate::node::internet::RoutesStale.into());
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
+            if let Some(reply) = replies.iter().find(|r| r.2.is_some()) {
+                let mut pending = self.node.pending_group_replies.lock().unwrap();
+                if pending.len() >= TOTAL {
+                    pending.pop_front();
+                }
+                pending.push_back((outer, reply.clone()));
+                #[cfg(test)]
+                ensure!(
+                    !self
+                        .fail_group_commit
+                        .swap(false, std::sync::atomic::Ordering::SeqCst),
+                    "stale"
+                );
+            }
+            replies
+        };
+        if !self.current() {
+            return Err(crate::node::internet::RoutesStale.into());
+        }
         let id = hex::encode(p.work.outer);
         let now = (self.clock)();
         self.store
@@ -128,7 +215,7 @@ impl IngressDispatcher for Endpoint {
                     // The replies sweep removes expired markers. Avoid a full scan per packet.
                     q.packets.retain(|_, (_, e)| *e > now);
                     q.answered.retain(|_, until| *until > now);
-                    for (packet, receipt_for) in replies {
+                    for (packet, receipt_for, group) in replies {
                         if let Some(message) = receipt_for {
                             let key = digest(&(peer, message))?;
                             if q.answered.contains_key(&key) {
@@ -137,15 +224,25 @@ impl IngressDispatcher for Endpoint {
                             q.answered.insert(key, now.saturating_add(60));
                         }
                         ensure!(packet.destination == peer, "reply scope");
+                        if let Some(group) = group {
+                            q.groups.insert(packet.id, group);
+                        }
                         q.packets
                             .insert(packet.id, (packet, now.saturating_add(86400)));
                     }
                     bound(q, peer);
+                    q.groups.retain(|id, _| q.packets.contains_key(id));
                     q.done.insert(id, now.saturating_add(HORIZON));
                     Ok(())
                 },
             )
-            .await
+            .await?;
+        self.node
+            .pending_group_replies
+            .lock()
+            .unwrap()
+            .retain(|r| r.0 != outer);
+        Ok(Delivery::Delivered)
     }
 }
 
