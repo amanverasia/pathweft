@@ -1,4 +1,5 @@
 pub(crate) mod internet;
+pub(crate) mod internet_offer;
 pub(crate) mod internet_pacing;
 use crate::apps::{AppOperation, AppPass, AppRequest, Grant, Registry};
 use crate::blocks::BlockList;
@@ -64,6 +65,9 @@ mod network_view;
 mod personal_chat;
 mod scoped;
 mod scoped_routes;
+// delivery check (D-94)
+#[path = "check.rs"]
+pub(crate) mod check;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(200);
@@ -422,6 +426,9 @@ enum SecureOutcome {
         /// answer is a stored group receipt (a duplicate or a receipt request): the
         /// caller sends it as one without asking again.
         group_receipt: bool,
+        /// delivery check (D-94): the message was handled by the check module; send its
+        /// receipt (over internet too) and then forget it from the inbox.
+        check_receipt: bool,
         via: Option<u32>,
         ack_due: Option<u32>,
     },
@@ -449,6 +456,12 @@ enum SecureOutcome {
     /// `ack_due` still sends a owed SessionAck.
     CatchUp {
         reply: Option<Box<groupmsg::DeferredCatchupReply>>,
+        ack_due: Option<u32>,
+    },
+    /// An internet-setup offer (D-95) was handled; send our descriptor back
+    /// once when `send_answer` (never for an answer, never receipted).
+    InternetOffer {
+        send_answer: bool,
         ack_due: Option<u32>,
     },
 }
@@ -491,6 +504,9 @@ enum Body {
     },
     CatchUp {
         reply: Option<Box<groupmsg::DeferredCatchupReply>>,
+    },
+    InternetOffer {
+        send_answer: bool,
     },
 }
 
@@ -1118,6 +1134,8 @@ pub(crate) struct State {
     pending: Mutex<HashMap<Uuid, Pending>>,
     outbox: Mutex<Outbox>,
     inbox: Mutex<Inbox>,
+    /// delivery check (D-94)
+    check: Arc<check::CheckState>,
     /// One personal conversation is deleted at a time (E-49).
     chat_deletion: Mutex<()>,
     apps: Option<Arc<Mutex<Registry>>>,
@@ -1406,6 +1424,8 @@ impl State {
         };
         let groups =
             crate::groups::Groups::new(&config.control_socket, owner, config.public_relay)?;
+        // delivery check (D-94)
+        let check = check::CheckState::open(&config.control_socket, owner, &identity, None);
         Ok(Self {
             name: config.name.clone(),
             group_network: groupnet::Network::open(
@@ -1456,6 +1476,8 @@ impl State {
             pending: Mutex::new(HashMap::new()),
             outbox: Mutex::new(outbox),
             inbox: Mutex::new(inbox),
+            // delivery check (D-94)
+            check,
             chat_deletion: Mutex::new(()),
             apps: None,
             app_queue_lock: tokio::sync::Mutex::new(()),
@@ -3286,7 +3308,9 @@ impl State {
                     details["source"] = json!(packet.source);
                     details["text"] = json!(text);
                     self.emit("text_received", details);
-                } else {
+                // delivery check (D-94): reserved-channel texts are consumed and forgotten
+                // by the check module and never emit this event.
+                } else if !self.check_intercept(packet.source, packet.id, None, None) {
                     self.emit("app_text_received", details);
                 }
             }
@@ -3295,7 +3319,8 @@ impl State {
             }
             Acceptance::Forgotten => {
                 self.counters.duplicates.fetch_add(1, Ordering::Relaxed);
-                return Ok(false);
+                // delivery check (D-94): answer redelivered check messages whose receipt was lost.
+                return Ok(self.check_was_received(packet.source, packet.id));
             }
         }
         Ok(true)
@@ -3689,7 +3714,8 @@ impl State {
                         .inbox
                         .lock()
                         .unwrap()
-                        .retained_from(message_id, packet.source)?;
+                        .retained_from(message_id, packet.source)?
+                        || self.check_was_received(packet.source, message_id);
                     if !known && let Some(sessions) = &self.sessions {
                         // A Hello we accepted is not in the inbox; the session file remembers it.
                         known = sessions
@@ -4627,6 +4653,19 @@ impl State {
             }
             return Ok(());
         }
+        if let SecureOutcome::InternetOffer {
+            send_answer,
+            ack_due,
+        } = outcome
+        {
+            if send_answer {
+                self.send_internet_offer_answer(key, packet.source).await;
+            }
+            if let Some(record_id) = ack_due {
+                self.send_session_ack(key, packet.source, record_id).await?;
+            }
+            return Ok(());
+        }
         if let SecureOutcome::CatchUp { reply, ack_due } = outcome {
             // The ratchet committed first, resetting the session's catch-up send credit; now
             // answer the committed request if one is due.
@@ -4647,6 +4686,7 @@ impl State {
             answer,
             group,
             group_receipt,
+            check_receipt,
             via,
             ack_due,
         } = outcome
@@ -4660,7 +4700,7 @@ impl State {
                     .unwrap()
                     .receipt(packet.source, id)
                     .is_some();
-                if internet_origin() {
+                let reply_result = if internet_origin() {
                     // A carried `group_receipt` was decided under the lock; do not ask
                     // again here, where a since-staled cache would swallow it.
                     if group.is_some()
@@ -4668,21 +4708,27 @@ impl State {
                         || (self.internet_membership(packet.source)
                             && self.group_network.knows_receipt(packet.source, id))
                     {
-                        self.group_receipt(key, id, via, group).await?;
-                    } else if self.internet_known(packet.source, id)? {
-                        self.answer_receipt(key, packet.source, id, via).await?;
+                        self.group_receipt(key, id, via, group).await
+                    } else if check_receipt || self.internet_known(packet.source, id)? {
+                        self.answer_receipt(key, packet.source, id, via).await
+                    } else {
+                        Ok(())
                     }
                 } else if contact_mailbox {
-                    self.answer_contact_mailbox(key, id, via).await?;
+                    self.answer_contact_mailbox(key, id, via).await
                 } else if group.is_some()
                     || group_receipt
                     || (packet.remaining_hops == 0
                         && self.group_network.knows_receipt(packet.source, id))
                 {
-                    self.group_receipt(key, id, via, group).await?;
+                    self.group_receipt(key, id, via, group).await
                 } else {
-                    self.answer_receipt(key, packet.source, id, via).await?;
+                    self.answer_receipt(key, packet.source, id, via).await
+                };
+                if check_receipt {
+                    self.check_forget(packet.source, id);
                 }
+                reply_result?;
             }
             if let Some(record_id) = ack_due {
                 self.send_session_ack(key, packet.source, record_id).await?;
@@ -4780,6 +4826,7 @@ impl State {
                 answer: None,
                 group: None,
                 group_receipt: false,
+                check_receipt: false,
                 via: None,
                 ack_due: None,
             }),
@@ -4831,10 +4878,13 @@ impl State {
             SecureStep::Duplicate { answer, group, via } => {
                 self.router.lock().unwrap().confirm_delivery(packet.id);
                 self.counters.duplicates.fetch_add(1, Ordering::Relaxed);
+                let check_receipt =
+                    answer.is_some_and(|id| self.check_was_received(packet.source, id));
                 Ok(SecureOutcome::Done {
                     answer,
                     group: None,
                     group_receipt: group,
+                    check_receipt,
                     via,
                     ack_due: None,
                 })
@@ -4907,10 +4957,15 @@ impl State {
                         reply,
                         ack_due: ack_due_session,
                     }),
+                    Body::InternetOffer { send_answer } => Ok(SecureOutcome::InternetOffer {
+                        send_answer,
+                        ack_due: ack_due_session,
+                    }),
                     Body::Group { group, answer } => Ok(SecureOutcome::Done {
                         answer,
                         group: Some(group),
                         group_receipt: false,
+                        check_receipt: false,
                         via,
                         ack_due: ack_due_session,
                     }),
@@ -4918,6 +4973,7 @@ impl State {
                         answer,
                         group: None,
                         group_receipt: false,
+                        check_receipt: false,
                         via,
                         ack_due: ack_due_session,
                     }),
@@ -4930,6 +4986,7 @@ impl State {
                             answer: None,
                             group: None,
                             group_receipt: false,
+                            check_receipt: false,
                             via,
                             ack_due: ack_due_session,
                         })
@@ -4943,13 +5000,16 @@ impl State {
                             answer: None,
                             group: None,
                             group_receipt: false,
+                            check_receipt: false,
                             via,
                             ack_due: ack_due_session,
                         })
                     }
                     Body::Request { message_id, group } => {
                         let known_group = group;
+                        let known_check = self.check_was_received(contact, message_id);
                         let known = known_group
+                            || known_check
                             || self
                                 .drops
                                 .lock()
@@ -4969,6 +5029,7 @@ impl State {
                             answer: known.then_some(message_id),
                             group: None,
                             group_receipt: known_group,
+                            check_receipt: known_check,
                             via,
                             ack_due: ack_due_session,
                         })
@@ -4977,10 +5038,12 @@ impl State {
                         match seen {
                             Seen::Forgotten => {
                                 self.counters.duplicates.fetch_add(1, Ordering::Relaxed);
+                                let check_receipt = self.check_was_received(packet.source, id);
                                 return Ok(SecureOutcome::Done {
-                                    answer: None,
+                                    answer: check_receipt.then_some(id),
                                     group: None,
                                     group_receipt: false,
+                                    check_receipt,
                                     via,
                                     ack_due: ack_due_session,
                                 });
@@ -4990,10 +5053,12 @@ impl State {
                             // the stored receipt is sent again.
                             Seen::Duplicate => {
                                 self.counters.duplicates.fetch_add(1, Ordering::Relaxed);
+                                let check_receipt = self.check_was_received(packet.source, id);
                                 return Ok(SecureOutcome::Done {
                                     answer: Some(id),
                                     group: None,
                                     group_receipt: false,
+                                    check_receipt,
                                     via,
                                     ack_due: ack_due_session,
                                 });
@@ -5004,6 +5069,7 @@ impl State {
                         self.counters
                             .secure_received
                             .fetch_add(1, Ordering::Relaxed);
+                        let mut check_receipt = false;
                         if let Some((text, channel)) = text {
                             if channel.is_none() {
                                 let mut details =
@@ -5012,6 +5078,15 @@ impl State {
                                     details["unconfirmed"] = json!(true);
                                 }
                                 self.emit("text_received", details);
+                            // delivery check (D-94): reserved-channel texts are consumed by the
+                            // check module and forgotten right after their receipt is sent.
+                            } else if self.check_intercept_keep(
+                                packet.source,
+                                id,
+                                channel.as_ref(),
+                                Some(&text),
+                            ) {
+                                check_receipt = true;
                             } else {
                                 let mut details = json!({"message_id":id});
                                 if unconfirmed {
@@ -5024,6 +5099,7 @@ impl State {
                             answer: Some(id),
                             group: None,
                             group_receipt: false,
+                            check_receipt,
                             via,
                             ack_due: ack_due_session,
                         })
@@ -5171,14 +5247,22 @@ impl State {
                         _ => {}
                     }
                 }
+                // delivery check (D-94): hook 2 -- only the reserved channel's AppText, from a
+                // pinned, unblocked contact, joins the kinds this filter lets through.
                 blocked
-                    || !matches!(
+                    || (!matches!(
                         inner,
                         Ok(Inner::Text { .. }
                             | Inner::Receipt { .. }
                             | Inner::ReceiptRequest { .. }
                             | Inner::SessionAck {})
-                    )
+                    ) && !(self.check.hook2_allows()
+                        && self.receive_contact(&packet.source).is_some()
+                        && matches!(
+                            inner,
+                            Ok(Inner::AppText { channel, .. })
+                                if check::is_check_channel(&channel)
+                        )))
             }
             Ok(inner) if blocked && !groupmsg::is_group_family_inner(&inner) => true,
             Ok(_) if blocked && !blocked_shares_group => true,
@@ -5191,6 +5275,9 @@ impl State {
             // Group messages never come by mailbox pickup (step 5).
             Ok(inner) if groupmsg::is_group_family_inner(&inner) => endpoint.is_none(),
             Ok(Inner::ContactMailbox(_)) => endpoint.is_none(),
+            // An internet offer is a direct, established-session exchange
+            // only: on mailbox pickup it is ignored and never answered.
+            Ok(Inner::InternetOffer { .. }) => endpoint.is_none(),
             Ok(Inner::GroupEvents { group_id, .. } | Inner::GroupHave { group_id, .. }) => {
                 if self
                     .group_exchange_contact(group_id, packet.source)
@@ -5427,6 +5514,15 @@ impl State {
                 },
             },
             Inner::SessionAck {} => Body::SessionAck,
+            Inner::InternetOffer { record, answer, .. } => {
+                // D-95: only from exactly the pinned, unblocked contact on
+                // its authenticated session (the key the session accepted).
+                if self.is_blocked(&packet.source) || self.contact(&packet.source) != Some(key) {
+                    return Ok(SecureStep::Blocked);
+                }
+                let send_answer = self.internet_offer_receive(key, &record, answer).await?;
+                Body::InternetOffer { send_answer }
+            }
             event @ Inner::GroupEvents { .. } => {
                 let (id, payload) = event
                     .into_payload()
@@ -5703,19 +5799,42 @@ impl State {
             ),
             None => false,
         };
+        let is_check = self.check_was_received(source, message_id);
         let reply = match (&self.sessions, secure) {
             (Some(sessions), true) => {
-                let guard = sessions.lock(source).await?;
+                let guard = match sessions.lock(source).await {
+                    Ok(guard) => guard,
+                    Err(err) => {
+                        if is_check {
+                            self.check_forget(source, message_id);
+                        }
+                        return Err(err);
+                    }
+                };
                 // E-35 (owner, 4 Dec 2026): a block can land while this waits for the contact's
                 // lock (blocking does not take it). Check under the lock, before a receipt is
                 // minted, so no ratchet key advances for a blocked contact.
                 if self.is_blocked(&source) {
+                    if is_check {
+                        self.check_forget(source, message_id);
+                    }
                     return Ok(());
                 }
-                self.reply_locked(sessions, &guard, key, source, message_id, via)?
+                match self.reply_locked(sessions, &guard, key, source, message_id, via) {
+                    Ok(reply) => reply,
+                    Err(err) => {
+                        if is_check {
+                            self.check_forget(source, message_id);
+                        }
+                        return Err(err);
+                    }
+                }
             }
             _ => Reply::Plain,
         };
+        if is_check {
+            self.check_forget(source, message_id);
+        }
         self.send_reply(key, message_id, reply).await
     }
 
@@ -6075,6 +6194,8 @@ impl State {
     fn authenticate_app(&self, pass: AppPass) -> Result<(AppChannel, Vec<NodeId>)> {
         let apps = self.apps()?.lock().unwrap();
         let grant = apps.authenticate(&pass)?;
+        // delivery check (D-94): no app pass may ever use the reserved channel.
+        self.refuse_check_channel(grant.channel)?;
         Ok((grant.channel.clone(), grant.contacts.to_vec()))
     }
 
@@ -6082,7 +6203,10 @@ impl State {
     /// read from the registry on every request, so clearing it or revoking the app stops the
     /// replies at once.
     fn authenticate_groups(&self, caller: &GroupCaller) -> Result<AppChannel> {
-        self.with_groups_grant(caller, |grant| Ok(grant.channel.clone()))
+        let channel = self.with_groups_grant(caller, |grant| Ok(grant.channel.clone()))?;
+        // delivery check (D-94): no app pass may ever use the reserved channel.
+        self.refuse_check_channel(&channel)?;
+        Ok(channel)
     }
 
     /// No awaits inside `authorized`. A desktop grant change and a local app commit are
@@ -6278,6 +6402,12 @@ impl State {
     }
 
     async fn app_request(self: &Arc<Self>, request: AppRequest) -> Response {
+        // delivery check (D-94): the reserved channel cannot be requested by an app.
+        if let AppRequest::RequestAccess { channel } = &request
+            && check::is_check_channel(channel)
+        {
+            return Response::failure("the delivery check channel is reserved");
+        }
         let result = match request {
             AppRequest::RequestAccess { channel } => self
                 .ensure_not_personal("take app access requests")
@@ -6619,6 +6749,39 @@ impl State {
     async fn request(self: &Arc<Self>, request: Request) -> Response {
         use crate::groups::Operation;
         use pathweft_core::group::EventBody;
+        // delivery check (D-94): no ordinary owner operation may send or read on the reserved
+        // channel (sends, queues, inbox reads/forgets, app clears, group creation on it, and
+        // cancelling or forgetting a check entry by id), nor approve an app for it.
+        {
+            let reserved = |channel: &Option<AppChannel>| {
+                channel.as_ref().is_some_and(check::is_check_channel)
+            };
+            let bad = match &request {
+                Request::Send { channel, .. }
+                | Request::Queue { channel, .. }
+                | Request::QueueMailbox { channel, .. }
+                | Request::Inbox { channel }
+                | Request::InboxRead { channel, .. }
+                | Request::InboxForget { channel, .. } => reserved(channel),
+                Request::GroupCreate { channel, .. } => check::is_check_channel(channel),
+                Request::InboxForgetApp { channel }
+                | Request::OutboxCancelApp { channel }
+                | Request::GroupForgetApp { channel } => check::is_check_channel(channel),
+                Request::Cancel { message_id } | Request::Forget { message_id } => {
+                    self.refuse_check_entry(*message_id).is_err()
+                }
+                Request::AppApprove { request_id, .. } => self.apps().is_ok_and(|apps| {
+                    apps.lock()
+                        .unwrap()
+                        .approved_channel(*request_id)
+                        .is_some_and(|channel| check::is_check_channel(&channel))
+                }),
+                _ => false,
+            };
+            if bad {
+                return Response::failure("the delivery check channel is reserved");
+            }
+        }
         let result = match request {
             Request::GroupCreate { name, channel } => {
                 self.group_request(None, Operation::Create { name, channel })
@@ -8436,6 +8599,10 @@ impl State {
     /// worker then deposits it); false leaves the entry on direct delivery. Apps never see the relay
     /// or the label, and a blocked contact gets nothing.
     fn try_drop_off(&self, entry: &outbox::Entry, now: u64) -> bool {
+        // delivery check (D-94): hook 3 -- check rows are never left at a mailbox.
+        if entry.channel_ref().is_some_and(check::is_check_channel) {
+            return false;
+        }
         let to = entry.packet.destination;
         if self.is_blocked(&to) || entry.packet.remaining_hops < 2 {
             return false;
@@ -8730,6 +8897,7 @@ impl State {
                 // owed SessionAck.
                 SecureOutcome::Done {
                     answer,
+                    check_receipt,
                     via,
                     ack_due,
                     ..
@@ -8737,6 +8905,9 @@ impl State {
                     let released = page.acknowledge().await;
                     if let Some(id) = answer {
                         let _ = self.answer_receipt(key, packet.source, id, via).await;
+                        if check_receipt {
+                            self.check_forget(packet.source, id);
+                        }
                     }
                     if let Some(record_id) = ack_due {
                         let _ = self.send_session_ack(key, packet.source, record_id).await;
@@ -8748,6 +8919,17 @@ impl State {
                 // requests awaiting approval, and a switch-off node leave the copy on the relay.
                 SecureOutcome::Undecryptable { ack: true, .. } => {
                     page.acknowledge().await?;
+                }
+                SecureOutcome::InternetOffer { ack_due, .. } => {
+                    // Offers never travel by mailbox pickup and are never
+                    // answered from it (the receive filter already drops
+                    // them there); release the copy and send only an owed
+                    // session ack.
+                    let released = page.acknowledge().await;
+                    if let Some(record_id) = ack_due {
+                        let _ = self.send_session_ack(key, packet.source, record_id).await;
+                    }
+                    released?;
                 }
                 SecureOutcome::Undecryptable { .. }
                 | SecureOutcome::Deferred
@@ -9918,11 +10100,21 @@ impl Node {
     /// messages move out of the saved inbox and outbox, so these never fill up with them (E-49).
     /// Other hosts keep every message in `inbox` and `outbox` until it is forgotten.
     pub async fn start_with_history(config: Config, events: EventSink) -> Result<Self> {
-        Self::start_inner_with(config, events, false, false, true).await
+        Self::start_inner_with(config, events, false, false, true, None).await
+    }
+
+    /// delivery check (D-94): as `start_with_history`, with an injected delivery-check owner
+    /// public key for tests and the Android host. Production passes the built-in key (`None`).
+    pub async fn start_with_history_and_check_key(
+        config: Config,
+        events: EventSink,
+        check_key: Option<PublicKey>,
+    ) -> Result<Self> {
+        Self::start_inner_with(config, events, false, false, true, check_key).await
     }
 
     async fn start_inner(config: Config, events: EventSink, app_access: bool) -> Result<Self> {
-        Self::start_inner_with(config, events, app_access, false, false).await
+        Self::start_inner_with(config, events, app_access, false, false, None).await
     }
 
     async fn start_inner_with(
@@ -9931,6 +10123,8 @@ impl Node {
         app_access: bool,
         quiet_catchup: bool,
         keep_history: bool,
+        // delivery check (D-94)
+        check_key: Option<PublicKey>,
     ) -> Result<Self> {
         let identity = storage::load_identity(&config.identity)?;
         config.validate(identity.id())?;
@@ -10032,6 +10226,12 @@ impl Node {
         #[cfg(not(test))]
         let _ = quiet_catchup;
         let state = Arc::new(state);
+        // delivery check (D-94): install any injected owner key, then clean up check messages
+        // a crash left in the inbox before the first packet is served.
+        if let Some(key) = check_key {
+            state.check.set_key(key);
+        }
+        state.check_startup_cleanup();
         state.links.bind_state(Arc::downgrade(&state));
         // Resolve kept group logs on a blocking worker before the receive and outbox tasks
         // start. Their authorization checks need the current introductions on the first packet.
@@ -10132,6 +10332,11 @@ impl Node {
         request: AppOperation,
     ) -> Response {
         let state = &self.state;
+        // delivery check (D-94): no host caller (including an external Android app whose
+        // package name is the reserved channel) may use the reserved channel.
+        if check::is_check_channel(&channel) {
+            return Response::failure("the delivery check channel is reserved");
+        }
         if request.needs_groups() && !groups {
             return Response::failure(APP_NO_GROUPS_PERMISSION);
         }
@@ -11095,6 +11300,21 @@ async fn serve(
                 node.expire_app_outbox();
                 node.save_reached();
                 node.outbox_wake.notify_one();
+            }
+        });
+    }
+    // delivery check (D-94): the check pass (paced sends, reports), woken by arrivals.
+    {
+        let node = state.clone();
+        background_jobs.spawn(async move {
+            let mut ticks = interval(Duration::from_secs(5));
+            ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = ticks.tick() => {},
+                    _ = node.check.wake.notified() => {},
+                }
+                node.check_pass().await;
             }
         });
     }
@@ -16090,6 +16310,8 @@ mod tests {
                 app_access,
                 quiet_catchup,
                 false,
+                // delivery check (D-94)
+                None,
             )
             .await
             .unwrap(),

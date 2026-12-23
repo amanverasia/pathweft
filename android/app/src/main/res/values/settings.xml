@@ -58,4 +58,6 @@
     <string name="settings_keys_turn_off">Turn off</string>
     <string name="settings_keys_keep_on">Keep on</string>
     <string name="settings_internet">Internet chat</string>
+    <string name="settings_internet_off">Off. For people far away</string>
+    <string name="settings_internet_open_spoken">%1$s, %2$s. Opens internet settings.</string>
 </resources>

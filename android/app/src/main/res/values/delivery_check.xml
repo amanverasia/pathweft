@@ -1,0 +1,93 @@
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- delivery check (D-94): all strings, plurals and view ids for Help test delivery. Deleted before public beta. -->
+    <item name="settings_delivery_check" type="id" />
+    <item name="settings_delivery_check_sent" type="id" />
+    <item name="delivery_check_sheet_title" type="id" />
+    <item name="delivery_check_sheet_body" type="id" />
+    <item name="delivery_check_turn_on" type="id" />
+    <item name="delivery_check_not_now" type="id" />
+    <item name="delivery_check_delete_box" type="id" />
+    <item name="delivery_check_turn_off" type="id" />
+    <item name="delivery_check_cancel" type="id" />
+    <item name="delivery_check_sent_header" type="id" />
+    <item name="delivery_check_sent_body" type="id" />
+    <item name="delivery_check_sent_participants" type="id" />
+
+    <string name="delivery_check_title">Help test delivery</string>
+    <string name="delivery_check_off">For testers. Sends test messages to other testers who turned this on, and sends the results to the Pathweft team.</string>
+    <string name="delivery_check_on_not_sent">On. Test number %1$s. Results not sent yet.</string>
+    <string name="delivery_check_on_last_sent">On. Test number %1$s. Results last sent %2$s.</string>
+    <string name="delivery_check_on_no_number_not_sent">On. Results not sent yet.</string>
+    <string name="delivery_check_on_no_number_last_sent">On. Results last sent %1$s.</string>
+    <string name="delivery_check_today_at">today at %1$s</string>
+    <string name="delivery_check_yesterday_at">yesterday at %1$s</string>
+    <string name="delivery_check_date_at">%1$s at %2$s</string>
+    <string name="delivery_check_what_is_sent">What is sent</string>
+
+    <!-- Turning on question. -->
+    <string name="delivery_check_on_title">Help test delivery?</string>
+    <string name="delivery_check_on_p1">Your phone will send short test messages to your contacts who also turned this on, about 3 times a day, one of them at night. They never appear in your chats and make no sound.</string>
+    <string name="delivery_check_on_p2">Once a day your phone sends the Pathweft team the results: when each test message left and arrived and which way it went, with your phone model and app version. Never your messages, names or keys. The results are encrypted so that only the team can read them. Cloudflare stores them for us and sees your IP address. We keep them for 90 days.</string>
+    <string name="delivery_check_on_p3">It uses a little battery and up to about half a megabyte of data a day. Turn it off at any time.</string>
+    <string name="delivery_check_not_now">Not now</string>
+    <string name="delivery_check_turn_on">Turn on</string>
+
+    <!-- Turning off question. -->
+    <string name="delivery_check_off_title">Stop helping test delivery?</string>
+    <string name="delivery_check_off_body">Test messages and results stop now.</string>
+    <string name="delivery_check_off_delete">Also delete the results already sent</string>
+    <string name="delivery_check_cancel">Cancel</string>
+    <string name="delivery_check_turn_off">Turn off</string>
+    <string name="delivery_check_failed">Could not update Help test delivery. Try again.</string>
+
+    <!-- "What is sent" page -->
+    <string name="delivery_check_sent_unavailable">Help test delivery is off or unavailable right now.</string>
+    <string name="delivery_check_sent_none_yet">No report has been made yet. Your phone prepares one report a day.</string>
+    <string name="delivery_check_sent_header_number">Test number %1$s</string>
+    <string name="delivery_check_sent_header_app">Pathweft %1$s</string>
+    <string name="delivery_check_sent_header_android">Android %1$s</string>
+    <string name="delivery_check_sent_day_today">today</string>
+    <string name="delivery_check_sent_day_yesterday">yesterday</string>
+    <string name="delivery_check_sent_day_on">on %1$s</string>
+    <string name="delivery_check_sent_day_latest">in the latest report</string>
+    <string name="delivery_check_sent_none">Sent no test messages %1$s.</string>
+    <plurals name="delivery_check_sent_total">
+        <item quantity="one">Sent %1$d test message %2$s.</item>
+        <item quantity="other">Sent %1$d test messages %2$s.</item>
+    </plurals>
+    <string name="delivery_check_arrived_with_breakdown" tools:ignore="PluralsCandidate">%1$d arrived: %2$s.</string>
+    <string name="delivery_check_arrived_plain" tools:ignore="PluralsCandidate">%1$d arrived.</string>
+    <string name="delivery_check_path_nearby_median">%1$d by Bluetooth or Wi-Fi (median %2$s)</string>
+    <string name="delivery_check_path_nearby">%1$d by Bluetooth or Wi-Fi</string>
+    <string name="delivery_check_path_internet_median">%1$d by internet relay (median %2$s)</string>
+    <string name="delivery_check_path_internet">%1$d by internet relay</string>
+    <string name="delivery_check_path_other_median">%1$d by another path (median %2$s)</string>
+    <string name="delivery_check_path_other">%1$d by another path</string>
+    <string name="delivery_check_not_arrived" tools:ignore="PluralsCandidate">%1$d did not arrive within 24 h.</string>
+    <string name="delivery_check_not_arrived_reason" tools:ignore="PluralsCandidate">%1$d did not arrive within 24 h (%2$s).</string>
+    <string name="delivery_check_skipped" tools:ignore="PluralsCandidate">%1$d skipped (previous test message still waiting).</string>
+    <string name="delivery_check_reason_no_route">no path found</string>
+    <string name="delivery_check_reason_no_relay">no relay took it</string>
+    <string name="delivery_check_reason_connect_failed">could not connect</string>
+    <string name="delivery_check_reason_receipt_timeout">no receipt arrived</string>
+    <string name="delivery_check_reason_cancelled">cancelled</string>
+    <string name="delivery_check_reason_other">could not be sent</string>
+    <string name="delivery_check_received_none">Received no test messages.</string>
+    <plurals name="delivery_check_received_total">
+        <item quantity="one">Received %1$d test message.</item>
+        <item quantity="other">Received %1$d test messages.</item>
+    </plurals>
+    <plurals name="delivery_check_phone_events">
+        <item quantity="one">Also included %1$d phone status event (app starts and network changes).</item>
+        <item quantity="other">Also included %1$d phone status events (app starts and network changes).</item>
+    </plurals>
+    <string name="delivery_check_trimmed">Older rows were left out to keep the report small.</string>
+    <string name="delivery_check_taking_part">Taking part with: %1$s (names as on this phone, never sent).</string>
+    <string name="delivery_check_taking_part_none">Taking part with: nobody yet (names as on this phone, never sent).</string>
+    <string name="delivery_check_not_taking_part">Not taking part: %1$s (has not turned it on, or has an older version).</string>
+    <string name="delivery_check_last_sent_line">Results last sent %1$s.</string>
+    <string name="delivery_check_not_sent_line">Results not sent yet.</string>
+    <string name="delivery_check_dur_s">%1$d s</string>
+    <string name="delivery_check_dur_min">%1$d min</string>
+    <string name="delivery_check_dur_h">%1$d h</string>
+</resources>

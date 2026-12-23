@@ -58,7 +58,7 @@
     <!-- 5C (A11): an invitation to an internet contact, which goes through internet relays. -->
     <string name="group_actions_invite_internet">Your invitation to %1$s goes through internet relays. It can take a while: both phones need to be online for a few exchanges before %1$s can accept it.</string>
     <!-- 5C: below the "meet" line for a contact who is not connected over the internet, once groups can use it (D-87). -->
-    <string name="group_actions_invite_far_hint">If %1$s is far away, connect with them over the internet (Add a person → Invite someone). The invitation then goes through internet relays.</string>
+    <string name="group_actions_invite_far_hint">If %1$s is far away, connect with them over the internet (Add a person → We’re far apart). The invitation then goes through internet relays.</string>
     <!-- 5E: an internet contact whose app is too old for internet group work, and internet chat turned off here. -->
     <string name="group_actions_invite_needs_update">You can’t invite %1$s over the internet yet. They may need to update Pathweft or turn on internet chat.</string>
     <string name="group_actions_internet_off">Turn on internet chat to reach members who are far away.</string>

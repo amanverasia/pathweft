@@ -1,0 +1,5 @@
+<resources>
+    <!-- The internet request page (InternetRequestsActivity), for the tests. -->
+    <item name="internet_request_name" type="id" />
+    <item name="internet_request_code" type="id" />
+</resources>

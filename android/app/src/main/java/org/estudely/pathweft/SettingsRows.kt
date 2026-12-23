@@ -22,6 +22,9 @@ import android.widget.TextView
 /** What a tap on the Settings place asks for. */
 internal interface SettingsActions {
     fun toggle(switch: SettingsSwitch, on: Boolean)
+    fun internetToggle(on: Boolean)
+    // delivery check (D-94)
+    fun deliveryCheckToggle(on: Boolean)
     fun open(target: SettingsTarget)
 }
 
@@ -45,6 +48,8 @@ internal val SETTINGS_TARGET_IDS = mapOf(
     SettingsTarget.TERMS to R.id.settings_terms,
     SettingsTarget.PRIVACY to R.id.settings_privacy,
     SettingsTarget.LICENCES to R.id.settings_licences,
+    // delivery check (D-94)
+    SettingsTarget.DELIVERY_CHECK_SENT to R.id.settings_delivery_check_sent,
 )
 
 private interface SettingsRow {
@@ -126,6 +131,114 @@ private class ToggleRow(context: Context, look: Look, private val actions: Setti
     }
 }
 
+// delivery check (D-94): switch row for "Help test delivery", matching ToggleRow's Look and TalkBack role.
+private class DeliveryCheckToggleRow(context: Context, look: Look, private val actions: SettingsActions) : LineRow(context, look), SettingsRow {
+    private val pill = PillSwitch(context, look)
+    private var item: SettingsItem.DeliveryCheckToggle? = null
+
+    init {
+        pill.isClickable = false
+        pill.isFocusable = false
+        pill.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        addView(pill, LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = -look.px(8f); bottomMargin = -look.px(8f) })
+        setOnClickListener { item?.let { actions.deliveryCheckToggle(!it.on) } }
+    }
+
+    override fun accepts(item: SettingsItem) = item is SettingsItem.DeliveryCheckToggle
+
+    override fun bind(item: SettingsItem) {
+        item as SettingsItem.DeliveryCheckToggle
+        val changed = this.item?.on != item.on
+        this.item = item
+        id = R.id.settings_delivery_check
+        title.showText(item.title)
+        text.showText(item.text)
+        pill.checked = item.on
+        contentDescription = item.title + ". " + item.text
+        if (changed) sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
+    }
+
+    override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+        super.onInitializeAccessibilityNodeInfo(info)
+        info.className = "android.widget.Switch"
+        info.isCheckable = true
+        info.isChecked = item?.on == true
+    }
+}
+
+/**
+ * The split Internet chat row (design 4.1): the words on the left open the internet page, a 1 dp divider, then the
+ * pill switch, which turns internet chat on or off. TalkBack reads the words as one button and the pill as a switch.
+ */
+private class InternetSplitRow(context: Context, private val look: Look, private val actions: SettingsActions) : LinearLayout(context), SettingsRow {
+    private val title = look.label(17.5f, look.ink, look.semibold)
+    private val text = look.label(15.5f, look.soft)
+    private val words = InternetWords(context).apply { orientation = VERTICAL }
+    private val pill = PillSwitch(context, look)
+    private val paint = Paint().apply { color = look.line }
+    private var item: SettingsItem.InternetToggle? = null
+
+    init {
+        gravity = Gravity.CENTER_VERTICAL
+        minimumHeight = look.px(64f)
+        setPadding(look.px(20f), look.px(10f), look.px(20f), look.px(10f))
+        setWillNotDraw(false)
+        text.setPadding(0, look.px(2f), 0, 0)
+        words.addView(title)
+        words.addView(text)
+        words.id = R.id.settings_internet
+        words.isClickable = true
+        words.isFocusable = true
+        words.background = look.rowTouch()
+        words.minimumHeight = look.px(48f)
+        words.gravity = Gravity.CENTER_VERTICAL
+        words.setOnClickListener { actions.open(SettingsTarget.INTERNET) }
+        addView(words, LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = look.px(12f) })
+        val divider = View(context).apply {
+            setBackgroundColor(look.line)
+            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        addView(divider, LayoutParams(1.coerceAtLeast(look.px(1f)), look.px(36f)).apply {
+            topMargin = look.px(8f); bottomMargin = look.px(8f); marginEnd = look.px(12f)
+        })
+        pill.id = R.id.settings_internet_switch
+        pill.contentDescription = context.getString(R.string.settings_internet)
+        pill.onToggle = { actions.internetToggle(it) }
+        addView(pill, LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = -look.px(8f); bottomMargin = -look.px(8f) })
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        canvas.drawRect(0f, 0f, width.toFloat(), 1f.coerceAtLeast(look.dp(1f)), paint)
+    }
+
+    override fun accepts(item: SettingsItem) = item is SettingsItem.InternetToggle
+
+    override fun bind(item: SettingsItem) {
+        item as SettingsItem.InternetToggle
+        val changed = this.item?.on != item.on && this.item != null
+        this.item = item
+        id = R.id.settings_internet_row
+        title.showText(item.title)
+        text.showText(item.text)
+        text.setTextColor(if (item.attention) look.wait else look.soft)
+        text.typeface = if (item.attention) look.semibold else look.text
+        words.contentDescription = item.description
+        pill.checked = item.on
+        if (changed) pill.sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
+    }
+
+}
+
+/** The words of the split row, read by TalkBack as one button. */
+private class InternetWords(context: Context) : LinearLayout(context) {
+    override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+        super.onInitializeAccessibilityNodeInfo(info)
+        info.className = "android.widget.Button"
+        info.isClickable = true
+    }
+}
+
 /** A row that leads on: to another screen, a dialog, or the clipboard. */
 private class LinkRow(context: Context, look: Look, private val actions: SettingsActions) : LineRow(context, look), SettingsRow {
     private val arrow = ImageView(context)
@@ -190,7 +303,10 @@ internal class SettingsRowList(private val container: ViewGroup, private val loo
     private val rows = LinkedHashMap<String, Pair<View, SettingsItem>>()
 
     private fun create(item: SettingsItem): View = when (item) {
+        is SettingsItem.InternetToggle -> InternetSplitRow(container.context, look, actions)
         is SettingsItem.Toggle -> ToggleRow(container.context, look, actions)
+        // delivery check (D-94)
+        is SettingsItem.DeliveryCheckToggle -> DeliveryCheckToggleRow(container.context, look, actions)
         is SettingsItem.Link -> LinkRow(container.context, look, actions)
         is SettingsItem.Gap -> GapRow(container.context, look)
         is SettingsItem.Caption -> CaptionRow(container.context, look)

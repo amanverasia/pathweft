@@ -106,6 +106,20 @@ impl State {
         Ok(*g)
     }
 }
+/// One offer remembered while this store was not enrolled yet. Kept in
+/// `pending-offers.json` inside the store directory (at most one per
+/// contact, 32 in total, seven days) so receiving an offer never has to
+/// fail the secure session just because enrollment has not happened yet;
+/// the first `offer_activate_pending` after `enroll()` drains it.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct PendingFileEntry {
+    pub pin: PublicKey,
+    pub record: String,
+    pub answer: bool,
+    pub expires: u64,
+    pub generation: u64,
+    pub sequence: u64,
+}
 struct Queue {
     node: Mutex<Weak<crate::node::State>>,
     disk: Arc<Semaphore>,
@@ -119,6 +133,7 @@ pub struct TransportStore {
     pub(super) id: Arc<Identity>,
     pub(super) random: Random,
     pub(super) internet_groups: bool,
+    pub(super) offer_policy: Arc<Mutex<super::offers::OfferPolicy>>,
     #[cfg(any(test, feature = "test-support"))]
     pub(super) group_delay: Option<u64>,
 }
@@ -146,6 +161,7 @@ impl TransportStore {
             id,
             random,
             internet_groups: true,
+            offer_policy: Arc::new(Mutex::new(Default::default())),
             #[cfg(any(test, feature = "test-support"))]
             group_delay: None,
         }
@@ -196,8 +212,15 @@ impl TransportStore {
             builder.recursive(true).create(&s.dir)?;
             // A lone temporary file is a crash before the first rename.
             let _ = fs::remove_file(s.dir.join("authorization.tmp"));
+            let _ = fs::remove_file(s.dir.join("pending-offers.json.tmp"));
+            // Offers remembered while unenrolled (see `store_pending_offer_file`)
+            // are the one file a first enrollment may find here; they drain
+            // on the first `offer_activate_pending`.
             ensure!(
-                fs::read_dir(&s.dir)?.next().is_none(),
+                fs::read_dir(&s.dir)?.all(|e| e
+                    .map(|e| e.file_name() == "pending-offers.json"
+                        && e.file_type().map(|t| t.is_file()).unwrap_or(false))
+                    .unwrap_or(false)),
                 "existing internet state"
             );
             s.save(&State {
@@ -270,6 +293,113 @@ impl TransportStore {
         );
         state.node = self.queue.node.lock().unwrap().clone();
         Ok(state)
+    }
+    pub(super) fn has_pending_file(&self) -> bool {
+        self.dir
+            .join("pending-offers.json")
+            .try_exists()
+            .unwrap_or(false)
+    }
+    pub(super) fn load_pending_file(&self) -> Vec<PendingFileEntry> {
+        let Ok(bytes) = fs::read(self.dir.join("pending-offers.json")) else {
+            return vec![];
+        };
+        if bytes.len() > 32 * 4096 {
+            return vec![];
+        }
+        serde_json::from_slice::<Vec<PendingFileEntry>>(&bytes).unwrap_or_default()
+    }
+    pub(super) fn save_pending_file(&self, entries: &[PendingFileEntry]) -> Result<()> {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.recursive(true).create(&self.dir)?;
+        let bytes = serde_json::to_vec(entries)?;
+        ensure!(bytes.len() <= 32 * 4096, "pending offers full");
+        let tmp = self.dir.join("pending-offers.json.tmp");
+        let mut options = OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = options.create(true).truncate(true).write(true).open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp, self.dir.join("pending-offers.json"))?;
+        File::open(&self.dir)?.sync_all()?;
+        Ok(())
+    }
+    pub(super) fn remove_pending_file(&self) {
+        let _ = fs::remove_file(self.dir.join("pending-offers.json"));
+        if let Ok(dir) = File::open(&self.dir) {
+            let _ = dir.sync_all();
+        }
+    }
+    /// Remember one offer while unenrolled, under the same bounds as an
+    /// enrolled pending offer. Caller holds the disk permit.
+    pub(super) fn store_pending_offer_file(
+        &self,
+        pin: PublicKey,
+        record: &str,
+        answer: bool,
+        now: u64,
+        policy: &super::offers::OfferPolicy,
+    ) -> super::offers::OfferDecision {
+        use super::offers::{OfferDecision, PENDING_OFFER_LIFE_S, PENDING_OFFER_TOTAL};
+        let Ok(d) = pathweft_core::internet::records::TransportDescriptor::import(record, now)
+        else {
+            return OfferDecision::Ignored;
+        };
+        let own = self.id.public_key();
+        if d.identity != pin
+            || d.target != self.id.id()
+            || d.mode != 1
+            || pin == own
+            || pin.enc_bytes() == own.enc_bytes()
+            || pin.sign_bytes() == own.sign_bytes()
+            || policy.stopped.contains(&pin)
+            || self
+                .queue
+                .node
+                .lock()
+                .unwrap()
+                .upgrade()
+                .is_some_and(|n| n.internet_blocked(pin.node_id()) || !n.permits_internet(pin))
+        {
+            return OfferDecision::Ignored;
+        }
+        let mut entries: Vec<PendingFileEntry> = self
+            .load_pending_file()
+            .into_iter()
+            .filter(|e| e.expires > now)
+            .collect();
+        if let Some(held) = entries.iter().find(|e| e.pin == pin) {
+            if (held.generation, held.sequence) >= (d.generation, d.sequence) {
+                return OfferDecision::Pending;
+            }
+        } else if entries.len() >= PENDING_OFFER_TOTAL {
+            return OfferDecision::Ignored;
+        }
+        let entry = PendingFileEntry {
+            pin,
+            record: record.to_owned(),
+            answer,
+            expires: d.expires.min(now.saturating_add(PENDING_OFFER_LIFE_S)),
+            generation: d.generation,
+            sequence: d.sequence,
+        };
+        match entries.iter_mut().find(|e| e.pin == pin) {
+            Some(old) => *old = entry,
+            None => entries.push(entry),
+        }
+        if self.save_pending_file(&entries).is_err() {
+            return OfferDecision::Ignored;
+        }
+        OfferDecision::Pending
     }
     pub(super) async fn transaction<R: Send + 'static>(
         &self,

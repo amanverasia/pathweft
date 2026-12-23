@@ -14,10 +14,18 @@ class TermsTest {
 
     /** They are read without internet. scripts/app_texts.py --check compares them with the website in a release build. */
     @Test fun bothTextsAreInTheAppAndNameTheAddressForReports() {
-        for ((name, sentence) in mapOf("terms" to "Anything that sexualises, exploits or endangers children.", "privacy" to "The app does not send us anything.")) {
+        // delivery check (D-94)
+        val privacySentence = "Nothing, unless you are a tester and turn on “Help test delivery”: then your phone sends test messages to other testers who turned it on and once a day sends us their times and paths, with your phone model, Android version and app version, encrypted, under a random number, never your messages, names or keys; Cloudflare stores them for us and sees your IP address; kept for 90 days."
+        for ((name, sentence) in mapOf("terms" to "Anything that sexualises, exploits or endangers children.", "privacy" to privacySentence)) {
             val text = File("src/main/assets/$name.html").readText()
             assertTrue(name, sentence in text && "mailto:${Terms.CONTACT}" in text)
+            if (name == "privacy") assertTrue(sentence,
+                "contacts you already added" in text && "by themselves inside your encrypted chat" in text &&
+                    "ends internet chat for one person" in text)
             assertFalse("a gap is left in $name", "{{" in text)
         }
+        val privacy = File("src/main/assets/privacy.html").readText()
+        assertTrue("children exception", "unless you turn on “Help test delivery”), we cannot see how old someone is." in privacy)
+        assertTrue("rights exception", "From the app we have nothing about you that we could show you, correct or delete, unless you turn on “Help test delivery”." in privacy)
     }
 }

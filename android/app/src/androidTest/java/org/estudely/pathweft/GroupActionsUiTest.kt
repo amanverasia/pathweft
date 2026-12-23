@@ -326,7 +326,7 @@ class GroupActionsUiTest {
         // internet groups on the waiting invitation says to meet nearby, then how to reach him from afar.
         inviteAgain("Ravi")
         find(res("group_invite_status").text("Your invitation to Ravi waits until your phone and Ravi’s phone meet nearby.\n\n" +
-            "If Ravi is far away, connect with them over the internet (Add a person → Invite someone). " +
+            "If Ravi is far away, connect with them over the internet (Add a person → We’re far apart). " +
             "The invitation then goes through internet relays."), "the waiting invitation")
 
         // (1) The only admin cannot leave, and is told why and how.
@@ -445,7 +445,7 @@ class GroupActionsUiTest {
         // Nobody here has a direct link or an internet connection, and both groups stay within the internet lane's
         // eight, so each line is the meet-nearby sentence plus the far-away hint (internet groups on).
         fun line(name: String) = find(res("group_invite_status").text("Your invitation to $name waits until your phone and $name’s phone meet nearby.\n\n" +
-            "If $name is far away, connect with them over the internet (Add a person → Invite someone). " +
+            "If $name is far away, connect with them over the internet (Add a person → We’re far apart). " +
             "The invitation then goes through internet relays."), "the invitation to $name")
         fun invite(group: String, person: Peer) = assertTrue(NodeController.submitChat(JSONObject().put("command", "group_add")
             .put("group", group).put("contact", person.id)) {}.get(30, TimeUnit.SECONDS).optBoolean("ok"))
@@ -546,7 +546,7 @@ class GroupActionsUiTest {
         gone(res("group_member_row").descStartsWith("Ravi"), "Ravi's row is gone")
         inviteAgain("Ravi")
         find(res("group_invite_status").text("Your invitation to Ravi waits until your phone and Ravi’s phone meet nearby.\n\n" +
-            "If Ravi is far away, connect with them over the internet (Add a person → Invite someone). " +
+            "If Ravi is far away, connect with them over the internet (Add a person → We’re far apart). " +
             "The invitation then goes through internet relays."), "the waiting invitation")
         picture("invite-waits-$look")
         reachable(res("group_actions_leave"), "Leave group").click()

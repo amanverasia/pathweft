@@ -1,19 +1,24 @@
 package org.estudely.pathweft
 
 import android.app.Activity
+import android.content.ClipboardManager
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.os.Bundle
 import android.os.SystemClock
+import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 
-/** One place to exchange cards in person or connect over the internet. */
+/** One place to add a person (design 4.4): together, far apart, or from a message they sent. */
 internal class AddPersonActivity : Activity() {
-    private val cards = CardScan(this)
-    private val dialogs = ContactDialogs(this, { scan() }, onInvite = { startIfStopped() })
+    private val dialogs = ContactDialogs(this, { startActivity(Intent(this, TogetherActivity::class.java)) }, onInvite = { startIfStopped() })
     private val look by lazy { Look(this) }
     private lateinit var column: LinearLayout
     private val rows = mutableMapOf<AddTarget, LinearLayout>()
@@ -27,7 +32,7 @@ internal class AddPersonActivity : Activity() {
     private var launching = false
     /**
      * Starts Pathweft from here when adding someone needs it: on a first launch nothing has started it yet. Only the
-     * guide, Invite someone and a pasted invite start it, never opening the screen, so a network the owner stopped
+     * guide, We're far apart and a pasted invite start it, never opening the screen, so a network the owner stopped
      * stays off until they ask for something that needs it.
      */
     private val start = StartFlow(this) { if (active) refresh() }
@@ -43,8 +48,18 @@ internal class AddPersonActivity : Activity() {
         super.onCreate(state)
         NodeController.initialize(this)
         setTitle(R.string.network_add_person)
-        column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, look.px(16f), 0, look.px(24f))
+        }
         column.addView(PersonHead(this, look, ::finish, null).apply { title.setText(R.string.network_add_person) })
+        // Every row is built once, in the model's order, and only rebound: a poll moves nothing under a finger.
+        card(AddTarget.TOGETHER, filled = true, icon = R.drawable.ic_people)
+        card(AddTarget.FAR_APART, filled = false, icon = R.drawable.ic_internet)
+        requestsCard()
+        row(AddTarget.GOT_INVITE, icon = R.drawable.ic_card)
+        row(AddTarget.INVITES, icon = R.drawable.ic_settings_chevron)
+        row(AddTarget.INTERNET, icon = R.drawable.ic_settings_chevron)
         setScreen(ScrollView(this).apply {
             setBackgroundColor(look.ground)
             addView(column)
@@ -127,70 +142,135 @@ internal class AddPersonActivity : Activity() {
     }
 
     private fun render(current: InternetModel) {
-        // The invite list can change even when its count stays the same.
         model = current
         val screen = AddPersonModel.build(current, ::label, ::getString) { id, count ->
             resources.getQuantityString(id, count, count)
         }
         if (shown == screen) return
-        if (shown == null) {
-            heading(R.string.add_person_internet)
-            // Keep the same views as the connection changes, including the two live regions.
-            for (target in listOf(AddTarget.INVITE, AddTarget.INTERNET, AddTarget.REQUESTS, AddTarget.INVITES)) {
-                row(target)
+        for (target in AddTarget.entries) {
+            val item = screen.rows.firstOrNull { it.target == target }
+            val view = rows.getValue(target)
+            if (item == null) view.visibility = View.GONE else {
+                view.visibility = View.VISIBLE
+                bind(if (target == AddTarget.GOT_INVITE || target == AddTarget.INVITES || target == AddTarget.INTERNET)
+                    view.getChildAt(1) as LinearLayout else view, item)
             }
-            heading(R.string.add_person_nearby)
-            screen.nearby.forEach { bind(it) }
         }
-        shown?.internet?.forEach { old ->
-            if (screen.internet.none { it.target == old.target }) rows.getValue(old.target).visibility = View.GONE
-        }
-        screen.internet.forEach { bind(it) }
         shown = screen
     }
 
-    private fun heading(id: Int) {
-        column.addView(look.label(20f, look.ink, look.bold).apply {
-            setText(id)
-            look.heading(this)
-            setPadding(look.px(20f), look.px(24f), look.px(20f), look.px(8f))
+    private fun titleText(color: Int) = look.label(17.5f, color, look.semibold).apply { letterSpacing = -0.018f }
+    private fun bodyText(color: Int) = look.internetRunning(color)
+
+    private fun iconTile(icon: Int, filled: Boolean): View = LinearLayout(this).apply {
+        gravity = Gravity.CENTER
+        background = look.chatShape(if (filled) look.tint else look.tint, 10f)
+        addView(ImageView(context).apply {
+            setImageResource(icon)
+            imageTintList = ColorStateList.valueOf(if (filled) look.live else look.live)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }, LinearLayout.LayoutParams(look.px(22f), look.px(22f)))
+    }
+
+    private fun card(target: AddTarget, filled: Boolean, icon: Int) {
+        val view = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setPadding(look.px(16f), look.px(14f), look.px(16f), look.px(14f))
+            background = look.chatRipple(look.chatShape(if (filled) look.live else look.bar))
+            isFocusable = true
+            setOnClickListener { open(target) }
+            val words = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(titleText(if (filled) look.onLive else look.ink))
+                addView(bodyText(if (filled) look.onLive else look.soft))
+            }
+            addView(iconTile(icon, filled), LinearLayout.LayoutParams(look.px(40f), look.px(40f)).apply { marginEnd = look.px(14f) })
+            addView(words, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        }
+        rows[target] = view
+        column.addView(view, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+            setMargins(look.px(20f), look.px(6f), look.px(20f), look.px(6f))
         })
     }
 
-    private fun row(target: AddTarget) = rows.getOrPut(target) {
-        LinearLayout(this).apply {
+    private fun requestsCard() {
+        val view = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
-            minimumHeight = look.px(64f)
-            setPadding(look.px(20f), look.px(10f), look.px(20f), look.px(10f))
-            val attrs = obtainStyledAttributes(intArrayOf(android.R.attr.selectableItemBackground))
-            background = if (target == AddTarget.INVITE) look.chatRipple(look.chatShape(look.live)) else attrs.getDrawable(0)
-            attrs.recycle()
-            addView(look.label(17.5f, look.ink, look.semibold))
-            addView(look.label(15.5f, look.soft))
+            setPadding(look.px(16f), look.px(14f), look.px(16f), look.px(14f))
+            background = look.chatRipple(look.chatShape(look.waitTint))
             isFocusable = true
-            setOnClickListener { open(target) }
-            if (target == AddTarget.INTERNET || target == AddTarget.INVITE) {
-                accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-            }
-            column.addView(this)
+            setOnClickListener { open(AddTarget.REQUESTS) }
+            addView(bodyText(look.ink))
+            addView(look.internetFilledButton(context, getString(R.string.add_person_review), attention = true) {
+                open(AddTarget.REQUESTS)
+            }.apply {
+                isClickable = false
+                setOnClickListener(null)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = look.px(10f) }
+            })
         }
+        rows[AddTarget.REQUESTS] = view
+        column.addView(view, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+            setMargins(look.px(20f), look.px(6f), look.px(20f), look.px(6f))
+        })
     }
 
-    private fun bind(item: AddPersonRow) {
-        val view = row(item.target)
+    private fun row(target: AddTarget, icon: Int) {
+        val wrapper = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        val view = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = look.px(64f)
+            setPadding(look.px(20f), look.px(10f), look.px(20f), look.px(10f))
+            background = look.chatRipple(null)
+            isFocusable = true
+            setOnClickListener { open(target) }
+            if (target == AddTarget.INTERNET) accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            val words = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(titleText(look.ink))
+                addView(bodyText(look.soft))
+            }
+            addView(words, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = look.px(12f) })
+            addView(ImageView(context).apply {
+                setImageResource(icon)
+                imageTintList = ColorStateList.valueOf(look.soft)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, LinearLayout.LayoutParams(look.px(20f), look.px(20f)))
+        }
+        wrapper.addView(look.internetRule(this), LinearLayout.LayoutParams(MATCH_PARENT, 1.coerceAtLeast(look.px(1f))))
+        wrapper.addView(view)
+        rows[target] = wrapper
+        column.addView(wrapper)
+    }
+
+    private fun bind(view: LinearLayout, item: AddPersonRow) {
         view.visibility = View.VISIBLE
         if (view.tag == item) return
         view.tag = item
         view.contentDescription = item.description
-        val primary = item.target == AddTarget.INVITE
-        (view.getChildAt(0) as TextView).apply {
-            text = item.title
-            setTextColor(if (primary) look.onLive else look.ink)
-        }
-        (view.getChildAt(1) as TextView).apply {
-            text = item.text
-            setTextColor(if (primary) look.onLive else if (item.tone == Tone.ATTENTION) look.wait else look.soft)
+        when (item.target) {
+            AddTarget.TOGETHER, AddTarget.FAR_APART -> {
+                val words = view.getChildAt(1) as LinearLayout
+                (words.getChildAt(0) as TextView).text = item.title
+                (words.getChildAt(1) as TextView).apply {
+                    text = item.text
+                    setTextColor(if (item.target == AddTarget.TOGETHER) look.onLive else look.soft)
+                }
+            }
+            AddTarget.REQUESTS -> (view.getChildAt(0) as TextView).text = item.title
+            else -> {
+                val words = view.getChildAt(0) as LinearLayout
+                (words.getChildAt(0) as TextView).text = item.title
+                (words.getChildAt(1) as TextView).apply {
+                    text = item.text
+                    setTextColor(if (item.tone == Tone.ATTENTION) look.wait else look.soft)
+                }
+            }
         }
     }
 
@@ -199,14 +279,21 @@ internal class AddPersonActivity : Activity() {
         inviteDeadline = null
         resumeInvite = false
         when (target) {
-            AddTarget.SCAN -> scan()
-            AddTarget.PASTE -> dialogs.showAdd()
-            AddTarget.CARD -> dialogs.showMyCard()
-            AddTarget.INTERNET -> startActivity(Intent(this, InternetSettingsActivity::class.java))
-            AddTarget.INVITE -> awaitInvite()
+            AddTarget.TOGETHER -> startActivity(Intent(this, TogetherActivity::class.java))
+            AddTarget.FAR_APART -> awaitInvite()
             AddTarget.REQUESTS -> startActivity(Intent(this, InternetRequestsActivity::class.java))
+            AddTarget.GOT_INVITE -> gotInvite()
             AddTarget.INVITES -> activeInvites(model.data.rows("invites"), ::refresh)
+            AddTarget.INTERNET -> startActivity(Intent(this, InternetSettingsActivity::class.java))
         }
+    }
+
+    /** One tap reads the clipboard and checks a card or invite there; with nothing usable, the paste sheet opens. */
+    private fun gotInvite() {
+        val clip = getSystemService(ClipboardManager::class.java).primaryClip
+        val text = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()?.trim()
+        val usable = text?.takeIf { inviteToken(it) != null || it.startsWith(QrFrameDecoder.CARD_PREFIX) }
+        if (usable != null) dialogs.check(usable) else dialogs.showAdd()
     }
 
     private fun awaitInvite(tapped: Boolean = true) {
@@ -224,7 +311,7 @@ internal class AddPersonActivity : Activity() {
             if (startIfStopped()) resumeInvite = true
         }
         val state = if (stopped && (NodeController.running || pathweftStarting())) "starting" else model.state
-        // Right after this screen started Pathweft, Android reports the network a few seconds later.
+        // Right after this screen started Pathweft, Android has not reported the network a few seconds later.
         // Counted from the start of the service, not from the questions before it.
         val settling = startAskedAt != 0L && SystemClock.elapsedRealtime() - maxOf(startAskedAt, start.startedAt) < 15_000
         when (inviteStep(state, SystemClock.elapsedRealtime() >= deadline, settling)) {
@@ -246,21 +333,9 @@ internal class AddPersonActivity : Activity() {
         resumeInvite = false
     }
 
-    private fun scan() = cards.scan(ScannerActivity.KIND_PERSON)
-
-    @Deprecated("Plain Activity result API")
-    override fun onActivityResult(code: Int, resultCode: Int, data: Intent?) {
-        @Suppress("DEPRECATION") super.onActivityResult(code, resultCode, data)
-        cards.onActivityResult(code, resultCode, data) { kind, card ->
-            when (kind) {
-                ScannerActivity.KIND_CONTACT, ScannerActivity.KIND_INTERNET_INVITE -> dialogs.check(card)
-            }
-        }
-    }
-
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
         if (start.onPermissionResult(code, permissions, results)) return
-        if (!cards.onPermissionResult(code, results)) super.onRequestPermissionsResult(code, permissions, results)
+        super.onRequestPermissionsResult(code, permissions, results)
     }
 
     companion object {

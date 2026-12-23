@@ -1092,6 +1092,20 @@ impl Inbox {
         Ok(true)
     }
 
+    // delivery check (D-94): the channel of a retained message, for the check intercept.
+    pub(crate) fn channel_of(&self, id: Uuid, source: NodeId) -> Result<Option<AppChannel>> {
+        ensure!(
+            !self.failed,
+            "inbox storage failed; restart before receipt recovery"
+        );
+        Ok(self
+            .document
+            .messages
+            .iter()
+            .find(|m| m.id() == id && m.packet.source == source)
+            .and_then(|m| m.channel.clone()))
+    }
+
     pub fn retained_from(&self, id: Uuid, source: NodeId) -> Result<bool> {
         ensure!(
             !self.failed,

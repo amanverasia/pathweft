@@ -93,7 +93,7 @@
         <dt>Other apps on your phone</dt>
         <dd>They get nothing until you allow it. Then an app gets the IDs of the people you picked for it, and it can exchange its own messages with them. It never sees your chats. What the app does with its messages is up to its maker.</dd>
         <dt>The makers of Pathweft</dt>
-        <dd>Nothing. The app does not send us anything.</dd>
+        <dd>Nothing, unless you are a tester and turn on “Help test delivery”: then your phone sends test messages to other testers who turned it on and once a day sends us their times and paths, with your phone model, Android version and app version, encrypted, under a random number, never your messages, names or keys; Cloudflare stores them for us and sees your IP address; kept for 90 days.</dd>
       </dl>
     </section>
 
@@ -119,11 +119,11 @@
 
     <section aria-labelledby="relays">
       <h2 id="relays">Optional internet chat</h2>
-      <p>“Use internet relays” is off by default. Turn it on to exchange messages with people you connect with by internet invite. Internet chat carries messages one to one and in groups of up to 8 people. In a group, your phone sends a separate encrypted copy to each member you are connected with. Group invitations and member lists travel the same way, also encrypted. Pathweft tries nearby paths first. While Pathweft is running, it can check relays and look for messages in the background, even when you are not chatting. Checks send and read back an encrypted test message. “Use mobile data” is off by default and also controls metered Wi-Fi. Internet chat pauses when Android reports roaming.</p>
-      <p><b>Who handles the traffic.</b> Independent servers called Nostr relays carry connection requests, messages and delivery confirmations. The default servers are nos.lol, relay.primal.net, nostr.mom and offchain.pub. You can add other servers, including your own, and choose “Use only relays you added”. Check the relay addresses before accepting an invite or a change from a contact. If a contact moves to other servers from Pathweft’s default list, the app accepts that by itself. It asks you about any other server.</p>
+      <p>“Internet chat” is off by default. Turn it on to exchange messages over the internet with people you connect with by an invite, or with contacts you already added: when both of you have it on and are near each other, the two phones exchange their relay addresses and internet inbox details by themselves inside your encrypted chat. “Stop” ends internet chat for one person. Internet chat carries messages one to one and in groups of up to 8 people. In a group, your phone sends a separate encrypted copy to each member you are connected with. Group invitations and member lists travel the same way, also encrypted. Pathweft tries nearby paths first. While Pathweft is running, it can check relays and look for messages in the background, even when you are not chatting. Checks send and read back an encrypted test message. “Use mobile data” is off by default and also controls metered Wi-Fi. Internet chat pauses when Android reports roaming.</p>
+      <p><b>Who handles the traffic.</b> Independent servers called Nostr relays carry connection requests, messages and delivery confirmations. The default servers are nos.lol, relay.primal.net, nostr.mom and offchain.pub. You can add other servers, including your own, and choose “Use only relays you added” under Advanced. Check the relay addresses before accepting an invite or a change from a contact. If a contact moves to other servers from Pathweft’s default list, the app accepts that by itself. It asks you about any other server.</p>
       <p><b>What they can see.</b> The connection to each relay is encrypted. The operator sees the IP address you connect from, when you connect, the times and sizes of transfers and the public inbox keys you send to or check. Pathweft uses separate keys for different contacts. A relay can link several keys on one connection and compare addresses and timing to infer who talks to whom. A relay may guess from several copies sent close together that they belong to a group, and roughly how big it is. It cannot see the group’s name, its member list or its messages. Other people can also read inbox labels and copy encrypted packets from open relays. They cannot read the messages inside.</p>
       <p><b>Keep invites private.</b> An invite contains your public identity key, a temporary inbox key, relay addresses, an expiry time and a secret for requesting a connection. Anyone with a copy, including an app you share it through, can see these details. An invite lasts up to 24 hours. Compare the code with the other person before approving a request.</p>
-      <p><b>What remains.</b> Your phone saves relay settings, keys and connection records. Turn off “Use internet relays” to stop internet chat. “Forget internet setup” removes its keys and connections from your phone. Nearby chats remain. Each operator decides how long to keep encrypted packets and logs. The mailbox limit of 7 days does not apply to these servers. Deleting a chat, switching off or uninstalling cannot recall copies already sent.</p>
+      <p><b>What remains.</b> Your phone saves relay settings, keys and connection records. Turn off “Internet chat” to stop it. “Forget internet setup”, under Advanced, removes its keys and connections from your phone. Nearby chats remain. Each operator decides how long to keep encrypted packets and logs. The mailbox limit of 7 days does not apply to these servers. Deleting a chat, switching off or uninstalling cannot recall copies already sent.</p>
     </section>
 
     <section aria-labelledby="permissions">
@@ -168,7 +168,7 @@
 
     <section aria-labelledby="children">
       <h2 id="children">Children</h2>
-      <p>Pathweft is not made for children. During the test it is for people of 18 and over. Because the app sends us nothing, we cannot see how old someone is. If you think that a child has written to us or is on our list of testers, tell us, and we will delete the data.</p>
+      <p>Pathweft is not made for children. During the test it is for people of 18 and over. Because the app sends us nothing that shows your age (and nothing at all unless you turn on “Help test delivery”), we cannot see how old someone is. If you think that a child has written to us or is on our list of testers, tell us, and we will delete the data.</p>
     </section>
 
     <section aria-labelledby="delete">
@@ -191,7 +191,7 @@
 
     <section aria-labelledby="rights">
       <h2 id="rights">Your rights</h2>
-      <p>From the app we have nothing about you that we could show you, correct or delete. For your e-mails and the list of testers you can ask us at any time what we have, and have it corrected or deleted. You can also complain to the data protection authority where you live.</p>
+      <p>From the app we have nothing about you that we could show you, correct or delete, unless you turn on “Help test delivery”. For your e-mails and the list of testers you can ask us at any time what we have, and have it corrected or deleted. You can also complain to the data protection authority where you live.</p>
       <p>European law asks us to name the reasons why we may use this data. For the list of testers it is your consent, which you can take back at any time. For your e-mails and for the website it is our interest in answering you and in keeping the site running and safe. Google and Cloudflare are companies in the USA and Fastmail is one in Australia, so the data can be handled there.</p>
     </section>
 

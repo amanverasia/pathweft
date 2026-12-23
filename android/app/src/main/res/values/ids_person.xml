@@ -16,6 +16,9 @@
     <item name="person_strict" type="id" />
     <item name="person_restart_answer" type="id" />
     <item name="person_apps" type="id" />
+    <item name="person_internet_card" type="id" />
+    <item name="person_internet_button" type="id" />
+    <item name="person_internet_plain_button" type="id" />
     <item name="person_block" type="id" />
     <item name="person_menu" type="id" />
     <item name="person_list_row" type="id" />

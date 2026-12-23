@@ -457,6 +457,17 @@ object NodeController {
         } catch (_: RejectedExecutionException) { done(failure) }
     }
 
+    // delivery check (D-94)
+    internal fun checkAsk(command: String, payload: JSONObject = JSONObject(), done: (JSONObject) -> Unit) {
+        require(command.startsWith("check_") || command == "internet_status")
+        val failure = JSONObject().put("ok", false).put("error", "check:busy")
+        try {
+            worker().execute {
+                done(runCatching { native(command, payload) }.getOrDefault(failure))
+            }
+        } catch (_: RejectedExecutionException) { done(failure) }
+    }
+
     private var lastSync = -30000L
     @Synchronized internal fun internetSync() {
         val now = android.os.SystemClock.elapsedRealtime()

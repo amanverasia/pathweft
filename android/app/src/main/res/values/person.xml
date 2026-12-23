@@ -107,5 +107,20 @@
     <string name="person_people_failed">Your people could not be read: %1$s</string>
     <string name="person_block_title">Block %1$s?</string>
     <string name="person_unblock_title">Unblock %1$s?</string>
-    <string name="person_link_internet">Internet relay</string>
+    <string name="person_internet_active_title">Internet chat</string>
+    <string name="person_internet_active_text">On · renews by itself</string>
+    <string name="person_internet_stop">Stop</string>
+    <string name="person_internet_setup">Set up</string>
+    <string name="person_internet_send_invite">Send invite</string>
+    <string name="person_internet_review">Review</string>
+    <string name="person_internet_turn_on">Turn on</string>
+    <string name="person_internet_setting_up_title">Setting up internet chat…</string>
+    <string name="person_internet_setting_up_text">Usually a few seconds. Nearby chat works meanwhile.</string>
+    <string name="person_internet_also_title">Also chat over the internet</string>
+    <string name="person_internet_not_in_reach_text">Sets itself up when you are near each other. Far apart? Send an invite.</string>
+    <string name="person_internet_waiting_text">Sets itself up when %1$s turns on internet chat and you are near each other. An older Pathweft needs an update first.</string>
+    <string name="person_internet_relays_title">%1$s uses other relays</string>
+    <string name="person_internet_stopped_title">Internet chat is stopped with %1$s</string>
+    <string name="person_internet_turn_on_text">Turns on internet chat first.</string>
+    <string name="person_internet_nothing_sent">Nothing could be sent now. Try again when you are near each other.</string>
 </resources>

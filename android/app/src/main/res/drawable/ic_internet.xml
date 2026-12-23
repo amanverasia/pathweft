@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A globe in the same 24 dp, 1.8 stroke style as the other icons. Black here: the screen tints it. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+    <path android:strokeColor="#FF000000" android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M12 21a9 9 0 1 0 0,-18a9 9 0 0 0 0,18ZM3.5 9h17M3.5 15h17M12 3a13.5 13.5 0 0 1 0,18M12 3a13.5 13.5 0 0 0 0,18" />
+</vector>

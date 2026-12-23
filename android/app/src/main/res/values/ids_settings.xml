@@ -16,6 +16,8 @@
     <item name="settings_privacy" type="id" />
     <item name="settings_licences" type="id" />
     <item name="settings_internet" type="id" />
+    <item name="settings_internet_row" type="id" />
+    <item name="settings_internet_switch" type="id" />
     <item name="settings_version" type="id" />
     <item name="raw_settings_back" type="id" />
     <item name="raw_settings_title" type="id" />

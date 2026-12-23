@@ -94,10 +94,14 @@ class PathweftService : Service() {
                         // Not when the owner stopped it while this start was still waiting.
                         if (restoring && NodeController.networkWanted(this)) notifyOff(this)
                         stopSelf()
-                    } else if (bluetooth) {
-                        // A refusal shows on the screen, as the state of Bluetooth.
-                        try { NodeController.submit("ble_start", JSONObject().put("central", central).put("wait", true)) }
-                        catch (_: java.util.concurrent.RejectedExecutionException) { }
+                    } else {
+                        // delivery check (D-94)
+                        DeliveryCheck.serviceStarted()
+                        if (bluetooth) {
+                            // A refusal shows on the screen, as the state of Bluetooth.
+                            try { NodeController.submit("ble_start", JSONObject().put("central", central).put("wait", true)) }
+                            catch (_: java.util.concurrent.RejectedExecutionException) { }
+                        }
                     }
                 }
             }
@@ -106,6 +110,8 @@ class PathweftService : Service() {
     }
     override fun onDestroy() {
         handler.removeCallbacks(poll)
+        // delivery check (D-94)
+        DeliveryCheck.serviceStopped()
         // The wish stays: onDestroy also runs when the node could not start, and the owner's stops clear it before.
         NodeController.submit("stop")
         active = false

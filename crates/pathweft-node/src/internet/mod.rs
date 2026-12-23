@@ -22,4 +22,5 @@ pub mod authorized;
 pub mod bindings;
 pub mod descriptors;
 pub mod invites;
+pub mod offers;
 pub mod transport_store;

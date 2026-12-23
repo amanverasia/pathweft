@@ -276,6 +276,13 @@ impl EventVerifier for CoreEventVerifier {
             | Payload::Hello { .. }
             | Payload::Secure { .. }
             | Payload::SessionReset { .. } => envelope.id,
+            // Delivery check (D-94): the first messages may leave before a session exists. No
+            // other app channel crosses the internet.
+            Payload::AppText { ref channel, .. }
+                if crate::node::check::is_check_channel(channel) =>
+            {
+                envelope.id
+            }
             Payload::Redelivery { packet } => {
                 if packet.source != envelope.source
                     || packet.destination != envelope.destination
@@ -296,16 +303,20 @@ impl EventVerifier for CoreEventVerifier {
                 {
                     return Ok(None);
                 }
-                if !matches!(
-                    inner,
-                    Payload::Text { .. }
-                        | Payload::GroupMsg(_)
-                        | Payload::GroupEvents { .. }
-                        | Payload::GroupHave { .. }
-                        | Payload::Hello { .. }
-                        | Payload::Secure { .. }
-                        | Payload::SessionReset { .. }
-                ) {
+                let check_text = matches!(&inner, Payload::AppText { channel, .. }
+                    if crate::node::check::is_check_channel(channel));
+                if !check_text
+                    && !matches!(
+                        inner,
+                        Payload::Text { .. }
+                            | Payload::GroupMsg(_)
+                            | Payload::GroupEvents { .. }
+                            | Payload::GroupHave { .. }
+                            | Payload::Hello { .. }
+                            | Payload::Secure { .. }
+                            | Payload::SessionReset { .. }
+                    )
+                {
                     return Ok(None);
                 }
                 packet.id

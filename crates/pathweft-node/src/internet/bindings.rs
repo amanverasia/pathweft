@@ -33,12 +33,31 @@ pub struct Snapshot {
     pub importing: Vec<PublicKey>,
     pub confirming: Vec<PublicKey>,
     pub incomplete: Vec<PublicKey>,
+    /// Automatic setup (D-95): a relay change or offered descriptor
+    /// awaiting the owner's consent, a user-stopped contact, a contact we
+    /// have sent an offer to, and a contact whose offer waits here.
+    pub proposed: Vec<PublicKey>,
+    pub stopped: Vec<PublicKey>,
+    pub offered: Vec<PublicKey>,
+    pub pending_offers: Vec<PublicKey>,
 }
 impl State {
     pub fn find_pair(&self, key: Key, now: u64) -> Result<PublicKey> {
         for (&pin, c) in &self.contacts {
             if c.blocked {
                 continue;
+            }
+            // A live contact's pending invite import listens at its parked
+            // rotated descriptor's receiving key until approval promotes it.
+            if let Some(e) = self
+                .exchanges
+                .iter()
+                .find(|e| e.pin == pin && matches!(e.phase, Phase::Import { .. }))
+                && let Some(pending) = &e.pending_ours
+                && let Ok(d) = pending.live(now)
+                && d.receiving_key == key
+            {
+                return Ok(pin);
             }
             if let Some(local) = &c.ours
                 && let Ok(d) = local.live(now)
@@ -98,7 +117,12 @@ impl TransportStore {
             importing: vec![],
             confirming: vec![],
             incomplete: vec![],
+            proposed: vec![],
+            stopped: vec![],
+            offered: vec![],
+            pending_offers: vec![],
         };
+        let offer_policy = self.offer_policy();
         for i in &st.invites {
             let (secret, key) = st.derive(Purpose::Invite(i.id), i.generation)?;
             ensure!(key == i.inbox, "invalid enrollment");
@@ -131,34 +155,64 @@ impl TransportStore {
             {
                 continue;
             }
+            if st.setup_stopped(pin, &offer_policy) {
+                out.stopped.push(pin);
+            }
+            if c.proposed.as_ref().is_some_and(|p| p.live(now).is_ok()) {
+                out.proposed.push(pin);
+            }
+            if c.offer.is_some() {
+                out.offered.push(pin);
+            }
+            if c.pending_offer.is_some() {
+                out.pending_offers.push(pin);
+            }
             let Some(local) = &c.ours else { continue };
             let d = local.historical()?;
             let (secret, key) = st.derive(Purpose::Pairwise(pin.node_id()), d.generation)?;
             ensure!(key == d.receiving_key, "invalid enrollment");
-            if d.expires <= now {
-                continue;
-            }
+            let local_live = d.expires > now;
             if let Some(e) = st.exchanges.iter().find(|e| e.pin == pin) {
                 out.valid_until = out.valid_until.min(e.expires);
-                if matches!(e.phase, Phase::Reply { .. }) {
+                if local_live && matches!(e.phase, Phase::Reply { .. }) {
                     out.confirming.push(pin)
                 }
                 // Only an unanswered import listens for an approval from a
                 // not-yet-bound signer. Duplicates after activation use the pair route.
                 if let Phase::Import { invite, .. } = &e.phase {
-                    if let Ok(i) =
-                        pathweft_core::internet::records::InternetInvite::decode(&invite.0, now)
+                    // With a parked rotated descriptor the approval inbox is
+                    // the pending key (even if the older live descriptor has
+                    // already expired); otherwise it requires a live `c.ours`.
+                    let inbox_info = if let Some(pending) = &e.pending_ours
+                        && let Ok(pd) = pending.live(now)
                     {
-                        out.introduction_relays.extend(i.relays);
+                        let (secret, key) =
+                            st.derive(Purpose::Pairwise(pin.node_id()), pd.generation)?;
+                        ensure!(key == pd.receiving_key, "invalid enrollment");
+                        Some((key, secret, pd.relays, pd.expires))
+                    } else if local_live {
+                        Some((key, secret.clone(), d.relays.clone(), d.expires))
+                    } else {
+                        None
+                    };
+                    if let Some((key, secret, relays, expires)) = inbox_info {
+                        if let Ok(i) =
+                            pathweft_core::internet::records::InternetInvite::decode(&invite.0, now)
+                        {
+                            out.introduction_relays.extend(i.relays);
+                        }
+                        out.importing.push(pin);
+                        out.pending.push(Inbox {
+                            key,
+                            secret,
+                            relays,
+                            expires: e.expires.min(expires),
+                        });
                     }
-                    out.importing.push(pin);
-                    out.pending.push(Inbox {
-                        key,
-                        secret,
-                        relays: d.relays,
-                        expires: e.expires.min(d.expires),
-                    });
                 }
+            }
+            if !local_live {
+                continue;
             }
             if let Ok((ours, peer)) = c.current(now) {
                 out.valid_until = out.valid_until.min(ours.expires).min(peer.expires);
@@ -188,6 +242,18 @@ impl TransportStore {
                     remote: peer,
                 });
             }
+        }
+        for &pin in &offer_policy.stopped {
+            if out.stopped.contains(&pin)
+                || st.contacts.get(&pin).is_some_and(|c| c.blocked)
+                || st
+                    .node
+                    .upgrade()
+                    .is_some_and(|n| n.internet_blocked(pin.node_id()) || !n.permits_internet(pin))
+            {
+                continue;
+            }
+            out.stopped.push(pin);
         }
         Ok(out)
     }

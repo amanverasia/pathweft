@@ -3878,3 +3878,342 @@ async fn a_session_start_on_an_unknown_answer_takes_the_paced_lane() {
     );
     ia.stop().await;
 }
+
+// ---- Automatic internet setup between existing contacts (D-95) ----
+
+use crate::internet::offers::OfferPolicy as SetupPolicy;
+
+const OFFER_RELAY: &str = "wss://relay-a.org/";
+
+fn setup_policy() -> SetupPolicy {
+    SetupPolicy {
+        ready: true,
+        advertised: vec![OFFER_RELAY.into()],
+        default_allowed: vec![OFFER_RELAY.into()],
+        stopped: vec![],
+    }
+}
+
+async fn offer_store(peer: &Peer, other: &Peer, policy: SetupPolicy) -> TransportStore {
+    let store = TransportStore::new(
+        &peer.dir.0.join("internet"),
+        peer.node().internet_state().internet_identity(),
+    );
+    store.enroll().await.unwrap();
+    store.pin(other.key).await.unwrap();
+    peer.node().internet_state().attach_internet(store.clone());
+    store.set_offer_policy(policy);
+    store
+}
+
+/// Both peers nearby with secure sessions established (one text each way,
+/// delivered), stores enrolled and pinned, and both sides' setup policy
+/// as given.
+async fn offer_pair(
+    ap: SetupPolicy,
+    bp: SetupPolicy,
+) -> (Peer, Peer, TransportStore, TransportStore) {
+    let mut a = Peer::new("a");
+    let mut b = Peer::new("b");
+    b.start_direct(&[&a], true).await;
+    a.start_direct(&[&b], true).await;
+    wait_for(|| {
+        a.node().status()["hello_received"] == 1 && b.node().status()["hello_received"] == 1
+    })
+    .await;
+    let id = queue_text(a.node(), b.id).await;
+    wait_for(|| owner_state(a.node(), id) == "delivered").await;
+    let id = queue_text(b.node(), a.id).await;
+    wait_for(|| owner_state(b.node(), id) == "delivered").await;
+    let sa = offer_store(&a, &b, ap).await;
+    let sb = offer_store(&b, &a, bp).await;
+    (a, b, sa, sb)
+}
+
+async fn wait_bindings(store: &TransportStore, count: usize) {
+    timeout(Duration::from_secs(12), async {
+        while store.snapshot(now()).await.unwrap().bindings.len() < count {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn both_on_and_nearby_exchange_descriptors_with_no_tap() {
+    let (a, b, sa, sb) = offer_pair(setup_policy(), setup_policy()).await;
+    let bubbles_before = (bubbles(&a), bubbles(&b));
+    assert_eq!(a.node().internet_offer_tick().await.unwrap(), 1);
+    wait_bindings(&sa, 1).await;
+    wait_bindings(&sb, 1).await;
+    // No chat bubble was made of it, and the offers took no outbox room.
+    assert_eq!((bubbles(&a), bubbles(&b)), bubbles_before);
+    // Not again after success, from either side.
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(a.node().internet_offer_tick().await.unwrap(), 0);
+    assert_eq!(b.node().internet_offer_tick().await.unwrap(), 0);
+    let sent_a = a.events_named("internet_offer_sent").len();
+    let sent_b = b.events_named("internet_offer_sent").len();
+    assert!((1..=2).contains(&sent_a), "a sent {sent_a}");
+    assert!((1..=2).contains(&sent_b), "b sent {sent_b}");
+}
+
+#[tokio::test]
+async fn simultaneous_offers_converge_without_ping_pong() {
+    let (a, b, sa, sb) = offer_pair(setup_policy(), setup_policy()).await;
+    let (ra, rb) = tokio::join!(
+        a.node().internet_offer_tick(),
+        b.node().internet_offer_tick()
+    );
+    assert!(ra.unwrap() >= 1 && rb.unwrap() >= 1);
+    wait_bindings(&sa, 1).await;
+    wait_bindings(&sb, 1).await;
+    sleep(Duration::from_millis(500)).await;
+    let (na, nb) = (
+        a.events_named("internet_offer_sent").len(),
+        b.events_named("internet_offer_sent").len(),
+    );
+    assert!(na <= 2 && nb <= 2, "ping-pong: {na}/{nb}");
+    assert_eq!(a.node().internet_offer_tick().await.unwrap(), 0);
+    assert_eq!(b.node().internet_offer_tick().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn offer_to_a_phone_with_internet_off_is_remembered_and_used_later() {
+    let (a, b, sa, sb) = offer_pair(setup_policy(), SetupPolicy::default()).await;
+    assert_eq!(a.node().internet_offer_tick().await.unwrap(), 1);
+    // b remembers one offer, imports nothing, contacts no relay, answers nothing.
+    timeout(Duration::from_secs(12), async {
+        while sb.snapshot(now()).await.unwrap().pending_offers.is_empty() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    sleep(Duration::from_millis(300)).await;
+    let snap = sb.snapshot(now()).await.unwrap();
+    assert!(snap.bindings.is_empty());
+    assert!(snap.subscriptions.is_empty());
+    assert_eq!(b.events_named("internet_offer_sent").len(), 0);
+    // a's retry is on its schedule, not a storm.
+    assert_eq!(a.node().internet_offer_tick().await.unwrap(), 0);
+    // b turns internet chat on: the remembered offer is used at once.
+    sb.set_offer_policy(setup_policy());
+    assert_eq!(b.node().internet_offer_tick().await.unwrap(), 0);
+    wait_bindings(&sb, 1).await;
+    wait_bindings(&sa, 1).await;
+}
+
+#[tokio::test]
+async fn stopped_contact_is_not_set_up_again_until_the_user_asks() {
+    let (a, b, sa, sb) = offer_pair(setup_policy(), setup_policy()).await;
+    // b's owner taps Stop for a.
+    sb.revoke_contact(a.key, false).await.unwrap();
+    assert_eq!(a.node().internet_offer_tick().await.unwrap(), 1);
+    sleep(Duration::from_millis(400)).await;
+    assert!(sb.snapshot(now()).await.unwrap().bindings.is_empty());
+    assert!(sb.snapshot(now()).await.unwrap().pending_offers.is_empty());
+    assert_eq!(sb.snapshot(now()).await.unwrap().stopped, vec![a.key]);
+    // b's owner taps Set up: setup now runs and both sides activate.
+    assert!(b.node().internet_offer_setup_now(a.key).await.unwrap());
+    wait_bindings(&sb, 1).await;
+    wait_bindings(&sa, 1).await;
+}
+
+#[tokio::test]
+async fn blocked_contact_gets_no_offer_and_its_offer_is_dropped() {
+    let (a, b, sa, sb) = offer_pair(setup_policy(), setup_policy()).await;
+    let blocked = a
+        .node()
+        .request(Request::ContactBlock { contact: b.id })
+        .await;
+    assert!(blocked.ok, "{:?}", blocked.error);
+    assert_eq!(a.node().internet_offer_tick().await.unwrap(), 0);
+    // b still tries; a drops it because b is blocked there.
+    assert_eq!(b.node().internet_offer_tick().await.unwrap(), 1);
+    sleep(Duration::from_millis(400)).await;
+    assert!(sa.snapshot(now()).await.unwrap().bindings.is_empty());
+    assert!(sb.snapshot(now()).await.unwrap().bindings.is_empty());
+}
+
+#[tokio::test]
+async fn forgotten_contact_gets_no_setup_afterwards() {
+    let (a, b, sa, sb) = offer_pair(setup_policy(), setup_policy()).await;
+    let forgotten = a
+        .node()
+        .request(Request::ContactForget { contact: b.id })
+        .await;
+    assert!(forgotten.ok, "{:?}", forgotten.error);
+    assert_eq!(a.node().internet_offer_tick().await.unwrap(), 0);
+    // b still tries; a has forgotten b and drops the offer.
+    assert_eq!(b.node().internet_offer_tick().await.unwrap(), 1);
+    sleep(Duration::from_millis(400)).await;
+    assert!(sa.snapshot(now()).await.unwrap().bindings.is_empty());
+    assert_eq!(sa.snapshot(now()).await.unwrap().stopped, vec![b.key]);
+    let _ = sb;
+}
+
+#[tokio::test]
+async fn custom_relay_offer_waits_for_consent_and_contacts_nothing() {
+    let custom_only = SetupPolicy {
+        ready: true,
+        advertised: vec![OFFER_RELAY.into()],
+        default_allowed: vec![],
+        stopped: vec![],
+    };
+    let (a, _b, sa, sb) = offer_pair(setup_policy(), custom_only).await;
+    assert_eq!(a.node().internet_offer_tick().await.unwrap(), 1);
+    timeout(Duration::from_secs(12), async {
+        while sb.snapshot(now()).await.unwrap().proposed.is_empty() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let snap = sb.snapshot(now()).await.unwrap();
+    assert_eq!(snap.proposed, vec![a.key]);
+    assert!(snap.bindings.is_empty());
+    assert!(snap.subscriptions.is_empty(), "custom relay not contacted");
+    assert_eq!(sb.relay_updates(now()).await.unwrap().len(), 1);
+    // The existing relay-change consent approves it.
+    assert!(
+        sb.relay_update_decide(a.key, true, now())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(sb.snapshot(now()).await.unwrap().bindings.len(), 1);
+    let _ = sa;
+}
+
+#[tokio::test]
+async fn unknown_inner_kind_is_malformed_no_reset_no_receipt_session_intact() {
+    let (a, b, sa, sb) = offer_pair(setup_policy(), setup_policy()).await;
+    let bubbles_before = bubbles(&b);
+    // A secure message whose inner kind this version does not know: the
+    // same receive path an older receiver takes for InternetOffer.
+    let sessions = a.node().state.sessions.as_ref().unwrap();
+    let sealed = {
+        let guard = sessions.lock(b.id).await.unwrap();
+        sessions
+            .encrypt_locked(&guard, br#"{"kind":"future_kind","x":1}"#)
+            .unwrap()
+    };
+    let packet = a
+        .node()
+        .state
+        .identity
+        .seal(b.key, Payload::secure(&sealed.header, &sealed.ciphertext))
+        .unwrap();
+    a.node().state.originate(packet, None).await.unwrap();
+    wait_for(|| b.node().status()["undecryptable"].as_u64().unwrap_or(0) >= 1).await;
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        b.node().status()["resets_sent"].as_u64(),
+        Some(0),
+        "no reset"
+    );
+    assert_eq!(
+        a.node().status()["resets_sent"].as_u64(),
+        Some(0),
+        "no reset"
+    );
+    assert_eq!(bubbles(&b), bubbles_before, "nothing stored, no receipt");
+    // The session is undisturbed: a normal text still goes through, and
+    // the offer exchange still completes afterwards.
+    let id = queue_text(a.node(), b.id).await;
+    wait_for(|| owner_state(a.node(), id) == "delivered").await;
+    assert_eq!(a.node().internet_offer_tick().await.unwrap(), 1);
+    wait_bindings(&sa, 1).await;
+    wait_bindings(&sb, 1).await;
+}
+
+#[tokio::test]
+async fn offer_to_unenrolled_phone_commits_ratchet_and_activates_after_enroll() {
+    let mut a = Peer::new("a");
+    let mut b = Peer::new("b");
+    b.start_direct(&[&a], true).await;
+    a.start_direct(&[&b], true).await;
+    wait_for(|| {
+        a.node().status()["hello_received"] == 1 && b.node().status()["hello_received"] == 1
+    })
+    .await;
+    let id = queue_text(a.node(), b.id).await;
+    wait_for(|| owner_state(a.node(), id) == "delivered").await;
+    let id = queue_text(b.node(), a.id).await;
+    wait_for(|| owner_state(b.node(), id) == "delivered").await;
+    let sa = offer_store(&a, &b, setup_policy()).await;
+    // b's store is attached but not enrolled yet.
+    let sb = TransportStore::new(
+        &b.dir.0.join("internet"),
+        b.node().internet_state().internet_identity(),
+    );
+    b.node().internet_state().attach_internet(sb.clone());
+    sb.set_offer_policy(setup_policy());
+    assert_eq!(a.node().internet_offer_tick().await.unwrap(), 1);
+    sleep(Duration::from_millis(300)).await;
+    // The ratchet committed cleanly: no rejection, and the next chat
+    // message still goes through.
+    assert_eq!(b.node().status()["resets_sent"].as_u64(), Some(0));
+    let id = queue_text(a.node(), b.id).await;
+    wait_for(|| owner_state(a.node(), id) == "delivered").await;
+    // Enrolling and activating uses the remembered offer at once.
+    sb.enroll().await.unwrap();
+    sb.pin(a.key).await.unwrap();
+    assert_eq!(b.node().internet_offer_tick().await.unwrap(), 0);
+    wait_bindings(&sb, 1).await;
+    wait_bindings(&sa, 1).await;
+}
+
+#[tokio::test]
+async fn internet_offer_by_mailbox_pickup_is_ignored_and_never_answered() {
+    let (a, b, sa, sb) = offer_pair(setup_policy(), setup_policy()).await;
+    let record = sa
+        .descriptor_export(b.key, vec![OFFER_RELAY.into()], now())
+        .await
+        .unwrap();
+    let sessions = a.node().state.sessions.as_ref().unwrap();
+    let offer = Inner::InternetOffer {
+        id: Uuid::new_v4(),
+        record,
+        answer: false,
+    };
+    let plaintext = offer.to_bytes().unwrap();
+    let sealed = {
+        let guard = sessions.lock(b.id).await.unwrap();
+        sessions.encrypt_locked(&guard, &plaintext).unwrap()
+    };
+    let payload = Payload::secure(&sealed.header, &sealed.ciphertext);
+    let packet = a
+        .node()
+        .state
+        .identity
+        .seal(b.key, payload.clone())
+        .unwrap();
+    // Mailbox pickup accepts secure transport with no endpoint, exactly
+    // as `pickup_mailbox_page` does.
+    let outcome = b
+        .node()
+        .state
+        .accept_secure_transport(a.key, &packet, &payload, None, None, None)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            SecureOutcome::Done {
+                answer: None,
+                ack_due: None,
+                ..
+            }
+        ),
+        "mailbox pickup ignores the offer"
+    );
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(b.events_named("internet_offer_sent").len(), 0);
+    let snap = sb.snapshot(now()).await.unwrap();
+    assert!(snap.bindings.is_empty());
+    assert!(snap.pending_offers.is_empty());
+    assert!(sa.snapshot(now()).await.unwrap().bindings.is_empty());
+}

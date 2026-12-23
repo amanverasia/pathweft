@@ -1,5 +1,7 @@
 package org.estudely.pathweft
 
+import android.content.res.Resources
+
 internal enum class InternetMsg {
     OFF,
     STOPPED,
@@ -61,6 +63,32 @@ internal val INTERNET_STRINGS = mapOf(
     InternetMsg.UNREADABLE to R.string.internet_unreadable,
     InternetMsg.RETRY to R.string.internet_retry,
 )
+
+/** The texts of the internet page. A JVM test checks that every entry has its text, under the name it gives. */
+internal val INTERNET_PAGE_STRINGS: Map<InternetPageMsg, Int> = mapOf(
+    InternetPageMsg.TITLE to R.string.settings_internet,
+    InternetPageMsg.SWITCH_TITLE to R.string.internet_enabled,
+    InternetPageMsg.SWITCH_TEXT to R.string.internet_enable_help,
+    InternetPageMsg.SETUP_AGAIN_TEXT to R.string.internet_missing,
+    InternetPageMsg.SETUP_AGAIN to R.string.internet_reset,
+    InternetPageMsg.RELAYS_SEE_TITLE to R.string.internet_relays_see,
+    InternetPageMsg.RELAYS_SEE_TEXT to R.string.internet_relays_see_text,
+    InternetPageMsg.HOW to R.string.internet_how,
+    InternetPageMsg.MOBILE_TITLE to R.string.internet_mobile,
+    InternetPageMsg.MOBILE_TEXT to R.string.internet_mobile_help,
+    InternetPageMsg.ADVANCED_TITLE to R.string.internet_advanced,
+    InternetPageMsg.ADVANCED_TEXT to R.string.internet_advanced_text,
+    InternetPageMsg.RELAYS_CAPTION to R.string.internet_relays,
+    InternetPageMsg.ONLY_TITLE to R.string.internet_only,
+    InternetPageMsg.ONLY_TEXT to R.string.internet_only_help,
+    InternetPageMsg.ADD_TITLE to R.string.internet_add,
+    InternetPageMsg.FORGET_TITLE to R.string.internet_forget_setup,
+    InternetPageMsg.FORGET_TEXT to R.string.internet_forget_setup_text,
+)
+
+internal class ResourceInternetPageTexts(private val resources: Resources) : InternetPageTexts {
+    override fun text(id: InternetPageMsg): String = resources.getString(INTERNET_PAGE_STRINGS.getValue(id))
+}
 
 internal fun internetError(code: String) = when (code.removePrefix("internet:")) {
     "busy" -> R.string.internet_busy

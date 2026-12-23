@@ -79,8 +79,16 @@ internal data class PersonInput(
     val failed: String? = null,
     /** The words of "Delete contact" in the menu (E-66, D-62 item 4); null leaves it out. */
     val deleteLabel: String? = null,
-    val internet: Pair<String, String>? = null,
+    /** The internet card under "Write to …" (D-95): null until the bridge was read, so nothing flashes. */
+    val internet: InternetCardInput? = null,
 ) {
+    /**
+     * [state] is the bridge's per-contact state (`active`, `setting_up`, `waiting_for_contact`,
+     * `needs_relay_consent`, `stopped`, `not_in_reach`), or null when it has no row for this person.
+     * [enabled] is internet chat on this phone. [relayHosts] are the relay names the existing consent
+     * shows, for `needs_relay_consent`. [notice] says in the card that nothing could be sent now.
+     */
+    data class InternetCardInput(val state: String?, val enabled: Boolean, val relayHosts: String? = null, val notice: String? = null)
     /** [key] is null for a blocked node ID that is not among the contacts, and for an ID nobody added. */
     data class Known(val key: String?, val name: String?, val blocked: Boolean, val hasMailboxLabel: Boolean = false)
 }
@@ -94,7 +102,8 @@ internal data class PersonLeg(val kind: Kind, val title: String, val link: Link?
     enum class Link { BLUETOOTH, WIFI, OTHER }
 }
 
-internal enum class PersonAction { STOP_INTERNET, WRITE, ANSWER_RESTART, BLOCK, UNBLOCK, RENAME, MAILBOX, REPORT, DELETE }
+internal enum class PersonAction { STOP_INTERNET, WRITE, ANSWER_RESTART, BLOCK, UNBLOCK, RENAME, MAILBOX, REPORT, DELETE,
+    INTERNET_SETUP, INTERNET_INVITE, INTERNET_REVIEW, INTERNET_TURN_ON }
 
 internal sealed interface PersonItem {
     val key: String
@@ -114,6 +123,9 @@ internal sealed interface PersonItem {
     data class Note(override val key: String, val text: String, val tone: PersonTone = PersonTone.SOFT) : PersonItem
     /** Something that waits for the owner: a sentence and one button. */
     data class Need(override val key: String, val text: String, val button: String, val action: PersonAction) : PersonItem
+    /** The internet card under "Write to …" (D-95): a plain row when [plain], otherwise a card with a small button. */
+    data class InternetCard(override val key: String, val title: String, val text: String, val button: String?,
+                            val action: PersonAction?, val plain: Boolean = false) : PersonItem
     /** The strict choice: whether new keys of the person wait for the owner's answer. [state] is what TalkBack says of it. */
     data class Strict(override val key: String, val title: String, val text: String, val on: Boolean, val state: String) : PersonItem
     data class Block(override val key: String, val label: String, val action: PersonAction) : PersonItem
@@ -128,7 +140,10 @@ internal data class PersonScreen(
 
 /** Every text of the page and the list. The Android side reads them from `res/values/person.xml`. */
 internal enum class PersonMsg {
-    LINK_INTERNET,
+    INTERNET_ACTIVE_TITLE, INTERNET_ACTIVE_TEXT, INTERNET_STOP, INTERNET_SETUP, INTERNET_SEND_INVITE,
+    INTERNET_REVIEW, INTERNET_TURN_ON, INTERNET_SETTING_UP_TITLE, INTERNET_SETTING_UP_TEXT,
+    INTERNET_ALSO_TITLE, INTERNET_NOT_IN_REACH_TEXT, INTERNET_WAITING_TEXT, INTERNET_RELAYS_TITLE,
+    INTERNET_STOPPED_TITLE, INTERNET_TURN_ON_TEXT, INTERNET_NOTHING_SENT,
     STATUS_PATH_OPEN, STATUS_PATH_DIRECT, STATUS_PATH_HOPS, STATUS_PATH_THROUGH_OTHERS, STATUS_FIXED, STATUS_FIXED_TEXT,
     STATUS_NO_PATH, STATUS_LOOKING, STATUS_OFF, STATUS_OFF_TEXT, STATUS_STARTING, STATUS_BLOCKED, STATUS_BLOCKED_TEXT,
     STATUS_NOT_CONTACT, STATUS_NOT_CONTACT_TEXT, BLOCKED_MEMBER,
@@ -192,6 +207,9 @@ internal object PersonModel {
         if (known == null && input.failed != null) items += status(texts.text(PersonMsg.PEOPLE_FAILED, input.failed), PersonTone.ATTENTION)
         if (known != null) items += path(input, reply, name, contact, blocked, clock, texts)
         if (contact && !blocked) items += PersonItem.Write("write", texts.text(PersonMsg.WRITE_TO, name))
+        // The one internet card, right under Write (D-95). Never for a blocked person or one who is no contact:
+        // their card is not a contact's card, so nothing is set up for them.
+        if (contact && !blocked) input.internet?.let { internetCard(it, name, texts)?.let { card -> items += card } }
         if (known != null) {
             items += code(input.code, name, contact, texts)
             if (contact && !blocked) items += keys(input, name, clock, texts)
@@ -201,10 +219,6 @@ internal object PersonModel {
                 else -> (listOf(texts.text(PersonMsg.APPS_CHAT)) + input.apps.orEmpty()).joinToString(", ")
             }
             items += PersonItem.Fact("apps", texts.text(PersonMsg.APPS_TITLE, name), apps)
-            // Blocking removes the person's mailbox label at the owner's relay: say that there is one.
-            if (contact && !blocked) input.internet?.let { (state, stop) ->
-                items += PersonItem.Need("internet", texts.text(PersonMsg.LINK_INTERNET) + " · " + state, stop, PersonAction.STOP_INTERNET)
-            }
             if (known.hasMailboxLabel && !blocked) items += PersonItem.Note("mailbox", texts.text(PersonMsg.MAILBOX_ACTIVE, name))
             items += if (blocked) PersonItem.Block("block", texts.text(PersonMsg.UNBLOCK, name), PersonAction.UNBLOCK)
             else PersonItem.Block("block", texts.text(PersonMsg.BLOCK, name), PersonAction.BLOCK)
@@ -217,6 +231,30 @@ internal object PersonModel {
             input.deleteLabel?.takeIf { contact }?.let { PersonAction.DELETE to it },
         )
         return PersonScreen(name, items, menu)
+    }
+
+    /** The internet card for one bridge state (D-95). An unknown state shows no card rather than a wrong one. */
+    private fun internetCard(input: PersonInput.InternetCardInput, name: String, texts: PersonTexts): PersonItem.InternetCard? {
+        fun card(title: String, text: String, button: String? = null, action: PersonAction? = null, plain: Boolean = false) =
+            PersonItem.InternetCard("internet", title, text, button, action, plain)
+        fun notInReach() = card(texts.text(PersonMsg.INTERNET_ALSO_TITLE), texts.text(PersonMsg.INTERNET_NOT_IN_REACH_TEXT),
+            texts.text(PersonMsg.INTERNET_SEND_INVITE), PersonAction.INTERNET_INVITE)
+        if (!input.enabled) {
+            return card(texts.text(PersonMsg.INTERNET_ALSO_TITLE),
+                texts.text(PersonMsg.INTERNET_TURN_ON_TEXT), texts.text(PersonMsg.INTERNET_TURN_ON), PersonAction.INTERNET_TURN_ON)
+        }
+        return when (input.state) {
+            "active" -> card(texts.text(PersonMsg.INTERNET_ACTIVE_TITLE), texts.text(PersonMsg.INTERNET_ACTIVE_TEXT),
+                texts.text(PersonMsg.INTERNET_STOP), PersonAction.STOP_INTERNET, plain = true)
+            "setting_up" -> card(texts.text(PersonMsg.INTERNET_SETTING_UP_TITLE), texts.text(PersonMsg.INTERNET_SETTING_UP_TEXT))
+            "waiting_for_contact" -> card(texts.text(PersonMsg.INTERNET_ALSO_TITLE), texts.text(PersonMsg.INTERNET_WAITING_TEXT, name))
+            "needs_relay_consent" -> card(texts.text(PersonMsg.INTERNET_RELAYS_TITLE, name), input.relayHosts.orEmpty(),
+                texts.text(PersonMsg.INTERNET_REVIEW), PersonAction.INTERNET_REVIEW)
+            "stopped" -> card(texts.text(PersonMsg.INTERNET_STOPPED_TITLE, name), input.notice.orEmpty(),
+                texts.text(PersonMsg.INTERNET_SETUP), PersonAction.INTERNET_SETUP)
+            "not_in_reach", null -> notInReach()
+            else -> null
+        }
     }
 
     private fun status(title: String, tone: PersonTone, vararg lines: Pair<String, PersonTone>?): PersonItem.Status {

@@ -1029,6 +1029,11 @@ impl Worker {
             status.insert(id, MessageStatus::Pending);
             match self.row(&mut book, &row, &target, guard, expires).await {
                 Ok(state) => {
+                    // delivery check (D-94): note the first internet publication for the
+                    // check log (the node otherwise never learns this time).
+                    if state == MessageStatus::WaitingForRecipient {
+                        self.endpoint.node.check_internet_published(id, self.now());
+                    }
                     status.insert(id, state);
                 }
                 Err(_) => self.note(true),

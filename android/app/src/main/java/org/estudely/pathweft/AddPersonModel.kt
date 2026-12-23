@@ -24,7 +24,7 @@ internal fun inviteStep(state: String, timedOut: Boolean = false, networkSettlin
     else -> InviteStep.RETRY
 }
 
-internal enum class AddTarget { SCAN, PASTE, CARD, INTERNET, INVITE, REQUESTS, INVITES }
+internal enum class AddTarget { TOGETHER, FAR_APART, REQUESTS, GOT_INVITE, INVITES, INTERNET }
 
 internal data class AddPersonRow(
     val target: AddTarget,
@@ -34,7 +34,7 @@ internal data class AddPersonRow(
     val tone: Tone,
 )
 
-internal data class AddPersonScreen(val nearby: List<AddPersonRow>, val internet: List<AddPersonRow>)
+internal data class AddPersonScreen(val rows: List<AddPersonRow>)
 
 /** Only visible rows take part in equality, so a status poll need not move TalkBack focus. */
 internal object AddPersonModel {
@@ -45,26 +45,67 @@ internal object AddPersonModel {
         plural: (Int, Int) -> String,
     ): AddPersonScreen {
         val spoken = string(R.string.settings_row_spoken)
-        fun row(target: AddTarget, titleId: Int, text: String, tone: Tone = Tone.NORMAL): AddPersonRow {
-            val title = string(titleId)
-            return AddPersonRow(target, title, text, spoken.format(title, text), tone)
-        }
+        fun row(target: AddTarget, title: String, text: String, tone: Tone = Tone.NORMAL): AddPersonRow =
+            AddPersonRow(target, title, text, spoken.format(title, text), tone)
 
-        val nearby = listOf(
-            row(AddTarget.SCAN, R.string.add_person_scan_title, string(R.string.add_person_scan_text)),
-            row(AddTarget.PASTE, R.string.add_person_paste_title, string(R.string.add_person_paste_text)),
-            row(AddTarget.CARD, R.string.add_person_show_card, string(R.string.add_person_card_text)),
-        )
-        val internet = buildList {
-            add(row(AddTarget.INVITE, R.string.internet_invite, string(R.string.add_person_invite_text)))
-            add(row(AddTarget.INTERNET, R.string.settings_internet, internetLabel(model ?: InternetModel()),
+        val state = model?.state ?: "off"
+        val farText = string(when {
+            state == "on" -> R.string.add_person_far_on_text
+            state == "off" -> R.string.add_person_far_off_text
+            else -> R.string.add_person_far_wait_text
+        })
+        val rows = buildList {
+            add(row(AddTarget.TOGETHER, string(R.string.add_person_together_title), string(R.string.add_person_together_text)))
+            add(row(AddTarget.FAR_APART, string(R.string.add_person_far_title), farText))
+            if (model != null && model.state != "off" && model.requests > 0) {
+                add(row(AddTarget.REQUESTS,
+                    plural(R.plurals.internet_waiting, model.requests), string(R.string.add_person_review)))
+            }
+            add(row(AddTarget.GOT_INVITE, string(R.string.add_person_got_invite_title), string(R.string.add_person_got_invite_text)))
+            if (model != null && model.state != "off") {
+                val invites = model.data.optJSONArray("invites")?.length() ?: 0
+                if (invites > 0) add(row(AddTarget.INVITES, string(R.string.internet_invites),
+                    plural(R.plurals.add_person_invites_text, invites)))
+            }
+            add(row(AddTarget.INTERNET, string(R.string.settings_internet), internetLabel(model ?: InternetModel()),
                 tone = if (model?.attention == true) Tone.ATTENTION else Tone.NORMAL))
-            if (model == null || model.state == "off") return@buildList
-            if (model.requests > 0) add(row(AddTarget.REQUESTS, R.string.add_person_requests,
-                plural(R.plurals.internet_waiting, model.requests)))
-            val invites = model.data.optJSONArray("invites")?.length() ?: 0
-            if (invites > 0) add(row(AddTarget.INVITES, R.string.internet_invites, plural(R.plurals.add_person_invites_text, invites)))
         }
-        return AddPersonScreen(nearby, internet)
+        return AddPersonScreen(rows)
     }
+}
+
+/**
+ * The "Also chat over the internet" switch of the Add sheet (design 4.5, D-95), with no Android types.
+ *
+ * On here: the switch starts on, and leaving it on needs no further action (the phones set it up by
+ * themselves). Turning it off for this person stops internet chat for them after the contact is saved.
+ * Off here: the switch starts off; turning it on asks for the Turn on sheet and changes nothing until
+ * that sheet's own Turn on tap has answered, so cancelling it leaves the switch off.
+ */
+internal class AddInternetSwitch(internetOn: Boolean) {
+    var internetOnNow = internetOn
+        private set
+    var on = internetOn
+        private set
+
+    enum class Toggle { APPLIED, NEEDS_TURN_ON_SHEET }
+    enum class AfterAdd { NOTHING, REVOKE_AFTER_ADD }
+
+    /** Which explanatory text the sheet shows under the switch. */
+    enum class TextKind { ON, OFF }
+    val textKind: TextKind get() = if (internetOnNow) TextKind.ON else TextKind.OFF
+
+    fun toggle(requested: Boolean): Toggle {
+        if (requested && !internetOnNow) return Toggle.NEEDS_TURN_ON_SHEET
+        on = requested
+        return Toggle.APPLIED
+    }
+
+    /** The Turn on sheet was confirmed and internet chat is on now: the switch goes on with it. */
+    fun sheetTurnedOn() {
+        internetOnNow = true
+        on = true
+    }
+
+    fun afterAdd(): AfterAdd = if (!on && internetOnNow) AfterAdd.REVOKE_AFTER_ADD else AfterAdd.NOTHING
 }

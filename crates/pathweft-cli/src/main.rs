@@ -171,6 +171,20 @@ enum Command {
         #[arg(long)]
         via: SocketAddr,
     },
+    // delivery check (D-94): create the owner's delivery-check key file (mode 0600, never
+    // overwritten) and print only the public key.
+    #[command(name = "check-keygen")]
+    CheckKeygen {
+        #[arg(long)]
+        key: PathBuf,
+    },
+    // delivery check (D-94): open sealed delivery-check reports, one JSON per line.
+    #[command(name = "check-open")]
+    CheckOpen {
+        #[arg(long)]
+        key: PathBuf,
+        files: Vec<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -748,6 +762,26 @@ async fn main() -> Result<()> {
                 )
                 .await?
             );
+        }
+        // delivery check (D-94)
+        Command::CheckKeygen { key } => {
+            println!("{}", node::check_keygen(&key)?);
+        }
+        // delivery check (D-94): print every report that opens, then fail if any did not.
+        Command::CheckOpen { key, files } => {
+            let mut failed = false;
+            for file in &files {
+                match node::check_open_report(&key, file) {
+                    Ok(opened) => println!("{opened}"),
+                    Err(error) => {
+                        failed = true;
+                        eprintln!("{}: {error:#}", file.display());
+                    }
+                }
+            }
+            if failed {
+                bail!("some sealed reports could not be opened");
+            }
         }
     }
     Ok(())

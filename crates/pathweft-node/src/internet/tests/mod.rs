@@ -3296,6 +3296,34 @@ async fn redelivery_deduplicates_inner_message_and_rejects_disallowed_payloads()
     );
     assert_eq!(disp2.dispatched.lock().await.len(), 1);
 
+    // A delivery check message sent before a session exists passes, first and redelivered (D-94):
+    // dropping it here loses it, because the relay has already accepted it.
+    let check = alice
+        .seal(
+            bob.public_key(),
+            Payload::AppText {
+                channel: crate::node::check::check_channel(),
+                text: "on".into(),
+            },
+        )
+        .unwrap();
+    let redelivered_check = alice
+        .seal(
+            bob.public_key(),
+            Payload::Redelivery {
+                packet: check.clone(),
+            },
+        )
+        .unwrap();
+    for env in [&check, &redelivered_check] {
+        let work = verifier
+            .verify(wrap_env(env), now)
+            .await
+            .unwrap()
+            .expect("a check message passes the internet filter");
+        assert_eq!(work.message, *check.id.as_bytes());
+    }
+
     // Disallowed personal/group/app payloads and invalid nested redeliveries are rejected.
     let app_text = alice
         .seal(
@@ -3342,8 +3370,17 @@ async fn redelivery_deduplicates_inner_message_and_rejects_disallowed_payloads()
         )
         .unwrap();
 
+    let redelivered_app_text = alice
+        .seal(
+            bob.public_key(),
+            Payload::Redelivery {
+                packet: app_text.clone(),
+            },
+        )
+        .unwrap();
     for env in [
         app_text,
+        redelivered_app_text,
         redelivered_receipt,
         nested_redelivery,
         redelivered_wrong_recipient,

@@ -1,3 +1,4 @@
+import java.io.File
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins { id("com.android.application") }
@@ -7,6 +8,16 @@ val isolatedApproval = providers.gradleProperty("pathweftIsolatedApproval").orNu
 require(pathweftAbis.isNotEmpty() && pathweftAbis.all { it in setOf("arm64-v8a", "x86_64") }) {
     "pathweftAbis must contain arm64-v8a and/or x86_64"
 }
+// delivery check (D-94): optional 32-hex app key read from a local file, never checked in or printed.
+val checkAppKey = providers.gradleProperty("pathweftCheckAppKeyFile").orNull?.let { path ->
+    val keyFile = File(path).let { if (it.isAbsolute) it else rootProject.file(path) }
+    require(keyFile.isFile) { "pathweftCheckAppKeyFile does not exist or is not a file" }
+    val value = keyFile.readText().trim()
+    require(Regex("^[0-9a-f]{32}$").matches(value)) {
+        "pathweftCheckAppKeyFile must contain 32 lowercase hex characters"
+    }
+    value
+} ?: ""
 
 android {
     namespace = "org.estudely.pathweft"
@@ -17,11 +28,13 @@ android {
         applicationId = "com.pathweft.app"
         minSdk = 26
         targetSdk = 37
-        versionCode = 17
-        versionName = "0.3.14"
+        versionCode = 18
+        versionName = "0.3.15"
         ndk { abiFilters += pathweftAbis }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         manifestPlaceholders["pathweftLabel"] = "Pathweft"
+        // delivery check (D-94)
+        buildConfigField("String", "CHECK_APP_KEY", "\"$checkAppKey\"")
     }
     buildFeatures { buildConfig = true }
     buildTypes {

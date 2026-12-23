@@ -70,6 +70,7 @@ class SettingsModelTest {
     private fun screen(input: SettingsInput) = SettingsModel.build(input, SettingsXmlTexts)
     private fun SettingsScreen.toggle(switch: SettingsSwitch) = items.filterIsInstance<SettingsItem.Toggle>().single { it.switch == switch }
     private fun SettingsScreen.link(target: SettingsTarget) = items.filterIsInstance<SettingsItem.Link>().single { it.target == target }
+    private fun SettingsScreen.internet() = items.filterIsInstance<SettingsItem.InternetToggle>().single()
 
     // As drawn.
 
@@ -77,9 +78,9 @@ class SettingsModelTest {
         val shown = screen(input())
         assertEquals("Settings", shown.title)
         assertEquals(listOf("Start by itself", "Find paths by itself", "Protect every link", "Change keys as you write",
-            "Blocked people", "Mailbox", "Internet chat", "Feeds", "Your ID", "Log, fixed routes and raw settings",
+            "Internet chat", "Blocked people", "Mailbox", "Feeds", "Your ID", "Log, fixed routes and raw settings",
             "Show the guide", "Report a person or a problem", "Terms of use", "Privacy policy", "Open-source licences"),
-            shown.items.mapNotNull { (it as? SettingsItem.Toggle)?.title ?: (it as? SettingsItem.Link)?.title })
+            shown.items.mapNotNull { (it as? SettingsItem.Toggle)?.title ?: (it as? SettingsItem.InternetToggle)?.title ?: (it as? SettingsItem.Link)?.title })
         assertEquals(listOf("Also after the phone restarts", "Asks devices nearby for a way to your people",
             "Encrypts each hop. Devices without it are refused", "Experimental, not yet checked by outside experts"),
             shown.items.filterIsInstance<SettingsItem.Toggle>().map { it.text })
@@ -102,11 +103,22 @@ class SettingsModelTest {
     // The switches.
 
     @Test fun internetRowReflectsCurrentState() {
-        for (state in listOf("Off", "Starting…", "On · 2 relays", "Paused while roaming", "Checking relays…")) {
-            val row = screen(input().copy(internetText = state)).link(SettingsTarget.INTERNET)
+        // Off: the split row says so in its own words, and the switch is off.
+        val off = screen(input().copy(internetText = "Off", internetOn = false, internetOff = true)).internet()
+        assertEquals("Off. For people far away", off.text)
+        assertFalse(off.on)
+        assertFalse(off.attention)
+        assertEquals("Internet chat, Off. For people far away. Opens internet settings.", off.description)
+        for (state in listOf("Starting…", "On · 2 relays", "Paused while roaming", "Checking relays…")) {
+            val row = screen(input().copy(internetText = state, internetOn = true)).internet()
             assertEquals(state, row.text)
-            assertEquals("Internet chat, $state", row.description)
+            assertTrue(row.on)
+            assertEquals("Internet chat, $state. Opens internet settings.", row.description)
         }
+        // Attention (for example a blocked network) is carried on the row, for the attention colour.
+        val attention = screen(input().copy(internetText = "Allow background data for Pathweft in Android settings.", internetOn = true, internetAttention = true)).internet()
+        assertTrue(attention.attention)
+        assertEquals("Internet chat", attention.title)
     }
 
     @Test fun theNodeSwitchesAreOnUnlessTheSavedSettingsSayFalse() {

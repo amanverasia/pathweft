@@ -667,6 +667,80 @@ fn session_ack_is_a_strict_payload_free_inner_message() {
     }
 }
 
+#[test]
+fn internet_offer_is_secure_only_bounded_and_unknown_to_older_versions() {
+    let record = format!("pathweft:internet-descriptor/1/{}", "A".repeat(64));
+    let id = Uuid::new_v4();
+    let offer = Inner::InternetOffer {
+        id,
+        record: record.clone(),
+        answer: false,
+    };
+    assert_eq!(offer.id(), Some(id));
+    assert_eq!(offer.target(), None);
+    // Secure only: no plaintext payload form in either direction.
+    assert_eq!(offer.clone().into_payload(), None);
+    let bytes = offer.to_bytes().unwrap();
+    assert_eq!(Inner::from_bytes(&bytes).unwrap(), offer);
+    // Bounds: nil id, empty, oversize and a foreign prefix are refused.
+    for bad in [
+        Inner::InternetOffer {
+            id: Uuid::nil(),
+            record: record.clone(),
+            answer: false,
+        },
+        Inner::InternetOffer {
+            id,
+            record: String::new(),
+            answer: false,
+        },
+        Inner::InternetOffer {
+            id,
+            record: format!("pathweft:internet-descriptor/1/{}", "A".repeat(2135)),
+            answer: false,
+        },
+        Inner::InternetOffer {
+            id,
+            record: "pwd1.AAAA".into(),
+            answer: true,
+        },
+    ] {
+        assert!(bad.validate().is_err(), "{bad:?}");
+        assert!(bad.to_bytes().is_err(), "{bad:?}");
+    }
+    // The bound is the encoded text length: a record of exactly
+    // MAX_INTERNET_OFFER_RECORD_BYTES characters is still accepted.
+    use crate::secure::MAX_INTERNET_OFFER_RECORD_BYTES;
+    let max_record = format!(
+        "pathweft:internet-descriptor/1/{}",
+        "A".repeat(MAX_INTERNET_OFFER_RECORD_BYTES - 31)
+    );
+    assert_eq!(max_record.len(), MAX_INTERNET_OFFER_RECORD_BYTES);
+    let at_most = Inner::InternetOffer {
+        id,
+        record: max_record,
+        answer: false,
+    };
+    assert!(at_most.validate().is_ok());
+    // An extra field is refused (deny_unknown_fields on the tagged enum).
+    let mut value: serde_json::Value = serde_json::to_value(&offer).unwrap();
+    value["extra"] = json!(1);
+    assert!(Inner::from_bytes(value.to_string().as_bytes()).is_err());
+    // An older receiver (the inner kinds up to 0.3.14, mirrored here) cannot
+    // parse this kind at all: its parse fails, which the node treats as
+    // malformed with no reset and no receipt.
+    #[derive(Deserialize)]
+    #[allow(dead_code)]
+    #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+    enum OldInner {
+        Text { id: Uuid, text: String },
+        Receipt { message_id: Uuid },
+        ReceiptRequest { message_id: Uuid },
+        SessionAck {},
+    }
+    assert!(serde_json::from_slice::<OldInner>(&bytes).is_err());
+}
+
 // ---- seal_with_id ----------------------------------------------------------------------------
 
 #[test]

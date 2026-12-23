@@ -4,7 +4,22 @@ import android.content.res.Resources
 
 /** The texts of the page of one person and of the list of people, from `res/values/person.xml`. A JVM test checks that every entry has its text. */
 internal val PERSON_STRINGS: Map<PersonMsg, Int> = mapOf(
-    PersonMsg.LINK_INTERNET to R.string.person_link_internet,
+    PersonMsg.INTERNET_ACTIVE_TITLE to R.string.person_internet_active_title,
+    PersonMsg.INTERNET_ACTIVE_TEXT to R.string.person_internet_active_text,
+    PersonMsg.INTERNET_STOP to R.string.person_internet_stop,
+    PersonMsg.INTERNET_SETUP to R.string.person_internet_setup,
+    PersonMsg.INTERNET_SEND_INVITE to R.string.person_internet_send_invite,
+    PersonMsg.INTERNET_REVIEW to R.string.person_internet_review,
+    PersonMsg.INTERNET_TURN_ON to R.string.person_internet_turn_on,
+    PersonMsg.INTERNET_SETTING_UP_TITLE to R.string.person_internet_setting_up_title,
+    PersonMsg.INTERNET_SETTING_UP_TEXT to R.string.person_internet_setting_up_text,
+    PersonMsg.INTERNET_ALSO_TITLE to R.string.person_internet_also_title,
+    PersonMsg.INTERNET_NOT_IN_REACH_TEXT to R.string.person_internet_not_in_reach_text,
+    PersonMsg.INTERNET_WAITING_TEXT to R.string.person_internet_waiting_text,
+    PersonMsg.INTERNET_RELAYS_TITLE to R.string.person_internet_relays_title,
+    PersonMsg.INTERNET_STOPPED_TITLE to R.string.person_internet_stopped_title,
+    PersonMsg.INTERNET_TURN_ON_TEXT to R.string.person_internet_turn_on_text,
+    PersonMsg.INTERNET_NOTHING_SENT to R.string.person_internet_nothing_sent,
     PersonMsg.STATUS_PATH_OPEN to R.string.person_status_path_open,
     PersonMsg.STATUS_PATH_DIRECT to R.string.person_status_path_direct,
     PersonMsg.STATUS_PATH_HOPS to R.string.person_status_path_hops,

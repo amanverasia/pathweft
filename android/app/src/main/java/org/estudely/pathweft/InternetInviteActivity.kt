@@ -30,10 +30,10 @@ internal class InternetInviteActivity : InternetPage() {
     override fun onCreate(state: Bundle?) {
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         super.onCreate(state)
+        setHeadTitle(R.string.internet_invite)
         if (intent.getBooleanExtra("create", false)) {
-            title(R.string.internet_create)
             // Keep secrets in memory across configuration changes only.
-            created = lastNonConfigurationInstance as? JSONObject
+            created = lastNonConfigurationInstance as? JSONObject ?: if (BuildConfig.DEBUG) pictureCreated else null
             if (state != null && created == null) unavailable()
             else if (created == null) internetCall("internet_status", failed = ::finish) {
                 val model = InternetModel(it)
@@ -74,7 +74,7 @@ internal class InternetInviteActivity : InternetPage() {
     }
 
     private fun hideInvite() {
-        column.removeViews(1, column.childCount - 1)
+        column.removeAllViews()
     }
 
     private fun unavailable() {
@@ -82,8 +82,15 @@ internal class InternetInviteActivity : InternetPage() {
         column.removeCallbacks(refresh)
         column.removeCallbacks(deadline)
         hideInvite()
-        note(getString(R.string.internet_invite_unavailable))
-        button(R.string.internet_done) { finish() }
+        column.addView(look.internetRunning(look.ink).apply {
+            text = getString(R.string.internet_invite_unavailable)
+            setPadding(look.px(20f), look.px(14f), look.px(20f), look.px(12f))
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        })
+        column.addView(look.internetFilledButton(this, getString(R.string.internet_done)) { finish() },
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                setMargins(look.px(20f), 0, look.px(20f), 0)
+            })
     }
 
     private fun checkExpiry(): Boolean {
@@ -104,13 +111,25 @@ internal class InternetInviteActivity : InternetPage() {
         val result = created ?: return
         column.removeCallbacks(refresh)
         val request = ++generation
+        (if (BuildConfig.DEBUG) pictureStatus else null)?.let { pictured ->
+            if (result.inviteActiveCheck(pictured)) {
+                missing = 0
+                if (column.childCount == 0) share(result)
+                column.postDelayed(refresh, 3000)
+                action?.invoke()
+            } else {
+                hideInvite()
+                if (++missing < 6) column.postDelayed(refresh, 500) else unavailable()
+            }
+            return
+        }
         internetCall("internet_status", failed = {
             if (request == generation && created != null) unavailable()
         }) { status ->
             if (request != generation || !checkExpiry()) return@internetCall
             if (result.inviteActive(status, System.currentTimeMillis() / 1000)) {
                 missing = 0
-                if (column.childCount == 1) share(result)
+                if (column.childCount == 0) share(result)
                 column.postDelayed(refresh, 3000)
                 action?.invoke()
             } else {
@@ -128,7 +147,7 @@ internal class InternetInviteActivity : InternetPage() {
     }
 
     private fun share(result: JSONObject) {
-        note(getString(R.string.internet_private))
+        // The invite itself is unchanged: Share, Copy and the QR send what they sent before (no link, no name yet).
         val rows = result.getJSONArray("qr")
         val size = rows.length()
         val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
@@ -136,26 +155,53 @@ internal class InternetInviteActivity : InternetPage() {
             val line = rows.getString(y)
             for (x in 0 until size) bitmap.setPixel(x, y, if (line[x] == '1') Color.BLACK else Color.WHITE)
         }
-        column.addView(ImageView(this).apply {
+        val qr = ImageView(this).apply {
             setImageBitmap(bitmap)
             (drawable as android.graphics.drawable.BitmapDrawable).isFilterBitmap = false
             contentDescription = getString(R.string.internet_qr)
-        }, -1, (resources.displayMetrics.density * 280).toInt())
-        note(getString(R.string.internet_yours, result.hosts()))
-        button(R.string.internet_copy) {
-            validate {
-                InviteClipboard.copy(this, result)
-                notice(R.string.internet_copied)
-            }
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            visibility = View.GONE
         }
-        button(R.string.internet_share) {
-            validate {
-                startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain")
-                    .putExtra(Intent.EXTRA_TEXT, getString(R.string.add_person_share, result.getString("text"))),
-                    getString(R.string.internet_invite)))
-            }
+        val showQr = look.internetFilledButton(this, getString(R.string.internet_show_qr), plain = true) {}
+        showQr.setOnClickListener {
+            val shown = qr.visibility != View.VISIBLE
+            qr.visibility = if (shown) View.VISIBLE else View.GONE
+            showQr.text = getString(if (shown) R.string.internet_hide_qr else R.string.internet_show_qr)
         }
-        button(R.string.internet_done) { finish() }
+        val sendRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(look.internetFilledButton(context, getString(R.string.internet_copy), plain = true) {
+                validate {
+                    InviteClipboard.copy(this@InternetInviteActivity, result)
+                    notice(R.string.internet_copied)
+                }
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = look.px(6f) })
+            addView(showQr, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = look.px(6f) })
+        }
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(look.px(20f), look.px(14f), look.px(20f), 0)
+            addView(look.internetRunning(look.ink).apply {
+                text = getString(R.string.internet_private)
+                setPadding(0, 0, 0, look.px(16f))
+            })
+            addView(look.internetFilledButton(context, getString(R.string.internet_share)) {
+                validate {
+                    startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain")
+                        .putExtra(Intent.EXTRA_TEXT, getString(R.string.add_person_share, result.getString("text"))),
+                        getString(R.string.internet_invite)))
+                }
+            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            addView(sendRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = look.px(12f)
+            })
+            addView(qr, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, look.px(280f)).apply { topMargin = look.px(16f) })
+            addView(look.internetRunning(look.soft, 14.5f).apply {
+                text = getString(R.string.internet_yours, result.hosts())
+                setPadding(0, look.px(16f), 0, 0)
+            })
+        }
+        column.addView(body)
     }
 
     override fun onDestroy() {
@@ -163,7 +209,21 @@ internal class InternetInviteActivity : InternetPage() {
         column.removeAllViews()
         super.onDestroy()
     }
+
+    companion object {
+        /**
+         * Only for the instrumented tests of this page (`InternetPagesUiTest`), and only in debug builds (every
+         * read above checks `BuildConfig.DEBUG`): made-up invite and status data, so the page can be shown
+         * without a node. Null in the app.
+         */
+        @Volatile internal var pictureCreated: JSONObject? = null
+        @Volatile internal var pictureStatus: JSONObject? = null
+    }
 }
+
+/** Does this made-up status still list the invite as active? (Test hook only.) */
+private fun JSONObject.inviteActiveCheck(status: JSONObject): Boolean =
+    inviteActive(status, System.currentTimeMillis() / 1000)
 
 /** One approval dialog at a time, so a double tap cannot decide twice. */
 private var approval: java.lang.ref.WeakReference<AlertDialog>? = null

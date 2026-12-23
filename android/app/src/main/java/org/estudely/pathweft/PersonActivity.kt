@@ -61,6 +61,17 @@ class PersonActivity : Activity() {
     private val appNames = HashMap<String, String>()
     private var askedAt = 0L
     private var asking = false
+    /** The last internet status read while this page is in front; null until the first one answers. */
+    private var internetModel: InternetModel? = null
+    private var internetAt = 0L
+    private var internetReading = false
+    /** The relay-change row for this person, once read, for the card's Review. */
+    private var relayRow: JSONObject? = null
+    private var relayHosts: String? = null
+    /** Said in the card when the bridge could send nothing now; cleared when the state leaves stopped. */
+    private var setupNotice: String? = null
+    /** The last tap on the internet card: a second tap inside a second does nothing. */
+    private var internetTapAt = 0L
     private var slowAt = 0L
     /** False once the node said that it does not know the field `contact` yet (before the engine part of step 2). */
     private var nodeKnowsContact = true
@@ -108,9 +119,11 @@ class PersonActivity : Activity() {
         generation++
         front = true
         reading = false
+        internetReading = false
         knownKey = null
         askedAt = 0
         slowAt = 0
+        internetAt = 0
         // The restart rows of now, so that the strict choice and a waiting request are not those of 30 seconds ago.
         if (NodeController.running) try { NodeController.submit("sessions") { ifOpen { show() } } } catch (_: RejectedExecutionException) { }
         handler.post(tick)
@@ -155,6 +168,50 @@ class PersonActivity : Activity() {
         val pinned = current?.key
         if (pinned != null && pinned != codeKey) readCode(pinned)
         if (now - slowAt >= SLOW_MS) { slowAt = now; apps = readApps() }
+        // The internet card: read again while the page is in front (the tick stops with onPause), never in the background.
+        if (!internetReading && now - internetAt >= SLOW_MS) { internetAt = now; readInternet(seq) }
+    }
+
+    /** One internet status read; an answer from before the page left or came back is dropped. */
+    private fun readInternet(seq: Int) {
+        internetReading = true
+        NodeController.internetAsk("internet_status") { reply ->
+            ifOpen {
+                internetReading = false
+                if (seq != generation) return@ifOpen
+                if (!reply.optBoolean("ok")) return@ifOpen
+                val result = reply.optJSONObject("result") ?: return@ifOpen
+                val model = InternetModel(result)
+                val state = model.contacts[person]?.optString("state")
+                if (state != "stopped") setupNotice = null
+                internetModel = model
+                if (state == "needs_relay_consent") readRelayChange(seq) else { relayRow = null; relayHosts = null }
+                show()
+            }
+        }
+    }
+
+    /** The relay names the existing consent shows, for the card's Review. */
+    private fun readRelayChange(seq: Int) {
+        val key = known?.key ?: return
+        NodeController.internetAsk("internet_relay_changes") { reply ->
+            ifOpen {
+                if (seq != generation || known?.key != key) return@ifOpen
+                if (!reply.optBoolean("ok")) return@ifOpen
+                val row = reply.optJSONObject("result")?.rows("changes")
+                    ?.firstOrNull { it.optString("public_key") == key || it.optString("contact") == person }
+                relayRow = row
+                relayHosts = row?.hosts()
+                show()
+            }
+        }
+    }
+
+    private fun internetTap(): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        if (now - internetTapAt < 1000) return false
+        internetTapAt = now
+        return true
     }
 
     private fun load(seq: Int) {
@@ -229,8 +286,14 @@ class PersonActivity : Activity() {
             nowMs = System.currentTimeMillis(),
             times = NetworkTimes(ZoneId.systemDefault(), Locale.getDefault(), DateFormat.is24HourFormat(this)),
             failed = readError,
-            internet = NodeController.internet.contact(person)?.let {
-                getString(INTERNET_STRINGS.getValue(it)) to getString(R.string.internet_stop)
+            internet = internetModel?.let { model ->
+                val row = model.contacts[person]
+                PersonInput.InternetCardInput(
+                    state = row?.optString("state")?.takeIf { it.isNotEmpty() },
+                    enabled = model.enabled,
+                    relayHosts = relayHosts,
+                    notice = setupNotice,
+                )
             },
             deleteLabel = getString(R.string.group_actions_delete_contact_menu),
         )
@@ -260,11 +323,48 @@ class PersonActivity : Activity() {
         val current = known ?: return
         val name = PersonModel.name(person, current)
         when (action) {
-            PersonAction.STOP_INTERNET -> confirm(getString(R.string.internet_stop_title, name),
-                getString(R.string.internet_stop_help), getString(R.string.internet_stop)) {
-                internetCall("internet_contact_revoke", JSONObject().put("public_key", current.key).put("block", false)) {
-                    NodeController.poll()
+            PersonAction.STOP_INTERNET -> {
+                if (!internetTap() || current.key == null || current.blocked) return
+                confirm(getString(R.string.internet_stop_title, name),
+                    getString(R.string.internet_stop_help), getString(R.string.internet_stop)) {
+                    internetCall("internet_contact_revoke", JSONObject().put("public_key", current.key).put("block", false)) {
+                        NodeController.poll()
+                    }
                 }
+            }
+            PersonAction.INTERNET_SETUP -> {
+                if (!internetTap()) return
+                val setupKey = current.key
+                if (setupKey == null || current.blocked) return
+                clearPendingInternetRevoke(this, setupKey)
+                NodeController.internetAsk("internet_contact_setup", JSONObject().put("public_key", setupKey)) { reply ->
+                    ifOpen {
+                        if (reply.optBoolean("ok")) {
+                            if (reply.optJSONObject("result")?.optBoolean("attempted", true) == false) {
+                                setupNotice = getString(R.string.person_internet_nothing_sent)
+                            }
+                        } else setupNotice = getString(internetError(reply.optString("error")))
+                        show()
+                    }
+                }
+            }
+            PersonAction.INTERNET_INVITE -> {
+                if (!internetTap()) return
+                if (current.key == null || current.blocked) return
+                fun invite() = startActivity(Intent(this, InternetInviteActivity::class.java).putExtra("create", true))
+                if (internetModel?.enabled == true) invite()
+                else explainInternet { internetAt = 0; invite() }
+            }
+            PersonAction.INTERNET_REVIEW -> {
+                if (!internetTap()) return
+                if (current.key == null || current.blocked) return
+                val row = relayRow
+                if (row != null) showRelayChange(row, name) { relayRow = null; relayHosts = null; internetAt = 0 }
+                else { internetAt = 0; internetReading = false; readInternet(generation) }
+            }
+            PersonAction.INTERNET_TURN_ON -> {
+                if (!internetTap()) return
+                explainInternet { internetAt = 0; internetReading = false; readInternet(generation) }
             }
             PersonAction.WRITE -> startActivity(Intent(this, GroupChatActivity::class.java)
                 .putExtra(GroupChatActivity.EXTRA_CONTACT, person).putExtra("name", name))

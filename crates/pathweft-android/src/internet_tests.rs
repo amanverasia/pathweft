@@ -607,6 +607,82 @@ fn needs_enrollment_after_lost_state() {
     assert_eq!(a.status()["state"], "off");
 }
 #[test]
+fn second_invite_for_saved_contact_accepts_approves_and_rows_carry_invite() {
+    let lab = Lab::new();
+    let (mut a, mut b) = pair(&lab);
+    // b already has a as a saved contact; a fresh invite from a still works.
+    let invite = a.create();
+    let preview = b.call("internet_invite_inspect", json!({"text":invite["text"]}));
+    assert!(preview["public_key"] == a.own["public_key"]);
+    b.call(
+        "internet_invite_accept",
+        json!({"text":invite["text"],"public_key":preview["public_key"]}),
+    );
+    wait(|| a.status()["requests"] == 1);
+    let rows = a.call("internet_requests", json!({}))["requests"].clone();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert!(
+        rows[0]["invite"] == invite["id"],
+        "request rows carry the invite ID: {rows}"
+    );
+    assert!(rows[0]["invite"] != rows[0]["id"]);
+    // The requester is already a saved contact on a; approval still works.
+    a.call(
+        "internet_request_decide",
+        json!({"id":rows[0]["id"],"approve":true}),
+    );
+    wait_step("both active again", 50, || contacts_active(&mut a, &mut b));
+}
+
+#[test]
+fn stop_is_remembered_through_forget_until_setup_is_tapped() {
+    let lab = Lab::new();
+    let (mut a, b) = pair(&lab);
+    let bk = b.own["public_key"].as_str().unwrap().to_string();
+    a.call(
+        "internet_contact_revoke",
+        json!({"public_key":b.own["public_key"],"block":false}),
+    );
+    wait_step("the stopped state reaches status", 50, || {
+        a.status()["contacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["public_key"] == b.own["public_key"] && c["state"] == "stopped")
+    });
+    let stopped_path = a.dir.join("internet/setup-stopped.json");
+    assert!(stopped_path.exists(), "stop remembered outside the store");
+    // Forget internet setup: keys and bindings go, the stop stays and still
+    // shows as stopped in status.
+    a.call("internet_reset", json!({"enroll":true}));
+    wait(|| a.status()["state"] != "off");
+    let kept: Vec<String> = serde_json::from_slice(&fs::read(&stopped_path).unwrap()).unwrap();
+    assert_eq!(kept, vec![bk.clone()], "stopped survives Forget");
+    wait_step("stopped still shows after Forget", 50, || {
+        a.status()["contacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["public_key"] == b.own["public_key"] && c["state"] == "stopped")
+    });
+    // An explicit Set up clears it.
+    let reply = a.call(
+        "internet_contact_setup",
+        json!({"public_key":b.own["public_key"]}),
+    );
+    assert_eq!(reply["public_key"], b.own["public_key"]);
+    let kept: Vec<String> = serde_json::from_slice(&fs::read(&stopped_path).unwrap()).unwrap();
+    assert!(kept.is_empty(), "setup cleared the remembered stop");
+    wait_step("stopped cleared from status", 50, || {
+        !a.status()["contacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["state"] == "stopped")
+    });
+}
+
+#[test]
 fn block_revokes_and_unblock_allows_new_invite() {
     let lab = Lab::new();
     let mut a = Phone::online(&lab);
@@ -2891,4 +2967,121 @@ fn probe_relay_against_the_lab() {
         "each reader saw 4 stored events"
     );
     assert!(!outcome.dir.exists(), "temp folder left behind");
+}
+
+/// delivery check (D-94): a probe between two paired phones travels over the internet (there
+/// is no local route between them), is recorded `over: "internet"` by the sender and as an
+/// arrival by the receiver, and never appears as a chat message or an app event.
+#[test]
+fn delivery_check_probe_travels_over_the_internet() {
+    fn today_ms(secs: u64) -> u64 {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        (now - now % 86_400 + secs) * 1000
+    }
+    let lab = Lab::new();
+    let (mut a, mut b) = pair(&lab);
+    for phone in [&mut a, &mut b] {
+        phone
+            .b
+            .host
+            .as_ref()
+            .unwrap()
+            .node
+            .check_set_owner_key_for_test([9; 32]);
+        phone
+            .b
+            .host
+            .as_ref()
+            .unwrap()
+            .node
+            .check_set_now_for_test(today_ms(43_000));
+        let on = phone.call(
+            "check_set",
+            json!({"on": true, "utc_offset": 0, "phone_model": "lab phone",
+                   "android_version": "17", "app_version": "0.3.15", "delete_results": false}),
+        );
+        assert_eq!(on["on"], true);
+    }
+    let (a_id, b_id) = (
+        a.own["id"].as_str().unwrap().to_owned(),
+        b.own["id"].as_str().unwrap().to_owned(),
+    );
+    // The pair forms over the internet: `on` exchanges and the answer.
+    wait(|| {
+        a.call("check_next_upload", json!({}));
+        b.call("check_next_upload", json!({}));
+        let status = a.call("check_status", json!({}));
+        status["taking_part"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| r == &json!(b_id)))
+    });
+    // Let today's probe be queued, delivered over the mock relays, and finalised before
+    // advancing the fake clock to tomorrow (otherwise the fake clock passes expires_at_ms
+    // while the probe is still in flight over the internet).
+    wait(|| {
+        a.call("check_next_upload", json!({}));
+        b.call("check_next_upload", json!({}));
+        a.b.host
+            .as_ref()
+            .unwrap()
+            .node
+            .check_has_delivered_probe_for_test()
+    });
+    // One more pass at today's time so A's finalised sent row records the receipt and `over`.
+    a.call("check_next_upload", json!({}));
+    b.call("check_next_upload", json!({}));
+    // Tomorrow's report on A records the delivered probe over the internet; B's records the
+    // arrival. Neither phone ever showed a chat event for it.
+    for phone in [&mut a, &mut b] {
+        phone
+            .b
+            .host
+            .as_ref()
+            .unwrap()
+            .node
+            .check_set_now_for_test(today_ms(43_000) + 86_400_000);
+    }
+    wait(|| {
+        let next = a.call("check_next_upload", json!({}));
+        next["action"] == "put"
+            && next["bytes_base64"]
+                .as_str()
+                .is_some_and(|s| s.len() < 90_000)
+    });
+    let report_a = a.call("check_status", json!({}))["last_report"].clone();
+    let sent = report_a["sent"].as_array().unwrap();
+    assert!(
+        sent.iter()
+            .any(|r| r["to"] == report_a["tester"] || r["result"] == "delivered"),
+        "{report_a}"
+    );
+    assert!(
+        sent.iter()
+            .any(|r| r["result"] == "delivered" && r["over"] == "internet"),
+        "no probe recorded over the internet: {report_a}"
+    );
+    wait(|| {
+        let next = b.call("check_next_upload", json!({}));
+        next["action"] == "put"
+    });
+    let report_b = b.call("check_status", json!({}))["last_report"].clone();
+    let got = report_b["got"].as_array().unwrap();
+    assert!(
+        got.iter().any(|r| r["from"] == report_a["tester"]),
+        "B recorded no arrival: {report_b}"
+    );
+    assert_eq!(a.rows(&b), json!([]), "a check row reached A's chat");
+    assert_eq!(b.rows(&a), json!([]), "a check row reached B's chat");
+    for phone in [&mut a, &mut b] {
+        let inbox = phone.call("request", json!({"command": "inbox"}));
+        assert_eq!(
+            inbox["entries"],
+            json!([]),
+            "a check row stayed in the inbox"
+        );
+    }
+    let _ = a_id;
 }

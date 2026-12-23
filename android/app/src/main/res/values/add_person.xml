@@ -1,4 +1,30 @@
 <resources>
+    <string name="add_person_together_title">We’re together</string>
+    <string name="add_person_together_text">Scan each other’s code. The safest way.</string>
+    <string name="add_person_far_title">We’re far apart</string>
+    <string name="add_person_far_on_text">Send an invite in any app.</string>
+    <string name="add_person_far_off_text">Send an invite. Asks to turn on internet chat first.</string>
+    <string name="add_person_far_wait_text">Send an invite. Works when internet chat shows On.</string>
+    <string name="add_person_got_invite_title">I got an invite</string>
+    <string name="add_person_got_invite_text">Paste their message here.</string>
+    <string name="add_person_review">Review</string>
+
+    <string name="together_intro">Let them scan your code, then scan theirs.</string>
+    <string name="together_scan">Scan their code</string>
+    <string name="together_note">Scanning in person is what shows you have the right person.</string>
+    <string name="together_qr">Your contact QR code</string>
+
+    <string name="add_sheet_title_named">Add %1$s?</string>
+    <string name="add_sheet_title">Add contact?</string>
+    <string name="add_sheet_add_named">Add %1$s</string>
+    <string name="add_sheet_add">Add contact</string>
+    <string name="add_sheet_same_digits">%1$s sees the same digits on their phone.</string>
+    <string name="add_sheet_also_title">Also chat over the internet</string>
+    <string name="add_sheet_also_on_named">So you can keep writing when you’re apart. Sets itself up once %1$s has added you too.</string>
+    <string name="add_sheet_also_on">So you can keep writing when you’re apart. Sets itself up once you have both added each other.</string>
+    <string name="add_sheet_also_off_named">Turns on internet chat. You can also do this later on %1$s’s page.</string>
+    <string name="add_sheet_also_off">Turns on internet chat. You can also do this later on their page.</string>
+
     <string name="add_person_nearby">In person</string>
     <string name="add_person_scan_title">Scan a QR code</string>
     <string name="add_person_scan_text">Scan each other’s cards or scan an invite.</string>
@@ -9,8 +35,8 @@
 
     <string name="add_person_internet">Over the internet</string>
     <string name="add_person_invite_text">Send a private invite to someone far away. They paste it in Pathweft.</string>
-    <string name="add_person_retry">%1$s\nTap Invite someone to try again.</string>
-    <string name="add_person_share">Chat with me on Pathweft! Open Pathweft, tap Add a person, then Paste a card or invite. Paste this message and tap Check.\n\n%1$s</string>
+    <string name="add_person_retry">%1$s\nTap We’re far apart to try again.</string>
+    <string name="add_person_share">Chat with me on Pathweft! Open Pathweft, tap Add a person, then I got an invite.\n\n%1$s</string>
     <string name="add_person_requests">Requests</string>
     <plurals name="add_person_invites_text">
         <item quantity="one">1 invite can still be used</item>

@@ -3,6 +3,7 @@ package org.estudely.pathweft
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.w3c.dom.Element
@@ -36,13 +37,22 @@ class AddPersonModelTest {
             status.label?.let { strings.getValue(INTERNET_STRINGS.getValue(it)) }
                 ?: plural(R.plurals.internet_on, status.relays.count { it.optBoolean("in_use") })
         }, strings::getValue, ::plural)
-        assertEquals(listOf(AddTarget.SCAN, AddTarget.PASTE, AddTarget.CARD), page.nearby.map { it.target })
-        assertEquals(listOf("Scan a QR code", "Paste a card or invite", "Show my card"), page.nearby.map { it.title })
-        for (row in page.nearby + page.internet) {
+        val rows = page.rows
+        assertEquals(AddTarget.TOGETHER, rows.first().target)
+        assertEquals("We’re together", rows.first().title)
+        assertEquals("Scan each other’s code. The safest way.", rows.first().text)
+        assertEquals(AddTarget.FAR_APART, rows[1].target)
+        assertEquals("We’re far apart", rows[1].title)
+        assertEquals("I got an invite", rows.single { it.target == AddTarget.GOT_INVITE }.title)
+        assertEquals("Paste their message here.", rows.single { it.target == AddTarget.GOT_INVITE }.text)
+        assertEquals(AddTarget.INTERNET, rows.last().target)
+        for (row in rows) {
             assertEquals("${row.title}, ${row.text}", row.description)
             if (row.target != AddTarget.INTERNET) assertEquals(Tone.NORMAL, row.tone)
         }
-        return page.internet
+        // No text may promise a link (the link is a later version).
+        for (row in rows) assertFalse(row.title + row.text, "link" in (row.title + row.text).lowercase())
+        return rows
     }
 
     private fun model(state: String, reason: String? = null, degraded: Boolean = false, requests: Int = 0, invites: Int = 0) =
@@ -59,12 +69,17 @@ class AddPersonModelTest {
 
     private fun checkState(model: InternetModel, label: String, attention: Boolean = false) {
         val rows = screen(model)
-        assertEquals(listOf(AddTarget.INVITE, AddTarget.INTERNET), rows.map { it.target })
-        assertEquals("Invite someone", rows[0].title)
-        assertEquals("Send a private invite to someone far away. They paste it in Pathweft.", rows[0].text)
-        assertEquals("Internet chat", rows[1].title)
-        assertEquals(label, rows[1].text)
-        assertEquals(if (attention) Tone.ATTENTION else Tone.NORMAL, rows[1].tone)
+        assertEquals(listOf(AddTarget.TOGETHER, AddTarget.FAR_APART, AddTarget.GOT_INVITE, AddTarget.INTERNET),
+            rows.map { it.target })
+        val far = rows[1].text
+        assertEquals(when (model.state) {
+            "on" -> "Send an invite in any app."
+            "off" -> "Send an invite. Asks to turn on internet chat first."
+            else -> "Send an invite. Works when internet chat shows On."
+        }, far)
+        assertEquals("Internet chat", rows.last().title)
+        assertEquals(label, rows.last().text)
+        assertEquals(if (attention) Tone.ATTENTION else Tone.NORMAL, rows.last().tone)
     }
 
     @Test fun inviteWaitsOnlyForStartupAndRelayChecks() {
@@ -106,11 +121,16 @@ class AddPersonModelTest {
 
     @Test fun requestsAndActiveInvitesAppearIndependentlyInOrder() {
         val both = screen(model("starting", requests = 2, invites = 2))
-        assertEquals(listOf(AddTarget.INVITE, AddTarget.INTERNET, AddTarget.REQUESTS, AddTarget.INVITES), both.map { it.target })
-        assertEquals("Requests, 2 internet requests are waiting", both[2].description)
-        assertEquals("Active invites, 2 invites can still be used", both[3].description)
-        assertEquals("1 invite can still be used", screen(model("on", invites = 1)).drop(2).single().text)
-        assertEquals("1 internet request is waiting", screen(model("on", requests = 1)).drop(2).single().text)
+        assertEquals(listOf(AddTarget.TOGETHER, AddTarget.FAR_APART, AddTarget.REQUESTS, AddTarget.GOT_INVITE,
+            AddTarget.INVITES, AddTarget.INTERNET), both.map { it.target })
+        assertEquals("2 internet requests are waiting, Review", both[2].description)
+        assertEquals("Review", both[2].text)
+        assertEquals("Active invites, 2 invites can still be used", both[4].description)
+        assertEquals("1 invite can still be used", screen(model("on", invites = 1)).single { it.target == AddTarget.INVITES }.text)
+        assertEquals("1 internet request is waiting", screen(model("on", requests = 1)).single { it.target == AddTarget.REQUESTS }.title)
+        // Off shows neither, even with counts carried in the snapshot.
+        assertEquals(listOf(AddTarget.TOGETHER, AddTarget.FAR_APART, AddTarget.GOT_INVITE, AddTarget.INTERNET),
+            screen(model("off", requests = 1, invites = 1)).map { it.target })
     }
 
     @Test fun shareMessageAndBareInviteGiveTheSameFirstToken() {

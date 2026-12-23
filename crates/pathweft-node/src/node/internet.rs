@@ -982,6 +982,12 @@ impl State {
                 }
             }
             Payload::Text { .. } => self.accept_text(key, &packet, retry).await,
+            // delivery check (D-94): reserved-channel check texts before a session exists.
+            Payload::AppText { ref channel, .. }
+                if self.check.hook2_allows() && check::is_check_channel(channel) =>
+            {
+                self.accept_text(key, &packet, retry).await
+            }
             Payload::Hello { id, hk_public } => {
                 self.accept_hello(key, &packet, retry, id, hk_public).await
             }
@@ -1010,7 +1016,8 @@ impl State {
                 self.group_receipt(key, message_id, None, None).await
             }
             Payload::ReceiptRequest { message_id } if retry.is_none() => {
-                let mut known = self.internet_known(source, message_id)?;
+                let mut known = self.internet_known(source, message_id)?
+                    || self.check_was_received(source, message_id);
                 if !known && let Some(sessions) = &self.sessions {
                     known = sessions.hello_accepted_envelope(source, message_id).await?;
                 }

@@ -5,6 +5,8 @@ import android.content.res.Resources
 /** The texts of the Settings place. A JVM test checks that every entry has its text, under the name the entry gives. */
 internal val SETTINGS_STRINGS: Map<SettingsMsg, Int> = mapOf(
     SettingsMsg.INTERNET to R.string.settings_internet,
+    SettingsMsg.INTERNET_OFF to R.string.settings_internet_off,
+    SettingsMsg.INTERNET_OPEN_SPOKEN to R.string.settings_internet_open_spoken,
     SettingsMsg.TITLE to R.string.settings_title,
     SettingsMsg.START_BY_ITSELF to R.string.settings_start_by_itself,
     SettingsMsg.START_BY_ITSELF_TEXT to R.string.settings_start_by_itself_text,

@@ -243,7 +243,7 @@ class GroupActionsModelTest {
         assertTrue("too long only matters for an internet contact",
             GroupActionsModel.invitationText("outbound", false, "Anna", texts, sent("nearby", null, tooLong = true))
                 .startsWith("Your invitation to Anna waits until your phone and Anna’s phone meet."))
-        val hint = "If Anna is far away, connect with them over the internet (Add a person → Invite someone). " +
+        val hint = "If Anna is far away, connect with them over the internet (Add a person → We’re far apart). " +
             "The invitation then goes through internet relays."
         val far = GroupActionsModel.invitationText("outbound", false, "Anna", texts, sent("nearby"), internetGroups = true, internetRoom = true)
         assertTrue(far, far.startsWith("Your invitation to Anna waits until your phone and Anna’s phone meet nearby.") && far.endsWith("\n\n$hint"))
@@ -417,7 +417,7 @@ class GroupActionsModelTest {
             GroupActionsInvitation(bob, "outbound", false, "o1", "nearby", reachable, internetNeedsUpdate = needsUpdate)
         val meets = "Your invitation to Anna waits until your phone and Anna’s phone meet. An invitation goes only straight from one phone to the other, not through other devices."
         val nearby = "Your invitation to Anna waits until your phone and Anna’s phone meet nearby."
-        val hint = "If Anna is far away, connect with them over the internet (Add a person → Invite someone). " +
+        val hint = "If Anna is far away, connect with them over the internet (Add a person → We’re far apart). " +
             "The invitation then goes through internet relays."
         val needs = "$meets\n\nYou can’t invite Anna over the internet yet. They may need to update Pathweft or turn on internet chat."
         val off = "$meets\n\nTurn on internet chat to reach members who are far away."
@@ -472,7 +472,7 @@ class GroupActionsModelTest {
         val meets = "Your invitation to Anna waits until your phone and Anna’s phone meet. An invitation goes only " +
             "straight from one phone to the other, not through other devices."
         val nearby = "Your invitation to Anna waits until your phone and Anna’s phone meet nearby."
-        val hint = "If Anna is far away, connect with them over the internet (Add a person → Invite someone). " +
+        val hint = "If Anna is far away, connect with them over the internet (Add a person → We’re far apart). " +
             "The invitation then goes through internet relays."
         fun lines(offers: List<Pair<String, String>>, memberCount: Int?) =
             GroupActionsModel.waitingLines(

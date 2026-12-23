@@ -17,7 +17,8 @@ internal enum class SettingsSwitch(val nodeKey: String?) {
 }
 
 /** Where a row leads. */
-internal enum class SettingsTarget { BLOCKED_PEOPLE, MAILBOX, INTERNET, FEEDS, YOUR_ID, RAW, GUIDE, REPORT, TERMS, PRIVACY, LICENCES }
+// delivery check (D-94): DELIVERY_CHECK_SENT
+internal enum class SettingsTarget { BLOCKED_PEOPLE, MAILBOX, INTERNET, FEEDS, YOUR_ID, RAW, GUIDE, REPORT, TERMS, PRIVACY, LICENCES, DELIVERY_CHECK_SENT }
 
 internal data class SettingsInput(
     /** The node runs. */
@@ -35,6 +36,17 @@ internal data class SettingsInput(
     val blocked: Int? = null,
     val version: String,
     val internetText: String = "",
+    /** Internet chat is on. */
+    val internetOn: Boolean = false,
+    /** A relay needs attention: the Internet chat text is shown in the attention colour. */
+    val internetAttention: Boolean = false,
+    /** Internet chat is off (not merely unread yet). */
+    val internetOff: Boolean = false,
+    // delivery check (D-94)
+    val deliveryCheck: DeliveryCheckStatus = DeliveryCheckStatus.UNAVAILABLE,
+    val deliveryCheckTexts: DeliveryCheckTexts? = null,
+    val deliveryCheckNowMs: Long = System.currentTimeMillis(),
+    val deliveryCheckTimeZone: java.util.TimeZone = java.util.TimeZone.getDefault(),
 )
 
 internal sealed interface SettingsItem {
@@ -42,11 +54,17 @@ internal sealed interface SettingsItem {
 
     data class Toggle(override val key: String, val switch: SettingsSwitch, val title: String, val text: String, val on: Boolean) : SettingsItem
 
+    // delivery check (D-94)
+    data class DeliveryCheckToggle(override val key: String, val title: String, val text: String, val on: Boolean) : SettingsItem
+
     /**
      * A row that leads on. [text] null: the row has its title only. Empty: not known yet, and the row keeps its room,
      * so that nothing below moves when it comes. [description] is what TalkBack says for the whole row.
      */
     data class Link(override val key: String, val target: SettingsTarget, val title: String, val text: String?, val description: String) : SettingsItem
+
+    /** The split Internet chat row: the words open the page, the switch turns internet chat on or off. */
+    data class InternetToggle(override val key: String, val title: String, val text: String, val description: String, val on: Boolean, val attention: Boolean) : SettingsItem
 
     /** Room between the rows of the design and the rows about the app. */
     data class Gap(override val key: String) : SettingsItem
@@ -71,6 +89,8 @@ internal enum class SettingsMsg(val resource: String) {
     NONE("settings_none"),
     MAILBOX("settings_mailbox"),
     INTERNET("settings_internet"),
+    INTERNET_OFF("settings_internet_off"),
+    INTERNET_OPEN_SPOKEN("settings_internet_open_spoken"),
     MAILBOX_NONE("settings_mailbox_none"),
     MAILBOX_ON("settings_mailbox_on"),
     MAILBOX_NO_LABELS("settings_mailbox_no_labels"),
@@ -118,9 +138,12 @@ internal object SettingsModel {
     fun build(input: SettingsInput, texts: SettingsTexts): SettingsScreen {
         val items = mutableListOf<SettingsItem>()
         items += toggles(input, texts)
+        // delivery check (D-94)
+        items += DeliveryCheck.settingsItems(input.deliveryCheck, input.deliveryCheckTexts, input.deliveryCheckNowMs, input.deliveryCheckTimeZone)
+        // Directly after the four switches, as in picture 01: internet chat is a switch first, a page second.
+        items += internetToggle(input, texts)
         items += link(SettingsTarget.BLOCKED_PEOPLE, texts.text(SettingsMsg.BLOCKED), blocked(input.blocked, texts), texts)
         items += link(SettingsTarget.MAILBOX, texts.text(SettingsMsg.MAILBOX), mailbox(input, texts), texts)
-        items += link(SettingsTarget.INTERNET, texts.text(SettingsMsg.INTERNET), input.internetText, texts)
         items += link(SettingsTarget.FEEDS, texts.text(SettingsMsg.FEEDS), feeds(input, texts), texts)
         items += yourId(input.ownId, texts)
         items += link(SettingsTarget.RAW, texts.text(SettingsMsg.RAW), texts.text(SettingsMsg.RAW_TEXT), texts)
@@ -153,6 +176,14 @@ internal object SettingsModel {
         Triple(SettingsSwitch.CHANGE_KEYS, SettingsMsg.CHANGE_KEYS, SettingsMsg.CHANGE_KEYS_TEXT),
     ).map { (switch, title, text) ->
         SettingsItem.Toggle("switch:" + switch.name.lowercase(), switch, texts.text(title), texts.text(text), isOn(switch, input))
+    }
+
+    private fun internetToggle(input: SettingsInput, texts: SettingsTexts): SettingsItem.InternetToggle {
+        val title = texts.text(SettingsMsg.INTERNET)
+        val text = if (input.internetOff || (!input.internetOn && input.internetText.isEmpty()))
+            texts.text(SettingsMsg.INTERNET_OFF) else input.internetText
+        return SettingsItem.InternetToggle("row:internet", title, text,
+            texts.text(SettingsMsg.INTERNET_OPEN_SPOKEN, title, text), input.internetOn, input.internetAttention)
     }
 
     private fun link(target: SettingsTarget, title: String, text: String?, texts: SettingsTexts, spoken: String? = null) =

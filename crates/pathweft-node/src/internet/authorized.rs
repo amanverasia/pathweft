@@ -288,6 +288,10 @@ mod tests {
             importing: vec![],
             confirming: vec![],
             incomplete: vec![],
+            proposed: vec![],
+            stopped: vec![],
+            offered: vec![],
+            pending_offers: vec![],
         };
         let cached = Cached {
             snapshot: Arc::new(snapshot),

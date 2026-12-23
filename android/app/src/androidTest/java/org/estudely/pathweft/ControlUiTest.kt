@@ -473,12 +473,13 @@ class ControlUiTest {
             view("add_contact").click()
             settled(By.res(packageName, "contact_card_input"), "card input").text = TEST_CONTACT_CARD
             settled(By.res("android", "button1"), "Check").click()
-            val code = settled(By.res(packageName, "contact_code"), "verification code").text
-            assertTrue(code, Regex("""\d{5}( \d{5}){5}""").matches(code))
+            // The safety code is a grid of six groups, read out as one text.
+            val code = settled(By.res(packageName, "contact_code"), "verification code").contentDescription
+            assertTrue(code, Regex("""Safety code: \d{5}(, \d{5}){5}""").matches(code))
             val label = view("contact_name")
             assertEquals("the name on their card", "tester", label.text)
             label.text = "Tess"
-            settled(By.res("android", "button1"), "Add contact").click()
+            settled(By.text("Add tester").clickable(true), "Add contact").click()
             val deadline = SystemClock.elapsedRealtime() + 5000
             while (!JSONObject(NodeController.settings()).getJSONArray("contacts").toString().contains(TEST_CONTACT_KEY)) {
                 check(SystemClock.elapsedRealtime() < deadline) { "contact was not added" }
@@ -521,8 +522,8 @@ class ControlUiTest {
         if (expectScan) {
             val code = device.wait(Until.findObject(By.res(packageName, "contact_code")), 60_000)
                 ?: error("no card scanned within 60 s")
-            assertTrue(code.text, Regex("""\d{5}( \d{5}){5}""").matches(code.text))
-            settled(By.res("android", "button2"), "Cancel").click()
+            assertTrue(code.contentDescription, Regex("""Safety code: \d{5}(, \d{5}){5}""").matches(code.contentDescription))
+            settled(By.text("Cancel"), "Cancel").click()
         } else {
             device.pressBack()
             assertTrue("scanner did not return to Add contact",

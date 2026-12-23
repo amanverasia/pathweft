@@ -233,6 +233,10 @@ impl InternetService {
     pub fn status(&self) -> Snapshot {
         self.snapshot.lock().unwrap().clone()
     }
+    /// One automatic internet-setup pass for existing contacts (D-95).
+    pub async fn offer_tick(&self, now: u64) -> Result<usize> {
+        self.node.internet_offer_tick(now).await
+    }
     pub async fn stop(&mut self) {
         self.settings = None;
         self.halt().await;

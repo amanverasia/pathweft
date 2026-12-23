@@ -13,6 +13,23 @@ import zipfile
 ROOT = Path(__file__).resolve().parent.parent
 NDK_VERSION = "28.2.13676358"
 ABIS = {"arm64-v8a": "aarch64-linux-android", "x86_64": "x86_64-linux-android"}
+# delivery check (D-94)
+CHECK_APP_KEY_FILE = Path.home() / ".local/share/pathweft-checks/app-key.txt"
+
+
+def check_app_key_args(release=False, no_delivery_check=False, key_file=CHECK_APP_KEY_FILE):
+    """delivery check (D-94): Gradle property for the app key file, or fail a release if missing."""
+    if no_delivery_check:
+        return []
+    key_file = Path(key_file)
+    if key_file.is_file():
+        return [f"-PpathweftCheckAppKeyFile={key_file}"]
+    if release:
+        raise SystemExit(
+            f"A release build requires the delivery check app key at {key_file}. "
+            "Put the 32-hex key there or pass --no-delivery-check to build without it."
+        )
+    return []
 
 
 def source_folders(target):
@@ -37,7 +54,9 @@ def traces(path, folders=()):
     return sorted(found)
 
 
-def build(sdk, gradle, abis, release=False):
+def build(sdk, gradle, abis, release=False, no_delivery_check=False):
+    # delivery check (D-94): fail fast on missing release key before building Rust.
+    key_args = check_app_key_args(release=release, no_delivery_check=no_delivery_check)
     if release:
         if "CARGO_TARGET_DIR" in os.environ:
             raise SystemExit("Unset CARGO_TARGET_DIR for a release. In a folder that several checkouts share, Cargo can "
@@ -94,7 +113,7 @@ def build(sdk, gradle, abis, release=False):
     tasks = ["assembleDebug", "assembleDebugAndroidTest", "lintDebug"]
     if release:
         tasks += ["assembleRelease", "bundleRelease", "lintRelease", "bundleDebug"]
-    subprocess.run([*command, "--no-daemon", f"-PpathweftAbis={','.join(abis)}", *tasks],
+    subprocess.run([*command, "--no-daemon", f"-PpathweftAbis={','.join(abis)}", *key_args, *tasks],
                    cwd=ROOT / "android", env=env, check=True)
     outputs = ROOT / "android/app/build/outputs"
     print("APK:", outputs / "apk/debug/app-debug.apk")
@@ -115,8 +134,11 @@ if __name__ == "__main__":
                         help="repeat to package both supported ABIs; default: arm64-v8a, and both for a release")
     parser.add_argument("--release", action="store_true",
                         help="also build the release APK and the bundle for Google Play, which the owner then signs")
+    # delivery check (D-94)
+    parser.add_argument("--no-delivery-check", action="store_true",
+                        help="build without the delivery check app key (also allowed with --release)")
     args = parser.parse_args()
     if not args.sdk:
         parser.error("provide --sdk or ANDROID_HOME")
     abis = args.abi or (list(ABIS) if args.release else ["arm64-v8a"])
-    build(args.sdk, args.gradle, list(dict.fromkeys(abis)), args.release)
+    build(args.sdk, args.gradle, list(dict.fromkeys(abis)), args.release, args.no_delivery_check)

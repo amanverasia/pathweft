@@ -141,6 +141,10 @@ struct Settings {
     mailbox_client: Option<MailboxClient>,
     #[serde(default)]
     feeds: FeedsSettings,
+    /// delivery check (D-94): an injected owner public key (128 hex), for tests only; the app
+    /// never sends it, so production uses the public key built into the node.
+    #[serde(default)]
+    check_owner_key: Option<String>,
 }
 
 /// The only feed options an app can set. The directory, the trusted clock and
@@ -398,6 +402,15 @@ impl Bridge {
                 let settings: Settings =
                     serde_json::from_str(payload).context("invalid node settings")?;
                 let identity = identity(directory)?;
+                // delivery check (D-94)
+                let check_key = settings
+                    .check_owner_key
+                    .as_deref()
+                    .map(|text| {
+                        text.parse::<PublicKey>()
+                            .context("delivery check key must be 128 hex characters")
+                    })
+                    .transpose()?;
                 let relay = settings.mailbox_client.as_ref().map(|client| client.relay);
                 if let Some(relay) = relay {
                     relay.validate(identity.id())?;
@@ -429,11 +442,13 @@ impl Bridge {
                 let queue = self.events.clone();
                 let settings_use_mailbox_key =
                     config.pickup.is_some() || config.mailbox_route.is_some();
-                let node = runtime.block_on(Node::start_with_history(
+                // delivery check (D-94): the start variant that takes the injected key.
+                let node = runtime.block_on(Node::start_with_history_and_check_key(
                     config,
                     Arc::new(move |value| {
                         lock_events(&queue).push(value);
                     }),
+                    check_key,
                 ))?;
                 let status = node.status();
                 let internet = Some(internet::InternetHost::start(
@@ -463,13 +478,41 @@ impl Bridge {
                 if matches!(request, Request::MailboxLeave) {
                     bail!("use the mailbox_leave operation");
                 }
+                let stopped_pin = match &request {
+                    Request::ContactForget { contact } | Request::ContactBlock { contact } => {
+                        host.node.contact_key(*contact).or_else(|| {
+                            host.internet.as_ref().and_then(|internet| {
+                                host.runtime
+                                    .block_on(internet.store.known_pin(*contact))
+                                    .ok()
+                                    .flatten()
+                            })
+                        })
+                    }
+                    _ => None,
+                };
                 if let Request::ContactForget { contact } | Request::ContactBlock { contact } =
                     &request
                     && let Some(internet) = &host.internet
                 {
                     internet.withdraw(*contact);
                 }
-                Ok(host.runtime.block_on(host.node.request(request)))
+                let result = host.runtime.block_on(host.node.request(request));
+                // A block or forget also stops automatic internet setup
+                // durably (setup-stopped.json plus the live offer policy),
+                // so it survives "Forget internet setup".
+                if result.ok
+                    && let Some(pin) = stopped_pin
+                    && let Some(internet) = &host.internet
+                {
+                    internet::record_setup_stopped(
+                        &directory.join("internet"),
+                        &internet.store,
+                        &internet.shared,
+                        pin,
+                    );
+                }
+                Ok(result)
             }
             "personal_messages" => {
                 #[derive(Deserialize)]
@@ -560,14 +603,34 @@ impl Bridge {
                 let request: BlockRequest =
                     serde_json::from_str(payload).context("invalid block request")?;
                 if let Some(host) = self.host.as_ref() {
+                    let pin = host.node.contact_key(request.contact).or_else(|| {
+                        host.internet.as_ref().and_then(|internet| {
+                            host.runtime
+                                .block_on(internet.store.known_pin(request.contact))
+                                .ok()
+                                .flatten()
+                        })
+                    });
                     if let Some(internet) = &host.internet {
                         internet.withdraw(request.contact);
                     }
-                    Ok(host
+                    let result = host
                         .runtime
                         .block_on(host.node.request(Request::ContactBlock {
                             contact: request.contact,
-                        })))
+                        }));
+                    if result.ok
+                        && let Some(pin) = pin
+                        && let Some(internet) = &host.internet
+                    {
+                        internet::record_setup_stopped(
+                            &directory.join("internet"),
+                            &internet.store,
+                            &internet.shared,
+                            pin,
+                        );
+                    }
+                    Ok(result)
                 } else {
                     let own = identity(directory)?;
                     let control = directory.join("control.sock");
@@ -690,9 +753,130 @@ impl Bridge {
                 }
                 Ok(Response::success(json!({"running":false})))
             }
+            // delivery check (D-94): the four delivery-check bridge operations. The host does
+            // all HTTP and decides about networks; the upload key appears only in the answer
+            // of `check_next_upload`.
+            "check_status" => {
+                let host = self.host.as_ref().context("node is stopped")?;
+                self.check_record_internet_now(host);
+                Ok(Response::success(host.node.check_status()))
+            }
+            "check_set" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct CheckSetRequest {
+                    on: bool,
+                    #[serde(default)]
+                    utc_offset: Option<Value>,
+                    #[serde(default, alias = "phone")]
+                    phone_model: Option<String>,
+                    #[serde(default, alias = "android")]
+                    android_version: Option<String>,
+                    #[serde(default, alias = "app")]
+                    app_version: Option<String>,
+                    #[serde(default)]
+                    delete_results: bool,
+                }
+                let host = self.host.as_ref().context("node is stopped")?;
+                let request: CheckSetRequest =
+                    serde_json::from_str(payload).context("invalid delivery check request")?;
+                self.check_record_internet_now(host);
+                let offset = request
+                    .utc_offset
+                    .as_ref()
+                    .map(parse_utc_offset)
+                    .transpose()?
+                    .unwrap_or(0);
+                Ok(Response::success(host.runtime.block_on(
+                    host.node.check_set(
+                        request.on,
+                        offset,
+                        request.phone_model,
+                        request.android_version,
+                        request.app_version,
+                        request.delete_results,
+                    ),
+                )?))
+            }
+            "check_next_upload" => {
+                let host = self.host.as_ref().context("node is stopped")?;
+                self.check_record_internet_now(host);
+                Ok(Response::success(
+                    host.runtime.block_on(host.node.check_next_upload()),
+                ))
+            }
+            "check_uploaded" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct CheckUploadedRequest {
+                    #[serde(default)]
+                    id: Option<String>,
+                    #[serde(default)]
+                    deletion: bool,
+                    ok: bool,
+                }
+                let host = self.host.as_ref().context("node is stopped")?;
+                let request: CheckUploadedRequest =
+                    serde_json::from_str(payload).context("invalid delivery check request")?;
+                Ok(Response::success(host.node.check_uploaded(
+                    request.id,
+                    request.deletion,
+                    request.ok,
+                )?))
+            }
             #[cfg(test)]
             "panic_for_test" => panic!("test-only panic inside a native call"),
             _ => bail!("unknown native operation"),
+        }
+    }
+}
+
+// delivery check (D-94): helpers for the delivery-check bridge operations.
+fn parse_utc_offset(value: &Value) -> Result<i32> {
+    if let Some(secs) = value.as_i64() {
+        ensure!(
+            (-54_000..=54_000).contains(&secs),
+            "utc offset out of range"
+        );
+        return Ok(secs as i32);
+    }
+    let text = value
+        .as_str()
+        .context("utc offset must be seconds or +HH:MM")?
+        .trim()
+        .strip_prefix("UTC")
+        .unwrap_or_else(|| value.as_str().unwrap_or_default().trim());
+    if let Ok(secs) = text.parse::<i64>() {
+        ensure!(
+            (-54_000..=54_000).contains(&secs),
+            "utc offset out of range"
+        );
+        return Ok(secs as i32);
+    }
+    let (sign, rest) = if let Some(rest) = text.strip_prefix('-') {
+        (-1_i64, rest)
+    } else if let Some(rest) = text.strip_prefix('+') {
+        (1, rest)
+    } else {
+        (1, text)
+    };
+    let (hours, minutes) = rest.split_once(':').context("utc offset must be +HH:MM")?;
+    let hours: i64 = hours.parse().context("utc offset hours")?;
+    let minutes: i64 = minutes.parse().context("utc offset minutes")?;
+    ensure!(
+        (0..=14).contains(&hours) && (0..60).contains(&minutes),
+        "utc offset out of range"
+    );
+    Ok((sign * (hours * 3600 + minutes * 60)) as i32)
+}
+
+impl Bridge {
+    /// delivery check (D-94): record the current internet reason in the check log when it
+    /// changed (the node deduplicates). Mobile data counts as eligible here, matching the
+    /// upload rule's best case; the other reasons are recorded as they are.
+    fn check_record_internet_now(&self, host: &Host) {
+        if let Some(facts) = &self.network {
+            host.node.check_record_internet(facts.reason(true));
         }
     }
 }
@@ -942,6 +1126,69 @@ mod tests {
             )["listen"],
             listener
         );
+        invoke(&mut bridge, &directory.0, "stop", json!({}));
+    }
+
+    /// delivery check (D-94): status and switching through the bridge; the upload key
+    /// appears only in `check_next_upload`.
+    #[test]
+    fn delivery_check_bridge_ops_keep_the_upload_key_in_next_upload_only() {
+        let directory = TestDirectory::new();
+        let mut bridge = Bridge::default();
+        let owner_pub = pathweft_core::Identity::generate()
+            .unwrap()
+            .public_key()
+            .to_string();
+        invoke(
+            &mut bridge,
+            &directory.0,
+            "start",
+            json!({"listen":"127.0.0.1:0", "check_owner_key": owner_pub}),
+        );
+        let status = invoke(&mut bridge, &directory.0, "check_status", json!({}));
+        assert_eq!(status["available"], true);
+        assert_eq!(status["on"], false);
+        let on = invoke(
+            &mut bridge,
+            &directory.0,
+            "check_set",
+            json!({"on": true, "utc_offset": "+05:30", "phone_model": "Pixel test",
+                   "android_version": "17", "app_version": "0.3.15", "delete_results": false}),
+        );
+        assert_eq!(on["on"], true);
+        assert_eq!(on["tester"].as_str().unwrap().len(), 8);
+        let mut next = Value::Null;
+        wait_for("a report to be ready to upload", || {
+            next = invoke(&mut bridge, &directory.0, "check_next_upload", json!({}));
+            next["action"] == "put"
+        });
+        let upload_key = next["upload_key"].as_str().unwrap().to_owned();
+        assert_eq!(upload_key.len(), 64);
+        let status = invoke(&mut bridge, &directory.0, "check_status", json!({}));
+        assert!(
+            !serde_json::to_string(&status)
+                .unwrap()
+                .contains(&upload_key),
+            "the upload key leaked into check_status"
+        );
+        assert_eq!(next["tester"], status["tester"]);
+        assert!(
+            next["url"]
+                .as_str()
+                .unwrap()
+                .contains(status["tester"].as_str().unwrap())
+        );
+        // An external app parcelled as the reserved channel is refused by the node.
+        let refused = bridge
+            .dispatch(
+                &directory.0,
+                "app_request",
+                &json!({"channel": "com.pathweft.app.check", "contacts": [], "groups": false,
+                        "request": {"command": "outbox"}})
+                .to_string(),
+            )
+            .unwrap();
+        assert!(!refused.ok, "the reserved channel reached an app caller");
         invoke(&mut bridge, &directory.0, "stop", json!({}));
     }
 

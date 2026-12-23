@@ -2,12 +2,20 @@ package org.estudely.pathweft
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.Dialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.text.InputFilter
+import android.text.SpannableStringBuilder
+import android.text.style.TtsSpan
+import android.view.Gravity
+import android.view.Window
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.text.InputType
 import android.view.View
 import android.view.WindowManager
@@ -20,6 +28,25 @@ import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
+
+/**
+ * A stop for one person that must survive the app dying between saving the contact and revoking their
+ * internet binding (the Add sheet's switch off). It is written with `commit()` before the contact is
+ * saved, under the `pending:<key>` name [NodeController] already retries: `startInternet` runs every
+ * pending entry on every start, so a revoke left behind runs at the next start even if this process
+ * died in between. Cleared here as soon as the revoke answers ok, and if saving the contact fails.
+ */
+internal fun queuePendingInternetRevoke(activity: Activity, key: String) {
+    val prefs = activity.getSharedPreferences("internet", Activity.MODE_PRIVATE)
+    if (prefs.getString("pending:$key", null) == "block") return
+    prefs.edit().putString("pending:$key", "revoke").commit()
+}
+
+internal fun clearPendingInternetRevoke(activity: Activity, key: String) {
+    val prefs = activity.getSharedPreferences("internet", Activity.MODE_PRIVATE)
+    if (prefs.getString("pending:$key", null) != "revoke") return
+    prefs.edit().remove("pending:$key").apply()
+}
 
 /** Share your contact card as a QR code, and add a contact from someone else's card. */
 class ContactDialogs(
@@ -64,7 +91,8 @@ class ContactDialogs(
         request("contact_card", JSONObject().apply { if (name.isNotEmpty()) put("name", name) }) { showCard(it) }
     }
 
-    private fun askOwnName() {
+    /** Ask for the name to put on the own card (the Together page's Change); [done] runs after it is saved. */
+    fun askOwnName(done: () -> Unit = { showMyCard() }) {
         val input = nameInput(ContactNames.own(activity).orEmpty())
         val dialog = AlertDialog.Builder(activity).setTitle(R.string.own_name_title).setMessage(R.string.own_name_note)
             .setView(column().apply { addView(input) })
@@ -75,9 +103,16 @@ class ContactDialogs(
             if (Contacts.cardNameAllowed(name)) {
                 ContactNames.saveOwn(activity, name)
                 dialog.dismiss()
-                showMyCard()
+                done()
             } else input.error = activity.getString(R.string.own_name_problem)
         }
+    }
+
+    /** The own card's QR rows for the Together page, asking for the name on the card first when there is none. */
+    fun requestMyCard(done: () -> Unit, card: (JSONObject) -> Unit) {
+        val name = ContactNames.own(activity)
+        if (name == null) askOwnName(done) else request("contact_card",
+            JSONObject().apply { if (name.isNotEmpty()) put("name", name) }, card)
     }
 
     private fun showCard(result: JSONObject) {
@@ -131,7 +166,17 @@ class ContactDialogs(
             onInvite()
             inspect(invite)
         }
-        else request("contact_parse", JSONObject().put("peer", card)) { confirm(it) }
+        else request("contact_parse", JSONObject().put("peer", card)) { peer ->
+            // Read current internet state from disk/bridge so the switch never starts from a stale default.
+            NodeController.internetAsk("internet_status") { reply ->
+                activity.ifOpen {
+                    val enabled = if (reply.optBoolean("ok")) {
+                        reply.optJSONObject("result")?.let { InternetModel(it).enabled } ?: NodeController.internet.enabled
+                    } else NodeController.internet.enabled
+                    confirm(peer, enabled)
+                }
+            }
+        }
     }
 
     private fun inspect(invite: String, offerEnable: Boolean = true) {
@@ -153,59 +198,187 @@ class ContactDialogs(
         }
     }
 
-    private fun confirm(peer: JSONObject) {
+    /**
+     * The Add sheet after a scan (design 4.5): the safety code in six groups, the name, and the internet
+     * switch. The code check, the name-conflict text and the already-a-contact behaviour stay as they were.
+     */
+    private fun confirm(peer: JSONObject, internetEnabled: Boolean) {
         val key = peer.getString("public_key")
         val name = peer.optString("name").takeIf { it.isNotEmpty() && !peer.isNull("name") }
         val settings = JSONObject(NodeController.settings())
         val contacts = settings.optJSONArray("contacts").let { a -> (0 until (a?.length() ?: 0)).map { a!!.getString(it) } }
         val names = ContactNames.read(activity)
         val decision = Contacts.decide(contacts, names, key, name)
-        val input = nameInput(if (decision == Contacts.Decision.New) name.orEmpty() else "")
-        val column = column()
-        text(column, "${name ?: "Unnamed"} · ${SavedMessages.shortId(peer.getString("id"))}")
-        text(column, "Verification code").setTypeface(null, Typeface.BOLD)
-        text(column, peer.getString("code"), mono = true).id = R.id.contact_code
-        text(column, Contacts.codeAdvice())
+        val already = decision is Contacts.Decision.AlreadyContact
+        val look = Look(activity)
+        val title = if (name != null) activity.getString(R.string.add_sheet_title_named, name)
+            else activity.getString(R.string.add_sheet_title)
+        val dialog = Dialog(activity).apply {
+            requestWindowFeature(Window.FEATURE_NO_TITLE)
+            setTitle(title)
+        }
+        dialog.setOwnerActivity(activity)
+        val column = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(look.px(20f), look.px(12f), look.px(20f), look.px(20f))
+        }
+        fun running(color: Int, value: String) = look.internetRunning(color).apply {
+            text = value
+            setPadding(0, look.px(4f), 0, look.px(4f))
+        }
+        column.addView(look.label(20f, look.ink, look.semibold).apply {
+            letterSpacing = -0.018f
+            text = title
+            look.heading(this)
+            setPadding(0, 0, 0, look.px(6f))
+        })
+        if (!already) column.addView(running(look.ink, "${name ?: "Unnamed"} · ${SavedMessages.shortId(peer.getString("id"))}"))
+        column.addView(look.internetRunning(look.soft).apply {
+            text = activity.getString(R.string.internet_code)
+            look.heading(this)
+            setPadding(0, look.px(8f), 0, look.px(2f))
+        })
+        val groups = peer.getString("code").trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        val spoken = SpannableStringBuilder(activity.getString(R.string.internet_code)).append(": ")
+        groups.forEachIndexed { index, digits ->
+            if (index > 0) spoken.append(", ")
+            spoken.append(digits, TtsSpan.DigitsBuilder(digits).build(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        column.addView(PersonCodeGrid(activity, look).apply {
+            id = R.id.contact_code
+            show(groups)
+            contentDescription = spoken
+            isFocusable = true
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            setPadding(0, look.px(2f), 0, look.px(6f))
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        if (name != null) column.addView(running(look.soft, activity.getString(R.string.add_sheet_same_digits, name)))
+        column.addView(running(look.soft, Contacts.codeAdvice()))
         when (decision) {
-            is Contacts.Decision.AlreadyContact -> text(column, "This key is already one of your contacts.")
-            is Contacts.Decision.NameConflict -> text(column,
+            is Contacts.Decision.AlreadyContact -> column.addView(running(look.ink, "This key is already one of your contacts."))
+            is Contacts.Decision.NameConflict -> column.addView(running(look.wait,
                 "Warning: you already have a contact called \"${names[decision.existingKey]}\" with a different key " +
                     "(${SavedMessages.shortId(decision.existingKey)}). This is a different device or person; " +
-                    "your existing contact will not be changed.")
+                    "your existing contact will not be changed."))
             Contacts.Decision.New -> {}
         }
-        text(column, "They must also add your card, or their replies will be dropped.")
-        val builder = AlertDialog.Builder(activity).setTitle("Check before adding")
-            .setView(ScrollView(activity).apply { addView(column) })
-            .setNegativeButton("Cancel", null)
-        if (decision == Contacts.Decision.AlreadyContact) {
-            builder.show()
-            return
-        }
-        text(column, activity.getString(R.string.contact_name_note))
-        column.addView(input)
-        val dialog = builder.setPositiveButton("Add contact", null).show()
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-            val label = Contacts.label(input.text.toString())
-            val taken = label?.let { Contacts.similar(contacts, names, key, it) }
-            if (taken != null) {
-                input.error = activity.getString(R.string.contact_name_taken, names[taken])
-                return@setOnClickListener
+        column.addView(running(look.soft, "They must also add your card, or their replies will be dropped."))
+        val switch = if (already) null else AddInternetSwitch(internetEnabled)
+        var switchRow: InternetDynamicSwitchRow? = null
+        fun bindSwitch() {
+            val row = switchRow ?: return
+            val state = switch ?: return
+            val text = when (state.textKind) {
+                AddInternetSwitch.TextKind.ON -> if (name != null)
+                    activity.getString(R.string.add_sheet_also_on_named, name) else activity.getString(R.string.add_sheet_also_on)
+                AddInternetSwitch.TextKind.OFF -> if (name != null)
+                    activity.getString(R.string.add_sheet_also_off_named, name) else activity.getString(R.string.add_sheet_also_off)
             }
-            dialog.dismiss()
-            NodeController.submit("add_contact", JSONObject().put("public_key", key)) { response ->
-                // Also when this screen is gone: the name belongs to the new contact.
-                activity.runOnUiThread {
-                    if (response.optBoolean("ok")) {
-                        ContactNames.save(activity, key, label)
-                        Toast.makeText(activity, "Contact added", Toast.LENGTH_SHORT).show()
-                    } else Toast.makeText(activity, response.optString("error", "Could not add contact"), Toast.LENGTH_LONG).show()
+            row.bind(activity.getString(R.string.add_sheet_also_title), text, state.on)
+        }
+        if (!already) {
+            val input = nameInput(if (decision == Contacts.Decision.New) name.orEmpty() else "")
+            column.addView(running(look.soft, activity.getString(R.string.contact_name_note)))
+            column.addView(input)
+            val row = look.internetDynamicSwitchRow(activity)
+            row.onToggle = { requested ->
+                switch?.let { state ->
+                    when (state.toggle(requested)) {
+                        AddInternetSwitch.Toggle.APPLIED -> bindSwitch()
+                        // Turning it on opens the Turn on sheet first; cancelling leaves the switch off.
+                        AddInternetSwitch.Toggle.NEEDS_TURN_ON_SHEET ->
+                            activity.explainInternet { state.sheetTurnedOn(); bindSwitch() }
+                    }
                 }
             }
+            switchRow = row
+            column.addView(row)
+            bindSwitch()
+            val buttons = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, look.px(12f), 0, 0)
+                addView(look.internetTextButton(context, activity.getString(android.R.string.cancel), look.live) { dialog.dismiss() },
+                    LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(look.internetFilledButton(context,
+                    if (name != null) activity.getString(R.string.add_sheet_add_named, name)
+                    else activity.getString(R.string.add_sheet_add)) {
+                    val label = Contacts.label(input.text.toString())
+                    val taken = label?.let { Contacts.similar(contacts, names, key, it) }
+                    if (taken != null) {
+                        input.error = activity.getString(R.string.contact_name_taken, names[taken])
+                        return@internetFilledButton
+                    }
+                    val revoke = switch?.afterAdd() == AddInternetSwitch.AfterAdd.REVOKE_AFTER_ADD
+                    val setup = !revoke && switch?.on == true
+                    dialog.dismiss()
+                    fun submitAdd() {
+                        try {
+                            NodeController.submit("add_contact", JSONObject().put("public_key", key)) { response ->
+                                // Also when this screen is gone: the name belongs to the new contact.
+                                activity.runOnUiThread {
+                                    if (response.optBoolean("ok")) {
+                                        ContactNames.save(activity, key, label)
+                                        Toast.makeText(activity, "Contact added", Toast.LENGTH_SHORT).show()
+                                        if (setup) {
+                                            clearPendingInternetRevoke(activity, key)
+                                            NodeController.internetAsk("internet_contact_setup", JSONObject().put("public_key", key)) {}
+                                        }
+                                    } else {
+                                        if (revoke) clearPendingInternetRevoke(activity, key)
+                                        Toast.makeText(activity, response.optString("error", "Could not add contact"), Toast.LENGTH_LONG).show()
+                                    }
+                                }
+                            }
+                        } catch (_: java.util.concurrent.RejectedExecutionException) {
+                            if (revoke) clearPendingInternetRevoke(activity, key)
+                            activity.runOnUiThread {
+                                Toast.makeText(activity, "Pathweft is busy. Try again.", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }
+                    if (revoke) {
+                        // Persist and apply the stop BEFORE adding the contact, so an offer can never slip out
+                        // on a nearby link in the window between add_contact and revoke. If revoke fails while
+                        // the node is running, abort instead of adding without the stop in place.
+                        queuePendingInternetRevoke(activity, key)
+                        NodeController.internetAsk("internet_contact_revoke", JSONObject().put("public_key", key).put("block", false)) { reply ->
+                            if (reply.optBoolean("ok")) {
+                                clearPendingInternetRevoke(activity, key)
+                                submitAdd()
+                            } else {
+                                clearPendingInternetRevoke(activity, key)
+                                activity.runOnUiThread {
+                                    Toast.makeText(activity, activity.getString(internetError(reply.optString("error"))), Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        }
+                    } else submitAdd()
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = look.px(12f) })
+            }
+            column.addView(buttons)
+        } else {
+            column.addView(look.internetTextButton(activity, activity.getString(android.R.string.cancel), look.live) { dialog.dismiss() },
+                LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = look.px(12f) })
         }
+        column.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadii = floatArrayOf(look.dp(20f), look.dp(20f), look.dp(20f), look.dp(20f), 0f, 0f, 0f, 0f)
+            setColor(look.ground)
+        }
+        val scrollView = CappedSheetScrollView(activity).apply { addView(column) }
+        dialog.setContentView(scrollView)
+        dialog.window?.apply {
+            setLayout(MATCH_PARENT, WRAP_CONTENT)
+            setGravity(Gravity.BOTTOM)
+            setBackgroundDrawable(android.graphics.drawable.ColorDrawable(0))
+            @Suppress("DEPRECATION") addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            attributes = attributes.apply { dimAmount = 0.45f }
+        }
+        dialog.show()
     }
 
-    private fun qrBitmap(rows: JSONArray): Bitmap {
+    internal fun qrBitmap(rows: JSONArray): Bitmap {
         val size = rows.length()
         val scale = 12
         val pixels = IntArray(size * size * scale * scale)

@@ -141,8 +141,8 @@ class NetworkUiTest {
         find(By.text("Nobody added yet. Meet in person and scan each other’s card."), "the sentence")
         find(res("network_my_card"), "My card")
         find(res("network_add_person"), "Add a person").click()
-        find(By.descStartsWith("Invite someone, "), "the invite action").also { assertTrue(it.isEnabled) }
-        find(By.text("In person"), "the in-person options")
+        find(By.descStartsWith("We’re together, "), "the in-person action").also { assertTrue(it.isEnabled) }
+        find(By.descStartsWith("We’re far apart, "), "the invite action").also { assertTrue(it.isEnabled) }
         find(By.text("Add a person"), "the page title")
         device.pressBack()
     }

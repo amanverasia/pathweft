@@ -26,6 +26,8 @@ import java.util.concurrent.RejectedExecutionException
 class SettingsPlaceActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private val texts by lazy { ResourceSettingsTexts(resources) }
+    // delivery check (D-94)
+    private val deliveryCheckTexts by lazy { ResourceDeliveryCheckTexts(resources) }
     private val cards = CardScan(this)
     private val feedDialogs by lazy { FeedDialogs(this) { cards.scan(ScannerActivity.KIND_FEED) } }
     private val mailboxDialogs by lazy { MailboxDialogs(this) { cards.scan(ScannerActivity.KIND_MAILBOX_INVITE) } }
@@ -44,6 +46,12 @@ class SettingsPlaceActivity : Activity() {
     private var blockedAt = 0L
     private var readingBlocked = false
     private var badgesAt = 0L
+    // delivery check (D-94)
+    private var deliveryCheckStatus = DeliveryCheckStatus.UNAVAILABLE
+    private var deliveryCheckAt = 0L
+    private var readingDeliveryCheck = false
+    private var deliveryCheckSheet: String? = null
+    private var deliveryCheckDelete = true
     /** Grows whenever the screen comes to the front or leaves it; an answer that belongs to an earlier one is dropped. */
     private var generation = 0
 
@@ -67,7 +75,22 @@ class SettingsPlaceActivity : Activity() {
         }
         rows = SettingsRowList(list, look, actions)
         nav = placeScreen(look, NavBar.Place.SETTINGS, texts.text(SettingsMsg.TITLE), list)
+        // delivery check (D-94): restore sheet across activity recreation.
+        if (state != null) {
+            deliveryCheckDelete = state.getBoolean("delivery_check_delete", true)
+            when (state.getString("delivery_check_sheet")) {
+                "on" -> openDeliveryCheckOnSheet()
+                "off" -> openDeliveryCheckOffSheet()
+            }
+        }
         show()
+    }
+
+    override fun onSaveInstanceState(out: Bundle) {
+        super.onSaveInstanceState(out)
+        // delivery check (D-94)
+        deliveryCheckSheet?.let { out.putString("delivery_check_sheet", it) }
+        out.putBoolean("delivery_check_delete", deliveryCheckDelete)
     }
 
     override fun onResume() {
@@ -76,14 +99,30 @@ class SettingsPlaceActivity : Activity() {
         // Coming back from the list of people: who is blocked may have changed.
         blockedAt = 0
         badgesAt = 0
+        // delivery check (D-94)
+        deliveryCheckAt = 0
         handler.post(tick)
     }
 
     override fun onPause() {
         generation++
         readingBlocked = false
+        // delivery check (D-94)
+        readingDeliveryCheck = false
         handler.removeCallbacks(tick)
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        // delivery check (D-94)
+        DeliveryCheckDialogs.dismiss()
+        super.onDestroy()
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // delivery check (D-94)
+        DeliveryCheckDialogs.updateHeight(this)
     }
 
     // The data.
@@ -113,6 +152,19 @@ class SettingsPlaceActivity : Activity() {
             badgesAt = now
             Places.badges(this) { unread, asking -> if (seq == generation) nav.showCounts(unread, asking, ResourceTexts(resources)) }
         }
+        // delivery check (D-94)
+        if (!readingDeliveryCheck && now - deliveryCheckAt >= DELIVERY_CHECK_MS) {
+            readingDeliveryCheck = true
+            deliveryCheckAt = now
+            DeliveryCheck.readStatus { status ->
+                runOnUiThread {
+                    if (seq != generation) return@runOnUiThread
+                    readingDeliveryCheck = false
+                    deliveryCheckStatus = status
+                    show()
+                }
+            }
+        }
     }
 
     private fun input(): SettingsInput {
@@ -131,6 +183,12 @@ class SettingsPlaceActivity : Activity() {
             blocked = blocked,
             version = BuildConfig.VERSION_NAME,
             internetText = internetLabel(NodeController.internet),
+            internetOn = NodeController.internet.enabled,
+            internetAttention = NodeController.internet.attention,
+            internetOff = !NodeController.internet.enabled && NodeController.internet.state == "off",
+            // delivery check (D-94)
+            deliveryCheck = if (running || DeliveryCheck.bridgeForTest != null) deliveryCheckStatus else DeliveryCheckStatus.UNAVAILABLE,
+            deliveryCheckTexts = deliveryCheckTexts,
         )
         // A change shows at once. It counts until what is saved says the same, or for a while: a refused change is
         // also reported when it fails (see toggle).
@@ -148,6 +206,15 @@ class SettingsPlaceActivity : Activity() {
     // What the owner does.
 
     private val actions = object : SettingsActions {
+        override fun internetToggle(on: Boolean) {
+            if (on && !getSharedPreferences("internet", MODE_PRIVATE).getBoolean("explained", false)) {
+                explainInternet { show() }
+            } else {
+                internetChange("internet_configure", JSONObject().put("enabled", on)) { show() }
+            }
+            show()
+        }
+
         override fun toggle(switch: SettingsSwitch, on: Boolean) {
             when {
                 switch == SettingsSwitch.START_BY_ITSELF -> {
@@ -168,6 +235,16 @@ class SettingsPlaceActivity : Activity() {
             show()
         }
 
+        // delivery check (D-94)
+        override fun deliveryCheckToggle(on: Boolean) {
+            if (on) {
+                openDeliveryCheckOnSheet()
+            } else {
+                deliveryCheckDelete = true
+                openDeliveryCheckOffSheet()
+            }
+        }
+
         override fun open(target: SettingsTarget) {
             try {
                 when (target) {
@@ -182,9 +259,61 @@ class SettingsPlaceActivity : Activity() {
                     SettingsTarget.TERMS -> terms.showTerms()
                     SettingsTarget.PRIVACY -> terms.showPrivacy()
                     SettingsTarget.LICENCES -> showLicences()
+                    // delivery check (D-94)
+                    SettingsTarget.DELIVERY_CHECK_SENT -> startActivity(Intent(this@SettingsPlaceActivity, DeliveryCheckSentActivity::class.java))
                 }
             } catch (_: RejectedExecutionException) { busy() }
         }
+    }
+
+    // delivery check (D-94)
+    private fun openDeliveryCheckOnSheet() {
+        deliveryCheckSheet = "on"
+        DeliveryCheckDialogs.showTurnOnSheet(
+            activity = this,
+            onConfirm = {
+                deliveryCheckSheet = null
+                DeliveryCheck.turnOn { status ->
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        if (status.available) {
+                            deliveryCheckStatus = status
+                        } else {
+                            Toast.makeText(this, R.string.delivery_check_failed, Toast.LENGTH_LONG).show()
+                        }
+                        deliveryCheckAt = 0
+                        show()
+                    }
+                }
+            },
+            onDismiss = { if (deliveryCheckSheet == "on") deliveryCheckSheet = null },
+        )
+    }
+
+    // delivery check (D-94)
+    private fun openDeliveryCheckOffSheet() {
+        deliveryCheckSheet = "off"
+        DeliveryCheckDialogs.showTurnOffSheet(
+            activity = this,
+            initialDeleteChecked = deliveryCheckDelete,
+            onDeleteCheckedChanged = { deliveryCheckDelete = it },
+            onConfirm = { deleteResults ->
+                deliveryCheckSheet = null
+                DeliveryCheck.turnOff(deleteResults) { status ->
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        if (status.available) {
+                            deliveryCheckStatus = status
+                        } else {
+                            Toast.makeText(this, R.string.delivery_check_failed, Toast.LENGTH_LONG).show()
+                        }
+                        deliveryCheckAt = 0
+                        show()
+                    }
+                }
+            },
+            onDismiss = { if (deliveryCheckSheet == "off") deliveryCheckSheet = null },
+        )
     }
 
     /** A node switch: merged onto the latest saved settings, checked and saved on the worker; a running node starts again with it. */
@@ -238,6 +367,8 @@ class SettingsPlaceActivity : Activity() {
         const val BLOCKED_MS = 10_000L
         const val RETRY_MS = 2_000L
         const val BADGES_MS = 10_000L
+        // delivery check (D-94)
+        const val DELIVERY_CHECK_MS = 5_000L
         /** A node switch restarts a running node; after this long the saved value is shown again in any case. */
         const val PENDING_MS = 20_000L
     }

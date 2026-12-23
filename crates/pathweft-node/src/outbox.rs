@@ -333,6 +333,12 @@ pub(crate) struct Entry {
     /// D-56, the person's own texts only: when the receipt came. Written only then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     confirmed_ms: Option<u64>,
+    /// delivery check (D-94): in-memory delivery times for check rows only; never serialized so
+    /// the outbox file format stays 100% compatible with 0.3.14 and with feature removal.
+    #[serde(skip)]
+    check_left: Option<Left>,
+    #[serde(skip)]
+    check_confirmed_ms: Option<u64>,
 }
 
 fn is_zero(value: &u32) -> bool {
@@ -527,6 +533,13 @@ impl Entry {
         // D-56: the one place where the person's text is known to have arrived.
         if self.is_own_text() {
             self.confirmed_ms = Some(now);
+        } else if self
+            .channel
+            .as_ref()
+            .is_some_and(|c| c.as_str() == "com.pathweft.app.check")
+        {
+            // delivery check (D-94): kept in memory only, never written to the outbox file.
+            self.check_confirmed_ms = Some(now);
         }
     }
 
@@ -534,13 +547,33 @@ impl Entry {
     fn leaves(&mut self, left: Option<Left>) {
         if self.is_own_text() && self.left.is_none() {
             self.left = left;
+        } else if self
+            .channel
+            .as_ref()
+            .is_some_and(|c| c.as_str() == "com.pathweft.app.check")
+            && self.check_left.is_none()
+        {
+            // delivery check (D-94): kept in memory only, never written to the outbox file.
+            self.check_left = left;
         }
     }
 
+    // delivery check (D-94): the channel of this entry, for the no-mailbox-drop-off hook.
+    pub(crate) fn channel_ref(&self) -> Option<&AppChannel> {
+        self.channel.as_ref()
+    }
+
     /// Only owner texts and their session controls may use internet transport.
+    /// delivery check (D-94): hook 1 -- check rows may use internet transport like a text.
     fn personal(&self) -> bool {
         self.group_scope.is_none()
-            && (self.is_own_text() || matches!(self.kind, EntryKind::Hello | EntryKind::Reset))
+            && (self.is_own_text()
+                || matches!(self.kind, EntryKind::Hello | EntryKind::Reset)
+                || (self.kind == EntryKind::Message
+                    && self
+                        .channel
+                        .as_ref()
+                        .is_some_and(|c| c.as_str() == "com.pathweft.app.check")))
     }
     pub(crate) fn internet_live(&self, now: u64) -> bool {
         self.personal() && self.is_waiting() && now < self.expires_at_ms && self.mailbox.is_none()
@@ -768,6 +801,17 @@ impl Row for Sent {
         }
         storage::check_inner_size(&self.inner)
     }
+}
+
+/// delivery check (D-94): the delivery facts of one check entry, for the check log.
+pub(crate) struct CheckEntryInfo {
+    pub state: DeliveryState,
+    pub attempts: u32,
+    pub last_error: Option<Failure>,
+    pub expires_at_ms: u64,
+    pub left: Option<Left>,
+    pub confirmed_ms: Option<u64>,
+    pub last_attempt_ms: Option<u64>,
 }
 
 /// One of the person's own texts, as the chat lists it (E-49, D-56).
@@ -1570,6 +1614,82 @@ impl Outbox {
         Ok(text)
     }
 
+    // delivery check (D-94): read accessors for the check module, and the channel of an entry.
+    pub(crate) fn channel_of_entry(&self, id: Uuid) -> Option<Option<AppChannel>> {
+        self.document
+            .entries
+            .iter()
+            .find(|entry| entry.names(id))
+            .map(|entry| entry.channel.clone())
+    }
+
+    /// How many check rows are still live (waiting to leave or for their receipt).
+    pub(crate) fn check_rows_waiting(&self, now: u64) -> usize {
+        self.document
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry
+                    .channel
+                    .as_ref()
+                    .is_some_and(|c| c.as_str() == "com.pathweft.app.check")
+                    && entry.is_live(now)
+            })
+            .count()
+    }
+
+    /// delivery check (D-94): forget finished or cancelled check rows except those in `keep`,
+    /// freeing the per-channel outbox cap as soon as the check module has recorded their results.
+    pub(crate) fn forget_finished_check_rows_except(
+        &mut self,
+        keep: &std::collections::BTreeSet<Uuid>,
+    ) -> Result<usize> {
+        let mut next = self.document.clone();
+        let before = next.entries.len();
+        next.entries.retain(|entry| {
+            let is_check = entry
+                .channel
+                .as_ref()
+                .is_some_and(|c| c.as_str() == "com.pathweft.app.check");
+            !(is_check && entry.is_finished() && !keep.contains(&entry.message_id()))
+        });
+        let removed = before - next.entries.len();
+        if removed > 0 {
+            self.commit(next)?;
+        }
+        Ok(removed)
+    }
+
+    /// The check rows by message id, with the delivery facts the check log records.
+    pub(crate) fn check_entry_infos(&self) -> std::collections::BTreeMap<Uuid, CheckEntryInfo> {
+        self.document
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry
+                    .channel
+                    .as_ref()
+                    .is_some_and(|c| c.as_str() == "com.pathweft.app.check")
+            })
+            .map(|entry| {
+                (
+                    entry.message_id(),
+                    CheckEntryInfo {
+                        state: entry.state,
+                        attempts: entry.attempts,
+                        last_error: entry.last_error,
+                        expires_at_ms: entry.expires_at_ms,
+                        left: entry.check_left,
+                        confirmed_ms: entry.check_confirmed_ms.or(entry
+                            .finished_at_ms
+                            .filter(|_| entry.state == DeliveryState::Delivered)),
+                        last_attempt_ms: entry.last_attempt_ms,
+                    },
+                )
+            })
+            .collect()
+    }
+
     pub fn app_list(&self, channel: &AppChannel, contacts: &[NodeId]) -> Value {
         let entries: Vec<_> = self
             .document
@@ -2082,6 +2202,8 @@ impl Outbox {
             control_resend_started_ms: None,
             left: None,
             confirmed_ms: None,
+            check_left: None,
+            check_confirmed_ms: None,
         };
         let summary = entry.summary();
         let app_summary = entry.app_summary();

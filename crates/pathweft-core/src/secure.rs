@@ -15,6 +15,21 @@ use zeroize::Zeroizing;
 /// `MAX_INNER_PLAINTEXT_BYTES`. A 512-byte text of control characters escapes to about 3.1 KB of
 /// JSON, so ordinary texts always fit; this is the hard bound.
 pub const MAX_INNER_BYTES: usize = 4096;
+/// Largest descriptor text an `InternetOffer` may carry, as encoded text
+/// length: the exported `pathweft:internet-descriptor/1/...` string is the
+/// prefix plus base64url of at most 1,600 decoded bytes, 2,165 characters.
+pub const MAX_INTERNET_OFFER_RECORD_BYTES: usize = 2165;
+
+fn validate_internet_offer(id: Uuid, record: &str) -> Result<(), Error> {
+    if id.is_nil()
+        || record.is_empty()
+        || record.len() > MAX_INTERNET_OFFER_RECORD_BYTES
+        || !record.starts_with("pathweft:internet-descriptor/1/")
+    {
+        return Err(Error::InvalidEnvelope("invalid internet offer"));
+    }
+    Ok(())
+}
 /// Tag bytes the ratchet AEAD appends.
 const TAG_BYTES: usize = 16;
 /// Smallest and largest ratchet ciphertext a `Secure` payload may carry.
@@ -237,6 +252,16 @@ pub enum Inner {
     /// responder holding a pending restart sees a fresh ratchet key and promotes immediately.
     /// Struct variant (not unit) so `deny_unknown_fields` rejects extra fields in internally tagged JSON.
     SessionAck {},
+    /// One signed internet descriptor (`pathweft:internet-descriptor/1/...`) offered to an
+    /// existing pinned contact over the established secure session only (D-95). There is no
+    /// `Payload` form, so it can never travel in plaintext. `answer` marks the one reply sent
+    /// after importing an offer: an answer is never answered again. Older versions fail to
+    /// parse this unknown kind and drop it as malformed (no reset, no receipt).
+    InternetOffer {
+        id: Uuid,
+        record: String,
+        answer: bool,
+    },
 }
 
 impl Inner {
@@ -249,9 +274,10 @@ impl Inner {
             Inner::GroupMsgHave(have) => Some(have.id()),
             Inner::GroupMsgWant(want) => Some(want.id),
             Inner::GroupMsgSync(sync) => Some(sync.id),
-            Inner::Text { id, .. } | Inner::AppText { id, .. } | Inner::GroupEvents { id, .. } => {
-                Some(*id)
-            }
+            Inner::Text { id, .. }
+            | Inner::AppText { id, .. }
+            | Inner::InternetOffer { id, .. }
+            | Inner::GroupEvents { id, .. } => Some(*id),
             Inner::Receipt { .. }
             | Inner::ReceiptRequest { .. }
             | Inner::SessionAck {}
@@ -278,6 +304,7 @@ impl Inner {
             | Inner::Text { .. }
             | Inner::AppText { .. }
             | Inner::SessionAck {}
+            | Inner::InternetOffer { .. }
             | Inner::GroupEvents { .. }
             | Inner::GroupHave { .. } => None,
         }
@@ -304,6 +331,10 @@ impl Inner {
                 return Ok(());
             }
             Inner::SessionAck {} => return Ok(()),
+            Inner::InternetOffer { id, record, .. } => {
+                validate_internet_offer(*id, record)?;
+                return Ok(());
+            }
             Inner::GroupEvents { id, events, .. } => {
                 if id.is_nil() {
                     return Err(Error::InvalidEnvelope("nil message id"));
@@ -438,6 +469,7 @@ impl Inner {
             | Inner::ReceiptRequest { .. }
             | Inner::GroupMsgReceipt(_)
             | Inner::GroupMsgReceiptRequest(_)
+            | Inner::InternetOffer { .. }
             | Inner::SessionAck {} => None,
         }
     }

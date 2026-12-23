@@ -39,6 +39,8 @@ pub use node::{
     run_with_app_access,
 };
 pub use outbox::stopped_cancel_waiting_for_contact;
+// delivery check (D-94)
+pub use node::check::{CHECK_SERVER, check_keygen, check_open_report, tester_display};
 use pathweft_core::{AppChannel, NodeId, PublicKey};
 pub use protected::{AdapterAttach, AdapterRole, AdapterTransport};
 use serde::{Deserialize, Serialize};

@@ -482,6 +482,96 @@ internal class PersonNeedRow(context: Context, look: Look, private val actions: 
     }
 }
 
+/**
+ * The internet card under "Write to …" (D-95, picture 8): a plain row when the chat is on, otherwise a
+ * grey card with the globe tile, its title and text, and one small button. Built once per state kind and
+ * rebound in place, so a refresh neither flickers nor moves the button under a finger; a second tap
+ * within a second is turned away by the page, not by disabling here (a cancelled Turn on sheet must
+ * leave the button usable).
+ */
+internal class PersonInternetRow(context: Context, private val look: Look, private val actions: PersonActions) : LinearLayout(context), PersonRowView {
+    private var item: PersonItem.InternetCard? = null
+    private val plainTitle = look.personTitle()
+    private val plainText = look.personRunning(look.live, font = look.semibold)
+    private val plainButton = look.label(16f, look.wait, look.semibold).apply {
+        id = R.id.person_internet_plain_button
+        letterSpacing = -0.008f
+        gravity = Gravity.CENTER_VERTICAL
+        minimumHeight = look.px(48f)
+        minWidth = look.px(48f)
+        setPadding(look.px(12f), 0, 0, 0)
+        background = look.personPressed(null)
+        isClickable = true
+        isFocusable = true
+        setOnClickListener { item?.action?.let { actions.run(it) } }
+    }
+    private val plainRow = LinearLayout(context).apply {
+        orientation = HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        val words = LinearLayout(context).apply { orientation = VERTICAL; addView(plainTitle); addView(plainText) }
+        addView(words, LayoutParams(0, WRAP_CONTENT, 1f))
+        addView(plainButton, LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+    }
+    private val cardTitle = look.personTitle()
+    private val cardText = look.personRunning(look.soft)
+    private val cardButton = look.internetFilledButton(context, "") { item?.action?.let { actions.run(it) } }.apply {
+        id = R.id.person_internet_button
+    }
+    private val card = LinearLayout(context).apply {
+        orientation = VERTICAL
+        background = look.personRounded(look.bar)
+        setPadding(look.px(16f), look.px(14f), look.px(16f), look.px(14f))
+        val top = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            val tile = LinearLayout(context).apply {
+                gravity = Gravity.CENTER
+                background = look.personRounded(look.tint, 10f)
+                addView(ImageView(context).apply {
+                    setImageResource(R.drawable.ic_internet)
+                    imageTintList = ColorStateList.valueOf(look.live)
+                    importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+                }, LayoutParams(look.px(22f), look.px(22f)))
+            }
+            val words = LinearLayout(context).apply { orientation = VERTICAL; addView(cardTitle); addView(cardText) }
+            addView(tile, LayoutParams(look.px(40f), look.px(40f)).apply { marginEnd = look.px(12f) })
+            addView(words, LayoutParams(0, WRAP_CONTENT, 1f))
+        }
+        addView(top)
+        addView(cardButton, LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = look.px(10f) })
+    }
+
+    init {
+        id = R.id.person_internet_card
+        orientation = VERTICAL
+        addView(plainRow)
+        addView(card)
+    }
+
+    override fun accepts(item: PersonItem) = item is PersonItem.InternetCard
+
+    override fun bind(item: PersonItem) {
+        item as PersonItem.InternetCard
+        this.item = item
+        plainRow.visibility = if (item.plain) VISIBLE else GONE
+        card.visibility = if (item.plain) GONE else VISIBLE
+        setPadding(if (item.plain) look.px(20f) else look.px(20f), look.px(14f), look.px(20f), 0)
+        if (item.plain) {
+            plainTitle.personPut(item.title)
+            plainText.personPut(item.text)
+            plainButton.personPut(item.button)
+            plainButton.contentDescription = item.button
+            plainButton.visibility = if (item.button == null) GONE else VISIBLE
+        } else {
+            cardTitle.personPut(item.title)
+            cardText.personPut(item.text)
+            cardButton.text = item.button.orEmpty()
+            cardButton.contentDescription = item.button
+            cardButton.visibility = if (item.button == null) GONE else VISIBLE
+        }
+    }
+}
+
 /** The strict choice, under the keys. */
 /**
  * The strict choice, under the keys. The whole row is one switch for TalkBack, read once with its state; the state is
@@ -570,6 +660,7 @@ internal class PersonRowList(private val container: ViewGroup, private val look:
         is PersonItem.Status -> PersonStatusRow(container.context, look)
         is PersonItem.Route -> PersonRouteRow(container.context, look)
         is PersonItem.Write -> PersonWriteRow(container.context, look, actions)
+        is PersonItem.InternetCard -> PersonInternetRow(container.context, look, actions)
         is PersonItem.Code -> PersonCodeRow(container.context, look)
         is PersonItem.Fact -> PersonFactRow(container.context, look)
         is PersonItem.Note -> PersonNoteRow(container.context, look)

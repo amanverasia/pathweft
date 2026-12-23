@@ -8,6 +8,7 @@ use pathweft_node::internet::{
     connector::ConnectorMode,
     invites::{ControlWork, Preview},
     journal::Store,
+    offers::OfferPolicy as SetupPolicy,
     publisher::MessageStatus,
     qualify::{Qualification, qualify},
     relay_pool::RelayPool,
@@ -66,7 +67,8 @@ pub(super) struct NetworkFacts {
     roaming: bool,
 }
 impl NetworkFacts {
-    fn reason(&self, mobile: bool) -> &'static str {
+    // delivery check (D-94): the bridge reads the reason for the check report.
+    pub(super) fn reason(&self, mobile: bool) -> &'static str {
         for (condition, reason) in [
             (!self.available, "no_network"),
             (self.blocked, "blocked"),
@@ -104,28 +106,48 @@ async fn summary(store: &TransportStore, at: u64) -> anyhow::Result<Summary> {
     {
         out.needed.extend(inbox.relays.iter().cloned());
     }
-    let mut contact = |pin: PublicKey, state: &str, expires: u64| {
-        out.contacts
-            .push(json!({"public_key":pin,"contact":pin.node_id(),"state":state,"expires":expires}))
-    };
-    for b in snap.bindings {
-        out.needed.extend(b.remote.relays);
+    // One clear state per contact for the person page (D-95): active,
+    // setting_up, waiting_for_contact (offered, not yet answered: the
+    // contact has internet chat off or an older version),
+    // needs_relay_consent, stopped, or not_in_reach.
+    let mut states: std::collections::BTreeMap<PublicKey, (&'static str, u64)> =
+        std::collections::BTreeMap::new();
+    for pin in &snap.stopped {
+        states.insert(*pin, ("stopped", 0));
+    }
+    // An already-active contact stays active (and in reach) while a relay
+    // change awaits consent; the change itself still counts below.
+    for b in &snap.bindings {
+        out.needed.extend(b.remote.relays.iter().cloned());
         let pin = b.remote.identity;
-        contact(
-            pin,
+        states.entry(pin).or_insert((
             if snap.confirming.contains(&pin) {
                 "setting_up"
             } else {
                 "active"
             },
             b.local.expires.min(b.remote.expires),
+        ));
+    }
+    for pin in &snap.proposed {
+        states.entry(*pin).or_insert(("needs_relay_consent", 0));
+    }
+    for (pin, inbox) in snap.importing.iter().zip(&snap.pending) {
+        states.entry(*pin).or_insert(("setting_up", inbox.expires));
+    }
+    for pin in &snap.incomplete {
+        states.entry(*pin).or_insert(("not_in_reach", 0));
+    }
+    for pin in &snap.offered {
+        states.entry(*pin).or_insert(("waiting_for_contact", 0));
+    }
+    for pin in &snap.pending_offers {
+        states.entry(*pin).or_insert(("not_in_reach", 0));
+    }
+    for (pin, (state, expires)) in states {
+        out.contacts.push(
+            json!({"public_key":pin,"contact":pin.node_id(),"state":state,"expires":expires}),
         );
-    }
-    for (pin, inbox) in snap.importing.into_iter().zip(snap.pending) {
-        contact(pin, "waiting_for_them", inbox.expires);
-    }
-    for pin in snap.incomplete {
-        contact(pin, "incomplete", 0);
     }
     for i in store.invites(at).await? {
         out.requests += i.requests;
@@ -225,12 +247,112 @@ pub(super) struct Limits {
     check: Option<Instant>,
     sync: Option<Instant>,
 }
+/// Contacts whose automatic internet setup the user stopped, remembered
+/// in the internet folder (next to the policy, outside the authorization
+/// store) so that "Forget internet setup" does not forget them: turning
+/// internet chat on again after a Forget is a fresh yes for everyone
+/// else, but a stopped contact stays stopped until "Set up" is tapped.
+/// An older binary simply ignores this file.
+fn stopped_file(root: &Path) -> Vec<PublicKey> {
+    let Ok(bytes) = std::fs::read(root.join("setup-stopped.json")) else {
+        return vec![];
+    };
+    serde_json::from_slice::<Vec<PublicKey>>(&bytes).unwrap_or_default()
+}
+fn stopped_save(root: &Path, stopped: &[PublicKey]) {
+    // Mirrors `Policy::write`: a private temp file, fsync, atomic rename,
+    // then the parent directory fsync, so a crash cannot leave a torn or
+    // world-readable stopped list behind.
+    use std::io::Write;
+    let write = || -> std::io::Result<()> {
+        std::fs::create_dir_all(root)?;
+        let tmp = root.join("setup-stopped.json.tmp");
+        let mut options = std::fs::OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // `O_NOFOLLOW` from libc's values, so no new dependency:
+            // ARM/AArch64 Linux & Android use 0o100000; x86/x86_64 Linux &
+            // Android use 0o400000; macOS uses 0x0100.
+            #[cfg(all(
+                any(target_os = "linux", target_os = "android"),
+                any(target_arch = "arm", target_arch = "aarch64")
+            ))]
+            let nofollow: i32 = 0o100000;
+            #[cfg(all(
+                any(target_os = "linux", target_os = "android"),
+                not(any(target_arch = "arm", target_arch = "aarch64"))
+            ))]
+            let nofollow: i32 = 0o400000;
+            #[cfg(target_os = "macos")]
+            let nofollow: i32 = 0x0100;
+            #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+            let nofollow: i32 = 0;
+            options.mode(0o600).custom_flags(nofollow);
+        }
+        match std::fs::remove_file(&tmp) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let mut f = options.write(true).create_new(true).open(&tmp)?;
+        f.write_all(&serde_json::to_vec(&stopped)?)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, root.join("setup-stopped.json"))?;
+        std::fs::File::open(root)?.sync_all()
+    };
+    let _ = write();
+}
+/// Persist one pin in `setup-stopped.json` (bounded like the revoked arm).
+fn record_setup_stopped_file(root: &Path, public_key: PublicKey) {
+    let mut stopped = stopped_file(root);
+    if !stopped.contains(&public_key) && stopped.len() < 1024 {
+        stopped.push(public_key);
+        stopped_save(root, &stopped);
+    }
+}
+/// Running-host form of the same record: the shared stopped list and file
+/// plus the live offer policy, so a block or forget stops automatic setup
+/// even across a later "Forget internet setup".
+pub(super) fn record_setup_stopped(
+    root: &Path,
+    store: &TransportStore,
+    shared: &Shared,
+    public_key: PublicKey,
+) {
+    let mut input = shared.inputs.blocking_lock();
+    if !input.stopped_setup.contains(&public_key) && input.stopped_setup.len() < 1024 {
+        input.stopped_setup.push(public_key);
+    }
+    stopped_save(root, &input.stopped_setup);
+    let mut policy = store.offer_policy();
+    if !policy.stopped.contains(&public_key) {
+        policy.stopped.push(public_key);
+        store.set_offer_policy(policy);
+    }
+}
+fn clear_stopped(root: &Path, input: &mut Inputs, store: &TransportStore, public_key: PublicKey) {
+    let before = input.stopped_setup.len();
+    input.stopped_setup.retain(|p| *p != public_key);
+    if input.stopped_setup.len() != before {
+        stopped_save(root, &input.stopped_setup);
+    }
+    let mut policy = store.offer_policy();
+    let pbefore = policy.stopped.len();
+    policy.stopped.retain(|p| *p != public_key);
+    if policy.stopped.len() != pbefore {
+        store.set_offer_policy(policy);
+    }
+}
+
 #[derive(Default)]
 struct Inputs {
     facts: Option<NetworkFacts>,
     manual: VecDeque<String>,
     sync: bool,
     controls: VecDeque<Pending>,
+    /// Contacts stopped for automatic setup (see `stopped_file`).
+    stopped_setup: Vec<PublicKey>,
+    stopped_loaded: bool,
     closed: bool,
     changed: bool,
     refresh_routes: bool,
@@ -300,7 +422,7 @@ pub(super) struct InternetHost {
     pub(super) store: TransportStore,
     #[cfg(test)]
     journal: Store,
-    shared: Arc<Shared>,
+    pub(super) shared: Arc<Shared>,
     task: JoinHandle<()>,
 }
 pub(super) fn stopped_change(
@@ -314,6 +436,17 @@ pub(super) fn stopped_change(
         let known = store.contact_change(id, Some(true)).await?;
         if !block {
             store.contact_change(id, None).await?;
+        } else if let Some(pin) = store.known_pin(id).await? {
+            // A block also stops automatic setup durably: persist the full
+            // key in the stopped file (loaded into the offer policy at the
+            // next host start, so it survives "Forget internet setup") and
+            // in this store's policy snapshot.
+            record_setup_stopped_file(&dir.join("internet"), pin);
+            let mut policy = store.offer_policy();
+            if !policy.stopped.contains(&pin) {
+                policy.stopped.push(pin);
+                store.set_offer_policy(policy);
+            }
         }
         Ok(known)
     })
@@ -355,6 +488,11 @@ impl InternetHost {
         let store = store.with_internet_groups(groups).with_group_delay(0);
         #[cfg(not(test))]
         let _ = groups;
+        let stopped = stopped_file(&root);
+        store.set_offer_policy(SetupPolicy {
+            stopped: stopped.clone(),
+            ..Default::default()
+        });
         let service = InternetService::new(
             node,
             journal,
@@ -363,6 +501,8 @@ impl InternetHost {
         );
         let mut shared = Shared::default();
         shared.inputs.get_mut().facts = facts;
+        shared.inputs.get_mut().stopped_setup = stopped;
+        shared.inputs.get_mut().stopped_loaded = true;
         let shared = Arc::new(shared);
         let task = runtime.spawn(run(shared.clone(), service, store.clone(), root, limits));
         Self {
@@ -616,6 +756,31 @@ async fn run(
         } else {
             let _ = service.maintain().await;
         }
+        // D-95: hand setup the current policy (ready only while actually
+        // online, and advertising nothing while offline), then run one
+        // pass: remembered offers are used, due offers go to nearby
+        // contacts. The store bounds pace and count. The inputs lock is
+        // held across installing the policy so a bridge command cannot
+        // change the stopped list between the snapshot and the pass (a
+        // stale overwrite); it drops before the tick awaits.
+        {
+            let input = shared.inputs.lock().await;
+            if input.closed {
+                break;
+            }
+            if input.changed {
+                continue;
+            }
+            store.set_offer_policy(SetupPolicy {
+                ready: online,
+                advertised: if online { p.advertised() } else { vec![] },
+                default_allowed: p.default_allowed(),
+                stopped: input.stopped_setup.clone(),
+            });
+        }
+        if online {
+            let _ = service.offer_tick(at).await;
+        }
         let sync = {
             let mut input = shared.inputs.lock().await;
             if input.closed {
@@ -829,6 +994,9 @@ request!(Block {
 request!(Unblock {
     public_key: PublicKey
 });
+request!(Setup {
+    public_key: PublicKey
+});
 
 fn code(e: anyhow::Error) -> &'static str {
     match e.to_string().as_str() {
@@ -923,6 +1091,10 @@ fn command(bridge: &mut Bridge, dir: &Path, op: &str, payload: &str) -> Outcome<
     let fallback = Shared::default();
     let shared = host.map_or(&fallback, |h| h.shared.as_ref());
     let mut input = shared.inputs.blocking_lock();
+    if !input.stopped_loaded {
+        input.stopped_setup = stopped_file(&root);
+        input.stopped_loaded = true;
+    }
     let mut p = match Policy::load(&root) {
         Err("settings_newer") if matches!(op, "internet_status" | "internet_network") => {
             Policy::default()
@@ -1118,6 +1290,7 @@ fn command(bridge: &mut Bridge, dir: &Path, op: &str, payload: &str) -> Outcome<
                 rt.block_on(store.invite_accept(&text, public_key, p.advertised(), at))
                     .map_err(code)?,
             ));
+            clear_stopped(&root, &mut input, &store, public_key);
             json!({"contact":public_key.node_id(),"public_key":public_key,"added_relays":added})
         }
         "internet_requests" => {
@@ -1129,6 +1302,7 @@ fn command(bridge: &mut Bridge, dir: &Path, op: &str, payload: &str) -> Outcome<
                 .map(|r| {
                     let mut row = preview(&p, &r.preview);
                     row["id"] = json!(hex(&r.id));
+                    row["invite"] = json!(hex(&r.invite));
                     row
                 })
                 .collect();
@@ -1151,6 +1325,7 @@ fn command(bridge: &mut Bridge, dir: &Path, op: &str, payload: &str) -> Outcome<
                     v.identity,
                     rt.block_on(store.request_approve(key, at)).map_err(code)?,
                 ));
+                clear_stopped(&root, &mut input, &store, v.identity);
                 json!({"approved":true,"contact":v.identity.node_id(),"public_key":v.identity,"added_relays":added})
             } else {
                 rt.block_on(store.request_decide(key, None, at))
@@ -1190,6 +1365,9 @@ fn command(bridge: &mut Bridge, dir: &Path, op: &str, payload: &str) -> Outcome<
             if approve && work.is_none() {
                 return Err("no_relay_change");
             }
+            if approve {
+                clear_stopped(&root, &mut input, &store, public_key);
+            }
             json!({"approved":approve,"added_relays":added})
         }
         "internet_contact_revoke" => {
@@ -1197,7 +1375,43 @@ fn command(bridge: &mut Bridge, dir: &Path, op: &str, payload: &str) -> Outcome<
             rt.block_on(store.revoke_contact(public_key, block))
                 .map_err(code)?;
             input.controls.retain(|c| c.pin != public_key);
+            // Stop (and block) is remembered for automatic setup, in the
+            // store and in the list that survives a Forget.
+            if !input.stopped_setup.contains(&public_key) && input.stopped_setup.len() < 1024 {
+                input.stopped_setup.push(public_key);
+            }
+            stopped_save(&root, &input.stopped_setup);
+            let mut policy = store.offer_policy();
+            if !policy.stopped.contains(&public_key) {
+                policy.stopped.push(public_key);
+            }
+            store.set_offer_policy(policy);
             json!({"revoked":true})
+        }
+        "internet_contact_setup" => {
+            let Setup { public_key } = parse(payload)?;
+            if bridge.host.is_none() {
+                let owner = identity(dir).map_err(|_| FAILED)?;
+                if super::BlockList::open(&dir.join("control.sock"), owner.id())
+                    .map_err(|_| FAILED)?
+                    .contains(&public_key.node_id())
+                {
+                    return Err("blocked_or_conflict");
+                }
+            }
+            // The user's explicit "set up": validate and clear the store stop
+            // first (so a refused setup leaves `setup-stopped.json` intact),
+            // then clear the local stopped list and ask for an attempt now.
+            rt.block_on(store.setup_clear_stop(public_key))
+                .map_err(code)?;
+            clear_stopped(&root, &mut input, &store, public_key);
+            let attempted = match bridge.host.as_ref() {
+                Some(h) => rt
+                    .block_on(h.node.internet_offer_setup_now(public_key))
+                    .map_err(|_| FAILED)?,
+                None => false,
+            };
+            json!({"public_key":public_key,"attempted":attempted})
         }
         "internet_contact_unblock" => {
             let Unblock { public_key } = parse(payload)?;

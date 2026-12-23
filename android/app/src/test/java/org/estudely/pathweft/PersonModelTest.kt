@@ -64,8 +64,9 @@ class PersonModelTest {
     private fun input(reply: PersonReply? = reply(), known: PersonInput.Known? = annaKnown, running: Boolean = true,
                       starting: Boolean = false, code: PersonSafetyCode = PersonSafetyCode.Shown("66537 40946 69018 36066 19702 37685"),
                       keysChange: Boolean = true, sessions: SessionsView = SessionsView.DISABLED, apps: List<String>? = listOf("Weather Notes"),
-                      times: NetworkTimes = this.times) =
-        PersonInput(anna, known, running, starting, reply, code, keysChange, sessions, apps, now, times)
+                      times: NetworkTimes = this.times,
+                      internet: PersonInput.InternetCardInput? = null) =
+        PersonInput(anna, known, running, starting, reply, code, keysChange, sessions, apps, now, times, internet = internet)
 
     private fun screen(input: PersonInput) = PersonModel.build(input, PersonXmlTexts)
     private inline fun <reified T : PersonItem> PersonScreen.all() = items.filterIsInstance<T>()
@@ -360,6 +361,62 @@ class PersonModelTest {
 
     @Test fun aNameOfOnlySpacesIsTheShortId() {
         assertEquals(SavedMessages.shortId(anna), screen(input(known = annaKnown.copy(name = "  "))).title)
+    }
+
+    // The internet card under Write (D-95): one card per bridge state, replacing the old D-77 row.
+
+    private fun internet(state: String?, enabled: Boolean = true, hosts: String? = null, notice: String? = null) =
+        PersonInput.InternetCardInput(state, enabled, hosts, notice)
+
+    private fun PersonScreen.internetCard() = all<PersonItem.InternetCard>().single()
+
+    @Test fun theActiveCardIsAPlainRowWithStop() {
+        val shown = screen(input(internet = internet("active")))
+        assertEquals(PersonItem.InternetCard("internet", "Internet chat", "On · renews by itself", "Stop",
+            PersonAction.STOP_INTERNET, plain = true), shown.internetCard())
+        // Right under Write, before the safety code.
+        val keys = shown.items.map { it.key }
+        assertTrue(keys.toString(), keys.indexOf("write") < keys.indexOf("internet") && keys.indexOf("internet") < keys.indexOf("code"))
+    }
+
+    @Test fun eachBridgeStateHasItsCard() {
+        assertEquals(PersonItem.InternetCard("internet", "Setting up internet chat…",
+            "Usually a few seconds. Nearby chat works meanwhile.", null, null),
+            screen(input(internet = internet("setting_up"))).internetCard())
+        assertEquals(PersonItem.InternetCard("internet", "Also chat over the internet",
+            "Sets itself up when Anna turns on internet chat and you are near each other. An older Pathweft needs an update first.",
+            null, null), screen(input(internet = internet("waiting_for_contact"))).internetCard())
+        assertEquals(PersonItem.InternetCard("internet", "Anna uses other relays", "nos.lol, nostr.mom", "Review",
+            PersonAction.INTERNET_REVIEW), screen(input(internet = internet("needs_relay_consent", hosts = "nos.lol, nostr.mom"))).internetCard())
+        assertEquals(PersonItem.InternetCard("internet", "Internet chat is stopped with Anna", "", "Set up",
+            PersonAction.INTERNET_SETUP), screen(input(internet = internet("stopped"))).internetCard())
+        assertEquals(PersonItem.InternetCard("internet", "Also chat over the internet",
+            "Sets itself up when you are near each other. Far apart? Send an invite.", "Send invite",
+            PersonAction.INTERNET_INVITE), screen(input(internet = internet("not_in_reach"))).internetCard())
+    }
+
+    @Test fun stoppedSaysInTheCardWhenNothingCouldBeSent() {
+        val notice = "Nothing could be sent now. Try again when you are near each other."
+        assertEquals(notice, screen(input(internet = internet("stopped", notice = notice))).internetCard().text)
+    }
+
+    @Test fun noBridgeRowMeansNotInReachWhenOnAndTurnOnWhenOff() {
+        assertEquals(PersonAction.INTERNET_INVITE,
+            screen(input(internet = internet(null, enabled = true))).internetCard().action)
+        val off = screen(input(internet = internet(null, enabled = false))).internetCard()
+        assertEquals(PersonItem.InternetCard("internet", "Also chat over the internet", "Turns on internet chat first.",
+            "Turn on", PersonAction.INTERNET_TURN_ON), off)
+        assertEquals(off, screen(input(internet = internet("active", enabled = false))).internetCard())
+        assertEquals(off, screen(input(internet = internet("stopped", enabled = false))).internetCard())
+    }
+
+    @Test fun noCardForBlockedNoContactOrUnknownState() {
+        assertTrue(screen(input(known = annaKnown.copy(blocked = true), internet = internet("active")))
+            .all<PersonItem.InternetCard>().isEmpty())
+        assertTrue(screen(input(known = PersonInput.Known(null, null, false), internet = internet("not_in_reach")))
+            .all<PersonItem.InternetCard>().isEmpty())
+        assertTrue(screen(input(internet = internet("waiting_for_them"))).all<PersonItem.InternetCard>().isEmpty())
+        assertTrue(screen(input()).all<PersonItem.InternetCard>().isEmpty())
     }
 
     @Test fun theOrderOfThePage() {

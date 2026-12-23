@@ -77,6 +77,17 @@ pub(super) struct Contact {
     /// An older binary ignores the field, a newer defaults it.
     #[serde(default)]
     pub declined_relays: Vec<String>,
+    /// The user's per-contact stop for automatic setup (D-95). `None` on
+    /// older stores: there a stopped contact is told apart by shape (see
+    /// `State::setup_stopped`). Ignored by older binaries.
+    #[serde(default)]
+    pub setup_stop: Option<bool>,
+    /// Automatic-setup attempts so far and when the next is due.
+    #[serde(default)]
+    pub offer: Option<super::offers::OfferState>,
+    /// One offer received while internet chat was off here, kept bounded.
+    #[serde(default)]
+    pub pending_offer: Option<super::offers::PendingOffer>,
 }
 impl Contact {
     pub fn check(&self, d: &Descriptor) -> Result<bool> {
@@ -90,6 +101,11 @@ impl Contact {
     }
     pub fn accept(&mut self, d: &Descriptor, bytes: Vec<u8>) -> Result<bool> {
         let changed = self.check(d)?;
+        // An accepted descriptor ends any earlier user stop for setup: the
+        // paths that reach here are an explicit import, an approved invite
+        // or relay change, or an offer that passed the stop check.
+        self.setup_stop = Some(false);
+        self.offer = None;
         self.peer = Some(Signed {
             created: d.created,
             bytes,
@@ -136,6 +152,11 @@ impl State {
         c.ours = None;
         c.overlap.clear();
         c.proposed = None;
+        // A stop or a block ends automatic setup for this contact; only an
+        // explicit "set up" clears it again (D-95).
+        c.setup_stop = Some(true);
+        c.offer = None;
+        c.pending_offer = None;
         c.confirm_update();
         self.exchanges.retain(|e| e.pin != pin);
         for i in &mut self.invites {
@@ -314,6 +335,19 @@ impl TransportStore {
         .await
     }
 
+    /// The full pinned key this store knows for a contact id, if any.
+    pub async fn known_pin(&self, id: NodeId) -> Result<Option<PublicKey>> {
+        if !self
+            .disk(|s| Ok(s.dir.join("authorization").try_exists()?))
+            .await?
+        {
+            return Ok(None);
+        }
+        self.transaction(0, false, move |_, st| {
+            Ok(st.known_pins().find(|p| p.node_id() == id))
+        })
+        .await
+    }
     pub async fn revoke_overlap(&self, pin: PublicKey) -> Result<()> {
         self.transaction(0, true, move |_, st| {
             st.contacts
@@ -596,7 +630,7 @@ impl TransportStore {
         approve: bool,
         now: u64,
     ) -> Result<Option<ControlWork>> {
-        self.transaction(now, true, move |_, st| {
+        self.transaction(now, true, move |s, st| {
             let c = st.contacts.get_mut(&pin).ok_or(anyhow!("unknown pin"))?;
             let p = c.proposed.take().ok_or(anyhow!("no relay change"))?;
             if !approve {
@@ -625,7 +659,7 @@ impl TransportStore {
                 return Ok(None);
             }
             let approved = p.historical().map(|d| d.relays).unwrap_or_default();
-            match approve_held(st, pin, p, now) {
+            match approve_held(s, st, pin, p, now) {
                 Ok(Some(work)) => {
                     // The owner approved by hand: only this change's relays
                     // leave the remembered refusal, and the pair is cleared
@@ -701,7 +735,7 @@ impl TransportStore {
                     continue;
                 };
                 // One contact that cannot be accepted must not stop the others.
-                match approve_held(st, pin, p, now) {
+                match approve_held(s, st, pin, p, now) {
                     Ok(Some(work)) => out.push((pin, work)),
                     Ok(None) => {}
                     Err(_) => *st.contacts.get_mut(&pin).unwrap() = saved,
@@ -769,20 +803,50 @@ fn qualifies(st: &State, pin: PublicKey, c: &Contact, now: u64, allowed: &[Strin
 /// Accept one held descriptor and build its confirmation, exactly as a
 /// manual approval does. The caller has already taken the proposal.
 fn approve_held(
+    s: &TransportStore,
     st: &mut State,
     pin: PublicKey,
     p: Signed,
     now: u64,
 ) -> Result<Option<ControlWork>> {
+    // An exchange still in flight owns this contact (a pending invite
+    // import may not have touched the live binding yet); put the proposal
+    // back for its own path instead of accepting over it.
+    if st.busy(pin) {
+        if let Some(c) = st.contacts.get_mut(&pin) {
+            c.proposed = Some(p);
+        }
+        return Ok(None);
+    }
     // An expired or superseded change is discarded, not kept listed.
     let Ok(d) = p.live(now) else {
         return Ok(None);
     };
+    let (old_peer_generation, old_ours_relays) = {
+        let c = st.contacts.get(&pin);
+        (
+            c.and_then(|c| c.peer.as_ref())
+                .and_then(|peer| peer.historical().ok())
+                .map(|old| old.generation),
+            c.and_then(|c| c.ours.as_ref())
+                .and_then(|ours| ours.historical().ok())
+                .map(|old| old.relays),
+        )
+    };
+    let advances_generation = old_peer_generation.is_some_and(|g| d.generation > g);
     {
         let c = st.contacts.get_mut(&pin).ok_or(anyhow!("unknown pin"))?;
         if d.identity != pin || d.target != st.owner.node_id() || c.accept(&d, p.bytes).is_err() {
             return Ok(None);
         }
+    }
+    // The peer set up again with new keys (Stop -> Set up): accepting a
+    // strictly newer generation leaves the peer's rollback floor above our
+    // current sequence, so bump our own sequence (same generation and
+    // receiving key) before confirming. The confirmation below already
+    // carries the bumped descriptor, and later nearby answers reuse it.
+    if advances_generation && let Some(relays) = old_ours_relays {
+        st.issue(s, pin, relays, false, now)?;
     }
     let (ours, peer) = st.contacts[&pin].current(now)?;
     let body = Body::Update(st.contacts[&pin].ours.as_ref().unwrap().bytes.clone());

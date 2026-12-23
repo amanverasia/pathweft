@@ -1,5 +1,7 @@
 package org.estudely.pathweft
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.By
@@ -23,7 +25,7 @@ class AddPersonUiTest {
     @Before fun launch() {
         context.startActivity(Intent(context, AddPersonActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
-        find(By.text("In person"))
+        find(By.descStartsWith("We’re together, "))
     }
 
     @After fun leave() {
@@ -35,43 +37,43 @@ class AddPersonUiTest {
 
     private fun row(title: String) = find(By.descStartsWith("$title, "))
 
-    private fun button(id: String, label: String): UiObject2 {
-        val button = find(By.res("android", id))
-        assertTrue("Expected $label on $id", button.text.equals(label, ignoreCase = true))
-        return button
-    }
-
-    @Test fun internetOffOffersAnEnabledInviteBeforeCards() {
-        val invite = row("Invite someone")
-        assertTrue(invite.isEnabled)
-        assertTrue(invite.visibleBounds.top < row("Scan a QR code").visibleBounds.top)
-        row("Paste a card or invite")
-        row("Show my card")
-        find(By.text("Over the internet"))
+    @Test fun twoChoicesThenGotAnInviteAndInternetChat() {
+        val together = row("We’re together")
+        val far = row("We’re far apart")
+        assertTrue(together.visibleBounds.top < far.visibleBounds.top)
+        assertEquals("We’re far apart, Send an invite. Asks to turn on internet chat first.",
+            device.findObject(By.descStartsWith("We’re far apart, ")).contentDescription)
+        // No text may promise a link: the invite link is a later version.
+        assertFalse(device.hasObject(By.textContains("invite link")))
+        val got = row("I got an invite")
+        assertEquals("I got an invite, Paste their message here.", got.contentDescription)
+        assertTrue(far.visibleBounds.top < got.visibleBounds.top)
+        assertFalse(device.hasObject(By.descStartsWith("Scan a QR code, ")))
+        assertFalse(device.hasObject(By.descStartsWith("Show my card, ")))
         find(By.desc("Internet chat, Off"))
-        assertFalse(device.hasObject(By.descStartsWith("Turn on internet chat, ")))
     }
 
     @Test fun cancellingTheExplanationLeavesInternetChatOff() {
-        row("Invite someone").click()
-        val title = By.text("Use internet relays?")
+        row("We’re far apart").click()
+        val title = By.text("Turn on internet chat?")
         find(title)
-        button("button1", "Turn on")
-        button("button2", "Cancel").click()
+        find(By.text("Turn on"))
+        find(By.text("Not now")).click()
         assertTrue(device.wait(Until.gone(title), 5000))
-        assertTrue(row("Invite someone").isEnabled)
+        assertTrue(row("We’re far apart").isEnabled)
         find(By.desc("Internet chat, Off"))
         assertFalse(NodeController.internet?.enabled == true)
     }
 
-    @Test fun pasteDialogAcceptsACardOrInvite() {
-        row("Paste a card or invite").click()
+    @Test fun gotAnInviteWithNothingUsableOpensThePasteSheet() {
+        context.getSystemService(ClipboardManager::class.java)
+            .setPrimaryClip(ClipData.newPlainText("test", "just some words"))
+        row("I got an invite").click()
         val field = By.res(context.packageName, "contact_card_input")
         assertEquals("pathweft:…", find(field).text)
         find(By.res("android", "alertTitle").text("Paste a card or invite"))
-        button("button1", "Check")
-        button("button3", "Scan")
-        button("button2", "Cancel").click()
+        find(By.res("android", "button1"))
+        find(By.res("android", "button2")).click()
         assertTrue(device.wait(Until.gone(field), 5000))
     }
 }

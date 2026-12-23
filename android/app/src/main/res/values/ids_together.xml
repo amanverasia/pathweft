@@ -1,0 +1,7 @@
+<resources>
+    <!-- The Together page (TogetherActivity), for the tests. -->
+    <item name="together_qr" type="id" />
+    <item name="together_name" type="id" />
+    <item name="together_change" type="id" />
+    <item name="together_scan" type="id" />
+</resources>

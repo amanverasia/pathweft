@@ -7,8 +7,8 @@
     <string name="guide_private">Pathweft is a private chat app. Your messages are encrypted end to end.</string>
     <string name="guide_paths">Chat nearby over Bluetooth or Wi-Fi without the internet. To reach people far away, you can turn on internet chat.</string>
     <string name="guide_people">Add people</string>
-    <string name="guide_nearby">Open Add a person. If you’re together, take turns showing My card and scanning each other’s QR code.</string>
-    <string name="guide_away">Far apart? On the same page, choose Invite someone and send the invite privately. The other person can paste it or scan it in Pathweft.</string>
+    <string name="guide_nearby">Open Add a person and choose We’re together. Take turns showing your code and scanning each other’s.</string>
+    <string name="guide_away">Far apart? On the same page, choose We’re far apart and send the invite privately. The other person can paste it in I got an invite, or scan it in Pathweft.</string>
     <string name="guide_internet">Internet chat</string>
     <string name="guide_relays">Internet chat is optional. It uses free public relays to pass messages along.</string>
     <string name="guide_privacy">Relays can see your IP address, when you send or check for messages, how much data you exchange and the inbox keys you use. They can’t read what you write.</string>

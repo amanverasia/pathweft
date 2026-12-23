@@ -41,6 +41,8 @@ impl Preview {
 #[derive(Serialize)]
 pub struct Request {
     pub id: Key,
+    /// The invite this request came through (design 4.8).
+    pub invite: Key,
     pub preview: Preview,
 }
 pub struct InviteSummary {
@@ -98,6 +100,13 @@ pub(super) struct Exchange {
     pub pin: PublicKey,
     pub expires: u64,
     pub phase: Phase,
+    /// When `Phase::Import` was started for a contact that already had a live
+    /// binding, the rotated descriptor awaiting approval. It is kept apart
+    /// from the contact's live `ours`/`overlap`/`seal` (which stay untouched)
+    /// until the peer's approval verifies, and dropped with the exchange on
+    /// expiry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_ours: Option<super::descriptors::Signed>,
 }
 #[derive(Serialize, Deserialize)]
 pub(super) enum Phase {
@@ -131,14 +140,23 @@ impl State {
             if !matches!(e.phase, Phase::Accepted { .. })
                 && let Some(c) = self.contacts.get_mut(&e.pin)
             {
-                c.incomplete = true;
-                // An unanswered import never authorized anyone. After a reply the
-                // peer may already be active, so a late confirmation must still land.
+                // An unanswered import whose rotated descriptor is still
+                // pending never touched the live binding: dropping the
+                // exchange leaves `ours`, `overlap`, `seal`, `authorized`
+                // and `incomplete` exactly as they were. Without a pending
+                // descriptor the import owned the contact, so expiry tears
+                // it down as before. After a reply the peer may already be
+                // active, so a late confirmation must still land.
                 if matches!(e.phase, Phase::Import { .. }) {
-                    c.authorized = false;
-                    c.ours = None;
-                    c.overlap.clear();
-                    c.confirm_update();
+                    if e.pending_ours.is_none() {
+                        c.incomplete = true;
+                        c.authorized = false;
+                        c.ours = None;
+                        c.overlap.clear();
+                        c.confirm_update();
+                    }
+                } else {
+                    c.incomplete = true;
                 }
             }
             false
@@ -147,7 +165,11 @@ impl State {
             c.overlap.retain(|(_, end, _)| {
                 dirty |= *end <= now;
                 *end > now
-            })
+            });
+            if c.pending_offer.as_ref().is_some_and(|p| p.expires <= now) {
+                c.pending_offer = None;
+                dirty = true;
+            }
         }
         dirty
     }
@@ -232,7 +254,7 @@ impl State {
 /// Minimum seconds between unsolicited echoes to one contact. The control id
 /// of an unchanged echo repeats, so the publisher may delay it up to the
 /// hour-long control lifetime; recovery is slower but amplification bounded.
-const ECHO_INTERVAL: u64 = 600;
+pub(super) const ECHO_INTERVAL: u64 = 600;
 /// Clock skew allowed between a peer's echo and our update start: the
 /// spec's gift-wrap skew allowance S.
 const CONFIRM_SKEW: u64 = 900;
@@ -303,11 +325,11 @@ impl TransportStore {
         self.transaction(now, false, move |_, st| {
             ensure!(i.identity != st.owner, "own invite");
             st.allowed(i.identity)?;
-            ensure!(
-                !st.exchanges.iter().any(|e| e.pin == i.identity)
-                    && !st.contacts.get(&i.identity).is_some_and(|c| c.authorized),
-                "existing exchange"
-            );
+            // An invite from an already-saved contact may be accepted
+            // again (a fresh, rotated pairing): only an exchange still
+            // in flight for this pin blocks a new one (an Accepted
+            // exchange is the finished first pairing, kept for duplicates).
+            ensure!(!st.busy(i.identity), "existing exchange");
             Preview::new(st.owner, i.identity, i.relays, i.expires)
         })
         .await
@@ -323,14 +345,51 @@ impl TransportStore {
         let (i, invite) = import(text, now)?;
         self.transaction(now, true, move |s, st| {
             ensure!(
-                i.identity == pin
-                    && !st.exchanges.iter().any(|e| e.pin == pin)
-                    && !st.contacts.get(&pin).is_some_and(|c| c.authorized),
+                i.identity == pin && !st.busy(pin),
                 "pin conflict or existing exchange"
             );
-            let d = st.issue(s, pin, relays, true, now)?;
-            let Body::Introduction(intro) =
-                Body::introduction(&invite.0, &d.sign(&s.id, now)?, now)?
+            st.exchanges
+                .retain(|e| !(e.pin == pin && matches!(e.phase, Phase::Accepted { .. })));
+            st.allowed(pin)?;
+            if let Some(c) = st.contacts.get_mut(&pin) {
+                c.setup_stop = Some(false);
+                c.offer = None;
+            }
+            // A live contact keeps its current descriptor, overlap and seal
+            // until the peer approves: build the rotated descriptor apart
+            // and park it on the exchange. Only a contact without a live
+            // binding issues straight into `ours`.
+            let live = st
+                .contacts
+                .get(&pin)
+                .is_some_and(|c| c.current(now).is_ok());
+            let (d, pending_ours, signed_ours) = if live {
+                let generation = st.next(format!("pair:{pin}"))?;
+                let receiving_key = st.derive(Purpose::Pairwise(pin.node_id()), generation)?.1;
+                let d = Descriptor {
+                    identity: st.owner,
+                    target: pin.node_id(),
+                    mode: 1,
+                    generation,
+                    sequence: 1,
+                    receiving_key,
+                    relays,
+                    capabilities: s.capabilities(),
+                    created: now,
+                    expires: now.saturating_add(30 * 86400),
+                };
+                let bytes = d.sign(&s.id, now)?;
+                let pending = super::descriptors::Signed {
+                    bytes: bytes.clone(),
+                    created: now,
+                };
+                (d, Some(pending), bytes)
+            } else {
+                let d = st.issue(s, pin, relays, true, now)?;
+                let bytes = d.sign(&s.id, now)?;
+                (d, None, bytes)
+            };
+            let Body::Introduction(intro) = Body::introduction(&invite.0, &signed_ours, now)?
             else {
                 unreachable!()
             };
@@ -341,6 +400,7 @@ impl TransportStore {
                     invite,
                     intro: intro.clone(),
                 },
+                pending_ours,
             });
             st.introduction(&i, d.generation, intro)
         })
@@ -394,6 +454,7 @@ impl TransportStore {
                     )?;
                     out.push(Request {
                         id: r.id,
+                        invite: i.id,
                         preview: Preview::new(st.owner, r.pin, d.relays, i.expires.min(d.expires))?,
                     })
                 }
@@ -437,11 +498,7 @@ impl TransportStore {
             let i = st.invites.remove(idx);
             let intro = Body::Introduction(r.intro);
             let d = intro.verify_intro(&i.signed.0, r.author, now)?;
-            ensure!(
-                !st.exchanges.iter().any(|e| e.pin == r.pin)
-                    && !st.contacts.get(&r.pin).is_some_and(|c| c.authorized),
-                "existing exchange"
-            );
+            ensure!(!st.busy(r.pin), "existing exchange");
             let ours = st.issue(s, r.pin, relays, true, now)?;
             let Body::Approval(approval) = intro.approval(&ours.sign(&s.id, now)?, now)? else {
                 unreachable!()
@@ -450,16 +507,24 @@ impl TransportStore {
                 unreachable!()
             };
             // Verified transcript header: version, invite ID, hash and descriptor length.
-            st.contacts
-                .get_mut(&r.pin)
-                .unwrap()
-                .accept(&d, b[67..b.len() - 32].to_vec())?;
+            {
+                let c = st.contacts.get_mut(&r.pin).unwrap();
+                c.accept(&d, b[67..b.len() - 32].to_vec())?;
+                c.proposed = None;
+                // The peer holds our just-issued descriptor from the approval
+                // itself; sealing the next update with the pre-rotation key
+                // would name a signer the peer no longer accepts.
+                c.confirm_update();
+            }
+            st.exchanges
+                .retain(|e| !(e.pin == r.pin && matches!(e.phase, Phase::Accepted { .. })));
             st.exchanges.push(Exchange {
                 pin: r.pin,
                 expires: i.expires,
                 phase: Phase::Reply {
                     approval: approval.clone(),
                 },
+                pending_ours: None,
             });
             Ok(Some(st.work(
                 &d,
@@ -495,7 +560,12 @@ impl TransportStore {
                         st.work(&d, ours.generation, Body::Approval(approval.clone()))
                     }),
                     Phase::Import { invite, intro } => (|| {
-                        let d = c.ours.as_ref().ok_or(anyhow!("no descriptor"))?.live(now)?;
+                        let d = e
+                            .pending_ours
+                            .as_ref()
+                            .or(c.ours.as_ref())
+                            .ok_or(anyhow!("no descriptor"))?
+                            .live(now)?;
                         st.introduction(
                             &InternetInvite::decode(&invite.0, now)?,
                             d.generation,
@@ -513,6 +583,9 @@ impl TransportStore {
             // echo was lost, the peer already holds it and drops the old one.
             let mut submitted = vec![];
             for (pin, c) in &st.contacts {
+                if st.busy(*pin) {
+                    continue;
+                }
                 let (due, delay) = c.update_retry.unwrap_or((c.updating_since, 0));
                 // A due time further ahead than its delay was set by a clock
                 // that has since been put back: retry now.
@@ -588,8 +661,20 @@ impl TransportStore {
                 return Ok(None);
             }
             let pin = st.find_pair(recipient, now)?;
+            // On a live contact's pending import the approval arrives at the
+            // rotated descriptor's receiving key, kept apart until now (even
+            // if the older live `c.ours` expired in the meantime).
+            let pending_live = st
+                .exchanges
+                .iter()
+                .find(|e| e.pin == pin && matches!(e.phase, Phase::Import { .. }))
+                .and_then(|e| e.pending_ours.as_ref())
+                .map(|pending| pending.live(now));
             let c = st.contacts.get_mut(&pin).unwrap();
-            let ours = c.ours.as_ref().unwrap().live(now)?;
+            let mut ours = match pending_live {
+                Some(res) => res?,
+                None => c.ours.as_ref().unwrap().live(now)?,
+            };
             let mut dirty = false;
             let changed = match body {
                 Body::Approval(b) => {
@@ -624,7 +709,28 @@ impl TransportStore {
                             let Body::Approval(approval) = body else {
                                 unreachable!()
                             };
+                            // Approval verified: promote the parked rotated
+                            // descriptor, keeping the previous live one in
+                            // the overlap for a day so in-flight messages
+                            // still arrive, then confirm so our confirmation
+                            // update is sealed with the new key.
+                            if let Some(pending) = e.pending_ours.take() {
+                                if let Some(prev) = c.ours.clone()
+                                    && let Ok(prev_d) = prev.historical()
+                                    && prev_d.expires > now
+                                {
+                                    c.overlap.push((
+                                        prev_d.generation,
+                                        prev_d.expires.min(now.saturating_add(86400)),
+                                        prev_d.relays,
+                                    ));
+                                }
+                                c.ours = Some(pending);
+                            }
                             c.accept(&d, approval[67..].to_vec())?;
+                            c.proposed = None;
+                            c.confirm_update();
+                            ours = c.ours.as_ref().unwrap().live(now)?;
                             // Keep only the authenticated reply for duplicate confirmation.
                             e.phase = Phase::Accepted { approval };
                             dirty = true;
@@ -634,6 +740,13 @@ impl TransportStore {
                     true
                 }
                 Body::Update(b) => {
+                    if st
+                        .exchanges
+                        .iter()
+                        .any(|e| e.pin == pin && matches!(e.phase, Phase::Import { .. }))
+                    {
+                        return Ok(None);
+                    }
                     let (_, old) = c.current(now)?;
                     ensure!(old.receiving_key == author, "wrong update signer");
                     let body = Body::Update(b);
