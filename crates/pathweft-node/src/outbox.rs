@@ -17,6 +17,23 @@ pub(crate) const CAPACITY: usize = 64;
 /// D-16: one app (one channel) may hold at most this many outbox entries, in any state. A finished
 /// entry still takes its place until it is forgotten or removed (see `APP_FINISHED_KEEP_MS`).
 pub(crate) const APP_OUTBOX_PER_APP: usize = 8;
+/// The delivery-check channel's own cap (24 December 2026): its probes live 24 hours, so
+/// at 8 rows two offline testers could hold every place for a day and nobody else got a
+/// probe. 16 still sits inside `APP_OUTBOX_ALL_APPS`, so the person's 40 places
+/// (`CAPACITY - APP_OUTBOX_ALL_APPS`) are untouched; other channels keep 8.
+pub(crate) const CHECK_APP_OUTBOX_CAP: usize = 16;
+/// The reserved delivery-check channel (kept in sync with `check::CHECK_CHANNEL`).
+const CHECK_CHANNEL_NAME: &str = "com.pathweft.app.check";
+
+/// The per-channel cap for `channel`: 16 for the delivery-check channel, 8 otherwise.
+pub(crate) fn app_outbox_cap(channel: &AppChannel) -> usize {
+    if channel.as_str() == CHECK_CHANNEL_NAME {
+        CHECK_APP_OUTBOX_CAP
+    } else {
+        APP_OUTBOX_PER_APP
+    }
+}
+
 /// D-16: all app entries together, in any state. Owner entries are not limited by the app caps,
 /// so at least `CAPACITY - APP_OUTBOX_ALL_APPS` places stay for the person and the node itself.
 pub(crate) const APP_OUTBOX_ALL_APPS: usize = 24;
@@ -242,6 +259,19 @@ pub(crate) enum Failure {
     /// The message was re-encrypted onto a new session and its new mailbox copy could not be built
     /// (it no longer fits): the entry is finished (`expired`) with this reason and never sent.
     ReencryptionFailed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MoveClass {
+    OwnText,
+    Check,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LeftMove {
+    pub message_id: Uuid,
+    pub contact: NodeId,
+    pub class: MoveClass,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -543,18 +573,42 @@ impl Entry {
         }
     }
 
-    /// D-56: the person's own text leaves this device for the first time now, over this way.
-    fn leaves(&mut self, left: Option<Left>) {
-        if self.is_own_text() && self.left.is_none() {
-            self.left = left;
+    /// Whether this entry is tracked in the full `network` view's `moves` list (owner 1-to-1 texts and reserved delivery-check messages only).
+    pub(crate) fn move_class(&self) -> Option<MoveClass> {
+        if self.kind != EntryKind::Message || self.group_scope.is_some() {
+            return None;
+        }
+        if self.channel.is_none() {
+            Some(MoveClass::OwnText)
         } else if self
             .channel
             .as_ref()
-            .is_some_and(|c| c.as_str() == "com.pathweft.app.check")
+            .is_some_and(crate::node::check::is_check_channel)
+        {
+            Some(MoveClass::Check)
+        } else {
+            None
+        }
+    }
+
+    /// D-56: the person's own text leaves this device for the first time now, over this way.
+    fn leaves(&mut self, left: Option<Left>) -> Option<MoveClass> {
+        if self.is_own_text() && self.group_scope.is_none() && self.left.is_none() {
+            self.left = left;
+            Some(MoveClass::OwnText)
+        } else if self.kind == EntryKind::Message
+            && self.group_scope.is_none()
+            && self
+                .channel
+                .as_ref()
+                .is_some_and(crate::node::check::is_check_channel)
             && self.check_left.is_none()
         {
             // delivery check (D-94): kept in memory only, never written to the outbox file.
             self.check_left = left;
+            Some(MoveClass::Check)
+        } else {
+            None
         }
     }
 
@@ -1623,27 +1677,16 @@ impl Outbox {
             .map(|entry| entry.channel.clone())
     }
 
-    /// How many check rows are still live (waiting to leave or for their receipt).
-    pub(crate) fn check_rows_waiting(&self, now: u64) -> usize {
-        self.document
-            .entries
-            .iter()
-            .filter(|entry| {
-                entry
-                    .channel
-                    .as_ref()
-                    .is_some_and(|c| c.as_str() == "com.pathweft.app.check")
-                    && entry.is_live(now)
-            })
-            .count()
-    }
-
     /// delivery check (D-94): forget finished or cancelled check rows except those in `keep`,
     /// freeing the per-channel outbox cap as soon as the check module has recorded their results.
     pub(crate) fn forget_finished_check_rows_except(
         &mut self,
         keep: &std::collections::BTreeSet<Uuid>,
     ) -> Result<usize> {
+        // Done rows include `Unconfirmed` rows past their lifetime by this clock;
+        // without this they would hold channel places for a day past expiry. Rows
+        // whose ids are in `keep` (result not yet saved by the caller) always stay.
+        let now = now_ms().ok();
         let mut next = self.document.clone();
         let before = next.entries.len();
         next.entries.retain(|entry| {
@@ -1651,13 +1694,34 @@ impl Outbox {
                 .channel
                 .as_ref()
                 .is_some_and(|c| c.as_str() == "com.pathweft.app.check");
-            !(is_check && entry.is_finished() && !keep.contains(&entry.message_id()))
+            let done = entry.is_finished() || now.is_some_and(|now| entry.is_done(now));
+            !(is_check && done && !keep.contains(&entry.message_id()))
         });
         let removed = before - next.entries.len();
         if removed > 0 {
             self.commit(next)?;
         }
         Ok(removed)
+    }
+
+    /// The last receipt-confirmation time per destination, the history included
+    /// (delivery check ordering: contacts heard from most recently go first).
+    pub(crate) fn contact_last_confirmed_ms(&self) -> std::collections::BTreeMap<NodeId, u64> {
+        let mut last: std::collections::BTreeMap<NodeId, u64> = std::collections::BTreeMap::new();
+        let held = self.document.entries.iter();
+        let held = held.map(|entry| (entry.packet.destination, entry.confirmed_ms));
+        let older = self.history.iter().flat_map(|history| {
+            history
+                .iter()
+                .flat_map(|(contact, rows)| rows.iter().map(move |r| (contact, r.confirmed_ms)))
+        });
+        for (contact, at) in held.chain(older) {
+            if let Some(at) = at {
+                let slot = last.entry(contact).or_insert(at);
+                *slot = (*slot).max(at);
+            }
+        }
+        last
     }
 
     /// The check rows by message id, with the delivery facts the check log records.
@@ -2060,9 +2124,10 @@ impl Outbox {
         Ok(())
     }
 
-    /// D-16: refuse a new entry for `channel` when that app already holds `APP_OUTBOX_PER_APP`
-    /// entries or all apps together hold `APP_OUTBOX_ALL_APPS`. Every app entry counts, in any
-    /// state, because a finished entry still takes its place. Owner entries are not counted.
+    /// D-16: refuse a new entry for `channel` when that app already holds its per-channel
+    /// cap (`app_outbox_cap`: 8, or 16 for the delivery-check channel) or all apps together
+    /// hold `APP_OUTBOX_ALL_APPS`. Every app entry counts, in any state, because a finished
+    /// entry still takes its place. Owner entries are not counted.
     fn check_app_caps(&self, channel: &AppChannel) -> Result<()> {
         let all = self
             .document
@@ -2076,9 +2141,10 @@ impl Outbox {
             .iter()
             .filter(|e| e.channel.as_ref() == Some(channel))
             .count();
+        let cap = app_outbox_cap(channel);
         ensure!(
-            own < APP_OUTBOX_PER_APP,
-            "this app already has {APP_OUTBOX_PER_APP} saved sends in the outbox, the most one app may \
+            own < cap,
+            "this app already has {cap} saved sends in the outbox, the most one app may \
              hold; forget finished ones (outbox_forget) or wait until they are removed 24 hours after they finish"
         );
         ensure!(all < APP_OUTBOX_ALL_APPS, AppsFull);
@@ -2700,12 +2766,22 @@ impl Outbox {
         })
     }
 
+    #[cfg(test)]
     pub fn finish_mailbox_attempt(
         &mut self,
         id: Uuid,
         result: Option<DepositResult>,
     ) -> Result<()> {
+        self.finish_mailbox_attempt_moving(id, result).map(|_| ())
+    }
+
+    pub(crate) fn finish_mailbox_attempt_moving(
+        &mut self,
+        id: Uuid,
+        result: Option<DepositResult>,
+    ) -> Result<Option<LeftMove>> {
         let mut next = self.document.clone();
+        let mut left_move = None;
         if let Some(entry) = next
             .entries
             .iter_mut()
@@ -2723,16 +2799,22 @@ impl Outbox {
                     deposit.result = Some(accepted);
                     // D-56: the relay holds the copy, so the text has left this device.
                     let at_ms = entry.last_attempt_ms.unwrap_or_default();
-                    entry.leaves(Some(Left {
-                        at_ms,
-                        over: Over::Mailbox,
-                        hops: None,
-                    }));
+                    left_move = entry
+                        .leaves(Some(Left {
+                            at_ms,
+                            over: Over::Mailbox,
+                            hops: None,
+                        }))
+                        .map(|class| LeftMove {
+                            message_id: entry.message_id(),
+                            contact: entry.packet.destination,
+                            class,
+                        });
                 }
             }
             self.commit(next)?;
         }
-        Ok(())
+        Ok(left_move)
     }
 
     /// E-71: the texts to one contact leave in the order in which they were written, which is
@@ -2979,26 +3061,40 @@ impl Outbox {
         now: u64,
         left: Option<Left>,
     ) -> Result<bool> {
+        self.begin_transmission_moving(id, now, left)
+            .map(|(started, _)| started)
+    }
+
+    pub(crate) fn begin_transmission_moving(
+        &mut self,
+        id: Uuid,
+        now: u64,
+        left: Option<Left>,
+    ) -> Result<(bool, Option<LeftMove>)> {
         let mut next = self.document.clone();
         let Some(entry) = next
             .entries
             .iter_mut()
             .find(|e| e.packet.id == id && e.state == DeliveryState::Queued)
         else {
-            return Ok(false);
+            return Ok((false, None));
         };
         if now >= entry.expires_at_ms {
             entry.state = DeliveryState::Expired;
             entry.note_finished(now);
             self.commit(next)?;
-            return Ok(false);
+            return Ok((false, None));
         }
         entry.state = DeliveryState::InFlight;
         entry.last_attempt_ms = Some(now);
         entry.last_error = None;
-        entry.leaves(left);
+        let left_move = entry.leaves(left).map(|class| LeftMove {
+            message_id: entry.message_id(),
+            contact: entry.packet.destination,
+            class,
+        });
         self.commit(next)?;
-        Ok(true)
+        Ok((true, left_move))
     }
 
     /// A send that began (`begin_transmission`) but failed before a single byte was written goes
@@ -3073,6 +3169,22 @@ impl Outbox {
         entries
             .find(|entry| entry.names(id) && entry.packet.destination == contact)
             .is_none_or(Entry::is_own_text)
+    }
+
+    pub(crate) fn move_class_for_receipt(&self, id: Uuid, contact: NodeId) -> Option<MoveClass> {
+        if let Some(entry) = self
+            .document
+            .entries
+            .iter()
+            .find(|entry| entry.names(id) && entry.packet.destination == contact)
+        {
+            entry.move_class()
+        } else {
+            self.history
+                .as_ref()
+                .and_then(|history| history.find(contact, id))
+                .map(|_| MoveClass::OwnText)
+        }
     }
 
     pub(crate) fn group_entry_for_receipt(&self, id: Uuid, source: NodeId) -> Option<&Entry> {
@@ -3213,6 +3325,17 @@ impl Outbox {
         error: Option<Failure>,
         left: Option<Left>,
     ) -> Result<bool> {
+        self.redelivery_attempt_moving(id, now, error, left)
+            .map(|(started, _)| started)
+    }
+
+    pub(crate) fn redelivery_attempt_moving(
+        &mut self,
+        id: Uuid,
+        now: u64,
+        error: Option<Failure>,
+        left: Option<Left>,
+    ) -> Result<(bool, Option<LeftMove>)> {
         let mut next = self.document.clone();
         let Some(entry) = next.entries.iter_mut().find(|e| {
             e.packet.id == id
@@ -3220,7 +3343,7 @@ impl Outbox {
                 && now < e.expires_at_ms
                 && !e.scoped_retries_exhausted()
         }) else {
-            return Ok(false);
+            return Ok((false, None));
         };
         entry.redeliveries = entry
             .redeliveries
@@ -3231,15 +3354,24 @@ impl Outbox {
         }
         entry.schedule_recovery(now, self.recovery_step_ms);
         entry.last_redelivery_error = error;
-        if error.is_none() {
-            entry.leaves(left);
-        }
+        let left_move = if error.is_none() {
+            entry
+                .leaves(left)
+                .filter(|class| *class == MoveClass::OwnText)
+                .map(|class| LeftMove {
+                    message_id: entry.message_id(),
+                    contact: entry.packet.destination,
+                    class,
+                })
+        } else {
+            None
+        };
         if entry.was_tried_in_vain(error) {
             self.note(next)?;
         } else {
             self.commit(next)?;
         }
-        Ok(true)
+        Ok((true, left_move))
     }
 
     /// E-43: a new or reconnected link to `contact` (a pinned contact's group payload arrived or
@@ -5278,6 +5410,81 @@ mod tests {
 
     fn entry_of(outbox: &Outbox, id: Uuid) -> Option<&Entry> {
         outbox.document.entries.iter().find(|e| e.names(id))
+    }
+
+    #[test]
+    fn the_check_channel_holds_sixteen_and_other_channels_still_eight() {
+        let (_directory, owner, peer, mut outbox) = fixture();
+        let check: AppChannel = "com.pathweft.app.check".parse().unwrap();
+        let chat = channel("org.example.chat");
+        assert_eq!(app_outbox_cap(&check), 16);
+        assert_eq!(app_outbox_cap(&chat), 8);
+        // Sixteen check rows fit; the seventeenth is refused at the channel cap.
+        for _ in 0..CHECK_APP_OUTBOX_CAP {
+            queue_app(&mut outbox, &owner, &peer, &check);
+        }
+        let error = outbox
+            .check_room(60_000, None, Some(&check))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("already has 16 saved sends"), "{error}");
+        // While the check channel holds all 16 of its places, two other apps together
+        // still get their guaranteed 8 of the 24 all-apps places (4 + 4 here).
+        for name in ["org.example.a", "org.example.b"] {
+            let other = channel(name);
+            for _ in 0..4 {
+                queue_app(&mut outbox, &owner, &peer, &other);
+            }
+        }
+        // The 25th app row refuses at the all-apps cap, and the person's 40 places
+        // (64 - 24) are untouched below.
+        let notes = channel("org.example.notes");
+        let error = outbox
+            .check_room(60_000, None, Some(&notes))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("apps together already hold 24"), "{error}");
+        outbox.check_room(60_000, None, None).unwrap();
+        for _ in 0..40 {
+            outbox.enqueue(packet(&owner, &peer), 60_000, T0).unwrap();
+        }
+        assert_eq!(outbox.document.entries.len(), CAPACITY);
+    }
+
+    #[test]
+    fn forget_lets_go_of_unconfirmed_dead_check_rows_but_keeps_listed_ones() {
+        // H2: an Unconfirmed check row past its lifetime is done and frees its
+        // place, unless the caller still needs it (result not yet saved).
+        let (_directory, owner, peer, mut outbox) = fixture();
+        let check: AppChannel = "com.pathweft.app.check".parse().unwrap();
+        queue_app(&mut outbox, &owner, &peer, &check);
+        queue_app(&mut outbox, &owner, &peer, &check);
+        let ids: Vec<Uuid> = outbox
+            .document
+            .entries
+            .iter()
+            .map(|e| e.message_id())
+            .collect();
+        for entry in outbox.document.entries.iter_mut() {
+            entry.state = DeliveryState::Unconfirmed;
+            entry.expires_at_ms = entry.created_at_ms + 1;
+            entry.attempts = 1;
+            entry.last_attempt_ms = Some(entry.created_at_ms);
+        }
+        let keep: std::collections::BTreeSet<Uuid> = [ids[0]].into_iter().collect();
+        assert_eq!(
+            outbox.forget_finished_check_rows_except(&keep).unwrap(),
+            1,
+            "only the unlisted dead row goes"
+        );
+        assert!(outbox.document.entries.iter().any(|e| e.names(ids[0])));
+        assert_eq!(
+            outbox
+                .forget_finished_check_rows_except(&std::collections::BTreeSet::new())
+                .unwrap(),
+            1
+        );
+        assert!(outbox.document.entries.is_empty());
     }
 
     #[test]

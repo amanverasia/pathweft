@@ -71,6 +71,27 @@ impl TestNode {
         seed: Option<[u8; 32]>,
         app_access: bool,
     ) {
+        self.start_impl(contacts, None, seed, app_access).await;
+    }
+
+    /// Like `start`, but only the contacts in `routed` get a route: the others are pinned
+    /// with no way to them (the unreachable contacts of the pairing fault).
+    async fn start_subset(
+        &mut self,
+        contacts: &[(PublicKey, std::net::SocketAddr)],
+        routed: &[NodeId],
+    ) {
+        self.start_impl(contacts, Some(routed), Some(OWNER_SEED), false)
+            .await;
+    }
+
+    async fn start_impl(
+        &mut self,
+        contacts: &[(PublicKey, std::net::SocketAddr)],
+        routed: Option<&[NodeId]>,
+        seed: Option<[u8; 32]>,
+        app_access: bool,
+    ) {
         let config = crate::node::Config {
             name: "check-test".into(),
             identity: self.identity_path.clone(),
@@ -80,6 +101,7 @@ impl TestNode {
             contacts: contacts.iter().map(|(key, _)| *key).collect(),
             routes: contacts
                 .iter()
+                .filter(|(key, _)| routed.is_none_or(|ids| ids.contains(&key.node_id())))
                 .map(|(key, addr)| crate::node::Route {
                     destination: key.node_id(),
                     via: *addr,
@@ -285,7 +307,9 @@ async fn find_report_with_sent_seq(node: &TestNode, seq: u64) -> Value {
 }
 
 /// Expire outbox entries at the node's (possibly fake) check clock, as time passing would.
-fn expire_outbox_at(node: &TestNode) {
+async fn expire_outbox_at(node: &TestNode) {
+    // Wait for a running pass: it may have read the test's clock before the test moved it.
+    let _pass = node.state().check.pass_lock.lock().await;
     let now = node.state().check.now();
     let mut outbox = node.state().outbox.lock().unwrap();
     outbox.ready(now).unwrap();
@@ -295,8 +319,22 @@ fn expire_outbox_at(node: &TestNode) {
 async fn form_pair(a: &TestNode, b: &TestNode) {
     a.set_on(true).await;
     b.set_on(true).await;
+    // Taking part, with every `on` settled delivered: tests then jump the fake clock
+    // by hours, past the 2-hour `on` lifetime, and must not depend on one still flying.
     wait_passing("both sides taking part", &[a, b], || {
-        a.taking(b.id) && b.taking(a.id)
+        a.taking(b.id)
+            && b.taking(a.id)
+            && [a, b].iter().all(|node| {
+                node.state()
+                    .check
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .stored
+                    .pairs
+                    .values()
+                    .all(|pair| pair.pending_on.is_none())
+            })
     })
     .await;
 }
@@ -683,8 +721,9 @@ fn outbox_caps_keep_forty_places_for_the_person() {
             .seal(peer.public_key(), Payload::text(text.into(), channel))
             .unwrap()
     };
-    // Eight check rows fill the channel's own cap; a ninth is refused.
-    for _ in 0..8 {
+    // Sixteen check rows fill the channel's own cap (16 for this channel, 8 for
+    // others); a seventeenth is refused.
+    for _ in 0..16 {
         outbox
             .enqueue_app(
                 packet("p", Some(check_channel())),
@@ -704,8 +743,8 @@ fn outbox_caps_keep_forty_places_for_the_person() {
             )
             .is_err()
     );
-    // Sixteen more rows of other apps fill the all-apps cap of 24.
-    for name in ["org.example.a", "org.example.b"] {
+    // Eight more rows of another app fill the all-apps cap of 24.
+    for name in ["org.example.a"] {
         let channel: AppChannel = name.parse().unwrap();
         for _ in 0..8 {
             outbox
@@ -1045,7 +1084,7 @@ async fn missed_windows_send_one_probe_not_a_burst() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn on_sends_are_paced_and_an_expired_on_retries_at_most_once_a_day() {
+async fn on_sends_are_paced_and_an_expired_on_retries_after_two_hours() {
     let mut a = TestNode::new("A");
     let peers: Vec<TestNode> = (0..6).map(|i| TestNode::new(&format!("P{i}"))).collect();
     let refs: Vec<(PublicKey, std::net::SocketAddr)> =
@@ -1058,15 +1097,18 @@ async fn on_sends_are_paced_and_an_expired_on_retries_at_most_once_a_day() {
         !a.outbox_check_entries().is_empty()
     })
     .await;
-    // Waiting on/off rows stay under the lower cap (M2) that keeps room for probes...
+    // Waiting first `on`s stay under their own cap (answers and probes have theirs).
     let queued = a.outbox_check_entries().len();
-    assert!(queued <= MAX_WAITING_ON_OFF, "waiting check rows: {queued}");
+    assert!(
+        queued <= MAX_WAITING_FIRST_ON,
+        "waiting first ons: {queued}"
+    );
     // ...and one pass queues only a few new `on`s.
     a.pass().await;
     let delta = a.outbox_check_entries().len() - queued;
     assert!(delta <= MAX_SENDS_PER_PASS, "one pass queued {delta} ons");
-    // The first queued peer's `on` expires unreceived (nowhere to go): forgotten from outbox,
-    // no retry the same day...
+    // The first queued peer's `on` expires unreceived (nowhere to go): no retry until
+    // two hours after the expiry...
     let target: NodeId = a.outbox_check_entries()[0]["recipient"]
         .as_str()
         .unwrap()
@@ -1075,23 +1117,54 @@ async fn on_sends_are_paced_and_an_expired_on_retries_at_most_once_a_day() {
     let count_before = a.sent_count_to(target);
     assert_eq!(count_before, 1);
     a.set_now_days(1, 86_399);
-    expire_outbox_at(&a);
+    expire_outbox_at(&a).await;
     a.pass().await;
     assert_eq!(
         a.sent_count_to(target),
         1,
-        "retried an expired on the same day"
+        "retried an expired on before two hours"
     );
     a.pass().await;
     assert_eq!(
         a.sent_count_to(target),
         1,
-        "retried an expired on the same day"
+        "retried an expired on before two hours"
     );
-    // ...but on a later day (past the backoff retry day), it is retried once.
-    a.set_now_days(3, 43_200);
-    expire_outbox_at(&a);
+    // ...but two hours after the expiry (next morning), it is retried once.
+    a.set_now_days(2, 43_200);
+    expire_outbox_at(&a).await;
     wait_passing("the retry to queue", &[&a], || a.sent_count_to(target) >= 2).await;
+    // The per-day attempts cap: with today's attempts used up, no more first `on`s go
+    // to that contact today; clearing the count lets the next pass try again.
+    a.set_now_days(2, 86_399);
+    expire_outbox_at(&a).await;
+    a.pass().await;
+    {
+        let mut inner = a.state().check.inner.lock().unwrap();
+        let today = day_string(a.state().check.now(), 0);
+        let pair = inner.stored.pairs.get_mut(&target).unwrap();
+        pair.on_attempt_day.clone_from(&today);
+        pair.on_attempts_today = MAX_ON_ATTEMPTS_PER_DAY;
+        pair.on_next_try_ms = None;
+        pair.need_on = true;
+        a.state().check.save_locked(&a.state().identity, &mut inner);
+    }
+    a.pass().await;
+    assert_eq!(
+        a.sent_count_to(target),
+        2,
+        "sent past the per-day attempts cap"
+    );
+    {
+        let mut inner = a.state().check.inner.lock().unwrap();
+        let pair = inner.stored.pairs.get_mut(&target).unwrap();
+        pair.on_attempts_today = 0;
+        a.state().check.save_locked(&a.state().identity, &mut inner);
+    }
+    wait_passing("the retry after the cap clears", &[&a], || {
+        a.sent_count_to(target) >= 3
+    })
+    .await;
     release.notify_one();
     a.stop().await;
 }
@@ -1372,6 +1445,7 @@ async fn report_times_pass_midnight_for_a_late_probe() {
             last_error: Some("connect_failed".into()),
             result: Some("delivered".into()),
             reported: false,
+            by: None,
         });
         inner.stored.got.push(GotRow {
             from: b.id,
@@ -1452,6 +1526,7 @@ async fn report_delays_survive_a_utc_offset_change() {
             last_error: None,
             result: Some("delivered".into()),
             reported: false,
+            by: None,
         });
     }
     // The offset the host reports changes (+05:30 -> -04:00) before the report is built.
@@ -1501,6 +1576,15 @@ async fn five_peers_three_windows_complete_all_fifteen_probes() {
     }
     wait_passing("all 5 peers to pair with A", &all_refs, || {
         peers.iter().all(|p| a.taking(p.id) && p.taking(a.id))
+            && a.state()
+                .check
+                .inner
+                .lock()
+                .unwrap()
+                .stored
+                .pairs
+                .values()
+                .all(|pair| pair.pending_on.is_none())
     })
     .await;
     for (idx, time_secs) in [13_000_u64, 44_000, 76_000].into_iter().enumerate() {
@@ -1666,6 +1750,7 @@ async fn peer_restart_concurrent_off_and_missing_outbox_row_recover_cleanly() {
             last_error: None,
             result: None,
             reported: false,
+            by: None,
         });
         inner.stored.pairs.get_mut(&b.id).unwrap().waiting_probe = Some(ghost);
     }
@@ -2176,14 +2261,17 @@ async fn report_id_never_reused_when_the_clock_goes_forward_and_back() {
     assert_eq!(a.report_ids(), [format!("{day_d1}-0")]);
     a.drain_reports().await;
     // Restart, then the clock back to D: the next id on D continues at 2, never 0 or 1 again.
+    // The serve loop may run a pass on the real clock first (also day D): whichever pass
+    // comes first builds `-2`, the other builds nothing.
     a.stop().await;
     a.start(&[]).await;
     a.set_now_today(3600);
-    a.push_got(2);
-    // The pass inside send-now builds the (back-in-time) day's automatic report, taking
-    // the next free id on D from the map: 2, never 0 or 1 again.
-    assert_eq!(a.send_now_outcome().await, "waiting");
+    a.pass().await;
     assert_eq!(a.report_ids(), [format!("{day_d}-2")]);
+    a.drain_reports().await;
+    a.push_got(2);
+    assert_eq!(a.send_now_outcome().await, "made");
+    assert_eq!(a.report_ids(), [format!("{day_d}-3")]);
     let drained = a.drain_reports().await;
     assert_eq!(
         drained[0]["got"]
@@ -2203,7 +2291,7 @@ async fn report_id_never_reused_when_the_clock_goes_forward_and_back() {
             .stored
             .report_ids_used
             .get(&day_d),
-        Some(&3)
+        Some(&4)
     );
     a.stop().await;
 }
@@ -2311,5 +2399,2613 @@ async fn legacy_counter_taken_over_on_load_survives_the_clock_going_back() {
     a.push_got(1);
     assert_eq!(a.send_now_outcome().await, "waiting");
     assert_eq!(a.report_ids(), [format!("{day_d}-3")]);
+    a.stop().await;
+}
+
+// --- pairing with unreachable contacts first (the 24 December 2026 fault) -------------------
+
+/// A fresh identity whose NodeId sorts before `limit` (and not in `taken`): a pinned
+/// contact that sorts first, as the dead contacts did on the real testers' phones.
+fn dead_before(
+    limit: NodeId,
+    taken: &mut std::collections::BTreeSet<NodeId>,
+) -> (PublicKey, NodeId) {
+    loop {
+        let identity = Identity::generate().unwrap();
+        let id = identity.id();
+        if id < limit && taken.insert(id) {
+            return (identity.public_key(), id);
+        }
+    }
+}
+
+fn people_state(node: &TestNode, peer: NodeId) -> Option<String> {
+    let status = node.node().check_status();
+    status["people"]
+        .as_array()?
+        .iter()
+        .find(|row| row["id"] == json!(peer))
+        .and_then(|row| row["state"].as_str().map(str::to_owned))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pairing_survives_five_dead_contacts_sorting_first() {
+    let mut a = TestNode::new("A");
+    let mut b = TestNode::new("B");
+    let mut taken = std::collections::BTreeSet::new();
+    let dead: Vec<(PublicKey, NodeId)> = (0..5).map(|_| dead_before(b.id, &mut taken)).collect();
+    let mut a_contacts: Vec<(PublicKey, std::net::SocketAddr)> =
+        dead.iter().map(|(key, _)| (*key, b.addr)).collect();
+    a_contacts.push((b.key, b.addr));
+    // A pins B and the five dead contacts, but only B has a route.
+    a.start_subset(&a_contacts, &[b.id]).await;
+    b.start(&[(a.key, a.addr)]).await;
+    a.set_on(true).await;
+    b.set_on(true).await;
+    // A few passes must be enough: nothing may wait behind the dead contacts.
+    let mut passes = 0;
+    while !(a.taking(b.id) && b.taking(a.id)) && passes < 40 {
+        a.pass().await;
+        b.pass().await;
+        passes += 1;
+        sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        a.taking(b.id) && b.taking(a.id),
+        "A and B did not pair within a few passes (dead first-ons took every place)"
+    );
+    for (key, id) in &dead {
+        let _ = key;
+        assert_eq!(
+            a.sent_count_to(*id),
+            0,
+            "an `on` went to a contact with no way"
+        );
+        assert_eq!(people_state(&a, *id).as_deref(), Some("no_way"));
+    }
+    assert_eq!(people_state(&a, b.id).as_deref(), Some("taking_part"));
+    assert_eq!(people_state(&b, a.id).as_deref(), Some("taking_part"));
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn answer_survives_five_dead_contacts_on_the_answering_side() {
+    let mut a = TestNode::new("A");
+    let mut b = TestNode::new("B");
+    let mut taken = std::collections::BTreeSet::new();
+    let dead: Vec<(PublicKey, NodeId)> = (0..5).map(|_| dead_before(a.id, &mut taken)).collect();
+    a.start(&[(b.key, b.addr)]).await;
+    let mut b_contacts: Vec<(PublicKey, std::net::SocketAddr)> =
+        dead.iter().map(|(key, _)| (*key, a.addr)).collect();
+    b_contacts.push((a.key, a.addr));
+    b.start_subset(&b_contacts, &[a.id]).await;
+    a.set_on(true).await;
+    b.set_on(true).await;
+    let mut passes = 0;
+    while !(a.taking(b.id) && b.taking(a.id)) && passes < 40 {
+        a.pass().await;
+        b.pass().await;
+        passes += 1;
+        sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        a.taking(b.id) && b.taking(a.id),
+        "the answer to A's `on` was blocked by B's dead contacts"
+    );
+    assert!(b.sent_count_to(a.id) >= 1, "B never answered A");
+    for (_, id) in &dead {
+        assert_eq!(
+            b.sent_count_to(*id),
+            0,
+            "an `on` went to a contact with no way"
+        );
+    }
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_turn_on_pairs_despite_dead_contacts_on_both_sides() {
+    let mut a = TestNode::new("A");
+    let mut b = TestNode::new("B");
+    let mut taken = std::collections::BTreeSet::new();
+    let dead_a: Vec<(PublicKey, NodeId)> = (0..5).map(|_| dead_before(b.id, &mut taken)).collect();
+    let dead_b: Vec<(PublicKey, NodeId)> = (0..5).map(|_| dead_before(a.id, &mut taken)).collect();
+    let mut a_contacts: Vec<(PublicKey, std::net::SocketAddr)> =
+        dead_a.iter().map(|(key, _)| (*key, b.addr)).collect();
+    a_contacts.push((b.key, b.addr));
+    a.start_subset(&a_contacts, &[b.id]).await;
+    let mut b_contacts: Vec<(PublicKey, std::net::SocketAddr)> =
+        dead_b.iter().map(|(key, _)| (*key, a.addr)).collect();
+    b_contacts.push((a.key, a.addr));
+    b.start_subset(&b_contacts, &[a.id]).await;
+    // A turns on first, while B is still off: B's phone consumes A's `on` silently.
+    a.set_on(true).await;
+    a.pass().await;
+    sleep(Duration::from_millis(300)).await;
+    a.pass().await;
+    b.pass().await;
+    assert_eq!(b.sent_count_to(a.id), 0, "an off phone answered");
+    assert!(!a.taking(b.id) && !b.taking(a.id));
+    // B turns on later: B's first `on` must reach A at once, past B's dead contacts,
+    // and A's answer must get straight back.
+    b.set_on(true).await;
+    let mut passes = 0;
+    while !(a.taking(b.id) && b.taking(a.id)) && passes < 40 {
+        a.pass().await;
+        b.pass().await;
+        passes += 1;
+        sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        a.taking(b.id) && b.taking(a.id),
+        "the late turn-on did not pair within a few passes"
+    );
+    for (_, id) in &dead_a {
+        assert_eq!(a.sent_count_to(*id), 0);
+    }
+    for (_, id) in &dead_b {
+        assert_eq!(b.sent_count_to(*id), 0);
+    }
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_turn_on_at_the_same_moment_never_loop() {
+    let (mut a, mut b) = pair_nodes().await;
+    a.set_now_today(3600);
+    b.set_now_today(3600);
+    // Hold both outbox workers: both first `on`s queue before either can arrive.
+    let release_a = pause_outbox_worker(&a).await;
+    let release_b = pause_outbox_worker(&b).await;
+    a.set_on(true).await;
+    b.set_on(true).await;
+    release_a.notify_one();
+    release_b.notify_one();
+    wait_passing("both sides taking part", &[&a, &b], || {
+        a.taking(b.id) && b.taking(a.id)
+    })
+    .await;
+    // Taking part is visible as soon as the peer `on` lands, before the answer to it
+    // has queued; wait for both answers too, so the counts below are settled.
+    wait_passing("both answers sent", &[&a, &b], || {
+        a.sent_count_to(b.id) >= 2 && b.sent_count_to(a.id) >= 2
+    })
+    .await;
+    // Each side: its first `on` plus one answer, then silence (no answer to an answer).
+    let (a_mid, b_mid) = (a.sent_count_to(b.id), b.sent_count_to(a.id));
+    for _ in 0..6 {
+        a.pass().await;
+        b.pass().await;
+    }
+    sleep(Duration::from_millis(300)).await;
+    a.pass().await;
+    b.pass().await;
+    assert_eq!(a.sent_count_to(b.id), a_mid, "extra `on` traffic from A");
+    assert_eq!(b.sent_count_to(a.id), b_mid, "extra `on` traffic from B");
+    assert_eq!(a_mid, 2, "A sent {a_mid} ons");
+    assert_eq!(b_mid, 2, "B sent {b_mid} ons");
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn old_store_with_long_backoff_and_pending_on_loads_and_pairs_promptly() {
+    let (mut a, mut b) = pair_nodes().await;
+    a.set_on(true).await;
+    a.stop().await;
+    // Rewrite A's sealed check store in the 0.3.17 form: a pending `on` (old shape, no
+    // queued time), a retry day a week ahead and a grown retry count.
+    let identity = storage::load_identity(&a.identity_path).unwrap();
+    let now = crate::outbox::now_ms().unwrap();
+    let today = day_string(now, 0);
+    let retry_day = day_string(now + 7 * DAY_MS as u64, 0);
+    let old_plain = json!({
+        "version": 1,
+        "owner": a.id,
+        "on": true,
+        "credentials": {"tester": "7F3K92QD", "upload_key": "00".repeat(32)},
+        "pending_deletes": [],
+        "device": {"phone": "test phone", "android": "17", "app": "0.3.17", "utc_offset_secs": 0},
+        "pairs": { b.id.to_string(): {
+            "peer_tester": null,
+            // Exactly as 0.3.17 left it at queueing time: `we_on` already true,
+            // `need_on`/`on_answer` already cleared, the peer's `on` had arrived.
+            "we_on": true,
+            "peer_on": true,
+            "peer_off": false,
+            "need_on": false,
+            "on_answer": false,
+            "pending_on": {"message_id": Uuid::new_v4(), "day": today},
+            "on_retry_day": retry_day,
+            "on_retry_count": 3,
+            "next_seq": 0,
+            "prog_day": "",
+            "prog_mask": 0,
+            "waiting_probe": null
+        }},
+        "sent": [], "got": [], "phone": [], "reports": [],
+        "last_report": null, "last_report_day": null,
+        "reports_today": 0, "reports_day": "",
+        "report_ids_used": {}, "last_upload_ms": null,
+        "off_sends": [], "off_replies": {}
+    });
+    let sealed = identity
+        .seal_at_rest(STORE_LABEL, old_plain.to_string().as_bytes())
+        .unwrap();
+    use base64::Engine as _;
+    let outer = json!({
+        "version": 1,
+        "owner": a.id,
+        "sealed": base64::engine::general_purpose::STANDARD.encode(&sealed)
+    });
+    let file = a.dir.join("control.sock.check").join("state.json");
+    std::fs::write(&file, outer.to_string()).unwrap();
+    a.start(&[(b.key, b.addr)]).await;
+    // The old long wait must be gone on load.
+    let (retry_day, retry_count) = {
+        let inner = a.state().check.inner.lock().unwrap();
+        let pair = inner.stored.pairs.get(&b.id).expect("pair loaded");
+        (pair.on_retry_day.clone(), pair.on_retry_count)
+    };
+    assert!(retry_day.is_none(), "old retry day kept");
+    assert_eq!(retry_count, 0, "old retry count kept");
+    // M1: a legacy pending note always re-asks: need_on, an answer because the
+    // peer's `on` had arrived, and we_on false until really delivered.
+    let (need_on, on_answer, we_on) = {
+        let inner = a.state().check.inner.lock().unwrap();
+        let pair = inner.stored.pairs.get(&b.id).expect("pair loaded");
+        (pair.need_on, pair.on_answer, pair.we_on)
+    };
+    assert_eq!(
+        (need_on, on_answer, we_on),
+        (true, true, false),
+        "legacy pending pair not reset for a fresh answer"
+    );
+    // The fresh answer goes out while B is still off (B consumes it silently).
+    wait_passing("legacy answer resent", &[&a, &b], || {
+        a.sent_count_to(b.id) >= 1
+    })
+    .await;
+    b.set_on(true).await;
+    let mut passes = 0;
+    while !(a.taking(b.id) && b.taking(a.id)) && passes < 40 {
+        a.pass().await;
+        b.pass().await;
+        passes += 1;
+        sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        a.taking(b.id) && b.taking(a.id),
+        "a 0.3.17 store did not pair promptly"
+    );
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn old_wire_forms_still_pair_with_the_new_code() {
+    // No wire format change: texts exactly as a 0.3.15-0.3.17 phone writes them
+    // (kind/tester/answer/seq/planned, no padding) must still be handled.
+    let (mut a, mut b) = pair_nodes().await;
+    a.set_on(true).await;
+    // B (switch off, standing in for an older build's sender) sends the old forms.
+    b.state()
+        .check_queue(
+            a.id,
+            r#"{"kind":"on","tester":"23456789"}"#.into(),
+            PROBE_TTL_MS, // iroh trial (D-97)
+        )
+        .await
+        .unwrap();
+    wait_passing("A to answer the old-form on", &[&a, &b], || {
+        a.sent_count_to(b.id) >= 2
+    })
+    .await;
+    b.state()
+        .check_queue(
+            a.id,
+            r#"{"kind":"probe","tester":"23456789","seq":7,"planned":100}"#.into(),
+            PROBE_TTL_MS, // iroh trial (D-97)
+        )
+        .await
+        .unwrap();
+    wait_passing("A to record the old-form probe", &[&a, &b], || {
+        let inner = a.state().check.inner.lock().unwrap();
+        inner.stored.got.iter().any(|row| row.seq == 7)
+    })
+    .await;
+    b.state()
+        .check_queue(
+            a.id,
+            r#"{"kind":"off","tester":"23456789"}"#.into(),
+            PROBE_TTL_MS, // iroh trial (D-97)
+        )
+        .await
+        .unwrap();
+    wait_passing("A to take the old-form off", &[&a, &b], || {
+        people_state(&a, b.id).as_deref() == Some("off")
+    })
+    .await;
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn seventh_contact_still_gets_a_probe_when_six_offline_take_the_places() {
+    // Seven taking-part contacts, six offline. All seven probes fall due in one pass
+    // with only five probe places: contacts with a way now are scheduled first, so the
+    // reachable seventh gets a place in this window and the other offline contacts
+    // beyond the places are logged skipped (probe_places_full) instead of silently
+    // taking a place or vanishing.
+    // (The offline six keep configured routes in most setups and would tie on "has a
+    // way", so A restarts pinning all seven but routing only to the seventh.)
+    let mut a = TestNode::new("A");
+    let mut peers: Vec<TestNode> = (0..7).map(|i| TestNode::new(&format!("P{i}"))).collect();
+    let refs: Vec<(PublicKey, std::net::SocketAddr)> =
+        peers.iter().map(|p| (p.key, p.addr)).collect();
+    a.start(&refs).await;
+    a.set_now_today(3600);
+    a.set_on(true).await;
+    for p in &mut peers {
+        p.start(&[(a.key, a.addr)]).await;
+        p.set_now_today(3600);
+        p.set_on(true).await;
+    }
+    let seventh = peers[6].id;
+    wait_passing("all seven to pair with A", &[&a], || {
+        peers.iter().all(|p| a.taking(p.id) && p.taking(a.id))
+            && a.state()
+                .check
+                .inner
+                .lock()
+                .unwrap()
+                .stored
+                .pairs
+                .values()
+                .all(|pair| pair.pending_on.is_none())
+    })
+    .await;
+    for p in peers.iter_mut().take(6) {
+        p.stop().await;
+    }
+    // The serve loop may run a pass on the real clock after the restart: no window may be
+    // due for it, so today's windows count as done until the fake clock is set.
+    let windows_done = |node: &TestNode, mask: u8| {
+        let mut inner = node.state().check.inner.lock().unwrap();
+        let today = day_string(crate::outbox::now_ms().unwrap(), 0);
+        for pair in inner.stored.pairs.values_mut() {
+            pair.prog_day.clone_from(&today);
+            pair.prog_mask = mask;
+        }
+        node.state()
+            .check
+            .save_locked(&node.state().identity, &mut inner);
+    };
+    windows_done(&a, 0b111);
+    a.stop().await;
+    a.start_subset(&refs, &[seventh]).await;
+    {
+        // No pass in between: one that read the real clock before would find a window due.
+        let _pass = a.state().check.pass_lock.lock().await;
+        a.set_now_today(76_000);
+        windows_done(&a, 0);
+    }
+    peers[6].set_now_today(76_000);
+    wait_passing("the seventh probe to deliver", &[&a, &peers[6]], || {
+        let inner = a.state().check.inner.lock().unwrap();
+        inner
+            .stored
+            .sent
+            .iter()
+            .any(|row| row.peer == seventh && row.result.as_deref() == Some("delivered"))
+    })
+    .await;
+    let (skipped_full, waiting_offline) = {
+        let inner = a.state().check.inner.lock().unwrap();
+        let skipped_full = inner
+            .stored
+            .sent
+            .iter()
+            .filter(|row| {
+                row.last_error.as_deref() == Some("probe_places_full")
+                    && row.result.as_deref() == Some("skipped")
+            })
+            .count();
+        let waiting_offline = inner
+            .stored
+            .sent
+            .iter()
+            .filter(|row| row.peer != seventh && row.result.is_none() && !row.message_id.is_nil())
+            .count();
+        (skipped_full, waiting_offline)
+    };
+    assert_eq!(
+        skipped_full, 2,
+        "two offline probes logged skipped, places full"
+    );
+    assert_eq!(
+        waiting_offline, 4,
+        "four offline probes wait in the other places"
+    );
+    a.stop().await;
+    peers[6].stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unanswered_first_note_is_asked_again_once_a_day() {
+    let mut a = TestNode::new("A");
+    let mut b = TestNode::new("B");
+    // B also pins five dead contacts (no route to them): its own later first note to A
+    // must not be blocked behind them.
+    let mut taken = std::collections::BTreeSet::new();
+    let dead: Vec<(PublicKey, NodeId)> = (0..5).map(|_| dead_before(a.id, &mut taken)).collect();
+    a.start(&[(b.key, b.addr)]).await;
+    let mut b_contacts: Vec<(PublicKey, std::net::SocketAddr)> =
+        dead.iter().map(|(key, _)| (*key, a.addr)).collect();
+    b_contacts.push((a.key, a.addr));
+    b.start_subset(&b_contacts, &[a.id]).await;
+    // While our switch is off there is no people list.
+    assert_eq!(a.node().check_status()["people"], json!([]));
+    a.set_now_today(3600);
+    b.set_now_today(3600);
+    a.set_on(true).await;
+    wait_passing("A's note delivered with no answer", &[&a, &b], || {
+        a.sent_count_to(b.id) >= 1 && people_state(&a, b.id).as_deref() == Some("waiting_answer")
+    })
+    .await;
+    // Same day: never asked again.
+    for _ in 0..4 {
+        a.pass().await;
+        b.pass().await;
+    }
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(a.sent_count_to(b.id), 1, "re-asked twice in one day");
+    // Next day: asked again exactly once (B, still off, consumes it silently again).
+    a.set_now_days(1, 3600);
+    b.set_now_days(1, 3600);
+    wait_passing("the daily re-ask", &[&a, &b], || a.sent_count_to(b.id) >= 2).await;
+    for _ in 0..4 {
+        a.pass().await;
+        b.pass().await;
+    }
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(a.sent_count_to(b.id), 2, "re-asked more than once that day");
+    // Let the re-ask settle before B turns on (the fake day jump is far past the
+    // re-ask row's real-time lifetime, so a pass must not expire it mid-flight).
+    wait_passing("the re-ask to settle", &[&a, &b], || {
+        a.state()
+            .check
+            .inner
+            .lock()
+            .unwrap()
+            .stored
+            .pairs
+            .get(&b.id)
+            .is_some_and(|pair| pair.pending_on.is_none())
+    })
+    .await;
+    // B turns on later: despite its dead contacts it pairs with A promptly.
+    b.set_on(true).await;
+    wait_passing("the late turn-on to pair", &[&a, &b], || {
+        a.taking(b.id) && b.taking(a.id)
+    })
+    .await;
+    for (_, id) in &dead {
+        assert_eq!(b.sent_count_to(*id), 0);
+    }
+    a.stop().await;
+    b.stop().await;
+}
+
+// --- third-round review corrections ----------------------------------------------------------
+
+/// Install a fake internet endpoint whose static routes give `peers` an ordinary-text
+/// relay target but no group capability (internet groups off). Returns the endpoint;
+/// keep it alive for the way to exist.
+fn install_fake_internet_way(
+    node: &TestNode,
+    peers: &[(PublicKey, NodeId)],
+) -> std::sync::Arc<crate::internet::endpoint::Endpoint> {
+    use crate::internet::{
+        connector::ConnectorMode, core_adapter::PeerRoute, endpoint::Endpoint, journal::Store,
+        publisher::Target, relay_pool::RelayPool, service::StaticRoutes,
+    };
+    let pairs = peers
+        .iter()
+        .map(|(key, _)| {
+            (
+                PeerRoute {
+                    receiving_secret: zeroize::Zeroizing::new([7u8; 32]),
+                    sender_transport_key: [9u8; 32],
+                    sender_public_key: *key,
+                },
+                Target {
+                    relays: vec!["ws://127.0.0.1:9/".into()],
+                    recipient: [9u8; 32],
+                    signer: zeroize::Zeroizing::new([7u8; 32]),
+                },
+            )
+        })
+        .collect();
+    let routes: std::sync::Arc<dyn crate::internet::service::RouteSource> =
+        std::sync::Arc::new(StaticRoutes {
+            version: 1,
+            group_copies: false,
+            delay: 0,
+            pairs,
+        });
+    let pool = RelayPool::new(ConnectorMode::Direct, 1, "lab".into());
+    let ep = std::sync::Arc::new(Endpoint {
+        #[cfg(test)]
+        fail_group_commit: Default::default(),
+        #[cfg(test)]
+        dispatch_hook: Default::default(),
+        node: node.state().clone(),
+        store: Store::new(&node.dir.join("internet-journal"), *node.id.as_bytes()),
+        routes,
+        version: 1,
+        policy: pool.token(),
+        clock: || 0,
+    });
+    node.state().install_group_endpoint(&ep);
+    ep
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn first_note_goes_over_internet_way_without_group_bit() {
+    // H1: the way for a first note is the ordinary-text rule (a relay target), not the
+    // group rule. This contact's link has no group bit: membership refuses, yet the
+    // first `on` must still be queued.
+    let mut a = TestNode::new("A");
+    let dead_identity = Identity::generate().unwrap();
+    let (dead_key, dead_id) = (dead_identity.public_key(), dead_identity.id());
+    a.start_subset(&[(dead_key, a.addr)], &[]).await;
+    let _ep = install_fake_internet_way(&a, &[(dead_key, dead_id)]);
+    assert!(
+        !a.state().internet_membership(dead_id),
+        "group rule must refuse here (no group bit)"
+    );
+    assert!(
+        a.state().internet_text_way(dead_id),
+        "ordinary-text way exists"
+    );
+    a.set_on(true).await;
+    wait_passing("first note queued over internet way", &[&a], || {
+        a.sent_count_to(dead_id) >= 1
+    })
+    .await;
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pairing_with_dead_internet_contacts_sorting_first_on_both_phones() {
+    // M2 (the owner's real case): five dead contacts WITH an internet way sort before
+    // the live one on both phones; the live one is nearby. Nearby-first ordering must
+    // pair the live contact in the first passes, not after the dead places expire.
+    let mut a = TestNode::new("A");
+    let mut b = TestNode::new("B");
+    let mut taken = std::collections::BTreeSet::new();
+    let dead_a: Vec<(PublicKey, NodeId)> = (0..5).map(|_| dead_before(b.id, &mut taken)).collect();
+    let dead_b: Vec<(PublicKey, NodeId)> = (0..5).map(|_| dead_before(a.id, &mut taken)).collect();
+    let mut a_contacts: Vec<(PublicKey, std::net::SocketAddr)> =
+        dead_a.iter().map(|(key, _)| (*key, b.addr)).collect();
+    a_contacts.push((b.key, b.addr));
+    a.start_subset(&a_contacts, &[b.id]).await;
+    let _epa = install_fake_internet_way(&a, &dead_a);
+    let mut b_contacts: Vec<(PublicKey, std::net::SocketAddr)> =
+        dead_b.iter().map(|(key, _)| (*key, a.addr)).collect();
+    b_contacts.push((a.key, a.addr));
+    b.start_subset(&b_contacts, &[a.id]).await;
+    let _epb = install_fake_internet_way(&b, &dead_b);
+    a.set_on(true).await;
+    b.set_on(true).await;
+    let mut passes = 0;
+    while !(a.taking(b.id) && b.taking(a.id)) && passes < 15 {
+        a.pass().await;
+        b.pass().await;
+        passes += 1;
+        sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        a.taking(b.id) && b.taking(a.id),
+        "live pair did not form in the first minutes behind dead internet contacts"
+    );
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn owed_answer_survives_first_note_expiry_and_expired_answer_retries() {
+    // H3: B's `on` arrives while A's first note is still in flight; when that first
+    // note expires, the owed answer goes out next pass (no retry wait). When the
+    // answer itself later expires, it retries only after the delay (24 h lifetime
+    // plus the delay: no fast loop).
+    let (mut a, mut b) = pair_nodes().await;
+    a.set_now_today(3600);
+    b.set_now_today(3600);
+    let release = pause_outbox_worker(&a).await;
+    a.set_on(true).await;
+    b.set_on(true).await;
+    wait_passing("B's on to reach A", &[&a, &b], || {
+        let inner = a.state().check.inner.lock().unwrap();
+        inner
+            .stored
+            .pairs
+            .get(&b.id)
+            .is_some_and(|p| p.need_on && p.on_answer && p.pending_on.is_some())
+    })
+    .await;
+    // Expire A's in-flight first note (outbox sweep at a fake day ahead).
+    a.set_now_days(2, 3600);
+    expire_outbox_at(&a).await;
+    a.pass().await;
+    {
+        let inner = a.state().check.inner.lock().unwrap();
+        let pair = inner.stored.pairs.get(&b.id).expect("pair");
+        // The owed answer queued in the very pass that expired the first note:
+        // pending is now that answer, with no retry wait in front of it.
+        assert!(
+            pair.pending_on.is_some() && pair.pending_on_answer,
+            "owed answer not queued on expiry: need_on={} on_answer={} pending={} next={:?} we_on={}",
+            pair.need_on,
+            pair.on_answer,
+            pair.pending_on.is_some(),
+            pair.on_next_try_ms,
+            pair.we_on
+        );
+        assert!(pair.on_next_try_ms.is_none(), "owed answer must not wait");
+    }
+    // Second half, worker still held: the answer itself expires (24 h) undelivered,
+    // waits the retry delay, and is then tried again — proven by the retry queueing.
+    a.set_now_days(4, 3600);
+    expire_outbox_at(&a).await;
+    a.pass().await;
+    {
+        let inner = a.state().check.inner.lock().unwrap();
+        let pair = inner.stored.pairs.get(&b.id).expect("pair");
+        assert!(
+            pair.pending_on.is_none() && pair.need_on && pair.on_answer,
+            "expired answer must be owed again: need_on={} on_answer={} pending={}",
+            pair.need_on,
+            pair.on_answer,
+            pair.pending_on.is_some()
+        );
+        assert!(
+            pair.on_next_try_ms
+                .is_some_and(|at| at > a.state().check.now()),
+            "expired answer must wait the retry delay"
+        );
+    }
+    let queued_at_expiry = a.sent_count_to(b.id);
+    a.pass().await;
+    assert_eq!(
+        a.sent_count_to(b.id),
+        queued_at_expiry,
+        "expired answer resent at once (fast loop)"
+    );
+    a.set_now_days(4, 3600 + 2 * 3600 + 120);
+    a.pass().await;
+    {
+        let inner = a.state().check.inner.lock().unwrap();
+        let pair = inner.stored.pairs.get(&b.id).expect("pair");
+        assert!(
+            pair.pending_on.is_some() && pair.pending_on_answer,
+            "expired answer was not tried again after the delay"
+        );
+    }
+    assert_eq!(a.sent_count_to(b.id), queued_at_expiry + 1);
+    release.notify_one();
+    wait_passing("the retried answer to pair both", &[&a, &b], || {
+        a.taking(b.id) && b.taking(a.id)
+    })
+    .await;
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expired_first_note_shows_waiting_retry_not_waiting_delivery() {
+    // Low: during the retry wait nothing is on its way, so the state is
+    // `waiting_retry`; after the wait a fresh note is queued (`waiting_delivery`).
+    let (mut a, mut b) = pair_nodes().await;
+    a.set_now_today(3600);
+    b.set_now_today(3600);
+    let release = pause_outbox_worker(&a).await;
+    a.set_on(true).await;
+    a.set_now_days(1, 3600);
+    expire_outbox_at(&a).await;
+    a.pass().await;
+    assert_eq!(
+        people_state(&a, b.id).as_deref(),
+        Some("waiting_retry"),
+        "retry wait must show waiting_retry"
+    );
+    a.set_now_days(1, 3600 + 2 * 3600 + 120);
+    a.pass().await;
+    assert_eq!(
+        people_state(&a, b.id).as_deref(),
+        Some("waiting_delivery"),
+        "queued retry must show waiting_delivery"
+    );
+    release.notify_one();
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn turning_on_cancels_waiting_off_notes() {
+    // Low: an `off` queued while off (worker held) is cancelled when the switch
+    // turns back on, so it cannot land after the fresh `on`.
+    let (mut a, mut b) = pair_nodes().await;
+    form_pair(&a, &b).await;
+    let release = pause_outbox_worker(&a).await;
+    a.set_on(false).await;
+    // The `off` send runs in a pass after the switch-off pass; give it a pass, then
+    // capture the waiting row id.
+    a.pass().await;
+    let off_id = {
+        let inner = a.state().check.inner.lock().unwrap();
+        inner
+            .stored
+            .off_waiting
+            .values()
+            .copied()
+            .next()
+            .expect("an off note waiting")
+    };
+    a.set_on(true).await;
+    let state = a
+        .state()
+        .outbox
+        .lock()
+        .unwrap()
+        .check_entry_infos()
+        .get(&off_id)
+        .map(|info| format!("{:?}", info.state));
+    assert!(
+        state.is_none() || state.as_deref() == Some("Cancelled"),
+        "waiting off cancelled at turn-on (state: {state:?})"
+    );
+    release.notify_one();
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pending_note_past_real_lifetime_expires_even_unconfirmed_or_queued() {
+    // H2: a pending note whose outbox row is past its lifetime by the real clock
+    // expires in the pass (here: queued 1 ms, worker held), freeing its place.
+    let (mut a, mut b) = pair_nodes().await;
+    a.set_now_today(3600);
+    let release = pause_outbox_worker(&a).await;
+    a.set_on(true).await;
+    // Point the pending record at a fresh row queued with a 1 ms real lifetime
+    // (worker held, so it never leaves), then let that lifetime pass.
+    let message_id = a
+        .state()
+        .check_queue(b.id, wire_text("on", "23456789", false, None, None), 1000)
+        .await
+        .unwrap();
+    {
+        let mut inner = a.state().check.inner.lock().unwrap();
+        let today = day_string(a.state().check.now(), 0);
+        let pair = inner.stored.pairs.get_mut(&b.id).expect("pair");
+        pair.pending_on = Some(PendingSend {
+            message_id,
+            day: today,
+            queued_ms: a.state().check.now(),
+        });
+        pair.pending_on_answer = false;
+        a.state().check.save_locked(&a.state().identity, &mut inner);
+    }
+    sleep(Duration::from_millis(1100)).await;
+    a.pass().await;
+    {
+        let inner = a.state().check.inner.lock().unwrap();
+        let pair = inner.stored.pairs.get(&b.id).expect("pair");
+        assert!(
+            pair.pending_on.is_none() && pair.need_on,
+            "pending note past real lifetime must expire"
+        );
+    }
+    release.notify_one();
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn way_appearing_clears_retry_wait_and_far_next_try_is_ignored() {
+    // Lows: any way appearing (here an internet way, no nearby route) clears the
+    // retry wait at once; a next-try time far beyond the retry delay (clock
+    // corrected) is ignored instead of blocking for days.
+    let mut a = TestNode::new("A");
+    let mut b = TestNode::new("B");
+    a.start_subset(&[(b.key, b.addr)], &[]).await;
+    b.start(&[(a.key, a.addr)]).await;
+    let ep = install_fake_internet_way(&a, &[(b.key, b.id)]);
+    a.set_now_today(3600);
+    a.set_on(true).await;
+    wait_passing("first note queued over internet way", &[&a], || {
+        a.sent_count_to(b.id) >= 1
+    })
+    .await;
+    let release = pause_outbox_worker(&a).await;
+    // Expire the first note: retry wait until fake day2 03:00.
+    a.set_now_days(1, 3600);
+    expire_outbox_at(&a).await;
+    a.pass().await;
+    let queued_before = a.sent_count_to(b.id);
+    // The way disappears, then reappears before the wait ends: retry at once.
+    drop(ep);
+    a.pass().await;
+    assert_eq!(a.sent_count_to(b.id), queued_before, "queued with no way");
+    let _ep2 = install_fake_internet_way(&a, &[(b.key, b.id)]);
+    a.pass().await;
+    assert!(
+        a.sent_count_to(b.id) > queued_before,
+        "way appearing did not clear the retry wait"
+    );
+    release.notify_one();
+    // Far-future next-try (clock corrected) is ignored: expire the retry, stamp a
+    // next-try a month ahead, and the next pass still queues.
+    let release2 = pause_outbox_worker(&a).await;
+    a.set_now_days(3, 3600);
+    expire_outbox_at(&a).await;
+    a.pass().await;
+    {
+        let mut inner = a.state().check.inner.lock().unwrap();
+        let pair = inner.stored.pairs.get_mut(&b.id).expect("pair");
+        pair.pending_on = None;
+        pair.need_on = true;
+        pair.we_on = false;
+        pair.on_next_try_ms = Some(a.state().check.now() + 30 * 86_400_000);
+        a.state().check.save_locked(&a.state().identity, &mut inner);
+    }
+    a.pass().await;
+    {
+        let inner = a.state().check.inner.lock().unwrap();
+        let pair = inner.stored.pairs.get(&b.id).expect("pair");
+        assert!(
+            pair.pending_on.is_some(),
+            "far-future next-try blocked the retry"
+        );
+    }
+    release2.notify_one();
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn answer_queues_even_when_daily_attempts_are_used_up() {
+    // Six first notes go out and expire within one day (every four hours: two hours of
+    // lifetime, two of waiting). Then the contact's `on` arrives: our answer is queued in
+    // the next pass, over the daily limit.
+    let (mut a, mut b) = pair_nodes().await;
+    let release = pause_outbox_worker(&a).await;
+    a.set_now_days(2, 0);
+    a.set_on(true).await;
+    for n in 0..u64::from(MAX_ON_ATTEMPTS_PER_DAY) {
+        a.set_now_days(2, n * 4 * 3600);
+        a.pass().await;
+        assert_eq!(a.sent_count_to(b.id), n as usize + 1);
+        a.set_now_days(2, n * 4 * 3600 + 2 * 3600);
+        expire_outbox_at(&a).await;
+        a.pass().await;
+    }
+    let pair =
+        |node: &TestNode| node.state().check.inner.lock().unwrap().stored.pairs[&b.id].clone();
+    assert_eq!(pair(&a).on_attempts_today, MAX_ON_ATTEMPTS_PER_DAY);
+    assert!(pair(&a).pending_on.is_none());
+    b.set_on(true).await;
+    wait_for("B's on to reach A", || pair(&a).peer_on).await;
+    a.pass().await;
+    assert!(
+        pair(&a).pending_on.is_some() && pair(&a).pending_on_answer,
+        "answer stopped by the daily limit"
+    );
+    release.notify_one();
+    a.stop().await;
+    b.stop().await;
+}
+
+/// A node, switched on, with `dead` contacts sorting before one live contact and its outbox
+/// held still. Either the live contact or all the dead ones were heard from. The only way
+/// to them (internet) appears last, so the next pass is the first that can send.
+async fn internet_only_with_dead(
+    dead: usize,
+    live_heard: bool,
+) -> (
+    TestNode,
+    NodeId,
+    std::sync::Arc<crate::internet::endpoint::Endpoint>,
+    Arc<Notify>,
+) {
+    let mut a = TestNode::new("A");
+    let live = Identity::generate().unwrap();
+    let mut taken = std::collections::BTreeSet::new();
+    let mut all: Vec<(PublicKey, NodeId)> = (0..dead)
+        .map(|_| dead_before(live.id(), &mut taken))
+        .collect();
+    all.push((live.public_key(), live.id()));
+    let contacts: Vec<_> = all.iter().map(|(key, _)| (*key, a.addr)).collect();
+    a.start_subset(&contacts, &[]).await;
+    let release = pause_outbox_worker(&a).await;
+    a.set_now_days(2, 3600);
+    a.set_on(true).await;
+    {
+        // After the switch: turning on empties the check's own log.
+        let mut inner = a.state().check.inner.lock().unwrap();
+        let at_ms = crate::outbox::now_ms().unwrap();
+        for (_, id) in all
+            .iter()
+            .filter(|(_, id)| (*id == live.id()) == live_heard)
+        {
+            inner.stored.got.push(GotRow {
+                from: *id,
+                from_tester: "23456789".into(),
+                seq: 1,
+                at_ms,
+                day: day_string(at_ms, 0),
+                reported: false,
+            });
+        }
+    }
+    let ep = install_fake_internet_way(&a, &all);
+    (a, live.id(), ep, release)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn never_heard_live_contact_gets_its_first_note_within_four_hours() {
+    // Eight dead contacts, all heard from in the past and sorting first, take the four
+    // places twice. After four hours the first four could go again, but the live contact
+    // has had no attempt today, so it goes before them.
+    let (mut a, live, _ep, release) = internet_only_with_dead(8, false).await;
+    a.pass().await;
+    assert_eq!(a.sent_count_to(live), 0);
+    for hours in [2, 4] {
+        a.set_now_days(2, 3600 + hours * 3600);
+        expire_outbox_at(&a).await;
+        a.pass().await;
+    }
+    assert_eq!(
+        a.sent_count_to(live),
+        1,
+        "live contact starved by dead ones"
+    );
+    release.notify_one();
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recently_heard_live_contact_gets_its_first_note_at_once() {
+    let (mut a, live, _ep, release) = internet_only_with_dead(5, true).await;
+    a.pass().await;
+    assert_eq!(a.sent_count_to(live), 1, "live contact behind dead ones");
+    release.notify_one();
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn heard_from_is_worked_out_only_for_a_first_note_to_order() {
+    let (mut a, mut b) = pair_nodes().await;
+    let scans = |node: &TestNode| node.state().check.heard_scans.load(Ordering::Relaxed);
+    a.set_now_today(3600);
+    a.pass().await;
+    assert_eq!(scans(&a), 0, "worked out while the switch is off");
+    a.set_on(true).await;
+    wait_passing("A's note delivered with no answer", &[&a], || {
+        people_state(&a, b.id).as_deref() == Some("waiting_answer")
+    })
+    .await;
+    let before = scans(&a);
+    assert!(before > 0);
+    // B never answers: nothing to send to it for the rest of the day.
+    for _ in 0..3 {
+        a.pass().await;
+    }
+    assert_eq!(scans(&a), before, "worked out with no first note to order");
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn five_answers_wait_at_once() {
+    assert_eq!(
+        MAX_WAITING_ANSWERS + MAX_WAITING_FIRST_ON + MAX_WAITING_PROBES,
+        14
+    );
+    let mut a = TestNode::new("A");
+    let contacts: Vec<_> = (0..6)
+        .map(|_| (Identity::generate().unwrap().public_key(), a.addr))
+        .collect();
+    a.start_subset(&contacts, &[]).await;
+    a.set_on(true).await;
+    for pair in a
+        .state()
+        .check
+        .inner
+        .lock()
+        .unwrap()
+        .stored
+        .pairs
+        .values_mut()
+    {
+        pair.peer_on = true;
+        pair.need_on = true;
+        pair.on_answer = true;
+    }
+    a.pass().await;
+    let waiting = {
+        let inner = a.state().check.inner.lock().unwrap();
+        State::waiting_answer_count(&inner.stored)
+    };
+    assert_eq!(waiting, 5);
+    a.stop().await;
+}
+
+// --- manual "Send a test message now" (D-101) -----------------------------------------------
+
+fn person_row(node: &TestNode, peer: NodeId) -> Value {
+    let status = node.node().check_status();
+    status["people"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == json!(peer))
+        .cloned()
+        .unwrap_or_else(|| panic!("missing peer {peer} in {status}"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_now_queues_probe_with_present_planned_and_by_button() {
+    let (mut a, mut b) = pair_nodes().await;
+    a.set_now_today(1_000);
+    b.set_now_today(1_000);
+    form_pair(&a, &b).await;
+    let now = a.state().check.now();
+    let expected_planned = secs_on(&day_string(now, 0), now, 0).max(0) as u64;
+    let a_tester = a.node().check_status()["tester"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let reply = a.node().check_test_now().await.unwrap();
+    assert_eq!(reply["sent"], json!([b.id]));
+    assert_eq!(reply["later"], json!([]));
+    assert_eq!(reply["still_waiting"], json!([]));
+    assert_eq!(reply["not_sent"], json!([]));
+    assert_eq!(reply["next_press_ms"], json!(now + TEST_NOW_COOLDOWN_MS));
+
+    let (msg_id, seq, planned) = {
+        let inner = a.state().check.inner.lock().unwrap();
+        let row = inner
+            .stored
+            .sent
+            .iter()
+            .find(|r| r.peer == b.id && r.by.as_deref() == Some("button"))
+            .expect("button sent row");
+        assert_eq!(row.by.as_deref(), Some("button"));
+        assert!(row.seq >= BUTTON_SEQ_BASE, "seq={}", row.seq);
+        assert_eq!(row.planned, expected_planned);
+        assert_eq!(row.queued_ms, now);
+        (row.message_id, row.seq, row.planned)
+    };
+
+    // Wire JSON matches the 0.3.15–0.3.17 probe format with no button-only fields.
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct OldWireMsg {
+        kind: String,
+        #[serde(default)]
+        tester: Option<String>,
+        #[serde(default)]
+        answer: Option<bool>,
+        #[serde(default)]
+        seq: Option<u64>,
+        #[serde(default)]
+        planned: Option<u64>,
+        #[serde(default)]
+        pad: Option<String>,
+    }
+    let wire = wire_text("probe", &a_tester, false, Some(seq), Some(planned));
+    let wire_val: Value = serde_json::from_str(&wire).unwrap();
+    assert!(wire_val.get("by").is_none(), "{wire_val}");
+    let old: OldWireMsg = serde_json::from_str(&wire).unwrap();
+    assert_eq!(old.kind, "probe");
+    assert_eq!(old.tester.as_deref(), Some(a_tester.as_str()));
+    assert!(old.answer.is_none());
+    assert_eq!(old.seq, Some(seq));
+    assert_eq!(old.planned, Some(planned));
+    let _ = old.pad;
+
+    // Wait for delivery WITHOUT calling `a.pass()`, so the outbox entry is still present
+    // and `check_status()` reads the result from it.
+    wait_for("button probe delivery over fixed route", || {
+        let delivered = a
+            .state()
+            .outbox
+            .lock()
+            .unwrap()
+            .check_entry_infos()
+            .get(&msg_id)
+            .is_some_and(|info| info.state == crate::outbox::DeliveryState::Delivered);
+        let received = b
+            .state()
+            .check
+            .inner
+            .lock()
+            .unwrap()
+            .stored
+            .got
+            .iter()
+            .any(|row| row.from == a.id && row.seq == seq);
+        delivered && received
+    })
+    .await;
+
+    let person = person_row(&a, b.id);
+    let test = &person["test"];
+    assert_eq!(test["started_ms"], json!(now), "{test}");
+    assert_eq!(test["stage"], json!("arrived"), "{test}");
+    assert_eq!(test["over"], json!("other"), "{test}");
+    assert!(test["took_ms"].is_number(), "{test}");
+    assert!(test["error"].is_null(), "{test}");
+
+    // Finalise on today's clock, then roll to tomorrow so the report picks up the row.
+    a.pass().await;
+    {
+        let inner = a.state().check.inner.lock().unwrap();
+        let row = inner
+            .stored
+            .sent
+            .iter()
+            .find(|r| r.message_id == msg_id)
+            .unwrap();
+        assert_eq!(row.result.as_deref(), Some("delivered"));
+        assert_eq!(row.over.as_deref(), Some("other"));
+    }
+    a.set_now_days(1, 1_000);
+    let report = find_report_with_sent_seq(&a, seq).await;
+    let rrow = report["sent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["seq"] == json!(seq))
+        .unwrap_or_else(|| panic!("{report}"));
+    assert_eq!(rrow["by"], json!("button"));
+    assert_eq!(rrow["over"], json!("other"));
+
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_now_cooldown_and_backwards_clock() {
+    let (mut a, mut b) = pair_nodes().await;
+    a.set_now_today(1_000);
+    b.set_now_today(1_000);
+    form_pair(&a, &b).await;
+    let release = pause_outbox_worker(&a).await;
+    let t0 = a.state().check.now();
+
+    let first = a.node().check_test_now().await.unwrap();
+    assert_eq!(first["sent"], json!([b.id]));
+    assert_eq!(first["next_press_ms"], json!(t0 + TEST_NOW_COOLDOWN_MS));
+
+    a.state().check.set_now(t0 + TEST_NOW_COOLDOWN_MS - 1);
+    let err = a.node().check_test_now().await.unwrap_err();
+    assert!(err.to_string().contains("cooldown"), "{err}");
+
+    a.state().check.set_now(t0 + TEST_NOW_COOLDOWN_MS);
+    let after_cooldown = a.node().check_test_now().await.unwrap();
+    assert_eq!(after_cooldown["still_waiting"], json!([b.id]));
+    assert_eq!(
+        after_cooldown["next_press_ms"],
+        json!(t0 + 2 * TEST_NOW_COOLDOWN_MS)
+    );
+
+    // Jumping the clock backwards below `last_test_now_ms` must not lock the cooldown.
+    a.state().check.set_now(t0 + 10_000);
+    let backwards = a.node().check_test_now().await.unwrap();
+    assert_eq!(backwards["still_waiting"], json!([b.id]));
+    assert_eq!(
+        backwards["next_press_ms"],
+        json!(t0 + 10_000 + TEST_NOW_COOLDOWN_MS)
+    );
+
+    // Cooldown resumes from the new backwards timestamp.
+    a.state().check.set_now(t0 + 20_000);
+    let err = a.node().check_test_now().await.unwrap_err();
+    assert!(err.to_string().contains("cooldown"), "{err}");
+
+    release.notify_one();
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_now_one_waiting_per_person_and_waiting_limit_drains() {
+    let mut a = TestNode::new("A");
+    let peers: Vec<TestNode> = (0..8).map(|i| TestNode::new(&format!("P{i}"))).collect();
+    let refs: Vec<(PublicKey, std::net::SocketAddr)> =
+        peers.iter().map(|p| (p.key, p.addr)).collect();
+    a.start(&refs).await;
+    let release = pause_outbox_worker(&a).await;
+    a.set_now_today(1_000);
+    a.set_on(true).await;
+    let t0 = a.state().check.now();
+
+    {
+        let mut inner = a.state().check.inner.lock().unwrap();
+        for p in &peers {
+            let pair = inner.stored.pairs.entry(p.id).or_default();
+            pair.we_on = true;
+            pair.peer_on = true;
+            pair.peer_off = false;
+            pair.need_on = false;
+            pair.pending_on = None;
+            pair.peer_tester = Some("23456789".into());
+        }
+        a.state().check.save_locked(&a.state().identity, &mut inner);
+    }
+
+    let first = a.node().check_test_now().await.unwrap();
+    let sent_ids: Vec<NodeId> = first["sent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| serde_json::from_value(v.clone()).unwrap())
+        .collect();
+    let later_ids: Vec<NodeId> = first["later"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| serde_json::from_value(v.clone()).unwrap())
+        .collect();
+    assert_eq!(sent_ids.len(), MAX_WAITING_PROBES);
+    assert_eq!(later_ids.len(), 3);
+    assert_eq!(first["still_waiting"], json!([]));
+    assert_eq!(first["not_sent"], json!([]));
+
+    for id in &sent_ids {
+        let row = person_row(&a, *id);
+        assert_eq!(row["test"]["started_ms"], json!(t0));
+        assert_eq!(row["test"]["stage"], json!("not_sent"));
+    }
+    for id in &later_ids {
+        let row = person_row(&a, *id);
+        assert_eq!(row["test"]["started_ms"], json!(t0));
+        assert_eq!(row["test"]["stage"], json!("not_sent"));
+    }
+
+    // Pressing again while all 8 are waiting/deferred puts all 8 in `still_waiting`.
+    a.state().check.set_now(t0 + TEST_NOW_COOLDOWN_MS);
+    let second = a.node().check_test_now().await.unwrap();
+    assert_eq!(second["sent"], json!([]));
+    assert_eq!(second["later"], json!([]));
+    assert_eq!(second["still_waiting"].as_array().unwrap().len(), 8);
+    assert_eq!(a.state().check.inner.lock().unwrap().stored.sent.len(), 5);
+
+    // Cancel one waiting probe and run a pass: one `later` contact drains with original `started_ms`.
+    let cancel_msg_id = a.state().check.inner.lock().unwrap().stored.sent[0].message_id;
+    let real_now = crate::outbox::now_ms().unwrap();
+    a.state()
+        .outbox
+        .lock()
+        .unwrap()
+        .cancel_app(&check_channel(), cancel_msg_id, real_now)
+        .unwrap();
+    a.pass().await;
+    {
+        let inner = a.state().check.inner.lock().unwrap();
+        assert_eq!(inner.stored.sent.len(), 6);
+        let drained = inner
+            .stored
+            .sent
+            .iter()
+            .find(|r| r.peer == later_ids[0])
+            .expect("first later contact drained");
+        assert_eq!(drained.by.as_deref(), Some("button"));
+        assert_eq!(drained.queued_ms, t0);
+        assert_eq!(drained.seq, BUTTON_SEQ_BASE);
+        assert_eq!(
+            inner.stored.later_button,
+            BTreeMap::from([(later_ids[1], t0), (later_ids[2], t0)])
+        );
+    }
+
+    // Switching off drops what waits and the press itself.
+    a.set_on(false).await;
+    {
+        let inner = a.state().check.inner.lock().unwrap();
+        assert!(inner.stored.later_button.is_empty());
+        assert!(inner.stored.last_button_press_ms.is_none());
+    }
+
+    release.notify_one();
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_now_does_not_disturb_daily_programme() {
+    let (mut a, mut b) = pair_nodes().await;
+    a.set_now_today(1_000);
+    b.set_now_today(1_000);
+    form_pair(&a, &b).await;
+
+    let reply = a.node().check_test_now().await.unwrap();
+    assert_eq!(reply["sent"], json!([b.id]));
+    {
+        let inner = a.state().check.inner.lock().unwrap();
+        let pair = inner.stored.pairs.get(&b.id).unwrap();
+        assert_eq!(pair.next_seq, 0);
+        assert_eq!(pair.prog_mask, 0);
+        assert_eq!(pair.button_next_seq, 1);
+        assert!(
+            !inner
+                .stored
+                .sent
+                .iter()
+                .any(|r| r.result.as_deref() == Some("skipped"))
+        );
+    }
+
+    wait_passing("button probe to deliver", &[&a, &b], || {
+        a.state()
+            .check
+            .inner
+            .lock()
+            .unwrap()
+            .stored
+            .sent
+            .iter()
+            .any(|r| r.by.as_deref() == Some("button") && r.result.as_deref() == Some("delivered"))
+    })
+    .await;
+
+    // Move past the end of window 0 (03:30 = 12_600 s), before window 1 (09:00 = 32_400 s).
+    a.set_now_today(12_700);
+    b.set_now_today(12_700);
+    wait_passing("daily probe seq 0 to deliver", &[&a, &b], || {
+        a.state()
+            .check
+            .inner
+            .lock()
+            .unwrap()
+            .stored
+            .sent
+            .iter()
+            .any(|r| r.seq == 0 && r.result.as_deref() == Some("delivered"))
+    })
+    .await;
+    {
+        let inner = a.state().check.inner.lock().unwrap();
+        let pair = inner.stored.pairs.get(&b.id).unwrap();
+        assert_eq!(pair.next_seq, 1);
+        assert_eq!(pair.prog_mask, 1);
+        assert!(
+            !inner
+                .stored
+                .sent
+                .iter()
+                .any(|r| r.result.as_deref() == Some("skipped"))
+        );
+        let daily = inner.stored.sent.iter().find(|r| r.seq == 0).unwrap();
+        assert!(daily.by.is_none());
+    }
+
+    a.set_now_days(1, 1_000);
+    let report = find_report_with_sent_seq(&a, 0).await;
+    let sent = report["sent"].as_array().unwrap();
+    let daily = sent.iter().find(|r| r["seq"] == json!(0)).unwrap();
+    assert!(daily.get("by").is_none(), "{daily}");
+    let btn = sent
+        .iter()
+        .find(|r| r["seq"] == json!(BUTTON_SEQ_BASE))
+        .unwrap();
+    assert_eq!(btn["by"], json!("button"));
+
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_now_check_status_people_states_last_and_no_disk_writes() {
+    let mut a = TestNode::new("A");
+    let p_taking = TestNode::new("taking");
+    let p_taking2 = TestNode::new("taking2");
+    let p_wait_ans = TestNode::new("wait_ans");
+    let p_wait_del = TestNode::new("wait_del");
+    let p_wait_retry = TestNode::new("wait_retry");
+    let p_no_way_inet = TestNode::new("no_way_inet");
+    let p_no_way_plain = TestNode::new("no_way_plain");
+    let p_off = TestNode::new("off");
+    let contacts = vec![
+        (p_taking.key, p_taking.addr),
+        (p_taking2.key, p_taking2.addr),
+        (p_wait_ans.key, p_wait_ans.addr),
+        (p_wait_del.key, p_wait_del.addr),
+        (p_wait_retry.key, p_wait_retry.addr),
+        (p_no_way_inet.key, p_no_way_inet.addr),
+        (p_no_way_plain.key, p_no_way_plain.addr),
+        (p_off.key, p_off.addr),
+    ];
+    let routed = [
+        p_taking.id,
+        p_taking2.id,
+        p_wait_ans.id,
+        p_wait_del.id,
+        p_wait_retry.id,
+        p_off.id,
+    ];
+    a.start_subset(&contacts, &routed).await;
+    assert_eq!(a.node().check_status()["people"], json!([]));
+
+    let release = pause_outbox_worker(&a).await;
+    a.set_now_today(1_000);
+    a.set_on(true).await;
+    let now = a.state().check.now();
+    let today = day_string(now, 0);
+    let t_old = now - 60_000;
+
+    let mut bindings = std::collections::BTreeSet::new();
+    bindings.insert(p_no_way_inet.id);
+    a.node().check_set_internet_bindings_for_test(bindings);
+
+    let waiting_id = a
+        .state()
+        .check_queue(
+            p_taking2.id,
+            wire_text(
+                "probe",
+                "23456789",
+                false,
+                Some(BUTTON_SEQ_BASE),
+                Some(1_000),
+            ),
+            PROBE_TTL_MS,
+        )
+        .await
+        .unwrap();
+
+    // Hold `pass_lock` before the state is written: the background check loop must neither change it
+    // nor write `.check/state.json` between reads; this also proves `check_status()` never waits on it.
+    let _pass_guard = a.state().check.pass_lock.lock().await;
+    {
+        let mut inner = a.state().check.inner.lock().unwrap();
+        let stored = &mut inner.stored;
+        let p = stored.pairs.entry(p_taking.id).or_default();
+        p.we_on = true;
+        p.peer_on = true;
+        p.peer_off = false;
+        p.need_on = false;
+        p.pending_on = None;
+        p.peer_tester = Some("23456789".into());
+
+        let p = stored.pairs.entry(p_taking2.id).or_default();
+        p.we_on = true;
+        p.peer_on = true;
+        p.peer_off = false;
+        p.need_on = false;
+        p.pending_on = None;
+        p.peer_tester = Some("23456789".into());
+        p.waiting_probe = Some(waiting_id);
+        p.button_test_ms = Some(t_old);
+
+        let p = stored.pairs.entry(p_wait_ans.id).or_default();
+        p.we_on = true;
+        p.peer_on = false;
+        p.peer_off = false;
+        p.need_on = false;
+        p.pending_on = None;
+
+        let p = stored.pairs.entry(p_wait_del.id).or_default();
+        p.we_on = false;
+        p.peer_on = false;
+        p.peer_off = false;
+        p.need_on = false;
+        p.pending_on = Some(PendingSend {
+            message_id: Uuid::new_v4(),
+            day: today.clone(),
+            queued_ms: now,
+        });
+
+        let p = stored.pairs.entry(p_wait_retry.id).or_default();
+        p.we_on = false;
+        p.peer_on = false;
+        p.peer_off = false;
+        p.need_on = true;
+        p.pending_on = None;
+        p.on_next_try_ms = Some(now + 60_000);
+        p.on_attempt_day.clone_from(&today);
+        p.on_attempts_today = 0;
+
+        let p = stored.pairs.entry(p_no_way_inet.id).or_default();
+        p.we_on = false;
+        p.peer_on = false;
+        p.peer_off = false;
+        p.need_on = true;
+        p.pending_on = None;
+
+        let p = stored.pairs.entry(p_no_way_plain.id).or_default();
+        p.we_on = false;
+        p.peer_on = false;
+        p.peer_off = false;
+        p.need_on = true;
+        p.pending_on = None;
+
+        let p = stored.pairs.entry(p_off.id).or_default();
+        p.peer_off = true;
+        p.pending_on = None;
+
+        // Older finished button test for p_taking (must populate `last` without `failure`,
+        // and must NOT populate `test`: the newest press is not about it).
+        stored.sent.push(SentRow {
+            peer: p_taking.id,
+            to_tester: "23456789".into(),
+            seq: BUTTON_SEQ_BASE,
+            planned: 940,
+            queued_ms: t_old,
+            day: today.clone(),
+            message_id: Uuid::new_v4(),
+            left_ms: Some(t_old + 100),
+            over: Some("other".into()),
+            internet_ms: None,
+            receipt_ms: Some(t_old + 500),
+            tries: 1,
+            last_error: Some("connect_failed".into()),
+            result: Some("delivered".into()),
+            reported: false,
+            by: Some("button".into()),
+        });
+        // Older still-waiting button probe for p_taking2 (MUST still appear in `test`).
+        stored.sent.push(SentRow {
+            peer: p_taking2.id,
+            to_tester: "23456789".into(),
+            seq: BUTTON_SEQ_BASE,
+            planned: 940,
+            queued_ms: t_old,
+            day: today,
+            message_id: waiting_id,
+            left_ms: None,
+            over: None,
+            internet_ms: None,
+            receipt_ms: None,
+            tries: 0,
+            last_error: None,
+            result: None,
+            reported: false,
+            by: Some("button".into()),
+        });
+        stored.last_button_press_ms = Some(now);
+        a.state().check.save_locked(&a.state().identity, &mut inner);
+    }
+
+    let state_path = CheckState::path_for(&a.dir.join("control.sock")).unwrap();
+    let bytes_before = std::fs::read(&state_path).unwrap();
+    let mtime_before = std::fs::metadata(&state_path).unwrap().modified().unwrap();
+    sleep(Duration::from_millis(50)).await;
+
+    let taking = person_row(&a, p_taking.id);
+    assert_eq!(taking["state"], json!("taking_part"));
+    assert_eq!(
+        taking["last"],
+        json!({
+            "at_ms": t_old,
+            "over": "other",
+            "took_ms": 500,
+            "result": "delivered",
+        })
+    );
+    assert!(taking["last"].get("failure").is_none());
+    assert!(taking["test"].is_null(), "{taking}");
+
+    let taking2 = person_row(&a, p_taking2.id);
+    assert_eq!(taking2["state"], json!("taking_part"));
+    assert_eq!(taking2["test"]["started_ms"], json!(t_old), "{taking2}");
+    assert_eq!(taking2["test"]["stage"], json!("not_sent"), "{taking2}");
+
+    assert_eq!(
+        person_row(&a, p_wait_ans.id)["state"],
+        json!("waiting_answer")
+    );
+    assert_eq!(
+        person_row(&a, p_wait_del.id)["state"],
+        json!("waiting_delivery")
+    );
+    assert_eq!(
+        person_row(&a, p_wait_retry.id)["state"],
+        json!("waiting_retry")
+    );
+
+    let nw_inet = person_row(&a, p_no_way_inet.id);
+    assert_eq!(nw_inet["state"], json!("no_way"));
+    assert_eq!(nw_inet["internet_set_up"], json!(true));
+
+    let nw_plain = person_row(&a, p_no_way_plain.id);
+    assert_eq!(nw_plain["state"], json!("no_way"));
+    assert_eq!(nw_plain["internet_set_up"], json!(false));
+
+    assert_eq!(person_row(&a, p_off.id)["state"], json!("off"));
+
+    let bytes_after = std::fs::read(&state_path).unwrap();
+    let mtime_after = std::fs::metadata(&state_path).unwrap().modified().unwrap();
+    assert_eq!(
+        bytes_before, bytes_after,
+        "check_status wrote .check/state.json"
+    );
+    assert_eq!(
+        mtime_before, mtime_after,
+        "check_status touched .check/state.json mtime"
+    );
+
+    drop(_pass_guard);
+    release.notify_one();
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_now_reasks_waiting_answer_and_waiting_retry_within_limits() {
+    let mut a = TestNode::new("A");
+    let p_wait_ans = TestNode::new("wait_ans");
+    let p_retry = TestNode::new("retry");
+    let p_capped = TestNode::new("capped");
+    let p_off = TestNode::new("off");
+    let p_no_way = TestNode::new("no_way");
+    let contacts = vec![
+        (p_wait_ans.key, p_wait_ans.addr),
+        (p_retry.key, p_retry.addr),
+        (p_capped.key, p_capped.addr),
+        (p_off.key, p_off.addr),
+        (p_no_way.key, p_no_way.addr),
+    ];
+    a.start_subset(
+        &contacts,
+        &[p_wait_ans.id, p_retry.id, p_capped.id, p_off.id],
+    )
+    .await;
+    let release = pause_outbox_worker(&a).await;
+    a.set_now_today(1_000);
+    a.set_on(true).await;
+    let now = a.state().check.now();
+    let today = day_string(now, 0);
+
+    // Clear initial first `on`s so waiting_first starts at 0.
+    {
+        let real_now = crate::outbox::now_ms().unwrap();
+        let mut outbox = a.state().outbox.lock().unwrap();
+        outbox
+            .cancel_waiting_for_app(&check_channel(), real_now)
+            .unwrap();
+        outbox
+            .forget_finished_check_rows_except(&std::collections::BTreeSet::new())
+            .unwrap();
+    }
+    {
+        let mut inner = a.state().check.inner.lock().unwrap();
+        let pairs = &mut inner.stored.pairs;
+
+        let p = pairs.entry(p_wait_ans.id).or_default();
+        p.we_on = true;
+        p.peer_on = false;
+        p.peer_off = false;
+        p.need_on = false;
+        p.pending_on = None;
+        p.on_attempt_day.clone_from(&today);
+        p.on_attempts_today = 0;
+        p.last_on_try_ms = Some(now - BUTTON_REASK_MS);
+
+        let p = pairs.entry(p_retry.id).or_default();
+        p.we_on = false;
+        p.peer_on = false;
+        p.peer_off = false;
+        p.need_on = true;
+        p.pending_on = None;
+        p.on_next_try_ms = Some(now + 60_000);
+        p.on_attempt_day.clone_from(&today);
+        p.on_attempts_today = 1;
+        p.last_on_try_ms = Some(now - BUTTON_REASK_MS);
+
+        let p = pairs.entry(p_capped.id).or_default();
+        p.we_on = true;
+        p.peer_on = false;
+        p.peer_off = false;
+        p.need_on = false;
+        p.pending_on = None;
+        p.on_attempt_day.clone_from(&today);
+        p.on_attempts_today = MAX_ON_ATTEMPTS_PER_DAY;
+        p.last_on_try_ms = Some(now - BUTTON_REASK_MS);
+
+        let p = pairs.entry(p_off.id).or_default();
+        p.peer_off = true;
+        p.need_on = false;
+        p.pending_on = None;
+        // Long ago, so that only the `off` (and below the missing way) stops the question.
+        p.last_on_try_ms = Some(now - BUTTON_REASK_MS);
+
+        let p = pairs.entry(p_no_way.id).or_default();
+        p.we_on = true;
+        p.peer_on = false;
+        p.peer_off = false;
+        p.need_on = false;
+        p.pending_on = None;
+        p.last_on_try_ms = Some(now - BUTTON_REASK_MS);
+
+        a.state().check.save_locked(&a.state().identity, &mut inner);
+    }
+
+    let before_ans = a.sent_count_to(p_wait_ans.id);
+    let before_retry = a.sent_count_to(p_retry.id);
+    let before_capped = a.sent_count_to(p_capped.id);
+    let before_off = a.sent_count_to(p_off.id);
+    let before_no_way = a.sent_count_to(p_no_way.id);
+
+    let reply = a.node().check_test_now().await.unwrap();
+    assert_eq!(reply["sent"], json!([]));
+    assert_eq!(reply["not_sent"].as_array().unwrap().len(), 5);
+    assert_eq!(a.sent_count_to(p_wait_ans.id), before_ans + 1);
+    assert_eq!(a.sent_count_to(p_retry.id), before_retry + 1);
+    assert_eq!(
+        people_state(&a, p_wait_ans.id).as_deref(),
+        Some("waiting_delivery")
+    );
+    assert_eq!(
+        people_state(&a, p_retry.id).as_deref(),
+        Some("waiting_delivery")
+    );
+    assert_eq!(a.sent_count_to(p_capped.id), before_capped);
+    assert_eq!(
+        people_state(&a, p_capped.id).as_deref(),
+        Some("waiting_answer")
+    );
+    assert_eq!(a.sent_count_to(p_off.id), before_off);
+    assert_eq!(a.sent_count_to(p_no_way.id), before_no_way);
+    assert!(!a.state().check.inner.lock().unwrap().stored.pairs[&p_no_way.id].need_on);
+
+    // Simulate delivered without answer and press again after 30 s (< 10 min): no re-ask.
+    {
+        let mut inner = a.state().check.inner.lock().unwrap();
+        for id in [p_wait_ans.id, p_retry.id] {
+            let p = inner.stored.pairs.get_mut(&id).unwrap();
+            p.pending_on = None;
+            p.pending_on_answer = false;
+            p.we_on = true;
+            p.need_on = false;
+            p.on_next_try_ms = None;
+        }
+        a.state().check.save_locked(&a.state().identity, &mut inner);
+    }
+    a.state().check.set_now(now + TEST_NOW_COOLDOWN_MS);
+    a.node().check_test_now().await.unwrap();
+    assert_eq!(a.sent_count_to(p_wait_ans.id), before_ans + 1);
+    assert_eq!(a.sent_count_to(p_retry.id), before_retry + 1);
+
+    // After 10 minutes the button asks again.
+    a.state().check.set_now(now + BUTTON_REASK_MS);
+    a.node().check_test_now().await.unwrap();
+    assert_eq!(a.sent_count_to(p_wait_ans.id), before_ans + 2);
+    assert_eq!(a.sent_count_to(p_retry.id), before_retry + 2);
+
+    release.notify_one();
+    a.stop().await;
+
+    // With 5 eligible contacts, at most MAX_WAITING_FIRST_ON (4) re-asks queue at once.
+    let mut b = TestNode::new("B");
+    let peers: Vec<TestNode> = (0..5).map(|i| TestNode::new(&format!("R{i}"))).collect();
+    let refs: Vec<(PublicKey, std::net::SocketAddr)> =
+        peers.iter().map(|p| (p.key, p.addr)).collect();
+    b.start(&refs).await;
+    let release_b = pause_outbox_worker(&b).await;
+    b.set_now_today(1_000);
+    b.set_on(true).await;
+    let b_today = b.today();
+    {
+        let real_now = crate::outbox::now_ms().unwrap();
+        let mut outbox = b.state().outbox.lock().unwrap();
+        outbox
+            .cancel_waiting_for_app(&check_channel(), real_now)
+            .unwrap();
+        outbox
+            .forget_finished_check_rows_except(&std::collections::BTreeSet::new())
+            .unwrap();
+    }
+    {
+        let mut inner = b.state().check.inner.lock().unwrap();
+        for p in &peers {
+            let pair = inner.stored.pairs.entry(p.id).or_default();
+            pair.we_on = true;
+            pair.peer_on = false;
+            pair.peer_off = false;
+            pair.need_on = false;
+            pair.pending_on = None;
+            pair.on_attempt_day.clone_from(&b_today);
+            pair.on_attempts_today = 0;
+            pair.last_on_try_ms = None;
+        }
+        b.state().check.save_locked(&b.state().identity, &mut inner);
+    }
+    b.node().check_test_now().await.unwrap();
+    {
+        let inner = b.state().check.inner.lock().unwrap();
+        let queued = inner
+            .stored
+            .pairs
+            .values()
+            .filter(|pair| pair.pending_on.is_some())
+            .count();
+        assert_eq!(queued, MAX_WAITING_FIRST_ON);
+    }
+    release_b.notify_one();
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quick_internet_receipt_upgrades_other_without_inventing() {
+    let mut a = TestNode::new("A");
+    a.start(&[]).await;
+    a.set_now_today(1_000);
+    a.set_on(true).await;
+    let now = a.state().check.now();
+    let day = day_string(now, 0);
+    let peer: NodeId = "ab".repeat(32).parse().unwrap();
+
+    let id_upgrade = Uuid::new_v4();
+    let id_no_seen = Uuid::new_v4();
+    let id_bt = Uuid::new_v4();
+    let id_lan = Uuid::new_v4();
+    let id_reported = Uuid::new_v4();
+    let mk = |message_id: Uuid, over: &str, reported: bool| SentRow {
+        peer,
+        to_tester: "23456789".into(),
+        seq: 1,
+        planned: 1_000,
+        queued_ms: now,
+        day: day.clone(),
+        message_id,
+        left_ms: Some(1_000),
+        over: Some(over.into()),
+        internet_ms: None,
+        receipt_ms: Some(now + 500),
+        tries: 1,
+        last_error: None,
+        result: Some("delivered".into()),
+        reported,
+        by: Some("button".into()),
+    };
+    {
+        let mut inner = a.state().check.inner.lock().unwrap();
+        inner.stored.sent.push(mk(id_upgrade, "other", false));
+        inner.stored.sent.push(mk(id_no_seen, "other", false));
+        inner.stored.sent.push(mk(id_bt, "bluetooth", false));
+        inner.stored.sent.push(mk(id_lan, "lan", false));
+        inner.stored.sent.push(mk(id_reported, "other", true));
+        a.state().check.save_locked(&a.state().identity, &mut inner);
+    }
+    a.state().check_internet_published(id_upgrade, 1);
+    a.state().check_internet_published(id_bt, 1);
+    a.state().check_internet_published(id_lan, 1);
+    a.state().check_internet_published(id_reported, 1);
+
+    a.pass().await;
+
+    {
+        let inner = a.state().check.inner.lock().unwrap();
+        let row = |id: Uuid| {
+            inner
+                .stored
+                .sent
+                .iter()
+                .find(|r| r.message_id == id)
+                .unwrap()
+        };
+        let up = row(id_upgrade);
+        assert_eq!(up.over.as_deref(), Some("internet"));
+        assert_eq!(up.internet_ms, Some(1_000));
+        assert_eq!(up.left_ms, Some(1_000));
+
+        let plain = row(id_no_seen);
+        assert_eq!(plain.over.as_deref(), Some("other"));
+        assert_eq!(plain.internet_ms, None);
+
+        let bt = row(id_bt);
+        assert_eq!(bt.over.as_deref(), Some("bluetooth"));
+        assert_eq!(bt.internet_ms, None);
+
+        let lan = row(id_lan);
+        assert_eq!(lan.over.as_deref(), Some("lan"));
+        assert_eq!(lan.internet_ms, None);
+
+        let rep = row(id_reported);
+        assert_eq!(rep.over.as_deref(), Some("other"));
+        assert_eq!(rep.internet_ms, None);
+    }
+
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_now_real_delivery_over_nearby_links_and_mock_internet() {
+    use pathweft_core::discovery::LinkKind;
+    let (mut a, mut b) = pair_nodes().await;
+    a.set_now_today(1_000);
+    b.set_now_today(1_000);
+    form_pair(&a, &b).await;
+    let mut clock = a.state().check.now();
+
+    // Uses `Left::found` directly (there is no in-module discovery listener between TestNodes);
+    // real two-node fixed route is covered in `test_now_queues_probe_with_present_planned_and_by_button`.
+    for (kind, expected_over) in [
+        (LinkKind::Ble, "bluetooth"),
+        (LinkKind::Lan, "lan"),
+        (LinkKind::DirectWifi, "lan"),
+    ] {
+        let release = pause_outbox_worker(&a).await;
+        a.state().check.set_now(clock);
+        let reply = a.node().check_test_now().await.unwrap();
+        assert_eq!(reply["sent"], json!([b.id]));
+        let msg_id = a
+            .state()
+            .check
+            .inner
+            .lock()
+            .unwrap()
+            .stored
+            .sent
+            .iter()
+            .rev()
+            .find(|r| r.peer == b.id && r.by.as_deref() == Some("button"))
+            .unwrap()
+            .message_id;
+        let real_now = crate::outbox::now_ms().unwrap();
+        {
+            let mut outbox = a.state().outbox.lock().unwrap();
+            let env_id = outbox
+                .internet_rows()
+                .find(|e| e.message_id() == msg_id)
+                .unwrap()
+                .packet
+                .id;
+            outbox.attempt(env_id, real_now, None).unwrap();
+            assert!(
+                outbox
+                    .begin_transmission_over(
+                        env_id,
+                        real_now,
+                        Some(crate::outbox::Left::found(real_now, kind, None)),
+                    )
+                    .unwrap()
+            );
+            // Move back to Queued (preserving in-memory `check_left`) so the real worker delivers it.
+            outbox
+                .unwritten(env_id, crate::outbox::Failure::ConnectFailed)
+                .unwrap();
+            outbox.set_next_attempt_ms(msg_id, real_now);
+        }
+
+        let mid = person_row(&a, b.id);
+        assert_eq!(mid["test"]["stage"], json!("left"), "{mid}");
+        assert_eq!(mid["test"]["over"], json!(expected_over), "{mid}");
+
+        release.notify_one();
+        a.state().outbox_wake.notify_one();
+        wait_for("button probe delivery over recorded link kind", || {
+            a.state()
+                .outbox
+                .lock()
+                .unwrap()
+                .check_entry_infos()
+                .get(&msg_id)
+                .is_some_and(|info| info.state == crate::outbox::DeliveryState::Delivered)
+        })
+        .await;
+
+        let done = person_row(&a, b.id);
+        assert_eq!(done["test"]["stage"], json!("arrived"), "{done}");
+        assert_eq!(done["test"]["over"], json!(expected_over), "{done}");
+        assert!(done["test"]["took_ms"].is_number(), "{done}");
+        assert!(done["test"]["error"].is_null(), "{done}");
+
+        a.pass().await;
+        {
+            let inner = a.state().check.inner.lock().unwrap();
+            let row = inner
+                .stored
+                .sent
+                .iter()
+                .find(|r| r.message_id == msg_id)
+                .unwrap();
+            assert_eq!(row.result.as_deref(), Some("delivered"));
+            assert_eq!(row.over.as_deref(), Some(expected_over));
+        }
+        clock += TEST_NOW_COOLDOWN_MS;
+    }
+
+    // Live `at_relay` stage while outbox entry is Unconfirmed and `internet_seen` has its id.
+    let release = pause_outbox_worker(&a).await;
+    a.state().check.set_now(clock);
+    let reply = a.node().check_test_now().await.unwrap();
+    assert_eq!(reply["sent"], json!([b.id]));
+    let msg_id = a
+        .state()
+        .check
+        .inner
+        .lock()
+        .unwrap()
+        .stored
+        .sent
+        .iter()
+        .rev()
+        .find(|r| r.peer == b.id && r.by.as_deref() == Some("button"))
+        .unwrap()
+        .message_id;
+    let real_now = crate::outbox::now_ms().unwrap();
+    {
+        let mut outbox = a.state().outbox.lock().unwrap();
+        let env_id = outbox
+            .internet_rows()
+            .find(|e| e.message_id() == msg_id)
+            .unwrap()
+            .packet
+            .id;
+        outbox.attempt(env_id, real_now, None).unwrap();
+        assert!(outbox.begin_transmission(env_id, real_now).unwrap());
+        outbox
+            .unconfirmed(env_id, crate::outbox::Failure::ReceiptTimeout)
+            .unwrap();
+    }
+    let seen_secs = real_now / 1000;
+    a.state().check_internet_published(msg_id, seen_secs);
+
+    let at_relay = person_row(&a, b.id);
+    assert_eq!(at_relay["test"]["stage"], json!("at_relay"), "{at_relay}");
+    assert_eq!(at_relay["test"]["over"], json!("internet"), "{at_relay}");
+    assert_eq!(
+        at_relay["test"]["left_ms"],
+        json!(seen_secs * 1000),
+        "{at_relay}"
+    );
+    assert!(at_relay["test"]["took_ms"].is_null(), "{at_relay}");
+    assert!(at_relay["test"]["error"].is_null(), "{at_relay}");
+
+    release.notify_one();
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn button_report_respects_size_cap() {
+    use base64::Engine as _;
+    let mut a = TestNode::new("A");
+    a.start(&[]).await;
+    a.set_now_today(1_000);
+    a.set_on(true).await;
+    a.drain_reports().await;
+    let now = a.state().check.now();
+    let day = day_string(now, 0);
+    let peer: NodeId = "ab".repeat(32).parse().unwrap();
+
+    {
+        let mut inner = a.state().check.inner.lock().unwrap();
+        for i in 0..700u64 {
+            inner.stored.sent.push(SentRow {
+                peer,
+                to_tester: "23456789".into(),
+                seq: BUTTON_SEQ_BASE + i,
+                planned: 1_000,
+                queued_ms: now + i,
+                day: day.clone(),
+                message_id: Uuid::new_v4(),
+                left_ms: Some(now + i),
+                over: Some("other".into()),
+                internet_ms: None,
+                receipt_ms: Some(now + i + 5_000),
+                tries: 1,
+                last_error: None,
+                result: Some("delivered".into()),
+                reported: false,
+                by: Some("button".into()),
+            });
+        }
+        a.state().check.save_locked(&a.state().identity, &mut inner);
+    }
+
+    assert_eq!(a.send_now_outcome().await, "made");
+    let next = a.node().check_next_upload().await;
+    assert_eq!(next["action"], json!("put"), "{next}");
+    let sealed = base64::engine::general_purpose::STANDARD
+        .decode(next["bytes_base64"].as_str().unwrap())
+        .unwrap();
+    assert!(
+        sealed.len() <= MAX_REPORT_BYTES,
+        "sealed report exceeded cap: {}",
+        sealed.len()
+    );
+    let plain = Identity::from_seed(OWNER_SEED)
+        .unwrap()
+        .open_anonymous(&sealed)
+        .unwrap();
+    let report: Value = serde_json::from_slice(&plain).unwrap();
+    assert_eq!(report["trimmed"], json!(true), "{report}");
+    let sent = report["sent"].as_array().unwrap();
+    assert!(!sent.is_empty());
+    assert!(sent.iter().all(|row| row["by"] == json!("button")));
+
+    a.stop().await;
+}
+
+/// Every contact takes part, with nothing waiting.
+fn all_take_part(node: &TestNode) {
+    let real_now = crate::outbox::now_ms().unwrap();
+    {
+        let mut outbox = node.state().outbox.lock().unwrap();
+        outbox
+            .cancel_waiting_for_app(&check_channel(), real_now)
+            .unwrap();
+        outbox
+            .forget_finished_check_rows_except(&BTreeSet::new())
+            .unwrap();
+    }
+    let mut inner = node.state().check.inner.lock().unwrap();
+    for pair in inner.stored.pairs.values_mut() {
+        *pair = Pair {
+            we_on: true,
+            peer_on: true,
+            peer_tester: Some("23456789".into()),
+            ..Pair::default()
+        };
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiting_button_test_leaves_the_daily_window_due() {
+    // One place short: five button tests wait and the sixth contact's daily probe comes due.
+    let mut a = TestNode::new("A");
+    let contacts: Vec<_> = (0..6)
+        .map(|_| (Identity::generate().unwrap().public_key(), a.addr))
+        .collect();
+    a.start(&contacts).await;
+    let _release = pause_outbox_worker(&a).await;
+    a.set_now_today(1_000);
+    a.set_on(true).await;
+    all_take_part(&a);
+    let reply = a.node().check_test_now().await.unwrap();
+    assert_eq!(reply["sent"].as_array().unwrap().len(), MAX_WAITING_PROBES);
+    assert_eq!(reply["later"].as_array().unwrap().len(), 1);
+
+    // After the end of the first window: nothing is used up, shifted or logged as skipped.
+    a.set_now_today(12_700);
+    a.pass().await;
+    let first = {
+        let inner = a.state().check.inner.lock().unwrap();
+        assert_eq!(inner.stored.sent.len(), MAX_WAITING_PROBES);
+        assert!(inner.stored.sent.iter().all(SentRow::is_button));
+        for pair in inner.stored.pairs.values() {
+            assert_eq!((pair.next_seq, pair.prog_mask), (0, 0));
+        }
+        inner.stored.sent[0].message_id
+    };
+
+    // One test ends: the due daily probe gets the place, before the button test that waits.
+    let real_now = crate::outbox::now_ms().unwrap();
+    a.state()
+        .outbox
+        .lock()
+        .unwrap()
+        .cancel_app(&check_channel(), first, real_now)
+        .unwrap();
+    a.pass().await;
+    {
+        let inner = a.state().check.inner.lock().unwrap();
+        assert_eq!(inner.stored.sent.len(), MAX_WAITING_PROBES + 1);
+        let daily = inner.stored.sent.last().unwrap();
+        assert!(!daily.is_button());
+        assert_eq!((daily.seq, daily.result.as_deref()), (0, None));
+        assert_eq!(inner.stored.later_button.len(), 1);
+    }
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn button_test_without_a_way_holds_no_place_and_ends_after_a_day() {
+    let mut a = TestNode::new("A");
+    let far = Identity::generate().unwrap().public_key();
+    let id = far.node_id();
+    a.start_subset(&[(far, a.addr)], &[]).await;
+    a.set_now_today(1_000);
+    a.set_on(true).await;
+    all_take_part(&a);
+    let pressed = a.state().check.now();
+    let reply = a.node().check_test_now().await.unwrap();
+    assert_eq!(reply["later"], json!([id]));
+    assert!(
+        a.state()
+            .outbox
+            .lock()
+            .unwrap()
+            .check_entry_infos()
+            .is_empty()
+    );
+    let test = person_row(&a, id)["test"].clone();
+    assert_eq!(test["stage"], json!("not_sent"), "{test}");
+    assert_eq!(test["started_ms"], json!(pressed), "{test}");
+
+    a.state().check.set_now(pressed + PROBE_TTL_MS);
+    a.pass().await;
+    let test = person_row(&a, id)["test"].clone();
+    assert_eq!(test["stage"], json!("not_arrived"), "{test}");
+    assert_eq!(test["error"], json!("no_route"), "{test}");
+    assert_eq!(test["started_ms"], json!(pressed), "{test}");
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_does_not_call_a_row_lost_that_was_queued_while_it_read() {
+    // `check_status` reads the outbox before the check rows. A row queued in between has no
+    // outbox entry there; it is waiting, not lost.
+    let (mut a, mut b) = pair_nodes().await;
+    a.set_now_today(1_000);
+    b.set_now_today(1_000);
+    form_pair(&a, &b).await;
+    let _release = pause_outbox_worker(&a).await;
+    a.node().check_test_now().await.unwrap();
+    let _pass = a.state().check.pass_lock.lock().await;
+    a.state()
+        .check
+        .inner
+        .lock()
+        .unwrap()
+        .stored
+        .sent
+        .last_mut()
+        .unwrap()
+        .message_id = Uuid::new_v4();
+    assert_eq!(person_row(&a, b.id)["test"]["stage"], json!("not_sent"));
+    drop(_pass);
+    a.stop().await;
+    b.stop().await;
+}
+
+/// Six people take part and the button has filled the five places: one test waits for a place.
+async fn five_places_full(secs: u64) -> (TestNode, Arc<Notify>, u64) {
+    let mut a = TestNode::new("A");
+    let contacts: Vec<_> = (0..6)
+        .map(|_| (Identity::generate().unwrap().public_key(), a.addr))
+        .collect();
+    a.start(&contacts).await;
+    let release = pause_outbox_worker(&a).await;
+    a.set_now_today(secs);
+    a.set_on(true).await;
+    all_take_part(&a);
+    let reply = a.node().check_test_now().await.unwrap();
+    assert_eq!(reply["sent"].as_array().unwrap().len(), MAX_WAITING_PROBES);
+    assert_eq!(reply["later"].as_array().unwrap().len(), 1);
+    let now = a.state().check.now();
+    (a, release, now)
+}
+
+fn held_rows(node: &TestNode) -> Vec<SentRow> {
+    let inner = node.state().check.inner.lock().unwrap();
+    let held = |row: &&SentRow| row.last_error.as_deref() == Some("button_test_waiting");
+    inner.stored.sent.iter().filter(held).cloned().collect()
+}
+
+fn cancel_row(node: &TestNode, id: Uuid) {
+    let real_now = crate::outbox::now_ms().unwrap();
+    let mut outbox = node.state().outbox.lock().unwrap();
+    outbox.cancel_app(&check_channel(), id, real_now).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn windows_held_by_button_tests_are_logged_once_when_the_day_ends() {
+    // The next day, and an app that did not run for two days.
+    for days in [1, 3] {
+        let (mut a, _release, _) = five_places_full(1_000).await;
+        a.set_now_today(12_700);
+        let held_at = a.state().check.now();
+        let day = day_string(held_at, 0);
+        a.pass().await;
+        a.pass().await;
+        assert!(held_rows(&a).is_empty(), "the windows are still due");
+
+        // Shortly after midnight: no window of the new day is due.
+        let later = held_at - 12_700_000 + days * DAY_MS as u64 + 500_000;
+        a.state().check.set_now(later);
+        a.pass().await;
+        a.pass().await;
+        let check = |rows: Vec<SentRow>| {
+            assert_eq!(rows.len(), 6, "one for each person, those in line too");
+            let people: BTreeSet<NodeId> = rows.iter().map(|row| row.peer).collect();
+            assert_eq!(people.len(), 6);
+            for row in &rows {
+                assert_eq!(row.result.as_deref(), Some("skipped"));
+                assert_eq!((row.seq, &row.day, row.is_button()), (0, &day, false));
+                assert_eq!(row.planned, planned_secs(&row.peer, &day, 0));
+                assert!(row.queued_ms <= held_at - 12_700_000 + DAY_MS as u64);
+            }
+        };
+        check(held_rows(&a));
+
+        // The clock is set back to the old day and forward again: not logged twice.
+        a.state().check.set_now(held_at);
+        a.pass().await;
+        a.state().check.set_now(later);
+        a.pass().await;
+        check(held_rows(&a));
+        a.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_freed_place_sends_the_last_held_window_and_logs_the_earlier_one() {
+    let (mut a, _release, _) = five_places_full(1_000).await;
+    for secs in [12_700, 43_300] {
+        a.set_now_today(secs);
+        a.pass().await;
+    }
+    let first = a.state().check.inner.lock().unwrap().stored.sent[0].message_id;
+    cancel_row(&a, first);
+    a.pass().await;
+    let held = held_rows(&a);
+    assert_eq!(held.len(), 1);
+    {
+        let inner = a.state().check.inner.lock().unwrap();
+        let sent = inner.stored.sent.last().unwrap();
+        assert_eq!((sent.peer, sent.seq), (held[0].peer, 1));
+        assert_eq!(sent.planned, planned_secs(&sent.peer, &sent.day, 1));
+        assert_eq!(held[0].planned, planned_secs(&sent.peer, &sent.day, 0));
+    }
+    a.stop().await;
+}
+
+fn finished_row(peer: NodeId, seq: u64, queued_ms: u64) -> SentRow {
+    SentRow {
+        left_ms: Some(queued_ms),
+        over: Some("other".into()),
+        receipt_ms: Some(queued_ms + 5_000),
+        last_error: None,
+        result: Some("delivered".into()),
+        by: (seq >= BUTTON_SEQ_BASE).then(|| "button".into()),
+        ..SentRow::skipped(
+            peer,
+            "23456789".into(),
+            seq,
+            (day_string(queued_ms, 0), 1_000),
+            queued_ms,
+            "",
+        )
+    }
+}
+
+fn got_row(from: NodeId, seq: u64, at_ms: u64) -> GotRow {
+    GotRow {
+        from,
+        from_tester: "23456789".into(),
+        seq,
+        at_ms,
+        day: day_string(at_ms, 0),
+        reported: false,
+    }
+}
+
+#[test]
+fn a_full_store_drops_rows_of_button_tests_first() {
+    let peer: NodeId = "ab".repeat(32).parse().unwrap();
+    let now = 1_800_000_000_000;
+    let mut stored = Stored::fresh(peer);
+    // The daily rows are the oldest; of the button rows, the received one is.
+    for i in 0..MAX_ROWS as u64 - 3 {
+        stored.sent.push(finished_row(peer, i, now + i));
+    }
+    stored.got.push(got_row(peer, 7, now));
+    stored
+        .got
+        .push(got_row(peer, BUTTON_SEQ_BASE, now + 10_000));
+    for i in 0..4 {
+        let row = finished_row(peer, BUTTON_SEQ_BASE + i, now + 20_000 + i);
+        stored.sent.push(row);
+    }
+    let buttons = |stored: &Stored| -> Vec<u64> {
+        let rows = stored.sent.iter().filter(|row| row.is_button());
+        rows.map(|row| row.seq - BUTTON_SEQ_BASE).collect()
+    };
+    stored.prune(now + 30_000);
+    assert_eq!(stored.rows(), MAX_ROWS);
+    assert_eq!(stored.got.len(), 1);
+    assert_eq!(stored.got[0].seq, 7);
+    assert_eq!(buttons(&stored), [2, 3]);
+    // Without any left, the oldest daily row goes.
+    stored.sent.retain(|row| !row.is_button());
+    for i in 0..3 {
+        stored.got.push(got_row(peer, 8 + i, now + 25_000));
+    }
+    stored.prune(now + 30_000);
+    assert_eq!(stored.sent[0].seq, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_report_drops_rows_of_button_tests_first() {
+    use base64::Engine as _;
+    let mut a = TestNode::new("A");
+    a.start(&[]).await;
+    a.set_now_today(1_000);
+    a.set_on(true).await;
+    a.drain_reports().await;
+    let now = a.state().check.now();
+    let peer: NodeId = "ab".repeat(32).parse().unwrap();
+    {
+        let mut inner = a.state().check.inner.lock().unwrap();
+        for i in 0..20 {
+            inner.stored.sent.push(finished_row(peer, i, now + i));
+            inner.stored.got.push(got_row(peer, i, now + i));
+        }
+        for i in 0..400 {
+            let seq = BUTTON_SEQ_BASE + i;
+            inner
+                .stored
+                .sent
+                .push(finished_row(peer, seq, now + 100 + i));
+            inner.stored.got.push(got_row(peer, seq, now + 100 + i));
+        }
+        a.state().check.save_locked(&a.state().identity, &mut inner);
+    }
+    assert_eq!(a.send_now_outcome().await, "made");
+    let next = a.node().check_next_upload().await;
+    let sealed = base64::engine::general_purpose::STANDARD
+        .decode(next["bytes_base64"].as_str().unwrap())
+        .unwrap();
+    let owner = Identity::from_seed(OWNER_SEED).unwrap();
+    let report: Value = serde_json::from_slice(&owner.open_anonymous(&sealed).unwrap()).unwrap();
+    assert_eq!(report["trimmed"], json!(true));
+    for list in ["sent", "got"] {
+        let rows = report[list].as_array().unwrap();
+        let seqs: Vec<u64> = rows
+            .iter()
+            .map(|row| row["seq"].as_u64().unwrap())
+            .collect();
+        assert!((0..20).all(|seq| seqs.contains(&seq)), "{list}: {seqs:?}");
+        // Of the button rows, the newest are left.
+        let buttons: Vec<u64> = seqs
+            .into_iter()
+            .filter(|seq| *seq >= BUTTON_SEQ_BASE)
+            .collect();
+        let newest = BUTTON_SEQ_BASE + 399;
+        assert!(buttons.len() < 400, "{list}");
+        assert!(buttons.contains(&newest), "{list}");
+        assert_eq!(newest - buttons[0] + 1, buttons.len() as u64, "{list}");
+    }
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_probe_place_without_its_row_is_given_back() {
+    let mut a = TestNode::new("A");
+    let key = Identity::generate().unwrap().public_key();
+    let id = key.node_id();
+    a.start(&[(key, a.addr)]).await;
+    let _release = pause_outbox_worker(&a).await;
+    a.set_now_today(1_000);
+    a.set_on(true).await;
+    all_take_part(&a);
+    // As an older version could store it: the place is taken and its row is gone.
+    {
+        let mut inner = a.state().check.inner.lock().unwrap();
+        inner.stored.pairs.get_mut(&id).unwrap().waiting_probe = Some(Uuid::new_v4());
+        a.state().check.save_locked(&a.state().identity, &mut inner);
+    }
+    a.set_now_today(12_700);
+    a.pass().await;
+    {
+        let inner = a.state().check.inner.lock().unwrap();
+        let row = inner.stored.sent.last().unwrap();
+        assert_eq!((row.result.as_deref(), row.seq), (None, 0));
+        let pair = &inner.stored.pairs[&id];
+        assert_eq!(pair.waiting_probe, Some(row.message_id));
+    }
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_shows_the_test_that_waited_at_the_newest_press_until_the_next_one() {
+    for daily in [true, false] {
+        let mut a = TestNode::new("A");
+        let key = Identity::generate().unwrap().public_key();
+        let id = key.node_id();
+        a.start(&[(key, a.addr)]).await;
+        let _release = pause_outbox_worker(&a).await;
+        a.set_now_today(1_000);
+        a.set_on(true).await;
+        all_take_part(&a);
+        if daily {
+            a.set_now_today(12_700);
+            a.pass().await;
+            assert_eq!(person_row(&a, id)["test"], Value::Null, "nothing pressed");
+        } else {
+            a.node().check_test_now().await.unwrap();
+        }
+        let started = a.state().check.now();
+        let row_id = {
+            let inner = a.state().check.inner.lock().unwrap();
+            let row = inner.stored.sent.last().unwrap();
+            assert_eq!(row.is_button(), !daily);
+            row.message_id
+        };
+
+        a.state().check.set_now(started + 60_000);
+        let reply = a.node().check_test_now().await.unwrap();
+        assert_eq!(reply["still_waiting"], json!([id]));
+        let test = person_row(&a, id)["test"].clone();
+        assert_eq!(test["started_ms"], json!(started), "{test}");
+        assert_eq!(test["stage"], json!("not_sent"), "{test}");
+
+        // It ends after the press and stays to be seen.
+        cancel_row(&a, row_id);
+        a.pass().await;
+        let test = person_row(&a, id)["test"].clone();
+        assert_eq!(test["started_ms"], json!(started), "{test}");
+        assert_eq!(test["stage"], json!("not_arrived"), "{test}");
+
+        a.state().check.set_now(started + 120_000);
+        let reply = a.node().check_test_now().await.unwrap();
+        assert_eq!(reply["sent"], json!([id]));
+        let test = person_row(&a, id)["test"].clone();
+        assert_eq!(test["started_ms"], json!(started + 120_000), "{test}");
+        a.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_test_in_line_for_a_place_never_says_that_there_is_no_way() {
+    let (mut a, _release, pressed) = five_places_full(1_000).await;
+    let in_line = *a
+        .state()
+        .check
+        .inner
+        .lock()
+        .unwrap()
+        .stored
+        .later_button
+        .keys()
+        .next()
+        .unwrap();
+    let test = person_row(&a, in_line)["test"].clone();
+    assert_eq!(test["stage"], json!("not_sent"), "{test}");
+    assert_eq!(test["error"], json!("probe_places_full"), "{test}");
+
+    a.state().check.set_now(pressed + PROBE_TTL_MS);
+    a.pass().await;
+    let test = person_row(&a, in_line)["test"].clone();
+    assert_eq!(test["stage"], json!("not_arrived"), "{test}");
+    assert_eq!(test["error"], json!("probe_places_full"), "{test}");
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_button_test_that_cannot_be_queued_saves_nothing() {
+    let mut a = TestNode::new("A");
+    let key = Identity::generate().unwrap().public_key();
+    let id = key.node_id();
+    a.start(&[(key, a.addr)]).await;
+    let _release = pause_outbox_worker(&a).await;
+    a.set_now_today(1_000);
+    a.set_on(true).await;
+    all_take_part(&a);
+    // The outbox takes no more of this channel.
+    while a
+        .state()
+        .check_queue(id, "x".into(), PROBE_TTL_MS)
+        .await
+        .is_ok()
+    {}
+    let reply = a.node().check_test_now().await.unwrap();
+    assert_eq!(reply["later"], json!([id]));
+    a.pass().await;
+    let path = CheckState::path_for(&a.dir.join("control.sock")).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    a.pass().await;
+    // Sealed with a fresh nonce each time, so any save changes the bytes.
+    assert_eq!(before, std::fs::read(&path).unwrap());
     a.stop().await;
 }

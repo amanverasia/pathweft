@@ -338,6 +338,7 @@ struct Counters {
 }
 struct Pending {
     recipient: NodeId,
+    own_text: bool,
     reply: oneshot::Sender<Uuid>,
 }
 // A send can be cancelled at any await point, including during shutdown.
@@ -1991,7 +1992,10 @@ impl State {
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
         Box::pin(async move {
             match parse_network_frame(bytes)? {
-                NetworkFrame::Legacy(packet) => self.received_on(packet, link).await,
+                NetworkFrame::Legacy(packet) => {
+                    let arrival = self.legacy_arrival_over(&packet, link);
+                    self.received_on_over(packet, link, arrival).await
+                }
                 NetworkFrame::Discovery(frame) => {
                     let arrived = link
                         .and_then(LinkContext::discovery_link)
@@ -2547,9 +2551,20 @@ impl State {
     /// lets a direct `Secure` send give its message number back.
     async fn originate_tracked(
         &self,
+        packet: Envelope,
+        deadline: Option<Instant>,
+        written: Option<&AtomicBool>,
+    ) -> Result<bool> {
+        self.originate_tracked_move(packet, deadline, written, false)
+            .await
+    }
+
+    async fn originate_tracked_move(
+        &self,
         mut packet: Envelope,
         deadline: Option<Instant>,
         written: Option<&AtomicBool>,
+        record_out: bool,
     ) -> Result<bool> {
         let action = self
             .router
@@ -2557,10 +2572,21 @@ impl State {
             .unwrap()
             .route(&mut packet, Origin::Local)?;
         if self.discovery_applies(&action, &packet.destination) {
-            self.originate_discovered(&packet, deadline.is_some(), written)
+            self.originate_discovered(&packet, deadline.is_some(), written, record_out)
                 .await?;
             return Ok(true);
         }
+        let note_fixed = || {
+            if record_out {
+                self.view.moved_out(
+                    packet.id,
+                    packet.destination,
+                    outbox::now_ms().unwrap_or(0),
+                    Some(network_view::MoveOver::Fixed),
+                    false,
+                );
+            }
+        };
         match action {
             Action::Forward(hop) => {
                 if self.protected_links {
@@ -2569,19 +2595,23 @@ impl State {
                             .connect_protected_for_send(hop, packet.id, deadline)
                             .await?;
                         mark_written(written);
+                        note_fixed();
                         self.transmit_protected_handle(&packet, hop.via, false, handle)
                             .await?;
                     } else {
                         mark_written(written);
+                        note_fixed();
                         self.transmit(&packet, hop, false).await?;
                     }
                 } else if let Some(deadline) = deadline {
                     let stream = self.connect_for_send(hop.via, packet.id, deadline).await?;
                     mark_written(written);
+                    note_fixed();
                     self.transmit_connected(&packet, hop.via, false, stream)
                         .await?;
                 } else {
                     mark_written(written);
+                    note_fixed();
                     self.transmit(&packet, hop, false).await?;
                 }
                 Ok(false)
@@ -2596,6 +2626,7 @@ impl State {
         packet: &Envelope,
         wait: bool,
         written: Option<&AtomicBool>,
+        record_out: bool,
     ) -> Result<()> {
         let rt = self.discovery.as_ref().context("discovery is disabled")?;
         let destination = packet.destination;
@@ -2608,6 +2639,18 @@ impl State {
                 Opened::Ready(prepared) => {
                     self.refuse_blocked(&packet.destination)?;
                     mark_written(written);
+                    if record_out {
+                        let over = self
+                            .discovery_link_kind(prepared.link)
+                            .map(network_view::MoveOver::from_link_kind);
+                        self.view.moved_out(
+                            packet.id,
+                            packet.destination,
+                            outbox::now_ms().unwrap_or(0),
+                            over,
+                            false,
+                        );
+                    }
                     return self.finish_discovered(packet, prepared).await;
                 }
                 Opened::ConnectFailed if wait => sleep(CONNECT_RETRY_DELAY).await,
@@ -3079,10 +3122,53 @@ impl State {
         Ok(())
     }
 
+    fn discovery_arrival_over(&self, link: Option<LinkId>) -> Option<network_view::MoveOver> {
+        let rt = self.discovery.as_ref()?;
+        let now = rt.now();
+        let engine = rt.engine.lock().unwrap();
+        if let Some(id) = link {
+            return engine
+                .link_kind(id)
+                .map(network_view::MoveOver::from_link_kind);
+        }
+        if self.protected_links {
+            return None;
+        }
+        let mut kinds = engine
+            .bound_links(now)
+            .into_iter()
+            .filter_map(|id| engine.link_kind(id));
+        let first = kinds.next()?;
+        kinds
+            .all(|kind| kind == first)
+            .then_some(network_view::MoveOver::from_link_kind(first))
+    }
+
+    fn legacy_arrival_over(
+        &self,
+        packet: &Envelope,
+        link: Option<&LinkContext>,
+    ) -> Option<network_view::MoveOver> {
+        if let Some(id) = link.and_then(LinkContext::discovery_link) {
+            return self
+                .discovery_link_kind(id)
+                .map(network_view::MoveOver::from_link_kind);
+        }
+        self.router
+            .lock()
+            .unwrap()
+            .next_hop(&packet.source)
+            .is_some()
+            .then_some(network_view::MoveOver::Fixed)
+    }
+
     /// Handle one discovery frame from the network; deliveries go through the normal receive path.
     /// `link` identifies the arrival when the transport can map it to one discovery link.
     async fn discovery_frame(&self, link: Option<LinkId>, frame: Frame) -> Result<()> {
         ensure!(self.discovery.is_some(), "discovery is not enabled");
+        let arrival = matches!(frame, Frame::Hop { .. })
+            .then(|| self.discovery_arrival_over(link))
+            .flatten();
         let summary = self.discover(Input::Frame { link, frame }).await;
         for (source, bytes, hops) in summary.datagrams {
             let allow_open = self.mailbox.is_some()
@@ -3096,7 +3182,7 @@ impl State {
         }
         let mut result = Ok(());
         for envelope in summary.deliver {
-            if let Err(error) = self.received(envelope).await {
+            if let Err(error) = self.received_on_over(envelope, None, arrival).await {
                 result = Err(error);
             }
         }
@@ -3180,24 +3266,42 @@ impl State {
         Ok(mailbox::protocol::Transport::Discovered(circuit))
     }
 
+    #[cfg(test)]
     fn accept_receipt(&self, message_id: Uuid, source: NodeId, receipt_id: Uuid) -> Result<()> {
-        let immediate = {
+        self.accept_receipt_over(message_id, source, receipt_id, None)
+    }
+
+    fn accept_receipt_over(
+        &self,
+        message_id: Uuid,
+        source: NodeId,
+        receipt_id: Uuid,
+        arrival: Option<network_view::MoveOver>,
+    ) -> Result<()> {
+        let (immediate, immediate_class) = {
             let mut pending = self.pending.lock().unwrap();
             if pending
                 .get(&message_id)
                 .is_some_and(|p| p.recipient == source)
             {
-                if let Some(p) = pending.remove(&message_id) {
+                let own_text = pending.remove(&message_id).is_some_and(|p| {
+                    let own = p.own_text;
                     let _ = p.reply.send(receipt_id);
-                }
-                true
+                    own
+                });
+                (true, own_text.then_some(outbox::MoveClass::OwnText))
             } else {
-                false
+                (false, None)
             }
         };
-        let own_text = immediate || {
+        let (own_text, move_class) = if immediate {
+            (true, immediate_class)
+        } else {
             let outbox = self.outbox.lock().unwrap();
-            outbox.is_for_own_text(message_id, source)
+            (
+                outbox.is_for_own_text(message_id, source),
+                outbox.move_class_for_receipt(message_id, source),
+            )
         };
         let durable = if immediate {
             false
@@ -3253,6 +3357,15 @@ impl State {
             self.counters.receipts.fetch_add(1, Ordering::Relaxed);
             if own_text && !internet_origin() {
                 self.view.confirmed(source);
+            }
+            if let Some(class) = move_class {
+                let over = if internet_origin() {
+                    Some(network_view::MoveOver::Internet)
+                } else {
+                    arrival
+                };
+                self.view
+                    .moved_in(message_id, source, over, class == outbox::MoveClass::Check);
             }
             self.emit(
                 "delivery_confirmed",
@@ -3488,11 +3601,22 @@ impl State {
         Ok(())
     }
 
+    #[cfg(test)]
     async fn received(&self, packet: Envelope) -> Result<()> {
         self.received_on(packet, None).await
     }
 
-    async fn received_on(&self, mut packet: Envelope, link: Option<&LinkContext>) -> Result<()> {
+    #[cfg(test)]
+    async fn received_on(&self, packet: Envelope, link: Option<&LinkContext>) -> Result<()> {
+        self.received_on_over(packet, link, None).await
+    }
+
+    async fn received_on_over(
+        &self,
+        mut packet: Envelope,
+        link: Option<&LinkContext>,
+        arrival: Option<network_view::MoveOver>,
+    ) -> Result<()> {
         if packet.destination == self.identity.id() {
             if self.is_scoped_sender(&packet.source) {
                 return self.receive_scoped(&packet, link).await;
@@ -3581,7 +3705,7 @@ impl State {
                     self.accept_hello(key, &packet, None, id, hk_public).await?;
                 }
                 Payload::Secure { .. } => {
-                    self.accept_secure_link(key, &packet, &payload, None, link)
+                    self.accept_secure_link_over(key, &packet, &payload, None, link, arrival)
                         .await?;
                 }
                 Payload::SessionReset {
@@ -3644,8 +3768,15 @@ impl State {
                         }
                         inner @ Payload::Secure { .. } => {
                             original.remaining_hops = packet.remaining_hops;
-                            self.accept_secure_link(key, &original, &inner, Some(packet.id), link)
-                                .await?;
+                            self.accept_secure_link_over(
+                                key,
+                                &original,
+                                &inner,
+                                Some(packet.id),
+                                link,
+                                arrival,
+                            )
+                            .await?;
                         }
                         Payload::SessionReset {
                             failed_ratchet_pub,
@@ -3696,7 +3827,7 @@ impl State {
                         return Ok(());
                     }
                     if self.router.lock().unwrap().confirm_delivery(packet.id) {
-                        self.accept_receipt(message_id, packet.source, packet.id)?;
+                        self.accept_receipt_over(message_id, packet.source, packet.id, arrival)?;
                     } else {
                         self.dropped(&packet, DropReason::Duplicate)?;
                     }
@@ -4637,8 +4768,21 @@ impl State {
         redelivery_id: Option<Uuid>,
         link: Option<&LinkContext>,
     ) -> Result<()> {
+        self.accept_secure_link_over(key, packet, payload, redelivery_id, link, None)
+            .await
+    }
+
+    async fn accept_secure_link_over(
+        &self,
+        key: PublicKey,
+        packet: &Envelope,
+        payload: &Payload,
+        redelivery_id: Option<Uuid>,
+        link: Option<&LinkContext>,
+        arrival: Option<network_view::MoveOver>,
+    ) -> Result<()> {
         let outcome = self
-            .accept_secure_store(key, packet, payload, redelivery_id, link)
+            .accept_secure_store(key, packet, payload, redelivery_id, link, arrival)
             .await?;
         if let SecureOutcome::GroupMessage {
             answer,
@@ -4762,18 +4906,21 @@ impl State {
         payload: &Payload,
         redelivery_id: Option<Uuid>,
         link: Option<&LinkContext>,
+        arrival: Option<network_view::MoveOver>,
     ) -> Result<SecureOutcome> {
-        self.accept_secure_transport(
+        self.accept_secure_transport_over(
             key,
             packet,
             payload,
             redelivery_id,
             Some(packet.remaining_hops == 0),
             link,
+            arrival,
         )
         .await
     }
 
+    #[cfg(test)]
     async fn accept_secure_transport(
         &self,
         key: PublicKey,
@@ -4782,6 +4929,21 @@ impl State {
         redelivery_id: Option<Uuid>,
         endpoint: Option<bool>,
         link: Option<&LinkContext>,
+    ) -> Result<SecureOutcome> {
+        self.accept_secure_transport_over(key, packet, payload, redelivery_id, endpoint, link, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn accept_secure_transport_over(
+        &self,
+        key: PublicKey,
+        packet: &Envelope,
+        payload: &Payload,
+        redelivery_id: Option<Uuid>,
+        endpoint: Option<bool>,
+        link: Option<&LinkContext>,
+        arrival: Option<network_view::MoveOver>,
     ) -> Result<SecureOutcome> {
         let contact = packet.source;
         // No membership read here: over the internet the answer is taken once, under
@@ -4795,7 +4957,7 @@ impl State {
         };
         let (header, ciphertext) = payload.decode_secure()?;
         let step = self
-            .secure_step(
+            .secure_step_over(
                 sessions,
                 key,
                 packet,
@@ -4804,6 +4966,7 @@ impl State {
                 endpoint,
                 link,
                 redelivery_id.is_some(),
+                arrival,
             )
             .await?;
         if let Some(redelivery_id) = redelivery_id {
@@ -5130,6 +5293,7 @@ impl State {
 
     /// The guarded part of a `Secure` receive. Holds the contact's lock; releases it on return, so
     /// the answer and the relay acknowledgement never wait on it.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     async fn secure_step(
         &self,
@@ -5141,6 +5305,25 @@ impl State {
         endpoint: Option<bool>,
         link: Option<&LinkContext>,
         redelivery: bool,
+    ) -> Result<SecureStep> {
+        self.secure_step_over(
+            sessions, key, packet, header, ciphertext, endpoint, link, redelivery, None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn secure_step_over(
+        &self,
+        sessions: &SessionStore,
+        key: PublicKey,
+        packet: &Envelope,
+        header: &Header,
+        ciphertext: &[u8],
+        endpoint: Option<bool>,
+        link: Option<&LinkContext>,
+        redelivery: bool,
+        arrival: Option<network_view::MoveOver>,
     ) -> Result<SecureStep> {
         // 5B (A4): over the internet, a reachable pinned contact with bit 1 counts as direct for
         // membership traffic (batches, summaries and their receipts); copies keep their own gate.
@@ -5509,7 +5692,7 @@ impl State {
                     || receipt_log.load(Ordering::Relaxed)
                     || self.internet_receipt_target(packet.source, message_id)
                 {
-                    self.accept_receipt(message_id, packet.source, packet.id)?;
+                    self.accept_receipt_over(message_id, packet.source, packet.id, arrival)?;
                 }
                 #[cfg(test)]
                 self.crash_at(CrashPoint::AfterReceiptConfirm)?;
@@ -6088,6 +6271,7 @@ impl State {
             self.pending.lock().unwrap().len() < MAX_PENDING,
             "pending-send limit reached"
         );
+        let own_text = matches!(payload, Payload::Text { .. });
         let PreparedText {
             packet,
             started,
@@ -6098,7 +6282,7 @@ impl State {
             .await?;
         let written = AtomicBool::new(false);
         let result = self
-            .send_prepared(to, packet, started, timeout_ms, &written)
+            .send_prepared(to, packet, started, timeout_ms, &written, own_text)
             .await;
         if result.is_err() && !written.load(Ordering::SeqCst) {
             self.rollback_unsent(to, unsent).await;
@@ -6157,6 +6341,7 @@ impl State {
         started: Option<FirstFlight>,
         timeout_ms: u64,
         written: &AtomicBool,
+        own_text: bool,
     ) -> Result<Value> {
         let id = packet.id;
         let (reply, receive) = oneshot::channel();
@@ -6167,6 +6352,7 @@ impl State {
                 id,
                 Pending {
                     recipient: to,
+                    own_text,
                     reply,
                 },
             );
@@ -6179,7 +6365,7 @@ impl State {
         let discovered = AtomicBool::new(false);
         let result = timeout_at(deadline, async {
             let used = self
-                .originate_tracked(packet, Some(deadline), Some(written))
+                .originate_tracked_move(packet, Some(deadline), Some(written), own_text)
                 .await?;
             discovered.store(used, Ordering::Relaxed);
             receive.await.context("delivery confirmation was cancelled")
@@ -8901,7 +9087,15 @@ impl State {
         }
         if matches!(opened, Payload::Secure { .. }) {
             match self
-                .accept_secure_transport(key, &packet, &opened, None, None, None)
+                .accept_secure_transport_over(
+                    key,
+                    &packet,
+                    &opened,
+                    None,
+                    None,
+                    None,
+                    Some(network_view::MoveOver::Mailbox),
+                )
                 .await?
             {
                 // Committed, or already known: release the relay's copy, then answer and send any
@@ -9288,19 +9482,28 @@ impl State {
                     .redelivery_attempt(id, now, Some(Failure::NoRoute))?;
                 return Ok(());
             }
-            let left = match &opened {
+            let (left, move_over, move_at) = match &opened {
                 Opened::Ready(prepared) => {
-                    self.left_on_path(recipient, prepared.link, outbox::now_ms()?)
+                    let at_ms = outbox::now_ms()?;
+                    (
+                        self.left_on_path(recipient, prepared.link, at_ms),
+                        self.discovery_link_kind(prepared.link)
+                            .map(network_view::MoveOver::from_link_kind),
+                        Some(at_ms),
+                    )
                 }
-                _ => None,
+                _ => (None, None, None),
             };
-            if !self
+            let (started, left_move) = self
                 .outbox
                 .lock()
                 .unwrap()
-                .redelivery_attempt_over(id, now, None, left)?
-            {
+                .redelivery_attempt_moving(id, now, None, left)?;
+            if !started {
                 return Ok(());
+            }
+            if let Some(at_ms) = move_at {
+                self.note_left_move(left_move, at_ms, move_over);
             }
             let sent = match opened {
                 Opened::Ready(prepared) => self.finish_discovered(&retry, prepared).await.is_ok(),
@@ -9325,12 +9528,12 @@ impl State {
         };
         // A route set by hand (D-56): only a text of the person gets it, see `Entry::leaves`.
         let left = group.is_none().then(|| outbox::Left::fixed(now));
-        if !self
+        let (started, left_move) = self
             .outbox
             .lock()
             .unwrap()
-            .redelivery_attempt_over(id, now, None, left)?
-        {
+            .redelivery_attempt_moving(id, now, None, left)?;
+        if !started {
             return Ok(());
         }
         let sent = if let Some(group) = group {
@@ -9341,6 +9544,11 @@ impl State {
         if sent.is_err() {
             self.outbox.lock().unwrap().redelivery_failed(id)?;
         } else {
+            self.note_left_move(
+                left_move,
+                outbox::now_ms().unwrap_or(now),
+                Some(network_view::MoveOver::Fixed),
+            );
             if group.is_some() {
                 self.group_network.sent.fetch_add(1, Ordering::Relaxed);
             }
@@ -9377,14 +9585,18 @@ impl State {
                 self.outbox.lock().unwrap().attempt(id, now, None)?;
                 let at_ms = outbox::now_ms()?;
                 let left = self.left_on_path(packet.destination, prepared.link, at_ms);
-                if !self
+                let move_over = self
+                    .discovery_link_kind(prepared.link)
+                    .map(network_view::MoveOver::from_link_kind);
+                let (started, left_move) = self
                     .outbox
                     .lock()
                     .unwrap()
-                    .begin_transmission_over(id, at_ms, left)?
-                {
+                    .begin_transmission_moving(id, at_ms, left)?;
+                if !started {
                     return Ok(());
                 }
+                self.note_left_move(left_move, at_ms, move_over);
                 if self.finish_discovered(packet, prepared).await.is_err() {
                     self.outbox
                         .lock()
@@ -9563,11 +9775,17 @@ impl State {
                 .ok(),
                 Err(_) => None,
             };
-            return self
+            let left_move = self
                 .outbox
                 .lock()
                 .unwrap()
-                .finish_mailbox_attempt(id, result);
+                .finish_mailbox_attempt_moving(id, result)?;
+            self.note_left_move(
+                left_move,
+                outbox::now_ms().unwrap_or(now),
+                Some(network_view::MoveOver::Mailbox),
+            );
+            return Ok(());
         }
         if entry.state == DeliveryState::Unconfirmed {
             if group.is_none() && entry.first_recovery() && self.discovery.is_some() {
@@ -9649,14 +9867,15 @@ impl State {
             // D-56: a text of the person takes the route that was set by hand.
             let at_ms = outbox::now_ms()?;
             let left = Some(outbox::Left::fixed(at_ms));
-            if !self
+            let (started, left_move) = self
                 .outbox
                 .lock()
                 .unwrap()
-                .begin_transmission_over(id, at_ms, left)?
-            {
+                .begin_transmission_moving(id, at_ms, left)?;
+            if !started {
                 return Ok(());
             }
+            self.note_left_move(left_move, at_ms, Some(network_view::MoveOver::Fixed));
             if self
                 .transmit_protected_handle(&entry.packet, hop.via, false, handle)
                 .await
@@ -9694,14 +9913,15 @@ impl State {
         }
         let at_ms = outbox::now_ms()?;
         let left = Some(outbox::Left::fixed(at_ms));
-        if !self
+        let (started, left_move) = self
             .outbox
             .lock()
             .unwrap()
-            .begin_transmission_over(id, at_ms, left)?
-        {
+            .begin_transmission_moving(id, at_ms, left)?;
+        if !started {
             return Ok(());
         }
+        self.note_left_move(left_move, at_ms, Some(network_view::MoveOver::Fixed));
         if self
             .transmit_connected(&entry.packet, hop.via, false, stream)
             .await
@@ -15276,6 +15496,7 @@ mod tests {
             message_id,
             Pending {
                 recipient: c.id(),
+                own_text: false,
                 reply,
             },
         );
@@ -15595,7 +15816,7 @@ mod tests {
             .map_err(|error| error.to_string())?;
         let written = AtomicBool::new(false);
         let result = state
-            .send_prepared(to.id, packet, started, 30_000, &written)
+            .send_prepared(to.id, packet, started, 30_000, &written, true)
             .await;
         if result.is_err() && !written.load(Ordering::SeqCst) {
             state.rollback_unsent(to.id, unsent).await;
@@ -17494,6 +17715,7 @@ mod tests {
     mod group_state;
     mod group_status;
     mod lan_neighbours;
+    mod moves;
     mod network_view;
     mod own_messages;
     mod personal_chat;

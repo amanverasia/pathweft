@@ -233,6 +233,10 @@ impl InternetService {
     pub fn status(&self) -> Snapshot {
         self.snapshot.lock().unwrap().clone()
     }
+    /// delivery check (D-101): update the set of contacts with an active internet binding.
+    pub fn set_internet_bindings(&self, peers: std::collections::BTreeSet<NodeId>) {
+        self.node.set_internet_bindings(peers);
+    }
     /// One automatic internet-setup pass for existing contacts (D-95).
     pub async fn offer_tick(&self, now: u64) -> Result<usize> {
         self.node.internet_offer_tick(now).await

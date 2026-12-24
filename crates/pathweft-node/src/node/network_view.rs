@@ -21,6 +21,10 @@ const LOOK_EARLY_MS: u64 = 120_000;
 const LATELY: usize = 50;
 /// So many people fit one reply of the control socket.
 const PAGE: usize = 100;
+/// So many recent message moves are kept in memory, newest last in the ring.
+const MOVES: usize = 20;
+/// So many recent outgoing or incoming message IDs are remembered to avoid duplicate rows.
+const MOVE_SEEN: usize = 512;
 const VERSION: u8 = 1;
 const MAX_FILE_BYTES: usize = 64 * 1024;
 
@@ -55,6 +59,71 @@ struct Entry {
     transport: Option<AdapterTransport>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum MoveDir {
+    Out,
+    In,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum MoveOver {
+    Bluetooth,
+    Lan,
+    DirectWifi,
+    Internet,
+    Other,
+    Fixed,
+    Mailbox,
+}
+
+impl MoveOver {
+    pub(super) fn from_link_kind(kind: LinkKind) -> Self {
+        match kind {
+            LinkKind::Ble => Self::Bluetooth,
+            LinkKind::Lan => Self::Lan,
+            LinkKind::DirectWifi => Self::DirectWifi,
+            LinkKind::Other => Self::Other,
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct Move {
+    at_ms: u64,
+    contact: NodeId,
+    dir: MoveDir,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    over: Option<MoveOver>,
+    test: bool,
+}
+
+#[derive(Default)]
+struct SeenIds {
+    order: VecDeque<Uuid>,
+    set: HashSet<Uuid>,
+}
+
+impl SeenIds {
+    fn contains(&self, id: &Uuid) -> bool {
+        self.set.contains(id)
+    }
+
+    fn insert(&mut self, id: Uuid) -> bool {
+        if !self.set.insert(id) {
+            return false;
+        }
+        if self.order.len() == MOVE_SEEN
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.set.remove(&oldest);
+        }
+        self.order.push_back(id);
+        true
+    }
+}
+
 #[derive(Default)]
 struct View {
     reached: BTreeMap<NodeId, u64>,
@@ -62,6 +131,9 @@ struct View {
     /// Since when there is a path to each contact who has one.
     found: HashMap<NodeId, u64>,
     lately: VecDeque<Entry>,
+    moves: VecDeque<Move>,
+    moves_out_seen: SeenIds,
+    moves_in_seen: SeenIds,
     watched_until: Option<Instant>,
     /// The people whose chat or page is open, each until the requests for them stop. Only
     /// contacts who are not blocked get here, so it is never longer than the list of contacts.
@@ -87,6 +159,13 @@ impl View {
             self.lately.pop_front();
         }
         self.lately.push_back(entry);
+    }
+
+    fn record_move(&mut self, entry: Move) {
+        if self.moves.len() == MOVES {
+            self.moves.pop_front();
+        }
+        self.moves.push_back(entry);
     }
 
     fn reached(&mut self, contact: NodeId, now: u64) {
@@ -165,6 +244,65 @@ impl NetworkView {
     /// This node passed a packet on for others.
     pub(super) fn passed_on(&self) {
         self.log("passed_on", None, Some(1), None, None);
+    }
+
+    pub(super) fn moved_out(
+        &self,
+        message_id: Uuid,
+        contact: NodeId,
+        at_ms: u64,
+        over: Option<MoveOver>,
+        test: bool,
+    ) {
+        let mut view = self.view.lock().unwrap();
+        if view.moves_in_seen.contains(&message_id) {
+            return;
+        }
+        if view.moves_out_seen.insert(message_id) {
+            view.record_move(Move {
+                at_ms,
+                contact,
+                dir: MoveDir::Out,
+                over,
+                test,
+            });
+        }
+    }
+
+    pub(super) fn moved_in(
+        &self,
+        message_id: Uuid,
+        contact: NodeId,
+        over: Option<MoveOver>,
+        test: bool,
+    ) {
+        self.moved_in_at(
+            message_id,
+            contact,
+            outbox::now_ms().unwrap_or(0),
+            over,
+            test,
+        );
+    }
+
+    pub(super) fn moved_in_at(
+        &self,
+        message_id: Uuid,
+        contact: NodeId,
+        at_ms: u64,
+        over: Option<MoveOver>,
+        test: bool,
+    ) {
+        let mut view = self.view.lock().unwrap();
+        if view.moves_in_seen.insert(message_id) {
+            view.record_move(Move {
+                at_ms,
+                contact,
+                dir: MoveDir::In,
+                over,
+                test,
+            });
+        }
     }
 
     fn log(
@@ -285,6 +423,32 @@ impl NetworkView {
 }
 
 impl State {
+    pub(super) fn discovery_link_kind(&self, link: LinkId) -> Option<LinkKind> {
+        self.discovery
+            .as_ref()?
+            .engine
+            .lock()
+            .unwrap()
+            .link_kind(link)
+    }
+
+    pub(super) fn note_left_move(
+        &self,
+        left: Option<outbox::LeftMove>,
+        at_ms: u64,
+        over: Option<MoveOver>,
+    ) {
+        if let Some(left) = left {
+            self.view.moved_out(
+                left.message_id,
+                left.contact,
+                at_ms,
+                over,
+                left.class == outbox::MoveClass::Check,
+            );
+        }
+    }
+
     /// D-56: how a text leaves on a path that was found: its first link and its length, the
     /// estimate of the Network screen.
     pub(super) fn left_on_path(
@@ -533,13 +697,30 @@ impl State {
         let start = after.map_or(start, |last| people.partition_point(|id| *id <= last));
         let next_start = (people.len() > start.saturating_add(PAGE)).then(|| start + PAGE);
         let waiting = self.outbox.lock().unwrap().waiting_texts(now);
-        let (reached, certain, found, looked_for, lately) = {
+        let allowed: Option<HashSet<NodeId>> =
+            contact.is_none().then(|| people.iter().copied().collect());
+        let (reached, certain, found, looked_for, lately, moves) = {
             let view = self.view.view.lock().unwrap();
             let certain = |id: &&NodeId| view.was_there(id, now, CERTAIN_MS);
             let certain: HashSet<_> = people.iter().filter(certain).copied().collect();
             let lately: Vec<_> = view.lately.iter().rev().cloned().collect();
+            let moves: Option<Vec<Move>> = allowed.as_ref().map(|allowed| {
+                view.moves
+                    .iter()
+                    .rev()
+                    .filter(|m| allowed.contains(&m.contact))
+                    .cloned()
+                    .collect()
+            });
             let (found, looked_for) = (view.found.clone(), view.looked_for.clone());
-            (view.reached.clone(), certain, found, looked_for, lately)
+            (
+                view.reached.clone(),
+                certain,
+                found,
+                looked_for,
+                lately,
+                moves,
+            )
         };
         let rows: Vec<Value> = people
             .iter()
@@ -582,9 +763,11 @@ impl State {
             "relay": self.router.lock().unwrap().relay_enabled(),
             "passed_on": self.counters.forwarded.load(Ordering::Relaxed),
             "people": rows, "lately": lately});
-        if contact.is_none() {
-            let allowed = people.iter().copied().collect();
+        if let Some(allowed) = allowed {
             view["links"] = json!(self.map_links(&allowed));
+            if let Some(moves) = moves {
+                view["moves"] = json!(moves);
+            }
         }
         if let Some(next) = next_start {
             view["next_start"] = json!(next);

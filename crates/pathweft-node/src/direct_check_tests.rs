@@ -3480,25 +3480,28 @@ async fn direct_on_row_survives_check_passes() {
     let (a, b) = pair_nodes().await;
     let fa = FakeRunner::new();
     let fb = FakeRunner::new();
-    paired_direct(&a, &b, &fa, &fb, true, false).await;
-    wait_passing("on queued", &[&a, &b], || {
-        a.direct_sent(b.id, "direct_on") == 1
-    })
-    .await;
-    // Wait until the row is actually delivered (B, direct off, discards it),
-    // so only the keep-list can save it from the check pass forget (M1).
-    wait_for("on delivered", || {
-        a.state()
-            .outbox
-            .lock()
-            .unwrap()
-            .check_entry_infos()
-            .values()
-            .any(|info| info.state == DeliveryState::Delivered)
-    })
-    .await;
-    let pending_ids = a.state().direct.pending_on_ids();
+    paired_direct(&a, &b, &fa, &fb, false, false).await;
+    // Hold the direct pass lock across queueing so no direct pass can resolve the
+    // pending record before its ids are captured (the old precondition raced the
+    // manual/background direct passes and lost at 4 threads).
+    let state = a.state();
+    let _hold = state.direct.pass_lock.lock().await;
+    state.direct_set_inner(true).await.unwrap();
+    let pending_ids = state.direct.pending_on_ids();
     assert!(!pending_ids.is_empty(), "our direct_on is still pending");
+    // `_hold` stays held to the end of the test: no direct pass can clear the
+    // pending record while the check passes below must keep its row (M1).
+    // Wait until those rows are actually delivered (B, direct off, discards them),
+    // so only the keep-list can save them from the check pass forget (M1).
+    wait_for("on delivered", || {
+        let infos = a.state().outbox.lock().unwrap().check_entry_infos();
+        pending_ids.iter().all(|id| {
+            infos
+                .get(id)
+                .is_some_and(|info| info.state == DeliveryState::Delivered)
+        })
+    })
+    .await;
     // Only check passes now (no direct pass to clear the pending record).
     for _ in 0..3 {
         a.state().check_pass().await;
@@ -3510,6 +3513,64 @@ async fn direct_on_row_survives_check_passes() {
             "delivered direct_on row kept by check pass (M1)"
         );
     }
+}
+
+#[tokio::test]
+async fn direct_on_not_blocked_by_waiting_check_rows() {
+    // M3: direct pacing counts only waiting direct rows. Three delivery-check
+    // first notes wait (dead contacts) while the direct_on to the live peer
+    // must still queue at once.
+    let mut a = TestNode::new("a");
+    let mut b = TestNode::new("b");
+    let dead: Vec<(PublicKey, NodeId)> = (0..3)
+        .map(|_| {
+            let identity = Identity::generate().unwrap();
+            (identity.public_key(), identity.id())
+        })
+        .collect();
+    let mut a_contacts: Vec<(PublicKey, std::net::SocketAddr)> =
+        dead.iter().map(|(key, _)| (*key, b.addr)).collect();
+    a_contacts.push((b.key, b.addr));
+    a.start(&a_contacts).await;
+    b.start(&[(a.key, a.addr)]).await;
+    a.set_on(true).await;
+    b.set_on(true).await;
+    wait_passing("delivery pairing", &[&a, &b], || {
+        a.check_taking(b.id)
+            && b.check_taking(a.id)
+            && dead
+                .iter()
+                .filter(|(_, id)| {
+                    a.node().check_status()["people"]
+                        .as_array()
+                        .is_some_and(|rows| {
+                            rows.iter().any(|row| {
+                                row["id"] == json!(id) && row["state"] == "waiting_delivery"
+                            })
+                        })
+                })
+                .count()
+                == 3
+    })
+    .await;
+    let fa = FakeRunner::new();
+    let fb = FakeRunner::new();
+    a.set_runner(fa);
+    b.set_runner(fb);
+    a.set_facts(wifi_facts());
+    b.set_facts(wifi_facts());
+    let night = a.clock_base(10_800);
+    a.set_clocks(night, 0);
+    b.set_clocks(night, 0);
+    a.node().direct_set(true).await.unwrap();
+    wait_passing(
+        "direct_on queued past waiting check rows",
+        &[&a, &b],
+        || a.direct_sent(b.id, "direct_on") == 1,
+    )
+    .await;
+    a.stop().await;
+    b.stop().await;
 }
 
 #[tokio::test]

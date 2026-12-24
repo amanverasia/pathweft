@@ -812,6 +812,13 @@ impl Bridge {
                     host.runtime.block_on(host.node.check_send_now()),
                 ))
             }
+            "check_test_now" => {
+                let host = self.host.as_ref().context("node is stopped")?;
+                self.check_record_internet_now(host);
+                Ok(Response::success(
+                    host.runtime.block_on(host.node.check_test_now())?,
+                ))
+            }
             "check_uploaded" => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]

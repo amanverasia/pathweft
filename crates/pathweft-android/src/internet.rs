@@ -89,6 +89,7 @@ impl NetworkFacts {
 #[derive(Default)]
 struct Summary {
     needed: std::collections::BTreeSet<String>,
+    active_bindings: std::collections::BTreeSet<pathweft_core::NodeId>,
     contacts: Vec<Value>,
     invites: Vec<Value>,
     requests: usize,
@@ -121,6 +122,9 @@ async fn summary(store: &TransportStore, at: u64) -> anyhow::Result<Summary> {
     for b in &snap.bindings {
         out.needed.extend(b.remote.relays.iter().cloned());
         let pin = b.remote.identity;
+        if !snap.stopped.contains(&pin) && !snap.confirming.contains(&pin) {
+            out.active_bindings.insert(pin.node_id());
+        }
         states.entry(pin).or_insert((
             if snap.confirming.contains(&pin) {
                 "setting_up"
@@ -691,17 +695,24 @@ async fn run(
                 refreshed = Some((revision, at));
             }
         }
-        let (valid, urls) = {
+        let (valid, urls, bindings) = {
             let mut cache = shared.cache.lock().unwrap();
-            if let Some(result) = update {
+            let updated_bindings = if let Some(result) = update {
                 cache.invalid = result.is_err();
                 cache.summary = result.unwrap_or_default();
-            }
+                Some(cache.summary.active_bindings.clone())
+            } else {
+                None
+            };
             (
                 p.enrolled && !cache.invalid,
                 p.active(&cache.summary.needed, at),
+                updated_bindings,
             )
         };
+        if let Some(bindings) = bindings {
+            service.set_internet_bindings(bindings);
+        }
         let online = p.enabled && valid && facts.reason(p.mobile_data) == "ok";
         let key = (p.revision, facts.handle.clone());
         let installation = (key.clone(), urls.clone());

@@ -1040,6 +1040,19 @@ impl DirectState {
             .collect()
     }
 
+    /// Waiting direct rows of our own (`direct_on`s still pending): the send pacing
+    /// below counts only these, never delivery-check rows of any kind, so waiting
+    /// check notes/probes cannot block direct sends (and vice versa).
+    fn direct_waiting_count(&self) -> usize {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .stored
+            .pairs
+            .values()
+            .filter(|pair| pair.pending_on.is_some())
+            .count()
+    }
+
     pub(crate) fn has_unreported(&self) -> bool {
         let inner = self.inner.lock().unwrap();
         !inner.damaged && inner.stored.rows.iter().any(|row| !row.reported)
@@ -2488,8 +2501,7 @@ impl State {
             }
             list
         };
-        let now = self.direct_wall_ms();
-        let mut waiting = self.outbox.lock().unwrap().check_rows_waiting(now);
+        let mut waiting = self.direct.direct_waiting_count();
         let mut sent = 0usize;
         for (to, answer) in sending {
             if sent >= MAX_SENDS_PER_PASS || waiting >= MAX_WAITING_ON_OFF {
@@ -2804,8 +2816,7 @@ impl State {
         if pending.is_empty() {
             return;
         }
-        let now = self.direct_wall_ms();
-        let mut waiting = self.outbox.lock().unwrap().check_rows_waiting(now);
+        let mut waiting = self.direct.direct_waiting_count();
         let mut sent: Vec<NodeId> = Vec::new();
         for entry in pending {
             if sent.len() >= MAX_SENDS_PER_PASS || waiting >= MAX_WAITING_ON_OFF {

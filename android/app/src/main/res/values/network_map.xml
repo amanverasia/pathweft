@@ -1,31 +1,62 @@
 <resources>
     <string name="network_map_title">Map</string>
     <string name="network_map_phone">This phone</string>
-    <string name="network_map_nearby">Nearby device</string>
     <string name="network_map_connecting">Connecting…</string>
-    <string name="network_map_looking">Looking for Pathweft devices nearby</string>
     <string name="network_map_estimated">Direct (estimated)</string>
     <string name="network_map_tray">Not in reach now · %1$d</string>
     <string name="network_map_write">Write</string>
     <string name="network_map_page">Open page</string>
     <string name="network_map_since">Path found %1$s</string>
-    <string name="network_map_explain">A Pathweft device nearby over %1$s. Pathweft does not show who it is. It may also be a contact reached another way.</string>
     <string name="network_map_range">%1$d–%2$d hops</string>
     <string name="network_map_far">4+ hops</string>
     <string name="network_map_relay_on">Relay on</string>
     <string name="network_map_relay_off">Relay off</string>
     <string name="network_map_close">Close</string>
     <string name="network_map_summary">%1$s · %2$s</string>
-    <string name="network_map_via">Via %1$s</string>
-    <string name="network_map_via_estimated">Via %1$s (estimated)</string>
     <string name="network_map_estimated_caption">%1$s (est.)</string>
     <string name="network_map_recenter">Center map</string>
-    <string name="network_map_multiple">×%1$d</string>
     <string name="network_map_cluster">+%1$d</string>
-    <plurals name="network_map_through">
-        <item quantity="one">1 contact reached through this device</item>
-        <item quantity="other">%1$d contacts reached through this device</item>
-    </plurals>
+    <string name="network_map_internet">Internet relay</string>
+    <string name="network_map_subtitle">Near you %1$d · Internet %2$d</string>
+    <string name="network_map_half_near">Near you</string>
+    <string name="network_map_half_internet">Through the internet</string>
+    <string name="network_map_caption_internet">by internet</string>
+    <string name="network_map_list_internet">By internet</string>
+    <string name="network_map_wifi_no_router">Wi-Fi, no router</string>
+    <string name="network_map_wifi_without_router">Wi-Fi without a router</string>
+    <string name="network_map_nobody_near_title">Nobody nearby right now</string>
+    <string name="network_map_nobody_near_body">Your phone keeps looking over %1$s.</string>
+    <string name="network_map_nobody_near_body_both">Your phone keeps looking over %1$s and %2$s.</string>
+    <string name="network_map_nobody_near_body_nothing">Your phone is not looking nearby right now.</string>
+    <string name="network_map_nobody_added_title">Nobody added yet</string>
+    <string name="network_map_nobody_added_body">Meet in person and scan each other’s card, or send an internet invite.</string>
+    <string name="network_map_relay_sentence">Relays do not tell who is online. Messages wait there until the other phone looks.</string>
+    <string name="network_map_cloud_title">Internet relays</string>
+    <string name="network_map_cloud_off">Internet chat is off</string>
+    <string name="network_map_card_hops">%1$d hops, through %2$s’s phone.</string>
+    <string name="network_map_card_hops_estimated">%1$d hops, probably through %2$s’s phone.</string>
+    <string name="network_map_card_range">%1$d–%2$d hops, through %3$s’s phone.</string>
+    <string name="network_map_card_range_estimated">%1$d–%2$d hops, probably through %3$s’s phone.</string>
+    <string name="network_map_card_far">4+ hops, through %1$s’s phone.</string>
+    <string name="network_map_card_far_estimated">4+ hops, probably through %1$s’s phone.</string>
+    <string name="network_map_first_step">The first step is %1$s. Your phone does not know how %2$s’s phone reaches %3$s.</string>
+    <string name="network_map_first_step_the">The first step is the %1$s. Your phone does not know how %2$s’s phone reaches %3$s.</string>
+    <string name="network_map_also_way">also %1$s</string>
+    <string name="network_map_first_step_list">First step: %1$s</string>
+    <string name="network_map_hops_via">%1$d hops, via %2$s</string>
+    <string name="network_map_hops_via_estimated">%1$d hops, probably via %2$s</string>
+    <string name="network_map_range_via">%1$d–%2$d hops, via %3$s</string>
+    <string name="network_map_range_via_estimated">%1$d–%2$d hops, probably via %3$s</string>
+    <string name="network_map_far_via">4+ hops, via %1$s</string>
+    <string name="network_map_far_via_estimated">4+ hops, probably via %1$s</string>
+    <string name="network_map_list">List</string>
+    <string name="network_map_picture">Picture</string>
+    <string name="network_map_not_in_reach">Not in reach now</string>
+    <string name="network_map_internet_heading">Through the internet · %1$s</string>
+    <string name="network_map_not_known_online">Not known if online</string>
+    <string name="network_map_also_internet">also by internet</string>
+    <string name="network_map_internet_card">By internet. Messages wait at a relay until %1$s’s phone looks. Relays do not tell who is online.</string>
+    <string name="network_map_also_internet_card">Also by internet. Messages wait at a relay until %1$s’s phone looks. Relays do not tell who is online.</string>
     <plurals name="network_map_hops">
         <item quantity="one">1 hop</item>
         <item quantity="other">%1$d hops</item>
@@ -38,9 +69,16 @@
         <item quantity="one">1 packet passed on</item>
         <item quantity="other">%1$d packets passed on</item>
     </plurals>
-    <string name="network_map_internet">Internet relay</string>
-    <plurals name="network_map_internet_description">
-        <item quantity="one">Internet relay, best effort. %1$d contact can be reached through it. It does not show who is online.</item>
-        <item quantity="other">Internet relay, best effort. %1$d contacts can be reached through it. It does not show who is online.</item>
+    <plurals name="network_map_cloud_in_use">
+        <item quantity="one">%1$d in use</item>
+        <item quantity="other">%1$d in use</item>
+    </plurals>
+    <plurals name="network_map_relays_in_use">
+        <item quantity="one">%1$d relay in use</item>
+        <item quantity="other">%1$d relays in use</item>
+    </plurals>
+    <plurals name="network_map_unknown_devices">
+        <item quantity="one">%1$d other Pathweft device nearby</item>
+        <item quantity="other">%1$d other Pathweft devices nearby</item>
     </plurals>
 </resources>

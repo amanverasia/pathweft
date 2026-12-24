@@ -4,12 +4,21 @@ package org.estudely.pathweft
 
 import android.app.Activity
 import android.app.Dialog
+import android.content.Context
 import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.content.res.Resources
+import android.graphics.Canvas
+import android.graphics.DashPathEffect
+import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -18,8 +27,10 @@ import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.Window
 import android.view.WindowManager
 import android.widget.CheckBox
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
@@ -74,7 +85,12 @@ internal data class DeliveryCheckStatus(
     val lastUploadMs: Long? = null,
     val lastReport: JSONObject? = null,
     val deletePending: Boolean = false,
+    val hasPeople: Boolean = false,
+    val people: List<TestNowPerson> = emptyList(),
 ) {
+    /** Everybody this status names. */
+    fun contactIds(): Set<String> = (takingPart + notTakingPart + people.map { it.id }).toSet()
+
     companion object {
         val UNAVAILABLE = DeliveryCheckStatus()
 
@@ -109,6 +125,7 @@ internal data class DeliveryCheckStatus(
             val lastReport = if (result.has("last_report") && !result.isNull("last_report")) {
                 result.optJSONObject("last_report")
             } else null
+            val peopleStatus = if (damaged) DeliveryCheckPeopleStatus.ABSENT else DeliveryCheckPeopleStatus.parse(result)
             return DeliveryCheckStatus(
                 available = available,
                 on = on,
@@ -120,6 +137,8 @@ internal data class DeliveryCheckStatus(
                 lastUploadMs = lastUpload,
                 lastReport = lastReport,
                 deletePending = keyOk && !damaged && result.optBoolean("delete_pending", false),
+                hasPeople = peopleStatus.hasPeople,
+                people = peopleStatus.people,
             )
         }
 
@@ -527,7 +546,7 @@ internal object DeliveryCheckFormat {
         }
     }
 
-    private fun failureText(code: String, texts: DeliveryCheckTexts): String = when (code) {
+    internal fun failureText(code: String, texts: DeliveryCheckTexts): String = when (code) {
         "no_route" -> texts.text(DeliveryCheckMsg.REASON_NO_ROUTE)
         "no_relay", "mailbox_unavailable", "mailbox_full" -> texts.text(DeliveryCheckMsg.REASON_NO_RELAY)
         "connect_failed", "write_failed" -> texts.text(DeliveryCheckMsg.REASON_CONNECT_FAILED)
@@ -559,23 +578,23 @@ internal object DeliveryCheckFormat {
         }
     }
 
+    internal fun displayName(id: String, contactNamesById: Map<String, String>): String =
+        contactNamesById[id]?.takeIf { it.isNotBlank() } ?: if (id.length > 12) "${id.take(12)}…" else id
+
     private fun formatParticipants(
         takingPart: List<String>,
         notTakingPart: List<String>,
         contactNamesById: Map<String, String>,
         texts: DeliveryCheckTexts,
     ): String {
-        fun displayName(id: String): String =
-            contactNamesById[id]?.takeIf { it.isNotBlank() } ?: if (id.length > 12) "${id.take(12)}…" else id
-
         val parts = mutableListOf<String>()
         parts += if (takingPart.isEmpty()) {
             texts.text(DeliveryCheckMsg.TAKING_PART_NONE)
         } else {
-            texts.text(DeliveryCheckMsg.TAKING_PART, takingPart.joinToString(", ", transform = ::displayName))
+            texts.text(DeliveryCheckMsg.TAKING_PART, takingPart.joinToString(", ") { displayName(it, contactNamesById) })
         }
         if (notTakingPart.isNotEmpty()) {
-            parts += texts.text(DeliveryCheckMsg.NOT_TAKING_PART, notTakingPart.joinToString(", ", transform = ::displayName))
+            parts += texts.text(DeliveryCheckMsg.NOT_TAKING_PART, notTakingPart.joinToString(", ") { displayName(it, contactNamesById) })
         }
         return parts.joinToString(" ")
     }
@@ -587,7 +606,7 @@ internal object DeliveryCheckFormat {
         }
     }
 
-    private fun sameDay(a: Calendar, b: Calendar): Boolean =
+    internal fun sameDay(a: Calendar, b: Calendar): Boolean =
         a.get(Calendar.ERA) == b.get(Calendar.ERA) &&
             a.get(Calendar.YEAR) == b.get(Calendar.YEAR) &&
             a.get(Calendar.DAY_OF_YEAR) == b.get(Calendar.DAY_OF_YEAR)
@@ -766,6 +785,9 @@ internal interface DeliveryCheckBridge {
 
     /** "Send now" (D-94): the native reply carries only an outcome. Default: not available. */
     fun checkSendNow(): JSONObject = JSONObject().put("ok", false).put("error", "unknown native operation")
+
+    /** "Send a test message now" (D-101): queues a probe to participating people. Default: not available. */
+    fun checkTestNow(): JSONObject = JSONObject().put("ok", false).put("error", "unknown native operation")
 }
 
 /**
@@ -804,6 +826,8 @@ private object NodeDeliveryCheckBridge : DeliveryCheckBridge {
     override fun checkNextUpload(): JSONObject = askSync("check_next_upload")
 
     override fun checkSendNow(): JSONObject = askSync("check_send_now")
+
+    override fun checkTestNow(): JSONObject = askSync("check_test_now")
 
     override fun checkUploaded(id: String?, deletion: Boolean, ok: Boolean): JSONObject {
         val payload = JSONObject().put("deletion", deletion).put("ok", ok)
@@ -1180,12 +1204,78 @@ internal object DeliveryCheck {
     @Volatile var contactNamesForTest: Map<String, String>? = null
 
     private val worker = DeliveryCheckWorker(bridgeProvider = { activeBridge() })
+    private val ioExecutor = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "pathweft-delivery-check-io").apply { isDaemon = true }
+    }
+    private val testNowInFlight = AtomicBoolean(false)
+    private val testNowListenersLock = Any()
+    private val testNowListeners = mutableListOf<(DeliveryCheckTestNowReply) -> Unit>()
 
     fun activeBridge(): DeliveryCheckBridge = bridgeForTest ?: NodeDeliveryCheckBridge
 
     fun serviceStarted() = worker.serviceStarted()
 
     fun serviceStopped() = worker.serviceStopped()
+
+    fun runOnIo(task: () -> Unit) {
+        try {
+            ioExecutor.execute(task)
+        } catch (_: Throwable) {
+            // Never throw if shutting down.
+        }
+    }
+
+    /** Whether a "Send a test message now" press is running across activity recreation. */
+    fun isTestNowInFlight(): Boolean = testNowInFlight.get()
+
+    /** Attach to the running test-now press and receive its reply; false when none runs. */
+    fun addTestNowListener(onDone: (DeliveryCheckTestNowReply) -> Unit): Boolean =
+        synchronized(testNowListenersLock) {
+            if (!testNowInFlight.get()) {
+                false
+            } else {
+                testNowListeners.add(onDone)
+                true
+            }
+        }
+
+    /**
+     * Calls `check_test_now` on [ioExecutor] (separate from report upload worker so uploads never
+     * block a test press). Returns false when a press is already in flight.
+     */
+    fun testNow(onDone: (DeliveryCheckTestNowReply) -> Unit): Boolean {
+        if (!testNowInFlight.compareAndSet(false, true)) return false
+        synchronized(testNowListenersLock) { testNowListeners.add(onDone) }
+        try {
+            ioExecutor.execute {
+                val replyJson = try {
+                    val bridge = activeBridge()
+                    if (!bridge.isRunning()) {
+                        JSONObject().put("ok", false).put("error", "node is stopped")
+                    } else {
+                        bridge.checkTestNow()
+                    }
+                } catch (_: Throwable) {
+                    JSONObject().put("ok", false).put("error", "test_now_failed")
+                }
+                val parsed = DeliveryCheckTestNowReply.parse(replyJson)
+                val listeners = synchronized(testNowListenersLock) {
+                    testNowInFlight.set(false)
+                    val taken = testNowListeners.toList()
+                    testNowListeners.clear()
+                    taken
+                }
+                listeners.forEach { listener -> runCatching { listener(parsed) } }
+            }
+        } catch (_: Throwable) {
+            synchronized(testNowListenersLock) {
+                testNowInFlight.set(false)
+                testNowListeners.clear()
+            }
+            runCatching { onDone(DeliveryCheckTestNowReply(ok = false, errorKind = TestNowErrorKind.UNKNOWN)) }
+        }
+        return true
+    }
 
     fun readStatus(onDone: (DeliveryCheckStatus) -> Unit) {
         val appKey = DeliveryCheckKey.current()
@@ -1467,176 +1557,1172 @@ internal object DeliveryCheckDialogs {
     }
 }
 
+/** Crisp 18 dp Canvas-drawn status badge for non-participating / taking-part state rows. */
+private class TestNowStatusIcon(context: Context, private val look: Look) : View(context) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val checkPath = Path()
+    private var state: TestNowPersonState = TestNowPersonState.UNKNOWN
+
+    init {
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
+
+    fun show(next: TestNowPersonState) {
+        state = next
+        invalidate()
+    }
+
+    override fun onMeasure(widthSpec: Int, heightSpec: Int) {
+        val size = look.px(18f)
+        setMeasuredDimension(size, size)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val cx = width / 2f
+        val cy = height / 2f
+        val stroke = look.dp(1.6f)
+        val r = (minOf(width, height) / 2f) - stroke
+        paint.strokeCap = Paint.Cap.ROUND
+        paint.strokeJoin = Paint.Join.ROUND
+        when (state) {
+            TestNowPersonState.TAKING_PART -> {
+                paint.style = Paint.Style.FILL
+                paint.color = look.live
+                canvas.drawCircle(cx, cy, minOf(width, height) / 2f, paint)
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = look.dp(2f)
+                paint.color = look.onLive
+                checkPath.reset()
+                checkPath.moveTo(cx - r * 0.48f, cy + r * 0.04f)
+                checkPath.lineTo(cx - r * 0.14f, cy + r * 0.38f)
+                checkPath.lineTo(cx + r * 0.50f, cy - r * 0.32f)
+                canvas.drawPath(checkPath, paint)
+            }
+            TestNowPersonState.WAITING_ANSWER -> {
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = stroke
+                paint.color = look.soft
+                canvas.drawCircle(cx, cy, r, paint)
+                paint.style = Paint.Style.FILL
+                paint.textAlign = Paint.Align.CENTER
+                paint.typeface = look.bold
+                paint.textSize = r * 1.45f
+                val textY = cy - (paint.descent() + paint.ascent()) / 2f
+                canvas.drawText("?", cx, textY, paint)
+            }
+            TestNowPersonState.WAITING_DELIVERY, TestNowPersonState.WAITING_RETRY -> {
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = stroke
+                paint.color = look.soft
+                canvas.drawCircle(cx, cy, r, paint)
+                canvas.drawLine(cx, cy, cx, cy - r * 0.55f, paint)
+                canvas.drawLine(cx, cy, cx + r * 0.42f, cy + r * 0.25f, paint)
+            }
+            TestNowPersonState.NO_WAY -> {
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = stroke
+                paint.color = look.wait
+                canvas.drawCircle(cx, cy, r, paint)
+                val d = r * 0.68f
+                canvas.drawLine(cx - d, cy - d, cx + d, cy + d, paint)
+            }
+            TestNowPersonState.OFF -> {
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = stroke
+                paint.color = look.soft
+                canvas.drawCircle(cx, cy, r, paint)
+                canvas.drawLine(cx - r * 0.48f, cy, cx + r * 0.48f, cy, paint)
+            }
+            TestNowPersonState.UNKNOWN -> {
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = stroke
+                paint.color = look.soft
+                canvas.drawCircle(cx, cy, r, paint)
+                paint.style = Paint.Style.FILL
+                canvas.drawCircle(cx, cy, look.dp(1.8f), paint)
+            }
+        }
+    }
+}
+
+/** Draws a single stepper node circle (done tick, internet tick, failed cross, or pending ring). */
+private fun drawStepperNode(
+    canvas: Canvas,
+    cx: Float,
+    cy: Float,
+    radius: Float,
+    step: TestNowStepUi,
+    look: Look,
+    paint: Paint,
+    path: Path,
+) {
+    paint.strokeCap = Paint.Cap.ROUND
+    paint.strokeJoin = Paint.Join.ROUND
+    when (step.state) {
+        TestNowStepState.DONE -> {
+            val fill = if (step.isInternet) look.sky else look.live
+            val tick = if (step.isInternet) look.ground else look.onLive
+            paint.style = Paint.Style.FILL
+            paint.color = fill
+            canvas.drawCircle(cx, cy, radius, paint)
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = look.dp(1.9f)
+            paint.color = tick
+            path.reset()
+            path.moveTo(cx - radius * 0.44f, cy + radius * 0.04f)
+            path.lineTo(cx - radius * 0.12f, cy + radius * 0.35f)
+            path.lineTo(cx + radius * 0.46f, cy - radius * 0.30f)
+            canvas.drawPath(path, paint)
+        }
+        TestNowStepState.FAILED -> {
+            paint.style = Paint.Style.FILL
+            paint.color = look.wait
+            canvas.drawCircle(cx, cy, radius, paint)
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = look.dp(1.9f)
+            paint.color = look.onWait
+            val d = radius * 0.36f
+            canvas.drawLine(cx - d, cy - d, cx + d, cy + d, paint)
+            canvas.drawLine(cx - d, cy + d, cx + d, cy - d, paint)
+        }
+        TestNowStepState.PENDING -> {
+            val stroke = look.dp(1.6f)
+            paint.style = Paint.Style.FILL
+            paint.color = look.ground
+            canvas.drawCircle(cx, cy, radius - stroke / 2f, paint)
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = stroke
+            paint.color = look.none
+            canvas.drawCircle(cx, cy, radius - stroke / 2f, paint)
+        }
+    }
+}
+
+private fun stepLabelColor(index: Int, step: TestNowStepUi, look: Look): Int = when {
+    step.state == TestNowStepState.FAILED -> look.wait
+    step.state == TestNowStepState.DONE && step.isInternet -> look.sky
+    step.state == TestNowStepState.DONE -> look.ink
+    index == 0 -> look.ink
+    else -> look.soft
+}
+
+/** 3-circle horizontal track with solid/dotted connecting lines for standard screens. */
+private class TestNowHorizontalTrack(context: Context, private val look: Look) : View(context) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val path = Path()
+    private val dashEffect = DashPathEffect(floatArrayOf(look.dp(2f), look.dp(4f)), 0f)
+    private var steps: List<TestNowStepUi> = emptyList()
+
+    init {
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
+
+    fun show(next: List<TestNowStepUi>) {
+        steps = next
+        invalidate()
+    }
+
+    override fun onMeasure(widthSpec: Int, heightSpec: Int) {
+        val w = MeasureSpec.getSize(widthSpec)
+        setMeasuredDimension(w, look.px(20f))
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        if (steps.size < 3) return
+        val radius = look.dp(9f)
+        val cy = height / 2f
+        val rtl = layoutDirection == View.LAYOUT_DIRECTION_RTL
+        val x0 = if (rtl) width - radius else radius
+        val x1 = width / 2f
+        val x2 = if (rtl) radius else width - radius
+
+        val seg0Start = minOf(x0, x1) + radius
+        val seg0End = maxOf(x0, x1) - radius
+        val seg1Start = minOf(x1, x2) + radius
+        val seg1End = maxOf(x1, x2) - radius
+        drawSegment(canvas, seg0Start, seg0End, cy, steps[0], steps[1], isSecond = false)
+        drawSegment(canvas, seg1Start, seg1End, cy, steps[1], steps[2], isSecond = true)
+
+        drawStepperNode(canvas, x0, cy, radius, steps[0], look, paint, path)
+        drawStepperNode(canvas, x1, cy, radius, steps[1], look, paint, path)
+        drawStepperNode(canvas, x2, cy, radius, steps[2], look, paint, path)
+    }
+
+    private fun drawSegment(
+        canvas: Canvas,
+        startX: Float,
+        endX: Float,
+        cy: Float,
+        from: TestNowStepUi,
+        to: TestNowStepUi,
+        isSecond: Boolean,
+    ) {
+        if (endX <= startX) return
+        val solid: Boolean
+        val color: Int
+        when {
+            to.state == TestNowStepState.DONE -> {
+                solid = true
+                color = if (!isSecond && to.isInternet) look.sky else look.live
+            }
+            to.state == TestNowStepState.FAILED -> {
+                solid = false
+                color = look.wait
+            }
+            isSecond && from.state == TestNowStepState.DONE && from.isInternet -> {
+                solid = false
+                color = look.sky
+            }
+            else -> {
+                solid = false
+                color = look.none
+            }
+        }
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = look.dp(2f)
+        paint.strokeCap = Paint.Cap.ROUND
+        paint.color = color
+        paint.pathEffect = if (solid) null else dashEffect
+        path.reset()
+        path.moveTo(startX, cy)
+        path.lineTo(endX, cy)
+        canvas.drawPath(path, paint)
+        paint.pathEffect = null
+    }
+}
+
+/** Single 20 dp node view for the vertical 3-step layout (font >= 1.5x or width < 340 dp). */
+private class TestNowStepNodeView(context: Context, private val look: Look) : View(context) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val path = Path()
+    private var step: TestNowStepUi = TestNowStepUi("", TestNowStepState.PENDING)
+
+    init {
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
+
+    fun show(next: TestNowStepUi) {
+        step = next
+        invalidate()
+    }
+
+    override fun onMeasure(widthSpec: Int, heightSpec: Int) {
+        val size = look.px(20f)
+        setMeasuredDimension(size, size)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        drawStepperNode(canvas, width / 2f, height / 2f, look.dp(9f), step, look, paint, path)
+    }
+}
+
 /**
- * delivery check (D-94): "What is sent" page showing the last report in plain words,
- * with contact names resolved locally on this phone only.
+ * delivery check (D-94 / D-101): the page "Help test delivery" with Test messages and Results. It asks
+ * for the state every second while a test runs, and changes only the views whose content changed, so
+ * scroll position and TalkBack focus stay.
  */
 internal class DeliveryCheckSentActivity : InternetPage() {
     private val texts by lazy { ResourceDeliveryCheckTexts(resources) }
+    private val testNowTexts by lazy { ResourceTestNowTexts(resources) }
+    private val handler = Handler(Looper.getMainLooper())
+    private val pollRunnable = Runnable { if (active) load() }
+    private val cooldownRunnable = Runnable {
+        if (!active || isFinishing || isDestroyed) return@Runnable
+        lastStatus?.let { renderStatus(it) }
+    }
+
+    private class PersonRowHolder(
+        var row: DeliveryCheckRowUi,
+        val root: View,
+        val badgeView: TextView?,
+    )
+
+    private var active = false
+    private var loading = false
+    private var reloadAfterLoad = false
+    private var pollingStoppedForNotOn = false
+    private var lastLoadShouldStopPolling = false
+    private var names = TestNowNames()
+    private var firstLoadFailed = false
     private var generation = 0
-    private var lastRendered: DeliveryCheckReportView? = null
+
+    private var lastStatus: DeliveryCheckStatus? = null
+    private var lastReportView: DeliveryCheckReportView? = null
+    private val rowHolders = LinkedHashMap<String, PersonRowHolder>()
+    private var lastStepperHorizontal: Boolean? = null
+    private var lastSummaryText: String? = null
+    private var lastFeedbackText: String? = null
+    private var lastPollIntervalMs = DeliveryCheckTestNowModel.SLOW_POLL_MS
+
+    private var activeRunStartedMs: Long? = null
+    private var nextPressMs: Long? = null
+    private var testFeedback: String? = null
+    private var testingRequest = false
+    private var testNowToken = 0
+
     private var sending = false
     private var sendToken = 0
     private var sendStatusText: String? = null
 
+    private lateinit var unavailableView: TextView
+    private lateinit var contentContainer: LinearLayout
+    private lateinit var testSection: LinearLayout
+    private lateinit var testNowButton: TextView
+    private lateinit var testNowEnabledBg: android.graphics.drawable.Drawable
+    private lateinit var testNowDisabledBg: android.graphics.drawable.Drawable
+    private lateinit var testFeedbackView: TextView
+    private lateinit var testSummaryView: TextView
+    private lateinit var testEmptyView: TextView
+    private lateinit var peopleList: LinearLayout
+    private lateinit var resultsDivider: View
+    private lateinit var resultsHeading: TextView
+    private lateinit var reportHeaderView: TextView
+    private lateinit var lastSentView: TextView
+    private lateinit var reportBodyView: TextView
+    private lateinit var legacyParticipantsDivider: View
+    private lateinit var participantsView: TextView
+    private lateinit var sendButton: TextView
+    private lateinit var sendStatusView: TextView
+
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        setHeadTitle(R.string.delivery_check_what_is_sent)
+        setHeadTitle(R.string.delivery_check_title)
+        buildViews()
+        restoreState(state)
     }
 
-    override fun onResume() {
-        super.onResume()
-        generation++
-        // A recreated page (rotation, dark mode, font size) rejoins a press still running:
-        // it shows Sending… and gets that press's result, without starting a second send.
-        if (DeliveryCheck.isSendNowInFlight()) {
-            sending = true
-            // Raise the token only when registration succeeded: if it failed (the press just
-            // finished), a result already posted for the old token must not be dropped, and
-            // lastRendered is cleared so load() redraws the (enabled) button.
-            val candidate = sendToken + 1
-            if (registerSendNowListener(candidate)) {
-                sendToken = candidate
-            } else {
-                sending = false
-                lastRendered = null
-            }
-        }
-        load()
-    }
-
-    override fun onPause() {
-        generation++
-        super.onPause()
-    }
-
-    private fun load() {
-        val seq = generation
-        DeliveryCheck.readStatus { status ->
-            if (!status.available || !status.on) {
-                runOnUiThread {
-                    if (seq != generation || isFinishing || isDestroyed) return@runOnUiThread
-                    renderUnavailable()
-                }
-                return@readStatus
-            }
-            resolveLocalContactNames { namesById ->
-                val view = DeliveryCheckFormat.formatReport(
-                    status = status,
-                    contactNamesById = namesById,
-                    fallbackApp = BuildConfig.VERSION_NAME,
-                    fallbackPhone = DeliveryCheck.devicePhoneModel(),
-                    fallbackAndroid = Build.VERSION.RELEASE.orEmpty(),
-                    nowMs = System.currentTimeMillis(),
-                    timeZone = TimeZone.getDefault(),
-                    texts = texts,
-                )
-                runOnUiThread {
-                    if (seq != generation || isFinishing || isDestroyed) return@runOnUiThread
-                    render(view)
-                }
-            }
-        }
-    }
-
-    private fun resolveLocalContactNames(done: (Map<String, String>) -> Unit) {
-        DeliveryCheck.contactNamesForTest?.let { done(it); return }
-        val namesByKey = runCatching { ContactNames.read(this) }.getOrDefault(emptyMap())
-        val keys = runCatching {
-            JSONObject(NodeController.contactSettings()).optJSONArray("contacts")
-        }.getOrNull() ?: JSONArray()
-        if (keys.length() == 0) {
-            done(emptyMap())
-            return
-        }
-        try {
-            NodeController.submit("contact_ids", JSONObject().put("keys", keys)) { reply ->
-                val result = HashMap<String, String>()
-                if (reply.optBoolean("ok")) {
-                    val contacts = reply.optJSONObject("result")?.optJSONArray("contacts") ?: JSONArray()
-                    for (i in 0 until contacts.length()) {
-                        val entry = contacts.optJSONObject(i) ?: continue
-                        val key = entry.optString("key", "")
-                        val id = entry.optString("id", "")
-                        val name = namesByKey[key]
-                        if (id.isNotEmpty() && !name.isNullOrBlank()) {
-                            result[id] = name
-                        }
-                    }
-                }
-                done(result)
-            }
-        } catch (_: Exception) {
-            done(emptyMap())
-        }
-    }
-
-    private fun renderUnavailable() {
-        lastRendered = null
-        sending = false
-        sendStatusText = null
-        column.removeAllViews()
-        column.addView(look.internetRunning(look.soft).apply {
-            id = R.id.delivery_check_sent_body
-            setText(R.string.delivery_check_sent_unavailable)
-            setPadding(look.px(20f), look.px(16f), look.px(20f), look.px(16f))
-        })
-    }
-
-    private fun render(view: DeliveryCheckReportView) {
-        if (view == lastRendered) return
-        lastRendered = view
-        column.removeAllViews()
+    private fun buildViews() {
         val hPad = look.px(20f)
-        if (view.header.isNotEmpty()) {
-            column.addView(look.internetRunning(look.soft, size = 14.5f, font = look.medium).apply {
-                id = R.id.delivery_check_sent_header
-                text = view.header
-                setPadding(hPad, look.px(12f), hPad, look.px(10f))
-            })
+        val ruleHeight = 1.coerceAtLeast(look.px(1f))
+
+        unavailableView = look.internetRunning(look.soft).apply {
+            setText(R.string.delivery_check_sent_unavailable)
+            setPadding(hPad, look.px(16f), hPad, look.px(16f))
+            visibility = View.GONE
         }
-        view.lastSentLine?.let { line ->
-            column.addView(look.internetRunning(look.soft, size = 14.5f).apply {
-                text = line
-                setPadding(hPad, 0, hPad, look.px(12f))
-            })
+        column.addView(unavailableView, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+        contentContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
         }
-        column.addView(look.internetRule(this), LinearLayout.LayoutParams(MATCH_PARENT, 1.coerceAtLeast(look.px(1f))))
-        val bodyParagraphs = mutableListOf(view.sentParagraph)
-        view.receivedParagraph?.let { bodyParagraphs += it }
-        bodyParagraphs += view.notes
-        column.addView(look.internetRunning(look.ink).apply {
+        column.addView(contentContainer, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+        // --- Test messages section (visible when core returns `people`) ---
+        testSection = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        testSection.addView(
+            look.label(20f, look.ink, look.bold).apply {
+                id = R.id.delivery_check_test_heading
+                letterSpacing = -0.018f
+                setText(R.string.delivery_check_test_heading)
+                look.heading(this)
+                setPadding(hPad, look.px(12f), hPad, look.px(6f))
+            },
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT),
+        )
+        testSection.addView(
+            look.internetRunning(look.soft, size = 15f).apply {
+                id = R.id.delivery_check_test_intro
+                setText(R.string.delivery_check_test_intro)
+                setPadding(hPad, 0, hPad, look.px(14f))
+            },
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT),
+        )
+        testNowEnabledBg = look.internetPressed(look.internetRounded(look.live))
+        testNowDisabledBg = look.internetRounded(look.bar)
+        testNowButton = look.internetFilledButton(this, getString(R.string.delivery_check_test_now)) {
+            onTestNowClicked()
+        }.apply {
+            id = R.id.delivery_check_test_now
+            maxLines = Int.MAX_VALUE
+            ellipsize = null
+            accessibilityDelegate = object : View.AccessibilityDelegate() {
+                override fun onInitializeAccessibilityNodeInfo(
+                    host: View,
+                    info: android.view.accessibility.AccessibilityNodeInfo,
+                ) {
+                    super.onInitializeAccessibilityNodeInfo(host, info)
+                    info.className = "android.widget.Button"
+                }
+            }
+        }
+        setTestNowButtonEnabled(true)
+        testSection.addView(
+            testNowButton,
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                setMargins(hPad, 0, hPad, 0)
+            },
+        )
+        testFeedbackView = look.internetRunning(look.soft, size = 14.5f).apply {
+            id = R.id.delivery_check_test_feedback
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            setPadding(hPad, look.px(10f), hPad, 0)
+            visibility = View.GONE
+        }
+        testSection.addView(testFeedbackView, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        testSummaryView = look.label(14.5f, look.ink, look.semibold).apply {
+            id = R.id.delivery_check_test_summary
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            setPadding(hPad, look.px(12f), hPad, look.px(10f))
+            visibility = View.GONE
+        }
+        testSection.addView(testSummaryView, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        testEmptyView = look.internetRunning(look.soft, size = 15f).apply {
+            id = R.id.delivery_check_test_empty
+            setPadding(hPad, look.px(12f), hPad, look.px(8f))
+            visibility = View.GONE
+        }
+        testSection.addView(testEmptyView, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        peopleList = LinearLayout(this).apply {
+            id = R.id.delivery_check_people_list
+            orientation = LinearLayout.VERTICAL
+        }
+        testSection.addView(
+            peopleList,
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                topMargin = look.px(10f)
+            },
+        )
+        contentContainer.addView(testSection, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+        // --- Results section ---
+        resultsDivider = look.internetRule(this).apply { visibility = View.GONE }
+        contentContainer.addView(resultsDivider, LinearLayout.LayoutParams(MATCH_PARENT, ruleHeight))
+        resultsHeading = look.label(20f, look.ink, look.bold).apply {
+            id = R.id.delivery_check_results_heading
+            letterSpacing = -0.018f
+            setText(R.string.delivery_check_results_heading)
+            look.heading(this)
+            setPadding(hPad, look.px(18f), hPad, look.px(6f))
+            visibility = View.GONE
+        }
+        contentContainer.addView(resultsHeading, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+        reportHeaderView = look.internetRunning(look.soft, size = 14.5f, font = look.medium).apply {
+            id = R.id.delivery_check_sent_header
+            setPadding(hPad, look.px(12f), hPad, look.px(10f))
+            visibility = View.GONE
+        }
+        contentContainer.addView(reportHeaderView, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        lastSentView = look.internetRunning(look.soft, size = 14.5f).apply {
+            setPadding(hPad, 0, hPad, look.px(12f))
+            visibility = View.GONE
+        }
+        contentContainer.addView(lastSentView, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        contentContainer.addView(look.internetRule(this), LinearLayout.LayoutParams(MATCH_PARENT, ruleHeight))
+        reportBodyView = look.internetRunning(look.ink).apply {
             id = R.id.delivery_check_sent_body
-            text = bodyParagraphs.joinToString("\n\n")
             setPadding(hPad, look.px(16f), hPad, look.px(16f))
-        })
-        column.addView(look.internetRule(this), LinearLayout.LayoutParams(MATCH_PARENT, 1.coerceAtLeast(look.px(1f))))
-        column.addView(look.internetRunning(look.soft).apply {
+        }
+        contentContainer.addView(reportBodyView, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+        legacyParticipantsDivider = look.internetRule(this)
+        contentContainer.addView(legacyParticipantsDivider, LinearLayout.LayoutParams(MATCH_PARENT, ruleHeight))
+        participantsView = look.internetRunning(look.soft).apply {
             id = R.id.delivery_check_sent_participants
-            text = view.participantsParagraph
             setPadding(hPad, look.px(16f), hPad, look.px(16f))
-        })
-        // "Send now" (D-94): only on this page, which loads only while the switch is on.
-        val sendButton = look.internetFilledButton(this, getString(if (sending) R.string.delivery_check_sending else R.string.delivery_check_send_now)) {
+        }
+        contentContainer.addView(participantsView, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+        sendButton = look.internetFilledButton(this, getString(R.string.delivery_check_send_now)) {
             onSendNowClicked()
         }.apply {
             id = R.id.delivery_check_send_now
-            isEnabled = !sending
         }
-        column.addView(
+        contentContainer.addView(
             sendButton,
             LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
                 setMargins(hPad, look.px(4f), hPad, 0)
             },
         )
-        column.addView(look.internetRunning(look.ink).apply {
+        sendStatusView = look.internetRunning(look.ink).apply {
             id = R.id.delivery_check_send_status
-            accessibilityLiveRegion = android.view.View.ACCESSIBILITY_LIVE_REGION_POLITE
-            sendStatusText?.let { line ->
-                text = line
-                setPadding(hPad, look.px(12f), hPad, look.px(16f))
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        contentContainer.addView(sendStatusView, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+    }
+
+    private fun setTestNowButtonEnabled(enabled: Boolean) {
+        testNowButton.isEnabled = enabled
+        testNowButton.isClickable = enabled
+        testNowButton.alpha = 1f
+        testNowButton.setTextColor(if (enabled) look.onLive else look.soft)
+        testNowButton.background = if (enabled) testNowEnabledBg else testNowDisabledBg
+    }
+
+    override fun onSaveInstanceState(out: Bundle) {
+        super.onSaveInstanceState(out)
+        activeRunStartedMs?.let { out.putLong(STATE_ACTIVE_RUN_MS, it) }
+        nextPressMs?.let { out.putLong(STATE_NEXT_PRESS_MS, it) }
+    }
+
+    private fun restoreState(state: Bundle?) {
+        if (state == null) return
+        if (state.containsKey(STATE_ACTIVE_RUN_MS)) activeRunStartedMs = state.getLong(STATE_ACTIVE_RUN_MS)
+        if (state.containsKey(STATE_NEXT_PRESS_MS)) nextPressMs = state.getLong(STATE_NEXT_PRESS_MS)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        lastStatus?.let { renderStatus(it) }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        active = true
+        pollingStoppedForNotOn = false
+        lastLoadShouldStopPolling = false
+        // The old names stay on the page until the new lookup succeeds.
+        names = names.forNewVisit()
+        firstLoadFailed = false
+        generation++
+        if (DeliveryCheck.isSendNowInFlight()) {
+            sending = true
+            val candidate = sendToken + 1
+            if (registerSendNowListener(candidate)) {
+                sendToken = candidate
+            } else {
+                sending = false
+                lastReportView = null
             }
-        })
+        }
+        if (DeliveryCheck.isTestNowInFlight()) {
+            testingRequest = true
+            val candidate = testNowToken + 1
+            if (registerTestNowListener(candidate)) {
+                testNowToken = candidate
+            } else {
+                testingRequest = false
+            }
+        }
+        handler.removeCallbacks(pollRunnable)
+        load()
+    }
+
+    override fun onPause() {
+        active = false
+        loading = false
+        reloadAfterLoad = false
+        generation++
+        handler.removeCallbacks(pollRunnable)
+        handler.removeCallbacks(cooldownRunnable)
+        super.onPause()
+    }
+
+    private fun currentNowMs(): Long =
+        (if (BuildConfig.DEBUG) debugNowMs else null) ?: System.currentTimeMillis()
+
+    private fun requestReload() {
+        if (!active || pollingStoppedForNotOn) return
+        if (loading) {
+            reloadAfterLoad = true
+            return
+        }
+        handler.removeCallbacks(pollRunnable)
+        load()
+    }
+
+    private fun finishLoad(seq: Int) {
+        if (seq != generation) return
+        loading = false
+        if (!active || isFinishing || isDestroyed) return
+        handler.removeCallbacks(pollRunnable)
+        if (reloadAfterLoad) {
+            reloadAfterLoad = false
+            if (!pollingStoppedForNotOn) handler.post(pollRunnable)
+        } else if (!pollingStoppedForNotOn && !lastLoadShouldStopPolling) {
+            handler.postDelayed(pollRunnable, lastPollIntervalMs)
+        }
+    }
+
+    private fun load() {
+        if (!active || loading || pollingStoppedForNotOn) return
+        loading = true
+        val seq = generation
+        val debugNow = if (BuildConfig.DEBUG) debugNowMs else null
+        val appContext = applicationContext
+        val knownNames = names
+
+        DeliveryCheck.runOnIo {
+            val appKey = DeliveryCheckKey.current()
+            val bridge = DeliveryCheck.activeBridge()
+            val running = try {
+                bridge.isRunning()
+            } catch (_: Throwable) {
+                false
+            }
+            if (seq != generation) return@runOnIo
+            if (!running) {
+                deliverMissed(seq, TestNowPoll.NODE_STOPPED)
+                return@runOnIo
+            }
+
+            val reply = try {
+                bridge.checkStatus()
+            } catch (_: Throwable) {
+                null
+            }
+            if (seq != generation) return@runOnIo
+            if (reply == null || !reply.optBoolean("ok", false)) {
+                deliverMissed(seq, TestNowPoll.NO_ANSWER)
+                return@runOnIo
+            }
+
+            val status = DeliveryCheckStatus.parse(reply, appKey)
+            if (!status.available || !status.on) {
+                deliverMissed(seq, TestNowPoll.CHECK_OFF)
+                return@runOnIo
+            }
+
+            val stopPolling = !status.hasPeople
+            val neededIds = status.contactIds()
+            val overrideNames = DeliveryCheck.contactNamesForTest
+            if (overrideNames != null) {
+                deliverLoaded(seq, status, knownNames.after(overrideNames, neededIds), debugNow, stopPolling)
+                return@runOnIo
+            }
+            if (!knownNames.needsLookup(neededIds)) {
+                deliverLoaded(seq, status, knownNames, debugNow, stopPolling)
+                return@runOnIo
+            }
+            // One lookup in a poll at most; a failed one is made again at the next poll.
+            fun deliver(found: Map<String, String>?) =
+                deliverLoaded(seq, status, knownNames.after(found, neededIds), debugNow, stopPolling)
+            try {
+                val namesByKey = ContactNames.read(appContext)
+                val keys = JSONObject(NodeController.contactSettings()).optJSONArray("contacts") ?: JSONArray()
+                if (keys.length() == 0) {
+                    deliver(if (neededIds.isEmpty()) emptyMap() else null)
+                    return@runOnIo
+                }
+                NodeController.submit("contact_ids", JSONObject().put("keys", keys)) { nameReply ->
+                    val contacts = nameReply.takeIf { it.optBoolean("ok") }?.optJSONObject("result")?.optJSONArray("contacts")
+                    deliver(
+                        contacts?.let {
+                            val result = HashMap<String, String>()
+                            for (i in 0 until it.length()) {
+                                val entry = it.optJSONObject(i) ?: continue
+                                val id = entry.optString("id", "")
+                                val name = namesByKey[entry.optString("key", "")]
+                                if (id.isNotEmpty() && !name.isNullOrBlank()) result[id] = name
+                            }
+                            result
+                        },
+                    )
+                }
+            } catch (_: Exception) {
+                deliver(null)
+            }
+        }
+    }
+
+    /** A poll without a status: what stays on the page and whether it goes on is decided in [TestNowPoll]. */
+    private fun deliverMissed(seq: Int, poll: TestNowPoll) {
+        runOnUiThread {
+            if (seq != generation || isFinishing || isDestroyed) return@runOnUiThread
+            lastLoadShouldStopPolling = !poll.keepsPolling
+            val hasPage = lastStatus != null
+            if (poll.showsUnavailable(hasPage, firstLoadFailed)) {
+                renderUnavailable(poll.keepsRun)
+            } else if (!hasPage) {
+                lastPollIntervalMs = DeliveryCheckTestNowModel.FAST_POLL_MS
+            }
+            firstLoadFailed = true
+            finishLoad(seq)
+        }
+    }
+
+    private fun deliverLoaded(
+        seq: Int,
+        status: DeliveryCheckStatus,
+        newNames: TestNowNames,
+        debugNowOverride: Long?,
+        stopPolling: Boolean,
+    ) {
+        if (seq != generation) return
+        val nowMs = debugNowOverride ?: System.currentTimeMillis()
+        runOnUiThread {
+            if (seq != generation || isFinishing || isDestroyed) return@runOnUiThread
+            lastStatus = status
+            names = newNames
+            lastLoadShouldStopPolling = stopPolling
+            // "Still on its way" goes when nothing waits any more.
+            if (testFeedback == testNowTexts.text(TestNowMsg.TEST_STILL_WAITING) &&
+                status.people.none { it.test?.stage?.isInProgress == true }
+            ) {
+                testFeedback = null
+            }
+            renderStatus(status, nowMs = nowMs)
+            finishLoad(seq)
+        }
+    }
+
+    private fun renderUnavailable(keepRun: Boolean) {
+        lastStatus = null
+        lastReportView = null
+        rowHolders.clear()
+        lastSummaryText = null
+        lastFeedbackText = null
+        lastPollIntervalMs = DeliveryCheckTestNowModel.SLOW_POLL_MS
+        if (!keepRun) {
+            activeRunStartedMs = null
+            testingRequest = false
+            sending = false
+        }
+        testFeedback = null
+        sendStatusText = null
+        peopleList.removeAllViews()
+        testSummaryView.text = ""
+        testSummaryView.visibility = View.GONE
+        testFeedbackView.text = ""
+        testFeedbackView.visibility = View.GONE
+        contentContainer.visibility = View.GONE
+        unavailableView.visibility = View.VISIBLE
+    }
+
+    private fun renderStatus(
+        status: DeliveryCheckStatus,
+        nowMs: Long = currentNowMs(),
+    ) {
+        val namesById = names.shown(status.contactIds(), getString(R.string.network_internet_contact))
+        unavailableView.visibility = View.GONE
+        contentContainer.visibility = View.VISIBLE
+
+        if (status.hasPeople) {
+            val screen = DeliveryCheckTestNowModel.build(
+                peopleStatus = DeliveryCheckPeopleStatus(hasPeople = true, people = status.people),
+                contactNamesById = namesById,
+                nowMs = nowMs,
+                timeZone = TimeZone.getDefault(),
+                texts = testNowTexts,
+                testNowInFlight = testingRequest,
+                activeRunStartedMs = activeRunStartedMs,
+                nextPressMs = nextPressMs,
+            )
+            // Clear activeRunStartedMs once the model says the run is over (all arrived or 60s elapsed).
+            if (!screen.isTesting && activeRunStartedMs != null) {
+                activeRunStartedMs = null
+            }
+            lastPollIntervalMs = screen.pollIntervalMs
+            handler.removeCallbacks(cooldownRunnable)
+            val cooldownEnd = nextPressMs
+            if (cooldownEnd != null) {
+                val remaining = cooldownEnd - nowMs
+                if (remaining in 1L..DeliveryCheckTestNowModel.COOLDOWN_MAX_MS) {
+                    if (active) handler.postDelayed(cooldownRunnable, remaining)
+                } else {
+                    nextPressMs = null
+                }
+            }
+            testSection.visibility = View.VISIBLE
+            resultsDivider.visibility = View.VISIBLE
+            resultsHeading.visibility = View.VISIBLE
+            legacyParticipantsDivider.visibility = View.GONE
+            participantsView.visibility = View.GONE
+
+            if (testNowButton.text.toString() != screen.buttonText) {
+                testNowButton.text = screen.buttonText
+            }
+            if (testNowButton.isEnabled != screen.buttonEnabled) {
+                setTestNowButtonEnabled(screen.buttonEnabled)
+            }
+            val feedback = testFeedback?.takeIf { it.isNotEmpty() }
+            if (feedback != lastFeedbackText) {
+                lastFeedbackText = feedback
+                if (feedback == null) {
+                    testFeedbackView.text = ""
+                    testFeedbackView.visibility = View.GONE
+                } else {
+                    // Make visible before setting text so TalkBack announces the first change.
+                    testFeedbackView.visibility = View.VISIBLE
+                    testFeedbackView.text = feedback
+                }
+            }
+            if (screen.summary != lastSummaryText) {
+                lastSummaryText = screen.summary
+                if (screen.summary == null) {
+                    testSummaryView.text = ""
+                    testSummaryView.visibility = View.GONE
+                } else {
+                    testSummaryView.visibility = View.VISIBLE
+                    testSummaryView.text = screen.summary
+                }
+            }
+            if (screen.emptyNotice == null) {
+                testEmptyView.visibility = View.GONE
+            } else {
+                if (testEmptyView.text.toString() != screen.emptyNotice) {
+                    testEmptyView.text = screen.emptyNotice
+                }
+                testEmptyView.visibility = View.VISIBLE
+            }
+            val topMargin = if (screen.summary == null && screen.emptyNotice == null) look.px(14f) else 0
+            (peopleList.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                if (lp.topMargin != topMargin) {
+                    lp.topMargin = topMargin
+                    peopleList.layoutParams = lp
+                }
+            }
+            val horizontal = isHorizontalStepper()
+            updatePeopleRows(screen.rows, horizontal)
+            lastStepperHorizontal = horizontal
+        } else {
+            lastPollIntervalMs = DeliveryCheckTestNowModel.SLOW_POLL_MS
+            testSection.visibility = View.GONE
+            resultsDivider.visibility = View.GONE
+            resultsHeading.visibility = View.GONE
+            legacyParticipantsDivider.visibility = View.VISIBLE
+            participantsView.visibility = View.VISIBLE
+        }
+
+        val reportView = DeliveryCheckFormat.formatReport(
+            status = status,
+            contactNamesById = namesById,
+            fallbackApp = BuildConfig.VERSION_NAME,
+            fallbackPhone = DeliveryCheck.devicePhoneModel(),
+            fallbackAndroid = Build.VERSION.RELEASE.orEmpty(),
+            nowMs = nowMs,
+            timeZone = TimeZone.getDefault(),
+            texts = texts,
+        )
+        renderReport(reportView)
+    }
+
+    private fun renderReport(view: DeliveryCheckReportView) {
+        if (view != lastReportView) {
+            lastReportView = view
+            if (view.header.isEmpty()) {
+                reportHeaderView.visibility = View.GONE
+            } else {
+                reportHeaderView.text = view.header
+                reportHeaderView.visibility = View.VISIBLE
+            }
+            if (view.lastSentLine.isNullOrEmpty()) {
+                lastSentView.visibility = View.GONE
+            } else {
+                lastSentView.text = view.lastSentLine
+                lastSentView.visibility = View.VISIBLE
+            }
+            val bodyParagraphs = mutableListOf(view.sentParagraph)
+            view.receivedParagraph?.let { bodyParagraphs += it }
+            bodyParagraphs += view.notes
+            reportBodyView.text = bodyParagraphs.joinToString("\n\n")
+            participantsView.text = view.participantsParagraph
+        }
+        val desiredSendLabel = getString(if (sending) R.string.delivery_check_sending else R.string.delivery_check_send_now)
+        if (sendButton.text.toString() != desiredSendLabel) sendButton.text = desiredSendLabel
+        if (sendButton.isEnabled != !sending) sendButton.isEnabled = !sending
+        val line = sendStatusText
+        if (line.isNullOrEmpty()) {
+            if (sendStatusView.text.isNotEmpty()) sendStatusView.text = ""
+            sendStatusView.setPadding(0, 0, 0, 0)
+        } else {
+            if (sendStatusView.text.toString() != line) sendStatusView.text = line
+            sendStatusView.setPadding(look.px(20f), look.px(12f), look.px(20f), look.px(16f))
+        }
+    }
+
+    private fun isHorizontalStepper(): Boolean {
+        val cfg = resources.configuration
+        return cfg.fontScale < 1.5f && cfg.screenWidthDp >= 340
+    }
+
+    private fun updatePeopleRows(rows: List<DeliveryCheckRowUi>, horizontal: Boolean) {
+        val idsChanged = rowHolders.size != rows.size || rowHolders.keys.zip(rows).any { (id, row) -> id != row.id }
+        if (idsChanged || horizontal != lastStepperHorizontal) {
+            peopleList.removeAllViews()
+            rowHolders.clear()
+            if (rows.isEmpty()) return
+            val ruleHeight = 1.coerceAtLeast(look.px(1f))
+            for (row in rows) {
+                peopleList.addView(
+                    look.internetRule(this).apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO },
+                    LinearLayout.LayoutParams(MATCH_PARENT, ruleHeight),
+                )
+                val holder = buildPersonRow(row, horizontal)
+                rowHolders[row.id] = holder
+                peopleList.addView(holder.root, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            }
+            return
+        }
+        for (row in rows) {
+            val holder = rowHolders.getValue(row.id)
+            if (holder.row == row) continue
+            if (holder.badgeView != null && holder.row.differsOnlyInBadge(row)) {
+                // Only the ticking elapsed badge changed: update it in place so focus stays put.
+                holder.badgeView.text = (row as DeliveryCheckRowUi.Progress).badge
+                holder.row = row
+                continue
+            }
+            val index = peopleList.indexOfChild(holder.root)
+            if (index >= 0) {
+                val replacement = buildPersonRow(row, horizontal)
+                peopleList.removeViewAt(index)
+                peopleList.addView(replacement.root, index, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+                rowHolders[row.id] = replacement
+            }
+        }
+    }
+
+    private fun buildPersonRow(row: DeliveryCheckRowUi, horizontal: Boolean): PersonRowHolder {
+        val hPad = look.px(20f)
+        val vPad = look.px(14f)
+        val isActive = row is DeliveryCheckRowUi.Progress ||
+            (row is DeliveryCheckRowUi.State && row.state == TestNowPersonState.TAKING_PART)
+        val initial = row.name.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "?"
+        val avatarScale = resources.configuration.fontScale.coerceIn(1f, 1.2f)
+        val avatarSize = look.px(40f * avatarScale)
+        val avatar = TextView(this).apply {
+            text = initial
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            typeface = look.bold
+            includeFontPadding = false
+            gravity = Gravity.CENTER
+            setTextColor(if (isActive) look.onLive else look.ink)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(if (isActive) look.live else look.line)
+            }
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+
+        val right = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        }
+        val topLine = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val nameView = look.label(16.5f, look.ink, look.semibold).apply {
+            text = row.name
+            letterSpacing = -0.014f
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        topLine.addView(nameView, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        var badgeView: TextView? = null
+
+        when (row) {
+            is DeliveryCheckRowUi.Progress -> {
+                if (row.badge != null) {
+                    val badgeColor = when (row.stage) {
+                        TestNowStage.ARRIVED -> look.live
+                        TestNowStage.AT_RELAY -> look.sky
+                        TestNowStage.LEFT -> if (row.isInternet) look.sky else look.ink
+                        TestNowStage.NOT_ARRIVED -> look.wait
+                        else -> look.soft
+                    }
+                    badgeView = look.label(
+                        size = if (row.stage == TestNowStage.NOT_SENT) 14.5f else 15f,
+                        color = badgeColor,
+                        font = if (row.stage == TestNowStage.NOT_SENT) look.medium else look.semibold,
+                    ).apply {
+                        text = row.badge
+                        maxLines = 1
+                    }
+                    topLine.addView(
+                        badgeView,
+                        LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = look.px(8f) },
+                    )
+                }
+                right.addView(topLine, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+                right.addView(
+                    if (horizontal) buildHorizontalStepper(row.steps) else buildVerticalStepper(row.steps),
+                    LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = look.px(10f) },
+                )
+                row.note?.let { note ->
+                    right.addView(
+                        look.internetRunning(look.soft, size = 14f).apply { text = note },
+                        LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = look.px(8f) },
+                    )
+                }
+            }
+            is DeliveryCheckRowUi.State -> {
+                if (row.badge != null) {
+                    topLine.addView(
+                        look.label(13.5f, look.soft, look.medium).apply {
+                            text = row.badge
+                            maxLines = 1
+                        },
+                        LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = look.px(8f) },
+                    )
+                }
+                right.addView(topLine, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+                val titleColor = when (row.state) {
+                    TestNowPersonState.TAKING_PART -> look.live
+                    TestNowPersonState.NO_WAY -> look.wait
+                    else -> look.ink
+                }
+                val titleRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(
+                        TestNowStatusIcon(this@DeliveryCheckSentActivity, look).apply { show(row.state) },
+                        LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = look.px(8f) },
+                    )
+                    addView(
+                        look.label(15f, titleColor, look.semibold).apply {
+                            text = row.title
+                            letterSpacing = -0.01f
+                        },
+                        LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f),
+                    )
+                }
+                right.addView(
+                    titleRow,
+                    LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = look.px(5f) },
+                )
+                row.subtitle?.let { subtitle ->
+                    right.addView(
+                        look.internetRunning(look.soft, size = 14.5f).apply { text = subtitle },
+                        LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = look.px(4f) },
+                    )
+                }
+            }
+        }
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.TOP
+            setPadding(hPad, vPad, hPad, vPad)
+            addView(avatar, LinearLayout.LayoutParams(avatarSize, avatarSize).apply { marginEnd = look.px(14f) })
+            addView(right, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            isFocusable = true
+            contentDescription = row.description
+        }
+        return PersonRowHolder(row, root, badgeView)
+    }
+
+    private fun buildHorizontalStepper(steps: List<TestNowStepUi>): View {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        }
+        val track = TestNowHorizontalTrack(this, look).apply { show(steps) }
+        box.addView(track, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+        val labels = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        for (i in 0 until minOf(3, steps.size)) {
+            val step = steps[i]
+            val align = when (i) {
+                0 -> Gravity.START
+                1 -> Gravity.CENTER_HORIZONTAL
+                else -> Gravity.END
+            }
+            val color = stepLabelColor(i, step, look)
+            val font = when {
+                step.state == TestNowStepState.DONE || step.state == TestNowStepState.FAILED || i == 0 -> look.semibold
+                else -> look.medium
+            }
+            val label = look.label(12.5f, color, font).apply {
+                text = step.label
+                gravity = align
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(if (i == 0) 0 else look.px(2f), 0, if (i == 2) 0 else look.px(2f), 0)
+            }
+            labels.addView(label, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        }
+        box.addView(labels, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = look.px(5f) })
+        return box
+    }
+
+    private fun buildVerticalStepper(steps: List<TestNowStepUi>): View {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        }
+        for (i in steps.indices) {
+            val step = steps[i]
+            val line = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(
+                    TestNowStepNodeView(this@DeliveryCheckSentActivity, look).apply { show(step) },
+                    LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = look.px(10f) },
+                )
+                addView(
+                    look.label(
+                        size = 15f,
+                        color = stepLabelColor(i, step, look),
+                        font = if (step.state == TestNowStepState.DONE || step.state == TestNowStepState.FAILED || i == 0) look.semibold else look.medium,
+                    ).apply { text = step.label },
+                    LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f),
+                )
+            }
+            box.addView(
+                line,
+                LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                    if (i > 0) topMargin = look.px(7f)
+                },
+            )
+        }
+        return box
+    }
+
+    private fun testNowCallback(token: Int): (DeliveryCheckTestNowReply) -> Unit {
+        val page = WeakReference(this)
+        return { reply ->
+            val activity = page.get()
+            if (activity != null) {
+                activity.runOnUiThread {
+                    if (activity.isFinishing || activity.isDestroyed || activity.testNowToken != token) return@runOnUiThread
+                    activity.handleTestNowFinished(reply)
+                }
+            }
+        }
+    }
+
+    private fun registerTestNowListener(token: Int): Boolean =
+        DeliveryCheck.addTestNowListener(testNowCallback(token))
+
+    private fun handleTestNowFinished(reply: DeliveryCheckTestNowReply) {
+        testingRequest = false
+        if (reply.nextPressMs != null) nextPressMs = reply.nextPressMs
+        testFeedback = DeliveryCheckTestNowModel.feedbackForReply(reply, testNowTexts)
+        if (!reply.ok || (reply.sent.isEmpty() && reply.later.isEmpty())) {
+            activeRunStartedMs = null
+        }
+        if (reply.errorKind == TestNowErrorKind.NOT_ON) {
+            pollingStoppedForNotOn = true
+            handler.removeCallbacks(pollRunnable)
+            lastStatus?.let { renderStatus(it) }
+            return
+        }
+        lastStatus?.let { renderStatus(it) }
+        requestReload()
+    }
+
+    private fun onTestNowClicked() {
+        if (testingRequest || !testNowButton.isEnabled) return
+        pollingStoppedForNotOn = false
+        testingRequest = true
+        val token = ++testNowToken
+        activeRunStartedMs = currentNowMs()
+        testFeedback = null
+        lastFeedbackText = null
+        testFeedbackView.text = ""
+        testFeedbackView.visibility = View.GONE
+        setTestNowButtonEnabled(false)
+        testNowButton.text = getString(R.string.delivery_check_testing)
+        lastPollIntervalMs = DeliveryCheckTestNowModel.FAST_POLL_MS
+
+        val accepted = DeliveryCheck.testNow(testNowCallback(token))
+        if (!accepted) {
+            if (DeliveryCheck.isTestNowInFlight() && registerTestNowListener(token)) {
+                return
+            }
+            testingRequest = false
+            activeRunStartedMs = null
+            lastStatus?.let { renderStatus(it) }
+        }
     }
 
     /** The worker callback for one press/token: weak reference only, so a page that is gone
@@ -1661,18 +2747,16 @@ internal class DeliveryCheckSentActivity : InternetPage() {
     private fun handleSendNowFinished(outcome: DeliveryCheckSendNowOutcome) {
         sending = false
         when (outcome) {
-            // The delivery check itself was switched off meanwhile: no line, just the page's
-            // normal off state.
             DeliveryCheckSendNowOutcome.CHECK_OFF -> {
                 sendStatusText = null
-                // Force the redraw: with the view unchanged render() would return early and
-                // leave the disabled "Sending…" button standing with no press running.
-                lastRendered = null
-                load()
+                lastReportView = null
+                requestReload()
             }
-            // Pathweft is not on: the line must stay readable, so do not reload the page to
-            // its off-or-unavailable state over it.
-            DeliveryCheckSendNowOutcome.NOT_ON -> showSendStatus(texts.text(DeliveryCheckMsg.SEND_NOT_ON))
+            DeliveryCheckSendNowOutcome.NOT_ON -> {
+                pollingStoppedForNotOn = true
+                handler.removeCallbacks(pollRunnable)
+                showSendStatus(texts.text(DeliveryCheckMsg.SEND_NOT_ON))
+            }
             else -> {
                 val line = texts.text(
                     when (outcome) {
@@ -1684,55 +2768,44 @@ internal class DeliveryCheckSentActivity : InternetPage() {
                     },
                 )
                 showSendStatus(line)
-                // Refresh the page (new report, last-sent line); the status line survives a
-                // rebuild through sendStatusText.
-                load()
+                requestReload()
             }
         }
     }
 
     private fun showSendStatus(line: String) {
         sendStatusText = line
-        findViewById<android.widget.TextView>(R.id.delivery_check_send_now)?.apply {
-            isEnabled = true
-            text = getString(R.string.delivery_check_send_now)
-        }
-        findViewById<android.widget.TextView>(R.id.delivery_check_send_status)?.apply {
-            text = line
-            setPadding(look.px(20f), look.px(12f), look.px(20f), look.px(16f))
-        }
+        sendButton.isEnabled = true
+        sendButton.text = getString(R.string.delivery_check_send_now)
+        sendStatusView.text = line
+        sendStatusView.setPadding(look.px(20f), look.px(12f), look.px(20f), look.px(16f))
     }
 
     private fun onSendNowClicked() {
         if (sending) return
+        pollingStoppedForNotOn = false
         sending = true
         val token = ++sendToken
         sendStatusText = null
-        findViewById<android.widget.TextView>(R.id.delivery_check_send_now)?.apply {
-            isEnabled = false
-            text = getString(R.string.delivery_check_sending)
-        }
-        findViewById<android.widget.TextView>(R.id.delivery_check_send_status)?.apply {
-            text = ""
-            setPadding(0, 0, 0, 0)
-        }
+        sendButton.isEnabled = false
+        sendButton.text = getString(R.string.delivery_check_sending)
+        sendStatusView.text = ""
+        sendStatusView.setPadding(0, 0, 0, 0)
         val accepted = DeliveryCheck.sendNow(sendNowCallback(token))
         if (!accepted) {
-            // Another press (from a recreated page) is already running: keep showing Sending…
-            // until its result reaches the listener registered in onResume.
-            if (!DeliveryCheck.isSendNowInFlight()) {
+            if (!DeliveryCheck.isSendNowInFlight() || !registerSendNowListener(token)) {
                 sending = false
-                findViewById<android.widget.TextView>(R.id.delivery_check_send_now)?.apply {
-                    isEnabled = true
-                    text = getString(R.string.delivery_check_send_now)
-                }
-            } else if (!registerSendNowListener(token)) {
-                sending = false
-                findViewById<android.widget.TextView>(R.id.delivery_check_send_now)?.apply {
-                    isEnabled = true
-                    text = getString(R.string.delivery_check_send_now)
-                }
+                sendButton.isEnabled = true
+                sendButton.text = getString(R.string.delivery_check_send_now)
             }
         }
+    }
+
+    companion object {
+        private const val STATE_ACTIVE_RUN_MS = "active_run_started_ms"
+        private const val STATE_NEXT_PRESS_MS = "next_press_ms"
+
+        /** Debug-only screenshot clock hook; guarded by BuildConfig.DEBUG at every read. */
+        @Volatile internal var debugNowMs: Long? = null
     }
 }

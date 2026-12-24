@@ -47,6 +47,8 @@ internal data class NetworkReply(
     val people: List<Person>,
     val lately: List<Event>,
     val links: List<Link> = emptyList(),
+    /** Messages that left and confirmations that came, newest first. */
+    val moves: List<NetworkMove> = emptyList(),
 ) {
     /** [over] is "bluetooth", "lan", "direct_wifi", "other" or "fixed"; a fixed route has no hops. */
     data class Path(val over: String, val fewest: Int?, val most: Int?, val transport: String? = null,
@@ -96,6 +98,7 @@ internal data class NetworkReply(
                     Link(key(row, "key") ?: return@mapNotNull null, string(row, "over") ?: return@mapNotNull null,
                         string(row, "transport"), row.opt("neighbour") == true, key(row, "same"), string(row, "contact"))
                 }.distinctBy { it.key },
+                NetworkMoves.parse(json),
             )
         }
     }

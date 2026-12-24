@@ -1191,6 +1191,7 @@ async fn a_full_pending_pool_refuses_a_direct_send_before_the_ratchet_advances()
                 Uuid::new_v4(),
                 Pending {
                     recipient: b.id,
+                    own_text: false,
                     reply,
                 },
             );

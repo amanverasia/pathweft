@@ -117,6 +117,21 @@ fn delivered_messages_make_room_and_stay_in_the_chat() {
 }
 
 #[test]
+fn a_receipt_still_counts_as_heard_from_when_its_text_is_in_the_history() {
+    let (ann, bob) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+    let mut f = Fixture::new(&[&ann, &bob]);
+    let first = f.queue(&ann, "early");
+    f.deliver(first, &ann);
+    for n in 0..100 {
+        let id = f.queue(&bob, &format!("bob {n}"));
+        f.deliver(id, &bob);
+    }
+    let entries = &f.outbox.document.entries;
+    assert!(entries.iter().all(|entry| entry.packet.id != first));
+    assert!(f.outbox.contact_last_confirmed_ms().contains_key(&ann.id()));
+}
+
+#[test]
 fn only_finished_texts_of_the_person_move() {
     let ann = Identity::generate().unwrap();
     let stranger = Identity::generate().unwrap();

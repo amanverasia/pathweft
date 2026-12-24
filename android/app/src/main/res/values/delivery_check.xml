@@ -14,6 +14,14 @@
     <item name="delivery_check_sent_participants" type="id" />
     <item name="delivery_check_send_now" type="id" />
     <item name="delivery_check_send_status" type="id" />
+    <item name="delivery_check_test_heading" type="id" />
+    <item name="delivery_check_test_intro" type="id" />
+    <item name="delivery_check_test_now" type="id" />
+    <item name="delivery_check_test_feedback" type="id" />
+    <item name="delivery_check_test_summary" type="id" />
+    <item name="delivery_check_test_empty" type="id" />
+    <item name="delivery_check_people_list" type="id" />
+    <item name="delivery_check_results_heading" type="id" />
 
     <string name="delivery_check_title">Help test delivery</string>
     <string name="delivery_check_off">For testers. Sends test messages to other testers who turned this on, and sends the results to the Pathweft team.</string>
@@ -24,12 +32,12 @@
     <string name="delivery_check_today_at">today at %1$s</string>
     <string name="delivery_check_yesterday_at">yesterday at %1$s</string>
     <string name="delivery_check_date_at">%1$s at %2$s</string>
-    <string name="delivery_check_what_is_sent">What is sent</string>
+    <string name="delivery_check_what_is_sent">Tests and results</string>
 
     <!-- Turning on question. -->
     <string name="delivery_check_on_title">Help test delivery?</string>
-    <string name="delivery_check_on_p1">Your phone will send short test messages to your contacts who also turned this on, about 3 times a day, one of them at night. They never appear in your chats and make no sound.</string>
-    <string name="delivery_check_on_p2">Once a day your phone sends the Pathweft team the results: when each test message left and arrived and which way it went, with your phone model and app version. Never your messages, names or keys. The results are encrypted so that only the team can read them. Cloudflare stores them for us and sees your IP address. We keep them for 90 days.</string>
+    <string name="delivery_check_on_p1">Your phone sends short test messages to your contacts who also turned this on — about 3 times a day (one at night), and whenever you tap “Send a test message now”. They never appear in your chats and make no sound.</string>
+    <string name="delivery_check_on_p2">Your phone sends the Pathweft team the results once a day, or when you tap “Send the results now”: when each test message left and arrived and which way it went, with your phone model and app version. Never your messages, names or keys. The results are encrypted so that only the team can read them. Cloudflare stores them for us and sees your IP address. We keep them for 90 days.</string>
     <string name="delivery_check_on_p3">It uses a little battery and up to about half a megabyte of data a day. Turn it off at any time.</string>
     <string name="delivery_check_not_now">Not now</string>
     <string name="delivery_check_turn_on">Turn on</string>
@@ -42,9 +50,9 @@
     <string name="delivery_check_turn_off">Turn off</string>
     <string name="delivery_check_failed">Could not update Help test delivery. Try again.</string>
 
-    <!-- "What is sent" page -->
+    <!-- "Help test delivery" page (Tests and results) -->
     <string name="delivery_check_sent_unavailable">Help test delivery is off or unavailable right now.</string>
-    <string name="delivery_check_sent_none_yet">No report has been made yet. Your phone prepares one report a day.</string>
+    <string name="delivery_check_sent_none_yet">No report has been made yet. Your phone prepares one report a day, or when you tap “Send the results now”.</string>
     <string name="delivery_check_sent_header_number">Test number %1$s</string>
     <string name="delivery_check_sent_header_app">Pathweft %1$s</string>
     <string name="delivery_check_sent_header_android">Android %1$s</string>
@@ -87,7 +95,7 @@
     <string name="delivery_check_taking_part">Taking part with: %1$s (names as on this phone, never sent).</string>
     <string name="delivery_check_taking_part_none">Taking part with: nobody yet (names as on this phone, never sent).</string>
     <string name="delivery_check_not_taking_part">Not taking part: %1$s (has not turned it on, or has an older version).</string>
-    <string name="delivery_check_send_now">Send now</string>
+    <string name="delivery_check_send_now">Send the results now</string>
     <string name="delivery_check_sending">Sending…</string>
     <string name="delivery_check_send_sent">Sent.</string>
     <string name="delivery_check_send_nothing_new">Nothing new to send.</string>
@@ -98,6 +106,79 @@
     <string name="delivery_check_last_sent_line">Results last sent %1$s.</string>
     <string name="delivery_check_not_sent_line">Results not sent yet.</string>
     <string name="delivery_check_dur_s">%1$d s</string>
+    <string name="delivery_check_dur_s_decimal">%1$s s</string>
     <string name="delivery_check_dur_min">%1$d min</string>
     <string name="delivery_check_dur_h">%1$d h</string>
+
+    <!-- Test messages now (D-101). -->
+    <string name="delivery_check_test_heading">Test messages</string>
+    <string name="delivery_check_results_heading">Results</string>
+    <string name="delivery_check_test_now">Send a test message now</string>
+    <string name="delivery_check_testing">Testing…</string>
+    <string name="delivery_check_not_sent_badge">Not sent</string>
+    <string name="delivery_check_waiting_badge">Waiting</string>
+
+    <string name="delivery_check_state_taking_part_title">Taking part</string>
+    <string name="delivery_check_last_test_arrived">Last test %1$s: arrived by %2$s in %3$s</string>
+    <string name="delivery_check_last_test_none">No test yet.</string>
+    <string name="delivery_check_state_waiting_answer_title">Asked, no answer yet</string>
+    <string name="delivery_check_state_waiting_answer_text">The question arrived. Help test delivery may be off there, or the app is too old.</string>
+    <string name="delivery_check_state_waiting_delivery_title">Question on its way</string>
+    <string name="delivery_check_state_waiting_delivery_text">%1$s’s phone has not confirmed it yet.</string>
+    <string name="delivery_check_state_no_way_title">No way there now</string>
+    <string name="delivery_check_state_no_way_text">Not nearby, and no internet chat with %1$s.</string>
+    <string name="delivery_check_state_no_way_internet_text">Not nearby, and internet chat is not working right now.</string>
+    <string name="delivery_check_state_off_title">Turned off there</string>
+    <string name="delivery_check_state_off_text">%1$s turned this off.</string>
+
+    <string name="delivery_check_step_sent">Sent</string>
+    <string name="delivery_check_step_not_sent_yet">Not sent yet</string>
+    <string name="delivery_check_step_arrived">Arrived</string>
+    <string name="delivery_check_way_bluetooth">Bluetooth</string>
+    <string name="delivery_check_way_wifi">Wi-Fi</string>
+    <string name="delivery_check_way_internet">Internet relay</string>
+    <string name="delivery_check_way_other">Another way</string>
+    <string name="delivery_check_note_not_sent_yet">It goes out by itself when there is a way, for 24 hours.</string>
+    <string name="delivery_check_note_at_relay">Waits at a relay until %1$s’s phone looks.</string>
+    <string name="delivery_check_note_not_arrived">Did not arrive in 24 hours</string>
+    <string name="delivery_check_test_empty">Nobody is taking part yet. Ask your contacts to turn on Help test delivery.</string>
+
+    <plurals name="delivery_check_summary_arrived">
+        <item quantity="one">Arrived %1$d</item>
+        <item quantity="other">Arrived %1$d</item>
+    </plurals>
+    <plurals name="delivery_check_summary_on_the_way">
+        <item quantity="one">On the way %1$d</item>
+        <item quantity="other">On the way %1$d</item>
+    </plurals>
+    <plurals name="delivery_check_summary_waiting">
+        <item quantity="one">Waiting %1$d</item>
+        <item quantity="other">Waiting %1$d</item>
+    </plurals>
+
+    <string name="delivery_check_test_still_waiting">The last test message is still on its way.</string>
+
+    <string name="delivery_check_test_intro">They go the same way as real messages.\nThey never appear in your chats.</string>
+    <string name="delivery_check_elapsed_s" tools:ignore="PluralsCandidate">%1$d s…</string>
+    <string name="delivery_check_step_no_way_yet">No way yet</string>
+
+    <!-- Not in the design: for the owner to see. -->
+    <string name="delivery_check_elapsed_min">%1$d min…</string>
+    <string name="delivery_check_elapsed_h">%1$d h…</string>
+    <string name="delivery_check_last_test_did_not_arrive">Last test %1$s: did not arrive</string>
+    <string name="delivery_check_state_waiting_retry_title">Will ask again</string>
+    <string name="delivery_check_state_waiting_retry_text">%1$s’s phone did not confirm the question in time. Pathweft asks again by itself.</string>
+    <string name="delivery_check_state_unknown_title">Status unknown</string>
+    <string name="delivery_check_step_no_way">No way</string>
+    <string name="delivery_check_step_no_place">No free place</string>
+    <string name="delivery_check_note_no_place_yet">It goes out by itself when a place is free, for 24 hours.</string>
+    <string name="delivery_check_step_did_not_arrive">Did not arrive</string>
+    <string name="delivery_check_note_not_arrived_reason">Did not arrive in 24 hours (%1$s).</string>
+    <string name="delivery_check_note_not_arrived_cancelled">Did not arrive (%1$s).</string>
+    <plurals name="delivery_check_summary_not_arrived">
+        <item quantity="one">Did not arrive %1$d</item>
+        <item quantity="other">Did not arrive %1$d</item>
+    </plurals>
+    <string name="delivery_check_test_cooldown">Wait a moment before sending another test message.</string>
+    <string name="delivery_check_test_failed">Could not send a test message. Try again.</string>
 </resources>

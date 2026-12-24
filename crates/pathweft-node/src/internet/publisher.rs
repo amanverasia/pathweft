@@ -462,6 +462,7 @@ struct Publication<'a> {
     body: Body,
     expires: u64,
     guard: Arc<dyn Fn() -> bool + Send + Sync>,
+    move_out: Option<(Uuid, NodeId, bool)>,
 }
 
 impl Worker {
@@ -506,6 +507,7 @@ impl Worker {
             body,
             expires,
             guard,
+            move_out,
         } = item;
         let generation = self.endpoint.policy.number();
         let schedule = book.schedule(id, &self.selection, &target.relays, generation, expires);
@@ -866,14 +868,21 @@ impl Worker {
                 .to_string(),
                 detail,
             );
-            book.schedules.get_mut(&id).unwrap().0.result(
-                &op,
-                &event_id,
-                generation,
-                self.now(),
-                result,
-                jitter(),
-            );
+            let now = self.now();
+            let schedule = &mut book.schedules.get_mut(&id).unwrap().0;
+            let was_accepted = schedule.any_accepted();
+            schedule.result(&op, &event_id, generation, now, result, jitter());
+            let first_accepted = !was_accepted && schedule.any_accepted();
+            if first_accepted && let Some((msg_id, contact, test)) = move_out {
+                if test {
+                    // delivery check (D-101): noted here, before the save below, because a
+                    // receipt can come at once and the row would end with its way unknown.
+                    self.endpoint.node.check_internet_published(msg_id, now);
+                }
+                self.endpoint
+                    .node
+                    .note_internet_move_out(msg_id, contact, test);
+            }
             #[cfg(any(test, feature = "test-support"))]
             book.transitions.push(recorded);
             book.save(self).await?;
@@ -922,6 +931,7 @@ impl Worker {
                         body,
                         expires: control.expires,
                         guard: Arc::new(live),
+                        move_out: None,
                     },
                 )
                 .await;
@@ -966,6 +976,7 @@ impl Worker {
                             node.internet_peer(peer).is_some()
                                 && group.is_none_or(|g| node.internet_group(g, peer))
                         }),
+                        move_out: None,
                     },
                 )
                 .await;
@@ -1091,6 +1102,7 @@ impl Worker {
                         body,
                         expires,
                         guard: guard.clone(),
+                        move_out: None,
                     },
                 )
                 .await;
@@ -1181,6 +1193,7 @@ impl Worker {
                         body: Body::Data(carrier),
                         expires: send.expires,
                         guard: guard.clone(),
+                        move_out: None,
                     },
                 )
                 .await;
@@ -1216,6 +1229,13 @@ impl Worker {
         expires: u64,
     ) -> Result<MessageStatus> {
         let parent = row.packet.id;
+        let move_out = row.move_class().map(|class| {
+            (
+                row.message_id(),
+                row.packet.destination,
+                class == crate::outbox::MoveClass::Check,
+            )
+        });
         let state = self
             .publish(
                 book,
@@ -1226,6 +1246,7 @@ impl Worker {
                     body: Body::Data(carrier::encode_carrier(&row.packet)?),
                     expires,
                     guard: guard.clone(),
+                    move_out,
                 },
             )
             .await?;
@@ -1277,6 +1298,7 @@ impl Worker {
                         body: Body::Data(carrier::encode_carrier(&packet)?),
                         expires,
                         guard: guard.clone(),
+                        move_out: None,
                     },
                 )
                 .await;

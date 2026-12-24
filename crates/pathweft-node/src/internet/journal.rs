@@ -73,7 +73,7 @@ pub struct Store {
     byte_limit: usize,
     record_limit: usize,
     #[cfg(test)]
-    pub(super) before_rename: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(crate) before_rename: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 impl Store {
     pub fn new(private_dir: &Path, owner: [u8; 32]) -> Self {

@@ -121,6 +121,9 @@ impl Schedule {
     pub(super) fn complete(&self) -> bool {
         self.accepted() > 0 && self.accepted() >= self.replicas.len().min(2)
     }
+    pub(super) fn any_accepted(&self) -> bool {
+        self.accepted() > 0
+    }
     fn accepted(&self) -> usize {
         self.replicas.values().filter(|r| r.accepted).count()
     }

@@ -60,11 +60,34 @@ const MAX_PENDING_DELETES: usize = 16;
 const MAX_DEVICE_FIELD_CHARS: usize = 80;
 const MAX_REPORT_BYTES: usize = 64 * 1024;
 const PROBE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
-/// Waiting check rows (on, off and probes together) at once: the channel holds at most eight,
-/// and probes need room, so on/off sends stop well before the cap.
-const MAX_WAITING_CHECK: usize = 6;
-/// Waiting check rows cap for `on`/`off` control sends (leaving room for probes; M2).
-const MAX_WAITING_ON_OFF: usize = 3;
+/// Lifetime of a first `on` note: 2 hours (was 24 hours, which let unreachable contacts
+/// hold waiting places for a day).
+const FIRST_ON_TTL_MS: u64 = 2 * 60 * 60 * 1000;
+/// Lifetime of an answer `on` and of `off` notes: 24 hours. An answer goes to a contact
+/// that just proved itself reachable, so it may wait longer; first notes may not.
+const ANSWER_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+/// Waiting places per kind, inside this channel's outbox cap of 16 rows (24 December
+/// 2026): at most 5 answers (`on` answers and `off` notes) + 4 first `on`s + 5 probes
+/// wait at once (5+4+5 = 14), leaving 2 of the 16 places for direct-trial rows; a queue
+/// that still hits the channel cap simply fails and is retried on a later pass. Answers
+/// and `off`s are counted only among themselves, so neither waiting first notes nor
+/// probes can ever block them.
+const MAX_WAITING_ANSWERS: usize = 5;
+const MAX_WAITING_FIRST_ON: usize = 4;
+const MAX_WAITING_PROBES: usize = 5;
+/// Shortest time between two presses of "Send a test message now" (D-101).
+const TEST_NOW_COOLDOWN_MS: u64 = 30 * 1000;
+/// The button asks a contact again (`on`) only this long after the last question.
+const BUTTON_REASK_MS: u64 = 10 * 60 * 1000;
+/// Button probes are numbered from here, so they never use up a daily `next_seq`.
+const BUTTON_SEQ_BASE: u64 = 1_000_000;
+/// After an expired `on`, wait this long before trying that contact again (was a growing
+/// 1, 3 then 7 days, then 6 hours), unless a way to it newly appears, it contacts us, or
+/// an answer is owed (see `check_resolve_pending_on`).
+const ON_RETRY_DELAY_MS: u64 = 2 * 60 * 60 * 1000;
+/// Most `on` attempts to one contact in one local day. First notes (and daily
+/// re-asks) are gated by this; answers are counted but never gated by it.
+const MAX_ON_ATTEMPTS_PER_DAY: u32 = 6;
 /// New on/off messages one pass may queue.
 const MAX_SENDS_PER_PASS: usize = 4;
 /// The tester alphabet has no look-alikes (no 0, O, 1, I or L), like the design's example.
@@ -270,22 +293,64 @@ struct Pair {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     on_retry_day: Option<String>,
     /// Number of expired/cancelled `on` attempts in a row, for retry backoff (M2).
+    /// Kept only so a 0.3.17 store loads; cleared on load and no longer used for pacing.
     #[serde(default)]
     on_retry_count: u8,
+    /// When the last `on` to this contact was queued (fair order: least recent first).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_on_try_ms: Option<u64>,
+    /// Earliest time an expired `on` may be retried (6 hours; cleared when a nearby
+    /// route newly appears or the contact contacts us).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    on_next_try_ms: Option<u64>,
+    /// The local day `on_attempts_today` belongs to, and how many `on`s went out that day.
+    #[serde(default)]
+    on_attempt_day: String,
+    #[serde(default)]
+    on_attempts_today: u32,
+    /// Whether a nearby route to this contact existed at the last pass (a false-to-true
+    /// change means a nearby route newly appeared).
+    #[serde(default)]
+    had_nearby_route: bool,
+    /// Whether the `on` in `pending_on` is an answer (answers have their own places).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pending_on_answer: bool,
+    /// Whether any way to this contact existed at the last pass (a false-to-true change
+    /// clears the retry wait, like a newly appeared nearby route).
+    #[serde(default)]
+    had_way: bool,
     #[serde(default)]
     next_seq: u64,
+    /// The same for button probes, counted from `BUTTON_SEQ_BASE`.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    button_next_seq: u64,
     /// The local day `prog_mask` belongs to, and which of its windows are done.
     #[serde(default)]
     prog_day: String,
     #[serde(default)]
     prog_mask: u8,
+    /// Due windows of `prog_day` that a waiting button test held back (D-101).
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    held_mask: u8,
     /// The outbox message id of the probe still waiting for this contact.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     waiting_probe: Option<Uuid>,
+    /// `queued_ms` of the test the newest press is about (D-101): its own, or the one that was
+    /// still waiting then, of the button or of the daily programme.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    button_test_ms: Option<u64>,
 }
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+fn is_zero_u8(value: &u8) -> bool {
+    *value == 0
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -293,6 +358,10 @@ fn is_false(value: &bool) -> bool {
 struct PendingSend {
     message_id: Uuid,
     day: String,
+    /// When it was queued. Zero in a 0.3.17 store (which stored only the day); such a
+    /// pending `on` is treated as already aged out, so no old long wait survives a load.
+    #[serde(default)]
+    queued_ms: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -323,6 +392,45 @@ struct SentRow {
     result: Option<String>,
     #[serde(default)]
     reported: bool,
+    /// `button` for a test sent with the button (D-101); `queued_ms` is then the time of the
+    /// press. Absent for the daily probes, whose rows stay as older versions wrote them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    by: Option<String>,
+}
+
+impl SentRow {
+    fn is_button(&self) -> bool {
+        self.by.is_some()
+    }
+
+    /// A daily probe that was not sent, and why.
+    fn skipped(
+        peer: NodeId,
+        to_tester: String,
+        seq: u64,
+        (day, planned): (String, u64),
+        queued_ms: u64,
+        reason: &str,
+    ) -> Self {
+        Self {
+            peer,
+            to_tester,
+            seq,
+            planned,
+            queued_ms,
+            day,
+            message_id: Uuid::nil(),
+            left_ms: None,
+            over: None,
+            internet_ms: None,
+            receipt_ms: None,
+            tries: 0,
+            last_error: Some(reason.into()),
+            result: Some("skipped".into()),
+            reported: false,
+            by: None,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -413,6 +521,17 @@ struct Stored {
     /// answers from a phone whose switch is off). Kept across switch-offs; it is not a log row.
     #[serde(default)]
     off_replies: BTreeMap<NodeId, String>,
+    /// `off` notes queued in the outbox and still waiting, by contact (answers have their
+    /// own places; this counts them).
+    #[serde(default)]
+    off_waiting: BTreeMap<NodeId, Uuid>,
+    /// Button tests not queued yet, by contact, with the time of the press (D-101): they wait
+    /// for a way to the contact and a free probe place, for 24 hours.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    later_button: BTreeMap<NodeId, u64>,
+    /// The newest press of the button.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_button_press_ms: Option<u64>,
 }
 
 impl Stored {
@@ -437,6 +556,9 @@ impl Stored {
             last_upload_ms: None,
             off_sends: Vec::new(),
             off_replies: BTreeMap::new(),
+            off_waiting: BTreeMap::new(),
+            later_button: BTreeMap::new(),
+            last_button_press_ms: None,
         }
     }
 }
@@ -450,6 +572,7 @@ impl Stored {
             "check state rows"
         );
         ensure!(self.pairs.len() <= 512, "check state pairs");
+        ensure!(self.later_button.len() <= 512, "check state button tests");
         ensure!(
             self.reports.len() <= MAX_REPORTS_WAITING,
             "check state reports"
@@ -520,48 +643,53 @@ impl Stored {
         }
     }
 
-    /// Drop log rows older than seven days, then the oldest rows past the hard cap.
+    /// A 0.3.17 store must load without keeping its long waits: drop the 1/3/7-day retry
+    /// day and count, and drop a pending `on` that carries no queue time (the old form),
+    /// so the contact is simply tried again on the next pass that has a way to it. A
+    /// pending `on` written by this code has a queue time and is kept.
+    fn clear_legacy_on_waits(&mut self) {
+        for pair in self.pairs.values_mut() {
+            pair.on_retry_day = None;
+            pair.on_retry_count = 0;
+            if pair
+                .pending_on
+                .as_ref()
+                .is_some_and(|pending| pending.queued_ms == 0)
+            {
+                // 0.3.17 set `we_on` at queueing time, so neither it nor the cleared
+                // `need_on`/`on_answer` can be trusted for a note still pending then:
+                // always ask again, as an answer exactly when the peer's `on` had
+                // arrived (`peer_on`), and never claim `we_on` before it is delivered.
+                pair.pending_on = None;
+                pair.pending_on_answer = false;
+                pair.need_on = true;
+                pair.on_answer = pair.peer_on;
+                pair.we_on = false;
+            }
+        }
+    }
+
+    /// Drop log rows older than seven days, then rows past the hard cap: those of button tests
+    /// first (D-101), and the oldest first.
     fn prune(&mut self, now_ms: u64) {
         let cutoff = now_ms.saturating_sub(7 * DAY_MS as u64);
         self.sent.retain(|row| row.queued_ms >= cutoff);
         self.got.retain(|row| row.at_ms >= cutoff);
         self.phone.retain(|row| row.at_ms >= cutoff);
         while self.rows() > MAX_ROWS {
-            // The oldest row of the longest list goes first.
-            let (mut si, mut gi, mut pi) = (usize::MAX, usize::MAX, usize::MAX);
-            if let Some((i, row)) = self
-                .sent
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, r)| r.queued_ms)
-            {
-                si = i;
-                let _ = row;
-            }
-            if let Some((i, _)) = self.got.iter().enumerate().min_by_key(|(_, r)| r.at_ms) {
-                gi = i;
-            }
-            if let Some((i, _)) = self.phone.iter().enumerate().min_by_key(|(_, r)| r.at_ms) {
-                pi = i;
-            }
-            let oldest = [
-                (self.sent.get(si).map_or(u64::MAX, |r| r.queued_ms), 0, si),
-                (self.got.get(gi).map_or(u64::MAX, |r| r.at_ms), 1, gi),
-                (self.phone.get(pi).map_or(u64::MAX, |r| r.at_ms), 2, pi),
-            ]
-            .into_iter()
-            .min()
-            .expect("a row exists");
-            match oldest.1 {
-                0 => {
-                    self.sent.remove(si);
-                }
-                1 => {
-                    self.got.remove(gi);
-                }
-                _ => {
-                    self.phone.remove(pi);
-                }
+            let sent = self.sent.iter().enumerate();
+            let got = self.got.iter().enumerate();
+            let phone = self.phone.iter().enumerate();
+            let (_, _, list, index) = sent
+                .map(|(i, r)| (!r.is_button(), r.queued_ms, 0, i))
+                .chain(got.map(|(i, r)| (r.seq < BUTTON_SEQ_BASE, r.at_ms, 1, i)))
+                .chain(phone.map(|(i, r)| (true, r.at_ms, 2, i)))
+                .min()
+                .expect("a row exists");
+            match list {
+                0 => drop(self.sent.remove(index)),
+                1 => drop(self.got.remove(index)),
+                _ => drop(self.phone.remove(index)),
             }
         }
     }
@@ -592,8 +720,12 @@ pub(crate) struct CheckState {
     /// Recently handled check message ids, so a lost receipt over the internet can still be
     /// answered after the inbox row is forgotten. Memory only, bounded.
     receipted: Mutex<VecDeque<(NodeId, Uuid)>>,
+    /// Contacts internet chat is set up with, working now or not (told by the host; D-101).
+    internet_bindings: Mutex<BTreeSet<NodeId>>,
     #[cfg(test)]
     pub(crate) sent_counts: Mutex<BTreeMap<NodeId, usize>>,
+    #[cfg(test)]
+    pub(crate) heard_scans: std::sync::atomic::AtomicUsize,
     #[cfg(any(test, feature = "test-support"))]
     now_override: Mutex<Option<u64>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -651,8 +783,11 @@ impl CheckState {
             pass_lock: tokio::sync::Mutex::new(()),
             internet_seen: Mutex::new(BTreeMap::new()),
             receipted: Mutex::new(VecDeque::new()),
+            internet_bindings: Mutex::new(BTreeSet::new()),
             #[cfg(test)]
             sent_counts: Mutex::new(BTreeMap::new()),
+            #[cfg(test)]
+            heard_scans: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             now_override: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
@@ -673,6 +808,7 @@ impl CheckState {
         let mut stored: Stored = serde_json::from_slice(&plain)?;
         stored.validate(owner)?;
         stored.takeover_legacy_counter();
+        stored.clear_legacy_on_waits();
         Ok(Some(stored))
     }
 
@@ -826,12 +962,23 @@ struct ProbeAction {
     to: NodeId,
     to_tester: String,
     seq: u64,
+    day: String,
     planned: u64,
+    /// The time of the press, for a button test (D-101).
+    button: Option<u64>,
 }
 
+/// One `on` to queue: an answer (its own list) or a first note (the other list).
 struct OnAction {
     to: NodeId,
-    answer: bool,
+}
+
+/// A first `on` that may go out now, with what decides its turn.
+struct FirstNote {
+    to: NodeId,
+    nearby: bool,
+    attempts_today: u32,
+    last_try_ms: u64,
 }
 
 impl State {
@@ -852,6 +999,15 @@ impl State {
         contacts
     }
 
+    /// Whether there is a way to `id` right now: a current nearby route (the node's
+    /// `nearby_route`: a direct hop or a discovery link), or an internet way for an
+    /// ordinary text (the node's `internet_text_way`: a binding for that pinned contact
+    /// with a relay target; no group capability bit needed, unlike `internet_membership`).
+    /// First `on` notes go only where this holds; answers are not gated by it.
+    pub(crate) fn check_has_way(&self, id: &NodeId) -> bool {
+        self.nearby_route(id) || self.internet_text_way(*id)
+    }
+
     /// Refuse the reserved channel for an ordinary caller. Called at every send/read entry
     /// point outside this module (delivery check (D-94)).
     pub(crate) fn refuse_check_channel(&self, channel: &AppChannel) -> Result<()> {
@@ -870,6 +1026,11 @@ impl State {
             bail!("the delivery check channel is reserved and cannot be used by other callers");
         }
         Ok(())
+    }
+
+    /// The host tells which contacts internet chat is set up with (delivery check (D-101)).
+    pub(crate) fn set_internet_bindings(&self, peers: BTreeSet<NodeId>) {
+        *self.check.internet_bindings.lock().unwrap() = peers;
     }
 
     /// Note that the internet publisher first reported this outbox entry as waiting for the
@@ -939,6 +1100,10 @@ impl State {
         let pair = stored.pairs.entry(source).or_default();
         match msg.kind.as_str() {
             "on" => {
+                // Any valid `on` proves the contact is there: clear its wait.
+                pair.on_next_try_ms = None;
+                pair.on_retry_day = None;
+                pair.on_retry_count = 0;
                 if let Some(tester) = valid_tester {
                     pair.peer_tester = Some(tester.to_owned());
                 }
@@ -975,6 +1140,10 @@ impl State {
                 else {
                     return;
                 };
+                // Any valid probe proves the contact is there: clear its wait.
+                pair.on_next_try_ms = None;
+                pair.on_retry_day = None;
+                pair.on_retry_count = 0;
                 if !stored.got.iter().any(|row| {
                     row.from == source && row.from_tester == from_tester && row.seq == seq
                 }) {
@@ -1194,6 +1363,34 @@ impl State {
         pair.we_on && pair.peer_on && !pair.peer_off && pair.peer_tester.is_some()
     }
 
+    /// When each contact was last heard from, from records the node already keeps: receipts
+    /// of our messages, messages received, and the check's own probes and receipts.
+    fn check_last_heard(&self) -> BTreeMap<NodeId, u64> {
+        #[cfg(test)]
+        self.check.heard_scans.fetch_add(1, Ordering::Relaxed);
+        let mut heard = self.outbox.lock().unwrap().contact_last_confirmed_ms();
+        let mut add = |contact: NodeId, at: u64| {
+            let slot = heard.entry(contact).or_insert(at);
+            *slot = (*slot).max(at);
+        };
+        if let Ok(index) = self.inbox.lock().unwrap().personal_index() {
+            for (contact, _, at) in index {
+                add(contact, at);
+            }
+        }
+        let inner = self.check.inner.lock().unwrap();
+        for row in &inner.stored.got {
+            add(row.from, row.at_ms);
+        }
+        for row in &inner.stored.sent {
+            if let Some(at) = row.receipt_ms {
+                add(row.peer, at);
+            }
+        }
+        drop(inner);
+        heard
+    }
+
     /// One pass of the check: settle finished probes, schedule due probes and paced `on`/`off`
     /// sends, and build the daily report when one is due. Runs from the serve loop, from
     /// `check_next_upload`, and directly in tests.
@@ -1210,22 +1407,31 @@ impl State {
         let now = self.check.now();
         let contacts = self.check_contacts();
         let contact_set: BTreeSet<NodeId> = contacts.iter().copied().collect();
-        let (mut waiting, infos) = {
-            let outbox = self.outbox.lock().unwrap();
-            (outbox.check_rows_waiting(now), outbox.check_entry_infos())
-        };
+        // Ways to each contact, asked before the check lock is taken (see `check_has_way`).
+        let ways: BTreeMap<NodeId, bool> = contacts
+            .iter()
+            .map(|contact| (*contact, self.check_has_way(contact)))
+            .collect();
+        let nearby: BTreeMap<NodeId, bool> = contacts
+            .iter()
+            .map(|contact| (*contact, self.nearby_route(contact)))
+            .collect();
+        let infos = self.outbox.lock().unwrap().check_entry_infos();
+        let real_now = crate::outbox::now_ms().ok();
         let has_finished_outbox = infos.values().any(|info| {
             matches!(
                 info.state,
                 DeliveryState::Delivered | DeliveryState::Expired | DeliveryState::Cancelled
-            )
+            ) || (info.state == DeliveryState::Unconfirmed
+                && real_now.is_some_and(|real| real >= info.expires_at_ms))
         });
         let internet_seen = {
             let mut seen = self.check.internet_seen.lock().unwrap();
             std::mem::take(&mut *seen)
         };
         let mut probes: Vec<ProbeAction> = Vec::new();
-        let mut ons: Vec<OnAction> = Vec::new();
+        let mut answer_ons: Vec<OnAction> = Vec::new();
+        let mut first_ons: Vec<FirstNote> = Vec::new();
         let offs: Vec<OffSend>;
         let today;
         let keep_outbox_ids: BTreeSet<Uuid>;
@@ -1235,8 +1441,14 @@ impl State {
                 return;
             }
             let stored = &mut inner.stored;
+            // Settle waiting `off` notes first: they share the answers' places.
+            let mut dirty = Self::check_resolve_off_waiting(stored, &infos, now);
             // H2: untouched/off nodes with nothing pending never write or create `.check/`.
-            if !stored.on && stored.off_sends.is_empty() {
+            if !stored.on && stored.off_sends.is_empty() && stored.off_waiting.is_empty() {
+                let _ = dirty;
+                if dirty {
+                    self.check.save_locked(&self.identity, &mut inner);
+                }
                 if has_finished_outbox {
                     drop(inner);
                     let _ = self
@@ -1247,7 +1459,6 @@ impl State {
                 }
                 return;
             }
-            let mut dirty = false;
             let rows_before = stored.rows();
             stored.prune(now);
             if stored.rows() != rows_before {
@@ -1280,74 +1491,204 @@ impl State {
                         pair.need_on = true;
                         dirty = true;
                     }
+                    // A way (nearby route or internet) that newly appears retries an
+                    // expired `on` at once. Recording the change alone never saves.
+                    let is_nearby = nearby.get(contact).copied().unwrap_or(false);
+                    let is_way = ways.get(contact).copied().unwrap_or(false);
+                    if (is_nearby && !pair.had_nearby_route) || (is_way && !pair.had_way) {
+                        if pair.on_next_try_ms.take().is_some() {
+                            dirty = true;
+                        }
+                        if pair.on_retry_day.take().is_some() || pair.on_retry_count != 0 {
+                            dirty = true;
+                        }
+                        pair.on_retry_count = 0;
+                    }
+                    pair.had_nearby_route = is_nearby;
+                    pair.had_way = is_way;
+                    if pair.on_attempt_day != today {
+                        pair.on_attempt_day.clone_from(&today);
+                        pair.on_attempts_today = 0;
+                        dirty = true;
+                    }
                 }
                 dirty |= self.check_resolve_pending_on(stored, &infos, now, &today);
                 dirty |= self.check_finalise_sent(stored, &infos, &internet_seen, now);
-                // Schedule probes.
+                // Schedule probes (probes have their own waiting places; see the caps above).
                 let tester = stored.credentials.as_ref().map(|c| c.tester.clone());
+                let mut waiting_probes = stored
+                    .pairs
+                    .values()
+                    .filter(|pair| pair.waiting_probe.is_some())
+                    .count();
                 if let Some(tester) = tester {
+                    let _ = &tester;
+                    // Contacts with a way now are scheduled first (then NodeId): with
+                    // more contacts due in one window than probe places, a reachable
+                    // contact still gets its probe in that window and the offline ones
+                    // beyond the places are logged below as skipped (places full).
+                    let button_waiting: BTreeSet<Uuid> = stored
+                        .sent
+                        .iter()
+                        .filter(|row| row.is_button() && row.result.is_none())
+                        .map(|row| row.message_id)
+                        .collect();
                     for (contact, pair) in stored.pairs.iter_mut() {
-                        if !Self::taking_part(pair) {
-                            continue;
-                        }
                         if pair.prog_day != today {
+                            let all = u8::MAX;
+                            Self::check_log_held(&mut stored.sent, contact, pair, all, now, offset);
                             pair.prog_day.clone_from(&today);
                             pair.prog_mask = 0;
+                            pair.held_mask = 0;
                             dirty = true;
                         }
-                        let due: Vec<usize> = (0..WINDOWS.len())
-                            .filter(|&w| {
-                                pair.prog_mask & (1 << w) == 0
-                                    && now
-                                        >= local_ms(
-                                            &today,
-                                            planned_secs(contact, &today, w),
-                                            offset,
-                                        )
-                                        .unwrap_or(u64::MAX)
-                            })
-                            .collect();
-                        if due.is_empty() || waiting >= MAX_WAITING_CHECK {
-                            continue;
-                        }
-                        for w in &due {
-                            pair.prog_mask |= 1 << w;
-                        }
-                        dirty = true;
-                        let window = *due.last().expect("due window");
-                        let planned = planned_secs(contact, &today, window);
-                        let seq = pair.next_seq;
-                        pair.next_seq = pair.next_seq.saturating_add(1);
-                        let to_tester = pair.peer_tester.clone().unwrap_or_default();
-                        if pair.waiting_probe.is_some() {
-                            stored.sent.push(SentRow {
-                                peer: *contact,
+                    }
+                    let mut order: Vec<NodeId> = stored.pairs.keys().copied().collect();
+                    order.sort_by(|a, b| {
+                        let wa = ways.get(a).copied().unwrap_or(false);
+                        let wb = ways.get(b).copied().unwrap_or(false);
+                        wb.cmp(&wa).then_with(|| a.cmp(b))
+                    });
+                    for contact in order {
+                        let planned_skip = {
+                            let Some(pair) = stored.pairs.get_mut(&contact) else {
+                                continue;
+                            };
+                            if !Self::taking_part(pair) {
+                                continue;
+                            }
+                            let due: Vec<usize> = (0..WINDOWS.len())
+                                .filter(|&w| {
+                                    pair.prog_mask & (1 << w) == 0
+                                        && now
+                                            >= local_ms(
+                                                &today,
+                                                planned_secs(&contact, &today, w),
+                                                offset,
+                                            )
+                                            .unwrap_or(u64::MAX)
+                                })
+                                .collect();
+                            if due.is_empty() {
+                                continue;
+                            }
+                            // A button test in the way (D-101) must not use up the window: it
+                            // stays due until the test is done, or is logged when the day ends.
+                            let held = match pair.waiting_probe {
+                                Some(id) => button_waiting.contains(&id),
+                                None => {
+                                    waiting_probes >= MAX_WAITING_PROBES
+                                        && !button_waiting.is_empty()
+                                }
+                            };
+                            if held {
+                                let before = pair.held_mask;
+                                for w in &due {
+                                    pair.held_mask |= 1 << w;
+                                }
+                                dirty |= pair.held_mask != before;
+                                continue;
+                            }
+                            for w in &due {
+                                pair.prog_mask |= 1 << w;
+                            }
+                            dirty = true;
+                            let window = *due.last().expect("due window");
+                            // One probe for all that is due, for the last window; the others
+                            // are logged if a button test held them back.
+                            let others = !(1 << window);
+                            Self::check_log_held(
+                                &mut stored.sent,
+                                &contact,
+                                pair,
+                                others,
+                                now,
+                                offset,
+                            );
+                            pair.held_mask = 0;
+                            let planned = planned_secs(&contact, &today, window);
+                            let seq = pair.next_seq;
+                            pair.next_seq = pair.next_seq.saturating_add(1);
+                            let to_tester = pair.peer_tester.clone().unwrap_or_default();
+                            // A due probe that cannot queue is logged as skipped, never
+                            // dropped silently: before this it was left due for later
+                            // passes (with two probe places and 24-hour probes, two
+                            // offline testers could starve everyone else unlogged).
+                            let skip_reason = if pair.waiting_probe.is_some() {
+                                Some("previous_probe_waiting")
+                            } else if waiting_probes >= MAX_WAITING_PROBES {
+                                Some("probe_places_full")
+                            } else {
+                                None
+                            };
+                            (planned, seq, to_tester, skip_reason)
+                        };
+                        let (planned, seq, to_tester, skip_reason) = planned_skip;
+                        if let Some(reason) = skip_reason {
+                            stored.sent.push(SentRow::skipped(
+                                contact,
                                 to_tester,
                                 seq,
-                                planned,
-                                queued_ms: now,
-                                day: today.clone(),
-                                message_id: Uuid::nil(),
-                                left_ms: None,
-                                over: None,
-                                internet_ms: None,
-                                receipt_ms: None,
-                                tries: 0,
-                                last_error: Some("previous_probe_waiting".into()),
-                                result: Some("skipped".into()),
-                                reported: false,
-                            });
+                                (today.clone(), planned),
+                                now,
+                                reason,
+                            ));
                             continue;
                         }
                         probes.push(ProbeAction {
-                            to: *contact,
+                            to: contact,
                             to_tester,
                             seq,
+                            day: today.clone(),
                             planned,
+                            button: None,
                         });
-                        let _ = &tester;
-                        waiting += 1;
+                        waiting_probes += 1;
                     }
+                    // Button tests (D-101) after the daily probes, so they never take a place
+                    // from one that is due. Only with a way there now: a contact out of reach
+                    // holds no place.
+                    let before = stored.later_button.len();
+                    let pairs = &stored.pairs;
+                    stored
+                        .later_button
+                        .retain(|id, _| pairs.get(id).is_some_and(Self::taking_part));
+                    let mut wanted: Vec<(NodeId, u64)> = stored
+                        .later_button
+                        .iter()
+                        .map(|(id, at)| (*id, *at))
+                        .collect();
+                    wanted.sort_by_key(|(id, at)| (!nearby.get(id).is_some_and(|n| *n), *at));
+                    for (id, pressed) in wanted {
+                        let pair = &stored.pairs[&id];
+                        let test = ProbeAction {
+                            to: id,
+                            to_tester: pair.peer_tester.clone().unwrap_or_default(),
+                            seq: BUTTON_SEQ_BASE.saturating_add(pair.button_next_seq),
+                            day: day_string(pressed, offset),
+                            planned: secs_of_day(pressed, offset),
+                            button: Some(pressed),
+                        };
+                        if now.saturating_sub(pressed) >= PROBE_TTL_MS {
+                            stored.later_button.remove(&id);
+                            let full = ways.get(&id).is_some_and(|way| *way);
+                            let reason = if full {
+                                "probe_places_full"
+                            } else {
+                                "no_route"
+                            };
+                            let end = Some(("expired", reason));
+                            Self::check_note_probe(stored, test, now, None, end);
+                        } else if ways.get(&id).is_some_and(|way| *way)
+                            && pair.waiting_probe.is_none()
+                            && waiting_probes < MAX_WAITING_PROBES
+                            && !probes.iter().any(|probe| probe.to == id)
+                        {
+                            probes.push(test);
+                            waiting_probes += 1;
+                        }
+                    }
+                    dirty |= stored.later_button.len() != before;
                 }
                 // iroh trial (D-97): direct rows join a due report; their store
                 // saves only after this store saves below (M8).
@@ -1368,17 +1709,56 @@ impl State {
                     dirty = true;
                     direct_report_built = true;
                 }
+                // Answers first (never gated by a way, by other waiting notes, or by
+                // the daily attempts limit), then first notes: only to contacts
+                // with a way now (ordered in the send phase below), at most
+                // MAX_ON_ATTEMPTS_PER_DAY per contact a day. A contact that got our note
+                // but never answered (switch was off, or an old phone that may never
+                // tell us it is on) is asked again with a first note once per local
+                // day, within the same first-note places.
+                // A next-try time further ahead than the retry delay is ignored (the
+                // device clock was corrected); only a nearer wait blocks.
+                let next_try_blocks = |pair: &Pair| {
+                    pair.on_next_try_ms
+                        .is_some_and(|at| at > now && at <= now.saturating_add(ON_RETRY_DELAY_MS))
+                };
                 for (contact, pair) in stored.pairs.iter() {
-                    if pair.need_on
-                        && pair.pending_on.is_none()
+                    if pair.pending_on.is_some() {
+                        continue;
+                    }
+                    if next_try_blocks(pair) {
+                        continue;
+                    }
+                    let has_way = ways.get(contact).copied().unwrap_or(false);
+                    let is_nearby = nearby.get(contact).copied().unwrap_or(false);
+                    if pair.need_on && pair.on_answer {
+                        // Answers are counted in the daily attempts but never gated
+                        // by them: a contact that just proved itself reachable must
+                        // get its answer queued now.
+                        answer_ons.push(OnAction { to: *contact });
+                    } else if pair.need_on {
+                        if has_way && pair.on_attempts_today < MAX_ON_ATTEMPTS_PER_DAY {
+                            first_ons.push(FirstNote {
+                                to: *contact,
+                                nearby: is_nearby,
+                                attempts_today: pair.on_attempts_today,
+                                last_try_ms: pair.last_on_try_ms.unwrap_or(0),
+                            });
+                        }
+                    } else if pair.we_on
+                        && !pair.peer_on
+                        && !pair.peer_off
+                        && has_way
+                        && pair.on_attempts_today < MAX_ON_ATTEMPTS_PER_DAY
                         && pair
-                            .on_retry_day
-                            .as_deref()
-                            .is_none_or(|day| day <= today.as_str())
+                            .last_on_try_ms
+                            .is_none_or(|at| day_string(at, offset) != today)
                     {
-                        ons.push(OnAction {
+                        first_ons.push(FirstNote {
                             to: *contact,
-                            answer: pair.on_answer,
+                            nearby: is_nearby,
+                            attempts_today: pair.on_attempts_today,
+                            last_try_ms: pair.last_on_try_ms.unwrap_or(0),
                         });
                     }
                 }
@@ -1395,6 +1775,7 @@ impl State {
                         .values()
                         .filter_map(|p| p.pending_on.as_ref().map(|s| s.message_id)),
                 )
+                .chain(stored.off_waiting.values().copied())
                 // iroh trial (D-97): direct `direct_on` rows the direct pass
                 // has not read yet must survive the forget below (M1).
                 .chain(self.direct.pending_on_ids())
@@ -1410,7 +1791,7 @@ impl State {
             self.direct.save_after_report(&self.identity);
         }
         // H1: forget finished check outbox rows only AFTER their results are durably saved above,
-        // freeing the 8-row per-channel outbox cap for the next probes and off/on messages.
+        // freeing the 16-row per-channel outbox cap for the next probes and off/on messages.
         if has_finished_outbox {
             let _ = self
                 .outbox
@@ -1418,12 +1799,97 @@ impl State {
                 .unwrap()
                 .forget_finished_check_rows_except(&keep_outbox_ids);
         }
-        // Send phase: probes first (real messages always win through the outbox caps), then the
-        // paced `off` answers and `on` messages under their lower cap (M2) so probes keep room.
-        let mut sent_this_pass = 0usize;
-        for probe in probes {
-            let queued = self
+        // Send phase: answers and `off`s first (their own waiting places; never blocked by
+        // first notes or probes), then first `on`s, then probes. Real messages always win
+        // through the outbox caps.
+        let (mut waiting_answers, mut waiting_first, mut waiting_probes) = {
+            let inner = self.check.inner.lock().unwrap();
+            let stored = &inner.stored;
+            (
+                Self::waiting_answer_count(stored),
+                Self::waiting_first_count(stored),
+                stored
+                    .pairs
+                    .values()
+                    .filter(|pair| pair.waiting_probe.is_some())
+                    .count(),
+            )
+        };
+        for off in offs {
+            if waiting_answers >= MAX_WAITING_ANSWERS {
+                break;
+            }
+            if let Ok(message_id) = self
                 .check_queue(
+                    off.to,
+                    wire_text("off", &off.tester, false, None, None),
+                    ANSWER_TTL_MS,
+                )
+                .await
+            {
+                waiting_answers += 1;
+                let mut inner = self.check.inner.lock().unwrap();
+                inner
+                    .stored
+                    .off_sends
+                    .retain(|pending| !(pending.to == off.to && pending.tester == off.tester));
+                inner.stored.off_waiting.insert(off.to, message_id);
+                self.check.save_locked(&self.identity, &mut inner);
+            }
+        }
+        for on in answer_ons {
+            if waiting_answers >= MAX_WAITING_ANSWERS {
+                break;
+            }
+            let text = wire_text("on", &self.check_tester_or_default(), true, None, None);
+            if let Ok(message_id) = self.check_queue(on.to, text, ANSWER_TTL_MS).await {
+                waiting_answers += 1;
+                let mut inner = self.check.inner.lock().unwrap();
+                Self::check_note_on_queued(&mut inner.stored, on.to, message_id, &today, now, true);
+                self.check.save_locked(&self.identity, &mut inner);
+            }
+        }
+        // First notes: nearby, then fewest attempts today, then heard from most recently,
+        // then least recently tried, then NodeId. "Heard from" reads the saved messages, so
+        // it is worked out only when there is a first note to order and a place for it.
+        if !first_ons.is_empty() && waiting_first < MAX_WAITING_FIRST_ON {
+            let heard = self.check_last_heard();
+            first_ons.sort_by_key(|on| {
+                (
+                    !on.nearby,
+                    on.attempts_today,
+                    std::cmp::Reverse(heard.get(&on.to).copied().unwrap_or(0)),
+                    on.last_try_ms,
+                    on.to,
+                )
+            });
+        }
+        let mut sent_first_this_pass = 0usize;
+        for on in first_ons {
+            if waiting_first >= MAX_WAITING_FIRST_ON || sent_first_this_pass >= MAX_SENDS_PER_PASS {
+                break;
+            }
+            let text = wire_text("on", &self.check_tester_or_default(), false, None, None);
+            if let Ok(message_id) = self.check_queue(on.to, text, FIRST_ON_TTL_MS).await {
+                waiting_first += 1;
+                sent_first_this_pass += 1;
+                let mut inner = self.check.inner.lock().unwrap();
+                Self::check_note_on_queued(
+                    &mut inner.stored,
+                    on.to,
+                    message_id,
+                    &today,
+                    now,
+                    false,
+                );
+                self.check.save_locked(&self.identity, &mut inner);
+            }
+        }
+        for probe in probes {
+            let queued = if waiting_probes >= MAX_WAITING_PROBES {
+                Err(anyhow::anyhow!("probe waiting places full"))
+            } else {
+                self.check_queue(
                     probe.to,
                     wire_text(
                         "probe",
@@ -1432,103 +1898,100 @@ impl State {
                         Some(probe.seq),
                         Some(probe.planned),
                     ),
-                    PROBE_TTL_MS, // iroh trial (D-97): existing callers keep 24 hours
+                    // 24 hours, for a button test counted from the press.
+                    PROBE_TTL_MS.saturating_sub(now.saturating_sub(probe.button.unwrap_or(now))),
                 )
-                .await;
+                .await
+            };
             let mut inner = self.check.inner.lock().unwrap();
             let stored = &mut inner.stored;
             match queued {
                 Ok(message_id) => {
-                    stored.sent.push(SentRow {
-                        peer: probe.to,
-                        to_tester: probe.to_tester,
-                        seq: probe.seq,
-                        planned: probe.planned,
-                        queued_ms: now,
-                        day: today.clone(),
-                        message_id,
-                        left_ms: None,
-                        over: None,
-                        internet_ms: None,
-                        receipt_ms: None,
-                        tries: 0,
-                        last_error: None,
-                        result: None,
-                        reported: false,
-                    });
-                    if let Some(pair) = stored.pairs.get_mut(&probe.to) {
-                        pair.waiting_probe = Some(message_id);
+                    waiting_probes += 1;
+                    if probe.button.is_some() {
+                        stored.later_button.remove(&probe.to);
                     }
+                    Self::check_note_probe(stored, probe, now, Some(message_id), None);
                 }
+                // A button test keeps its turn and is tried again on a later pass.
+                Err(_) if probe.button.is_some() => continue,
                 Err(_) => {
-                    stored.sent.push(SentRow {
-                        peer: probe.to,
-                        to_tester: probe.to_tester,
-                        seq: probe.seq,
-                        planned: probe.planned,
-                        queued_ms: now,
-                        day: today.clone(),
-                        message_id: Uuid::nil(),
-                        left_ms: None,
-                        over: None,
-                        internet_ms: None,
-                        receipt_ms: None,
-                        tries: 0,
-                        last_error: Some("queue_failed".into()),
-                        result: Some("skipped".into()),
-                        reported: false,
-                    });
+                    let end = Some(("skipped", "queue_failed"));
+                    Self::check_note_probe(stored, probe, now, None, end);
                 }
             }
             self.check.save_locked(&self.identity, &mut inner);
         }
-        for off in offs {
-            if sent_this_pass >= MAX_SENDS_PER_PASS
-                || self.outbox.lock().unwrap().check_rows_waiting(now) >= MAX_WAITING_ON_OFF
-            {
-                break;
+    }
+
+    /// Log the daily windows among `windows` that a button test held back (D-101) as skipped.
+    fn check_log_held(
+        sent: &mut Vec<SentRow>,
+        contact: &NodeId,
+        pair: &mut Pair,
+        windows: u8,
+        now: u64,
+        offset: i32,
+    ) {
+        for w in (0..WINDOWS.len()).filter(|w| pair.held_mask & windows & (1 << w) != 0) {
+            let day = pair.prog_day.clone();
+            let planned = planned_secs(contact, &day, w);
+            // A clock set back can bring the same day, and with it the same window, again.
+            let logged = sent.iter().any(|row| {
+                row.peer == *contact
+                    && row.day == day
+                    && row.planned == planned
+                    && row.last_error.as_deref() == Some("button_test_waiting")
+            });
+            if logged {
+                continue;
             }
-            if self
-                .check_queue(
-                    off.to,
-                    wire_text("off", &off.tester, false, None, None),
-                    PROBE_TTL_MS,
-                ) // iroh trial (D-97)
-                .await
-                .is_ok()
-            {
-                sent_this_pass += 1;
-                let mut inner = self.check.inner.lock().unwrap();
-                inner
-                    .stored
-                    .off_sends
-                    .retain(|pending| !(pending.to == off.to && pending.tester == off.tester));
-                self.check.save_locked(&self.identity, &mut inner);
+            // Not later than the end of its day, however long the app did not run after it.
+            let at = local_ms(&day, 86_400, offset).map_or(now, |end| end.min(now));
+            sent.push(SentRow::skipped(
+                *contact,
+                pair.peer_tester.clone().unwrap_or_default(),
+                pair.next_seq,
+                (day, planned),
+                at,
+                "button_test_waiting",
+            ));
+            pair.next_seq = pair.next_seq.saturating_add(1);
+        }
+    }
+
+    /// Log a probe: queued under `message_id`, or ended without one (`end`: result, reason).
+    fn check_note_probe(
+        stored: &mut Stored,
+        probe: ProbeAction,
+        now: u64,
+        message_id: Option<Uuid>,
+        end: Option<(&str, &str)>,
+    ) {
+        if let Some(pair) = stored.pairs.get_mut(&probe.to) {
+            pair.waiting_probe = message_id.or(pair.waiting_probe);
+            if probe.button.is_some() {
+                pair.button_next_seq = pair.button_next_seq.saturating_add(1);
             }
         }
-        for on in ons {
-            if sent_this_pass >= MAX_SENDS_PER_PASS
-                || self.outbox.lock().unwrap().check_rows_waiting(now) >= MAX_WAITING_ON_OFF
-            {
-                break;
-            }
-            let text = wire_text("on", &self.check_tester_or_default(), on.answer, None, None);
-            if let Ok(message_id) = self.check_queue(on.to, text, PROBE_TTL_MS).await {
-                // iroh trial (D-97)
-                sent_this_pass += 1;
-                let mut inner = self.check.inner.lock().unwrap();
-                if let Some(pair) = inner.stored.pairs.get_mut(&on.to) {
-                    pair.pending_on = Some(PendingSend {
-                        message_id,
-                        day: today.clone(),
-                    });
-                    pair.we_on = true;
-                    pair.need_on = false;
-                    pair.on_answer = false;
-                }
-                self.check.save_locked(&self.identity, &mut inner);
-            }
-        }
+        stored.sent.push(SentRow {
+            peer: probe.to,
+            to_tester: probe.to_tester,
+            seq: probe.seq,
+            planned: probe.planned,
+            queued_ms: probe.button.unwrap_or(now),
+            day: probe.day,
+            message_id: message_id.unwrap_or_default(),
+            left_ms: None,
+            over: None,
+            internet_ms: None,
+            receipt_ms: None,
+            tries: 0,
+            last_error: end.map(|(_, reason)| reason.into()),
+            result: end.map(|(result, _)| result.into()),
+            reported: false,
+            by: probe.button.map(|_| "button".into()),
+        });
     }
 
     fn check_tester_or_default(&self) -> String {
@@ -1543,6 +2006,73 @@ impl State {
             .unwrap_or_default()
     }
 
+    /// Waiting answer places in use: queued `on` answers plus waiting `off` notes.
+    fn waiting_answer_count(stored: &Stored) -> usize {
+        stored.off_waiting.len()
+            + stored
+                .pairs
+                .values()
+                .filter(|pair| pair.pending_on.is_some() && pair.pending_on_answer)
+                .count()
+    }
+
+    /// Waiting first-`on` places in use.
+    fn waiting_first_count(stored: &Stored) -> usize {
+        stored
+            .pairs
+            .values()
+            .filter(|pair| pair.pending_on.is_some() && !pair.pending_on_answer)
+            .count()
+    }
+
+    /// Record a queued `on` (first note or answer) for its contact.
+    fn check_note_on_queued(
+        stored: &mut Stored,
+        to: NodeId,
+        message_id: Uuid,
+        today: &str,
+        now: u64,
+        answer: bool,
+    ) {
+        if let Some(pair) = stored.pairs.get_mut(&to) {
+            pair.pending_on = Some(PendingSend {
+                message_id,
+                day: today.to_owned(),
+                queued_ms: now,
+            });
+            pair.pending_on_answer = answer;
+            pair.we_on = true;
+            pair.need_on = false;
+            pair.on_answer = false;
+            pair.last_on_try_ms = Some(now);
+            if pair.on_attempt_day != today {
+                pair.on_attempt_day.clone_from(&today.to_owned());
+                pair.on_attempts_today = 0;
+            }
+            pair.on_attempts_today = pair.on_attempts_today.saturating_add(1);
+        }
+    }
+
+    /// Settle waiting `off` notes whose outbox row is finished, gone or past its lifetime
+    /// by the real clock (the outbox row's own clock, as in `check_resolve_pending_on`).
+    fn check_resolve_off_waiting(
+        stored: &mut Stored,
+        infos: &BTreeMap<Uuid, crate::outbox::CheckEntryInfo>,
+        now: u64,
+    ) -> bool {
+        let real_now = crate::outbox::now_ms().unwrap_or(now);
+        let before = stored.off_waiting.len();
+        stored.off_waiting.retain(|_, message_id| {
+            infos.get(message_id).is_some_and(|info| {
+                !matches!(
+                    info.state,
+                    DeliveryState::Delivered | DeliveryState::Expired | DeliveryState::Cancelled
+                ) && real_now < info.expires_at_ms
+            })
+        });
+        stored.off_waiting.len() != before
+    }
+
     fn check_resolve_pending_on(
         &self,
         stored: &mut Stored,
@@ -1551,45 +2081,69 @@ impl State {
         today: &str,
     ) -> bool {
         let mut dirty = false;
-        let offset = stored.device.utc_offset_secs;
+        let real_now = crate::outbox::now_ms().ok();
         for pair in stored.pairs.values_mut() {
             let Some(pending) = pair.pending_on.clone() else {
                 continue;
             };
+            let was_answer = pair.pending_on_answer;
+            // Past this note's own lifetime (2 h first notes, 24 h answers; a legacy
+            // pending `on` has no queue time and always counts as aged out).
+            let ttl_ms = if was_answer {
+                ANSWER_TTL_MS
+            } else {
+                FIRST_ON_TTL_MS
+            };
+            let aged_out =
+                pending.queued_ms == 0 || now >= pending.queued_ms.saturating_add(ttl_ms);
+            let expire = |pair: &mut Pair| {
+                // An answer owed (the peer's `on` arrived while ours was in flight)
+                // goes out on the next pass, not after the retry delay. When the
+                // expired note was itself an answer and nothing new is owed, the
+                // answer is retried after the delay: its 24 h lifetime and the delay
+                // keep it from looping fast (the daily limit does not apply).
+                let owed = pair.need_on && pair.on_answer;
+                pair.pending_on = None;
+                pair.pending_on_answer = false;
+                pair.we_on = false;
+                pair.need_on = true;
+                pair.on_answer = was_answer || owed;
+                pair.on_next_try_ms = (!owed).then(|| now.saturating_add(ON_RETRY_DELAY_MS));
+                pair.on_retry_day = None;
+                pair.on_retry_count = 0;
+            };
             match infos.get(&pending.message_id) {
                 Some(info) if info.state == DeliveryState::Delivered => {
                     pair.pending_on = None;
+                    pair.pending_on_answer = false;
                     pair.we_on = true;
-                    pair.need_on = false;
+                    // Keep an answer owed from a peer `on` that arrived while ours was
+                    // still in flight (both phones turned on at the same moment).
+                    if !(pair.need_on && pair.on_answer) {
+                        pair.need_on = false;
+                    }
+                    pair.on_next_try_ms = None;
+                    pair.on_retry_day = None;
                     pair.on_retry_count = 0;
                     dirty = true;
                 }
                 Some(info)
                     if info.state == DeliveryState::Expired
                         || info.state == DeliveryState::Cancelled
-                        || now >= info.expires_at_ms =>
+                        || real_now.is_some_and(|real| real >= info.expires_at_ms) =>
                 {
-                    let wait_days: u64 = match pair.on_retry_count {
-                        0 => 1,
-                        1 => 3,
-                        _ => 7,
-                    };
-                    pair.on_retry_count = pair.on_retry_count.saturating_add(1);
-                    pair.pending_on = None;
-                    pair.we_on = false;
-                    pair.need_on = true;
-                    pair.on_retry_day = Some(day_string(
-                        now.saturating_add(wait_days * DAY_MS as u64),
-                        offset,
-                    ));
+                    // Expired/cancelled by the outbox, or past its lifetime by the real
+                    // (outbox) clock: an `Unconfirmed` row otherwise holds its place for
+                    // a day past its lifetime. Expiring by this clock alone is avoided
+                    // (the clocks need not agree), but the real-clock arm is the row's
+                    // own lifetime. The aged check below handles a gone row.
+                    expire(pair);
                     dirty = true;
                 }
                 Some(_) => {}
                 None => {
-                    if pending.day != today {
-                        pair.pending_on = None;
-                        pair.we_on = false;
-                        pair.need_on = true;
+                    if aged_out || pending.day != today {
+                        expire(pair);
                         dirty = true;
                     }
                 }
@@ -1607,87 +2161,116 @@ impl State {
     ) -> bool {
         let mut dirty = false;
         for row in stored.sent.iter_mut() {
-            if row.result.is_some() || row.message_id.is_nil() {
-                continue;
-            }
-            if let Some(secs) = internet_seen.get(&row.message_id)
-                && row.internet_ms.is_none()
-            {
-                row.internet_ms = Some(*secs * 1000);
-                dirty = true;
-            }
-            let Some(info) = infos.get(&row.message_id) else {
-                // M5: the outbox row was swept before its result was recorded (e.g., phone off
-                // >24h). Finalise as expired and release `waiting_probe` so the contact does not
-                // get stuck skipping every future probe.
-                row.result = Some("expired".into());
-                if row.last_error.is_none() {
-                    row.last_error = Some("missing".into());
-                }
-                if let Some(pair) = stored.pairs.get_mut(&row.peer)
-                    && pair.waiting_probe == Some(row.message_id)
-                {
-                    pair.waiting_probe = None;
-                }
-                dirty = true;
-                continue;
-            };
-            if info.attempts > row.tries {
-                row.tries = info.attempts;
-                dirty = true;
-            }
-            let new_error = info.last_error.map(failure_name).map(str::to_owned);
-            if new_error != row.last_error {
-                row.last_error = new_error;
-                dirty = true;
-            }
-            // L5: pick the earliest departure across local and internet, and never overwrite an
-            // earlier recorded departure after a restart/retry.
-            let candidate = match (info.left, row.internet_ms) {
-                (Some(left), Some(inet)) => {
-                    if inet < left.at_ms {
-                        Some((inet, "internet"))
-                    } else {
-                        Some((left.at_ms, over_name(left.over)))
-                    }
-                }
-                (Some(left), None) => Some((left.at_ms, over_name(left.over))),
-                (None, Some(inet)) => Some((inet, "internet")),
-                (None, None) => None,
-            };
-            if let Some((at_ms, over)) = candidate
-                && row.left_ms.is_none_or(|prev| at_ms < prev)
-            {
-                row.left_ms = Some(at_ms);
-                row.over = Some(over.into());
-                dirty = true;
-            }
-            if info.state == DeliveryState::Delivered {
-                row.result = Some("delivered".into());
-                row.receipt_ms = info.confirmed_ms.or(Some(now));
-                if row.over.is_none() {
-                    row.over = Some("other".into());
-                    row.left_ms = info.last_attempt_ms.or(row.left_ms);
-                }
-                row.last_error = None;
-                dirty = true;
-            } else if info.state == DeliveryState::Expired
-                || info.state == DeliveryState::Cancelled
-                || now >= info.expires_at_ms
-            {
-                row.result = Some("expired".into());
-                if info.state == DeliveryState::Cancelled {
-                    row.last_error = Some("cancelled".into());
-                }
-                dirty = true;
-            }
-            if row.result.is_some()
-                && let Some(pair) = stored.pairs.get_mut(&row.peer)
-                && pair.waiting_probe == Some(row.message_id)
-            {
+            dirty |= Self::check_settle_row(row, infos, internet_seen, now);
+        }
+        // A place is held by an unfinished row only. One without a row (the clean-up can drop
+        // it) would otherwise block its contact for good.
+        let waiting: BTreeSet<Uuid> = stored
+            .sent
+            .iter()
+            .filter(|row| row.result.is_none())
+            .map(|row| row.message_id)
+            .collect();
+        for pair in stored.pairs.values_mut() {
+            if pair.waiting_probe.is_some_and(|id| !waiting.contains(&id)) {
                 pair.waiting_probe = None;
                 dirty = true;
             }
+        }
+        dirty
+    }
+
+    /// Bring one sent row up to date with its outbox entry and the relay notes. `true` when it
+    /// changed. Also used on copies by [`Self::check_status`].
+    fn check_settle_row(
+        row: &mut SentRow,
+        infos: &BTreeMap<Uuid, crate::outbox::CheckEntryInfo>,
+        internet_seen: &BTreeMap<Uuid, u64>,
+        now: u64,
+    ) -> bool {
+        if row.message_id.is_nil() {
+            return false;
+        }
+        let relay_ms = internet_seen.get(&row.message_id).map(|secs| secs * 1000);
+        if row.result.is_some() {
+            // A quick receipt can come before the relay's acceptance is noted; the row then
+            // ended with the way unknown (`other`). The note corrects it (D-101).
+            if row.reported || row.over.as_deref() != Some("other") || row.internet_ms.is_some() {
+                return false;
+            }
+            let Some(at_ms) = relay_ms else {
+                return false;
+            };
+            row.internet_ms = Some(at_ms);
+            row.left_ms = Some(row.left_ms.map_or(at_ms, |left| left.min(at_ms)));
+            row.over = Some("internet".into());
+            return true;
+        }
+        let mut dirty = false;
+        if relay_ms.is_some() && row.internet_ms.is_none() {
+            row.internet_ms = relay_ms;
+            dirty = true;
+        }
+        let Some(info) = infos.get(&row.message_id) else {
+            // M5: the outbox row was swept before its result was recorded (e.g., phone off
+            // >24h). Finalise as expired and release `waiting_probe` so the contact does not
+            // get stuck skipping every future probe.
+            row.result = Some("expired".into());
+            if row.last_error.is_none() {
+                row.last_error = Some("missing".into());
+            }
+            return true;
+        };
+        if info.attempts > row.tries {
+            row.tries = info.attempts;
+            dirty = true;
+        }
+        let new_error = info.last_error.map(failure_name).map(str::to_owned);
+        if new_error != row.last_error {
+            row.last_error = new_error;
+            dirty = true;
+        }
+        // L5: pick the earliest departure across local and internet, and never overwrite an
+        // earlier recorded departure after a restart/retry.
+        let candidate = match (info.left, row.internet_ms) {
+            (Some(left), Some(inet)) => {
+                if inet < left.at_ms {
+                    Some((inet, "internet"))
+                } else {
+                    Some((left.at_ms, over_name(left.over)))
+                }
+            }
+            (Some(left), None) => Some((left.at_ms, over_name(left.over))),
+            (None, Some(inet)) => Some((inet, "internet")),
+            (None, None) => None,
+        };
+        if let Some((at_ms, over)) = candidate
+            && row.left_ms.is_none_or(|prev| at_ms < prev)
+        {
+            row.left_ms = Some(at_ms);
+            row.over = Some(over.into());
+            dirty = true;
+        }
+        if info.state == DeliveryState::Delivered {
+            row.result = Some("delivered".into());
+            row.receipt_ms = info.confirmed_ms.or(Some(now));
+            if row.over.is_none() {
+                row.over = Some("other".into());
+                row.left_ms = info.last_attempt_ms.or(row.left_ms);
+            }
+            row.last_error = None;
+            dirty = true;
+        } else if info.state == DeliveryState::Expired
+            || info.state == DeliveryState::Cancelled
+            || now >= info.expires_at_ms
+            || (info.state == DeliveryState::Unconfirmed
+                && crate::outbox::now_ms().is_ok_and(|real| real >= info.expires_at_ms))
+        {
+            row.result = Some("expired".into());
+            if info.state == DeliveryState::Cancelled {
+                row.last_error = Some("cancelled".into());
+            }
+            dirty = true;
         }
         dirty
     }
@@ -1742,6 +2325,9 @@ impl State {
             }
             if let Some(error) = &row.last_error {
                 value["failure"] = json!(error);
+            }
+            if let Some(by) = &row.by {
+                value["by"] = json!(by);
             }
             value
         };
@@ -1903,22 +2489,36 @@ impl State {
                 if sent.is_empty() && got.is_empty() && phone.is_empty() && direct_part.is_empty() {
                     break;
                 }
-                let oldest = [
-                    (sent.first().map_or(u64::MAX, |r| r.2), 0),
-                    (got.first().map_or(u64::MAX, |r| r.2), 1),
-                    (phone.first().map_or(u64::MAX, |r| r.2), 2),
-                    (direct_part.first().map_or(u64::MAX, |r| r.2), 3), // iroh trial (D-97)
-                ]
-                .into_iter()
-                .min()
-                .expect("a row to trim");
-                match oldest.1 {
+                // Rows of button tests go first (D-101), then whatever is oldest.
+                let button = |rows: &[(usize, Value, u64)], list: u8| {
+                    let button = rows.iter().enumerate();
+                    button
+                        .filter(|(_, r)| r.1["seq"].as_u64() >= Some(BUTTON_SEQ_BASE))
+                        .map(|(i, r)| (r.2, list, i))
+                        .min()
+                };
+                let button = [button(&sent, 0), button(&got, 1)]
+                    .into_iter()
+                    .flatten()
+                    .min();
+                let (_, list, index) = button.unwrap_or_else(|| {
+                    [
+                        (sent.first().map_or(u64::MAX, |r| r.2), 0, 0),
+                        (got.first().map_or(u64::MAX, |r| r.2), 1, 0),
+                        (phone.first().map_or(u64::MAX, |r| r.2), 2, 0),
+                        (direct_part.first().map_or(u64::MAX, |r| r.2), 3, 0), // iroh trial (D-97)
+                    ]
+                    .into_iter()
+                    .min()
+                    .expect("a row to trim")
+                });
+                match list {
                     0 => {
-                        let (i, _, _) = sent.remove(0);
+                        let (i, _, _) = sent.remove(index);
                         trimmed_indices.push((0, i));
                     }
                     1 => {
-                        let (i, _, _) = got.remove(0);
+                        let (i, _, _) = got.remove(index);
                         trimmed_indices.push((1, i));
                     }
                     2 => {
@@ -1938,6 +2538,17 @@ impl State {
     /// display on this phone; never sent anywhere.
     pub(crate) fn check_status(&self) -> Value {
         let contacts = self.check_contacts();
+        // Asked once a second while a button test runs: it writes nothing and takes the locks
+        // one after the other, each released before the next, and the check lock last (as the
+        // pass does; see `check_has_way`).
+        let ways: BTreeMap<NodeId, bool> = contacts
+            .iter()
+            .map(|contact| (*contact, self.check_has_way(contact)))
+            .collect();
+        let bindings = self.check.internet_bindings.lock().unwrap().clone();
+        let infos = self.outbox.lock().unwrap().check_entry_infos();
+        let internet_seen = self.check.internet_seen.lock().unwrap().clone();
+        let now = self.check.now();
         let inner = self.check.inner.lock().unwrap();
         let stored = &inner.stored;
         // Not `available()`: it would lock the inner mutex again while this guard is held.
@@ -1952,6 +2563,119 @@ impl State {
             .copied()
             .filter(|id| !taking.contains(id))
             .collect();
+        // One entry per contact while the switch is on (empty while it is off: with no
+        // pair state of our own there is no honest per-contact state), in the same sorted
+        // order: taking_part, waiting_answer (our note was delivered, no answer yet),
+        // waiting_delivery (our note is really on its way: queued in the outbox, or due
+        // to queue on the next pass), waiting_retry (an expired note is in its retry
+        // wait, or today's attempts are used up: nothing is on its way), no_way (no path
+        // and no internet link now), off (they told us they turned it off). IDs only;
+        // never sent anywhere.
+        let people: Vec<Value> = if !(stored.on && !inner.damaged) {
+            Vec::new()
+        } else {
+            let today = day_string(now, stored.device.utc_offset_secs);
+            contacts
+                .iter()
+                .map(|id| {
+                    let pair = stored.pairs.get(id);
+                    let way = ways.get(id).copied().unwrap_or(false);
+                    let state = if pair.is_some_and(|pair| pair.peer_off) {
+                        "off"
+                    } else if pair.is_some_and(Self::taking_part) {
+                        "taking_part"
+                    } else if pair.is_some_and(|pair| pair.pending_on.is_some())
+                        || stored.off_waiting.contains_key(id)
+                    {
+                        "waiting_delivery"
+                    } else if pair.is_some_and(|pair| pair.we_on && !pair.need_on) {
+                        "waiting_answer"
+                    } else if !way {
+                        "no_way"
+                    } else if pair.is_some_and(|pair| pair.need_on) {
+                        let attempts = pair
+                            .map(|pair| {
+                                if pair.on_attempt_day == today {
+                                    pair.on_attempts_today
+                                } else {
+                                    0
+                                }
+                            })
+                            .unwrap_or(0);
+                        let retry_wait = pair.is_some_and(|pair| {
+                            pair.on_next_try_ms.is_some_and(|at| {
+                                at > now && at <= now.saturating_add(ON_RETRY_DELAY_MS)
+                            })
+                        });
+                        // Answers are never gated by the daily limit, so exhausted
+                        // attempts only make first notes wait.
+                        let attempts_wait = attempts >= MAX_ON_ATTEMPTS_PER_DAY
+                            && pair.is_some_and(|pair| !pair.on_answer);
+                        if retry_wait || attempts_wait {
+                            "waiting_retry"
+                        } else {
+                            "waiting_delivery"
+                        }
+                    } else if stored.on {
+                        "waiting_delivery"
+                    } else {
+                        "no_way"
+                    };
+                    // The row as the next pass will leave it. One queued after `infos` was read
+                    // is not in there yet and stays as it is.
+                    let settled = |row: &SentRow| {
+                        let mut row = row.clone();
+                        if row.result.is_some() || infos.contains_key(&row.message_id) {
+                            Self::check_settle_row(&mut row, &infos, &internet_seen, now);
+                        }
+                        row
+                    };
+                    let took =
+                        |row: &SentRow| row.receipt_ms.map(|at| at.saturating_sub(row.queued_ms));
+                    let mut rows = stored.sent.iter().rev().filter(|row| row.peer == *id);
+                    let test = if let Some(pressed) = stored.later_button.get(id) {
+                        // With a way there, it is a place that is missing.
+                        json!({"started_ms": pressed, "stage": "not_sent", "left_ms": null,
+                               "over": null, "took_ms": null,
+                               "error": way.then_some("probe_places_full")})
+                    } else {
+                        // The test the newest press is about, until the next press.
+                        let started = pair.and_then(|pair| pair.button_test_ms);
+                        rows.clone()
+                            .find(|row| {
+                                Some(row.queued_ms) == started
+                                    && row.result.as_deref() != Some("skipped")
+                            })
+                            .map(settled)
+                            .map_or(Value::Null, |row| {
+                                let stage = match row.result.as_deref() {
+                                    Some("delivered") => "arrived",
+                                    Some(_) => "not_arrived",
+                                    None if row.left_ms.is_none() => "not_sent",
+                                    None if row.over.as_deref() == Some("internet") => "at_relay",
+                                    None => "left",
+                                };
+                                let error =
+                                    row.last_error.as_ref().filter(|_| stage == "not_arrived");
+                                json!({"started_ms": row.queued_ms, "stage": stage,
+                                       "left_ms": row.left_ms, "over": row.over,
+                                       "took_ms": took(&row), "error": error})
+                            })
+                    };
+                    // The last probe that ended, by the button or the programme.
+                    let last = rows
+                        .find_map(|row| {
+                            let row = settled(row);
+                            let result = row.result.as_deref().filter(|r| *r != "skipped")?;
+                            Some(json!({"at_ms": row.queued_ms, "over": row.over,
+                                        "took_ms": took(&row), "result": result}))
+                        })
+                        .unwrap_or(Value::Null);
+                    json!({"id": id, "state": state, "internet_set_up": bindings.contains(id),
+                           "last": last, "test": test})
+                })
+                .collect()
+        };
         json!({
             "available": available,
             "on": stored.on && !inner.damaged,
@@ -1960,6 +2684,7 @@ impl State {
             "tester_display": stored.credentials.as_ref().map(|c| tester_display(&c.tester)),
             "taking_part": taking,
             "not_taking_part": not_taking,
+            "people": people,
             "last_upload_ms": stored.last_upload_ms,
             "last_report": stored.last_report.clone().unwrap_or(Value::Null),
             "delete_pending": !stored.pending_deletes.is_empty(),
@@ -2039,6 +2764,7 @@ impl State {
         let _guard = self.check.pass_lock.lock().await;
         let now = self.check.now();
         let mut was_on = false;
+        let mut cancel_off_rows: Vec<Uuid> = Vec::new();
         let clip = |value: String| {
             value
                 .chars()
@@ -2086,6 +2812,11 @@ impl State {
                     }
                     stored.last_upload_ms = None;
                     stored.off_sends.clear();
+                    stored.later_button.clear();
+                    stored.last_button_press_ms = None;
+                    // Turning on cancels waiting `off` notes (queued rows too, below).
+                    cancel_off_rows.extend(stored.off_waiting.values().copied());
+                    stored.off_waiting.clear();
                 }
             } else if stored.on {
                 was_on = true;
@@ -2102,6 +2833,10 @@ impl State {
                     .collect();
                 stored.on = false;
                 stored.pairs.clear();
+                // Waiting check rows are cancelled below, so no `off` note is waiting.
+                stored.off_waiting.clear();
+                stored.later_button.clear();
+                stored.last_button_press_ms = None;
                 stored.sent.clear();
                 stored.got.clear();
                 stored.phone.clear();
@@ -2131,6 +2866,16 @@ impl State {
             ensure!(!inner.damaged, "delivery check is unavailable");
         }
         if on {
+            // Cancel the waiting `off` rows captured at turn-on before the pass queues
+            // fresh `on`s, so a stale `off` cannot land after them.
+            if !cancel_off_rows.is_empty()
+                && let Ok(real_now) = crate::outbox::now_ms()
+            {
+                let mut outbox = self.outbox.lock().unwrap();
+                for id in &cancel_off_rows {
+                    let _ = outbox.cancel_app(&check_channel(), *id, real_now);
+                }
+            }
             self.check.wake.notify_one();
             self.check_pass_inner().await;
         } else if was_on {
@@ -2271,6 +3016,97 @@ impl State {
         json!({"outcome": outcome})
     }
 
+    /// "Send a test message now" (D-101): note a test for every contact taking part and ask the
+    /// silent ones again; the ordinary pass then sends both within its own places, limits and
+    /// order. One test per contact waits at a time, and 30 seconds lie between two presses.
+    pub(crate) async fn check_test_now(&self) -> Result<Value> {
+        let _guard = self.check.pass_lock.lock().await;
+        let now = self.check.now();
+        {
+            let inner = self.check.inner.lock().unwrap();
+            ensure!(
+                !inner.damaged && inner.stored.on,
+                "delivery check is unavailable"
+            );
+            // A press "in the future" means the clock was set back: it blocks nothing.
+            if inner.stored.last_button_press_ms.is_some_and(|last| {
+                now.checked_sub(last)
+                    .is_some_and(|gone| gone < TEST_NOW_COOLDOWN_MS)
+            }) {
+                bail!("cooldown");
+            }
+        }
+        // Settle what has ended since the last pass, so it is not "still waiting".
+        self.check_pass_inner().await;
+        let contacts = self.check_contacts();
+        let ways: BTreeSet<NodeId> = contacts
+            .iter()
+            .copied()
+            .filter(|id| self.check_has_way(id))
+            .collect();
+        let (mut noted, mut still_waiting, mut not_sent) = (Vec::new(), Vec::new(), Vec::new());
+        {
+            let mut inner = self.check.inner.lock().unwrap();
+            let stored = &mut inner.stored;
+            for id in contacts {
+                let waiting = stored.pairs.get(&id).and_then(|pair| pair.waiting_probe);
+                let waiting_since = stored.later_button.get(&id).copied().or_else(|| {
+                    let row = stored
+                        .sent
+                        .iter()
+                        .find(|row| Some(row.message_id) == waiting);
+                    row.map(|row| row.queued_ms)
+                });
+                if let Some(pair) = stored.pairs.get_mut(&id) {
+                    if Self::taking_part(pair) {
+                        pair.button_test_ms = waiting_since.or(Some(now));
+                    } else if waiting_since.is_none() {
+                        pair.button_test_ms = None;
+                    }
+                }
+                match stored.pairs.get_mut(&id) {
+                    Some(pair) if Self::taking_part(pair) => {
+                        if waiting_since.is_some() {
+                            still_waiting.push(id);
+                        } else {
+                            stored.later_button.insert(id, now);
+                            noted.push(id);
+                        }
+                        continue;
+                    }
+                    // The pass above has put today's count of questions right.
+                    Some(pair)
+                        if !pair.peer_off
+                            && pair.pending_on.is_none()
+                            && ways.contains(&id)
+                            && pair.on_attempts_today < MAX_ON_ATTEMPTS_PER_DAY
+                            && pair.last_on_try_ms.is_none_or(|at| {
+                                now.checked_sub(at)
+                                    .is_none_or(|gone| gone >= BUTTON_REASK_MS)
+                            }) =>
+                    {
+                        pair.need_on = true;
+                        pair.on_next_try_ms = None;
+                    }
+                    _ => {}
+                }
+                not_sent.push(id);
+            }
+            stored.last_button_press_ms = Some(now);
+            self.check.save_locked(&self.identity, &mut inner);
+        }
+        self.check_pass_inner().await;
+        let inner = self.check.inner.lock().unwrap();
+        ensure!(!inner.damaged, "delivery check is unavailable");
+        let (later, sent): (Vec<NodeId>, Vec<NodeId>) = noted
+            .into_iter()
+            .partition(|id| inner.stored.later_button.contains_key(id));
+        Ok(
+            json!({"sent": sent, "later": later, "still_waiting": still_waiting,
+                  "not_sent": not_sent, "next_press_ms": now + TEST_NOW_COOLDOWN_MS}),
+        )
+    }
+
     /// Record the host's upload outcome. A sealed report stays stored, unchanged, until its
     /// upload succeeds, so a retry sends the same bytes under the same id.
     pub(crate) fn check_uploaded(
@@ -2352,6 +3188,17 @@ impl super::Node {
     /// Build one more report now and report only the outcome (delivery check (D-94)).
     pub async fn check_send_now(&self) -> Value {
         self.state.check_send_now().await
+    }
+
+    /// Queue a manual test message to every contact taking part (delivery check (D-101)).
+    pub async fn check_test_now(&self) -> Result<Value> {
+        self.state.check_test_now().await
+    }
+
+    /// delivery check (D-101), tests only: set contacts with an active internet binding.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn check_set_internet_bindings_for_test(&self, peers: BTreeSet<NodeId>) {
+        self.state.set_internet_bindings(peers);
     }
 
     /// Record an upload outcome (delivery check (D-94)).

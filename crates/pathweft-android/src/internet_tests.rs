@@ -3142,3 +3142,159 @@ fn delivery_check_probe_travels_over_the_internet() {
     }
     let _ = a_id;
 }
+
+/// delivery check (D-101): `check_test_now` sends a real probe over the lab internet relay,
+/// reports `internet_set_up: true` and `stage: "arrived"` with `over: "internet"` in
+/// `check_status`, marks the report row `"by": "button"`, and never leaks into chat or inbox
+/// or exposes the upload key.
+/// The way of a test is known as soon as the first relay took it, not when all have answered:
+/// a receipt can come in between.
+#[test]
+fn delivery_check_test_is_at_a_relay_once_the_first_one_took_it() {
+    let lab = Lab::new();
+    let (mut a, mut b) = pair(&lab);
+    let today = (now() - now() % 86_400 + 1_000) * 1000;
+    for phone in [&mut a, &mut b] {
+        let node = &phone.b.host.as_ref().unwrap().node;
+        node.check_set_owner_key_for_test([9; 32]);
+        node.check_set_now_for_test(today);
+        phone.call(
+            "check_set",
+            json!({"on": true, "utc_offset": 0, "phone_model": "lab phone",
+                   "android_version": "17", "app_version": "0.3.18", "delete_results": false}),
+        );
+    }
+    let state = |phone: &mut Phone| {
+        phone.call("check_next_upload", json!({}));
+        phone.call("check_status", json!({}))["people"][0].clone()
+    };
+    wait(|| state(&mut a)["state"] == "taking_part" && state(&mut b)["state"] == "taking_part");
+    // Nobody confirms, and the relay that is asked last (they go by address) does not answer.
+    b.call("stop", json!({}));
+    let mut relays: Vec<&LabRelay> = lab.relays.iter().collect();
+    relays.sort_by_key(|relay| relay.url());
+    let taken = || relays[0].events.lock().unwrap().len();
+    // Receipts of the pairing go first and would wait for the silent relay too.
+    let mut quiet = (taken(), Instant::now());
+    wait(|| {
+        if taken() != quiet.0 {
+            quiet = (taken(), Instant::now());
+        }
+        quiet.1.elapsed() > Duration::from_secs(4)
+    });
+    relays[1].silent.store(1_000, Ordering::Relaxed);
+    let before = taken();
+    let reply = a.call("check_test_now", json!({}));
+    assert_eq!(reply["sent"].as_array().unwrap().len(), 1, "{reply}");
+    wait(|| taken() > before);
+    let since = Instant::now();
+    wait(|| state(&mut a)["test"]["stage"] == "at_relay");
+    // The silent relay is given up after 5 seconds at the earliest.
+    assert!(
+        since.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        since.elapsed()
+    );
+}
+
+#[test]
+fn delivery_check_test_now_travels_over_the_internet() {
+    fn today_ms(secs: u64) -> u64 {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        (now - now % 86_400 + secs) * 1000
+    }
+    let lab = Lab::new();
+    let (mut a, mut b) = pair(&lab);
+    for phone in [&mut a, &mut b] {
+        phone
+            .b
+            .host
+            .as_ref()
+            .unwrap()
+            .node
+            .check_set_owner_key_for_test([9; 32]);
+        phone
+            .b
+            .host
+            .as_ref()
+            .unwrap()
+            .node
+            .check_set_now_for_test(today_ms(1_000));
+        let on = phone.call(
+            "check_set",
+            json!({"on": true, "utc_offset": 0, "phone_model": "lab phone",
+                   "android_version": "17", "app_version": "0.3.18", "delete_results": false}),
+        );
+        assert_eq!(on["on"], true);
+    }
+    let b_id = b.own["id"].as_str().unwrap().to_owned();
+    // Wait for pairing over the lab relay. Setting time at 1_000 s (before 02:30 window) keeps
+    // daily probes from firing so only the button probe runs.
+    wait(|| {
+        a.call("check_next_upload", json!({}));
+        b.call("check_next_upload", json!({}));
+        let status = a.call("check_status", json!({}));
+        status["people"].as_array().is_some_and(|people| {
+            people.iter().any(|p| {
+                p["id"] == json!(b_id)
+                    && p["state"] == "taking_part"
+                    && p["internet_set_up"] == true
+            })
+        })
+    });
+    let reply = a.call("check_test_now", json!({}));
+    assert_eq!(reply["sent"], json!([b_id]), "{reply}");
+    assert_eq!(reply["later"], json!([]));
+    assert_eq!(reply["still_waiting"], json!([]));
+    assert_eq!(reply["not_sent"], json!([]));
+    assert!(reply["next_press_ms"].as_u64().is_some(), "{reply}");
+    assert!(
+        !reply.to_string().contains("upload_key"),
+        "upload_key leaked in check_test_now: {reply}"
+    );
+    // Wait until A sees the button probe arrive over the internet (checking live status too).
+    wait(|| {
+        a.call("check_next_upload", json!({}));
+        b.call("check_next_upload", json!({}));
+        let status = a.call("check_status", json!({}));
+        status["people"].as_array().is_some_and(|people| {
+            people.iter().any(|p| {
+                p["id"] == json!(b_id)
+                    && p["test"]["stage"] == "arrived"
+                    && p["test"]["over"] == "internet"
+                    && p["test"]["took_ms"].as_u64().is_some()
+            })
+        })
+    });
+    // Advance to tomorrow so A writes its report and confirm `"by": "button"` is present.
+    for phone in [&mut a, &mut b] {
+        phone
+            .b
+            .host
+            .as_ref()
+            .unwrap()
+            .node
+            .check_set_now_for_test(today_ms(1_000) + 86_400_000);
+    }
+    wait(|| {
+        let next = a.call("check_next_upload", json!({}));
+        next["action"] == "put"
+    });
+    let status_after = a.call("check_status", json!({}));
+    let report_a = &status_after["last_report"];
+    let sent = report_a["sent"].as_array().unwrap();
+    assert!(
+        sent.iter()
+            .any(|r| r["by"] == "button" && r["result"] == "delivered" && r["over"] == "internet"),
+        "missing button internet row in report: {report_a}"
+    );
+    assert!(
+        !status_after.to_string().contains("upload_key"),
+        "upload_key leaked in check_status"
+    );
+    assert_eq!(a.rows(&b), json!([]), "a button probe reached A's chat");
+    assert_eq!(b.rows(&a), json!([]), "a button probe reached B's chat");
+}

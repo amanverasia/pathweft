@@ -13,4 +13,6 @@
     <color name="pw_on_wait">#FFFFFF</color>
     <color name="pw_wait_tint">#F9E7D8</color>
     <color name="pw_mark">#88471C</color>
+    <color name="pw_sky">#2F5CA8</color>
+    <color name="pw_sky_tint">#DFE8F7</color>
 </resources>

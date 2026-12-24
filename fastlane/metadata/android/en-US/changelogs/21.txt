@@ -1,0 +1,1 @@
+Fixed: testers who all turned on Help test delivery often did not find each other. New: Send a test message now shows for each person whether it was sent, which way it went and when it arrived. New map: people near you below, people you reach by internet above, or the same as a list. A dot shows a message moving.

@@ -227,7 +227,7 @@ class DeliveryCheckTest {
         assertEquals("On. Test number 7F3K-92QD. Results not sent yet.", toggleNotSent.text)
         val sentLink = onNotSentItems[1] as SettingsItem.Link
         assertEquals(SettingsTarget.DELIVERY_CHECK_SENT, sentLink.target)
-        assertEquals("What is sent", sentLink.title)
+        assertEquals("Tests and results", sentLink.title)
         assertNull(sentLink.text)
 
         // Available + on, last sent today at 09:14.
@@ -290,7 +290,7 @@ class DeliveryCheckTest {
         assertEquals("Show names in notifications", titles[changeKeysIdx + 1])
         assertEquals("Keep Pathweft running", titles[changeKeysIdx + 2])
         assertEquals("Help test delivery", titles[changeKeysIdx + 3])
-        assertEquals("What is sent", titles[changeKeysIdx + 4])
+        assertEquals("Tests and results", titles[changeKeysIdx + 4])
         assertEquals("Internet chat", titles[changeKeysIdx + 5])
     }
 
@@ -1085,7 +1085,7 @@ class DeliveryCheckTest {
     }
 
     @Test fun sendNowTextsAreTheWordsOnThePage() {
-        assertEquals("Send now", DeliveryCheckXmlTexts.text(DeliveryCheckMsg.SEND_NOW))
+        assertEquals("Send the results now", DeliveryCheckXmlTexts.text(DeliveryCheckMsg.SEND_NOW))
         assertEquals("Sending…", DeliveryCheckXmlTexts.text(DeliveryCheckMsg.SENDING))
         assertEquals("Sent.", DeliveryCheckXmlTexts.text(DeliveryCheckMsg.SEND_SENT))
         assertEquals("Nothing new to send.", DeliveryCheckXmlTexts.text(DeliveryCheckMsg.SEND_NOTHING_NEW))

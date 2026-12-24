@@ -1,0 +1,15 @@
+<resources>
+    <string name="network_moves_out">Message to %1$s left, by %2$s</string>
+    <string name="network_moves_out_unknown">Message to %1$s left</string>
+    <string name="network_moves_in">%1$s’s phone confirmed a message</string>
+    <string name="network_moves_test_out">Test message to %1$s left, by %2$s</string>
+    <string name="network_moves_test_out_unknown">Test message to %1$s left</string>
+    <string name="network_moves_test_in">%1$s’s phone confirmed a test message</string>
+    <string name="network_moves_over_bluetooth">Bluetooth</string>
+    <string name="network_moves_over_lan">the same Wi-Fi</string>
+    <string name="network_moves_over_direct_wifi">Wi-Fi without a router</string>
+    <string name="network_moves_over_internet">internet</string>
+    <string name="network_moves_over_other">another way</string>
+    <string name="network_moves_over_fixed">a fixed route</string>
+    <string name="network_moves_over_mailbox">a mailbox</string>
+</resources>

@@ -32,6 +32,8 @@ internal class Look(private val context: Context) {
     val wait = color(R.color.pw_wait)
     val onWait = color(R.color.pw_on_wait)
     val waitTint = color(R.color.pw_wait_tint)
+    val sky = color(R.color.pw_sky)
+    val skyTint = color(R.color.pw_sky_tint)
 
     private fun font(id: Int): Typeface = try { context.resources.getFont(id) } catch (_: Exception) { Typeface.DEFAULT }
     val text = font(R.font.dm_sans_text)

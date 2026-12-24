@@ -25,7 +25,7 @@ impl State {
 
     /// A nearby route to `id` exists (a direct hop or a discovery link),
     /// as opposed to a mailbox drop or the internet.
-    fn nearby_route(&self, id: &NodeId) -> bool {
+    pub(crate) fn nearby_route(&self, id: &NodeId) -> bool {
         let routed = self.router.lock().unwrap().next_hop(id).is_some();
         routed
             || self

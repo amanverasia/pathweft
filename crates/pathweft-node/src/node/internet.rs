@@ -114,6 +114,16 @@ impl Node {
 }
 
 impl State {
+    pub(crate) fn note_internet_move_out(&self, message_id: Uuid, contact: NodeId, test: bool) {
+        self.view.moved_out(
+            message_id,
+            contact,
+            outbox::now_ms().unwrap_or(0),
+            Some(network_view::MoveOver::Internet),
+            test,
+        );
+    }
+
     pub(crate) fn install_group_endpoint(
         &self,
         endpoint: &Arc<crate::internet::endpoint::Endpoint>,
@@ -253,6 +263,17 @@ impl State {
             copies
         })
     }
+    /// Whether an ordinary (non-group) text has an internet way to `peer` now: the same
+    /// rule the publisher applies (`InternetService::target`): a pinned, unblocked contact
+    /// with a current relay target. No group capability bit is required, unlike
+    /// `internet_membership`. The endpoint lock is released before `internet_peer` takes
+    /// the contacts/blocks locks, so no lock is held in the wrong order.
+    pub(crate) fn internet_text_way(&self, peer: NodeId) -> bool {
+        let endpoint = self.group_endpoint.lock().unwrap().upgrade();
+        self.internet_peer(peer).is_some()
+            && endpoint.is_some_and(|e| e.routes.relays_for(peer).is_some())
+    }
+
     /// 4.1 rules 1–3 for membership traffic (5B): internet chat on with a current worker, an
     /// active binding to this pinned, unblocked contact, and capability bit 1 both ways (D-87).
     pub(crate) fn internet_membership(&self, peer: NodeId) -> bool {
@@ -1006,7 +1027,12 @@ impl State {
             Payload::Receipt { message_id }
                 if retry.is_none() && self.internet_receipt_target(source, message_id) =>
             {
-                self.accept_receipt(message_id, source, packet.id)
+                self.accept_receipt_over(
+                    message_id,
+                    source,
+                    packet.id,
+                    Some(network_view::MoveOver::Internet),
+                )
             }
             Payload::ReceiptRequest { message_id }
                 if retry.is_none()

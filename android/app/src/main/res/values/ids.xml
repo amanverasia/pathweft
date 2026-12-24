@@ -150,4 +150,8 @@
     <item name="network_map_tray" type="id" />
     <item name="network_map_tray_toggle" type="id" />
     <item name="network_map_card" type="id" />
+    <item name="network_map_mode" type="id" />
+    <item name="network_map_bottom" type="id" />
+    <item name="network_map_latest" type="id" />
+    <item name="network_map_list" type="id" />
 </resources>
