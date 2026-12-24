@@ -57,8 +57,6 @@ class MainActivity : Activity() {
     /** The owner switched it off and the node is still ending. */
     private var stopping = false
     private var stoppingAt = 0L
-    /** The relay switch as the owner set it, until the node says the same. */
-    private var relay: Pair<Boolean, Long>? = null
     private var networkAt = 0L
     private var slowAt = 0L
     private var inboxAt = 0L
@@ -259,12 +257,6 @@ class MainActivity : Activity() {
 
     private fun show() {
         val running = NodeController.running && !stopping
-        var saved = try { JSONObject(NodeController.settings()).optBoolean("relay", true) } catch (_: Exception) { true }
-        var answer = reply
-        relay?.let { (wanted, at) ->
-            if (SystemClock.elapsedRealtime() - at > RELAY_MS || answer?.relay == wanted) relay = null
-            else { saved = wanted; answer = answer?.copy(relay = wanted) }
-        }
         val internet = NodeController.internet
         val screen = NetworkModel.build(NetworkInput(
             internet = internet,
@@ -273,9 +265,8 @@ class MainActivity : Activity() {
             changedContact = NodeController.snapshot.optString("internet_change").takeIf { it.isNotBlank() },
             running = running,
             starting = !stopping && start.starting(),
-            reply = answer.takeIf { running },
+            reply = reply.takeIf { running },
             contacts = contacts,
-            relayOn = saved,
             bluetooth = bluetoothInput(),
             wifiConnected = wifi,
             needs = Needs(NodeController.oldIdentity, NodeController.sessions.waitingRequests, invitations, start.localNetworkRefused),
@@ -346,14 +337,8 @@ class MainActivity : Activity() {
 
         override fun addPerson() = startActivity(Intent(this@MainActivity, AddPersonActivity::class.java))
 
-        override fun showMyCard() = ContactDialogs(this@MainActivity).showMyCard()
-
-        override fun setRelay(on: Boolean) {
-            relay = on to SystemClock.elapsedRealtime()
-            try { NodeController.submit("relay", JSONObject().put("enabled", on)) }
-            catch (_: java.util.concurrent.RejectedExecutionException) { relay = null }
-            show()
-        }
+        override fun showMyCard() =
+            startActivity(Intent(this@MainActivity, TogetherActivity::class.java).putExtra(TogetherActivity.OWN_CARD, true))
     }
 
     /** Android asks the owner itself; the phone needs the permission for Nearby devices to be allowed to ask. */
@@ -375,7 +360,6 @@ class MainActivity : Activity() {
         const val NETWORK_MS = 2_000L
         const val SLOW_MS = 2_000L
         const val INBOX_MS = 10_000L
-        const val RELAY_MS = 5_000L
         const val STOPPING_MS = 20_000L
         const val ENABLE_BLUETOOTH = 60
     }

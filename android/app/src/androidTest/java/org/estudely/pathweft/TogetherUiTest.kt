@@ -28,6 +28,7 @@ class TogetherUiTest {
         ContactNames.saveOwn(context, "Maya")
         TogetherActivity.pictureCard = JSONObject()
             .put("qr", JSONArray(List(21) { "1".repeat(21) }))
+            .put("card", "made-up card text")
         context.startActivity(Intent(context, TogetherActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
         find(By.res(packageName, "together_qr"))
@@ -48,10 +49,22 @@ class TogetherUiTest {
         find(By.desc("Your contact QR code"))
         assertEquals("Maya", find(By.res(packageName, "together_name")).text)
         find(By.text("Change name"))
+        assertEquals("made-up card text", find(By.res(packageName, "together_card_text")).text)
         val scan = find(By.res(packageName, "together_scan"))
         assertEquals("Scan their code", scan.contentDescription)
         assertTrue(scan.isEnabled)
         find(By.text("Scanning in person is what shows you have the right person."))
+    }
+
+    @Test fun copyPutsTheCardTextOnTheClipboard() {
+        find(By.res(packageName, "together_copy")).click()
+        device.waitForIdle()
+        var copied: String? = null
+        instrumentation.runOnMainSync {
+            val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
+            copied = clipboard.primaryClip?.getItemAt(0)?.text?.toString()
+        }
+        assertEquals("made-up card text", copied)
     }
 
     @Test fun changeOpensTheOwnNameDialog() {

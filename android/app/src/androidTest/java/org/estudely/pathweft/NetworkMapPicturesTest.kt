@@ -71,7 +71,7 @@ class NetworkMapPicturesTest {
     private fun build(people: List<NetworkReply.Person>, links: List<NetworkReply.Link>,
         contacts: List<Contact>, model: InternetModel): NetworkMapScreen =
         NetworkMapModel.build(NetworkInput(running = true,
-            reply = NetworkReply(today(18, 12), today(18, 21), true, true, null, people, emptyList(), links),
+            reply = NetworkReply(today(18, 12), today(18, 21), true, null, people, emptyList(), links),
             contacts = contacts, nowMs = today(18, 21), internet = model, lan = LanInput(on = true),
             bluetooth = BluetoothInput(listening = true),
             times = NetworkTimes(ZoneId.systemDefault(), Locale.ENGLISH, true)),

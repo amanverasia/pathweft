@@ -3143,10 +3143,6 @@ fn delivery_check_probe_travels_over_the_internet() {
     let _ = a_id;
 }
 
-/// delivery check (D-101): `check_test_now` sends a real probe over the lab internet relay,
-/// reports `internet_set_up: true` and `stage: "arrived"` with `over: "internet"` in
-/// `check_status`, marks the report row `"by": "button"`, and never leaks into chat or inbox
-/// or exposes the upload key.
 /// The way of a test is known as soon as the first relay took it, not when all have answered:
 /// a receipt can come in between.
 #[test]
@@ -3197,6 +3193,10 @@ fn delivery_check_test_is_at_a_relay_once_the_first_one_took_it() {
     );
 }
 
+/// delivery check (D-101): `check_test_now` sends a real probe over the lab internet relay,
+/// reports `internet_set_up: true` and `stage: "arrived"` with `over: "internet"` in
+/// `check_status`, marks the report row `"by": "button"`, and never leaks into chat or inbox
+/// or exposes the upload key.
 #[test]
 fn delivery_check_test_now_travels_over_the_internet() {
     fn today_ms(secs: u64) -> u64 {

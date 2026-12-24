@@ -10,9 +10,13 @@
     <string name="add_person_review">Review</string>
 
     <string name="together_intro">Let them scan your code, then scan theirs.</string>
+    <string name="own_card_title">My card</string>
+    <string name="own_card_intro">Show this code to someone who wants to add you.</string>
     <string name="together_scan">Scan their code</string>
     <string name="together_note">Scanning in person is what shows you have the right person.</string>
     <string name="together_qr">Your contact QR code</string>
+    <string name="together_copy">Copy card</string>
+    <string name="together_copied">Contact card copied</string>
 
     <string name="add_sheet_title_named">Add %1$s?</string>
     <string name="add_sheet_title">Add contact?</string>

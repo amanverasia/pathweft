@@ -37,7 +37,7 @@
     <!-- Turning on question. -->
     <string name="delivery_check_on_title">Help test delivery?</string>
     <string name="delivery_check_on_p1">Your phone sends short test messages to your contacts who also turned this on — about 3 times a day (one at night), and whenever you tap “Send a test message now”. They never appear in your chats and make no sound.</string>
-    <string name="delivery_check_on_p2">Your phone sends the Pathweft team the results once a day, or when you tap “Send the results now”: when each test message left and arrived and which way it went, with your phone model and app version. Never your messages, names or keys. The results are encrypted so that only the team can read them. Cloudflare stores them for us and sees your IP address. We keep them for 90 days.</string>
+    <string name="delivery_check_on_p2">Your phone sends the Pathweft team the results once a day, or when you tap “Send the results now”: when each test message was due, left and arrived, a running number for each test message, which way it went, how often it was tried and why it failed, whether you sent it with the button, and the test numbers of both phones. Also your phone model, Android version, app version and time zone, when Pathweft started, and when internet chat could or could not use your connection, and why. Never your messages, names or keys. The results are encrypted so that only the team can read them. Cloudflare stores them for us and sees your IP address. We keep them for 90 days.</string>
     <string name="delivery_check_on_p3">It uses a little battery and up to about half a megabyte of data a day. Turn it off at any time.</string>
     <string name="delivery_check_not_now">Not now</string>
     <string name="delivery_check_turn_on">Turn on</string>
@@ -59,12 +59,17 @@
     <string name="delivery_check_sent_day_today">today</string>
     <string name="delivery_check_sent_day_yesterday">yesterday</string>
     <string name="delivery_check_sent_day_on">on %1$s</string>
-    <string name="delivery_check_sent_day_latest">in the latest report</string>
-    <string name="delivery_check_sent_none">Sent no test messages %1$s.</string>
+    <string name="delivery_check_sent_day_latest">earlier</string>
+    <string name="delivery_check_sent_none">The last report had no finished test messages of yours to add.</string>
     <plurals name="delivery_check_sent_total">
-        <item quantity="one">Sent %1$d test message %2$s.</item>
-        <item quantity="other">Sent %1$d test messages %2$s.</item>
+        <item quantity="one">In the last report: sent %1$d test message %2$s.</item>
+        <item quantity="other">In the last report: sent %1$d test messages %2$s.</item>
     </plurals>
+    <plurals name="delivery_check_sent_total_days">
+        <item quantity="one">In the last report: sent %1$d test message.</item>
+        <item quantity="other">In the last report: sent %1$d test messages.</item>
+    </plurals>
+    <string name="delivery_check_sent_only_skipped">In the last report: no test message was sent.</string>
     <string name="delivery_check_arrived_with_breakdown" tools:ignore="PluralsCandidate">%1$d arrived: %2$s.</string>
     <string name="delivery_check_arrived_plain" tools:ignore="PluralsCandidate">%1$d arrived.</string>
     <string name="delivery_check_path_nearby_median">%1$d by Bluetooth or Wi-Fi (median %2$s)</string>
@@ -75,14 +80,19 @@
     <string name="delivery_check_path_other">%1$d by another path</string>
     <string name="delivery_check_not_arrived" tools:ignore="PluralsCandidate">%1$d did not arrive within 24 h.</string>
     <string name="delivery_check_not_arrived_reason" tools:ignore="PluralsCandidate">%1$d did not arrive within 24 h (%2$s).</string>
-    <string name="delivery_check_skipped" tools:ignore="PluralsCandidate">%1$d skipped (previous test message still waiting).</string>
+    <string name="delivery_check_skipped" tools:ignore="PluralsCandidate">%1$d skipped (%2$s).</string>
+    <string name="delivery_check_not_sent" tools:ignore="PluralsCandidate">%1$d not sent (%2$s).</string>
+    <string name="delivery_check_skip_previous">the previous test message was still waiting</string>
+    <string name="delivery_check_skip_places">no free place</string>
+    <string name="delivery_check_skip_button">a test from the button was in the way</string>
+    <string name="delivery_check_skip_queue">could not be queued</string>
     <string name="delivery_check_reason_no_route">no path found</string>
     <string name="delivery_check_reason_no_relay">no relay took it</string>
     <string name="delivery_check_reason_connect_failed">could not connect</string>
     <string name="delivery_check_reason_receipt_timeout">no receipt arrived</string>
     <string name="delivery_check_reason_cancelled">cancelled</string>
     <string name="delivery_check_reason_other">could not be sent</string>
-    <string name="delivery_check_received_none">Received no test messages.</string>
+    <string name="delivery_check_received_none">It had no new test messages from others.</string>
     <plurals name="delivery_check_received_total">
         <item quantity="one">Received %1$d test message.</item>
         <item quantity="other">Received %1$d test messages.</item>

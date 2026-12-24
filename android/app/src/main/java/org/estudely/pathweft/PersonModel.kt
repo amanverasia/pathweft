@@ -364,7 +364,7 @@ internal object PersonModel {
             PersonSafetyCode.Unknown, PersonSafetyCode.Loading -> without(texts.text(PersonMsg.CODE_LOOKING_UP))
             is PersonSafetyCode.Failed -> without(texts.text(PersonMsg.CODE_FAILED, code.error))
             is PersonSafetyCode.Shown -> {
-                val groups = code.text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+                val groups = safetyCodeGroups(code.text)
                 // Read out digit by digit, group by group, so that two people can compare them aloud.
                 val spoken = groups.joinToString(", ") { group -> group.toList().joinToString(" ") }
                 PersonItem.Code("code", title, groups, texts.text(PersonMsg.CODE_NOTE, name),
@@ -463,3 +463,9 @@ internal object PersonModel {
         }
     }
 }
+
+/**
+ * The safety code as every page shows it: its 30 digits in six groups of five. The node sends the groups
+ * with spaces between them, so anything but digits is left out before the digits are counted.
+ */
+internal fun safetyCodeGroups(code: String): List<String> = code.filter { it.isDigit() }.chunked(5)

@@ -9,8 +9,6 @@
     <string name="network_map_since">Path found %1$s</string>
     <string name="network_map_range">%1$d–%2$d hops</string>
     <string name="network_map_far">4+ hops</string>
-    <string name="network_map_relay_on">Relay on</string>
-    <string name="network_map_relay_off">Relay off</string>
     <string name="network_map_close">Close</string>
     <string name="network_map_summary">%1$s · %2$s</string>
     <string name="network_map_estimated_caption">%1$s (est.)</string>

@@ -56,7 +56,7 @@ After reading someone's card, pin it on a running node with `pathweft contact ad
 
 ## Android
 
-**My contact card** asks once which name to put on your card (you can leave it empty), then shows your QR code and card text, with **Copy card** and **Change name**. Turning the phone keeps the card, and every other dialog, open. **Add contact** takes a pasted card, then shows the person's name and ID, the 30-digit verification code with advice to compare it outside Pathweft, and any warning:
+**My card** (Network), **My contact card** (Settings) and **Show my card** (Add a person) open the same page; from the first two it is titled **My card**, from Add a person **We’re together**. It asks once which name to put on your card (you can leave it empty), then shows your QR code, the card text, **Copy card**, **Change name** and **Scan their code**. Turning the phone shows it again, and dialogs stay open. When you scan or paste someone else’s card, Pathweft shows the person's name and ID, the 30-digit verification code with advice to compare it outside Pathweft, and any warning:
 
 - the key is already a contact (nothing to add);
 - a contact with the same or a similar name but a different key exists: this is treated as a different person and the existing contact is never changed.

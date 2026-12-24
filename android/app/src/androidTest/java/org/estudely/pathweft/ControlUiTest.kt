@@ -165,22 +165,21 @@ class ControlUiTest {
         assertTrue(device.wait(Until.gone(resultLine().textContains("needs local network access")), 5000))
     }
 
-    @Test fun a_permissionDenialRelayPersistenceAndBackgroundLifecycle() {
+    @Test fun a_permissionDenialRelayAlwaysOnAndBackgroundLifecycle() {
         // This test deliberately requires a fresh install, rather than silently
         // granting permissions or resetting a real user's app state.
         Assume.assumeTrue(Build.VERSION.SDK_INT == 36)
         launch()
         await("identity") { NodeController.publicIdentity.optString("id").length == 64 }
         val identity = NodeController.publicIdentity.toString()
-        assertTrue(view("relay_enabled").isChecked)
         assertEquals(PackageManager.PERMISSION_DENIED, context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS))
         view("start_network").click()
         settled(By.res("com.android.permissioncontroller", "permission_deny_button"),
             "notification permission dialog on a fresh install").click()
         assertRunning(true)
         assertEquals(PackageManager.PERMISSION_DENIED, context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS))
-        view("relay_enabled").click()
-        await("relay opt-out") { !NodeController.snapshot.optBoolean("relay", true) && !JSONObject(NodeController.settings()).getBoolean("relay") }
+        // Passing on is always on (D-108): there is no switch for it.
+        assertTrue(NodeController.snapshot.optBoolean("relay", false))
         device.pressHome()
         assertTrue(NodeController.running && PathweftService.active)
         launch()
@@ -189,10 +188,8 @@ class ControlUiTest {
         assertFalse(File(context.filesDir, "pathweft/control.sock").exists())
         view("start_network").click()
         assertRunning(true)
-        assertFalse(view("relay_enabled").isChecked)
+        assertTrue(NodeController.snapshot.optBoolean("relay", false))
         assertEquals(identity, NodeController.publicIdentity.toString())
-        view("relay_enabled").click()
-        await("relay opt-in") { NodeController.snapshot.optBoolean("relay", false) }
     }
 
     @Test fun b_invalidSettingsPreserveSavedConfigurationAndRunningListener() {
@@ -212,7 +209,7 @@ class ControlUiTest {
         assertRunning(true)
         val listener = NodeController.snapshot.getString("listen")
         // Clear the previous error before checking the second application.
-        NodeController.submit("relay", JSONObject().put("enabled", true)).get(5, TimeUnit.SECONDS)
+        NodeController.submit("settings").get(5, TimeUnit.SECONDS)
         applyInvalid()
         assertRunning(true)
         assertEquals(listener, NodeController.snapshot.getString("listen"))
@@ -456,18 +453,18 @@ class ControlUiTest {
             settled(By.res("android", "button1"), "Show my card").click()
             repeat(2) { time ->
                 if (time > 0) view("my_contact_card").click() // The name is asked only once.
-                assertTrue(device.wait(Until.hasObject(By.res(packageName, "contact_qr")), 5000))
-                val card = settled(By.res(packageName, "contact_card_text"), "card text").text
+                assertTrue(device.wait(Until.hasObject(By.res(packageName, "together_qr")), 5000))
+                val card = settled(By.res(packageName, "together_card_text"), "card text").text
                 assertTrue(card, card.startsWith("pathweft:contact/2/") && card.endsWith("/Test-Phone"))
-                if (time == 0) { // Turning the phone, for example to show the code, keeps the card open.
+                if (time == 0) { // Turning the phone, for example to show the code, keeps the card.
                     device.setOrientationLeft()
                     await("phone turned") { device.displayWidth > device.displayHeight }
-                    settled(By.res(packageName, "contact_qr"), "card after turning")
+                    settled(By.res(packageName, "together_qr"), "card after turning")
                     device.setOrientationNatural()
                     await("phone turned back") { device.displayWidth < device.displayHeight }
                 }
-                settled(By.res("android", "button2"), "Close").click()
-                assertTrue(device.wait(Until.gone(By.res(packageName, "contact_qr")), 5000))
+                device.pressBack()
+                assertTrue(device.wait(Until.gone(By.res(packageName, "together_qr")), 5000))
             }
 
             view("add_contact").click()

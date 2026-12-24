@@ -139,7 +139,14 @@ class NetworkUiTest {
     @Test fun c_withNobodyAddedYetOneSentenceAndTwoButtons() {
         launch()
         find(By.text("Nobody added yet. Meet in person and scan each other’s card."), "the sentence")
-        find(res("network_my_card"), "My card")
+        find(res("network_my_card"), "My card").click()
+        // The card page, the same one as under Add a person; with no name yet it asks for one first.
+        find(By.text("Show this code to someone who wants to add you."), "the card page")
+        if (ContactNames.own(context) == null) {
+            find(By.text("Your name on the card"), "the first-time name question")
+            device.pressBack()
+        }
+        device.pressBack()
         find(res("network_add_person"), "Add a person").click()
         find(By.descStartsWith("We’re together, "), "the in-person action").also { assertTrue(it.isEnabled) }
         find(By.descStartsWith("We’re far apart, "), "the invite action").also { assertTrue(it.isEnabled) }
@@ -178,19 +185,15 @@ class NetworkUiTest {
         assertEquals("Anna", find(res("person_title"), "the name at the top").text)
     }
 
-    @Test fun f_passingMessagesOnCanBeSwitchedOffAndOn() {
+    @Test fun f_passingMessagesOnHasNoSwitchAndShowsTheCount() {
         launch()
         find(res("network_switch"), "the switch").click()
         await("the network runs") { NodeController.running }
-        val relay = scrollTo("network_relay", "the relay switch")
-        assertTrue(device.wait(Until.hasObject(By.textContains("packets since")), 10_000) ||
-            device.hasObject(By.textContains("packet")))
-        relay.click()
-        await("relay off") { !NodeController.snapshot.optBoolean("relay", true) && !JSONObject(NodeController.settings()).getBoolean("relay") }
-        assertTrue(device.wait(Until.hasObject(By.text("Off. Messages for others are not passed on.")), 10_000))
-        scrollTo("network_relay", "the relay switch").click()
-        await("relay on") { NodeController.snapshot.optBoolean("relay", false) }
+        val row = scrollTo("network_relay", "the row of what was passed on")
+        assertFalse("nothing to switch", row.isCheckable)
+        find(By.text("Passed on for others"), "the title")
         assertTrue(device.wait(Until.hasObject(By.textContains("packet")), 10_000))
+        assertTrue(NodeController.snapshot.optBoolean("relay", false))
     }
 
     /** Google Play asks for this: no message before the person has agreed to the terms. */

@@ -58,12 +58,12 @@ class NetworkModelTest {
         NetworkReply.Person(id, over?.let { NetworkReply.Path(it, hops?.first, hops?.second, transport) }, looking, reached, waiting)
 
     private fun reply(vararg people: NetworkReply.Person, lately: List<NetworkReply.Event> = emptyList(), findsPaths: Boolean = true,
-                      relay: Boolean? = true, passedOn: Long? = 24, sinceMs: Long? = since) =
-        NetworkReply(sinceMs, now, findsPaths, relay, passedOn, people.toList(), lately)
+                      passedOn: Long? = 24, sinceMs: Long? = since) =
+        NetworkReply(sinceMs, now, findsPaths, passedOn, people.toList(), lately)
 
     private fun input(reply: NetworkReply?, running: Boolean = true, contacts: List<Contact>? = this.contacts, bluetooth: BluetoothInput = BluetoothInput(listening = true),
-                      needs: Needs = Needs(), starting: Boolean = false, wifi: Boolean = false, unread: Int = 0, asking: Int = 0, relayOn: Boolean = true) =
-        NetworkInput(running, starting, reply, contacts, relayOn, bluetooth, wifi, needs, unread, asking, now, times,
+                      needs: Needs = Needs(), starting: Boolean = false, wifi: Boolean = false, unread: Int = 0, asking: Int = 0) =
+        NetworkInput(running, starting, reply, contacts, bluetooth, wifi, needs, unread, asking, now, times,
             internet = InternetModel())
 
     private fun screen(input: NetworkInput) = NetworkModel.build(input, XmlTexts)
@@ -577,23 +577,12 @@ class NetworkModelTest {
 
     @Test fun relayShowsThePacketsSinceTheStart() {
         val on = screen(input(reply())).all<Item.Relay>().single()
-        assertEquals("Pass messages on for others", on.title)
+        assertEquals("Passed on for others", on.title)
         assertEquals("24 packets since 9:12, all sealed", on.text)
-        assertTrue(on.on)
         assertEquals("1 packet since 9:12, all sealed", screen(input(reply(passedOn = 1))).all<Item.Relay>().single().text)
         assertEquals("0 packets since 9:12, all sealed", screen(input(reply(passedOn = 0))).all<Item.Relay>().single().text)
         assertEquals("24 packets, all sealed", screen(input(reply(sinceMs = null))).all<Item.Relay>().single().text)
         assertEquals("0 packets, all sealed", screen(input(reply(passedOn = null))).all<Item.Relay>().single().text)
-    }
-
-    @Test fun relaySwitchedOff() {
-        val off = screen(input(reply(relay = false))).all<Item.Relay>().single()
-        assertFalse(off.on)
-        assertEquals("Off. Messages for others are not passed on.", off.text)
-        // The running node's answer counts, and when it has none, the saved setting.
-        assertFalse(screen(input(null, running = false, relayOn = false)).all<Item.Relay>().single().on)
-        assertTrue(screen(input(reply(relay = null), relayOn = true)).all<Item.Relay>().single().on)
-        assertFalse(screen(input(reply(relay = null), relayOn = false)).all<Item.Relay>().single().on)
     }
 
     // Lately.
@@ -708,7 +697,7 @@ class NetworkModelTest {
                 else -> person(contact.id, reached = now - index * 60_000L)
             }
         }
-        val shown = screen(input(NetworkReply(since, now, true, true, 5, people, emptyList()), contacts = many))
+        val shown = screen(input(NetworkReply(since, now, true, 5, people, emptyList()), contacts = many))
         assertEquals(300, shown.all<Item.Person>().size)
         assertEquals(shown.items.size, shown.items.map { it.key }.toSet().size)
         val bluetooth = shown.all<Item.Person>().filter { (it.line as? Line.Branch) != null }.take(100)
@@ -719,7 +708,6 @@ class NetworkModelTest {
     @Test fun parsingAnAnswerWithEveryFieldMissing() {
         val parsed = NetworkReply.parse(JSONObject("""{"people":[{"id":"a1"},{"id":"a2","path":{"over":"fixed"}},{"id":"a3","path":{"over":"bluetooth","hops":[2]}}]}"""))
         assertNull(parsed.sinceMs)
-        assertNull(parsed.relay)
         assertNull(parsed.passedOn)
         assertTrue(parsed.findsPaths)
         assertEquals(listOf("a1", "a2", "a3"), parsed.people.map { it.id })
@@ -738,7 +726,6 @@ class NetworkModelTest {
         assertEquals(5L, parsed.sinceMs)
         assertEquals(9L, parsed.nowMs)
         assertFalse(parsed.findsPaths)
-        assertEquals(false, parsed.relay)
         assertEquals(24L, parsed.passedOn)
         val person = parsed.people.single()
         assertEquals(NetworkReply.Path("lan", 1, 3, sinceMs = 4), person.path)
@@ -754,7 +741,6 @@ class NetworkModelTest {
         val parsed = NetworkReply.parse(JSONObject("""{"since_ms":null,"relay":null,"people":[{"id":"a","reached_ms":null,"path":null}],
             "lately":[{"at_ms":1,"what":"path_found","contact":null,"hops":null}]}"""))
         assertNull(parsed.sinceMs)
-        assertNull(parsed.relay)
         assertNull(parsed.people.single().reachedMs)
         assertNull(parsed.people.single().path)
         assertNull(parsed.lately.single().hops)

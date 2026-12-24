@@ -523,7 +523,6 @@ class NetworkMapActivity : Activity() {
     }
 
     private fun show() {
-        val saved = try { JSONObject(NodeController.settings()).optBoolean("relay", true) } catch (_: Exception) { true }
         val running = NodeController.running
         val screen = (if (BuildConfig.DEBUG) pictureScreen else null) ?: NetworkMapModel.build(NetworkInput(running = running, reply = reply,
             internet = NodeController.internet,
@@ -532,7 +531,7 @@ class NetworkMapActivity : Activity() {
             lan = if (running) LanInput.parse(NodeController.snapshot) else LanInput(),
             wifiAware = if (running) WifiAwareInput.parse(NodeController.snapshot) else WifiAwareInput(),
             wifiDirect = if (running) WifiDirectInput.parse(NodeController.snapshot) else WifiDirectInput(),
-            contacts = contacts, relayOn = saved, nowMs = System.currentTimeMillis(),
+            contacts = contacts, nowMs = System.currentTimeMillis(),
             times = NetworkTimes(ZoneId.systemDefault(), Locale.getDefault(), DateFormat.is24HourFormat(this))), texts, network)
         showScreen(screen)
         // After the picture, so that a dot runs on the lines of the same answer.

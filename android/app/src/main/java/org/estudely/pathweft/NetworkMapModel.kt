@@ -2,7 +2,7 @@ package org.estudely.pathweft
 
 internal enum class MapMsg {
     INTERNET,
-    TITLE, PHONE, CONNECTING, ESTIMATED, TRAY, WRITE, PAGE, SINCE, RANGE, FAR, RELAY_ON, RELAY_OFF, CLOSE,
+    TITLE, PHONE, CONNECTING, ESTIMATED, TRAY, WRITE, PAGE, SINCE, RANGE, FAR, CLOSE,
     SUMMARY, ESTIMATED_CAPTION, RECENTER, CLUSTER,
     SUBTITLE, HALF_NEAR, HALF_INTERNET, CAPTION_INTERNET, LIST_INTERNET, WIFI_NO_ROUTER, WIFI_WITHOUT_ROUTER,
     NOBODY_NEAR_TITLE, NOBODY_NEAR_BODY, NOBODY_NEAR_BODY_BOTH, NOBODY_NEAR_BODY_NOTHING, NOBODY_ADDED_TITLE, NOBODY_ADDED_BODY,
@@ -112,9 +112,7 @@ internal object NetworkMapModel {
         val status0 = NetworkModel.status(input, reply, people, reached.size, clock, networkTexts).first
         val tray = NetworkModel.awayRows(people.filter { it.path == null && !internet.reaches(it.id) }, ::name,
             reply != null, clock, networkTexts, internet)
-        val relay = reply?.relay ?: input.relayOn
         val phone = MapNode("me", mapTexts.text(MapMsg.PHONE), listOfNotNull(status0,
-            mapTexts.text(if (relay) MapMsg.RELAY_ON else MapMsg.RELAY_OFF),
             reply?.passedOn?.let { mapTexts.plural(MapPlural.PASSED, it.coerceIn(0, Int.MAX_VALUE.toLong()).toInt()) }
         ).joinToString("\n"))
 

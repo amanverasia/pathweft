@@ -5,8 +5,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.Handler
@@ -49,6 +51,12 @@ class PathweftService : Service() {
     private val poll = object : Runnable {
         override fun run() { NodeController.poll(); handler.postDelayed(this, 500) }
     }
+    private var watchingClock = false
+    private val clockChanged = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            NodeController.checkAsk("check_device", DeliveryCheck.deviceValues()) {}
+        }
+    }
     override fun onCreate() {
         super.onCreate()
         NodeController.initialize(this)
@@ -68,6 +76,9 @@ class PathweftService : Service() {
             return
         }
         manager.cancel(OFF)
+        // delivery check (E-101): a new time zone or clock reaches the running node at once.
+        registerReceiver(clockChanged, IntentFilter(Intent.ACTION_TIMEZONE_CHANGED).apply { addAction(Intent.ACTION_TIME_CHANGED) })
+        watchingClock = true
         active = true
         handler.post(poll)
     }
@@ -110,6 +121,8 @@ class PathweftService : Service() {
     }
     override fun onDestroy() {
         handler.removeCallbacks(poll)
+        if (watchingClock) unregisterReceiver(clockChanged)
+        watchingClock = false
         // delivery check (D-94)
         DeliveryCheck.serviceStopped()
         // The wish stays: onDestroy also runs when the node could not start, and the owner's stops clear it before.

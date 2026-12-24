@@ -177,15 +177,37 @@ fn secs_of_day(ms: u64, offset_secs: i32) -> u64 {
 }
 
 /// Whole seconds after a row day's local midnight for a wall time. A receipt on a following
-/// day (a probe planned late at night) passes 86400, up to the four days the format allows;
-/// the delay between two rows of the same day stays exact across UTC offset changes, because
-/// both shift by the same midnight.
+/// day (a probe planned late at night) passes 86400, up to the four days the format allows.
+/// A time outside that, possible after a change of UTC offset, is cut to the nearest end:
+/// use [`secs_in_row`] where two times are compared.
 // iroh trial (D-97): also used for direct-check report rows; remove with direct_check.rs.
 pub(crate) fn secs_on(day: &str, ms: u64, offset_secs: i32) -> i64 {
     match local_ms(day, 0, offset_secs) {
         Some(midnight) => ((ms as i64 - midnight as i64) / 1000).clamp(0, 4 * 86_400),
         None => (secs_of_day(ms, offset_secs) as i64).clamp(0, 4 * 86_400),
     }
+}
+
+/// The times of one sent row, as [`secs_on`] counts them. A new UTC offset can put them
+/// before the row day's midnight: all then move by the same amount, so that no delay between
+/// them changes.
+fn secs_in_row<const N: usize>(
+    day: &str,
+    times: [Option<u64>; N],
+    offset_secs: i32,
+) -> [Option<i64>; N] {
+    let Some(midnight) = local_ms(day, 0, offset_secs) else {
+        return times.map(|at| at.map(|at| secs_on(day, at, offset_secs)));
+    };
+    let secs = times.map(|at| at.map(|at| (at as i64 - midnight as i64).div_euclid(1000)));
+    let first = secs.iter().flatten().copied().min().unwrap_or(0);
+    let last = secs.iter().flatten().copied().max().unwrap_or(0);
+    let shift = if first < 0 {
+        -first
+    } else {
+        (4 * 86_400 - last).min(0)
+    };
+    secs.map(|at| at.map(|at| (at + shift).clamp(0, 4 * 86_400)))
 }
 
 /// The UTC millisecond at which a local second of `day` (a `YYYY-MM-DD` string) falls.
@@ -253,6 +275,19 @@ struct Credentials {
     tester: String,
     #[serde(with = "hex_key")]
     upload_key: [u8; 32],
+}
+
+/// What the host says about the phone now. A value it does not have is left as stored.
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceValues {
+    pub utc_offset_secs: i32,
+    #[serde(default)]
+    pub phone_model: Option<String>,
+    #[serde(default)]
+    pub android_version: Option<String>,
+    #[serde(default)]
+    pub app_version: Option<String>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -489,6 +524,10 @@ struct Stored {
     pending_deletes: Vec<Credentials>,
     #[serde(default)]
     device: DeviceInfo,
+    /// Set when a new UTC offset moved the local date back: no daily window is planned until
+    /// the local date is this day again, so none runs twice. With the time it was set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    windows_from: Option<(String, u64)>,
     #[serde(default)]
     pairs: BTreeMap<NodeId, Pair>,
     #[serde(default)]
@@ -543,6 +582,7 @@ impl Stored {
             credentials: None,
             pending_deletes: Vec::new(),
             device: DeviceInfo::default(),
+            windows_from: None,
             pairs: BTreeMap::new(),
             sent: Vec::new(),
             got: Vec::new(),
@@ -564,6 +604,40 @@ impl Stored {
 }
 
 impl Stored {
+    /// Store the phone values; true if anything changed. An offset that moves the local date
+    /// back holds the daily windows until the date is back where it was.
+    fn set_device(&mut self, now: u64, values: &DeviceValues) -> bool {
+        let mut changed = false;
+        let offset = values.utc_offset_secs;
+        if self.device.utc_offset_secs != offset {
+            let before = day_string(now, self.device.utc_offset_secs);
+            let after = day_string(now, offset);
+            if self.on && after < before {
+                let day = self
+                    .windows_from
+                    .take()
+                    .map(|(day, _)| day)
+                    .max(Some(before));
+                self.windows_from = day.map(|day| (day, now));
+            }
+            self.device.utc_offset_secs = offset;
+            changed = true;
+        }
+        for (stored, value) in [
+            (&mut self.device.phone, &values.phone_model),
+            (&mut self.device.android, &values.android_version),
+            (&mut self.device.app, &values.app_version),
+        ] {
+            let Some(value) = value else { continue };
+            let value: String = value.chars().take(MAX_DEVICE_FIELD_CHARS).collect();
+            if stored.as_ref() != Some(&value) {
+                *stored = Some(value);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     fn validate(&self, owner: NodeId) -> Result<()> {
         ensure!(self.version == STORE_VERSION, "check state version");
         ensure!(self.owner == owner, "check state owner");
@@ -1471,6 +1545,16 @@ impl State {
             }
             let offset = stored.device.utc_offset_secs;
             today = day_string(now, offset);
+            // A new UTC offset moved the date back (`set_device`): the daily windows wait
+            // for that day. A day further off than an offset can move is dropped, and so is one
+            // set by a clock that has gone back more than an hour since (it was wrong).
+            let latest = day_string(now + 2 * 86_400_000, offset);
+            let waiting = stored.windows_from.as_ref().is_some_and(|(day, set_ms)| {
+                *day > today && *day <= latest && now.saturating_add(3_600_000) >= *set_ms
+            });
+            if !waiting && stored.windows_from.take().is_some() {
+                dirty = true;
+            }
             if stored.on {
                 let pairs_before = stored.pairs.len();
                 stored.pairs.retain(|id, _| contact_set.contains(id));
@@ -1513,6 +1597,13 @@ impl State {
                     }
                 }
                 dirty |= self.check_resolve_pending_on(stored, &infos, now, &today);
+                // Counted before this pass frees places: tests that ran out together
+                // with one still in line held them all the time it waited.
+                let held_until_now = stored
+                    .pairs
+                    .values()
+                    .filter(|pair| pair.waiting_probe.is_some())
+                    .count();
                 dirty |= self.check_finalise_sent(stored, &infos, &internet_seen, now);
                 // Schedule probes (probes have their own waiting places; see the caps above).
                 let tester = stored.credentials.as_ref().map(|c| c.tester.clone());
@@ -1534,7 +1625,7 @@ impl State {
                         .map(|row| row.message_id)
                         .collect();
                     for (contact, pair) in stored.pairs.iter_mut() {
-                        if pair.prog_day != today {
+                        if !waiting && pair.prog_day != today {
                             let all = u8::MAX;
                             Self::check_log_held(&mut stored.sent, contact, pair, all, now, offset);
                             pair.prog_day.clone_from(&today);
@@ -1554,12 +1645,22 @@ impl State {
                             let Some(pair) = stored.pairs.get_mut(&contact) else {
                                 continue;
                             };
-                            if !Self::taking_part(pair) {
+                            if waiting || !Self::taking_part(pair) {
                                 continue;
                             }
                             let due: Vec<usize> = (0..WINDOWS.len())
                                 .filter(|&w| {
-                                    pair.prog_mask & (1 << w) == 0
+                                    // A clock set back can bring a day again whose window was
+                                    // already logged as skipped: it is not sent after all.
+                                    let logged_held = stored.sent.iter().any(|row| {
+                                        row.peer == contact
+                                            && row.day == today
+                                            && row.planned == planned_secs(&contact, &today, w)
+                                            && row.last_error.as_deref()
+                                                == Some("button_test_waiting")
+                                    });
+                                    !logged_held
+                                        && pair.prog_mask & (1 << w) == 0
                                         && now
                                             >= local_ms(
                                                 &today,
@@ -1671,7 +1772,9 @@ impl State {
                         };
                         if now.saturating_sub(pressed) >= PROBE_TTL_MS {
                             stored.later_button.remove(&id);
-                            let full = ways.get(&id).is_some_and(|way| *way);
+                            // A way that only just appeared, with places free, is not a full house.
+                            let full = ways.get(&id).is_some_and(|way| *way)
+                                && waiting_probes.max(held_until_now) >= MAX_WAITING_PROBES;
                             let reason = if full {
                                 "probe_places_full"
                             } else {
@@ -1936,12 +2039,10 @@ impl State {
         for w in (0..WINDOWS.len()).filter(|w| pair.held_mask & windows & (1 << w) != 0) {
             let day = pair.prog_day.clone();
             let planned = planned_secs(contact, &day, w);
-            // A clock set back can bring the same day, and with it the same window, again.
+            // A clock set back can bring the same day, and with it the same window, again:
+            // a window that already has its row, sent or skipped, gets no second one.
             let logged = sent.iter().any(|row| {
-                row.peer == *contact
-                    && row.day == day
-                    && row.planned == planned
-                    && row.last_error.as_deref() == Some("button_test_waiting")
+                !row.is_button() && row.peer == *contact && row.day == day && row.planned == planned
             });
             if logged {
                 continue;
@@ -2305,23 +2406,28 @@ impl State {
         // Fixed format: every row carries its own `day`, and its times are whole seconds
         // after that day's local midnight (past 86400 when they fall on a following day).
         let mk_sent = |row: &SentRow| {
+            let [queued, left, receipt] = secs_in_row(
+                &row.day,
+                [Some(row.queued_ms), row.left_ms, row.receipt_ms],
+                offset,
+            );
             let mut value = json!({
                 "to": row.to_tester,
                 "seq": row.seq,
                 "day": row.day,
                 "planned": row.planned,
-                "queued": secs_on(&row.day, row.queued_ms, offset),
+                "queued": queued,
                 "tries": row.tries,
                 "result": row.result.clone().unwrap_or_default(),
             });
-            if let Some(left) = row.left_ms {
-                value["left"] = json!(secs_on(&row.day, left, offset));
+            if let Some(left) = left {
+                value["left"] = json!(left);
             }
             if let Some(over) = &row.over {
                 value["over"] = json!(over);
             }
-            if let Some(receipt) = row.receipt_ms {
-                value["receipt"] = json!(secs_on(&row.day, receipt, offset));
+            if let Some(receipt) = receipt {
+                value["receipt"] = json!(receipt);
             }
             if let Some(error) = &row.last_error {
                 value["failure"] = json!(error);
@@ -2571,6 +2677,12 @@ impl State {
         // wait, or today's attempts are used up: nothing is on its way), no_way (no path
         // and no internet link now), off (they told us they turned it off). IDs only;
         // never sent anywhere.
+        let places_full = stored
+            .pairs
+            .values()
+            .filter(|pair| pair.waiting_probe.is_some())
+            .count()
+            >= MAX_WAITING_PROBES;
         let people: Vec<Value> = if !(stored.on && !inner.damaged) {
             Vec::new()
         } else {
@@ -2634,10 +2746,10 @@ impl State {
                         |row: &SentRow| row.receipt_ms.map(|at| at.saturating_sub(row.queued_ms));
                     let mut rows = stored.sent.iter().rev().filter(|row| row.peer == *id);
                     let test = if let Some(pressed) = stored.later_button.get(id) {
-                        // With a way there, it is a place that is missing.
+                        // With a way there and every place taken, it is a place that is missing.
                         json!({"started_ms": pressed, "stage": "not_sent", "left_ms": null,
                                "over": null, "took_ms": null,
-                               "error": way.then_some("probe_places_full")})
+                               "error": (way && places_full).then_some("probe_places_full")})
                     } else {
                         // The test the newest press is about, until the next press.
                         let started = pair.and_then(|pair| pair.button_test_ms);
@@ -2748,6 +2860,20 @@ impl State {
         self.check.save_locked(&self.identity, &mut inner);
     }
 
+    /// Take the host's current phone values: at every start of the node, and when the time
+    /// zone or the clock changes. Nothing is stored while the switch is off.
+    pub(crate) async fn check_renew_device(&self, values: DeviceValues) {
+        let _guard = self.check.pass_lock.lock().await;
+        let now = self.check.now();
+        let mut inner = self.check.inner.lock().unwrap();
+        if inner.damaged || !inner.stored.on {
+            return;
+        }
+        if inner.stored.set_device(now, &values) {
+            self.check.save_locked(&self.identity, &mut inner);
+        }
+    }
+
     /// Switch the feature on or off. Turning on (from off) mints a new tester number and upload
     /// key; turning off drops waiting probes, stops recording and deletes the log, keeping the
     /// number and key only while a requested deletion is outstanding.
@@ -2765,26 +2891,19 @@ impl State {
         let now = self.check.now();
         let mut was_on = false;
         let mut cancel_off_rows: Vec<Uuid> = Vec::new();
-        let clip = |value: String| {
-            value
-                .chars()
-                .take(MAX_DEVICE_FIELD_CHARS)
-                .collect::<String>()
-        };
         {
             let mut inner = self.check.inner.lock().unwrap();
             ensure!(!inner.damaged, "delivery check is unavailable");
             let stored = &mut inner.stored;
-            stored.device.utc_offset_secs = utc_offset_secs;
-            if let Some(value) = phone_model {
-                stored.device.phone = Some(clip(value));
-            }
-            if let Some(value) = android_version {
-                stored.device.android = Some(clip(value));
-            }
-            if let Some(value) = app_version {
-                stored.device.app = Some(clip(value));
-            }
+            stored.set_device(
+                now,
+                &DeviceValues {
+                    utc_offset_secs,
+                    phone_model,
+                    android_version,
+                    app_version,
+                },
+            );
             if on {
                 ensure!(
                     self.check.owner_public.lock().unwrap().is_some(),
@@ -2814,12 +2933,15 @@ impl State {
                     stored.off_sends.clear();
                     stored.later_button.clear();
                     stored.last_button_press_ms = None;
+                    stored.windows_from = None;
                     // Turning on cancels waiting `off` notes (queued rows too, below).
                     cancel_off_rows.extend(stored.off_waiting.values().copied());
                     stored.off_waiting.clear();
                 }
             } else if stored.on {
                 was_on = true;
+                // An offset in this same call may just have set it.
+                stored.windows_from = None;
                 let credentials = stored.credentials.take();
                 let off_tester = credentials
                     .as_ref()
@@ -3178,6 +3300,11 @@ impl super::Node {
                 delete_results,
             )
             .await
+    }
+
+    /// The phone values changed while the node runs (time zone or clock).
+    pub async fn check_renew_device(&self, values: DeviceValues) {
+        self.state.check_renew_device(values).await
     }
 
     /// The next upload action for the host (delivery check (D-94)).

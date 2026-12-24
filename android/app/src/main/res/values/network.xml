@@ -89,7 +89,7 @@
     <string name="network_add_person">Add a person</string>
     <string name="network_my_card">My card</string>
 
-    <string name="network_relay_title">Pass messages on for others</string>
+    <string name="network_relay_title">Passed on for others</string>
     <plurals name="network_relay_count">
         <item quantity="one">%1$d packet since %2$s, all sealed</item>
         <item quantity="other">%1$d packets since %2$s, all sealed</item>
@@ -98,7 +98,6 @@
         <item quantity="one">%1$d packet, all sealed</item>
         <item quantity="other">%1$d packets, all sealed</item>
     </plurals>
-    <string name="network_relay_off">Off. Messages for others are not passed on.</string>
     <string name="network_relay_waiting">Passes messages on while Pathweft is on.</string>
 
     <string name="network_lately_title">Lately</string>

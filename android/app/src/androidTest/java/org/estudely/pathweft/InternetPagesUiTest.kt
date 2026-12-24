@@ -98,7 +98,7 @@ class InternetPagesUiTest {
         .put("new_relays", JSONArray())
         .put("public_key", "b".repeat(64))
 
-    private val code = "482139057716342709513882605417"
+    private val code = "48213 90577 16342 70951 38826 05417" // as the node sends it
     private val spokenCode = "Safety code: 48213, 90577, 16342, 70951, 38826, 05417"
 
     /** Made-up status "on", so Approve and Decline are usable, as in the old dialog. */

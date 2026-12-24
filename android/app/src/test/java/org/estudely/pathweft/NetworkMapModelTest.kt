@@ -58,7 +58,7 @@ class NetworkMapModelTest {
         internet: InternetModel = InternetModel(), contacts: List<Contact>? = null,
         internetText: String = "", bluetooth: BluetoothInput = BluetoothInput(),
         lan: LanInput = LanInput(on = true)): NetworkMapScreen =
-        NetworkMapModel.build(NetworkInput(true, reply = NetworkReply(null, null, true, true, 3, people, emptyList(), links),
+        NetworkMapModel.build(NetworkInput(true, reply = NetworkReply(null, null, true, 3, people, emptyList(), links),
             contacts = contacts ?: people.map { Contact(it.id, it.id) }, nowMs = 1000, internet = internet,
             internetText = internetText, bluetooth = bluetooth, lan = lan,
             times = NetworkTimes(ZoneId.of("UTC"), Locale.ENGLISH, true)), texts, XmlTexts)

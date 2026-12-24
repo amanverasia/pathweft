@@ -30,7 +30,7 @@ class InviteOpenUiTest {
     private val device = UiDevice.getInstance(instrumentation)
     private val packageName = context.packageName
     private val key = "b".repeat(64)
-    private val code = "482139057716342709513882605417"
+    private val code = "48213 90577 16342 70951 38826 05417" // as the node sends it
     private val spokenCode = "Safety code: 48213, 90577, 16342, 70951, 38826, 05417"
     private val link = "https://pathweft.com/i#n=Maya&i=AQJk9xQ2testbody0123456789"
 

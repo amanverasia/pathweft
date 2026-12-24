@@ -184,6 +184,39 @@ fn alone(written: u64) -> u64 {
 
 const T0: u64 = 1_000_000;
 
+/// E-95: at a relay the person's own messages go before the delivery check's test messages.
+#[test]
+fn own_texts_go_to_the_relays_before_test_messages() {
+    let mut f = Fixture::new();
+    let channel: AppChannel = crate::node::check::check_channel();
+    let test = f
+        .owner
+        .seal(
+            f.peer.public_key(),
+            Payload::AppText {
+                channel: channel.clone(),
+                text: "test".into(),
+            },
+        )
+        .unwrap();
+    let test_id = test.id;
+    f.outbox.enqueue_app(test, channel, HOUR, 1000).unwrap();
+    let first = f.text(1, 1001);
+    let second = f.text(2, 1002);
+    let mut rows: Vec<Entry> = f.outbox.internet_rows().cloned().collect();
+    Outbox::own_first(&mut rows);
+    let order: Vec<Uuid> = rows.iter().map(|row| row.packet.id).collect();
+    assert_eq!(order, [first, second, test_id]);
+
+    // A text written after a pass started holds back the tests it has left, nothing else.
+    let seen: std::collections::HashSet<Uuid> = [test_id, first].into();
+    let test_row = &rows[2];
+    assert!(Outbox::test_waits(test_row, &rows, &seen));
+    assert!(!Outbox::test_waits(&rows[0], &rows, &seen));
+    let all: std::collections::HashSet<Uuid> = order.iter().copied().collect();
+    assert!(!Outbox::test_waits(test_row, &rows, &all));
+}
+
 /// The cause of the flaky E-56 test: texts saved in the same millisecond were taken in the order
 /// of their random envelope ids. Here the ids run against the order of writing.
 #[test]

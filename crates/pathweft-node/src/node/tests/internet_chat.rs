@@ -4217,3 +4217,82 @@ async fn internet_offer_by_mailbox_pickup_is_ignored_and_never_answered() {
     assert!(snap.pending_offers.is_empty());
     assert!(sa.snapshot(now()).await.unwrap().bindings.is_empty());
 }
+
+/// Queue a test message of the delivery check (D-94), as its pass does.
+async fn queue_test(node: &Node, to: NodeId) {
+    node.state
+        .check_queue(to, "x".into(), 86_400_000)
+        .await
+        .unwrap();
+}
+
+async fn queue_long_text(node: &Node, to: NodeId) {
+    let response = node
+        .request(Request::Queue {
+            channel: None,
+            to,
+            message: "x".repeat(500),
+            ttl_ms: 60_000,
+        })
+        .await;
+    assert!(response.ok, "{:?}", response.error);
+}
+
+/// The places, in the order the relay took them, of the events that carry the long text.
+fn long_events(relay: &Mock) -> Vec<usize> {
+    let sizes: Vec<usize> = relay
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|event| event["content"].as_str().unwrap().len())
+        .collect();
+    let largest = *sizes.iter().max().unwrap();
+    (0..sizes.len()).filter(|i| sizes[*i] == largest).collect()
+}
+
+/// E-95: the person's own message is published before test messages queued earlier.
+#[tokio::test]
+async fn an_own_message_is_published_before_waiting_test_messages() {
+    let (a, b) = peers().await;
+    let relays = [Mock::new().await];
+    let (mut sender, _) = services(&a, &b, &relays, now);
+    for _ in 0..3 {
+        queue_test(a.node(), b.id).await;
+    }
+    queue_long_text(a.node(), b.id).await;
+    sender
+        .enable(settings(&relays, Default::default()))
+        .await
+        .unwrap();
+    sender.sync().await.unwrap();
+    assert!(relays[0].events.lock().unwrap().len() >= 4);
+    assert_eq!(long_events(&relays[0]), [0]);
+    sender.stop().await;
+}
+
+/// E-95: one written while test messages are going out goes next, not after all of them.
+#[tokio::test]
+async fn an_own_message_written_during_a_pass_holds_the_test_messages_back() {
+    let (a, b) = peers().await;
+    let relays = [Mock::new().await];
+    let (mut sender, _) = services(&a, &b, &relays, now);
+    for _ in 0..3 {
+        queue_test(a.node(), b.id).await;
+    }
+    relays[0].slow_ms.store(500, Ordering::Relaxed);
+    sender
+        .enable(settings(&relays, Default::default()))
+        .await
+        .unwrap();
+    let (pass, ()) = tokio::join!(sender.sync(), async {
+        wait_for(|| !relays[0].events.lock().unwrap().is_empty()).await;
+        queue_long_text(a.node(), b.id).await;
+    });
+    pass.unwrap();
+    relays[0].slow_ms.store(0, Ordering::Relaxed);
+    sender.sync().await.unwrap();
+    assert!(relays[0].events.lock().unwrap().len() >= 4);
+    assert_eq!(long_events(&relays[0]), [1]);
+    sender.stop().await;
+}

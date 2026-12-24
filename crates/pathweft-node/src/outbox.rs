@@ -685,6 +685,13 @@ impl Entry {
         }
     }
 
+    /// A message of the delivery check (D-94), not one the person or an app wrote.
+    fn is_test_message(&self) -> bool {
+        self.channel
+            .as_ref()
+            .is_some_and(crate::node::check::is_check_channel)
+    }
+
     /// Waiting for something: queued, in flight or unconfirmed (an app's revoke or uninstall
     /// cancels these).
     fn is_waiting(&self) -> bool {
@@ -963,6 +970,21 @@ impl Outbox {
             .entries
             .iter()
             .filter(|e| e.is_contact_group_control() && !self.failed)
+    }
+
+    /// E-95: what goes to the internet relays, the person's own messages before test messages.
+    /// The order stays as it was otherwise.
+    pub(crate) fn own_first(rows: &mut [Entry]) {
+        rows.sort_by_key(Entry::is_test_message);
+    }
+
+    /// E-95: whether `next` is a test message while `rows` hold one that is not and that the
+    /// pass, which started with `seen`, does not know: the test message then waits for the next.
+    pub(crate) fn test_waits(next: &Entry, rows: &[Entry], seen: &HashSet<Uuid>) -> bool {
+        next.is_test_message()
+            && rows
+                .iter()
+                .any(|row| !row.is_test_message() && !seen.contains(&row.packet.id))
     }
 
     pub fn path_for(control: &Path) -> Result<PathBuf> {

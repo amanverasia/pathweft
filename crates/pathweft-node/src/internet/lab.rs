@@ -50,6 +50,8 @@ pub struct LabRelay {
     /// Store an event id once, as a real relay does (off by default so a
     /// fixture can count repeated frames).
     pub dedupe: Arc<AtomicBool>,
+    /// Wait this long before answering an event, so that a pass can be seen at work.
+    pub slow_ms: Arc<AtomicUsize>,
     /// Sockets that carried at least one EVENT.
     pub publish_connections: Arc<AtomicUsize>,
     /// Such sockets still open.
@@ -81,6 +83,7 @@ impl LabRelay {
         let drop_after = Arc::new(AtomicUsize::new(0));
         let silent = Arc::new(AtomicUsize::new(0));
         let dedupe = Arc::new(AtomicBool::new(false));
+        let slow_ms = Arc::new(AtomicUsize::new(0));
         let publish_connections = Arc::new(AtomicUsize::new(0));
         let publish_active = Arc::new(AtomicUsize::new(0));
         let task = tokio::spawn({
@@ -97,6 +100,7 @@ impl LabRelay {
             let drop_after = drop_after.clone();
             let silent = silent.clone();
             let dedupe = dedupe.clone();
+            let slow_ms = slow_ms.clone();
             let publish_connections = publish_connections.clone();
             let publish_active = publish_active.clone();
             async move {
@@ -117,6 +121,7 @@ impl LabRelay {
                     let drop_after = drop_after.clone();
                     let silent = silent.clone();
                     let dedupe = dedupe.clone();
+                    let slow_ms = slow_ms.clone();
                     let publish_connections = publish_connections.clone();
                     let publish_active = publish_active.clone();
                     tokio::spawn(async move {
@@ -170,6 +175,7 @@ impl LabRelay {
                         loop {
                             let mut frames = vec![];
                             let mut close = false;
+                            let mut answer_after = 0;
                             tokio::select! {
                                 Ok(event)=rx.recv()=>if !live.is_null(){frames.push(json!(["EVENT",live,event]))},
                                 frame=socket.next()=>{
@@ -241,6 +247,7 @@ impl LabRelay {
                                                     frames.push(json!(["OK",v[1]["id"],refusal==0 || refusal==3,match refusal{1=>"error:",2=>"blocked:",5=>"rate-limited:",6=>"rate-limited: retry-after=90",7=>"rate-limited: retry-after=18446744073709551615",_=>""}]));
                                                 }
                                             }
+                                            answer_after = slow_ms.load(Ordering::Relaxed);
                                             let limit = close_after.load(Ordering::Relaxed);
                                             close = limit != 0 && events_here >= limit;
                                         }
@@ -256,6 +263,12 @@ impl LabRelay {
                                         _=>{}
                                     }
                                 }
+                            }
+                            if answer_after > 0 {
+                                tokio::time::sleep(std::time::Duration::from_millis(
+                                    answer_after as u64,
+                                ))
+                                .await;
                             }
                             for frame in frames {
                                 if socket.send(Message::text(frame.to_string())).await.is_err() {
@@ -286,6 +299,7 @@ impl LabRelay {
             drop_after,
             silent,
             dedupe,
+            slow_ms,
             publish_connections,
             publish_active,
         }

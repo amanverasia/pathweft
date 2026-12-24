@@ -143,7 +143,7 @@ internal class InternetRequestsActivity : InternetPage() {
         }
         for (row in requests) {
             val title = getString(R.string.internet_someone)
-            val line = getString(R.string.internet_short, row.getString("code").take(10), relative(row.getLong("expires")))
+            val line = getString(R.string.internet_short, safetyCodeGroups(row.getString("code")).take(2).joinToString(" "), relative(row.getLong("expires")))
             // One fact row per request: the title, and the short code line under it.
             val view = InternetButtonRow(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -207,7 +207,7 @@ internal class InternetRequestsActivity : InternetPage() {
         headBack = { if (requests.size > 1) showList() else finish() }
         column.removeAllViews()
         setHeadTitle(R.string.internet_request_title)
-        val groups = row.getString("code").chunked(5)
+        val groups = safetyCodeGroups(row.getString("code"))
         val spoken = SpannableStringBuilder(getString(R.string.internet_code)).append(": ")
         groups.forEachIndexed { index, digits ->
             if (index > 0) spoken.append(", ")

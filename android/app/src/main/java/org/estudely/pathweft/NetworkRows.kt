@@ -28,7 +28,6 @@ internal interface NetworkActions {
     fun writeTo(id: String, name: String)
     fun addPerson()
     fun showMyCard()
-    fun setRelay(on: Boolean)
 }
 
 /** One row of the screen. It is built once and bound again only when its [Item] changed. */
@@ -364,24 +363,22 @@ internal class ActionsRow(context: Context, private val look: Look, private val 
     }
 }
 
-internal class RelayRow(context: Context, private val look: Look, private val actions: NetworkActions) : LinearLayout(context), RowView {
+/** How many sealed packets this phone passed on for others. Passing on is always on (D-108). */
+internal class RelayRow(context: Context, private val look: Look) : LinearLayout(context), RowView {
     private val title = look.label(17.5f, look.ink, look.semibold)
     private val text = look.label(15.5f, look.soft)
-    val switch = PillSwitch(context, look)
 
     init {
         orientation = VERTICAL
         addView(look.divider(context))
-        val row = LinearLayout(context).apply {
-            gravity = Gravity.CENTER_VERTICAL
+        addView(LinearLayout(context).apply {
+            id = R.id.network_relay
+            orientation = VERTICAL
             setPadding(look.px(20f), look.px(10f), look.px(20f), look.px(6f))
-        }
-        val column = LinearLayout(context).apply { orientation = VERTICAL; addView(title); addView(text) }
-        row.addView(column, LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = look.px(18f) })
-        row.addView(switch)
-        addView(row)
-        switch.id = R.id.network_relay
-        switch.onToggle = { actions.setRelay(it) }
+            addView(title)
+            addView(text)
+            isFocusable = true
+        })
     }
 
     override fun accepts(item: Item) = item is Item.Relay
@@ -391,8 +388,6 @@ internal class RelayRow(context: Context, private val look: Look, private val ac
         setPadding(0, look.px(16f), 0, 0)
         title.show(item.title)
         text.show(item.text)
-        switch.checked = item.on
-        switch.contentDescription = item.title + ". " + item.text
     }
 }
 
@@ -562,7 +557,7 @@ internal class RowList(private val container: ViewGroup, private val look: Look,
         is Item.Note -> NoteRow(container.context, look, actions)
         is Item.MapLink -> MapLinkRow(container.context, look, actions)
         is Item.Actions -> ActionsRow(container.context, look, actions)
-        is Item.Relay -> RelayRow(container.context, look, actions)
+        is Item.Relay -> RelayRow(container.context, look)
         is Item.Log -> LogRow(container.context, look)
     }
 

@@ -7,7 +7,7 @@ Status, 22 November 2026: implemented in the [relay mailbox](relay-mailbox-spec.
 ## Decided
 
 1. **Passing on versus storing.**
-   - **Passing packets on in real time** stays on by default for every device, with an off switch (the existing relaying decision). This keeps phone-to-phone chains working with no infrastructure.
+   - **Passing packets on in real time** stays on by default for every device, with an off switch (the existing relaying decision), except in the Android app, which always passes packets on (D-108). This keeps phone-to-phone chains working with no infrastructure.
    - **Storing packets for later delivery** is done **only by relays**. Personal devices never hold other people's packets; they only keep their own outbox.
 2. **Device roles.** The owner chooses a device's role.
 

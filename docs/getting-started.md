@@ -60,7 +60,7 @@ A member who was away gets the missed messages from any other member they meet, 
 
 ## Good to know
 
-- **Phones pass messages on.** A phone between two others can carry their messages, but it cannot read them. That is how you reach someone who is too far away. Leave **Pass messages on for others** on to help.
+- **Phones pass messages on.** A phone between two others can carry their messages, but it cannot read them. That is how you reach someone who is too far away. Every phone with Pathweft does this; the Network page shows how many packets yours has passed on.
 - **Flight mode and Bluetooth.** If you switch Bluetooth off, Pathweft waits. It goes on by itself when you switch it on again.
 - **There is no backup.** Your identity, contacts and messages exist only on your phone. If you uninstall Pathweft or lose the phone, they are gone, and your friends have to add you again.
 - **Blocking, reporting and deleting.** Open the person's page (tap them on the Network screen) and tap **Block** at the end. Their messages no longer reach you, and Pathweft does not tell them. **Report** and **Delete contact** are behind the three dots at the top right; deleting removes your chat with them, they are not told, and you can add them again from their card. To report one message, hold it. **Settings → Blocked people** lists everyone you blocked; you can unblock them there.

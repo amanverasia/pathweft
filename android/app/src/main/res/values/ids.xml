@@ -7,7 +7,6 @@
     <item name="public_identity" type="id" />
     <item name="start_network" type="id" />
     <item name="stop_network" type="id" />
-    <item name="relay_enabled" type="id" />
     <item name="discovery_enabled" type="id" />
     <item name="protected_links_enabled" type="id" />
     <item name="forward_secrecy_enabled" type="id" />
@@ -34,8 +33,6 @@
     <item name="contact_mailbox_drop_address" type="id" />
     <item name="contact_mailbox_drop_label" type="id" />
     <item name="app_access" type="id" />
-    <item name="contact_qr" type="id" />
-    <item name="contact_card_text" type="id" />
     <item name="contact_card_input" type="id" />
     <item name="contact_code" type="id" />
     <item name="contact_name" type="id" />

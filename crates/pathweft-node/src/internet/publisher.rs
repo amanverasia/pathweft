@@ -992,7 +992,11 @@ impl Worker {
         if !finished.is_empty() {
             self.endpoint.replies(finished).await?;
         }
-        let rows = self.endpoint.node.internet_rows();
+        let mut rows = self.endpoint.node.internet_rows();
+        // E-95: publishing takes seconds, so test messages go last among the personal rows.
+        // Group copies still go out after them.
+        crate::outbox::Outbox::own_first(&mut rows);
+        let seen: std::collections::HashSet<Uuid> = rows.iter().map(|r| r.packet.id).collect();
         let mut groups = self.endpoint.node.internet_group_rows();
         groups.retain(|r| r.expires > self.now());
         let live = self.endpoint.node.live_group_deliveries(self.now());
@@ -1017,6 +1021,12 @@ impl Worker {
             let id = row.message_id();
             #[cfg(any(test, feature = "test-support"))]
             book.kinds.insert(row.packet.id, "personal row".into());
+            // A message written while this pass runs does not wait behind the tests left.
+            if crate::outbox::Outbox::test_waits(&row, &self.endpoint.node.internet_rows(), &seen) {
+                self.publication_due
+                    .fetch_min(self.now(), std::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
             if row.state == DeliveryState::Delivered {
                 status.insert(id, MessageStatus::Delivered);
                 continue;

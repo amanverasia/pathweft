@@ -195,6 +195,12 @@ internal enum class DeliveryCheckMsg(val resource: String) {
     NOT_ARRIVED("delivery_check_not_arrived"),
     NOT_ARRIVED_REASON("delivery_check_not_arrived_reason"),
     SKIPPED("delivery_check_skipped"),
+    NOT_SENT("delivery_check_not_sent"),
+    SENT_ONLY_SKIPPED("delivery_check_sent_only_skipped"),
+    SKIP_PREVIOUS("delivery_check_skip_previous"),
+    SKIP_PLACES("delivery_check_skip_places"),
+    SKIP_BUTTON("delivery_check_skip_button"),
+    SKIP_QUEUE("delivery_check_skip_queue"),
     REASON_NO_ROUTE("delivery_check_reason_no_route"),
     REASON_NO_RELAY("delivery_check_reason_no_relay"),
     REASON_CONNECT_FAILED("delivery_check_reason_connect_failed"),
@@ -223,6 +229,7 @@ internal enum class DeliveryCheckMsg(val resource: String) {
 
 internal enum class DeliveryCheckPlural(val resource: String) {
     SENT_TOTAL("delivery_check_sent_total"),
+    SENT_TOTAL_DAYS("delivery_check_sent_total_days"),
     RECEIVED_TOTAL("delivery_check_received_total"),
     PHONE_EVENTS("delivery_check_phone_events"),
 }
@@ -276,6 +283,12 @@ internal val DELIVERY_CHECK_STRINGS: Map<DeliveryCheckMsg, Int> = mapOf(
     DeliveryCheckMsg.NOT_ARRIVED to R.string.delivery_check_not_arrived,
     DeliveryCheckMsg.NOT_ARRIVED_REASON to R.string.delivery_check_not_arrived_reason,
     DeliveryCheckMsg.SKIPPED to R.string.delivery_check_skipped,
+    DeliveryCheckMsg.NOT_SENT to R.string.delivery_check_not_sent,
+    DeliveryCheckMsg.SENT_ONLY_SKIPPED to R.string.delivery_check_sent_only_skipped,
+    DeliveryCheckMsg.SKIP_PREVIOUS to R.string.delivery_check_skip_previous,
+    DeliveryCheckMsg.SKIP_PLACES to R.string.delivery_check_skip_places,
+    DeliveryCheckMsg.SKIP_BUTTON to R.string.delivery_check_skip_button,
+    DeliveryCheckMsg.SKIP_QUEUE to R.string.delivery_check_skip_queue,
     DeliveryCheckMsg.REASON_NO_ROUTE to R.string.delivery_check_reason_no_route,
     DeliveryCheckMsg.REASON_NO_RELAY to R.string.delivery_check_reason_no_relay,
     DeliveryCheckMsg.REASON_CONNECT_FAILED to R.string.delivery_check_reason_connect_failed,
@@ -304,6 +317,7 @@ internal val DELIVERY_CHECK_STRINGS: Map<DeliveryCheckMsg, Int> = mapOf(
 
 internal val DELIVERY_CHECK_PLURALS: Map<DeliveryCheckPlural, Int> = mapOf(
     DeliveryCheckPlural.SENT_TOTAL to R.plurals.delivery_check_sent_total,
+    DeliveryCheckPlural.SENT_TOTAL_DAYS to R.plurals.delivery_check_sent_total_days,
     DeliveryCheckPlural.RECEIVED_TOTAL to R.plurals.delivery_check_received_total,
     DeliveryCheckPlural.PHONE_EVENTS to R.plurals.delivery_check_phone_events,
 )
@@ -355,9 +369,9 @@ internal object DeliveryCheckFormat {
     fun formatReport(
         status: DeliveryCheckStatus,
         contactNamesById: Map<String, String>,
-        fallbackApp: String,
-        fallbackPhone: String,
-        fallbackAndroid: String,
+        appVersion: String,
+        phoneModel: String,
+        androidVersion: String,
         nowMs: Long,
         timeZone: TimeZone,
         texts: DeliveryCheckTexts,
@@ -366,16 +380,14 @@ internal object DeliveryCheckFormat {
         val testerDisplay = report?.optString("tester", "")?.takeIf { it.isNotEmpty() }
             ?.let { DeliveryCheckStatus.formatTester(it) }
             ?: status.testerDisplay
-        val appRaw = report?.optString("app", "")?.takeIf { it.isNotEmpty() } ?: fallbackApp
-        val appDisplay = appRaw.replace(APP_CODE_SUFFIX, "")
-        val phone = report?.optString("phone", "")?.takeIf { it.isNotEmpty() } ?: fallbackPhone
-        val android = report?.optString("android", "")?.takeIf { it.isNotEmpty() } ?: fallbackAndroid
+        // The header is about this phone now; the last report may be from before an update.
+        val appDisplay = appVersion.replace(APP_CODE_SUFFIX, "")
 
         val headerParts = mutableListOf<String>()
         if (testerDisplay.isNotEmpty()) headerParts += texts.text(DeliveryCheckMsg.SENT_HEADER_NUMBER, testerDisplay)
         if (appDisplay.isNotEmpty()) headerParts += texts.text(DeliveryCheckMsg.SENT_HEADER_APP, appDisplay)
-        if (phone.isNotEmpty()) headerParts += phone
-        if (android.isNotEmpty()) headerParts += texts.text(DeliveryCheckMsg.SENT_HEADER_ANDROID, android)
+        if (phoneModel.isNotEmpty()) headerParts += phoneModel
+        if (androidVersion.isNotEmpty()) headerParts += texts.text(DeliveryCheckMsg.SENT_HEADER_ANDROID, androidVersion)
         val header = headerParts.joinToString(" · ")
 
         val lastSentLine = status.lastUploadMs?.let {
@@ -398,9 +410,11 @@ internal object DeliveryCheckFormat {
         val sentRows = objects(report.optJSONArray("sent"))
         val gotRows = objects(report.optJSONArray("got"))
         val phoneRows = objects(report.optJSONArray("phone_events"))
-        val dayLabel = reportDayLabel(report, sentRows, nowMs, timeZone, texts)
+        // A skipped test was never sent: it neither counts as sent nor dates the sentence.
+        val sent = sentRows.filter { it.optString("result", "") != "skipped" && !neverWentOut(it) }
+        val dayLabel = reportDayLabel(report, sent, nowMs, timeZone, texts)
 
-        val sentParagraph = formatSent(sentRows, dayLabel, texts)
+        val sentParagraph = formatSent(sentRows, sent.size, dayLabel, texts)
         val receivedParagraph = if (gotRows.isEmpty()) {
             texts.text(DeliveryCheckMsg.RECEIVED_NONE)
         } else {
@@ -423,10 +437,20 @@ internal object DeliveryCheckFormat {
         )
     }
 
-    private fun formatSent(rows: List<JSONObject>, dayLabel: String, texts: DeliveryCheckTexts): String {
-        if (rows.isEmpty()) return texts.text(DeliveryCheckMsg.SENT_NONE, dayLabel)
+    /** A button test that ended without ever leaving this phone (no way, or no free place). */
+    private fun neverWentOut(row: JSONObject): Boolean =
+        row.optString("by", "") == "button" && row.optString("result", "") == "expired" &&
+            !row.has("left") && row.optString("failure", "") != "missing"
+
+    /** [dayLabel] is null when the sent tests are of several days: the sentence then names none. */
+    private fun formatSent(rows: List<JSONObject>, sent: Int, dayLabel: String?, texts: DeliveryCheckTexts): String {
+        if (rows.isEmpty()) return texts.text(DeliveryCheckMsg.SENT_NONE)
         val sentences = mutableListOf<String>()
-        sentences += texts.plural(DeliveryCheckPlural.SENT_TOTAL, rows.size, rows.size, dayLabel)
+        sentences += when {
+            sent == 0 -> texts.text(DeliveryCheckMsg.SENT_ONLY_SKIPPED)
+            dayLabel == null -> texts.plural(DeliveryCheckPlural.SENT_TOTAL_DAYS, sent, sent)
+            else -> texts.plural(DeliveryCheckPlural.SENT_TOTAL, sent, sent, dayLabel)
+        }
 
         var arrived = 0
         var nearby = 0
@@ -437,9 +461,16 @@ internal object DeliveryCheckFormat {
         val otherDelays = mutableListOf<Long>()
         var expired = 0
         val expiredReasons = mutableListOf<String>()
-        var skipped = 0
+        val skipReasons = mutableListOf<DeliveryCheckMsg>()
+        val notSentReasons = mutableListOf<String>()
 
         for (row in rows) {
+            if (neverWentOut(row)) {
+                val code = row.optString("failure", "")
+                notSentReasons += if (code == "probe_places_full") texts.text(DeliveryCheckMsg.SKIP_PLACES)
+                    else failureText(code, texts)
+                continue
+            }
             when (row.optString("result", "")) {
                 "delivered" -> {
                     arrived++
@@ -463,7 +494,13 @@ internal object DeliveryCheckFormat {
                     expired++
                     row.optString("failure", "").takeIf { it.isNotEmpty() }?.let { expiredReasons += it }
                 }
-                "skipped" -> skipped++
+                "skipped" -> skipReasons += when (row.optString("failure", "")) {
+                    "previous_probe_waiting" -> DeliveryCheckMsg.SKIP_PREVIOUS
+                    "probe_places_full" -> DeliveryCheckMsg.SKIP_PLACES
+                    "button_test_waiting" -> DeliveryCheckMsg.SKIP_BUTTON
+                    "queue_failed" -> DeliveryCheckMsg.SKIP_QUEUE
+                    else -> DeliveryCheckMsg.REASON_OTHER
+                }
             }
         }
 
@@ -510,8 +547,12 @@ internal object DeliveryCheckFormat {
             }
         }
 
-        if (skipped > 0) {
-            sentences += texts.text(DeliveryCheckMsg.SKIPPED, skipped)
+        for ((reason, count) in notSentReasons.groupingBy { it }.eachCount()) {
+            sentences += texts.text(DeliveryCheckMsg.NOT_SENT, count, reason)
+        }
+
+        for ((reason, count) in skipReasons.groupingBy { it }.eachCount()) {
+            sentences += texts.text(DeliveryCheckMsg.SKIPPED, count, texts.text(reason))
         }
 
         return sentences.joinToString(" ")
@@ -561,7 +602,7 @@ internal object DeliveryCheckFormat {
         nowMs: Long,
         timeZone: TimeZone,
         texts: DeliveryCheckTexts,
-    ): String {
+    ): String? {
         val dayFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { this.timeZone = timeZone }
         val today = dayFormat.format(Date(nowMs))
         val yesterday = dayFormat.format(Calendar.getInstance(timeZone).apply {
@@ -569,7 +610,8 @@ internal object DeliveryCheckFormat {
             add(Calendar.DAY_OF_YEAR, -1)
         }.time)
         val sentDays = sentRows.mapNotNull { it.optString("day", "").takeIf { d -> d.isNotEmpty() } }.toSet()
-        val chosen = if (sentDays.size == 1) sentDays.single() else report.optString("day", "")
+        if (sentDays.size > 1) return null
+        val chosen = sentDays.singleOrNull() ?: report.optString("day", "")
         return when {
             chosen.isEmpty() -> texts.text(DeliveryCheckMsg.SENT_DAY_LATEST)
             chosen == today -> texts.text(DeliveryCheckMsg.SENT_DAY_TODAY)
@@ -1316,6 +1358,22 @@ internal object DeliveryCheck {
 
     fun deviceAppVersion(): String = "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})"
 
+    /**
+     * The phone as it is now, for the node (E-101): with every start of it, and when the time
+     * zone or the clock changes. The node keeps it only while the delivery check is on.
+     */
+    fun deviceValues(
+        nowMs: Long = System.currentTimeMillis(),
+        timeZone: TimeZone = TimeZone.getDefault(),
+        phoneModel: String = devicePhoneModel(),
+        androidVersion: String = Build.VERSION.RELEASE.orEmpty(),
+        appVersion: String = deviceAppVersion(),
+    ): JSONObject = JSONObject()
+        .put("utc_offset_secs", timeZone.getOffset(nowMs) / 1000)
+        .put("phone_model", phoneModel)
+        .put("android_version", androidVersion)
+        .put("app_version", appVersion)
+
     fun buildSetPayload(
         on: Boolean,
         deleteResults: Boolean = false,
@@ -1840,7 +1898,8 @@ internal class DeliveryCheckSentActivity : InternetPage() {
     private var active = false
     private var loading = false
     private var reloadAfterLoad = false
-    private var pollingStoppedForNotOn = false
+    /** A press found Pathweft off: the page stays, with its "Turn Pathweft on first.", until the node answers again. */
+    private var keptForNotOn = false
     private var lastLoadShouldStopPolling = false
     private var names = TestNowNames()
     private var firstLoadFailed = false
@@ -2073,7 +2132,7 @@ internal class DeliveryCheckSentActivity : InternetPage() {
     override fun onResume() {
         super.onResume()
         active = true
-        pollingStoppedForNotOn = false
+        keptForNotOn = false
         lastLoadShouldStopPolling = false
         // The old names stay on the page until the new lookup succeeds.
         names = names.forNewVisit()
@@ -2116,7 +2175,7 @@ internal class DeliveryCheckSentActivity : InternetPage() {
         (if (BuildConfig.DEBUG) debugNowMs else null) ?: System.currentTimeMillis()
 
     private fun requestReload() {
-        if (!active || pollingStoppedForNotOn) return
+        if (!active) return
         if (loading) {
             reloadAfterLoad = true
             return
@@ -2132,14 +2191,14 @@ internal class DeliveryCheckSentActivity : InternetPage() {
         handler.removeCallbacks(pollRunnable)
         if (reloadAfterLoad) {
             reloadAfterLoad = false
-            if (!pollingStoppedForNotOn) handler.post(pollRunnable)
-        } else if (!pollingStoppedForNotOn && !lastLoadShouldStopPolling) {
+            handler.post(pollRunnable)
+        } else if (!lastLoadShouldStopPolling) {
             handler.postDelayed(pollRunnable, lastPollIntervalMs)
         }
     }
 
     private fun load() {
-        if (!active || loading || pollingStoppedForNotOn) return
+        if (!active || loading) return
         loading = true
         val seq = generation
         val debugNow = if (BuildConfig.DEBUG) debugNowMs else null
@@ -2225,7 +2284,9 @@ internal class DeliveryCheckSentActivity : InternetPage() {
             if (seq != generation || isFinishing || isDestroyed) return@runOnUiThread
             lastLoadShouldStopPolling = !poll.keepsPolling
             val hasPage = lastStatus != null
-            if (poll.showsUnavailable(hasPage, firstLoadFailed)) {
+            if (poll == TestNowPoll.NODE_STOPPED && keptForNotOn && hasPage) {
+                lastPollIntervalMs = DeliveryCheckTestNowModel.SLOW_POLL_MS
+            } else if (poll.showsUnavailable(hasPage, firstLoadFailed)) {
                 renderUnavailable(poll.keepsRun)
             } else if (!hasPage) {
                 lastPollIntervalMs = DeliveryCheckTestNowModel.FAST_POLL_MS
@@ -2248,6 +2309,13 @@ internal class DeliveryCheckSentActivity : InternetPage() {
             if (seq != generation || isFinishing || isDestroyed) return@runOnUiThread
             lastStatus = status
             names = newNames
+            if (keptForNotOn) {
+                // Pathweft is on again: what asked to turn it on has been done.
+                keptForNotOn = false
+                val notOn = texts.text(DeliveryCheckMsg.SEND_NOT_ON)
+                if (testFeedback == notOn) testFeedback = null
+                if (sendStatusText == notOn) sendStatusText = null
+            }
             lastLoadShouldStopPolling = stopPolling
             // "Still on its way" goes when nothing waits any more.
             if (testFeedback == testNowTexts.text(TestNowMsg.TEST_STILL_WAITING) &&
@@ -2381,9 +2449,9 @@ internal class DeliveryCheckSentActivity : InternetPage() {
         val reportView = DeliveryCheckFormat.formatReport(
             status = status,
             contactNamesById = namesById,
-            fallbackApp = BuildConfig.VERSION_NAME,
-            fallbackPhone = DeliveryCheck.devicePhoneModel(),
-            fallbackAndroid = Build.VERSION.RELEASE.orEmpty(),
+            appVersion = BuildConfig.VERSION_NAME,
+            phoneModel = DeliveryCheck.devicePhoneModel(),
+            androidVersion = Build.VERSION.RELEASE.orEmpty(),
             nowMs = nowMs,
             timeZone = TimeZone.getDefault(),
             texts = texts,
@@ -2690,19 +2758,14 @@ internal class DeliveryCheckSentActivity : InternetPage() {
         if (!reply.ok || (reply.sent.isEmpty() && reply.later.isEmpty())) {
             activeRunStartedMs = null
         }
-        if (reply.errorKind == TestNowErrorKind.NOT_ON) {
-            pollingStoppedForNotOn = true
-            handler.removeCallbacks(pollRunnable)
-            lastStatus?.let { renderStatus(it) }
-            return
-        }
+        if (reply.errorKind == TestNowErrorKind.NOT_ON) keptForNotOn = true
         lastStatus?.let { renderStatus(it) }
         requestReload()
     }
 
     private fun onTestNowClicked() {
+        // keptForNotOn stays through a press: a "stopped" poll already on its way must not take the page.
         if (testingRequest || !testNowButton.isEnabled) return
-        pollingStoppedForNotOn = false
         testingRequest = true
         val token = ++testNowToken
         activeRunStartedMs = currentNowMs()
@@ -2753,9 +2816,9 @@ internal class DeliveryCheckSentActivity : InternetPage() {
                 requestReload()
             }
             DeliveryCheckSendNowOutcome.NOT_ON -> {
-                pollingStoppedForNotOn = true
-                handler.removeCallbacks(pollRunnable)
+                keptForNotOn = true
                 showSendStatus(texts.text(DeliveryCheckMsg.SEND_NOT_ON))
+                requestReload()
             }
             else -> {
                 val line = texts.text(
@@ -2783,7 +2846,6 @@ internal class DeliveryCheckSentActivity : InternetPage() {
 
     private fun onSendNowClicked() {
         if (sending) return
-        pollingStoppedForNotOn = false
         sending = true
         val token = ++sendToken
         sendStatusText = null

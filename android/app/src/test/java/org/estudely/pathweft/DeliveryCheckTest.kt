@@ -10,6 +10,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.w3c.dom.Element
 import java.io.File
+import java.text.SimpleDateFormat
 import java.util.Base64
 import java.util.Calendar
 import java.util.Locale
@@ -627,15 +628,15 @@ class DeliveryCheckTest {
         val view = DeliveryCheckFormat.formatReport(
             status = status,
             contactNamesById = mapOf("id_bea" to "Bea", "id_chen" to "Chen"),
-            fallbackApp = "0.3.15",
-            fallbackPhone = "fallback",
-            fallbackAndroid = "17",
+            appVersion = "0.3.15",
+            phoneModel = "motorola moto g52",
+            androidVersion = "17",
             nowMs = now,
             timeZone = utc,
             texts = DeliveryCheckXmlTexts,
         )
         assertEquals("Test number 7F3K-92QD · Pathweft 0.3.15 · motorola moto g52 · Android 17", view.header)
-        assertTrue(view.sentParagraph, "Sent 4 test messages yesterday." in view.sentParagraph)
+        assertTrue(view.sentParagraph, "In the last report: sent 4 test messages yesterday." in view.sentParagraph)
         assertTrue(view.sentParagraph, "3 arrived: 2 by Bluetooth or Wi-Fi (median 5 s), 1 by internet relay (median 21 s)." in view.sentParagraph)
         assertTrue(view.sentParagraph, "1 did not arrive within 24 h (no path found)." in view.sentParagraph)
         assertEquals("Received 2 test messages.", view.receivedParagraph)
@@ -650,16 +651,135 @@ class DeliveryCheckTest {
         val sparseView = DeliveryCheckFormat.formatReport(
             status = sparseStatus,
             contactNamesById = emptyMap(),
-            fallbackApp = "0.3.15",
-            fallbackPhone = "Pixel 9a",
-            fallbackAndroid = "17",
+            appVersion = "0.3.15",
+            phoneModel = "Pixel 9a",
+            androidVersion = "17",
             nowMs = now,
             timeZone = utc,
             texts = DeliveryCheckXmlTexts,
         )
         assertTrue(sparseView.header, "Pathweft 0.3.15" in sparseView.header)
         assertTrue(sparseView.sentParagraph.isNotEmpty())
-        assertEquals("Received no test messages.", sparseView.receivedParagraph)
+        assertEquals("It had no new test messages from others.", sparseView.receivedParagraph)
+    }
+
+    /** E-101: after an update the header names what runs now, not what made the last report. */
+    @Test
+    fun headerAfterAnUpdateShowsTheValuesOfNow() {
+        val report = JSONObject().put("tester", "7F3K92QD").put("app", "0.3.16 (19)")
+            .put("phone", "motorola moto g52").put("android", "16").put("day", "2026-12-20")
+            .put("sent", JSONArray()).put("got", JSONArray())
+        val status = DeliveryCheckStatus.parse(
+            ok(JSONObject().put("available", true).put("on", true).put("last_report", report)),
+            validAppKey,
+        )
+        val view = DeliveryCheckFormat.formatReport(
+            status = status,
+            contactNamesById = emptyMap(),
+            appVersion = "0.3.19",
+            phoneModel = "motorola moto g52",
+            androidVersion = "17",
+            nowMs = 0,
+            timeZone = TimeZone.getTimeZone("UTC"),
+            texts = DeliveryCheckXmlTexts,
+        )
+        assertEquals("Test number 7F3K-92QD · Pathweft 0.3.19 · motorola moto g52 · Android 17", view.header)
+    }
+
+    @Test
+    fun deviceValuesAreWhatTheNodeReads() {
+        val values = DeliveryCheck.deviceValues(
+            nowMs = 0,
+            timeZone = TimeZone.getTimeZone("Asia/Kolkata"),
+            phoneModel = "Pixel 9a",
+            androidVersion = "17",
+            appVersion = "0.3.19 (22)",
+        )
+        assertEquals(setOf("utc_offset_secs", "phone_model", "android_version", "app_version"), values.keys().asSequence().toSet())
+        assertEquals(19_800, values.getInt("utc_offset_secs"))
+        assertEquals("0.3.19 (22)", values.getString("app_version"))
+    }
+
+    /** E-96: a report holds only what finished since the one before, so it never speaks for the whole day. */
+    @Test fun anEmptyReportSpeaksForTheReportOnly() {
+        val status = DeliveryCheckStatus.parse(
+            ok(JSONObject().put("available", true).put("on", true)
+                .put("last_report", JSONObject().put("day", "2026-12-24").put("sent", JSONArray()).put("got", JSONArray()))),
+            validAppKey,
+        )
+        val view = DeliveryCheckFormat.formatReport(
+            status = status,
+            contactNamesById = emptyMap(),
+            appVersion = "0.3.19",
+            phoneModel = "Pixel 9a",
+            androidVersion = "17",
+            nowMs = 0L,
+            timeZone = utc,
+            texts = DeliveryCheckXmlTexts,
+        )
+        assertEquals("The last report had no finished test messages of yours to add.", view.sentParagraph)
+        assertEquals("It had no new test messages from others.", view.receivedParagraph)
+    }
+
+    /** The Results sentences for these sent rows, seen on 24 December 2026. */
+    private fun resultsFor(vararg rows: JSONObject): String {
+        val report = JSONObject().put("day", "2026-12-24").put("got", JSONArray())
+            .put("sent", JSONArray(rows.toList()))
+        return DeliveryCheckFormat.formatReport(
+            status = DeliveryCheckStatus.parse(
+                ok(JSONObject().put("available", true).put("on", true).put("last_report", report)),
+                validAppKey,
+            ),
+            contactNamesById = emptyMap(),
+            appVersion = "0.3.19",
+            phoneModel = "Pixel 9a",
+            androidVersion = "17",
+            nowMs = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).apply { timeZone = utc }.parse("2026-12-24 12:00")!!.time,
+            timeZone = utc,
+            texts = DeliveryCheckXmlTexts,
+        ).sentParagraph
+    }
+
+    private fun row(day: String, result: String, failure: String? = null): JSONObject =
+        JSONObject().put("day", day).put("result", result).apply { failure?.let { put("failure", it) } }
+
+    @Test fun testsOfSeveralDaysAreNotGivenOneDay() {
+        assertEquals(
+            "In the last report: sent 2 test messages. 2 arrived: 2 by another path.",
+            resultsFor(row("2026-12-22", "delivered"), row("2026-12-23", "delivered")),
+        )
+        // A skipped test of another day does not take the day from the sent one.
+        assertEquals(
+            "In the last report: sent 1 test message yesterday. 1 arrived: 1 by another path. 1 skipped (no free place).",
+            resultsFor(row("2026-12-23", "delivered"), row("2026-12-22", "skipped", "probe_places_full")),
+        )
+    }
+
+    @Test fun skippedTestsAreNotCountedAsSentAndNameTheirReason() {
+        assertEquals(
+            "In the last report: no test message was sent. 2 skipped (the previous test message was still waiting). " +
+                "1 skipped (a test from the button was in the way). 1 skipped (could not be queued).",
+            resultsFor(
+                row("2026-12-24", "skipped", "previous_probe_waiting"),
+                row("2026-12-24", "skipped", "previous_probe_waiting"),
+                row("2026-12-24", "skipped", "button_test_waiting"),
+                row("2026-12-24", "skipped", "queue_failed"),
+            ),
+        )
+    }
+
+    @Test fun aButtonTestThatNeverWentOutIsNotCountedAsSent() {
+        fun button(failure: String) = row("2026-12-24", "expired", failure).put("by", "button")
+        assertEquals(
+            "In the last report: no test message was sent. 1 not sent (no free place). 1 not sent (no path found).",
+            resultsFor(button("probe_places_full"), button("no_route")),
+        )
+        // One that did leave and did not arrive is still a sent one.
+        assertEquals(
+            "In the last report: sent 1 test message today. 1 did not arrive within 24 h (no path found). " +
+                "1 not sent (no free place).",
+            resultsFor(button("no_route").put("left", 100), button("probe_places_full")),
+        )
     }
 
     @Test fun workerSkipsIneligibleNetworkWithoutBackoffAndNeverThrows() {

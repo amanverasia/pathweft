@@ -317,6 +317,7 @@ impl TestNode {
                 false,
                 true,
                 Some(Identity::from_seed(OWNER_SEED).unwrap().public_key()),
+                None,
             )
             .await
             .unwrap(),

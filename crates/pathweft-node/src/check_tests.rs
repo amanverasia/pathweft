@@ -21,6 +21,8 @@ struct TestNode {
     id: NodeId,
     events: Arc<Mutex<Vec<Value>>>,
     node: Option<crate::node::Node>,
+    /// The phone values the next start brings, as the app does.
+    device: Option<DeviceValues>,
 }
 
 impl Drop for TestNode {
@@ -50,6 +52,7 @@ impl TestNode {
             id: identity.id(),
             events: Arc::default(),
             node: None,
+            device: None,
         }
     }
 
@@ -131,6 +134,7 @@ impl TestNode {
                 false,
                 true,
                 seed.map(|s| Identity::from_seed(s).unwrap().public_key()),
+                self.device.clone(),
             )
             .await
             .unwrap(),
@@ -4982,6 +4986,175 @@ async fn a_test_in_line_for_a_place_never_says_that_there_is_no_way() {
     a.stop().await;
 }
 
+/// The five that held the places end in the very pass that gives up on the sixth.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_test_that_waited_behind_places_freed_in_the_same_pass_found_them_full() {
+    let (mut a, _release, pressed) = five_places_full(1_000).await;
+    let (in_line, ids) = {
+        let inner = a.state().check.inner.lock().unwrap();
+        let stored = &inner.stored;
+        (
+            *stored.later_button.keys().next().unwrap(),
+            stored
+                .sent
+                .iter()
+                .map(|row| row.message_id)
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(ids.len(), MAX_WAITING_PROBES);
+    a.state().check.set_now(pressed + PROBE_TTL_MS);
+    for id in ids {
+        cancel_row(&a, id);
+    }
+    a.pass().await;
+    let test = person_row(&a, in_line)["test"].clone();
+    assert_eq!(test["stage"], json!("not_arrived"), "{test}");
+    assert_eq!(test["error"], json!("probe_places_full"), "{test}");
+    a.stop().await;
+}
+
+/// E-95: a way that appeared before the next pass is not "No free place".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_test_in_line_with_places_free_does_not_say_that_they_are_full() {
+    let mut a = TestNode::new("A");
+    let key = Identity::generate().unwrap().public_key();
+    let id = key.node_id();
+    a.start(&[(key, a.addr)]).await;
+    let _release = pause_outbox_worker(&a).await;
+    a.set_now_today(1_000);
+    a.set_on(true).await;
+    all_take_part(&a);
+    let now = a.state().check.now();
+    a.state()
+        .check
+        .inner
+        .lock()
+        .unwrap()
+        .stored
+        .later_button
+        .insert(id, now);
+    let test = person_row(&a, id)["test"].clone();
+    assert_eq!(test["stage"], json!("not_sent"), "{test}");
+    assert_eq!(test["error"], Value::Null, "{test}");
+    a.stop().await;
+}
+
+/// E-95: the same at the end of the 24 hours, in the reason the report gets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_test_given_up_with_places_free_does_not_report_them_as_full() {
+    let mut a = TestNode::new("A");
+    let key = Identity::generate().unwrap().public_key();
+    let id = key.node_id();
+    a.start(&[(key, a.addr)]).await;
+    let _release = pause_outbox_worker(&a).await;
+    a.set_now_today(1_000);
+    a.set_on(true).await;
+    all_take_part(&a);
+    let now = a.state().check.now();
+    a.state()
+        .check
+        .inner
+        .lock()
+        .unwrap()
+        .stored
+        .later_button
+        .insert(id, now - PROBE_TTL_MS);
+    a.pass().await;
+    let reason = a.state().check.inner.lock().unwrap().stored.sent[0]
+        .last_error
+        .clone();
+    assert_eq!(reason.as_deref(), Some("no_route"));
+    a.stop().await;
+}
+
+/// E-95: a window that already has its row, sent, gets no "skipped" row when its day ends,
+/// though a button test held it again after the clock went back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_window_already_sent_is_not_logged_as_held_too() {
+    let mut a = TestNode::new("A");
+    let key = Identity::generate().unwrap().public_key();
+    let id = key.node_id();
+    a.start(&[(key, a.addr)]).await;
+    let _release = pause_outbox_worker(&a).await;
+    a.set_now_today(12_700);
+    a.set_on(true).await;
+    all_take_part(&a);
+    a.pass().await;
+    let sent = {
+        let mut inner = a.state().check.inner.lock().unwrap();
+        let stored = &mut inner.stored;
+        let pair = stored.pairs.get_mut(&id).unwrap();
+        // The windows that have gone out are held a second time.
+        pair.held_mask = pair.prog_mask;
+        assert_ne!(pair.held_mask, 0);
+        stored.sent.len()
+    };
+    assert_eq!(sent, 1, "one row for the last window due");
+    // Only that window has a row, so only that one is under test.
+    {
+        let mut inner = a.state().check.inner.lock().unwrap();
+        let stored = &mut inner.stored;
+        let planned = stored.sent[0].planned;
+        let day = stored.sent[0].day.clone();
+        let window = (0..WINDOWS.len())
+            .find(|w| planned_secs(&id, &day, *w) == planned)
+            .unwrap();
+        stored.pairs.get_mut(&id).unwrap().held_mask = 1 << window;
+    }
+    a.set_now_days(1, 500);
+    a.pass().await;
+    assert!(held_rows(&a).is_empty(), "{sent}");
+    a.stop().await;
+}
+
+/// E-95: a clock set back over midnight does not send a window that was logged as skipped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_window_logged_as_held_is_not_sent_when_the_clock_goes_back() {
+    let (mut a, _release, _) = five_places_full(1_000).await;
+    a.set_now_today(12_700);
+    let held_at = a.state().check.now();
+    let day = day_string(held_at, 0);
+    a.pass().await;
+    a.state()
+        .check
+        .set_now(held_at - 12_700_000 + DAY_MS as u64 + 500_000);
+    a.pass().await;
+    assert_eq!(held_rows(&a).len(), 6);
+    let waiting: Vec<Uuid> = a
+        .state()
+        .check
+        .inner
+        .lock()
+        .unwrap()
+        .stored
+        .sent
+        .iter()
+        .filter(|row| row.result.is_none())
+        .map(|row| row.message_id)
+        .collect();
+    for id in waiting {
+        cancel_row(&a, id);
+    }
+    a.pass().await;
+
+    a.state().check.set_now(held_at);
+    a.pass().await;
+    a.pass().await;
+    {
+        let inner = a.state().check.inner.lock().unwrap();
+        let again = inner
+            .stored
+            .sent
+            .iter()
+            .filter(|row| !row.is_button() && row.day == day)
+            .filter(|row| row.last_error.as_deref() != Some("button_test_waiting"))
+            .count();
+        assert_eq!(again, 0, "sent after all");
+    }
+    a.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_button_test_that_cannot_be_queued_saves_nothing() {
     let mut a = TestNode::new("A");
@@ -5007,5 +5180,185 @@ async fn a_button_test_that_cannot_be_queued_saves_nothing() {
     a.pass().await;
     // Sealed with a fresh nonce each time, so any save changes the bytes.
     assert_eq!(before, std::fs::read(&path).unwrap());
+    a.stop().await;
+}
+
+/// E-101: the values of an app version that was updated since the switch was turned on.
+fn updated_values(utc_offset_secs: i32) -> DeviceValues {
+    DeviceValues {
+        utc_offset_secs,
+        phone_model: Some("test phone".into()),
+        android_version: Some("18".into()),
+        app_version: Some("0.3.19".into()),
+    }
+}
+
+fn stored_app(node: &TestNode) -> Option<String> {
+    let inner = node.state().check.inner.lock().unwrap();
+    inner.stored.device.app.clone()
+}
+
+/// E-101: a start brings the values of now. A report made before keeps the ones it was made
+/// with, and the test number stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_renews_the_phone_values_and_leaves_the_queued_report() {
+    // The start reads the real clock. A change of offset that moves the date ends a day and rightly
+    // makes one more report, so the offset is one that keeps today's date.
+    let now = crate::outbox::now_ms().unwrap();
+    let (offset, text) = if day_string(now, 0) == day_string(now, 19_800) {
+        (19_800, "+05:30")
+    } else {
+        (-19_800, "-05:30")
+    };
+    let mut a = TestNode::new("A");
+    a.start(&[]).await;
+    a.set_on(true).await;
+    let tester = a.node().check_status()["tester"].clone();
+    a.stop().await;
+
+    a.device = Some(updated_values(offset));
+    a.start(&[]).await;
+    assert_eq!(stored_app(&a).as_deref(), Some("0.3.19"));
+    let status = a.node().check_status();
+    assert_eq!(status["on"], true);
+    assert_eq!(status["tester"], tester);
+    let queued = a.drain_reports().await;
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0]["app"], "0.3.15");
+    assert_eq!(queued[0]["android"], "17");
+    assert_eq!(queued[0]["utc_offset"], "+00:00");
+
+    a.set_now_days(2, 3600);
+    a.pass().await;
+    let next = a.drain_reports().await;
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0]["app"], "0.3.19");
+    assert_eq!(next[0]["android"], "18");
+    assert_eq!(next[0]["utc_offset"], text);
+    assert_eq!(next[0]["tester"], tester);
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn phone_values_are_not_stored_while_the_switch_is_off() {
+    let mut a = TestNode::new("A");
+    a.device = Some(updated_values(19_800));
+    a.start(&[]).await;
+    a.node().check_renew_device(updated_values(3600)).await;
+    assert_eq!(stored_app(&a), None);
+    let store = a.dir.join("control.sock.check/state.json");
+    assert!(!store.exists(), "nothing is written");
+
+    a.set_on(true).await;
+    assert!(store.exists());
+    // Just after midnight, switched off together with an offset that moves the date back.
+    a.set_now_days(1, 600);
+    a.node()
+        .check_set(false, -3600, None, None, None, false)
+        .await
+        .unwrap();
+    assert!(
+        a.state()
+            .check
+            .inner
+            .lock()
+            .unwrap()
+            .stored
+            .windows_from
+            .is_none()
+    );
+    a.node().check_renew_device(updated_values(3600)).await;
+    assert_eq!(stored_app(&a).as_deref(), Some("0.3.15"));
+    a.stop().await;
+}
+
+/// E-101: a new time zone that moves the date back runs no daily window a second time, and
+/// the windows go on when the date is where it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_offset_neither_repeats_nor_loses_daily_windows() {
+    let (a, b) = pair_nodes().await;
+    form_pair(&a, &b).await;
+    let rows = || {
+        let inner = a.state().check.inner.lock().unwrap();
+        inner.stored.sent.len()
+    };
+    // Tomorrow 12:30: the first two windows are due.
+    a.set_now_days(1, 45_000);
+    a.pass().await;
+    let before = rows();
+    assert!(before > 0);
+
+    // Fifteen hours west it is yesterday evening there, with all its windows past.
+    a.node().check_renew_device(updated_values(-54_000)).await;
+    a.pass().await;
+    assert_eq!(rows(), before, "no window of the day before runs again");
+    a.node().check_renew_device(updated_values(0)).await;
+    a.pass().await;
+    assert_eq!(
+        rows(),
+        before,
+        "nor one of today when the zone changes back"
+    );
+
+    // West again, and on until it is 22:00 of the same date there: the third window runs.
+    a.node().check_renew_device(updated_values(-54_000)).await;
+    a.pass().await;
+    a.set_now_days(2, 46_800);
+    a.pass().await;
+    assert_eq!(rows(), before + 1);
+    a.pass().await;
+    assert_eq!(rows(), before + 1);
+}
+
+/// E-101: after a move west a finished test still shows how long it took.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_west_does_not_change_the_delay_of_a_finished_test() {
+    let mut a = TestNode::new("A");
+    a.start(&[]).await;
+    a.set_now_today(1_000);
+    a.set_on(true).await;
+    a.drain_reports().await;
+    // Left at 02:30 and arrived at 04:30.
+    a.set_now_today(16_200);
+    let arrived = a.state().check.now();
+    let day = day_string(arrived, 0);
+    {
+        let mut inner = a.state().check.inner.lock().unwrap();
+        let left = arrived - 7_200_000;
+        let mut row = SentRow::skipped(a.id, "PEER".into(), 1, (day, 9_000), left, "");
+        row.result = Some("delivered".into());
+        row.last_error = None;
+        row.left_ms = Some(left);
+        row.receipt_ms = Some(arrived);
+        inner.stored.sent.push(row);
+    }
+    a.node().check_renew_device(updated_values(-8 * 3600)).await;
+    a.set_now_days(2, 40_000);
+    a.pass().await;
+    let reports = a.drain_reports().await;
+    let row = &reports.last().unwrap()["sent"][0];
+    assert_eq!(row["queued"], 0, "{row}");
+    assert_eq!(row["left"], 0, "{row}");
+    assert_eq!(row["receipt"], 7_200, "{row}");
+    a.stop().await;
+}
+
+/// E-101: a hold set while the clock was a day ahead goes when the clock is corrected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hold_from_a_clock_that_was_ahead_is_dropped() {
+    let mut a = TestNode::new("A");
+    a.start(&[]).await;
+    a.set_on(true).await;
+    let held = || {
+        let inner = a.state().check.inner.lock().unwrap();
+        inner.stored.windows_from.is_some()
+    };
+    a.set_now_days(2, 600);
+    a.node().check_renew_device(updated_values(-3600)).await;
+    a.pass().await;
+    assert!(held());
+    a.set_now_days(1, 40_000);
+    a.pass().await;
+    assert!(!held());
     a.stop().await;
 }

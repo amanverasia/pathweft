@@ -33,7 +33,6 @@ class SettingsActivity : Activity() {
     private lateinit var identity: TextView
     private lateinit var result: TextView
     private lateinit var received: TextView
-    private lateinit var relay: Switch
     private lateinit var discovery: Switch
     private lateinit var protectedLinks: Switch
     private lateinit var forwardSecrecy: Switch
@@ -105,10 +104,6 @@ class SettingsActivity : Activity() {
         }
         button("Start network") { start.startNetwork() }.id = R.id.start_network
         button("Stop network") { start.stopNetwork() }.id = R.id.stop_network
-        relay = Switch(this).apply { id = R.id.relay_enabled; text = "Relay messages for other devices"; isChecked = true; column.addView(this) }
-        relay.setOnCheckedChangeListener { _, checked ->
-            if (!updating) NodeController.submit("relay", JSONObject().put("enabled", checked))
-        }
         discovery = Switch(this).apply { id = R.id.discovery_enabled; text = "Find routes automatically"; isChecked = true; column.addView(this) }
         discovery.setOnCheckedChangeListener { _, checked ->
             // Rare setting: applying it restarts a running node, like any other configuration change.
@@ -172,7 +167,9 @@ class SettingsActivity : Activity() {
         result = text("").apply { id = R.id.operation_result }
         button("Saved outgoing") { savedDialogs.showOutbox() }.id = R.id.saved_outgoing
         button("Saved incoming") { savedDialogs.showInbox() }.id = R.id.saved_incoming
-        button("My contact card") { contactDialogs.showMyCard() }.id = R.id.my_contact_card
+        button("My contact card") {
+            startActivity(Intent(this, TogetherActivity::class.java).putExtra(TogetherActivity.OWN_CARD, true))
+        }.id = R.id.my_contact_card
         button("Add contact") { contactDialogs.showAdd() }.id = R.id.add_contact
         button(getString(R.string.contacts_title)) {
             startActivity(Intent(this, ContactsActivity::class.java))
@@ -331,7 +328,6 @@ class SettingsActivity : Activity() {
         identity.show("Node ID\n${NodeController.publicIdentity.optString("id")}\n\nPublic key\n${NodeController.publicIdentity.optString("public_key")}")
         updating = true
         val currentSettings = JSONObject(NodeController.settings())
-        relay.isChecked = if (NodeController.running) snapshot.optBoolean("relay", true) else currentSettings.optBoolean("relay", true)
         discovery.isChecked = NodeSwitches.discovery(currentSettings)
         protectedLinks.isChecked = NodeSwitches.protectedLinks(currentSettings)
         forwardSecrecy.isChecked = NodeSwitches.forwardSecrecy(currentSettings)

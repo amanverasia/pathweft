@@ -10331,7 +10331,7 @@ impl Node {
     /// messages move out of the saved inbox and outbox, so these never fill up with them (E-49).
     /// Other hosts keep every message in `inbox` and `outbox` until it is forgotten.
     pub async fn start_with_history(config: Config, events: EventSink) -> Result<Self> {
-        Self::start_inner_with(config, events, false, false, true, None).await
+        Self::start_inner_with(config, events, false, false, true, None, None).await
     }
 
     /// delivery check (D-94): as `start_with_history`, with an injected delivery-check owner
@@ -10341,11 +10341,22 @@ impl Node {
         events: EventSink,
         check_key: Option<PublicKey>,
     ) -> Result<Self> {
-        Self::start_inner_with(config, events, false, false, true, check_key).await
+        Self::start_inner_with(config, events, false, false, true, check_key, None).await
+    }
+
+    /// The same, with the phone values of this start for the delivery check (D-94): they are
+    /// stored before anything is sent or reported.
+    pub async fn start_with_history_and_check_device(
+        config: Config,
+        events: EventSink,
+        check_key: Option<PublicKey>,
+        device: Option<check::DeviceValues>,
+    ) -> Result<Self> {
+        Self::start_inner_with(config, events, false, false, true, check_key, device).await
     }
 
     async fn start_inner(config: Config, events: EventSink, app_access: bool) -> Result<Self> {
-        Self::start_inner_with(config, events, app_access, false, false, None).await
+        Self::start_inner_with(config, events, app_access, false, false, None, None).await
     }
 
     async fn start_inner_with(
@@ -10356,6 +10367,7 @@ impl Node {
         keep_history: bool,
         // delivery check (D-94)
         check_key: Option<PublicKey>,
+        check_device: Option<check::DeviceValues>,
     ) -> Result<Self> {
         let identity = storage::load_identity(&config.identity)?;
         config.validate(identity.id())?;
@@ -10461,6 +10473,9 @@ impl Node {
         // a crash left in the inbox before the first packet is served.
         if let Some(key) = check_key {
             state.check.set_key(key);
+        }
+        if let Some(values) = check_device {
+            state.check_renew_device(values).await;
         }
         state.check_startup_cleanup();
         state.links.bind_state(Arc::downgrade(&state));
@@ -16560,6 +16575,7 @@ mod tests {
                 quiet_catchup,
                 false,
                 // delivery check (D-94)
+                None,
                 None,
             )
             .await

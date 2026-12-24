@@ -172,6 +172,9 @@ class DeliveryCheckUiTest {
         assertNotNull(device.wait(Until.findObject(By.text("Help test delivery")), 5000))
         val header = find(res("delivery_check_sent_header"), "report header")
         assertTrue(header.text.contains("7F3K-92QD"))
+        // E-101: the header names the version running now, not the older one in the last report.
+        assertTrue(header.text, header.text.contains("Pathweft ${BuildConfig.VERSION_NAME} "))
+        assertFalse(header.text, header.text.contains("0.3.15"))
         val participants = find(res("delivery_check_sent_participants"), "participants")
         assertTrue(participants.text.contains("Bea"))
         assertTrue(participants.text.contains("Eli"))
@@ -276,6 +279,7 @@ class DeliveryCheckUiTest {
         assertNotNull(findAnywhere(By.text("Chen turned this off."), "off text"))
         assertFalse("Not sent badge must not appear before any run", device.hasObject(By.text("Not sent")))
         assertNotNull(findAnywhere(By.text("Results"), "Results heading"))
+        assertNotNull(findAnywhere(By.textContains("In the last report: sent"), "what the results cover"))
         assertNotNull(findAnywhere(By.text("Send the results now"), "Send the results now button"))
 
         // Tap "Send a test message now" -> button shows "Testing…", summary appears, no feedback line, "Not sent" appears.
@@ -367,31 +371,37 @@ class DeliveryCheckUiTest {
         assertTrue(findAnywhere(res("delivery_check_test_summary"), "summary kept").text.contains("On the way 1"))
     }
 
-    @Test fun notOnStaysVisibleWithoutPolling() {
+    @Test fun notOnStaysVisibleAndThePageGoesOnOnceTheNodeIsBack() {
         checkOn = true
         fakePeople = JSONArray().put(person("contact_bea", "taking_part"))
-        fakeTestNowReply = { JSONObject().put("ok", false).put("error", "node is stopped") }
         context.startActivity(
             Intent(context, DeliveryCheckSentActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK),
         )
         val testBtn = findAnywhere(res("delivery_check_test_now").enabled(true), "test now button")
+        bridgeRunning = false
         testBtn.click()
         assertNotNull(device.wait(Until.findObject(By.text("Turn Pathweft on first.")), 5000))
-        val callsAfterTestNotOn = statusCalls.get()
         SystemClock.sleep(6_000)
         assertNotNull("NOT_ON feedback must stay readable", device.findObject(By.text("Turn Pathweft on first.")))
-        assertEquals("polling must stop after NOT_ON", callsAfterTestNotOn, statusCalls.get())
 
-        // Also check "Send the results now" when node stops.
+        // Without opening the page again, it polls on as soon as the node is back.
+        val callsWhileOff = statusCalls.get()
+        bridgeRunning = true
+        assertTrue(device.wait(Until.gone(By.text("Turn Pathweft on first.")), 15_000))
+        assertTrue("polling goes on", statusCalls.get() > callsWhileOff)
+
+        // Also check "Send the results now" when the node stops.
         bridgeRunning = false
         val sendBtn = findAnywhere(res("delivery_check_send_now").enabled(true), "send results button")
         sendBtn.click()
         assertTrue(device.wait(Until.hasObject(res("delivery_check_send_status").text("Turn Pathweft on first.")), 5000))
-        val callsAfterSendNotOn = statusCalls.get()
         SystemClock.sleep(6_000)
         assertTrue(findAnywhere(res("delivery_check_send_status"), "send NOT_ON stays visible").text.contains("Turn Pathweft on first."))
-        assertEquals("polling must stay stopped after send NOT_ON", callsAfterSendNotOn, statusCalls.get())
+        val callsBeforeBack = statusCalls.get()
+        bridgeRunning = true
+        assertTrue(device.wait(Until.gone(By.text("Turn Pathweft on first.")), 15_000))
+        assertTrue("polling goes on after send", statusCalls.get() > callsBeforeBack)
     }
 
     @Test fun stateChangeWithTestKeepsProgressRow() {

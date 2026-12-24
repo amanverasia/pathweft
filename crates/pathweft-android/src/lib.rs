@@ -9,8 +9,8 @@ use pathweft_core::{
     AppChannel, ContactCard, Identity, InviteCard, NodeId, PublicKey, verification_code,
 };
 use pathweft_node::{
-    AppOperation, BlockList, Config, DiscoveryLink, FeedsConfig, MailboxRelay, MailboxRoute, Node,
-    PickupConfig, Request, Response, Route, storage,
+    AppOperation, BlockList, Config, DeviceValues, DiscoveryLink, FeedsConfig, MailboxRelay,
+    MailboxRoute, Node, PickupConfig, Request, Response, Route, storage,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -97,9 +97,6 @@ fn default_name() -> String {
 fn default_listen() -> std::net::SocketAddr {
     "0.0.0.0:0".parse().unwrap()
 }
-fn default_relay() -> bool {
-    true
-}
 /// A phone runs on its battery. So a path through a device with a power supply is better, and the
 /// length of a path through phones can be told from its cost (D-56).
 fn default_powered() -> bool {
@@ -118,8 +115,14 @@ struct Settings {
     name: String,
     #[serde(default = "default_listen")]
     listen: std::net::SocketAddr,
-    #[serde(default = "default_relay")]
-    relay: bool,
+    /// Read so that saved settings still load, and ignored: an Android phone always passes
+    /// messages on (D-108), also one whose owner had switched that off.
+    #[serde(default, rename = "relay")]
+    _relay: serde::de::IgnoredAny,
+    /// delivery check (D-94): the phone as it is now. The app adds this to every start; it is
+    /// never part of the saved settings.
+    #[serde(default)]
+    check_device: Option<DeviceValues>,
     #[serde(default)]
     contacts: Vec<PublicKey>,
     #[serde(default)]
@@ -193,7 +196,7 @@ impl Settings {
             identity: directory.join("identity.key"),
             control_socket: directory.join("control.sock"),
             listen: self.listen,
-            relay: self.relay,
+            relay: true,
             contacts: self.contacts,
             routes: self.routes,
             links: self.links,
@@ -415,6 +418,7 @@ impl Bridge {
                 if let Some(relay) = relay {
                     relay.validate(identity.id())?;
                 }
+                let check_device = settings.check_device.clone().map(bounded_device);
                 let config = settings.config(directory);
                 config.validate(identity.id())?;
                 if let Some(relay) = relay
@@ -443,12 +447,13 @@ impl Bridge {
                 let settings_use_mailbox_key =
                     config.pickup.is_some() || config.mailbox_route.is_some();
                 // delivery check (D-94): the start variant that takes the injected key.
-                let node = runtime.block_on(Node::start_with_history_and_check_key(
+                let node = runtime.block_on(Node::start_with_history_and_check_device(
                     config,
                     Arc::new(move |value| {
                         lock_events(&queue).push(value);
                     }),
                     check_key,
+                    check_device,
                 ))?;
                 let status = node.status();
                 let internet = Some(internet::InternetHost::start(
@@ -761,6 +766,15 @@ impl Bridge {
                 self.check_record_internet_now(host);
                 Ok(Response::success(host.node.check_status()))
             }
+            // The time zone or the clock changed while the node runs.
+            "check_device" => {
+                let values: DeviceValues =
+                    serde_json::from_str(payload).context("invalid delivery check request")?;
+                let host = self.host.as_ref().context("node is stopped")?;
+                host.runtime
+                    .block_on(host.node.check_renew_device(bounded_device(values)));
+                Ok(Response::success(json!({})))
+            }
             "check_set" => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -846,6 +860,12 @@ impl Bridge {
 }
 
 // delivery check (D-94): helpers for the delivery-check bridge operations.
+/// A clock or zone outside what exists counts as the nearest offset that does.
+fn bounded_device(mut values: DeviceValues) -> DeviceValues {
+    values.utc_offset_secs = values.utc_offset_secs.clamp(-54_000, 54_000);
+    values
+}
+
 fn parse_utc_offset(value: &Value) -> Result<i32> {
     if let Some(secs) = value.as_i64() {
         ensure!(
@@ -1223,6 +1243,70 @@ mod tests {
         invoke(&mut bridge, &directory.0, "stop", json!({}));
     }
 
+    /// delivery check (E-101): the app's phone values come with the start and with a change of
+    /// the time zone; the next report names them.
+    #[test]
+    fn a_start_and_a_clock_change_bring_the_phone_values() {
+        let directory = TestDirectory::new();
+        let mut bridge = Bridge::default();
+        let owner = pathweft_core::Identity::from_seed([9; 32]).unwrap();
+        let start = |app: &str| {
+            json!({"listen":"127.0.0.1:0", "check_owner_key": owner.public_key().to_string(),
+                   "check_device": {"utc_offset_secs": 19_800, "phone_model": "Pixel test",
+                                    "android_version": "17", "app_version": app}})
+        };
+        invoke(&mut bridge, &directory.0, "start", start("0.3.18"));
+        invoke(
+            &mut bridge,
+            &directory.0,
+            "check_set",
+            json!({"on": true, "utc_offset": 19_800, "app_version": "0.3.18"}),
+        );
+        // A restart leaves a new row, so that "Send now" makes a report with the values of then.
+        let next_report = |bridge: &mut Bridge| {
+            let mut report = Value::Null;
+            wait_for("a report with the new start", || {
+                invoke(bridge, &directory.0, "check_send_now", json!({}));
+                report =
+                    invoke(bridge, &directory.0, "check_status", json!({}))["last_report"].clone();
+                report["app"] != "0.3.18" && !report.is_null()
+            });
+            report
+        };
+        invoke(&mut bridge, &directory.0, "stop", json!({}));
+        invoke(&mut bridge, &directory.0, "start", start("0.3.19"));
+        let report = next_report(&mut bridge);
+        assert_eq!(report["app"], "0.3.19");
+        assert_eq!(report["utc_offset"], "+05:30");
+
+        invoke(&mut bridge, &directory.0, "stop", json!({}));
+        invoke(&mut bridge, &directory.0, "start", start("0.3.19"));
+        // "Send now" adds no third waiting report, so the two made so far are uploaded first.
+        loop {
+            let next = invoke(&mut bridge, &directory.0, "check_next_upload", json!({}));
+            if next["action"] != "put" {
+                break;
+            }
+            let done = json!({"id": next["id"], "ok": true});
+            invoke(&mut bridge, &directory.0, "check_uploaded", done);
+        }
+        invoke(
+            &mut bridge,
+            &directory.0,
+            "check_device",
+            json!({"utc_offset_secs": 999_999, "app_version": "0.3.20"}),
+        );
+        let mut report = Value::Null;
+        wait_for("a report after the change", || {
+            invoke(&mut bridge, &directory.0, "check_send_now", json!({}));
+            report =
+                invoke(&mut bridge, &directory.0, "check_status", json!({}))["last_report"].clone();
+            report["app"] == "0.3.20"
+        });
+        assert_eq!(report["utc_offset"], "+15:00");
+        invoke(&mut bridge, &directory.0, "stop", json!({}));
+    }
+
     /// The Network screen (D-56) reads everything with this one request.
     #[test]
     fn the_network_screen_gets_its_answer_from_the_node() {
@@ -1596,9 +1680,11 @@ mod tests {
         std::fs::remove_dir_all(two).unwrap();
     }
     #[test]
-    fn settings_default_to_relaying_and_reject_private_path_injection() {
-        let settings: Settings = serde_json::from_str("{}").unwrap();
-        assert!(settings.relay);
+    fn a_phone_always_relays_and_private_path_injection_is_rejected() {
+        for saved in ["{}", r#"{"relay":true}"#, r#"{"relay":false}"#] {
+            let settings: Settings = serde_json::from_str(saved).unwrap();
+            assert!(settings.config(Path::new("/tmp/x")).relay, "{saved}");
+        }
         assert!(serde_json::from_str::<Settings>(r#"{"identity":"/other/key"}"#).is_err());
     }
     #[test]
@@ -1770,7 +1856,7 @@ mod tests {
         let mut bridge = Bridge::default();
         let peer = Identity::generate().unwrap();
         let old = json!({
-            "name": "Phone", "listen": "127.0.0.1:0", "relay": true,
+            "name": "Phone", "listen": "127.0.0.1:0", "relay": false,
             "contacts": [peer.public_key()],
             "routes": [{"destination": peer.id(), "via": "127.0.0.1:47101"}],
             "links": [{"address": "127.0.0.1:47102", "kind": "lan"}],
@@ -1778,6 +1864,7 @@ mod tests {
         });
         invoke(&mut bridge, &directory.0, "validate", old.clone());
         let status = invoke(&mut bridge, &directory.0, "start", old);
+        assert_eq!(status["relay"], true, "a switch saved off counts no more");
         assert_eq!(status["protected_links"], true);
         assert_eq!(status["forward_secrecy"], true);
         assert_eq!(status["discovery"]["enabled"], true);

@@ -42,7 +42,6 @@ internal data class NetworkReply(
     val sinceMs: Long?,
     val nowMs: Long?,
     val findsPaths: Boolean,
-    val relay: Boolean?,
     val passedOn: Long?,
     val people: List<Person>,
     val lately: List<Event>,
@@ -73,7 +72,6 @@ internal data class NetworkReply(
             val lately = json.optJSONArray("lately")
             return NetworkReply(
                 long(json, "since_ms"), long(json, "now_ms"), json.optBoolean("finds_paths", true),
-                if (json.has("relay") && !json.isNull("relay")) json.optBoolean("relay") else null,
                 long(json, "passed_on"),
                 List(people?.length() ?: 0) { people?.optJSONObject(it) }.mapNotNull { row ->
                     val id = row?.optString("id").orEmpty()
@@ -233,8 +231,6 @@ internal data class NetworkInput(
     val reply: NetworkReply? = null,
     /** The contacts of the owner who are not blocked, with the names the owner gave. Null until they were read. */
     val contacts: List<Contact>? = emptyList(),
-    /** The saved relay setting; the running node's own answer counts when there is one. */
-    val relayOn: Boolean = true,
     val bluetooth: BluetoothInput = BluetoothInput(),
     val wifiConnected: Boolean = false,
     val needs: Needs = Needs(),
@@ -287,7 +283,7 @@ internal sealed interface Item {
     data class Heading(override val key: String, val text: String) : Item
     data class Note(override val key: String, val text: String, val button: Offer? = null) : Item
     data class Actions(override val key: String, val highlightFirst: Boolean) : Item
-    data class Relay(override val key: String, val title: String, val text: String, val on: Boolean) : Item
+    data class Relay(override val key: String, val title: String, val text: String) : Item
     /** [timeWidth] is the widest time of the format in use: every row keeps the same room for its time. */
     data class Log(override val key: String, val time: String, val text: String, val timeWidth: String) : Item
 }
@@ -321,7 +317,7 @@ internal enum class Msg {
     PATH_DIRECT, PATH_HOPS_ONE_DEVICE, PATH_HOPS_OTHER_DEVICES, PATH_THROUGH_OTHERS, PATH_IN_REACH,
     NO_PATH_TITLE, LAST_REACHED, NOT_REACHED_YET, YESTERDAY, LOOKING, WAITING_GO_OUT, FINDING_OFF, SETTINGS,
     NOBODY_ADDED, ADD_PERSON, MY_CARD,
-    RELAY_TITLE, RELAY_OFF, RELAY_WAITING,
+    RELAY_TITLE, RELAY_WAITING,
     LATELY_TITLE, LATELY_CONFIRMED, LATELY_FOUND, LATELY_FOUND_HOPS, LATELY_FOUND_DIRECT, LATELY_LOST,
     NEED_OLDER_IDENTITY, NEED_REVIEW, NEED_ANSWER, NEED_LOCAL_NETWORK,
     PERSON_IN_REACH, PERSON_AWAY, WRITE_TO, NAV_CHATS, NAV_APPS,
@@ -623,15 +619,13 @@ internal object NetworkModel {
     }
 
     private fun relay(input: NetworkInput, reply: NetworkReply?, clock: Clock, texts: NetworkTexts): Item.Relay {
-        val on = reply?.relay ?: input.relayOn
         val text = when {
             !input.running -> texts.text(Msg.RELAY_WAITING)
-            !on -> texts.text(Msg.RELAY_OFF)
             reply?.passedOn == null -> texts.plural(Plural.RELAY_COUNT_UNKNOWN, 0, 0)
             reply.sinceMs == null -> texts.plural(Plural.RELAY_COUNT_UNKNOWN, reply.passedOn.toInt(), reply.passedOn.toInt())
             else -> texts.plural(Plural.RELAY_COUNT, reply.passedOn.toInt(), reply.passedOn.toInt(), clock.time(reply.sinceMs))
         }
-        return Item.Relay("relay", texts.text(Msg.RELAY_TITLE), text, on)
+        return Item.Relay("relay", texts.text(Msg.RELAY_TITLE), text)
     }
 
     /** The last three lines that say something a person understands. Links are not among them. */

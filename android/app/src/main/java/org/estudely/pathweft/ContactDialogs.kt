@@ -3,8 +3,6 @@ package org.estudely.pathweft
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.Dialog
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
@@ -21,10 +19,7 @@ import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
-import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
@@ -48,7 +43,7 @@ internal fun clearPendingInternetRevoke(activity: Activity, key: String) {
     prefs.edit().remove("pending:$key").apply()
 }
 
-/** Share your contact card as a QR code, and add a contact from someone else's card. */
+/** The own card's name and QR code (shown by [TogetherActivity]), and add a contact from someone else's card. */
 class ContactDialogs(
     private val activity: Activity,
     private val scan: () -> Unit = {},
@@ -67,14 +62,6 @@ class ContactDialogs(
         setPadding(48, 24, 48, 24)
     }
 
-    private fun text(column: LinearLayout, value: String, mono: Boolean = false) = TextView(activity).apply {
-        text = value
-        setPadding(0, 12, 0, 12)
-        setTextIsSelectable(true)
-        if (mono) typeface = Typeface.MONOSPACE
-        column.addView(this)
-    }
-
     private fun nameInput(value: String) = EditText(activity).apply {
         id = R.id.contact_name
         setHint(R.string.contact_name_hint)
@@ -83,14 +70,8 @@ class ContactDialogs(
         setText(value)
     }
 
-    /** The first time, ask for the name to put on the card. */
-    fun showMyCard() {
-        val name = ContactNames.own(activity) ?: return askOwnName()
-        request("contact_card", JSONObject().apply { if (name.isNotEmpty()) put("name", name) }) { showCard(it) }
-    }
-
     /** Ask for the name to put on the own card (the Together page's Change); [done] runs after it is saved. */
-    fun askOwnName(done: () -> Unit = { showMyCard() }) {
+    fun askOwnName(done: () -> Unit) {
         val input = nameInput(ContactNames.own(activity).orEmpty())
         val dialog = AlertDialog.Builder(activity).setTitle(R.string.own_name_title).setMessage(R.string.own_name_note)
             .setView(column().apply { addView(input) })
@@ -111,28 +92,6 @@ class ContactDialogs(
         val name = ContactNames.own(activity)
         if (name == null) askOwnName(done) else request("contact_card",
             JSONObject().apply { if (name.isNotEmpty()) put("name", name) }, card)
-    }
-
-    private fun showCard(result: JSONObject) {
-        val card = result.getString("card")
-        val column = column()
-        text(column, "Let the other person scan this in person. Scanning in person is what makes it trustworthy.")
-        column.addView(ImageView(activity).apply {
-            id = R.id.contact_qr
-            setImageBitmap(qrBitmap(result.getJSONArray("qr")))
-            adjustViewBounds = true
-            contentDescription = "Your contact QR code"
-        })
-        text(column, card, mono = true).id = R.id.contact_card_text
-        AlertDialog.Builder(activity).setTitle("My contact card")
-            .setView(ScrollView(activity).apply { addView(column) })
-            .setNegativeButton("Close", null)
-            .setNeutralButton(R.string.own_name_change) { _, _ -> askOwnName() }
-            .setPositiveButton("Copy card") { _, _ ->
-                activity.getSystemService(ClipboardManager::class.java)
-                    .setPrimaryClip(ClipData.newPlainText("Pathweft contact card", card))
-                Toast.makeText(activity, "Contact card copied", Toast.LENGTH_SHORT).show()
-            }.show()
     }
 
     fun showAdd() {
@@ -220,7 +179,7 @@ class ContactDialogs(
             look.heading(this)
             setPadding(0, look.px(8f), 0, look.px(2f))
         })
-        val groups = peer.getString("code").trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        val groups = safetyCodeGroups(peer.getString("code"))
         val spoken = SpannableStringBuilder(activity.getString(R.string.internet_code)).append(": ")
         groups.forEachIndexed { index, digits ->
             if (index > 0) spoken.append(", ")

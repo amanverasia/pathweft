@@ -4,4 +4,6 @@
     <item name="together_name" type="id" />
     <item name="together_change" type="id" />
     <item name="together_scan" type="id" />
+    <item name="together_copy" type="id" />
+    <item name="together_card_text" type="id" />
 </resources>

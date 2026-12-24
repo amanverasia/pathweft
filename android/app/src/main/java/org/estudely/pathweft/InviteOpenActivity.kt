@@ -493,7 +493,7 @@ internal class InviteOpenActivity : InternetPage() {
                     else getString(R.string.invite_open_unnamed)
                 setPadding(0, 0, 0, look.px(14f))
             })
-            val groups = row.getString("code").chunked(5)
+            val groups = safetyCodeGroups(row.getString("code"))
             val spoken = SpannableStringBuilder(getString(R.string.internet_code)).append(": ")
             groups.forEachIndexed { index, digits ->
                 if (index > 0) spoken.append(", ")

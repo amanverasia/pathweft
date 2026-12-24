@@ -137,7 +137,10 @@ object NodeController {
 
     private fun native(operation: String, payload: JSONObject = JSONObject()): JSONObject {
         nativeFailure?.let { return JSONObject().put("ok", false).put("error", it) }
-        val response = try { JSONObject(NativeBridge.call(directory, operation, payload.toString())) }
+        // delivery check (E-101): every start brings the phone as it is now, on a copy that is never saved.
+        val sent = if (operation == "start") JSONObject(payload.toString()).put("check_device", DeliveryCheck.deviceValues())
+            else payload
+        val response = try { JSONObject(NativeBridge.call(directory, operation, sent.toString())) }
         catch (_: LinkageError) {
             nativeFailure = "The native library could not be loaded. Install a corrected build."
             lastMessage = nativeFailure!!
@@ -1465,13 +1468,6 @@ object NodeController {
                     applySettings(payload)
                 }
                 "delete_contact" -> deleteContactNow(payload.getString("contact"))
-                "relay" -> {
-                    val enabled = payload.getBoolean("enabled")
-                    val result = if (running) native("request", JSONObject().put("command", "relay").put("enabled", enabled))
-                        else JSONObject().put("ok", true).put("result", JSONObject().put("relay", enabled))
-                    if (result.optBoolean("ok")) updateSettings(JSONObject(settings()).put("relay", enabled))
-                    result
-                }
                 "contact_card", "contact_parse", "verification_code", "mailbox_identity", "mailbox_invite_parse" ->
                     native(operation, payload)
                 "mailbox_redeem" -> {

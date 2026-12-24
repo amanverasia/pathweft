@@ -1,7 +1,10 @@
 package org.estudely.pathweft
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
+import android.graphics.Typeface
 import android.os.Bundle
 import android.view.Gravity
 import android.view.View
@@ -10,28 +13,38 @@ import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
 import org.json.JSONObject
 
-/** Together (design 4.5): show the own code big, then scan theirs on the same page. */
+/**
+ * Together (design 4.5): show the own code big, then scan theirs on the same page. It is also the one page
+ * for the own card ("My card" on Network and "My contact card" in Settings), there titled "My card" with
+ * words for one person alone.
+ */
 internal class TogetherActivity : Activity() {
     private val cards = CardScan(this)
     private val start = StartFlow(this) {}
     private val dialogs = ContactDialogs(this, { scan() })
     private val look by lazy { Look(this) }
     private lateinit var qr: ImageView
-    private lateinit var ownName: android.widget.TextView
+    private lateinit var ownName: TextView
+    private lateinit var copy: View
+    private lateinit var cardText: TextView
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         NodeController.initialize(this)
-        setTitle(R.string.add_person_together_title)
+        val ownCard = intent.getBooleanExtra(OWN_CARD, false)
+        val heading = if (ownCard) R.string.own_card_title else R.string.add_person_together_title
+        setTitle(heading)
         val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, 0, 0, look.px(24f))
         }
-        column.addView(PersonHead(this, look, ::finish, null).apply { title.setText(R.string.add_person_together_title) })
+        column.addView(PersonHead(this, look, ::finish, null).apply { title.setText(heading) })
         column.addView(look.internetRunning(look.soft).apply {
-            setText(R.string.together_intro)
+            setText(if (ownCard) R.string.own_card_intro else R.string.together_intro)
             setPadding(look.px(20f), look.px(8f), look.px(20f), look.px(16f))
         })
         qr = ImageView(this).apply {
@@ -62,6 +75,14 @@ internal class TogetherActivity : Activity() {
             setPadding(look.px(20f), look.px(4f), look.px(20f), look.px(4f))
             minimumHeight = look.px(48f)
         })
+        copy = look.internetTextButton(this, getString(R.string.together_copy), look.live) { copyCard() }.apply {
+            id = R.id.together_copy
+            gravity = Gravity.CENTER
+            setPadding(look.px(20f), look.px(4f), look.px(20f), look.px(4f))
+            minimumHeight = look.px(48f)
+            visibility = View.GONE
+        }
+        column.addView(copy)
         val scan = PersonWideButton(this, look, R.drawable.ic_card).apply {
             id = R.id.together_scan
             label.setText(R.string.together_scan)
@@ -75,6 +96,14 @@ internal class TogetherActivity : Activity() {
             setText(R.string.together_note)
             setPadding(look.px(20f), look.px(16f), look.px(20f), 0)
         })
+        // The card as text, for copying a part of it or comparing it.
+        cardText = look.label(12f, look.soft, Typeface.MONOSPACE).apply {
+            id = R.id.together_card_text
+            setTextIsSelectable(true)
+            setPadding(look.px(20f), look.px(16f), look.px(20f), 0)
+            visibility = View.GONE
+        }
+        column.addView(cardText)
         setScreen(ScrollView(this).apply {
             setBackgroundColor(look.ground)
             addView(column)
@@ -93,10 +122,18 @@ internal class TogetherActivity : Activity() {
 
     private fun showCard(result: JSONObject) {
         ifOpen {
-
             qr.setImageBitmap(dialogs.qrBitmap(result.getJSONArray("qr")))
             qr.visibility = View.VISIBLE
+            cardText.text = result.getString("card")
+            cardText.visibility = View.VISIBLE
+            copy.visibility = View.VISIBLE
         }
+    }
+
+    private fun copyCard() {
+        getSystemService(ClipboardManager::class.java)
+            .setPrimaryClip(ClipData.newPlainText("Pathweft contact card", cardText.text))
+        Toast.makeText(this, R.string.together_copied, Toast.LENGTH_SHORT).show()
     }
 
     private fun scan() = cards.scan(ScannerActivity.KIND_PERSON)
@@ -117,6 +154,9 @@ internal class TogetherActivity : Activity() {
     }
 
     companion object {
+        /** True when the page was opened for the own card, not from "Add a person". */
+        const val OWN_CARD = "own_card"
+
         /**
          * Only for the instrumented tests of this page, and only in debug builds: a made-up own card,
          * so the page can be shown without a node. Null in the app.
