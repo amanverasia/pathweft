@@ -107,6 +107,17 @@ pub(super) struct Exchange {
     /// expiry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_ours: Option<super::descriptors::Signed>,
+    /// E-90: on a `Reply` exchange for a contact that was live at approval,
+    /// the peer descriptor it replaced, restored by our own expiry if the
+    /// peer never confirms (it may have been offline and dropped the
+    /// exchange). Never restored from anything a peer or relay sends.
+    /// Ignored by older binaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_peer: Option<super::descriptors::Signed>,
+    /// Our generation at that approval: the key the peer still holds for us,
+    /// used to seal the repair update after a restore.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_ours_generation: Option<u64>,
 }
 #[derive(Serialize, Deserialize)]
 pub(super) enum Phase {
@@ -155,6 +166,37 @@ impl State {
                         c.overlap.clear();
                         c.confirm_update();
                     }
+                } else if let Some(prev) = e.prev_peer.clone()
+                    && prev
+                        .live(now)
+                        .is_ok_and(|d| d.identity == e.pin && d.target == self.owner.node_id())
+                    && c.authorized
+                    && !c.blocked
+                    && c.setup_stop != Some(true)
+                    && c.ours.is_some()
+                    && c.repair_candidates.last().is_some_and(|cand| {
+                        c.peer.as_ref().is_some_and(|p| {
+                            p.bytes == cand.peer.bytes && p.created == cand.peer.created
+                        })
+                    })
+                {
+                    // E-90 repair: the peer never confirmed within the invite
+                    // lifetime (it may have been offline and dropped its
+                    // exchange, keeping the previous key). Restore exactly
+                    // the descriptor this approval replaced, keep the contact
+                    // authorized and live, and send our new descriptor as a
+                    // normal update sealed with the generation the peer
+                    // knows, retried by the existing back-off. Our old
+                    // receiving key stays in `overlap` (added at approval).
+                    // The approved new peer descriptor stays as the repair
+                    // candidate for a confirmation that is merely late.
+                    c.peer = Some(prev);
+                    c.incomplete = false;
+                    c.authorized = true;
+                    c.seal = e
+                        .prev_ours_generation
+                        .or_else(|| c.overlap.last().map(|(g, _, _)| *g));
+                    c.start_update(now);
                 } else {
                     c.incomplete = true;
                 }
@@ -170,6 +212,10 @@ impl State {
                 c.pending_offer = None;
                 dirty = true;
             }
+            let before = c.repair_candidates.len();
+            c.repair_candidates
+                .retain(|cand| !cand.peer.historical().is_ok_and(|d| d.expires <= now));
+            dirty |= c.repair_candidates.len() != before;
         }
         dirty
     }
@@ -401,6 +447,8 @@ impl TransportStore {
                     intro: intro.clone(),
                 },
                 pending_ours,
+                prev_peer: None,
+                prev_ours_generation: None,
             });
             st.introduction(&i, d.generation, intro)
         })
@@ -499,8 +547,33 @@ impl TransportStore {
             let intro = Body::Introduction(r.intro);
             let d = intro.verify_intro(&i.signed.0, r.author, now)?;
             ensure!(!st.busy(r.pin), "existing exchange");
+            // E-90: a contact live before this approval keeps its previous
+            // peer descriptor for a possible restore at expiry, and its
+            // generation for sealing the repair update.
+            let was_live = st
+                .contacts
+                .get(&r.pin)
+                .is_some_and(|c| c.current(now).is_ok());
+            let prev_peer = if was_live {
+                st.contacts[&r.pin].peer.clone()
+            } else {
+                None
+            };
+            // HIGH2: record the generation whose key the peer actually knows
+            // for us -- `seal_generation`, not bare `ours.generation`, when an
+            // earlier update of ours is still unconfirmed.
+            let prev_ours_generation = if was_live {
+                let c = &st.contacts[&r.pin];
+                c.ours
+                    .as_ref()
+                    .and_then(|o| o.historical().ok())
+                    .map(|o| c.seal_generation(&o))
+            } else {
+                None
+            };
             let ours = st.issue(s, r.pin, relays, true, now)?;
-            let Body::Approval(approval) = intro.approval(&ours.sign(&s.id, now)?, now)? else {
+            let ours_bytes = ours.sign(&s.id, now)?;
+            let Body::Approval(approval) = intro.approval(&ours_bytes, now)? else {
                 unreachable!()
             };
             let Body::Introduction(b) = intro else {
@@ -509,7 +582,20 @@ impl TransportStore {
             // Verified transcript header: version, invite ID, hash and descriptor length.
             {
                 let c = st.contacts.get_mut(&r.pin).unwrap();
-                c.accept(&d, b[67..b.len() - 32].to_vec())?;
+                let peer_bytes = b[67..b.len() - 32].to_vec();
+                c.accept(&d, peer_bytes.clone())?;
+                if was_live {
+                    c.push_repair_candidate(super::descriptors::RepairCandidate {
+                        peer: super::descriptors::Signed {
+                            created: d.created,
+                            bytes: peer_bytes,
+                        },
+                        ours: super::descriptors::Signed {
+                            created: ours.created,
+                            bytes: ours_bytes.clone(),
+                        },
+                    });
+                }
                 c.proposed = None;
                 // The peer holds our just-issued descriptor from the approval
                 // itself; sealing the next update with the pre-rotation key
@@ -525,6 +611,8 @@ impl TransportStore {
                     approval: approval.clone(),
                 },
                 pending_ours: None,
+                prev_peer,
+                prev_ours_generation,
             });
             Ok(Some(st.work(
                 &d,
@@ -596,14 +684,76 @@ impl TransportStore {
                     continue;
                 };
                 let bytes = &c.ours.as_ref().unwrap().bytes;
+                // HIGH2: seal with every own generation still in `overlap`
+                // that the peer may hold, newest first after the current
+                // seal, bounded and without duplicates.
                 let mut generations = vec![c.seal_generation(&ours)];
-                if generations[0] != ours.generation {
-                    generations.push(ours.generation);
+                let mut extra: Vec<u64> = vec![ours.generation];
+                // Round 3 C: the extra overlap generations go out only while
+                // a repair candidate exists. A restore can only happen with
+                // a candidate present (the expiry guard requires it), and
+                // the candidates are retained through the restore; paths
+                // that drop them all either complete the pairing or accept
+                // a descriptor whose own ack drives confirmation with the
+                // ordinary [seal, ours] sealing. Ordinary renewals therefore
+                // go out exactly as before E-90.
+                if !c.repair_candidates.is_empty() {
+                    extra.extend(
+                        c.overlap
+                            .iter()
+                            .rev()
+                            .filter(|(_, end, _)| *end > now)
+                            .map(|(g, _, _)| *g),
+                    );
+                    // Round 4 N1: also the candidates' own generations -- a
+                    // peer still on the restored descriptor may have stored
+                    // the descriptor an earlier approval sent it (gA2) even
+                    // after that generation left our overlap. Signing keys
+                    // are derived from the master secret by generation, so
+                    // they remain derivable; only listening is bounded.
+                    extra.extend(
+                        c.repair_candidates
+                            .iter()
+                            .filter_map(|e| e.ours.historical().map(|d| d.generation).ok()),
+                    );
+                }
+                // Bound: seal + current + up to 4 extras (newest overlap,
+                // then candidate generations), 6 signing generations total.
+                for g in extra {
+                    if !generations.contains(&g) && generations.len() < 6 {
+                        generations.push(g);
+                    }
                 }
                 let before = out.len();
                 for g in generations {
                     if let Ok(w) = st.work(&peer, g, Body::Update(bytes.clone())) {
                         out.push((Some(*pin), w));
+                    }
+                }
+                // HIGH3b + round 3 A + round 4 N1: while a repair candidate
+                // exists, also send the update to the candidate's receiving
+                // key at its (approved) relays, same back-off -- signed with
+                // our current key AND with the entry's own generation. The
+                // entry generation is NOT gated on overlap for signing: keys
+                // are derived from the master secret by generation and are
+                // never erased, and signing does not need listening (the
+                // receiving route in bindings.rs keeps its overlap gate).
+                for entry in &c.repair_candidates {
+                    if let Ok(cd) = entry.peer.live(now)
+                        && cd.receiving_key != peer.receiving_key
+                    {
+                        let entry_gen = entry.ours.historical().map(|d| d.generation).ok();
+                        let mut gens = vec![ours.generation];
+                        if let Some(g) = entry_gen
+                            && g != ours.generation
+                        {
+                            gens.push(g);
+                        }
+                        for g in gens {
+                            if let Ok(w) = st.work(&cd, g, Body::Update(bytes.clone())) {
+                                out.push((Some(*pin), w));
+                            }
+                        }
                     }
                 }
                 if out.len() > before {
@@ -728,6 +878,7 @@ impl TransportStore {
                                 c.ours = Some(pending);
                             }
                             c.accept(&d, approval[67..].to_vec())?;
+                            c.drop_repair_through(&d);
                             c.proposed = None;
                             c.confirm_update();
                             ours = c.ours.as_ref().unwrap().live(now)?;
@@ -748,13 +899,58 @@ impl TransportStore {
                         return Ok(None);
                     }
                     let (_, old) = c.current(now)?;
-                    ensure!(old.receiving_key == author, "wrong update signer");
+                    // E-90: after a restore, a late confirmation (or lost-echo
+                    // reply) arrives under an approved candidate key while
+                    // `peer` is the previous descriptor again.
+                    let candidate = c
+                        .repair_candidates
+                        .iter()
+                        .find(|e| e.peer.live(now).is_ok_and(|cd| author == cd.receiving_key))
+                        .filter(|_| old.receiving_key != author)
+                        .cloned();
+                    ensure!(
+                        old.receiving_key == author || candidate.is_some(),
+                        "wrong update signer"
+                    );
                     let body = Body::Update(b);
                     let d = body.update(pin, st.owner.node_id(), now)?;
                     let Body::Update(b) = body else {
                         unreachable!()
                     };
-                    if !approve_relays && d.relays != old.relays {
+                    // HIGH1: a candidate update that ADVANCES the candidate
+                    // with other relays does not skip consent. Promote only
+                    // the stored candidate bytes exactly, then let `d` flow
+                    // through the normal consent branch below (declined
+                    // check included) with the promoted candidate as `old`.
+                    let mut old = old;
+                    let mut candidate_same_relays = false;
+                    if let Some(entry) = &candidate {
+                        let cd = entry.peer.live(now)?;
+                        ensure!(
+                            d.receiving_key == cd.receiving_key && (d == cd || d.advances(&cd)?),
+                            "wrong candidate update"
+                        );
+                        if d.relays != cd.relays {
+                            c.accept(&cd, entry.peer.bytes.clone())?;
+                            c.drop_repair_through(&cd);
+                            c.drop_proposed_through(&cd);
+                            c.confirm_if_ours_unchanged(entry);
+                            dirty = true;
+                            old = cd;
+                        } else {
+                            candidate_same_relays = true;
+                        }
+                    }
+                    if candidate_same_relays {
+                        let entry = candidate.as_ref().unwrap();
+                        // Same relays the invite approved: accept as before.
+                        c.accept(&d, b)?;
+                        c.drop_repair_through(&d);
+                        c.drop_proposed_through(&d);
+                        c.confirm_if_ours_unchanged(entry);
+                        dirty = true;
+                        true
+                    } else if !approve_relays && d.relays != old.relays {
                         // A relay change needs the owner's consent: hold it for
                         // relay_update_decide instead of failing the session.
                         c.check(&d)?;
@@ -764,52 +960,76 @@ impl TransportStore {
                         if c.declined == Some((d.generation, d.sequence))
                             && !super::descriptors::renewal_due(old.expires, now)
                         {
+                            if dirty {
+                                s.save(st)?; // a HIGH1 promotion precedes this
+                            }
                             return Ok(None);
                         }
                         let proposed = super::descriptors::Signed {
                             created: d.created,
                             bytes: b,
                         };
-                        // A replay of the same held descriptor saves nothing.
-                        if c.proposed.as_ref().is_none_or(|p| {
-                            p.created != proposed.created || p.bytes != proposed.bytes
-                        }) {
+                        // A replay of the same held descriptor saves nothing,
+                        // unless a HIGH1 promotion precedes it.
+                        if dirty
+                            || c.proposed.as_ref().is_none_or(|p| {
+                                p.created != proposed.created || p.bytes != proposed.bytes
+                            })
+                        {
                             c.proposed = Some(proposed);
                             s.save(st)?;
                         }
                         return Ok(None);
-                    }
-                    let incomplete = c.incomplete;
-                    let changed = c.accept(&d, b)?;
-                    // The first update after our approval confirms the pairing.
-                    let pairing = st
-                        .exchanges
-                        .iter()
-                        .any(|e| e.pin == pin && matches!(e.phase, Phase::Reply { .. }));
-                    st.exchanges
-                        .retain(|e| e.pin != pin || !matches!(e.phase, Phase::Reply { .. }));
-                    dirty |= changed || pairing || incomplete;
-                    if changed {
-                        // A held relay change no longer advances past this one.
-                        c.proposed = None;
-                        true
-                    } else if c.updating {
-                        // The peer answers a changed update with its own current
-                        // descriptor; that unchanged echo confirms ours was stored,
-                        // unless it predates our update (a replay or a stale echo).
-                        if created_at.saturating_add(CONFIRM_SKEW) >= c.updating_since {
-                            c.confirm_update();
-                            dirty = true;
-                        }
-                        false
-                    } else if !pairing && now >= c.echoed_at.saturating_add(ECHO_INTERVAL) {
-                        // A repeat of an update we already hold means our echo
-                        // was lost: answer again, at most once per interval.
-                        c.echoed_at = now;
-                        dirty = true;
-                        true
                     } else {
-                        false
+                        let incomplete = c.incomplete;
+                        let changed = c.accept(&d, b)?;
+                        // The first update after our approval confirms the pairing.
+                        let pairing = st
+                            .exchanges
+                            .iter()
+                            .any(|e| e.pin == pin && matches!(e.phase, Phase::Reply { .. }));
+                        st.exchanges
+                            .retain(|e| e.pin != pin || !matches!(e.phase, Phase::Reply { .. }));
+                        if pairing {
+                            c.repair_candidates.clear();
+                        }
+                        if changed {
+                            c.drop_repair_through(&d);
+                        }
+                        dirty |= changed || pairing || incomplete;
+                        if changed {
+                            // A held relay change at or before this one is
+                            // superseded; a newer one is kept (LOW7).
+                            c.drop_proposed_through(&d);
+                            true
+                        } else if c.updating {
+                            // The peer answers a changed update with its own current
+                            // descriptor; that unchanged echo confirms ours was stored,
+                            // unless it predates our update (a replay or a stale echo).
+                            // MED4: while our update is sealed with an older key, an
+                            // echo addressed to that older key proves nothing about
+                            // the peer holding our new descriptor -- confirm only
+                            // when it arrived at our current receiving key. Echoes
+                            // of a just-stored descriptor are addressed there (the
+                            // sender builds its reply from the descriptor it stored),
+                            // including from 0.3.16, so normal renewals still confirm.
+                            if created_at.saturating_add(CONFIRM_SKEW) >= c.updating_since
+                                && (c.seal.is_none() || recipient == ours.receiving_key)
+                            {
+                                c.confirm_update();
+                                c.repair_candidates.clear();
+                                dirty = true;
+                            }
+                            false
+                        } else if !pairing && now >= c.echoed_at.saturating_add(ECHO_INTERVAL) {
+                            // A repeat of an update we already hold means our echo
+                            // was lost: answer again, at most once per interval.
+                            c.echoed_at = now;
+                            dirty = true;
+                            true
+                        } else {
+                            false
+                        }
                     }
                 }
                 _ => bail!("wrong control"),

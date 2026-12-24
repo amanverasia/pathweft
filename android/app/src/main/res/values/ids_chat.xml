@@ -4,9 +4,15 @@
     <item name="chat_menu" type="id" />
     <item name="chat_header" type="id" />
     <item name="chat_group_details" type="id" />
+    <item name="chat_mute" type="id" />
     <item name="chat_trace" type="id" />
     <item name="chat_count" type="id" />
     <item name="chat_write" type="id" />
     <item name="chat_copy" type="id" />
     <item name="chat_report" type="id" />
+    <item name="chat_open_link" type="id" />
+    <item name="link_host" type="id" />
+    <item name="link_warning" type="id" />
+    <item name="link_address" type="id" />
+    <item name="link_problem" type="id" />
 </resources>

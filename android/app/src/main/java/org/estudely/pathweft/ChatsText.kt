@@ -29,6 +29,7 @@ internal val CHATS_STRINGS: Map<ChatsMsg, Int> = mapOf(
     ChatsMsg.NO_PATH to R.string.chats_no_path,
     ChatsMsg.MEMBERS_COUNT to R.string.chats_members_count,
     ChatsMsg.GROUP to R.string.chats_group,
+    ChatsMsg.MUTED to R.string.chats_muted,
     ChatsMsg.ONLY_YOU to R.string.chats_only_you,
     ChatsMsg.NO_MESSAGES to R.string.chats_no_messages,
     ChatsMsg.WRITE_TO to R.string.chats_write_to,

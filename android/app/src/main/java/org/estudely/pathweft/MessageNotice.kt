@@ -23,8 +23,10 @@ internal class MessageNotice(val token: String = UUID.randomUUID().toString()) {
     // Keep the entire retained set for each unread chat so that even a cold process
     // can discard obsolete markers first when a chat has reached its storage cap.
     // True when the chat's row was added (its name may then be included too).
-    fun include(key: ChatKey, incoming: Set<String>, seen: Set<String>, focused: ChatKey? = null): Boolean {
-        if (key == focused) return false
+    fun include(key: ChatKey, incoming: Set<String>, seen: Set<String>, focused: ChatKey? = null,
+                muted: Boolean = false): Boolean {
+        // A muted chat is never covered: it is not named, not counted, not marked read and never offered Reply.
+        if (key == focused || muted) return false
         if (incoming.any { it !in seen }) {
             rows.put(key.storageKey, JSONArray(incoming))
             return true

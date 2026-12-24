@@ -55,8 +55,9 @@ class ChatsModelTest {
 
     private fun row(id: String, preview: String, at: String, unread: Int = 0, group: Boolean = false, name: String? = null,
                     mine: Boolean = false, state: String? = null, left: Boolean = false, confirmed: Boolean = false,
-                    author: String? = null, gaveUp: Boolean = false) =
-        ChatInbox.Row(ChatKey(id, group), name, preview, ms(at), unread, mine, state, left, confirmed, author, gaveUp)
+                    author: String? = null, gaveUp: Boolean = false, muted: Boolean = false) =
+        ChatInbox.Row(ChatKey(id, group), name, preview, ms(at), unread, mine, state, left, confirmed, author, gaveUp,
+            muted = muted)
 
     /** The scene of the approved picture (mine/chats-light.png). */
     private val scene = listOf(
@@ -487,6 +488,41 @@ class ChatsModelTest {
         assertEquals(ravi, ChatInbox.row(ChatKey(lake, true), "Lake trip", JSONObject(byRavi), owner, emptySet()).author)
         val retractedByRavi = """{"incoming":[],"last":{"author":"$ravi","kind":"retracted","received_at_ms":5}}"""
         assertNull(ChatInbox.row(ChatKey(lake, true), "Lake trip", JSONObject(retractedByRavi), owner, emptySet()).author)
+    }
+
+    // Muted chats (D-99).
+
+    @Test fun aMutedChatKeepsItsCountGreyAndSaysMutedButIsNeverFresh() {
+        val rows = listOf(
+            row(anna, "Hello.", "2026-12-16T12:30:00Z", unread = 3),
+            row(lake, "We start walking at nine.", "2026-12-16T12:20:00Z", unread = 2, group = true,
+                name = "Lake trip", author = ravi, muted = true),
+        )
+        val shown = screen(input(snapshot(rows = rows)))
+        val lake = shown.chat(lake)
+        assertTrue(lake.muted)
+        assertFalse(lake.fresh)
+        // The count stays on the row (the row draws it grey on pw_line); only the total leaves muted chats out.
+        assertEquals("2", lake.unread)
+        assertEquals(3, shown.unread)
+        assertEquals("Lake trip, muted, group, 2 of 3 members in reach. Ravi: We start walking at nine. 12:20. 2 unread.",
+            lake.description)
+        assertFalse(shown.chat(anna).muted)
+        assertTrue(shown.chat(anna).fresh)
+    }
+
+    /** D-99: the bell and the grey count are drawn by the row; the model case above carries [ChatsItem.Chat.muted]. */
+    @Test fun theRowDrawsTheBellAsTheNamesEndDrawableAndTheCountGreyWhenMuted() {
+        val rows = File("src/main/java/org/estudely/pathweft/ChatsRows.kt").readText()
+            .filterNot { it.isWhitespace() }
+        assertTrue(rows.contains("if(item.muted){"))
+        assertTrue(rows.contains("R.drawable.ic_chats_muted"))
+        assertTrue(rows.contains("setCompoundDrawablesRelative(null,null,this,null)"))
+        assertTrue(rows.contains("setTint(look.soft)"))
+        assertTrue(rows.contains("badge.setTextColor(look.soft)"))
+        assertTrue(rows.contains("badge.background=look.chatShape(look.line,11f)"))
+        // Unmuted rows get neither the bell nor the grey count back.
+        assertTrue(rows.contains("badge.background=look.chatShape(look.live,11f)"))
     }
 
     // The texts.

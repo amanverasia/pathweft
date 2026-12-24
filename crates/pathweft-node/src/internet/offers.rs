@@ -343,6 +343,7 @@ impl State {
         if c.accept(&d, bytes).is_err() {
             return (OfferDecision::Ignored, false);
         }
+        c.drop_repair_through(&d);
         c.proposed = None;
         c.pending_offer = None;
         if c.exported_at >= c.updating_since {

@@ -743,12 +743,13 @@ object NodeController {
                 }
                 if (changes.isEmpty()) {
                     // Spent token on a leftover notice (e.g. after a direct reply): end it too, unless a
-                    // newer snapshot's alert is the one showing.
+                    // newer snapshot's alert is the one showing. A direct reply spent the token, so below
+                    // API 35 this takes the forced removal steps of a reply removal, not a plain cancel.
                     val current = MessageNotice.tokenOf(prefs.getString(MessageNotice.PREF, null))
                     // Not when the showing notice is a "Reply not sent" one: that belongs to a failed reply.
                     if ((current == null || current == token) &&
                         !ChatNotifications.failureNoticeShowing(context))
-                        ChatNotifications.cancelMessage(context)
+                        ChatNotifications.cancelMessage(context, afterReply = true)
                     return@execute
                 }
                 val editor = prefs.edit()
@@ -847,6 +848,28 @@ object NodeController {
             }
             true
         } catch (_: RejectedExecutionException) { false }
+    }
+
+    /**
+     * Mute or unmute [key] on the worker (the same one as message events, so the mute cannot land between an
+     * arrival check and its snapshot). [done] answers false when the identity is not known, the worker is busy
+     * or the committed write failed — then nothing changed, and the screen says so.
+     */
+    internal fun setMuted(key: ChatKey, on: Boolean, done: (Boolean) -> Unit) {
+        // [done] fires exactly once, whatever fails: an exception in the notice step after a saved mute is
+        // caught inside ChatCenter, and anything reaching here still answers (false) instead of crashing.
+        val finished = AtomicBoolean(false)
+        fun finish(saved: Boolean) { if (finished.compareAndSet(false, true)) done(saved) }
+        val owner = publicIdentity.optString("id")
+        if (owner.isEmpty()) { finish(false); return }
+        try {
+            worker().execute {
+                val saved = try {
+                    publicIdentity.optString("id") == owner && chats.setMuted(owner, key, on)
+                } catch (_: Exception) { false }
+                finish(saved)
+            }
+        } catch (_: RejectedExecutionException) { finish(false) }
     }
 
     /** One page of a chat. [since] (a group, E-72): the `last_arrived` of an earlier page, so that the node counts the

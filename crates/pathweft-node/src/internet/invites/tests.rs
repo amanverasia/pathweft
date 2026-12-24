@@ -2581,3 +2581,1224 @@ async fn every_control_save_matches_the_state_it_changed() -> Result<()> {
     .await?;
     Ok(())
 }
+
+// ---- E-90: late invite approval against an already-live contact ----
+
+async fn pair_at(a: &Node, b: &Node, t: u64) -> Result<()> {
+    let i = a.store().invite_create(relays(), 3600, t).await?;
+    let intro = b
+        .store()
+        .invite_accept(&i.text, a.pin(), relays(), t)
+        .await?;
+    a.deliver_at(&intro, t).await?;
+    let id = a.store().requests(t).await?[0].id;
+    let approval = a
+        .store()
+        .request_decide(id, Some(relays()), t)
+        .await?
+        .unwrap();
+    let confirm = b.deliver_at(&approval, t).await?.unwrap();
+    assert!(a.deliver_at(&confirm, t).await?.is_none());
+    Ok(())
+}
+
+/// Live pair, then A invites again and approves at `t`. Returns the approval
+/// work (not yet delivered) and the invite expiry.
+async fn second_approval(a: &Node, b: &Node, ttl: u64, t: u64) -> Result<(ControlWork, u64)> {
+    let i = a.store().invite_create(relays(), ttl, t).await?;
+    let intro = b
+        .store()
+        .invite_accept(&i.text, a.pin(), relays(), t)
+        .await?;
+    a.deliver_at(&intro, t).await?;
+    let id = a.store().requests(t).await?[0].id;
+    let approval = a
+        .store()
+        .request_decide(id, Some(relays()), t)
+        .await?
+        .unwrap();
+    Ok((approval, i.expires))
+}
+
+async fn gens_at(n: &Node, peer: PublicKey, now: u64) -> (u64, u64) {
+    let snap = n.store().snapshot(now).await.unwrap();
+    let b = snap
+        .bindings
+        .iter()
+        .find(|x| x.remote.identity == peer)
+        .unwrap();
+    (b.local.generation, b.remote.generation)
+}
+
+async fn data_at(from: &Node, to: &Node, now: u64) -> Value {
+    let snap = from.store().snapshot(now).await.unwrap();
+    let binding = snap
+        .bindings
+        .iter()
+        .find(|x| x.remote.identity == to.pin())
+        .unwrap();
+    let route = snap
+        .peers
+        .iter()
+        .find(|r| {
+            keys::public_key(&r.receiving_secret).is_ok_and(|k| k == binding.local.receiving_key)
+        })
+        .unwrap();
+    let packet = from
+        .id
+        .seal(
+            to.pin(),
+            Payload::Text {
+                text: "hello".into(),
+            },
+        )
+        .unwrap();
+    let gift = nip59::wrap(
+        &route.receiving_secret,
+        &binding.remote.receiving_key,
+        &Body::Data(carrier::encode_carrier(&packet).unwrap()),
+        now,
+    )
+    .unwrap();
+    serde_json::from_str(gift.event_json().unwrap()).unwrap()
+}
+
+async fn verify_data(n: &Node, event: Value, now: u64) -> bool {
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    CoreEventVerifier::live(n.store(), tx)
+        .verify(event, now)
+        .await
+        .unwrap()
+        .is_some()
+}
+
+#[tokio::test]
+async fn e90_b_offline_past_expiry_repairs_both_ways() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair_at(&a, &b, NOW).await?;
+    let g1b_local = gens_at(&b, a.pin(), NOW).await.0;
+    let (approval, exp) = second_approval(&a, &b, 60, NOW).await?;
+    // B stays offline: approval never delivered. A passes expiry.
+    let now = exp + 10;
+    let snap = a.store().snapshot(now).await?;
+    assert!(
+        snap.incomplete.is_empty(),
+        "E-90: live contact must not be left incomplete"
+    );
+    assert_eq!(
+        gens_at(&a, b.pin(), now).await.1,
+        g1b_local,
+        "peer restored to g1"
+    );
+    // Repair: normal Update retries sealed with A's old generation to B's g1 inbox.
+    let retries = a.store().retries(now).await?;
+    assert!(!retries.is_empty(), "E-90: repair update must be retried");
+    let mut done = false;
+    let mut used_repair = None;
+    for (idx, w) in retries.iter().enumerate() {
+        if let Ok(Some(echo)) = b.deliver_at(w, now).await {
+            a.deliver_at(&echo, now + 1).await?;
+            used_repair = Some(idx);
+            done = true;
+        }
+    }
+    assert!(done, "a repair update completed the echo");
+    // Restart: fresh store handles reload from disk and see the completed pairing.
+    assert_eq!(a.store().snapshot(now + 2).await?.bindings.len(), 1);
+    // Replay for case 1: the repair update again and the old approval change nothing.
+    let before_replay = (
+        gens_at(&a, b.pin(), now + 2).await,
+        gens_at(&b, a.pin(), now + 2).await,
+    );
+    if let Some(idx) = used_repair {
+        let _ = b.deliver_at(&retries[idx], now + 2).await;
+    }
+    let _ = b.deliver_late(&approval, NOW, now + 2).await;
+    assert_eq!(
+        (
+            gens_at(&a, b.pin(), now + 2).await,
+            gens_at(&b, a.pin(), now + 2).await
+        ),
+        before_replay,
+        "replayed repair/approval after case 1 changes nothing"
+    );
+    assert!(a.store().retries(now + 2).await?.is_empty());
+    // Keys match: A local=gA2, B peer=gA2; B local=g1b, A peer=g1b.
+    assert_eq!(
+        gens_at(&a, b.pin(), now + 2).await,
+        (gens_at(&b, a.pin(), now + 2).await.1, g1b_local)
+    );
+    assert_eq!(gens_at(&b, a.pin(), now + 2).await.0, g1b_local);
+    assert!(
+        verify_data(&b, data_at(&a, &b, now + 2).await, now + 2).await,
+        "A->B data"
+    );
+    assert!(
+        verify_data(&a, data_at(&b, &a, now + 2).await, now + 2).await,
+        "B->A data"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn e90_late_confirmation_after_expiry_completes_live_pairing() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair_at(&a, &b, NOW).await?;
+    let (approval, exp) = second_approval(&a, &b, 60, NOW).await?;
+    let confirm = b.deliver_at(&approval, NOW).await?.unwrap();
+    let g2b = gens_at(&b, a.pin(), NOW).await.0;
+    let now = exp + 10;
+    // B sends data with its new key while A has already expired the Reply.
+    let _ = a.store().snapshot(now).await?;
+    assert!(
+        verify_data(&a, data_at(&b, &a, now).await, now).await,
+        "B new-key data in window must not be lost"
+    );
+    a.deliver_late(&confirm, NOW, now).await?;
+    let snap = a.store().snapshot(now).await?;
+    assert!(snap.incomplete.is_empty());
+    assert_eq!(
+        gens_at(&a, b.pin(), now).await.1,
+        g2b,
+        "pairing completed on new keys"
+    );
+    assert!(a.store().retries(now).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn e90_lost_confirmation_still_repairs_to_same_keys() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair_at(&a, &b, NOW).await?;
+    let (approval, exp) = second_approval(&a, &b, 60, NOW).await?;
+    let _confirm = b.deliver_at(&approval, NOW).await?.unwrap(); // confirmation lost
+    let g2b = gens_at(&b, a.pin(), NOW).await.0;
+    let now = exp + 10;
+    let _ = a.store().snapshot(now).await?;
+    // Normal update/echo brings both to the same keys.
+    let mut done = false;
+    for _round in 0..4 {
+        for w in a.store().retries(now + _round).await? {
+            if let Ok(Some(echo)) = b.deliver_at(&w, now + _round).await
+                && a.deliver_at(&echo, now + _round).await.is_ok()
+            {
+                done = true;
+            }
+        }
+        if done {
+            break;
+        }
+    }
+    assert!(done, "update/echo completed the pairing");
+    assert_eq!(gens_at(&a, b.pin(), now + 10).await.1, g2b);
+    assert_eq!(
+        gens_at(&a, b.pin(), now + 10).await.0,
+        gens_at(&b, a.pin(), now + 10).await.1
+    );
+    assert!(verify_data(&b, data_at(&a, &b, now + 10).await, now + 10).await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn e90_revoke_block_and_stop_never_restore() -> Result<()> {
+    for block in [false, true] {
+        let a = Node::new().await;
+        let b = Node::new().await;
+        pair_at(&a, &b, NOW).await?;
+        let (_approval, exp) = second_approval(&a, &b, 60, NOW).await?;
+        let saved_now = exp + 10;
+        assert!(
+            !a.store().retries(saved_now).await?.is_empty(),
+            "restore saved before revoke"
+        );
+        assert!(
+            a.store()
+                .snapshot(saved_now)
+                .await?
+                .bindings
+                .iter()
+                .any(|x| x.remote.identity == b.pin())
+        );
+        a.store().revoke_contact(b.pin(), block).await?; // during exchange
+        let now = exp + 10;
+        let snap = a.store().snapshot(now).await?;
+        assert!(snap.incomplete.is_empty() && snap.bindings.is_empty());
+        assert!(
+            a.store().load()?.contacts[&b.pin()]
+                .repair_candidates
+                .is_empty()
+        );
+        assert!(
+            a.store().retries(now).await?.is_empty(),
+            "no repair after revoke/stop"
+        );
+    }
+    // After expiry (restore already happened): revoke must end it, nothing restored again.
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair_at(&a, &b, NOW).await?;
+    let (_approval, exp) = second_approval(&a, &b, 60, NOW).await?;
+    let now = exp + 10;
+    assert!(
+        !a.store().retries(now).await?.is_empty(),
+        "restore saved before revoke"
+    );
+    a.store().revoke_contact(b.pin(), true).await?;
+    let snap = a.store().snapshot(now).await?;
+    assert!(snap.bindings.is_empty() && a.store().retries(now).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn e90_expired_previous_peer_is_not_restored() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    let t0 = NOW - 29 * 86400;
+    pair_at(&a, &b, t0).await?;
+    // Previous peer descriptor expires t0+30d = NOW+86400. Invite lives past it.
+    let t1 = NOW + 80000;
+    let (_approval, exp) = second_approval(&a, &b, 86400, t1).await?;
+    let g2 = gens_at(&a, b.pin(), t1).await.1;
+    let now = exp + 10;
+    assert!(now > NOW + 86400);
+    let snap = a.store().snapshot(now).await?;
+    assert_eq!(
+        snap.incomplete,
+        vec![b.pin()],
+        "expired previous: defined incomplete, no restore"
+    );
+    assert_eq!(
+        gens_at(&a, b.pin(), now).await.1,
+        g2,
+        "expired previous descriptor not restored"
+    );
+    assert!(a.store().retries(now).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn e90_restart_and_store_formats() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair_at(&a, &b, NOW).await?;
+    let (_approval, exp) = second_approval(&a, &b, 60, NOW).await?;
+    // Restart: fresh store objects (state is reloaded from disk each time).
+    let a2 = a.store();
+    let b2 = b.store();
+    let now = exp + 10;
+    assert!(
+        a2.snapshot(now).await?.incomplete.is_empty(),
+        "restored state survived restart"
+    );
+    // Old format (0.3.16): strip the new E-90 fields from the stored JSON; must load.
+    let dir = a.root.join(hex::encode(a.id.id().as_bytes()));
+    let path = dir.join("authorization");
+    let mut v: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    assert!(
+        serde_json::to_string(&v)?.contains("prev_peer"),
+        "new fields present before strip"
+    );
+    for e in v["exchanges"].as_array_mut().unwrap() {
+        if let Some(o) = e.as_object_mut() {
+            o.remove("prev_peer");
+            o.remove("prev_ours_generation");
+            o.remove("candidate_peer");
+        }
+    }
+    for c in v["contacts"].as_object_mut().unwrap().values_mut() {
+        if let Some(o) = c.as_object_mut() {
+            o.remove("repair_candidate");
+            o.remove("repair_candidates");
+            o.remove("candidate");
+        }
+    }
+    fs::write(&path, serde_json::to_vec(&v)?)?;
+    assert!(a2.snapshot(NOW).await.is_ok(), "0.3.16-shaped store loads");
+    assert_eq!(
+        a2.snapshot(exp + 10).await?.incomplete,
+        vec![b.pin()],
+        "old-build store without the fields: safe old expiry, no restore"
+    );
+    // Unknown fields ignored.
+    v["exchanges"][0]
+        .as_object_mut()
+        .unwrap()
+        .insert("future_field".into(), Value::from(1));
+    fs::write(&path, serde_json::to_vec(&v)?)?;
+    assert!(a2.snapshot(NOW).await.is_ok(), "unknown fields ignored");
+    let _ = b2;
+    Ok(())
+}
+
+#[tokio::test]
+async fn e90_queued_data_packet_survives_repair() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair_at(&a, &b, NOW).await?;
+    let (_approval, exp) = second_approval(&a, &b, 60, NOW).await?;
+    // A queues a sealed packet while the Reply is pending. The journal keeps
+    // the envelope and the publisher re-wraps it with the current route on
+    // every attempt (`publisher.rs`: target derived per attempt, carrier
+    // re-encoded from the stored packet), so the queued envelope itself --
+    // not the stale wrap addressed to B's rotated inbox -- is what retries.
+    let packet = a.id.seal(
+        b.pin(),
+        Payload::Text {
+            text: "hello".into(),
+        },
+    )?;
+    let carrier = carrier::encode_carrier(&packet)?;
+    let now = exp + 10;
+    let _ = a.store().snapshot(now).await?;
+    for w in a.store().retries(now).await? {
+        if let Ok(Some(echo)) = b.deliver_at(&w, now).await {
+            a.deliver_at(&echo, now + 1).await?;
+        }
+    }
+    // Re-wrap the queued envelope with the post-repair route, as the publisher does.
+    let snap = a.store().snapshot(now + 2).await?;
+    let binding = &snap.bindings[0];
+    let route = snap
+        .peers
+        .iter()
+        .find(|r| {
+            keys::public_key(&r.receiving_secret).is_ok_and(|k| k == binding.local.receiving_key)
+        })
+        .unwrap();
+    let gift = nip59::wrap(
+        &route.receiving_secret,
+        &binding.remote.receiving_key,
+        &Body::Data(carrier),
+        now + 2,
+    )?;
+    let event: Value = serde_json::from_str(gift.event_json()?)?;
+    assert!(
+        verify_data(&b, event, now + 2).await,
+        "queued envelope delivered after repair (journal retry layer)"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn e90_replayed_old_update_and_approval_change_nothing() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair_at(&a, &b, NOW).await?;
+    // Old (g1) B descriptor bytes, as held by A before the second invite.
+    let snap0 = a.store().snapshot(NOW).await?;
+    let old_recv = snap0.bindings[0].remote.receiving_key;
+    let old_bytes = snap0.bindings[0].remote.sign(&b.id, NOW)?;
+    let (approval, exp) = second_approval(&a, &b, 60, NOW).await?;
+    let confirm = b.deliver_at(&approval, NOW).await?.unwrap();
+    let now = exp + 10;
+    let _ = a.store().snapshot(now).await?;
+    a.deliver_late(&confirm, NOW, now).await?;
+    let before = gens_at(&a, b.pin(), now).await;
+    let rev = a.store().revision();
+    // Replayed old Update (g1) directly at the store: refused, no rollback.
+    let binding = a.store().snapshot(now).await?.bindings.remove(0);
+    let replay = VerifiedControl {
+        author: old_recv,
+        recipient: binding.local.receiving_key,
+        body: Body::Update(old_bytes),
+        created_at: now,
+    };
+    assert!(a.store().receive(replay, false, now).await.is_err());
+    assert_eq!(gens_at(&a, b.pin(), now).await, before);
+    // Replayed approval at B: answered unchanged, keys unchanged.
+    let b_before = gens_at(&b, a.pin(), now).await;
+    assert!(
+        b.deliver_late(&approval, NOW, now).await.is_err(),
+        "replayed approval refused after expiry"
+    );
+    assert_eq!(gens_at(&b, a.pin(), now).await, b_before);
+    let _ = rev;
+    Ok(())
+}
+
+// ---- E-90 round 2 ----
+
+#[tokio::test]
+async fn e90r_candidate_update_with_new_relays_needs_consent() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair_at(&a, &b, NOW).await?;
+    let (approval, exp) = second_approval(&a, &b, 60, NOW).await?;
+    let _confirm = b.deliver_at(&approval, NOW).await?.unwrap();
+    let g2b = gens_at(&b, a.pin(), NOW).await.0;
+    let now = exp + 10;
+    a.store().retries(now).await?; // saved restore
+    assert_ne!(
+        gens_at(&a, b.pin(), now).await.1,
+        g2b,
+        "restored to previous peer"
+    );
+    // B advances its candidate (same generation, next sequence) with other relays.
+    let other = vec!["wss://b.org/".to_string()];
+    let upd = b
+        .store()
+        .renew(a.pin(), other.clone(), false, NOW + 1)
+        .await?;
+    a.deliver_late(&upd, NOW + 1, now).await?;
+    let snap = a.store().snapshot(now).await?;
+    let binding = snap
+        .bindings
+        .iter()
+        .find(|x| x.remote.identity == b.pin())
+        .unwrap();
+    assert_eq!(binding.remote.generation, g2b, "stored candidate promoted");
+    assert_eq!(
+        binding.remote.sequence, 1,
+        "exactly the stored candidate bytes"
+    );
+    assert_eq!(
+        binding.remote.relays,
+        relays(),
+        "new relays not accepted without consent"
+    );
+    let held = a.store().relay_updates(now).await?;
+    assert_eq!(
+        held.len(),
+        1,
+        "relay change held for consent (LOW7: newer proposed kept)"
+    );
+    assert_eq!(held[0].relays, other);
+    Ok(())
+}
+
+#[tokio::test]
+async fn e90r_candidate_update_with_refused_relays_stays_refused() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair_at(&a, &b, NOW).await?;
+    let (approval, exp) = second_approval(&a, &b, 60, NOW).await?;
+    let _confirm = b.deliver_at(&approval, NOW).await?.unwrap();
+    let now = exp + 10;
+    a.store().retries(now).await?;
+    let other = vec!["wss://b.org/".to_string()];
+    let upd = b
+        .store()
+        .renew(a.pin(), other.clone(), false, NOW + 1)
+        .await?;
+    a.deliver_late(&upd, NOW + 1, now).await?;
+    assert_eq!(a.store().relay_updates(now).await?.len(), 1);
+    a.store().relay_update_decide(b.pin(), false, now).await?;
+    assert!(a.store().relay_updates(now).await?.is_empty());
+    // The same refused update again: declined pair, not asked again, peer stays candidate.
+    a.deliver_late(&upd, NOW + 1, now + 1).await?;
+    assert!(
+        a.store().relay_updates(now + 1).await?.is_empty(),
+        "refused relays not re-asked"
+    );
+    let snap = a.store().snapshot(now + 1).await?;
+    assert_eq!(snap.bindings[0].remote.relays, relays());
+    assert_eq!(snap.bindings[0].remote.sequence, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn e90r_second_late_approval_b_offline() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair_at(&a, &b, NOW).await?;
+    let g1b = gens_at(&b, a.pin(), NOW).await.0;
+    let (_ap1, exp1) = second_approval(&a, &b, 60, NOW).await?;
+    let t2 = exp1 + 5;
+    assert!(
+        !a.store().retries(t2).await?.is_empty(),
+        "first restore saved"
+    );
+    assert_eq!(gens_at(&a, b.pin(), t2).await.1, g1b);
+    let (_ap2, exp2) = second_approval(&a, &b, 60, t2).await?;
+    let now = exp2 + 5;
+    a.store().retries(now).await?;
+    assert_eq!(
+        gens_at(&a, b.pin(), now).await.1,
+        g1b,
+        "restored again after second expiry"
+    );
+    let mut done = false;
+    for round in 0..4 {
+        for w in a.store().retries(now + round).await? {
+            if let Ok(Some(echo)) = b.deliver_at(&w, now + round).await
+                && a.deliver_at(&echo, now + round).await.is_ok()
+            {
+                done = true;
+            }
+        }
+        if done {
+            break;
+        }
+        a.store().retry_updates_now(now + round, None).await?;
+    }
+    assert!(done, "repair completed after second late approval");
+    assert_eq!(
+        gens_at(&a, b.pin(), now + 10).await.0,
+        gens_at(&b, a.pin(), now + 10).await.1
+    );
+    assert_eq!(gens_at(&a, b.pin(), now + 10).await.1, g1b);
+    Ok(())
+}
+
+#[tokio::test]
+async fn e90r_second_late_approval_b_got_first() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair_at(&a, &b, NOW).await?;
+    let (ap1, exp1) = second_approval(&a, &b, 86400, NOW).await?;
+    let _c1 = b.deliver_at(&ap1, NOW).await?.unwrap(); // B on gB2, knows our gA2; confirmation lost
+    let g2b = gens_at(&b, a.pin(), NOW).await.0;
+    let g2b_recv = b.store().snapshot(NOW).await?.bindings[0]
+        .local
+        .receiving_key;
+    let ga2_recv = a.store().snapshot(NOW).await?.bindings[0]
+        .local
+        .receiving_key;
+    let t2 = exp1 + 5;
+    a.store().retries(t2).await?;
+    let (_ap2, exp2) = second_approval(&a, &b, 86400, t2).await?;
+    // B returns after its 24h overlap for gB1 ended; it listens only on gB2
+    // and holds our gA2 descriptor, not the gA3 from the second approval.
+    let now = exp2 + 5;
+    let retries = a.store().retries(now).await?;
+    assert!(
+        retries
+            .iter()
+            .any(|w| w.recipient == g2b_recv
+                && keys::public_key(&w.signer).is_ok_and(|k| k == ga2_recv)),
+        "candidate copy also signed with the entry's own generation (gA2)"
+    );
+    let mut done = false;
+    for round in 0..6 {
+        for w in a.store().retries(now + round).await? {
+            if let Ok(Some(echo)) = b.deliver_at(&w, now + round).await
+                && a.deliver_at(&echo, now + round).await.is_ok()
+            {
+                done = true;
+            }
+        }
+        if done {
+            break;
+        }
+        a.store().retry_updates_now(now + round, None).await?;
+    }
+    assert!(
+        done,
+        "earlier candidate (gB2) completed the pairing via its own generation"
+    );
+    assert_eq!(
+        gens_at(&a, b.pin(), now + 10).await.1,
+        g2b,
+        "B still on gB2"
+    );
+    assert_eq!(
+        gens_at(&a, b.pin(), now + 10).await.0,
+        gens_at(&b, a.pin(), now + 10).await.1
+    );
+    assert_eq!(gens_at(&b, a.pin(), now + 10).await.0, g2b);
+    assert!(
+        verify_data(&a, data_at(&b, &a, now + 10).await, now + 10).await,
+        "B->A data"
+    );
+    assert!(
+        verify_data(&b, data_at(&a, &b, now + 10).await, now + 10).await,
+        "A->B data"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn e90r_lost_confirmation_24h_b_returns_after_overlap() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair_at(&a, &b, NOW).await?;
+    let (approval, exp) = second_approval(&a, &b, 86400, NOW).await?;
+    let _confirm = b.deliver_at(&approval, NOW).await?.unwrap(); // lost
+    let b_g2_recv = b.store().snapshot(NOW).await?.bindings[0]
+        .local
+        .receiving_key;
+    let now = exp + 600; // B's 24h overlap for its old key has ended
+    let retries = a.store().retries(now).await?;
+    assert!(
+        retries.iter().any(|w| w.recipient == b_g2_recv),
+        "repair also addressed to the candidate key at its relays"
+    );
+    let mut done = false;
+    for w in &retries {
+        if let Ok(Some(echo)) = b.deliver_at(w, now).await
+            && a.deliver_at(&echo, now + 1).await.is_ok()
+        {
+            done = true;
+        }
+    }
+    assert!(done, "candidate-addressed repair echo completed it");
+    assert!(
+        verify_data(&a, data_at(&b, &a, now + 2).await, now + 2).await,
+        "B->A"
+    );
+    assert!(
+        verify_data(&b, data_at(&a, &b, now + 2).await, now + 2).await,
+        "A->B"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn e90r_completion_by_data_alone() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair_at(&a, &b, NOW).await?;
+    let (approval, exp) = second_approval(&a, &b, 60, NOW).await?;
+    let _confirm = b.deliver_at(&approval, NOW).await?.unwrap(); // confirmation never sent on
+    let g2b = gens_at(&b, a.pin(), NOW).await.0;
+    let now = exp + 10;
+    a.store().retries(now).await?;
+    let snap = a.store().snapshot(now).await?;
+    assert!(snap.confirming.is_empty(), "nothing confirming");
+    assert_ne!(snap.bindings[0].remote.generation, g2b, "restored peer");
+    // Data alone, under B's new key, completes the pairing.
+    assert!(verify_data(&a, data_at(&b, &a, now).await, now).await);
+    assert_eq!(gens_at(&a, b.pin(), now).await.1, g2b, "promoted by data");
+    assert!(a.store().snapshot(now).await?.incomplete.is_empty());
+    assert!(
+        a.store().retries(now).await?.is_empty(),
+        "updating ended (ours unchanged since approval)"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn e90r_stale_echo_at_old_key_must_not_confirm() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair_at(&a, &b, NOW).await?;
+    let a_old_local = a.store().snapshot(NOW).await?.bindings[0].local.generation;
+    let a_old_recv = a.store().snapshot(NOW).await?.bindings[0]
+        .local
+        .receiving_key;
+    let b_old_recv = a.store().snapshot(NOW).await?.bindings[0]
+        .remote
+        .receiving_key;
+    let b_old_bytes = a.store().snapshot(NOW).await?.bindings[0]
+        .remote
+        .sign(&b.id, NOW)?;
+    let (_approval, exp) = second_approval(&a, &b, 60, NOW).await?; // B offline, never learns new key
+    let now = exp + 10;
+    a.store().retries(now).await?; // saved restore, seal set, updating
+    // B re-sends its unchanged descriptor, addressed to A's OLD receiving key.
+    let stale = VerifiedControl {
+        author: b_old_recv,
+        recipient: a_old_recv,
+        body: Body::Update(b_old_bytes),
+        created_at: now,
+    };
+    a.store().receive(stale, false, now).await?;
+    a.store().retry_updates_now(now, None).await?;
+    assert!(
+        !a.store().retries(now).await?.is_empty(),
+        "echo at our old key must not confirm while seal is set"
+    );
+    let _ = a_old_local;
+    Ok(())
+}
+
+#[tokio::test]
+async fn e90r_candidate_completion_keeps_updating_when_ours_changed() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair_at(&a, &b, NOW).await?;
+    let (approval, exp) = second_approval(&a, &b, 60, NOW).await?;
+    let confirm = b.deliver_at(&approval, NOW).await?.unwrap();
+    let g2b = gens_at(&b, a.pin(), NOW).await.0;
+    let entry_gen = a.store().snapshot(NOW).await?.bindings[0].local.generation;
+    let now = exp + 10;
+    a.store().retries(now).await?;
+    // Our descriptor rotates (changed) while the candidate exists.
+    let _renew = a.store().renew(b.pin(), relays(), true, now).await?;
+    let rotated_gen = a.store().snapshot(now).await?.bindings[0].local.generation;
+    assert_ne!(rotated_gen, entry_gen);
+    a.deliver_late(&confirm, NOW, now).await?;
+    assert_eq!(
+        gens_at(&a, b.pin(), now).await.1,
+        g2b,
+        "candidate completed"
+    );
+    // B (low): changed case seals with the entry generation and clears the retry timer.
+    let st = a.store().load()?;
+    let c = &st.contacts[&b.pin()];
+    assert_eq!(c.seal, Some(entry_gen), "seal set to the entry generation");
+    assert_eq!(c.update_retry, None, "retry timer cleared");
+    assert!(
+        !a.store().retries(now).await?.is_empty(),
+        "updating continues with the new descriptor"
+    );
+    // Both sides settle: the rotated descriptor reaches B and its echo confirms.
+    let mut settled = false;
+    for round in 0..5 {
+        for w in a.store().retries(now + round).await? {
+            if let Ok(Some(echo)) = b.deliver_at(&w, now + round).await
+                && a.deliver_at(&echo, now + round).await.is_ok()
+            {
+                settled = true;
+            }
+        }
+        if settled {
+            break;
+        }
+        a.store().retry_updates_now(now + round, None).await?;
+    }
+    assert!(
+        settled,
+        "both sides settle after the changed-case completion"
+    );
+    assert!(a.store().retries(now + 10).await?.is_empty());
+    assert!(b.store().retries(now + 10).await?.is_empty());
+    assert_eq!(
+        gens_at(&a, b.pin(), now + 10).await.0,
+        gens_at(&b, a.pin(), now + 10).await.1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn e90r_b_outstanding_retry_during_repair() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair_at(&a, &b, NOW).await?;
+    // B has its own outstanding (unconfirmed) renewal before the second invite.
+    let b_renewal = b.store().renew(a.pin(), relays(), false, NOW).await?;
+    let (_approval, exp) = second_approval(&a, &b, 60, NOW).await?;
+    let now = exp + 10;
+    a.store().retries(now).await?;
+    assert!(a.store().snapshot(now).await?.incomplete.is_empty());
+    // B's outstanding retry reaches A during the repair window.
+    if let Ok(Some(echo)) = b.deliver_late(&b_renewal, NOW, now).await {
+        a.deliver_at(&echo, now).await?;
+    }
+    let mut done = false;
+    for round in 0..4 {
+        for w in a.store().retries(now + round).await? {
+            if let Ok(Some(echo)) = b.deliver_at(&w, now + round).await
+                && a.deliver_at(&echo, now + round).await.is_ok()
+            {
+                done = true;
+            }
+        }
+        if done {
+            break;
+        }
+        a.store().retry_updates_now(now + round, None).await?;
+    }
+    assert!(done);
+    assert_eq!(
+        gens_at(&a, b.pin(), now + 10).await.0,
+        gens_at(&b, a.pin(), now + 10).await.1
+    );
+    assert_eq!(
+        gens_at(&a, b.pin(), now + 10).await.1,
+        gens_at(&b, a.pin(), now + 10).await.0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn e90r_offer_while_candidate_exists() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair_at(&a, &b, NOW).await?;
+    let (approval, exp) = second_approval(&a, &b, 60, NOW).await?;
+    let confirm = b.deliver_at(&approval, NOW).await?.unwrap();
+    let g2b = gens_at(&b, a.pin(), NOW).await.0;
+    let now = exp + 10;
+    a.store().retries(now).await?;
+    let before = a.store().snapshot(now).await?.bindings[0].remote.generation;
+    assert_ne!(before, g2b, "restored peer while candidate exists");
+    // B's current descriptor arrives as an automatic offer: live contact, not newer.
+    let offer = b.store().descriptor_export(a.pin(), relays(), NOW).await?;
+    let decision = a.store().offer_receive(b.pin(), offer, false, now).await?;
+    // The offered descriptor is newer than the restored peer, but internet
+    // chat is off here: it is held as a pending offer, never imported over
+    // the candidate.
+    assert_eq!(decision, crate::internet::offers::OfferDecision::Pending);
+    assert_eq!(a.store().snapshot(now).await?.pending_offers, vec![b.pin()]);
+    // Candidate intact: the late confirmation still completes it.
+    a.deliver_late(&confirm, NOW, now).await?;
+    assert_eq!(gens_at(&a, b.pin(), now).await.1, g2b);
+    Ok(())
+}
+
+#[tokio::test]
+async fn e90r3_stop_and_block_during_pending_reply() -> Result<()> {
+    for block in [false, true] {
+        let a = Node::new().await;
+        let b = Node::new().await;
+        pair_at(&a, &b, NOW).await?;
+        let (approval, exp) = second_approval(&a, &b, 60, NOW).await?;
+        let confirm = b.deliver_at(&approval, NOW).await?.unwrap();
+        a.store().revoke_contact(b.pin(), block).await?; // during the Reply, before expiry
+        let now = exp + 10;
+        let snap = a.store().snapshot(now).await?;
+        assert!(snap.bindings.is_empty() && snap.incomplete.is_empty());
+        assert!(
+            a.store().load()?.contacts[&b.pin()]
+                .repair_candidates
+                .is_empty()
+        );
+        assert!(
+            a.store().retries(now).await?.is_empty(),
+            "nothing restored or retried"
+        );
+        let _ = a.deliver_late(&confirm, NOW, now).await;
+        assert!(a.store().snapshot(now).await?.bindings.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn e90r3_accepted_offer_drops_candidate() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair_at(&a, &b, NOW).await?;
+    let (approval, exp) = second_approval(&a, &b, 60, NOW).await?;
+    let confirm = b.deliver_at(&approval, NOW).await?.unwrap();
+    let now = exp + 10;
+    a.store().retries(now).await?; // candidate exists on A
+    // B sets up again with fresh keys and offers; internet chat is ready here.
+    b.store().revoke_contact(a.pin(), false).await?;
+    let offer = b.store().descriptor_export(a.pin(), relays(), NOW).await?;
+    let new_b_gen = Descriptor::import(&offer, NOW)?.generation;
+    let sa = a.store();
+    sa.set_offer_policy(crate::internet::offers::OfferPolicy {
+        ready: true,
+        advertised: relays(),
+        default_allowed: relays(),
+        stopped: vec![],
+    });
+    let decision = sa.offer_receive(b.pin(), offer, false, now).await?;
+    assert!(matches!(
+        decision,
+        crate::internet::offers::OfferDecision::Imported { .. }
+    ));
+    assert_eq!(
+        gens_at(&a, b.pin(), now).await.1,
+        new_b_gen,
+        "offer accepted"
+    );
+    // Candidate dropped: B's candidate-era confirmation changes nothing.
+    let before = gens_at(&a, b.pin(), now).await;
+    let _ = a.deliver_late(&confirm, NOW, now).await;
+    assert_eq!(gens_at(&a, b.pin(), now).await, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn e90r3_refusal_before_promotion() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair_at(&a, &b, NOW).await?;
+    let (approval, exp) = second_approval(&a, &b, 60, NOW).await?;
+    let _confirm = b.deliver_at(&approval, NOW).await?.unwrap();
+    // While the Reply is pending, B advances the candidate with other relays;
+    // A holds it for consent and the owner refuses it.
+    let other = vec!["wss://b.org/".to_string()];
+    let upd = b
+        .store()
+        .renew(a.pin(), other.clone(), false, NOW + 1)
+        .await?;
+    a.deliver_at(&upd, NOW + 1).await?;
+    assert_eq!(a.store().relay_updates(NOW + 1).await?.len(), 1);
+    a.store()
+        .relay_update_decide(b.pin(), false, NOW + 1)
+        .await?;
+    // The Reply expires (restore), then B re-sends the refused update: the
+    // stored candidate is promoted exactly, and the refused pair is not re-asked.
+    let now = exp + 10;
+    a.store().retries(now).await?;
+    a.deliver_late(&upd, NOW + 1, now).await?;
+    let snap = a.store().snapshot(now).await?;
+    assert_eq!(
+        snap.bindings[0].remote.relays,
+        relays(),
+        "promoted candidate relays"
+    );
+    assert_eq!(
+        snap.bindings[0].remote.sequence, 1,
+        "exactly the stored candidate"
+    );
+    assert!(
+        a.store().relay_updates(now).await?.is_empty(),
+        "refusal before promotion still binds"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn e90r3_candidate_expiry_bounds_valid_until() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair_at(&a, &b, NOW).await?;
+    let g1 = {
+        let r = &a.store().snapshot(NOW).await?.bindings[0].remote;
+        (r.generation, r.sequence, r.receiving_key, r.capabilities)
+    };
+    let (approval, exp) = second_approval(&a, &b, 60, NOW).await?;
+    let _confirm = b.deliver_at(&approval, NOW).await?.unwrap();
+    let cand_expires = b.store().snapshot(NOW).await?.bindings[0].local.expires;
+    let now = exp + 10;
+    a.store().retries(now).await?; // saved restore: peer is g1 again, candidate pending
+    // Renew the restored peer (g1, sequence 2, signed by B) 20 days later, so
+    // its expiry (and our renewed descriptor's) falls AFTER the candidate's.
+    let t20 = NOW + 20 * 86400;
+    let renewed_peer = Descriptor {
+        identity: b.pin(),
+        target: a.id.id(),
+        mode: 1,
+        generation: g1.0,
+        sequence: g1.1 + 1,
+        receiving_key: g1.2,
+        relays: relays(),
+        capabilities: g1.3,
+        created: t20,
+        expires: t20 + 30 * 86400,
+    };
+    let a_recv = a.store().snapshot(now).await?.bindings[0]
+        .local
+        .receiving_key;
+    let upd = VerifiedControl {
+        author: g1.2,
+        recipient: a_recv,
+        body: Body::Update(renewed_peer.sign(&b.id, t20)?),
+        created_at: t20,
+    };
+    a.store().receive(upd, false, t20).await?;
+    // Renew our own descriptor at the same later time.
+    a.store().renew(b.pin(), relays(), false, t20).await?;
+    let snap = a.store().snapshot(t20 + 86400).await?;
+    assert_eq!(
+        snap.valid_until, cand_expires,
+        "candidate expiry is the binding constraint"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn e90r3_ordinary_renewal_unchanged_by_overlap_extras() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair_at(&a, &b, NOW).await?;
+    // Two confirmed rotations: overlap accumulates the older generations.
+    for t in [NOW + 1, NOW + 2] {
+        let upd = a.store().renew(b.pin(), relays(), true, t).await?;
+        let ack = b.deliver_at(&upd, t).await?.unwrap();
+        a.deliver_at(&ack, t).await?;
+    }
+    let seal_recv = a.store().snapshot(NOW + 3).await?.bindings[0]
+        .local
+        .receiving_key;
+    let _upd = a.store().renew(b.pin(), relays(), true, NOW + 3).await?;
+    let cur_recv = a.store().snapshot(NOW + 3).await?.bindings[0]
+        .local
+        .receiving_key;
+    assert_ne!(seal_recv, cur_recv);
+    let retries = a.store().retries(NOW + 3).await?;
+    let mut signers: Vec<[u8; 32]> = retries
+        .iter()
+        .map(|w| keys::public_key(&w.signer).unwrap())
+        .collect();
+    signers.sort();
+    let mut expect = vec![seal_recv, cur_recv];
+    expect.sort();
+    assert_eq!(
+        retries.len(),
+        2,
+        "ordinary renewal: exactly seal + current copies"
+    );
+    assert_eq!(
+        signers, expect,
+        "no extra overlap signing keys on an ordinary renewal"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn e90r3_snapshot_exposes_candidate_relays() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair_at(&a, &b, NOW).await?;
+    // Second invite where B advertises a candidate-only relay.
+    let cand_relays = vec!["wss://cand.example.org/".to_string()];
+    let i = a.store().invite_create(relays(), 60, NOW).await?;
+    let intro = b
+        .store()
+        .invite_accept(&i.text, a.pin(), cand_relays.clone(), NOW)
+        .await?;
+    a.deliver_at(&intro, NOW).await?;
+    let id = a.store().requests(NOW).await?[0].id;
+    let _approval = a
+        .store()
+        .request_decide(id, Some(relays()), NOW)
+        .await?
+        .unwrap();
+    let now = i.expires + 10;
+    a.store().retries(now).await?; // saved restore; candidate exists
+    let snap = a.store().snapshot(now).await?;
+    assert_eq!(
+        snap.candidate_relays, cand_relays,
+        "candidate relays exposed"
+    );
+    assert_ne!(
+        snap.bindings[0].remote.relays, cand_relays,
+        "restored peer has the old relays"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn e90r4_second_late_approval_after_entry_gen_left_overlap() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair_at(&a, &b, NOW).await?;
+    let (ap1, exp1) = second_approval(&a, &b, 86400, NOW).await?;
+    let _c1 = b.deliver_at(&ap1, NOW).await?.unwrap(); // B on gB2, knows gA2
+    let g2b = gens_at(&b, a.pin(), NOW).await.0;
+    let g2b_recv = b.store().snapshot(NOW).await?.bindings[0]
+        .local
+        .receiving_key;
+    let ga2_recv = a.store().snapshot(NOW).await?.bindings[0]
+        .local
+        .receiving_key;
+    let t2 = exp1 + 5;
+    a.store().retries(t2).await?;
+    let (_ap2, exp2) = second_approval(&a, &b, 86400, t2).await?;
+    a.store().retries(exp2 + 5).await?; // second restore saved
+    // B returns more than 9 days after the second approval: gA2 has left
+    // overlap on A, but the gB2 candidate is still live (30-day life).
+    let now = t2 + 9 * 86400 + 7200;
+    let retries = a.store().retries(now).await?;
+    assert!(
+        retries
+            .iter()
+            .any(|w| w.recipient == g2b_recv
+                && keys::public_key(&w.signer).is_ok_and(|k| k == ga2_recv)),
+        "candidate copy signed with the entry generation even out of overlap"
+    );
+    let mut done = false;
+    for round in 0..6 {
+        for w in a.store().retries(now + round).await? {
+            if let Ok(Some(echo)) = b.deliver_at(&w, now + round).await
+                && a.deliver_at(&echo, now + round).await.is_ok()
+            {
+                done = true;
+            }
+        }
+        if done {
+            break;
+        }
+        a.store().retry_updates_now(now + round, None).await?;
+    }
+    assert!(done, "link heals after the entry generation left overlap");
+    assert_eq!(gens_at(&a, b.pin(), now + 10).await.1, g2b);
+    assert!(
+        verify_data(&a, data_at(&b, &a, now + 10).await, now + 10).await,
+        "B->A data"
+    );
+    assert!(
+        verify_data(&b, data_at(&a, &b, now + 10).await, now + 10).await,
+        "A->B data"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn e90r4_data_to_entry_key_promotes_before_any_repair_update() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair_at(&a, &b, NOW).await?;
+    let (ap1, exp1) = second_approval(&a, &b, 60, NOW).await?;
+    let _c1 = b.deliver_at(&ap1, NOW).await?.unwrap(); // B on gB2, peer = gA2
+    let g2b = gens_at(&b, a.pin(), NOW).await.0;
+    let t2 = exp1 + 5;
+    a.store().retries(t2).await?;
+    let (_ap2, exp2) = second_approval(&a, &b, 60, t2).await?;
+    let now = exp2 + 5;
+    a.store().retries(now).await?; // second restore saved; NO repair update delivered to B
+    // B sends data to A's gA2 key (its stored peer descriptor). The route on
+    // that entry-generation key promotes gB2 with no Update exchanged.
+    assert!(
+        verify_data(&a, data_at(&b, &a, now).await, now).await,
+        "data to gA2 arrives"
+    );
+    assert_eq!(
+        gens_at(&a, b.pin(), now).await.1,
+        g2b,
+        "promoted by data alone"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn e90r4_candidate_completion_relay_change_same_key() -> Result<()> {
+    let a = Node::new().await;
+    let b = Node::new().await;
+    pair_at(&a, &b, NOW).await?;
+    let (approval, exp) = second_approval(&a, &b, 60, NOW).await?;
+    let confirm = b.deliver_at(&approval, NOW).await?.unwrap();
+    let g2b = gens_at(&b, a.pin(), NOW).await.0;
+    let now = exp + 10;
+    a.store().retries(now).await?;
+    // Relay change with the SAME key (sequence bump) while the candidate exists.
+    let new_relays = vec!["wss://a2.org/".to_string()];
+    a.store()
+        .renew(b.pin(), new_relays.clone(), false, now)
+        .await?;
+    a.deliver_late(&confirm, NOW, now).await?;
+    assert_eq!(
+        gens_at(&a, b.pin(), now).await.1,
+        g2b,
+        "candidate completed"
+    );
+    let st = a.store().load()?;
+    let c = &st.contacts[&b.pin()];
+    assert_eq!(
+        c.seal, None,
+        "same generation: no seal after changed-case completion"
+    );
+    assert_eq!(c.update_retry, None, "retry timer cleared");
+    assert!(
+        !a.store().retries(now).await?.is_empty(),
+        "updating continues (ours changed)"
+    );
+    // Settle: B holds the relay change for consent, approves, its ack confirms.
+    let mut settled = false;
+    for round in 0..6 {
+        a.store().retry_updates_now(now + round, None).await?;
+        for w in a.store().retries(now + round).await? {
+            let _ = b.deliver_at(&w, now + round).await;
+        }
+        if !b.store().relay_updates(now + round).await?.is_empty() {
+            let ack = b
+                .store()
+                .relay_update_decide(a.pin(), true, now + round)
+                .await?
+                .unwrap();
+            a.deliver_at(&ack, now + round).await?;
+            settled = true;
+            break;
+        }
+    }
+    assert!(
+        settled,
+        "both sides settle after the relay-change completion"
+    );
+    assert!(a.store().retries(now + 10).await?.is_empty());
+    assert_eq!(
+        b.store().snapshot(now + 10).await?.bindings[0]
+            .remote
+            .relays,
+        new_relays
+    );
+    Ok(())
+}

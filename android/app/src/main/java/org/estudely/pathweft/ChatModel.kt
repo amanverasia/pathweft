@@ -135,8 +135,8 @@ internal data class ChatStep(
     val joinAbove: Boolean = false, val joinBelow: Boolean = false,
 )
 
-/** What the menu of a held message offers (E-75). */
-internal enum class ChatOption { COPY, REPORT }
+/** What the menu of a held message offers (E-75); OPEN_LINK stands between Copy and Report (design B). */
+internal enum class ChatOption { COPY, OPEN_LINK, REPORT }
 
 internal sealed interface ChatItem {
     val key: String
@@ -172,10 +172,16 @@ internal sealed interface ChatItem {
         val tapName: String?,
         /** Copy in the long-press menu (E-75): the text of the message alone, without name, time or warnings. */
         val copyText: String? = null,
+        /** The whole addresses in the text (design B): empty for a retracted message. */
+        val links: List<LinkText.Link> = emptyList(),
     ) : ChatItem {
         /** What holding the message offers, in the order of its menu; nothing to hold when it is empty. */
         val options: List<ChatOption>
-            get() = listOfNotNull(ChatOption.COPY.takeIf { copyText != null }, ChatOption.REPORT.takeIf { report != null })
+            get() = listOfNotNull(
+                ChatOption.COPY.takeIf { copyText != null },
+                ChatOption.OPEN_LINK.takeIf { links.isNotEmpty() },
+                ChatOption.REPORT.takeIf { report != null },
+            )
     }
     /** What happened to a message: below it, when it is open. */
     data class Trace(
@@ -212,7 +218,7 @@ internal enum class ChatMsg {
     OVER_BLUETOOTH, OVER_WIFI, OVER_OTHER, OVER_FIXED,
     SEALED, SEALED_UNKNOWN, CONFIRMED_AFTER, GOES_OUT_BY_ITSELF, RECEIVED, HISTORY_UNAVAILABLE, SAVED_HERE_ONLY,
     RECEIPTS, RETRACTED, YOU, EMPTY, NO_PEERS, RETURN_GAP, OLDER, NEWER, HINT, HOLD_HINT,
-    DESC_SAY, TAP_OPEN, TAP_CLOSE, TAP_OPEN_RECEIVED, TAP_CLOSE_RECEIVED,
+    DESC_SAY, TAP_OPEN, TAP_CLOSE, TAP_OPEN_RECEIVED, TAP_CLOSE_RECEIVED, TAP_OPEN_LINK,
 }
 
 /** Texts the chat shares with other screens keep the names they had; every other one is "chat_screen_" + its name. */
@@ -225,6 +231,7 @@ internal val CHAT_SHARED_TEXTS: Map<ChatMsg, String> = mapOf(
     ChatMsg.RETURN_GAP to "group_chat_return_gap",
     ChatMsg.OLDER to "group_chat_older",
     ChatMsg.NEWER to "group_chat_newer",
+    ChatMsg.TAP_OPEN_LINK to "link_menu",
 )
 
 internal fun chatTextName(id: ChatMsg): String = CHAT_SHARED_TEXTS[id] ?: ("chat_screen_" + id.name.lowercase())
@@ -416,6 +423,7 @@ internal object ChatModel {
         val opens = opens(input, message)
         val open = opens && message.id in input.opened
         val spoken = listOf(texts.text(ChatMsg.DESC_SAY, name, text), small).filter { it.isNotEmpty() } + message.warnings
+        val foundLinks = if (retracted) emptyList() else LinkText.find(message.text.orEmpty())
         return ChatItem.Say(
             key = key, id = message.id, mine = mine,
             author = if (input.group && !mine && before != message.author) member(message.author, input) else null,
@@ -425,8 +433,11 @@ internal object ChatModel {
             unread = !mine && !retracted,
             report = if (mine || retracted) null else "person ${message.author}" + if (input.group) " in group ${input.id}" else "",
             copyText = message.text?.takeIf { it.isNotBlank() },
+            links = foundLinks,
             description = sentences(spoken),
             tapName = when {
+                // A bubble that opens nothing else: its double tap is named Open link (design B).
+                !opens && foundLinks.isNotEmpty() -> texts.text(ChatMsg.TAP_OPEN_LINK)
                 !opens -> null
                 mine -> texts.text(if (open) ChatMsg.TAP_CLOSE else ChatMsg.TAP_OPEN)
                 else -> texts.text(if (open) ChatMsg.TAP_CLOSE_RECEIVED else ChatMsg.TAP_OPEN_RECEIVED)

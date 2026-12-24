@@ -7,7 +7,7 @@ use super::{
 use anyhow::{Result, anyhow, ensure};
 use pathweft_core::{
     PublicKey,
-    internet::keys::{Purpose, Secret},
+    internet::keys::{self, Purpose, Secret},
 };
 
 pub struct Inbox {
@@ -22,7 +22,9 @@ pub struct Binding {
 }
 pub struct Snapshot {
     pub bindings: Vec<Binding>,
-    pub(super) index: std::collections::BTreeMap<Key, usize>,
+    /// Receiving key to the peer routes listening on it. Usually one; two
+    /// after an E-90 restore (the restored peer and the repair candidate).
+    pub(super) index: std::collections::BTreeMap<Key, Vec<usize>>,
     pub revision: u64,
     pub valid_until: u64,
     pub peers: Vec<PeerRoute>,
@@ -37,6 +39,9 @@ pub struct Snapshot {
     /// awaiting the owner's consent, a user-stopped contact, a contact we
     /// have sent an offer to, and a contact whose offer waits here.
     pub proposed: Vec<PublicKey>,
+    /// Relays named by live E-90 repair candidates (approved with their
+    /// invite), so hosts connect them even beyond the first five eligible.
+    pub candidate_relays: Vec<String>,
     pub stopped: Vec<PublicKey>,
     pub offered: Vec<PublicKey>,
     pub pending_offers: Vec<PublicKey>,
@@ -118,6 +123,7 @@ impl TransportStore {
             confirming: vec![],
             incomplete: vec![],
             proposed: vec![],
+            candidate_relays: vec![],
             stopped: vec![],
             offered: vec![],
             pending_offers: vec![],
@@ -224,7 +230,7 @@ impl TransportStore {
                     out.valid_until = out.valid_until.min(end);
                     let (receiving_secret, key) =
                         st.derive(Purpose::Pairwise(pin.node_id()), generation)?;
-                    out.index.insert(key, out.peers.len());
+                    out.index.entry(key).or_default().push(out.peers.len());
                     out.subscriptions.push(Inbox {
                         key,
                         secret: receiving_secret.clone(),
@@ -236,6 +242,55 @@ impl TransportStore {
                         sender_transport_key: peer.receiving_key,
                         sender_public_key: pin,
                     });
+                }
+                // E-90: while a repair candidate is pending, the peer may
+                // still send under its approved new key (a late confirmation
+                // or data sent before our restore). Listen for that sender
+                // on our current receiving key as well; the candidate is
+                // dropped at its expiry, on revoke, or when superseded.
+                for cand in &c.repair_candidates {
+                    if let Ok(cd) = cand.peer.live(now)
+                        && cd.identity == pin
+                        && cd.receiving_key != peer.receiving_key
+                    {
+                        for r in &cd.relays {
+                            if !out.candidate_relays.contains(r) {
+                                out.candidate_relays.push(r.clone());
+                            }
+                        }
+                        out.valid_until = out.valid_until.min(cd.expires);
+                        // Round 3 A: listen for this candidate on our current
+                        // key and on the entry's own generation key (when
+                        // still live or in overlap) -- the peer may address
+                        // the descriptor that approval sent it (gA2 while we
+                        // are on gA3). Dedup per (receiving key, sender key).
+                        let mut gens = vec![ours.generation];
+                        if let Ok(ed) = cand.ours.historical()
+                            && ed.generation != ours.generation
+                            && c.overlap
+                                .iter()
+                                .any(|(g, end, _)| *g == ed.generation && *end > now)
+                        {
+                            gens.push(ed.generation);
+                        }
+                        for generation in gens {
+                            let (receiving_secret, key) =
+                                st.derive(Purpose::Pairwise(pin.node_id()), generation)?;
+                            let already = out.peers.iter().any(|r| {
+                                r.sender_public_key == pin
+                                    && r.sender_transport_key == cd.receiving_key
+                                    && keys::public_key(&r.receiving_secret).is_ok_and(|k| k == key)
+                            });
+                            if !already {
+                                out.index.entry(key).or_default().push(out.peers.len());
+                                out.peers.push(PeerRoute {
+                                    receiving_secret,
+                                    sender_transport_key: cd.receiving_key,
+                                    sender_public_key: pin,
+                                });
+                            }
+                        }
+                    }
                 }
                 out.bindings.push(Binding {
                     local: ours,
@@ -270,8 +325,48 @@ impl TransportStore {
                     && st.contacts[&pin].current(now)?.1.receiving_key == author,
                 "stale route"
             );
+            st.contacts.get_mut(&pin).unwrap().repair_candidates.clear();
             st.exchanges
                 .retain(|e| e.pin != pin || !matches!(e.phase, Phase::Reply { .. }));
+            Ok(())
+        })
+        .await
+    }
+    /// HIGH3a: authenticated data arrived on a repair-candidate route (the
+    /// caller has verified the envelope against the pin and rechecked the
+    /// route is still current). Promote exactly the stored candidate bytes
+    /// for that sender key and complete the pairing, whether or not a Reply
+    /// exchange is still confirming.
+    pub(super) async fn promote_repair_candidate(
+        &self,
+        pin: PublicKey,
+        author: Key,
+        now: u64,
+    ) -> Result<()> {
+        self.transaction(now, true, move |_, st| {
+            let c = st
+                .contacts
+                .get_mut(&pin)
+                .ok_or_else(|| anyhow!("unknown pin"))?;
+            ensure!(
+                !c.blocked && c.authorized && c.setup_stop != Some(true),
+                "candidate inactive"
+            );
+            let entry = c
+                .repair_candidates
+                .iter()
+                .find(|e| e.peer.live(now).is_ok_and(|cd| cd.receiving_key == author))
+                .cloned()
+                .ok_or_else(|| anyhow!("no repair candidate"))?;
+            let cd = entry.peer.live(now)?;
+            // Already the current peer: nothing to promote.
+            if c.peer.as_ref().is_some_and(|p| p.bytes == entry.peer.bytes) {
+                return Ok(());
+            }
+            c.accept(&cd, entry.peer.bytes.clone())?;
+            c.drop_repair_through(&cd);
+            c.drop_proposed_through(&cd);
+            c.confirm_if_ours_unchanged(&entry);
             Ok(())
         })
         .await

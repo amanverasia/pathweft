@@ -10,9 +10,15 @@ import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
+import android.os.SystemClock
 import android.text.InputType
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.text.style.UnderlineSpan
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
@@ -38,12 +44,37 @@ internal interface ChatActions {
     fun report(about: String, id: String)
     /** Puts the text of a message on the clipboard (E-75). */
     fun copy(text: String)
+    /** Open one of the message's links (a tap on it, or Open link in its menu), design B. */
+    fun openLinks(id: String, links: List<LinkText.Link>)
     fun retract(id: String)
     fun page(older: Boolean)
     /** Go to the first of the earlier messages that arrived above (E-72). */
     fun earlier()
     /** The owner opened and closed the menu of a message: the hint about holding has done its work (E-63). */
     fun held()
+}
+
+/** What a click on a message bubble does (design B); pure, so the JVM tests cover every case. */
+internal sealed interface ChatTap {
+    /** Open the details: the tap a bubble that opens something else has today. */
+    object Toggle : ChatTap
+    /** Nothing, as the tap did before links. */
+    object Nothing : ChatTap
+    /** Open these links (one tapped link, or all of the message's for a click without touch). */
+    data class Links(val links: List<LinkText.Link>) : ChatTap
+}
+
+/**
+ * A click with a recent finger lift ([recent]) on a link ([onLink]) opens that link; any other
+ * recent tap does what it did today. A click without touch (TalkBack, a keyboard, a switch)
+ * toggles a bubble that opens details, and opens the links of one that opens nothing else.
+ */
+internal fun chatTap(opens: Boolean, links: List<LinkText.Link>, recent: Boolean, onLink: LinkText.Link?): ChatTap = when {
+    onLink != null -> ChatTap.Links(listOf(onLink))
+    recent -> if (opens) ChatTap.Toggle else ChatTap.Nothing
+    opens -> ChatTap.Toggle
+    links.isNotEmpty() -> ChatTap.Links(links)
+    else -> ChatTap.Nothing
 }
 
 private fun Look.rounded(color: Int, radius: Float) = GradientDrawable().apply { cornerRadius = dp(radius); setColor(color) }
@@ -226,6 +257,11 @@ internal class ChatSayRow(
         private set
     /** The menu of the held message, once it was held. */
     private var menu: PopupWindow? = null
+    /** Where the finger was lifted last, in body coordinates, and when (design B). */
+    private var liftX = 0f
+    private var liftY = 0f
+    private var liftAt = 0L
+    private var hasLift = false
 
     init {
         bubble.orientation = LinearLayout.VERTICAL
@@ -242,7 +278,33 @@ internal class ChatSayRow(
         bubble.addView(small, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = look.px(1f) })
         addView(bubble)
         bubble.isFocusable = true
-        bubble.setOnClickListener { item?.takeIf { it.opens }?.let { actions.toggle(it.id) } }
+        // The text view stays passive (no LinkMovementMethod): the bubble remembers where the
+        // finger was lifted, and a click within 500 ms on a link opens that link instead of what
+        // the tap does today. Holding is untouched, also on a link. A click with no recent lift
+        // (TalkBack, a keyboard, a switch) on a bubble that opens nothing else opens its links.
+        bubble.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_UP -> {
+                    liftX = event.x - body.left
+                    liftY = event.y - body.top
+                    liftAt = SystemClock.uptimeMillis()
+                    hasLift = true
+                }
+                MotionEvent.ACTION_CANCEL -> hasLift = false
+            }
+            false
+        }
+        bubble.setOnClickListener {
+            val shown = item ?: return@setOnClickListener
+            val recent = hasLift && SystemClock.uptimeMillis() - liftAt <= 500
+            val link = if (recent) linkAt(liftX, liftY, shown) else null
+            hasLift = false
+            when (val tap = chatTap(shown.opens, shown.links, recent, link)) {
+                is ChatTap.Links -> actions.openLinks(shown.id, tap.links)
+                ChatTap.Toggle -> actions.toggle(shown.id)
+                ChatTap.Nothing -> Unit
+            }
+        }
         bubble.setOnLongClickListener { options() }
         bubble.accessibilityDelegate = object : View.AccessibilityDelegate() {
             override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
@@ -266,13 +328,31 @@ internal class ChatSayRow(
     override fun onDetachedFromWindow() {
         menu?.dismiss()
         menu = null
+        hasLift = false
         super.onDetachedFromWindow()
+    }
+
+    /** The link at a lifted finger, in body coordinates; null beside (or beyond) every link. */
+    private fun linkAt(x: Float, y: Float, shown: ChatItem.Say): LinkText.Link? {
+        val layout = body.layout ?: return null
+        if (x < 0f || y < 0f || x > body.width || y > body.height) return null
+        val line = layout.getLineForVertical(y.toInt().coerceIn(0, layout.height - 1))
+        // Blank space at a line's end (right-to-left lines, or the end of a wrapped link) is beside the link.
+        if (x < layout.getLineLeft(line) || x > layout.getLineRight(line)) return null
+        val offset = layout.getOffsetForHorizontal(line, x)
+        return shown.links.firstOrNull { link ->
+            offset in link.start until link.end ||
+                offset == link.end && offset > link.start && run {
+                    val edge = layout.getPrimaryHorizontal(offset)
+                    if (layout.isRtlCharAt(offset - 1)) x > edge else x < edge
+                }
+        }
     }
 
     /** Holding a message opens its menu (E-75): Copy for a message with text, Report for someone else's message. */
     private fun options(): Boolean {
         val shown = item?.takeIf { it.options.isNotEmpty() } ?: return false
-        menu = showChatMenu(bubble, look, chatSayMenu(shown.options, actions::copy, actions::report) { item },
+        menu = showChatMenu(bubble, look, chatSayMenu(shown.options, actions::copy, actions::openLinks, actions::report) { item },
             if (shown.mine) Gravity.END else Gravity.START)
         // The hint goes once the menu closes, so the held message does not move under it (E-63).
         menu?.setOnDismissListener { actions.held() }
@@ -283,16 +363,27 @@ internal class ChatSayRow(
         item as ChatItem.Say
         val before = this.item
         this.item = item
+        // A reused row starts clean: no remembered finger position from the last message.
+        hasLift = false
         // A message retracted while its menu is open has nothing left to copy or report: the menu goes.
         if (before != null && before.options != item.options) menu?.dismiss()
-        if (before == null || before.mine != item.mine || before.opens != item.opens) {
+        if (before == null || before.mine != item.mine || before.opens != item.opens ||
+            before.links.isEmpty() != item.links.isEmpty()) {
             val fill = look.rounded(if (item.mine) colors.mine else colors.theirs, 14f)
-            bubble.background = if (item.opens) look.press(fill) else fill
+            bubble.background = if (item.opens || item.links.isNotEmpty()) look.press(fill) else fill
             small.id = if (item.mine) R.id.chat_delivery else NO_ID
         }
         author.show(item.author)
         warnings.show(item.warnings.joinToString("\n"))
-        body.show(item.text)
+        // Links underlined in the path colour (plain spans; colour is not the only sign). The text
+        // is set afresh on every bind, so a reused row never keeps the last message's spans.
+        body.text = if (item.links.isEmpty()) item.text else SpannableString(item.text).apply {
+            for (link in item.links) {
+                setSpan(ForegroundColorSpan(look.live), link.start, link.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                setSpan(UnderlineSpan(), link.start, link.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+        }
+        body.visibility = if (item.text.isEmpty()) View.GONE else View.VISIBLE
         body.setTextColor(if (item.retracted) look.soft else look.ink)
         small.show(item.small)
         small.setTextColor(when {
@@ -302,7 +393,7 @@ internal class ChatSayRow(
             else -> colors.mineSoft
         })
         small.typeface = if (item.mine && item.tone != ChatTone.SOFT) look.semibold else look.text
-        bubble.isClickable = item.opens
+        bubble.isClickable = item.opens || item.links.isNotEmpty()
         bubble.isLongClickable = item.options.isNotEmpty()
         bubble.contentDescription = item.description
         if (before?.mine != item.mine) requestLayout()
@@ -701,11 +792,16 @@ internal class ChatWriteBar(context: Context, private val look: Look) : LinearLa
  * reported.
  */
 internal fun chatSayMenu(
-    options: List<ChatOption>, copy: (text: String) -> Unit, report: (about: String, id: String) -> Unit, now: () -> ChatItem.Say?,
+    options: List<ChatOption>, copy: (text: String) -> Unit,
+    openLinks: (id: String, links: List<LinkText.Link>) -> Unit,
+    report: (about: String, id: String) -> Unit, now: () -> ChatItem.Say?,
 ): List<Triple<Int, Int, () -> Unit>> =
     options.map { option ->
         when (option) {
             ChatOption.COPY -> Triple(R.id.chat_copy, R.string.chat_screen_copy) { now()?.copyText?.let(copy); Unit }
+            ChatOption.OPEN_LINK -> Triple(R.id.chat_open_link, R.string.link_menu) {
+                now()?.takeIf { it.links.isNotEmpty() }?.let { openLinks(it.id, it.links) }; Unit
+            }
             ChatOption.REPORT -> Triple(R.id.chat_report, R.string.chat_screen_report) {
                 now()?.let { say -> say.report?.let { report(it, say.id) } }; Unit
             }

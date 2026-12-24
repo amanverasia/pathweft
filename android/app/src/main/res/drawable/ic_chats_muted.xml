@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A crossed-out bell (D-99): the mute sign after a muted chat's name. Black here: the row tints it pw_soft. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="16dp" android:height="16dp" android:viewportWidth="24" android:viewportHeight="24">
+    <path android:strokeColor="#FF000000" android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:fillColor="@android:color/transparent"
+        android:pathData="M6 16v-5a6 6 0 1 1 12 0v5l1.5 3h-15L6 16Zm4.2 5a2 2 0 0 0 3.6 0M4 4l16 16" />
+</vector>

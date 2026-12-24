@@ -750,7 +750,7 @@ fn relay_change_confirmation(restart: bool) {
         "internet_relay_change_decide",
         json!({"public_key":a.own["public_key"],"approve":true}),
     );
-    if let Some((refusing, accepting)) = isolated {
+    if let Some((_refusing, accepting)) = isolated {
         let proposer = serde_json::from_value(a.own["public_key"].clone()).unwrap();
         let receipt = |phone: &Phone| {
             phone
@@ -763,7 +763,56 @@ fn relay_change_confirmation(restart: bool) {
                 .unwrap()
                 .pending_receipt(proposer)
         };
-        wait(|| refusing.attempts() > 0 && receipt(&b).is_some());
+        // `refusing.attempts() > 0` alone proves only that some item reached
+        // the refusing relays: another pending control aimed at the
+        // proposer's old relay pair can be served first, and this
+        // confirmation may not have been attempted yet. A replica that was
+        // never attempted has no stored deadline (`next` is 0), so the next
+        // worker rightly writes it at once; only a stored refusal creates
+        // the deadline the restart must honour. Wait for exactly that: the
+        // confirmation's own schedule (its only replica is relay-1) shows a
+        // counted failure with the retry time still ahead, and no other
+        // replica is due within the hand-off window checked below, so the
+        // zero-attempt assertion there cannot trip on another item's write.
+        let book = |phone: &Phone| {
+            let host = phone.b.host.as_ref().unwrap();
+            let journal = host.internet.as_ref().unwrap().journal();
+            host.runtime
+                .block_on(pathweft_node::internet::publisher::book_report(
+                    &journal,
+                    now(),
+                    &BTreeMap::new(),
+                ))
+                .unwrap()
+        };
+        let confirmation = |phone: &Phone, f: &dyn Fn(&Value) -> bool| {
+            book(phone)["schedules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|s| s["kind"] == "control")
+                .filter_map(|s| s["detail"]["replicas"].as_array())
+                .any(|r| r.len() == 1 && r[0]["host"] == "relay-1.example.org" && f(&r[0]))
+        };
+        wait(|| {
+            confirmation(&b, &|r| {
+                r["failures"].as_u64().is_some_and(|f| f >= 1)
+                    && r["until_next"].as_u64().is_some_and(|n| n > 0)
+                    && !r["outstanding"].as_bool().unwrap_or(false)
+                    && !r["accepted"].as_bool().unwrap_or(false)
+            }) && receipt(&b).is_some()
+                && book(&b)["schedules"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .flat_map(|s| s["detail"]["replicas"].as_array().unwrap().iter())
+                    .all(|r| {
+                        r["accepted"].as_bool().unwrap_or(false)
+                            || r["blocked"].as_bool().unwrap_or(false)
+                            || r["outstanding"].as_bool().unwrap_or(false)
+                            || r["until_next"].as_u64().is_some_and(|n| n >= 16)
+                    })
+        });
         let old = receipt(&b).unwrap();
         assert!(!*old.borrow());
         switch_lab(&mut b, &accepting, "5");
@@ -778,15 +827,16 @@ fn relay_change_confirmation(restart: bool) {
             receipt(&b).is_some_and(|new| !new.same_channel(&old))
         });
         assert!(old.has_changed().is_err() && !*old.borrow());
-        // If shutdown preceded the refusal commit, the persisted outstanding
-        // write times out first (15s), then backs off (up to 36s). Allow
-        // the worker polling intervals as well. No proposer can re-echo here.
+        // The deadline above was stored before the switch, so the retry is
+        // due 30s after the refusal, plus or minus 20% jitter. Judge the
+        // confirmation's own acceptance, not any relay traffic: another
+        // item's replica may legitimately become due on its own earlier
+        // deadline, and its write presses no relay that refused it.
         loop {
-            if accepting
-                .relays
-                .iter()
-                .any(|r| !r.events.lock().unwrap().is_empty())
-            {
+            if confirmation(&b, &|r| {
+                r["accepted"].as_bool().unwrap_or(false)
+                    && r["failures"].as_u64().is_some_and(|f| f >= 1)
+            }) {
                 // 30s minus 20% jitter and one second for clock rounding.
                 assert!(
                     start.elapsed() >= Duration::from_secs(23),
@@ -800,6 +850,13 @@ fn relay_change_confirmation(restart: bool) {
             );
             std::thread::sleep(Duration::from_millis(100));
         }
+        assert!(
+            accepting
+                .relays
+                .iter()
+                .any(|r| !r.events.lock().unwrap().is_empty()),
+            "confirmation never published"
+        );
     } else {
         wait(|| {
             lab.attempts() > before && lab._rt.block_on(store.retries(now())).unwrap().is_empty()

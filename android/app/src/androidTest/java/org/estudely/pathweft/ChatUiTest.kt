@@ -1,9 +1,12 @@
 package org.estudely.pathweft
 
 import android.Manifest
+import android.app.Instrumentation
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
+import android.content.ActivityNotFoundException
+import android.content.IntentFilter
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
@@ -27,6 +30,7 @@ import org.junit.Test
 import org.junit.runners.MethodSorters
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 /**
@@ -285,6 +289,393 @@ class ChatUiTest {
             assertTrue("shown, so removed", ReplyDrafts.take(context, owner, key).isEmpty())
         } finally {
             ReplyDrafts.remove(context, key)
+        }
+    }
+
+    /** D-99: Mute in the chat's menu, Unmute after, the bell in Chats, survival of a restart, and Delete chat. */
+    @Test fun h_muteUnmuteBellRestartAndDelete() {
+        val peer = anna()
+        startNetwork()
+        await("the own identity") { NodeController.publicIdentity.optString("id").length == 64 }
+        val owner = NodeController.publicIdentity.getString("id")
+        val key = ChatKey(peer.getString("id"), false)
+        try {
+            open(GroupChatActivity.EXTRA_CONTACT, peer.getString("id"), "Anna")
+            view("group_chat_input").text = "Mute test hello"
+            view("group_chat_send").click()
+            assertTrue(device.wait(Until.hasObject(res("group_chat_row").text("Mute test hello")), 5000))
+            // Mute is the first entry of the menu; the menu that follows says Unmute.
+            view("chat_menu").click()
+            assertEquals("Mute", view("chat_mute").text)
+            view("chat_mute").click()
+            assertTrue(device.wait(Until.gone(res("chat_mute")), 5000))
+            await("the mute is saved") { MutedChatsStore.isMuted(context, owner, key) }
+            view("chat_menu").click()
+            assertEquals("Unmute", view("chat_mute").text)
+            device.pressBack()
+            assertTrue(device.wait(Until.gone(res("chat_mute")), 5000))
+            // In Chats the row says muted to TalkBack (the bell is drawn on its name) and still opens the chat.
+            openChatsList()
+            assertTrue(device.wait(Until.hasObject(res("inbox_row").descContains("Anna, muted")), 10_000))
+            find(res("inbox_row").descContains("Anna, muted"), "the muted row").click()
+            find(res("group_chat_root"), "the chat from the muted row")
+            // Unmute: the menu says Mute again, and the row no longer says muted.
+            view("chat_menu").click()
+            view("chat_mute").click()
+            assertTrue(device.wait(Until.gone(res("chat_mute")), 5000))
+            await("the mute is gone") { !MutedChatsStore.isMuted(context, owner, key) }
+            view("chat_menu").click()
+            assertEquals("Mute", view("chat_mute").text)
+            device.pressBack()
+            assertTrue(device.wait(Until.gone(res("chat_mute")), 5000))
+            // Mute again and restart the network: the committed mute survives (a process restart cannot be
+            // used here — this test runs in the app's own process — so the service stop and start is the
+            // restart). SharedPreferences are cached per process, so reading the store back would prove
+            // nothing: the mute must be in the preference file on disk itself.
+            view("chat_menu").click()
+            view("chat_mute").click()
+            await("muted again") { MutedChatsStore.isMuted(context, owner, key) }
+            val mutesFile = File(context.applicationInfo.dataDir, "shared_prefs/chat_mutes.xml")
+            await("the mute is in its preference file on disk") {
+                runCatching { mutesFile.readText().contains(key.storageKey) }.getOrDefault(false)
+            }
+            stopEverything()
+            startNetwork()
+            openChatsList()
+            assertTrue(device.wait(Until.hasObject(res("inbox_row").descContains("Anna, muted")), 10_000))
+            open(GroupChatActivity.EXTRA_CONTACT, peer.getString("id"), "Anna")
+            // Delete chat takes the mute with it: the same person, opened again, starts unmuted.
+            view("chat_menu").click()
+            view("chat_delete").click()
+            find(By.res("android", "button1"), "Delete chat").click()
+            assertTrue(device.wait(Until.gone(res("group_chat_root")), 10_000))
+            await("the mute went with the deleted chat") { !MutedChatsStore.isMuted(context, owner, key) }
+            open(GroupChatActivity.EXTRA_CONTACT, peer.getString("id"), "Anna")
+            view("chat_menu").click()
+            assertEquals("Mute", view("chat_mute").text)
+            device.pressBack()
+            assertTrue(device.wait(Until.gone(res("chat_mute")), 5000))
+        } finally {
+            runCatching { MutedChatsStore.remove(context, key) }
+            runCatching { NodeController.submit("personal_forget", JSONObject().put("contact", key.id)).get(10, TimeUnit.SECONDS) }
+        }
+    }
+
+    /** D-99 (M1): with a short name the bell sits right after the name, not at the far end of the column. */
+    @Test fun i_theMutedBellFollowsAShortName() {
+        var nameRight = -1
+        var columnRight = -1
+        var bellDrawn = false
+        instrumentation.runOnMainSync {
+            val actions = object : ChatsActions {
+                override fun open(chat: ChatKey, name: String) {}
+                override fun run(action: ChatAction) {}
+                override fun newGroup() {}
+                override fun joinGroup() {}
+            }
+            val row = ChatRow(context, Look(context), actions)
+            row.bind(ChatsItem.Chat(
+                key = "chat:test", chat = ChatKey("a".repeat(64), false), name = "Anna",
+                preview = "Hello", time = "12:00", state = null, stateInk = Ink.SOFT,
+                unread = "2", fresh = false, muted = true, dots = Dots.None,
+                description = "Anna, muted. Hello."))
+            val width = (400 * context.resources.displayMetrics.density).toInt()
+            row.measure(
+                android.view.View.MeasureSpec.makeMeasureSpec(width, android.view.View.MeasureSpec.EXACTLY),
+                android.view.View.MeasureSpec.makeMeasureSpec(0, android.view.View.MeasureSpec.UNSPECIFIED))
+            row.layout(0, 0, row.measuredWidth, row.measuredHeight)
+            val column = row.getChildAt(1) as android.view.ViewGroup
+            val name = column.getChildAt(0) as android.widget.TextView
+            nameRight = name.right // within the column: the name view's right edge
+            columnRight = column.width
+            bellDrawn = name.compoundDrawablesRelative[2] != null
+        }
+        assertTrue("the bell is drawn", bellDrawn)
+        // A short name's view (text and bell) ends well short of the column's right edge.
+        assertTrue("name ends at $nameRight of $columnRight", nameRight in 1 until columnRight * 2 / 3)
+    }
+
+    /** The Chats place, as ChatsUiTest opens it. */
+    private fun openChatsList() {
+        Guide.markSeen(context)
+        context.startActivity(Intent(context, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
+        find(res("network_switch"), "the Network screen")
+        find(res("nav_chats"), "Chats").click()
+        find(res("inbox_root"), "the Chats place")
+    }
+
+    /** Send [text] as an own message in the chat that is open. */
+    private fun sendOwn(text: String) {
+        view("group_chat_input").text = text
+        view("group_chat_send").click()
+        assertTrue(device.wait(Until.hasObject(res("group_chat_row").text(text)), 10_000))
+    }
+
+    /** A point at [fx] across and [fy] down the row showing [text] (the row is picked by its text). */
+    private fun rowPoint(text: String, fx: Double, fy: Double = 0.5): Pair<Int, Int> {
+        val bounds = find(res("group_chat_row").text(text), "the row $text").visibleBounds
+        return (bounds.left + bounds.width() * fx).toInt() to (bounds.top + bounds.height() * fy).toInt()
+    }
+
+    private fun tapText(text: String, fx: Double, fy: Double = 0.5) {
+        val (x, y) = rowPoint(text, fx, fy)
+        device.click(x, y)
+    }
+
+    private fun dialogButton(which: String, label: String): UiObject2 = find(By.res("android", which), label)
+
+    /** Design B: tap a link, read the whole host, Cancel; a second tap opens no second sheet. */
+    @Test fun j_tappingALinkShowsTheWholeHostAndCancel() {
+        val peer = anna()
+        startNetwork()
+        open(GroupChatActivity.EXTRA_CONTACT, peer.getString("id"), "Anna")
+        val url = "https://accounts.example.com/login?next=home"
+        sendOwn(url)
+        // The same coordinates twice, taken once: the second tap lands on the sheet that the
+        // first opened (its guard ignores Open and outside touches for 500 ms).
+        val (tapX, tapY) = rowPoint(url, 0.5, 0.25)
+        device.click(tapX, tapY)
+        device.click(tapX, tapY)
+        assertEquals("Open this link?", find(By.text("Open this link?"), "the sheet title").text)
+        assertEquals("accounts.example.com", view("link_host").text)
+        assertEquals(url, view("link_address").text)
+        assertEquals("Full address", find(By.text("Full address"), "the address label").text)
+        assertFalse("no warning for https", device.hasObject(res("link_warning")))
+        assertTrue(device.findObjects(res("link_host")).size <= 1)
+        dialogButton("button2", "Cancel").click()
+        assertTrue(device.wait(Until.gone(res("link_host")), 5000))
+        // No second sheet was stacked behind the first, and the tap left the chat itself alone.
+        assertFalse(device.hasObject(res("link_host")))
+        assertFalse(device.hasObject(res("chat_trace")))
+        find(res("group_chat_root"), "still the chat")
+    }
+
+    /** Design B: Copy link puts exactly the opened address on the clipboard; http and xn-- warn. */
+    @Test fun k_copyLinkAndTheHttpAndEncodedWarnings() {
+        val peer = anna()
+        startNetwork()
+        open(GroupChatActivity.EXTRA_CONTACT, peer.getString("id"), "Anna")
+        val url = "http://xn--bcher-kva.example/path"
+        sendOwn(url)
+        tapText(url, 0.5, 0.25)
+        assertEquals("xn--bcher-kva.example", view("link_host").text)
+        val warning = view("link_warning").text.orEmpty()
+        assertTrue(warning, warning.contains(context.getString(R.string.link_http)))
+        assertTrue(warning, warning.contains(context.getString(R.string.link_encoded)))
+        assertTrue(warning, warning.contains("This link is not encrypted."))
+        assertTrue(warning, warning.contains("encoded letters"))
+        dialogButton("button3", "Copy link").click()
+        await("the link is on the clipboard", 10) { clipboard() == url }
+        var label: String? = null
+        instrumentation.runOnMainSync {
+            label = context.getSystemService(ClipboardManager::class.java).primaryClip?.description?.label?.toString()
+        }
+        assertEquals("Link", label)
+        // Copying does not open anything: the sheet is still there to cancel.
+        assertEquals(url, view("link_address").text)
+        dialogButton("button2", "Cancel").click()
+        assertTrue(device.wait(Until.gone(res("link_host")), 5000))
+    }
+
+    /** Design B: holding a link still shows its menu; Open link with two links lets the owner choose; a tap beside the link opens what happened. */
+    @Test fun l_holdingALinkShowsTheMenuAndABesideTapOpensDetails() {
+        val peer = anna()
+        startNetwork()
+        open(GroupChatActivity.EXTRA_CONTACT, peer.getString("id"), "Anna")
+        // Each link on its own line, so the taps below name a line, not a guessed pixel of wrapped text.
+        val text = "Links\nhttps://a.example.com\nhttps://b.example.org"
+        sendOwn(text)
+        find(res("group_chat_row").text(text), "the message").longClick()
+        assertEquals("Copy", view("chat_copy").text)
+        assertEquals("Open link", view("chat_open_link").text)
+        assertFalse(device.hasObject(res("chat_report")))
+        view("chat_open_link").click()
+        assertEquals("Which link?", find(By.text("Which link?"), "the chooser").text)
+        SystemClock.sleep(700)
+        find(By.text("https://b.example.org"), "the second link").click()
+        assertEquals("b.example.org", view("link_host").text)
+        dialogButton("button2", "Cancel").click()
+        assertTrue(device.wait(Until.gone(res("link_host")), 5000))
+        // A tap beside the link (on the first line, "Links") still opens what happened to this own message.
+        tapText(text, 0.1, 0.16)
+        view("chat_trace")
+        tapText(text, 0.1, 0.16)
+        assertTrue(device.wait(Until.gone(res("chat_trace")), 5000))
+        // A tap on the first link's line opens the sheet instead, not the trace.
+        tapText(text, 0.3, 0.5)
+        assertEquals("a.example.com", view("link_host").text)
+        assertFalse(device.hasObject(res("chat_trace")))
+        dialogButton("button2", "Cancel").click()
+        assertTrue(device.wait(Until.gone(res("link_host")), 5000))
+    }
+
+    /** Design B: Open sends one plain VIEW with the browsable category and a new task: no extras, no clip data. */
+    @Test fun m_openSendsAPlainViewIntent() {
+        val peer = anna()
+        startNetwork()
+        open(GroupChatActivity.EXTRA_CONTACT, peer.getString("id"), "Anna")
+        val url = "https://example.com/a?x=1"
+        sendOwn(url)
+        // A no-argument monitor's onStartActivity sees every startActivity; answering VIEW with
+        // RESULT_CANCELED blocks it, so no real browser ever opens (a filter monitor would miss
+        // this https BROWSABLE intent entirely). Anything else falls through untouched.
+        var sent: Intent? = null
+        val monitor = object : Instrumentation.ActivityMonitor() {
+            override fun onStartActivity(intent: Intent): Instrumentation.ActivityResult? {
+                if (intent.action != Intent.ACTION_VIEW) return null
+                sent = intent
+                return Instrumentation.ActivityResult(android.app.Activity.RESULT_CANCELED, null)
+            }
+        }
+        instrumentation.addMonitor(monitor)
+        try {
+            tapText(url, 0.5, 0.25)
+            assertEquals(url, view("link_address").text)
+            SystemClock.sleep(700)
+            dialogButton("button1", "Open").click()
+            await("the VIEW intent was sent", 10) { sent != null || monitor.hits > 0 }
+            val intent = sent ?: error("the monitor saw no intent")
+            assertEquals(Intent.ACTION_VIEW, intent.action)
+            assertEquals(url, intent.dataString)
+            assertTrue(intent.hasCategory(Intent.CATEGORY_BROWSABLE))
+            assertTrue((intent.flags and Intent.FLAG_ACTIVITY_NEW_TASK) != 0)
+            assertEquals("no extras", 0, intent.extras?.size() ?: 0)
+            assertNull("no clip data", intent.clipData)
+            assertNull("no referrer", intent.getStringExtra(Intent.EXTRA_REFERRER))
+        } finally {
+            instrumentation.removeMonitor(monitor)
+        }
+        find(res("group_chat_root"), "back in the chat")
+    }
+
+    /** Design B: a Pathweft invite link opens the invite page and no browser; a damaged one says bad there. */
+    @Test fun n_anInviteLinkOpensTheInvitePageAndNoBrowser() {
+        val peer = anna()
+        startNetwork()
+        open(GroupChatActivity.EXTRA_CONTACT, peer.getString("id"), "Anna")
+        Guide.markSeen(context)
+        val invite = InviteLink.build("Maya", QrFrameDecoder.INTERNET_INVITE_PREFIX + "AQJk9xQ2-_abcXYZ0123")!!
+        sendOwn(invite)
+        tapText(invite, 0.3, 0.25)
+        assertFalse("no link sheet for an invite", device.hasObject(res("link_host")))
+        assertEquals(packageName, device.currentPackageName)
+        find(By.textContains("Invite from"), "the invite page")
+        device.pressBack()
+        assertTrue(device.wait(Until.hasObject(res("group_chat_root")), 10_000))
+        // Damaged: still the invite page, saying the link does not work; never a browser.
+        val damaged = "https://pathweft.com/i#i=!!!"
+        sendOwn(damaged)
+        tapText(damaged, 0.3, 0.25)
+        assertFalse(device.hasObject(res("link_host")))
+        assertEquals(packageName, device.currentPackageName)
+        find(By.text(context.getString(R.string.invite_link_bad)), "the bad invite page")
+        device.pressBack()
+        assertTrue(device.wait(Until.hasObject(res("group_chat_root")), 10_000))
+    }
+
+    /** Design B (L2): a tap in the blank end of a line beside a link does not open the link, in either direction. */
+    @Test fun o_tapsInTheBlankEndOfALineDoNotOpenALink() {
+        val peer = anna()
+        startNetwork()
+        open(GroupChatActivity.EXTRA_CONTACT, peer.getString("id"), "Anna")
+        // Left-to-right: a long first line, then a short link line. The blank right end does the
+        // details tap; the link itself (left end) opens the sheet.
+        val ltr = "A long first line that is much wider than the link\nhttps://example.com/a"
+        sendOwn(ltr)
+        tapText(ltr, 0.97, 0.75)
+        view("chat_trace")
+        assertFalse(device.hasObject(res("link_host")))
+        tapText(ltr, 0.97, 0.75)
+        assertTrue(device.wait(Until.gone(res("chat_trace")), 5000))
+        tapText(ltr, 0.1, 0.75)
+        assertEquals("example.com", view("link_host").text)
+        dialogButton("button2", "Cancel").click()
+        assertTrue(device.wait(Until.gone(res("link_host")), 5000))
+        // Right-to-left paragraph: the long Arabic first line, then an Arabic word before the link
+        // on the second line (a line holding only the address would itself be left-to-right and
+        // sit on the left). The blank left end does the details tap; the link opens the sheet.
+        val rtl = "هذا سطر أول طويل جدا وأطول بكثير من الرابط الذي يليه في السطر الثاني تماما\nهذا https://example.org/b"
+        sendOwn(rtl)
+        tapText(rtl, 0.03, 0.9)
+        view("chat_trace")
+        assertFalse(device.hasObject(res("link_host")))
+        tapText(rtl, 0.03, 0.9)
+        assertTrue(device.wait(Until.gone(res("chat_trace")), 5000))
+        tapText(rtl, 0.6, 0.9)
+        assertEquals("example.org", view("link_host").text)
+        dialogButton("button2", "Cancel").click()
+        assertTrue(device.wait(Until.gone(res("link_host")), 5000))
+    }
+
+    /** Design B: a sheet whose message is retracted while it is open closes at the next read. */
+    @Test fun p_theSheetClosesWhenItsMessageIsRetracted() {
+        anna()
+        startNetwork()
+        val name = "Link retract " + UUID.randomUUID().toString().take(6)
+        val made = NodeController.submit("group_create", JSONObject().put("name", name).put("channel", AppAccessProtocol.CHAT_CHANNEL))
+            .get(10, TimeUnit.SECONDS)
+        assertTrue(made.toString(), made.optBoolean("ok"))
+        val group = made.getJSONObject("result").getString("group")
+        try {
+            open(GroupDetailActivity.EXTRA_GROUP, group, name, alone = true)
+            val text = "https://example.com/a"
+            sendOwn(text)
+            tapText(text, 0.5)
+            assertEquals("example.com", view("link_host").text)
+            // The message id, read the way the chat screen reads it.
+            val latch = CountDownLatch(1)
+            var messageId = ""
+            NodeController.readChat(ChatKey(group, true), 0, null) { reply ->
+                if (reply.optBoolean("ok")) {
+                    messageId = GroupChat.page(reply.getJSONObject("result"), 0).messages.lastOrNull()?.id.orEmpty()
+                }
+                latch.countDown()
+            }
+            assertTrue("the page was read", latch.await(10, TimeUnit.SECONDS))
+            assertTrue(messageId, messageId.isNotEmpty())
+            // Retract it behind the open sheet, as another member's retraction would arrive.
+            val retracted = NodeController.submitChat(
+                JSONObject().put("command", "group_retract").put("group", group).put("target_msg_id", messageId)
+            ) { _ -> }.get(10, TimeUnit.SECONDS)
+            assertTrue(retracted.toString(), retracted.optBoolean("ok"))
+            assertTrue("the sheet closed", device.wait(Until.gone(res("link_host")), 15_000))
+            assertTrue(device.wait(Until.hasObject(res("group_chat_row").text(context.getString(R.string.group_chat_retracted))), 10_000))
+        } finally {
+            NodeController.submit("group_forget", JSONObject().put("group", group)).get(10, TimeUnit.SECONDS)
+        }
+    }
+
+    /**
+     * Design B: with no app able to open the link, Open says so in the sheet and keeps it open.
+     * Nothing on the device is changed: a no-argument monitor throws ActivityNotFoundException
+     * inside startActivity for VIEW (the app's own catch handles it), so no browser can open.
+     */
+    @Test fun q_openWithNoAppAvailableSaysSoInTheSheet() {
+        val peer = anna()
+        startNetwork()
+        open(GroupChatActivity.EXTRA_CONTACT, peer.getString("id"), "Anna")
+        val url = "https://example.com/a"
+        sendOwn(url)
+        val monitor = object : Instrumentation.ActivityMonitor() {
+            override fun onStartActivity(intent: Intent): Instrumentation.ActivityResult? {
+                if (intent.action != Intent.ACTION_VIEW) return null
+                throw ActivityNotFoundException()
+            }
+        }
+        instrumentation.addMonitor(monitor)
+        try {
+            tapText(url, 0.5, 0.25)
+            assertEquals(url, view("link_address").text)
+            SystemClock.sleep(700)
+            dialogButton("button1", "Open").click()
+            find(By.text(context.getString(R.string.link_no_app)), "the no-app message")
+            assertEquals("example.com", view("link_host").text)
+            assertEquals(packageName, device.currentPackageName)
+            dialogButton("button2", "Cancel").click()
+            assertTrue(device.wait(Until.gone(res("link_host")), 5000))
+        } finally {
+            instrumentation.removeMonitor(monitor)
         }
     }
 

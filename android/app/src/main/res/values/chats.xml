@@ -37,6 +37,7 @@
         <item quantity="other">%1$d members reachable by internet</item>
     </plurals>
     <string name="chats_group">group</string>
+    <string name="chats_muted">muted</string>
     <string name="chats_only_you">only you so far</string>
     <string name="chats_no_messages">No messages yet</string>
     <string name="chats_write_to">Write to</string>

@@ -38,6 +38,11 @@ pub use node::{
     APP_NO_GROUPS_PERMISSION, Config, DiscoveryLink, DiscoveryLinkKind, Node, Route, run,
     run_with_app_access,
 };
+// iroh trial (D-97/D-98): step 2 implements DirectRunner in its own crate.
+pub use node::direct_check::{
+    DirectMeasured, DirectNetKind, DirectNetworkFacts, DirectOperator, DirectPath,
+    DirectReadySignal, DirectRunRequest, DirectRunner, DirectRunnerOutcome, DirectVerdict,
+};
 pub use outbox::stopped_cancel_waiting_for_contact;
 // delivery check (D-94)
 pub use node::check::{CHECK_SERVER, check_keygen, check_open_report, tester_display};

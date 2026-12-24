@@ -1,0 +1,1 @@
+Mute a chat or group: messages still arrive, but without a notification. Links in messages can now be tapped; Pathweft shows the full address and asks before it opens one. Fixed: internet chat with a contact could stop working after a second invite was approved late. Fixed: on Android 14 and older, the notification now goes away after you reply from it.

@@ -194,9 +194,16 @@ impl EventVerifier for CoreEventVerifier {
             None => None,
         };
         let route = match &snapshot {
-            Some(s) => s.index.get(&p_tag).map(|idx| &s.peers[*idx]),
+            Some(s) => s
+                .index
+                .get(&p_tag)
+                .and_then(|idx| idx.first())
+                .map(|idx| &s.peers[*idx]),
             None => self.routes.get(&p_tag),
         };
+        // E-90: after a restore two peer routes share our receiving key (the
+        // restored peer and the repair candidate); the bound route is the one
+        // whose sender key actually signed this wrap (chosen below).
         let invite = snapshot
             .as_ref()
             .and_then(|s| s.invitations.iter().find(|r| r.key == p_tag));
@@ -220,7 +227,14 @@ impl EventVerifier for CoreEventVerifier {
         let Ok(opened) = nip59::unwrap(secret, &raw, now) else {
             return Ok(None);
         };
-        let bound = route.filter(|r| r.sender_transport_key == opened.author);
+        let bound = match &snapshot {
+            Some(s) => s.index.get(&p_tag).and_then(|idxs| {
+                idxs.iter()
+                    .map(|i| &s.peers[*i])
+                    .find(|r| r.sender_transport_key == opened.author)
+            }),
+            None => route.filter(|r| r.sender_transport_key == opened.author),
+        };
         let carrier_bytes = match opened.body {
             Body::Data(bytes) if bound.is_some() => bytes,
             body => {
@@ -334,13 +348,31 @@ impl EventVerifier for CoreEventVerifier {
                 };
                 fresh
             };
-            let still = fresh.index.get(&p_tag).is_some_and(|i| {
-                let r = &fresh.peers[*i];
-                r.sender_transport_key == opened.author
-                    && r.sender_public_key == route.sender_public_key
+            let still = fresh.index.get(&p_tag).is_some_and(|idxs| {
+                idxs.iter().any(|i| {
+                    let r = &fresh.peers[*i];
+                    r.sender_transport_key == opened.author
+                        && r.sender_public_key == route.sender_public_key
+                })
             });
             if !still {
                 return Ok(None);
+            }
+            // HIGH3a: the envelope is verified against the pin above and the
+            // route is still current. If it arrived on a repair-candidate
+            // route (sender key differs from the current peer descriptor),
+            // promote the stored candidate and complete the pairing -- also
+            // when nothing is confirming.
+            let candidate_route = fresh
+                .bindings
+                .iter()
+                .find(|b| b.remote.identity == route.sender_public_key)
+                .is_some_and(|b| b.remote.receiving_key != opened.author);
+            if candidate_route {
+                let _ = l
+                    .store
+                    .promote_repair_candidate(route.sender_public_key, opened.author, now)
+                    .await;
             }
             if fresh.confirming.contains(&route.sender_public_key) {
                 let _ = l

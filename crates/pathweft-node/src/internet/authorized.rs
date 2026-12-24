@@ -292,6 +292,7 @@ mod tests {
             stopped: vec![],
             offered: vec![],
             pending_offers: vec![],
+            candidate_relays: vec![],
         };
         let cached = Cached {
             snapshot: Arc::new(snapshot),

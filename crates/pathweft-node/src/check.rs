@@ -157,7 +157,8 @@ fn secs_of_day(ms: u64, offset_secs: i32) -> u64 {
 /// day (a probe planned late at night) passes 86400, up to the four days the format allows;
 /// the delay between two rows of the same day stays exact across UTC offset changes, because
 /// both shift by the same midnight.
-fn secs_on(day: &str, ms: u64, offset_secs: i32) -> i64 {
+// iroh trial (D-97): also used for direct-check report rows; remove with direct_check.rs.
+pub(crate) fn secs_on(day: &str, ms: u64, offset_secs: i32) -> i64 {
     match local_ms(day, 0, offset_secs) {
         Some(midnight) => ((ms as i64 - midnight as i64) / 1000).clamp(0, 4 * 86_400),
         None => (secs_of_day(ms, offset_secs) as i64).clamp(0, 4 * 86_400),
@@ -165,7 +166,8 @@ fn secs_on(day: &str, ms: u64, offset_secs: i32) -> i64 {
 }
 
 /// The UTC millisecond at which a local second of `day` (a `YYYY-MM-DD` string) falls.
-fn local_ms(day: &str, secs: u64, offset_secs: i32) -> Option<u64> {
+// iroh trial (D-97): also used by direct_check tests; remove with direct_check.rs.
+pub(crate) fn local_ms(day: &str, secs: u64, offset_secs: i32) -> Option<u64> {
     let mut parts = day.split('-');
     let y: i64 = parts.next()?.parse().ok()?;
     let m: u32 = parts.next()?.parse().ok()?;
@@ -759,6 +761,9 @@ struct WireMsg {
     planned: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pad: Option<String>,
+    // iroh trial (D-97): direct-check messages carry extra fields
+    // (run/at_ms/key/by/reason) in their own text shape; unknown fields are
+    // already ignored here, so WireMsg itself needs none.
 }
 
 fn is_false_opt(value: &Option<bool>) -> bool {
@@ -889,6 +894,14 @@ impl State {
             || self.is_blocked(&source)
             || self.is_scoped_sender(&source)
         {
+            return;
+        }
+        // iroh trial (D-97): direct-check kinds go to direct_check.rs; remove with it.
+        if matches!(
+            msg.kind.as_str(),
+            "direct_on" | "direct_off" | "direct_ask" | "direct_ready"
+        ) {
+            self.direct_handle(source, text);
             return;
         }
         let now = self.check.now();
@@ -1137,8 +1150,10 @@ impl State {
     }
 
     /// Queue one check message on the reserved channel (the module's own send path; ordinary
-    /// callers are refused before they reach here).
-    async fn check_queue(&self, to: NodeId, text: String) -> Result<Uuid> {
+    /// callers are refused before they reach here). Existing delivery-check callers pass
+    /// `PROBE_TTL_MS` (24 hours) exactly as before.
+    // iroh trial (D-97): pub(crate) and the lifetime argument are for direct_check.rs.
+    pub(crate) async fn check_queue(&self, to: NodeId, text: String, ttl_ms: u64) -> Result<Uuid> {
         self.refuse_blocked(&to)?;
         ensure!(
             self.contact(&to).is_some(),
@@ -1152,7 +1167,7 @@ impl State {
                     channel: channel.clone(),
                     text,
                 },
-                PROBE_TTL_MS,
+                ttl_ms,
                 pathweft_core::DEFAULT_HOPS,
                 None,
                 Some(channel),
@@ -1185,9 +1200,13 @@ impl State {
     pub(crate) async fn check_pass(&self) {
         let _guard = self.check.pass_lock.lock().await;
         self.check_pass_inner().await;
+        // iroh trial (D-97): the direct loop has no ticker; the 5 s check loop
+        // wakes it after this pass when the trial has work (H1).
+        self.direct_wake_if_needed();
     }
 
     async fn check_pass_inner(&self) {
+        let mut direct_report_built = false; // iroh trial (D-97)
         let now = self.check.now();
         let contacts = self.check_contacts();
         let contact_set: BTreeSet<NodeId> = contacts.iter().copied().collect();
@@ -1330,7 +1349,25 @@ impl State {
                         waiting += 1;
                     }
                 }
-                dirty |= Self::check_build_report(&self.check, stored, now, &today, false);
+                // iroh trial (D-97): direct rows join a due report; their store
+                // saves only after this store saves below (M8).
+                let direct_rows = if stored.last_report_day.as_deref() == Some(today.as_str()) {
+                    Vec::new()
+                } else {
+                    self.direct.report_snapshot(offset)
+                };
+                if Self::check_build_report(
+                    &self.check,
+                    stored,
+                    now,
+                    &today,
+                    false,
+                    &self.direct,
+                    direct_rows,
+                ) {
+                    dirty = true;
+                    direct_report_built = true;
+                }
                 for (contact, pair) in stored.pairs.iter() {
                     if pair.need_on
                         && pair.pending_on.is_none()
@@ -1358,10 +1395,19 @@ impl State {
                         .values()
                         .filter_map(|p| p.pending_on.as_ref().map(|s| s.message_id)),
                 )
+                // iroh trial (D-97): direct `direct_on` rows the direct pass
+                // has not read yet must survive the forget below (M1).
+                .chain(self.direct.pending_on_ids())
                 .collect();
             if dirty {
                 self.check.save_locked(&self.identity, &mut inner);
             }
+        }
+        // iroh trial (D-97): the check store is saved first; only then may the
+        // direct rows be marked saved. A crash between the two duplicates rows
+        // in the next report (deduped by run and role), never loses them (M8).
+        if direct_report_built && !self.check.inner.lock().unwrap().damaged {
+            self.direct.save_after_report(&self.identity);
         }
         // H1: forget finished check outbox rows only AFTER their results are durably saved above,
         // freeing the 8-row per-channel outbox cap for the next probes and off/on messages.
@@ -1386,6 +1432,7 @@ impl State {
                         Some(probe.seq),
                         Some(probe.planned),
                     ),
+                    PROBE_TTL_MS, // iroh trial (D-97): existing callers keep 24 hours
                 )
                 .await;
             let mut inner = self.check.inner.lock().unwrap();
@@ -1442,7 +1489,11 @@ impl State {
                 break;
             }
             if self
-                .check_queue(off.to, wire_text("off", &off.tester, false, None, None))
+                .check_queue(
+                    off.to,
+                    wire_text("off", &off.tester, false, None, None),
+                    PROBE_TTL_MS,
+                ) // iroh trial (D-97)
                 .await
                 .is_ok()
             {
@@ -1462,7 +1513,8 @@ impl State {
                 break;
             }
             let text = wire_text("on", &self.check_tester_or_default(), on.answer, None, None);
-            if let Ok(message_id) = self.check_queue(on.to, text).await {
+            if let Ok(message_id) = self.check_queue(on.to, text, PROBE_TTL_MS).await {
+                // iroh trial (D-97)
                 sent_this_pass += 1;
                 let mut inner = self.check.inner.lock().unwrap();
                 if let Some(pair) = inner.stored.pairs.get_mut(&on.to) {
@@ -1649,6 +1701,9 @@ impl State {
         now: u64,
         today: &str,
         force: bool,
+        // iroh trial (D-97): unreported direct rows plus their store; remove with it.
+        direct: &super::direct_check::DirectState,
+        direct_rows: Vec<super::direct_check::DirectReportRow>,
     ) -> bool {
         if !stored.on || (!force && stored.last_report_day.as_deref() == Some(today)) {
             return false;
@@ -1724,10 +1779,31 @@ impl State {
             .filter(|(_, r)| !r.reported)
             .map(|(i, r)| (i, mk_phone(r), r.at_ms))
             .collect();
+        // iroh trial (D-97): direct rows ride along under `direct`, capped at 16 KiB
+        // serialized, oldest left out first. With no direct rows the key is absent and
+        // the report's bytes are exactly as before.
+        let mut direct_part: Vec<(super::direct_check::DirectRowKey, Value, u64)> = direct_rows
+            .into_iter()
+            .map(|row| (row.key, row.value, row.at_ms))
+            .collect();
+        let mut trimmed_direct: Vec<super::direct_check::DirectRowKey> = Vec::new();
+        while !direct_part.is_empty() {
+            let array: Vec<Value> = direct_part.iter().map(|(_, v, _)| v.clone()).collect();
+            let Ok(bytes) = serde_json::to_vec(&array) else {
+                break;
+            };
+            if bytes.len() <= super::direct_check::MAX_DIRECT_REPORT_BYTES {
+                break;
+            }
+            let (key, _, _) = direct_part.remove(0);
+            trimmed_direct.push(key);
+        }
         let report_id = format!("{}-{}", today, count);
         let build = |sent: &[(usize, Value, u64)],
                      got: &[(usize, Value, u64)],
                      phone: &[(usize, Value, u64)],
+                     direct_part: &[(super::direct_check::DirectRowKey, Value, u64)],
+                     direct_present: bool,
                      trimmed: bool| {
             let mut value = json!({
                 "v": 1,
@@ -1742,6 +1818,15 @@ impl State {
                 "got": got.iter().map(|(_, v, _)| v.clone()).collect::<Vec<_>>(),
                 "phone_events": phone.iter().map(|(_, v, _)| v.clone()).collect::<Vec<_>>(),
             });
+            // iroh trial (D-97)
+            if direct_present {
+                value["direct"] = json!(
+                    direct_part
+                        .iter()
+                        .map(|(_, v, _)| v.clone())
+                        .collect::<Vec<_>>()
+                );
+            }
             if trimmed {
                 value["trimmed"] = json!(true);
             }
@@ -1750,12 +1835,20 @@ impl State {
         let mut trimmed_indices: Vec<(u8, usize)> = Vec::new();
         let mut trimmed = false;
         loop {
-            let value = build(&sent, &got, &phone, trimmed);
+            let value = build(
+                &sent,
+                &got,
+                &phone,
+                &direct_part,
+                !direct_part.is_empty() || !trimmed_direct.is_empty(), // iroh trial (D-97)
+                trimmed,
+            );
             let Ok(bytes) = serde_json::to_vec(&value) else {
                 return false;
             };
             if bytes.len() + 48 <= MAX_REPORT_BYTES
-                || (sent.is_empty() && got.is_empty() && phone.is_empty())
+                || (sent.is_empty() && got.is_empty() && phone.is_empty() && direct_part.is_empty())
+            // iroh trial (D-97)
             {
                 let Ok(sealed) = seal_anonymous(public, &bytes) else {
                     return false;
@@ -1775,6 +1868,13 @@ impl State {
                         1 => stored.got[i].reported = true,
                         _ => stored.phone[i].reported = true,
                     }
+                }
+                // iroh trial (D-97): mark only included direct rows by key.
+                // Trimmed rows stay unreported for the next report (Low).
+                {
+                    let keys: Vec<super::direct_check::DirectRowKey> =
+                        direct_part.iter().map(|(k, _, _)| k.clone()).collect();
+                    direct.mark_reported(&keys);
                 }
                 stored.reports.push(PendingReport {
                     id: report_id.clone(),
@@ -1797,16 +1897,17 @@ impl State {
             // L4: drop a proportional batch of oldest rows when far over the 64 KiB cap so a
             // flooded log converges in ~O(log N) serialisations instead of O(N).
             let excess = (bytes.len() + 48).saturating_sub(MAX_REPORT_BYTES);
-            let total_rows = sent.len() + got.len() + phone.len();
+            let total_rows = sent.len() + got.len() + phone.len() + direct_part.len(); // iroh trial (D-97)
             let drop_count = (excess / 128).clamp(1, total_rows.max(1));
             for _ in 0..drop_count {
-                if sent.is_empty() && got.is_empty() && phone.is_empty() {
+                if sent.is_empty() && got.is_empty() && phone.is_empty() && direct_part.is_empty() {
                     break;
                 }
                 let oldest = [
                     (sent.first().map_or(u64::MAX, |r| r.2), 0),
                     (got.first().map_or(u64::MAX, |r| r.2), 1),
                     (phone.first().map_or(u64::MAX, |r| r.2), 2),
+                    (direct_part.first().map_or(u64::MAX, |r| r.2), 3), // iroh trial (D-97)
                 ]
                 .into_iter()
                 .min()
@@ -1820,9 +1921,13 @@ impl State {
                         let (i, _, _) = got.remove(0);
                         trimmed_indices.push((1, i));
                     }
-                    _ => {
+                    2 => {
                         let (i, _, _) = phone.remove(0);
                         trimmed_indices.push((2, i));
+                    }
+                    _ => {
+                        let (key, _, _) = direct_part.remove(0); // iroh trial (D-97)
+                        trimmed_direct.push(key);
                     }
                 }
             }
@@ -1859,6 +1964,35 @@ impl State {
             "last_report": stored.last_report.clone().unwrap_or(Value::Null),
             "delete_pending": !stored.pending_deletes.is_empty(),
         })
+    }
+
+    // iroh trial (D-97): read-only snapshot for direct_check.rs; remove with it.
+    pub(crate) fn check_pairs_snapshot(&self) -> super::direct_check::CheckSnap {
+        let inner = self.check.inner.lock().unwrap();
+        let stored = &inner.stored;
+        super::direct_check::CheckSnap {
+            on: stored.on && !inner.damaged,
+            damaged: inner.damaged,
+            utc_offset_secs: stored.device.utc_offset_secs,
+            tester: stored
+                .credentials
+                .as_ref()
+                .map(|c| c.tester.clone())
+                .unwrap_or_default(),
+            pairs: stored
+                .pairs
+                .iter()
+                .map(|(id, pair)| {
+                    (
+                        *id,
+                        super::direct_check::CheckPairSnap {
+                            peer_tester: pair.peer_tester.clone(),
+                            taking_part: Self::taking_part(pair),
+                        },
+                    )
+                })
+                .collect(),
+        }
     }
 
     pub(crate) fn check_record_internet(&self, reason: &str) {
@@ -2000,6 +2134,10 @@ impl State {
             self.check.wake.notify_one();
             self.check_pass_inner().await;
         } else if was_on {
+            // iroh trial (D-97): stop the direct trial first (run cancelled, rows
+            // and pairs cleared, off sends saved); the sends go out after the
+            // waiting-row cancellation below so they are not cancelled too (H7).
+            self.direct_stop_delivery_off().await;
             // Drop waiting probes (and any in-flight `on`s) and forget finished/cancelled check
             // outbox rows so `off` notices have free slots immediately, then tell peers.
             {
@@ -2008,6 +2146,7 @@ impl State {
                 let _ = outbox.forget_finished_check_rows_except(&BTreeSet::new());
             }
             self.check_pass_inner().await;
+            self.direct_send_offs_now().await; // iroh trial (D-97)
         }
         Ok(self.check_status())
     }
@@ -2064,6 +2203,10 @@ impl State {
             return json!({"outcome": "unavailable"});
         }
         let today = day_string(now, inner.stored.device.utc_offset_secs);
+        // iroh trial (D-97): snapshot before the mutable borrow below.
+        let direct_rows = self
+            .direct
+            .report_snapshot(inner.stored.device.utc_offset_secs);
         let mut built = false;
         let outcome = {
             let stored = &mut inner.stored;
@@ -2072,7 +2215,9 @@ impl State {
                 .iter()
                 .any(|row| row.result.is_some() && !row.reported)
                 || stored.got.iter().any(|row| !row.reported)
-                || stored.phone.iter().any(|row| !row.reported);
+                || stored.phone.iter().any(|row| !row.reported)
+                // iroh trial (D-97): unreported direct rows also make "Send now" build.
+                || self.direct.has_unreported();
             let no_report_today = stored.last_report_day.as_deref() != Some(today.as_str());
             if !has_unreported && !no_report_today {
                 if stored.reports.is_empty() {
@@ -2094,7 +2239,15 @@ impl State {
                     // uploads free a place. Presses can then never fill the waiting store,
                     // so the next automatic daily report cannot push a waiting one out.
                     "waiting"
-                } else if Self::check_build_report(&self.check, stored, now, &today, true) {
+                } else if Self::check_build_report(
+                    &self.check,
+                    stored,
+                    now,
+                    &today,
+                    true,
+                    &self.direct, // iroh trial (D-97)
+                    direct_rows,  // iroh trial (D-97)
+                ) {
                     built = true;
                     "made"
                 } else if stored.reports.is_empty() {
@@ -2105,7 +2258,11 @@ impl State {
             }
         };
         if built {
+            // iroh trial (D-97): check store first, direct store second (M8).
             self.check.save_locked(&self.identity, &mut inner);
+            if !inner.damaged {
+                self.direct.save_after_report(&self.identity);
+            }
             // A failed save marks the store damaged (and switches the feature off).
             if inner.damaged {
                 return json!({"outcome": "unavailable"});
@@ -2205,6 +2362,19 @@ impl super::Node {
     /// Record an internet-state change for the report (delivery check (D-94)).
     pub fn check_record_internet(&self, reason: &str) {
         self.state.check_record_internet(reason);
+    }
+
+    /// tests only: drop sealed waiting reports (simulates uploads drained).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn check_drain_waiting_reports_for_test(&self) {
+        self.state
+            .check
+            .inner
+            .lock()
+            .unwrap()
+            .stored
+            .reports
+            .clear();
     }
 
     /// delivery check (D-94), tests only: install an owner key (derived from a test seed) after start.

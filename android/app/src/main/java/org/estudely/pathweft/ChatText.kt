@@ -119,6 +119,7 @@ internal val CHAT_STRINGS: Map<ChatMsg, Int> = mapOf(
     ChatMsg.TAP_CLOSE to R.string.chat_screen_tap_close,
     ChatMsg.TAP_OPEN_RECEIVED to R.string.chat_screen_tap_open_received,
     ChatMsg.TAP_CLOSE_RECEIVED to R.string.chat_screen_tap_close_received,
+    ChatMsg.TAP_OPEN_LINK to R.string.link_menu,
 )
 
 internal val CHAT_PLURALS: Map<ChatPlural, Int> = mapOf(

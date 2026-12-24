@@ -42,23 +42,59 @@ internal class ChatCenter(
     }
 
     fun forget(key: ChatKey) {
-        val editor = prefs.edit().remove(key.storageKey)
-        val notice = prefs.getString(MessageNotice.PREF, null)
-        val updated = if (notice != null) MessageNotice.removeChat(notice, key) else null
-        if (notice != null) {
-            // No covered chat left: the snapshot goes, and so does the notice that is showing.
-            if (updated == null) editor.remove(MessageNotice.PREF)
-            else editor.putString(MessageNotice.PREF, updated)
-        }
-        editor.apply()
+        // The old order, exactly: the snapshot and read-mark edit, kept reply texts, the mute, then the notice.
+        val drop = noticeEdit(key, mute = false, prefs.edit().remove(key.storageKey))
         // A deleted chat keeps no reply text or recent token either (D-96), and nothing new is kept for it.
         ReplyDrafts.forget(app, key)
-        if (notice != null && updated == null) {
+        // …and no mute either: a later chat with the same person starts unmuted.
+        MutedChatsStore.remove(app, key)
+        noticeStep(key, mute = false, drop)
+        revision++
+    }
+
+    /** What [noticeEdit] did: whether a snapshot was saved, whether [key] left it, and the remainder (null when none left). */
+    private class NoticeDrop(val hadNotice: Boolean, val changed: Boolean, val updated: String?)
+
+    /**
+     * The edit step of taking [key] out of the showing notice's snapshot: remove its row (and name) and apply
+     * that, in [editor] when given (the read marks go in the same commit, as in [forget]). For a mute ([mute])
+     * a chat that is not covered changes nothing and applies nothing.
+     */
+    private fun noticeEdit(key: ChatKey, mute: Boolean,
+                           editor: android.content.SharedPreferences.Editor?): NoticeDrop {
+        val notice = prefs.getString(MessageNotice.PREF, null)
+        if (notice == null) { editor?.apply(); return NoticeDrop(false, changed = false, null) }
+        if (mute) {
+            val covered = MessageNotice.tokenOf(notice)?.let { MessageNotice.covered(notice, it) }
+            if (covered == null || key !in covered) return NoticeDrop(true, changed = false, notice)
+        }
+        val updated = MessageNotice.removeChat(notice, key)
+        val edit = editor ?: prefs.edit()
+        // No covered chat left: the snapshot goes, and so does the notice that is showing.
+        if (updated == null) edit.remove(MessageNotice.PREF)
+        else edit.putString(MessageNotice.PREF, updated)
+        edit.apply()
+        return NoticeDrop(true, changed = true, updated)
+    }
+
+    /**
+     * The notice step of [noticeEdit]: no covered chat left, the notice goes through
+     * [ChatNotifications.cancelMessage] (whose Android 15+ steps are guarded by its post lock, so a newer
+     * alert is never removed); others left, it is shown again silently from the remainder, only if it is
+     * still showing. For a mute nothing happens unless the chat actually left the snapshot, and a showing
+     * "Reply not sent" notice is never touched — its snapshot is already updated underneath it, so the muted
+     * chat can no longer be named, counted, marked read or replied to through it.
+     */
+    private fun noticeStep(key: ChatKey, mute: Boolean, drop: NoticeDrop) {
+        if (!drop.hadNotice) return
+        if (mute && (!drop.changed || ChatNotifications.failureNoticeShowing(app))) return
+        val updated = drop.updated
+        if (updated == null) {
             ChatNotifications.cancelMessage(app)
-            ReplyDrafts.setFailedToken(app, null)
-        } else if (updated != null) {
+            if (!mute) ReplyDrafts.setFailedToken(app, null)
+        } else {
             // Other chats stay covered: show the notice again from the remainder, so it no longer shows the
-            // deleted chat's name or offers Reply to it.
+            // dropped chat's name or offers Reply to it.
             val token = MessageNotice.tokenOf(updated)
             if (token != null) {
                 val names = MessageNotice.savedNames(updated)
@@ -71,13 +107,30 @@ internal class ChatCenter(
                     if (!savedOwner.isNullOrEmpty())
                         ReplyDrafts.addRecent(app, NoticeReply.Recent(token, key, savedOwner))
                 }
-                // Only if it is still showing, and silently: deleting a chat must not bring back (or sound)
+                // Only if it is still showing, and silently: dropping a chat must not bring back (or sound)
                 // an alert that was swiped away.
                 if (ChatNotifications.isMessageShowing(app))
                     ChatNotifications.post(app, invitation = false, silent = true) { SavedNotice(token, plan) }
             }
         }
+    }
+
+    /**
+     * Mute or unmute [key] for [owner], on this worker (the same one as [onEvents], so a chat cannot become
+     * muted between the arrival check and the snapshot). False — and nothing changed — when the owner is
+     * unknown or the committed write failed. Muting takes the chat out of a showing notice; unmuting posts
+     * nothing for older messages (the next one gives a normal notice counting everything unread).
+     */
+    fun setMuted(owner: String, key: ChatKey, on: Boolean): Boolean {
+        if (owner.isEmpty()) return false
+        if (!MutedChatsStore.set(app, owner, key, on)) return false
+        if (on) {
+            // The mute is saved: a failure in the notice step must not lose it or crash the worker. The
+            // snapshot is rebuilt from the mutes at the next notice, so the chat still never gets one.
+            runCatching { noticeStep(key, mute = true, noticeEdit(key, mute = true, editor = null)) }
+        }
         revision++
+        return true
     }
 
     /** Something about a chat changed without a new message, for example the person left a group (E-66). */
@@ -105,14 +158,16 @@ internal class ChatCenter(
 
     /** Only scan all threads for UI reads or when actually posting a message alert. */
     fun snapshot(owner: String, notice: MessageNotice? = null): ChatInbox.Snapshot {
+        // The chats muted on this phone (D-99): read once for the whole snapshot, rows and notice alike.
+        val muted = MutedChatsStore.keys(app, owner)
         // The names the app itself shows, only for a message notice and only with the switch on (D-96).
         val savedNames = if (notice != null && NoticeNames.on(app))
             runCatching { contactNames() }.getOrDefault(emptyMap()) else null
         fun seen(key: ChatKey, item: JSONObject, savedName: String? = null): Set<String> {
             val seen = reads(owner, key)
-            // A name is kept only for a chat whose row was actually added to the snapshot.
+            // A name is kept only for a chat whose row was actually added to the snapshot; a muted chat never is.
             val added = notice?.include(key, ChatInbox.ids(item.optJSONArray("incoming")), seen,
-                ChatNotifications.focused) == true
+                ChatNotifications.focused, muted = key in muted) == true
             if (added && savedNames != null) notice?.includeName(key, savedName ?: savedNames[key.id])
             return seen
         }
@@ -121,7 +176,7 @@ internal class ChatCenter(
         var incomplete = contacts == null
         if (contacts != null) {
             for ((key, item) in direct(contacts)) {
-                rows.add(ChatInbox.row(key, null, item, owner, seen(key, item)))
+                rows.add(ChatInbox.row(key, null, item, owner, seen(key, item), muted = key in muted))
             }
         }
         var start = 0
@@ -137,7 +192,8 @@ internal class ChatCenter(
                 if (item == null) { incomplete = true; continue }
                 // A group the person left or was removed from stays, to read, until it is forgotten (E-66, D-62).
                 rows.add(ChatInbox.row(key, group.optString("name"), item, owner,
-                    seen(key, item, group.optString("name")), member = group.optBoolean("owner_is_member")))
+                    seen(key, item, group.optString("name")), member = group.optBoolean("owner_is_member"),
+                    muted = key in muted))
             }
             if (response.isNull("next_start")) break
             val next = response.optInt("next_start", -1)
@@ -160,8 +216,10 @@ internal class ChatCenter(
             ChatNotifications.post(app, invitation = true)
         }
         val personalRows by lazy { result(personal())?.let(::direct).orEmpty() }
+        // The same worker as setMuted: a chat cannot become muted between this check and the snapshot below.
+        val muted = MutedChatsStore.keys(app, owner)
         for ((key, ids) in arrivals.messages) {
-            if (ChatNotifications.focused == key) continue
+            if (ChatNotifications.focused == key || key in muted) continue
             val row = (if (key.group) activity(key.id) else personalRows[key]) ?: continue
             if (ChatInbox.shouldNotify(ids, ChatInbox.ids(row.optJSONArray("incoming")), reads(owner, key))
                 && ChatNotifications.focused != key) {

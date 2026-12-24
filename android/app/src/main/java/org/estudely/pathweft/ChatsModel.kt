@@ -142,8 +142,10 @@ internal sealed interface ChatsItem {
         val stateInk: Ink,
         /** The unread count as shown in its badge, or null. */
         val unread: String?,
-        /** Something is unread: the name and the last message are drawn heavier. */
+        /** Something is unread: the name and the last message are drawn heavier. A muted chat is never fresh. */
         val fresh: Boolean,
+        /** Muted on this phone (D-99): the bell after the name, a grey count, and no bold. */
+        val muted: Boolean = false,
         val dots: Dots,
         /** What TalkBack says for the whole row. */
         val description: String,
@@ -164,7 +166,7 @@ internal data class ChatsScreen(val items: List<ChatsItem>, val unread: Int, val
 internal enum class ChatsMsg {
     TITLE, NEW_CHAT, NEW_GROUP, JOIN_GROUP, REVIEW, OFF, OPEN_NETWORK, READING, PARTIAL, NOBODY, ADD_PERSON, EMPTY,
     ALERTS_OFF, OPEN_SETTINGS, ON_ITS_WAY, WAITING, NOT_DELIVERED, NOT_CONFIRMED, CANCELLED, DELIVERED, YESTERDAY, IN_REACH, NO_PATH,
-    MEMBERS_COUNT, GROUP, ONLY_YOU, NO_MESSAGES, WRITE_TO,
+    MEMBERS_COUNT, GROUP, MUTED, ONLY_YOU, NO_MESSAGES, WRITE_TO,
     // The group pages (GroupPagesModel).
     GROUP_CALLED, INVITATION_FROM, INVITATION_TO, GROUP_NO_NAME, GROUP_MEMBER, GROUP_NOT_MEMBER, GROUP_ONLY_YOU, GROUP_NOBODY_IN_REACH,
     MEMBER_YOU, MEMBER_ADMIN, MEMBER_THIS_PHONE, MEMBER_BLOCKED, MEMBER_IN_REACH, MEMBER_NO_PATH, MEMBER_INTRODUCED,
@@ -247,14 +249,16 @@ internal object ChatsModel {
         val author = row.author?.let { input.names[it] }?.let { FeedText.clean(it, GroupsUse.NAME_CAP) }?.takeIf { it.isNotBlank() }
         val preview = row.preview.ifBlank { texts.text(ChatsMsg.NO_MESSAGES) }.let { if (author != null) "$author: $it" else it }
         val description = sentences(
-            listOfNotNull(name, texts.text(ChatsMsg.GROUP).takeIf { row.key.group }, reachText).joinToString(", "),
+            listOfNotNull(name, texts.text(ChatsMsg.MUTED).takeIf { row.muted },
+                texts.text(ChatsMsg.GROUP).takeIf { row.key.group }, reachText).joinToString(", "),
             preview,
             listOfNotNull(time.takeIf { it.isNotEmpty() }, state?.lowercase() ?: texts.text(ChatsMsg.DELIVERED).takeIf { delivered(row) })
                 .joinToString(", "),
             unread?.let { texts.plural(ChatsPlural.UNREAD, it, it) },
         )
         return ChatsItem.Chat("chat:" + row.key.storageKey, row.key, name, preview, time, state, ink,
-            unread?.let { if (it > MOST_UNREAD) "$MOST_UNREAD+" else it.toString() }, unread != null, dots, description)
+            unread?.let { if (it > MOST_UNREAD) "$MOST_UNREAD+" else it.toString() },
+            unread != null && !row.muted, row.muted, dots, description)
     }
 
     /** Of a chat row's width, the most that the time and the state on its right may take, so that the name keeps room. */

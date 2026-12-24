@@ -23,6 +23,16 @@ import java.time.ZoneId
 import java.util.Locale
 
 /**
+ * Whether the sheet's message is really gone from a successfully read [page]: retracted, or not
+ * on the page any more. A null page (no read yet, or a failed read) keeps the sheet. Pure.
+ */
+internal fun sheetMessageGone(page: GroupChat.Page?, id: String): Boolean {
+    if (page == null) return false
+    val message = page.messages.firstOrNull { it.id == id } ?: return true
+    return message.text == null
+}
+
+/**
  * One chat, with one person or a group (D-56, mine/chat-light.png): the name and the path at the top, the messages one
  * page at a time, and for an own message what happened to it. [ChatModel] decides what is shown, ChatViews.kt draws it.
  * While the chat is in front the node is asked about the path to the person (with `watching`, so that it looks for
@@ -52,6 +62,8 @@ class GroupChatActivity : Activity() {
     private lateinit var rows: ChatRows
     private lateinit var write: ChatWriteBar
     private lateinit var returnNote: TextView
+    /** The one link sheet (or chooser) of this chat; dismissed on destroy and on retraction. */
+    private val linkSheets by lazy { LinkSheets(look) }
     private var names = emptyMap<String, String>()
     private var page: GroupChat.Page? = null
     private val opened = mutableSetOf<String>()
@@ -204,6 +216,11 @@ class GroupChatActivity : Activity() {
         askReach()
     }
 
+    override fun onDestroy() {
+        if (::look.isInitialized) linkSheets.dismiss()
+        super.onDestroy()
+    }
+
     override fun onPause() {
         active = false
         ++reading
@@ -284,6 +301,11 @@ class GroupChatActivity : Activity() {
         header.bind(screen.header)
         if (write.input.hint?.toString() != screen.hint) write.input.hint = screen.hint
         rows.show(screen.items)
+        // A sheet whose message was retracted (or paged away) closes with it; a failed page
+        // read (page null) keeps it, because the message may still be there.
+        linkSheets.messageId?.let { sheetFor ->
+            if (sheetMessageGone(page, sheetFor)) linkSheets.dismiss()
+        }
         unreadViews = rows.unread().filterValues { it !in marked }.toMutableMap()
     }
 
@@ -483,6 +505,12 @@ class GroupChatActivity : Activity() {
             if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.S_V2) Toast.makeText(this@GroupChatActivity, R.string.chat_screen_copied, Toast.LENGTH_SHORT).show()
         }
 
+        override fun openLinks(id: String, links: List<LinkText.Link>) {
+            if (links.isEmpty() || linkSheets.showing()) return
+            if (links.size == 1) routeLink(id, links.single())
+            else linkSheets.choose(this@GroupChatActivity, id, links) { routeLink(id, it) }
+        }
+
         override fun retract(id: String) {
             page?.messages?.firstOrNull { it.id == id && it.canRetract }?.let { confirmRetract(it) }
         }
@@ -502,12 +530,50 @@ class GroupChatActivity : Activity() {
         }
     }
 
+    /**
+     * One tapped link (design B): a Pathweft invite goes to the invite page in memory only, never
+     * to a browser and with no sheet (the page is its own check; a refused one says bad there).
+     * Every other link waits for **Open** on its sheet. Nothing is logged.
+     */
+    private fun routeLink(id: String, link: LinkText.Link) {
+        if (isFinishing || isDestroyed) return
+        if (link.invite) openInviteLink(InviteLink.parse(link.url))
+        else linkSheets.show(this, id, link)
+    }
+
     private fun menu() {
-        val entries = if (key.group) listOf(Triple(R.id.chat_group_details, R.string.chat_screen_group_details) {
-            startActivity(Intent(this, GroupDetailActivity::class.java)
-                .putExtra(GroupDetailActivity.EXTRA_GROUP, key.id).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP))
-        }) else listOf(Triple(R.id.chat_delete, R.string.chat_delete) { confirmDelete() })
+        // Mute or Unmute, from the ⋮ menu only (D-99): Mute then Delete chat for a person, Group details then
+        // Mute for a group; hidden in a group the person left, where nothing new can arrive.
+        val owner = NodeController.publicIdentity.optString("id")
+        val muted = owner.isNotEmpty() && MutedChatsStore.isMuted(this, owner, key)
+        val mute = Triple(R.id.chat_mute, if (muted) R.string.chat_screen_unmute else R.string.chat_screen_mute) {
+            setMuted(!muted)
+        }
+        val entries = if (key.group) {
+            val details = Triple(R.id.chat_group_details, R.string.chat_screen_group_details) {
+                startActivity(Intent(this, GroupDetailActivity::class.java)
+                    .putExtra(GroupDetailActivity.EXTRA_GROUP, key.id).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP))
+            }
+            if (notMember) listOf(details) else listOf(details, mute)
+        } else listOf(mute, Triple(R.id.chat_delete, R.string.chat_delete) { confirmDelete() })
         showChatMenu(header.menu, look, entries)
+    }
+
+    /** Mute or unmute this chat on the worker; a failed save says so and changes nothing. */
+    private fun setMuted(on: Boolean) {
+        NodeController.setMuted(key, on) { saved ->
+            runOnUiThread {
+                // A failed save is told even when this screen was closed at once.
+                if (!saved) {
+                    Toast.makeText(applicationContext, R.string.settings_not_saved, Toast.LENGTH_LONG).show()
+                    return@runOnUiThread
+                }
+                if (isDestroyed || isFinishing) return@runOnUiThread
+                Toast.makeText(this,
+                    if (on) R.string.chat_screen_muted_done else R.string.chat_screen_unmuted_done,
+                    Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     private fun send() {

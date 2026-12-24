@@ -88,6 +88,23 @@ pub(super) struct Contact {
     /// One offer received while internet chat was off here, kept bounded.
     #[serde(default)]
     pub pending_offer: Option<super::offers::PendingOffer>,
+    /// E-90 (round 2): the peer descriptors the peer may already hold from
+    /// invite approvals of a contact that was already live -- at most two,
+    /// newest last (`RepairCandidate`). After a Reply expiry `peer` is
+    /// restored to the previous descriptor, so a late confirmation, echo or
+    /// data under either candidate key can still complete the pairing.
+    /// Dropped at each candidate's own expiry, on revoke/block/stop, and
+    /// when the peer definitively moves past them. Ignored by older binaries.
+    #[serde(default)]
+    pub repair_candidates: Vec<RepairCandidate>,
+}
+/// One approved peer descriptor the peer may hold, with our descriptor as it
+/// was at that approval (so completion only ends `updating` when ours has
+/// not changed since -- LOW5).
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct RepairCandidate {
+    pub peer: Signed,
+    pub ours: Signed,
 }
 impl Contact {
     pub fn check(&self, d: &Descriptor) -> Result<bool> {
@@ -117,6 +134,55 @@ impl Contact {
     /// Generation whose key the peer currently knows for our side.
     pub fn seal_generation(&self, ours: &Descriptor) -> u64 {
         self.seal.unwrap_or(ours.generation)
+    }
+    /// Remember an approved peer descriptor the peer may hold (at most two;
+    /// the oldest is dropped when a third arrives).
+    pub fn push_repair_candidate(&mut self, entry: RepairCandidate) {
+        self.repair_candidates.push(entry);
+        while self.repair_candidates.len() > 2 {
+            self.repair_candidates.remove(0);
+        }
+    }
+    /// Drop every repair candidate at or before `d` (the peer has
+    /// definitively moved past them). Newer candidates are kept.
+    pub fn drop_repair_through(&mut self, d: &Descriptor) {
+        self.repair_candidates.retain(|e| {
+            e.peer
+                .historical()
+                .is_ok_and(|cd| (cd.generation, cd.sequence) > (d.generation, d.sequence))
+        });
+    }
+    /// Drop a held relay change at or before `d`; a newer one is kept (LOW7).
+    pub fn drop_proposed_through(&mut self, d: &Descriptor) {
+        if let Some(p) = &self.proposed
+            && let Ok(pd) = p.historical()
+            && (pd.generation, pd.sequence) <= (d.generation, d.sequence)
+        {
+            self.proposed = None;
+        }
+    }
+    /// LOW5: completing through a candidate ends `updating` only when our
+    /// descriptor is still exactly the one that candidate's approval sent.
+    /// Changed case (round 3 B): seal with the entry's generation (the key
+    /// the peer holds for us from that approval), unless it is the current
+    /// generation, and clear the retry timer so the next update goes now.
+    pub fn confirm_if_ours_unchanged(&mut self, entry: &RepairCandidate) {
+        if self
+            .ours
+            .as_ref()
+            .is_some_and(|o| o.bytes == entry.ours.bytes)
+        {
+            self.confirm_update();
+            return;
+        }
+        let entry_gen = entry.ours.historical().map(|d| d.generation).ok();
+        let current_gen = self
+            .ours
+            .as_ref()
+            .and_then(|o| o.historical().ok())
+            .map(|d| d.generation);
+        self.seal = entry_gen.filter(|g| Some(*g) != current_gen);
+        self.update_retry = None;
     }
     pub fn start_update(&mut self, now: u64) {
         self.updating = true;
@@ -157,6 +223,7 @@ impl State {
         c.setup_stop = Some(true);
         c.offer = None;
         c.pending_offer = None;
+        c.repair_candidates.clear();
         c.confirm_update();
         self.exchanges.retain(|e| e.pin != pin);
         for i in &mut self.invites {
@@ -409,6 +476,7 @@ impl TransportStore {
                     &d,
                     URL_SAFE_NO_PAD.decode(text.rsplit('/').next().unwrap())?,
                 )?;
+                c.drop_repair_through(&d);
                 // An out-of-band exchange is the recovery path for a stuck
                 // update, but only if ours went the other way after it began.
                 c.proposed = None;
@@ -839,6 +907,7 @@ fn approve_held(
         if d.identity != pin || d.target != st.owner.node_id() || c.accept(&d, p.bytes).is_err() {
             return Ok(None);
         }
+        c.drop_repair_through(&d);
     }
     // The peer set up again with new keys (Stop -> Set up): accepting a
     // strictly newer generation leaves the peer's rollback floor above our

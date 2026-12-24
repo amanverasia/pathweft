@@ -49,27 +49,41 @@ internal object ChatNotifications {
      * silent nameless update (no actions; a group summary, muted by GROUP_ALERT_CHILDREN so it never sounds),
      * and 600 ms after that cancel
      * again; if it is still showing 600 ms later, repeat once. Raising [id3Posts] on every real id-3 post
-     * and checking it under the same lock means a newer alert is never replaced or removed. Below API 35 the
-     * plain cancel suffices. Only the newest pending removal runs.
+     * and checking it under the same lock means a newer alert is never replaced or removed. Only the newest
+     * pending removal runs.
+     *
+     * Below API 35 a plain cancel is enough for a notice nobody replied to, so the steps above run there
+     * only when [afterReply] says this removal follows a direct reply on this notice ([cancelFor]). There
+     * SystemUI itself keeps such a notice in the shade after the cancel, although it is no longer listed as
+     * active, so "still showing" cannot be asked from the active notices: the update is posted anyway (the
+     * generation/posts checks still protect a newer alert and a "Reply not sent" notice posted since), and
+     * only one such round runs — posting the update again after it already removed the row would show a
+     * false "New message" notice for a moment. A plain cancel below API 35 does not raise the removal
+     * generation, so it cannot supersede a pending reply removal (opening the chats or tapping Mark as read
+     * on the leftover row); the posts check still protects a newer alert.
      */
-    fun cancelMessage(context: Context) {
+    fun cancelMessage(context: Context, afterReply: Boolean = false) {
         val manager = context.getSystemService(NotificationManager::class.java)
         val (generation, posts) = synchronized(postLock) {
             manager.cancel(MESSAGES)
-            ++removalGeneration to id3Posts
+            if (Build.VERSION.SDK_INT >= 35 || afterReply) ++removalGeneration
+            removalGeneration to id3Posts
         }
-        if (Build.VERSION.SDK_INT < 35) return
-        mainHandler.postDelayed({ updateThenCancel(context, generation, posts, round = 1) }, 400)
+        if (Build.VERSION.SDK_INT >= 35) {
+            mainHandler.postDelayed({ updateThenCancel(context, generation, posts, round = 1) }, 400)
+        } else if (afterReply) {
+            mainHandler.postDelayed({ updateThenCancel(context, generation, posts, round = 1, forced = true) }, 400)
+        }
     }
 
-    private fun updateThenCancel(context: Context, generation: Int, posts: Int, round: Int) {
+    private fun updateThenCancel(context: Context, generation: Int, posts: Int, round: Int, forced: Boolean = false) {
         val manager = context.getSystemService(NotificationManager::class.java)
         val proceed = synchronized(postLock) {
             if (generation != removalGeneration || posts != id3Posts) return@synchronized false
-            if (!isMessageShowing(context)) return@synchronized false
+            if (!forced && !isMessageShowing(context)) return@synchronized false
             val open = PendingIntent.getActivity(context, MESSAGES, Intent(context, InboxActivity::class.java),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-            val update = Notification.Builder(context, "chat_messages")
+            val builder = Notification.Builder(context, "chat_messages")
                 .setSmallIcon(R.drawable.ic_pathweft)
                 .setContentTitle(context.getString(R.string.inbox_new_message))
                 .setContentText(context.getString(R.string.inbox_open))
@@ -80,22 +94,26 @@ internal object ChatNotifications {
                 .setGroupAlertBehavior(Notification.GROUP_ALERT_CHILDREN)
                 .setContentIntent(open)
                 .setAutoCancel(true)
-                .build()
+            // A forced update exists only to clear the retained row on this phone; never bridge it elsewhere.
+            if (forced) builder.setLocalOnly(true)
+            val update = builder.build()
             try { manager.notify(MESSAGES, update) } catch (_: SecurityException) { /* Permission changed. */ }
             true
         }
         if (!proceed) return
-        mainHandler.postDelayed({ cancelAgain(context, generation, posts, round) }, 600)
+        mainHandler.postDelayed({ cancelAgain(context, generation, posts, round, forced) }, 600)
     }
 
-    private fun cancelAgain(context: Context, generation: Int, posts: Int, round: Int) {
+    private fun cancelAgain(context: Context, generation: Int, posts: Int, round: Int, forced: Boolean = false) {
         val manager = context.getSystemService(NotificationManager::class.java)
         val proceed = synchronized(postLock) {
             if (generation != removalGeneration || posts != id3Posts) return@synchronized false
             manager.cancel(MESSAGES)
             true
         }
-        if (!proceed || round >= 2) return
+        // Forced (below API 35 after a reply) runs one round only: a second update post would re-show a
+        // false nameless notice after the first round already removed the row.
+        if (!proceed || forced || round >= 2) return
         mainHandler.postDelayed({
             val stillShowing = synchronized(postLock) {
                 generation == removalGeneration && posts == id3Posts && isMessageShowing(context)
@@ -247,10 +265,13 @@ internal object ChatNotifications {
     /** A "Reply not sent" notice is the one showing on id 3 right now. */
     fun failureNoticeShowing(context: Context): Boolean = currentFailedToken(context) != null
 
-    /** Cancel the message notice (id 3), but only if a showing "Reply not sent" notice belongs to this reply. */
+    /** Cancel the message notice (id 3), but only if a showing "Reply not sent" notice belongs to this reply.
+     * This removal follows a reply typed into that notice (or a late or repeated result of one), so below
+     * API 35 it takes the forced steps of [cancelMessage] that a plain cancellation (chats opened, marked
+     * read) must not. */
     fun cancelFor(context: Context, token: String) {
         if (!NoticeReply.ownsShownNotice(currentFailedToken(context), token)) return
-        cancelMessage(context)
+        cancelMessage(context, afterReply = true)
         ReplyDrafts.setFailedToken(context, null)
     }
 }

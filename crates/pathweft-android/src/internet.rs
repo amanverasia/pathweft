@@ -115,6 +115,7 @@ async fn summary(store: &TransportStore, at: u64) -> anyhow::Result<Summary> {
     for pin in &snap.stopped {
         states.insert(*pin, ("stopped", 0));
     }
+    out.needed.extend(snap.candidate_relays.iter().cloned());
     // An already-active contact stays active (and in reach) while a relay
     // change awaits consent; the change itself still counts below.
     for b in &snap.bindings {
@@ -1444,4 +1445,78 @@ fn command(bridge: &mut Bridge, dir: &Path, op: &str, payload: &str) -> Outcome<
         shared.wake.notify_one();
     }
     Ok(result)
+}
+
+#[cfg(test)]
+#[test]
+fn summary_needed_includes_candidate_relays() {
+    use pathweft_core::internet::nip59;
+    use pathweft_node::internet::{core_adapter::CoreEventVerifier, relay_session::EventVerifier};
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        const NOW: u64 = 1_800_000_000;
+        let relays = vec!["wss://a.org/".to_string()];
+        let cand = vec!["wss://cand.example.org/".to_string()];
+        let root = std::env::temp_dir().join(format!("pw-android-e90r3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (ia, ib) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let apin = ia.public_key();
+        let (sa, sb) = (
+            TransportStore::new(&root, Arc::new(ia)),
+            TransportStore::new(&root, Arc::new(ib)),
+        );
+        // Two stores share the root; identities differ, so directories differ.
+        sa.enroll().await.unwrap();
+        sb.enroll().await.unwrap();
+        async fn deliver(store: &TransportStore, w: &ControlWork, at: u64) -> Option<ControlWork> {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            let v = CoreEventVerifier::live(store.clone(), tx);
+            let gift = nip59::wrap(&w.signer, &w.recipient, &w.body, at).unwrap();
+            let event: Value = serde_json::from_str(gift.event_json().unwrap()).unwrap();
+            assert!(v.verify(event, at).await.unwrap().is_none());
+            store
+                .receive(rx.try_recv().unwrap(), false, at)
+                .await
+                .unwrap()
+        }
+        // Pair A-B.
+        let invite = sa.invite_create(relays.clone(), 3600, NOW).await.unwrap();
+        let intro = sb
+            .invite_accept(&invite.text, apin, relays.clone(), NOW)
+            .await
+            .unwrap();
+        deliver(&sa, &intro, NOW).await;
+        let req = sa.requests(NOW).await.unwrap()[0].id;
+        let approval = sa
+            .request_decide(req, Some(relays.clone()), NOW)
+            .await
+            .unwrap()
+            .unwrap();
+        let confirm = deliver(&sb, &approval, NOW).await.unwrap();
+        deliver(&sa, &confirm, NOW).await;
+        // Second invite: B advertises a candidate-only relay; approved, never delivered.
+        let invite2 = sa.invite_create(relays.clone(), 60, NOW).await.unwrap();
+        let intro2 = sb
+            .invite_accept(&invite2.text, apin, cand.clone(), NOW)
+            .await
+            .unwrap();
+        deliver(&sa, &intro2, NOW).await;
+        let req2 = sa.requests(NOW).await.unwrap()[0].id;
+        let _approval2 = sa
+            .request_decide(req2, Some(relays.clone()), NOW)
+            .await
+            .unwrap()
+            .unwrap();
+        let now = invite2.expires + 10;
+        sa.retries(now).await.unwrap(); // saved restore; candidate exists on A
+        let snap = sa.snapshot(now).await.unwrap();
+        assert_eq!(snap.candidate_relays, cand);
+        assert_ne!(snap.bindings[0].remote.relays, cand);
+        let sum = summary(&sa, now).await.unwrap();
+        assert!(
+            sum.needed.contains("wss://cand.example.org/"),
+            "needed includes candidate relays"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    });
 }

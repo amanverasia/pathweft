@@ -87,8 +87,12 @@ internal fun inviteNameConflict(contacts: List<String>, names: Map<String, Strin
     return Contacts.similar(contacts, names, key, label)
 }
 
-/** Open the invite page for a link already checked by [InviteLink]: pasted text and scans come this way, through the same memory hand-over as a tapped link. */
-internal fun android.app.Activity.openInviteLink(link: InviteLink) {
+/**
+ * Open the invite page for a link already checked by [InviteLink]: pasted text and scans come this
+ * way, through the same memory hand-over as a tapped link. A null [link] is a refused invite
+ * (a tapped `pathweft.com/i` address that [InviteLink.parse] refused): the page then says so.
+ */
+internal fun android.app.Activity.openInviteLink(link: InviteLink?) {
     InviteLinkHandover.hand(link)
     startActivity(Intent(this, InviteOpenActivity::class.java)
         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))

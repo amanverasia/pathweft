@@ -113,6 +113,22 @@ class ChatInboxTest {
         assertEquals(setOf("g" to "yes"), ChatInbox.readyInvites(result, "our.chat", 100))
     }
 
+    /** D-99: muted rows keep their own count, but the snapshot total — the badge on every screen — leaves them out. */
+    @Test fun mutedChatsStayOutOfTheUnreadTotalButKeepTheirOwnCount() {
+        val muted = ChatInbox.row(contact, null, JSONObject("""{"incoming":["m1","m2"],
+            "last":{"kind":"message","text":"hello","author":"a","received_at_ms":1}}"""), "me", emptySet(), muted = true)
+        val loud = ChatInbox.row(group, "Team", JSONObject("""{"incoming":["m1"],
+            "last":{"kind":"message","text":"hi","author":"b","received_at_ms":2}}"""), "me", emptySet())
+        assertTrue(muted.muted)
+        assertEquals(2, muted.unread)
+        assertFalse(loud.muted)
+        assertEquals(1, loud.unread)
+        // Only the unmuted row counts towards the total every badge reads.
+        assertEquals(1, ChatInbox.Snapshot(listOf(muted, loud), listOf("a"), 0, false).unread)
+        assertEquals(0, ChatInbox.Snapshot(listOf(muted), listOf("a"), 0, false).unread)
+        assertEquals(3, ChatInbox.Snapshot(listOf(muted.copy(muted = false), loud), listOf("a"), 0, false).unread)
+    }
+
     @Test fun exportedProviderDoesNotAcceptPrivateChatCommands() {
         for (method in listOf("personal_messages", "group_activity")) {
             assertThrows(method, IllegalStateException::class.java) {

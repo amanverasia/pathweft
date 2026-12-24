@@ -105,13 +105,29 @@ class MessageNoticeTest {
         assertTrue(compact.contains("setDeleteIntent(delete)"))
         // Id 3 removal (Android 17): cancel at once, then at +400 ms a silent group-summary update, then
         // 600 ms later cancel again, guarded by the id-3 post counter under one lock. No timeout alarm.
+        // Below API 35 the same steps run only forced, and only when the removal follows a direct reply
+        // (cancelFor): SystemUI keeps such a notice in the shade although it is no longer listed active.
+        // A plain cancel there does not raise the removal generation, so it cannot supersede a pending
+        // reply removal, and a forced removal runs one round only (a second post would re-show a false
+        // "New message" notice). The spent-token cleanup in NodeController.readNotice is a reply removal too.
         assertTrue(compact.contains("manager.cancel(MESSAGES)"))
         assertTrue(compact.contains("postDelayed({updateThenCancel(context,generation,posts,round=1)},400)"))
         assertTrue(compact.contains("setGroupSummary(true)"))
         assertTrue(compact.contains("setGroupAlertBehavior(Notification.GROUP_ALERT_CHILDREN)"))
         assertTrue(compact.contains("setOnlyAlertOnce(true)"))
         assertFalse(compact.contains("setTimeoutAfter"))
-        assertTrue(compact.contains("Build.VERSION.SDK_INT<35"))
+        assertTrue(compact.contains("Build.VERSION.SDK_INT>=35"))
+        assertTrue(compact.contains(
+            "elseif(afterReply){mainHandler.postDelayed({updateThenCancel(context,generation,posts,round=1,forced=true)},400)}"))
+        assertTrue(compact.contains("if(!forced&&!isMessageShowing(context))"))
+        assertTrue(compact.contains("if(Build.VERSION.SDK_INT>=35||afterReply)++removalGeneration"))
+        assertTrue(compact.contains("if(!proceed||forced||round>=2)return"))
+        assertTrue(compact.contains("if(forced)builder.setLocalOnly(true)"))
+        assertTrue(compact.contains("cancelMessage(context,afterReply=true)"))
+        val readNotice = File("src/main/java/org/estudely/pathweft/NodeController.kt").readText()
+            .substringAfter("internal fun readNotice").substringBefore("internal fun replyNotice")
+        assertTrue("readNotice ends a spent-token leftover with the reply removal steps",
+            readNotice.contains("ChatNotifications.cancelMessage(context, afterReply = true)"))
         assertTrue(compact.contains("Intent(context,ClearFailedReceiver::class.java).setAction(token)"))
         // The receiver reads the typed text from the RemoteInput results, under the token only, and logs nothing.
         val receiver = File("src/main/java/org/estudely/pathweft/MessageNotice.kt").readText()
@@ -120,6 +136,42 @@ class MessageNoticeTest {
         assertTrue(receiver.contains("getCharSequence(NoticeReply.REPLY_KEY)"))
         assertFalse(receiver.contains("Log."))
     }
+
+    @Test fun aMutedChatStaysOutOfTheSnapshotAndIsNeverNamed() {
+        val notice = MessageNotice()
+        // A muted chat is not covered, however much is unread in it…
+        assertFalse(notice.include(personal, setOf("p1", "p2"), emptySet(), muted = true))
+        assertTrue(notice.empty)
+        // …and an unmuted chat still is, as before.
+        assertTrue(notice.include(group, setOf("g1"), emptySet()))
+        assertEquals(setOf(group), MessageNotice.covered(notice.encode(), notice.token)!!.keys)
+    }
+
+    @Test fun oneMutedAndOneUnmutedChatGiveAOneChatPlanWithReplyForTheUnmutedOne() {
+        val notice = MessageNotice()
+        notice.include(personal, setOf("p1"), emptySet(), muted = true)
+        notice.include(group, setOf("g1"), emptySet())
+        notice.includeName(group, "Walkers")
+        val encoded = notice.encode()
+        val covered = MessageNotice.covered(encoded, notice.token)!!
+        // The muted chat is not counted, not named and offers no Reply; the one left is a one-chat plan.
+        assertEquals(mapOf(group to setOf("g1")), covered)
+        assertEquals(mapOf(group to "Walkers"), MessageNotice.savedNames(encoded))
+        val plan = NoticeReply.plan(true, notice.token, false,
+            covered.keys.map { it to MessageNotice.savedNames(encoded)[it] })
+        assertEquals(NoticeReply.TitleKind.IN, plan.kind)
+        assertEquals("Walkers", plan.name)
+        assertEquals(1, plan.chats)
+        assertTrue(plan.reply)
+        // And Mark as read over this snapshot leaves the muted chat's messages unread: it covers only the group.
+        val prefs = mapOf(MessageNotice.PREF to encoded)
+        val changes = MessageNotice.changes(prefs, notice.token) { null }
+        assertEquals(setOf("g1"), ChatInbox.ids(JSONArray(changes.getValue(group.storageKey))))
+        assertFalse(changes.containsKey(personal.storageKey))
+    }
+
+    // Muting while a notice shows (the drop, the failure notice) is covered behaviourally on device by
+    // MuteNoticeTest; the snapshot side of it is the muted-include cases above.
 
     @Test fun removingAChatFromTheSnapshotLeavesTheOthersWithoutItsName() {
         val notice = MessageNotice()

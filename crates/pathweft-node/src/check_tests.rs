@@ -444,6 +444,7 @@ async fn off_stops_the_pair_and_a_probe_to_an_off_phone_is_answered_once_a_day()
         .check_queue(
             a.id,
             wire_text("probe", &b_tester, false, Some(99), Some(43_000)),
+            PROBE_TTL_MS, // iroh trial (D-97)
         )
         .await
         .unwrap();
@@ -461,6 +462,7 @@ async fn off_stops_the_pair_and_a_probe_to_an_off_phone_is_answered_once_a_day()
         .check_queue(
             a.id,
             wire_text("probe", &b_tester, false, Some(100), Some(43_000)),
+            PROBE_TTL_MS, // iroh trial (D-97)
         )
         .await
         .unwrap();
@@ -807,6 +809,7 @@ async fn check_rows_are_never_dropped_off_at_a_mailbox() {
         .check_queue(
             b.id,
             wire_text("probe", "ABCDEFGH", false, Some(1), Some(100)),
+            PROBE_TTL_MS, // iroh trial (D-97)
         )
         .await
         .unwrap();

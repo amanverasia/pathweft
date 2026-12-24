@@ -21,7 +21,7 @@ internal object ChatXmlTexts : ChatTexts {
     val ownStrings = HashSet<String>()
 
     init {
-        for (file in listOf("chat_screen.xml", "groups.xml", "chat.xml")) {
+        for (file in listOf("chat_screen.xml", "groups.xml", "chat.xml", "links.xml")) {
             val root = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(File("src/main/res/values/$file")).documentElement
             for (index in 0 until root.childNodes.length) {
                 val node = root.childNodes.item(index) as? Element ?: continue
@@ -799,7 +799,8 @@ class ChatModelTest {
         // Nothing in the file is left without a use, except what the activity writes itself.
         val used = ChatMsg.values().map(::chatTextName) + ChatPlural.values().map(::chatPluralName)
         assertEquals(setOf("chat_screen_back", "chat_screen_menu", "chat_screen_group_details", "chat_screen_report", "chat_screen_bytes",
-            "chat_screen_busy", "chat_screen_options", "chat_screen_copy", "chat_screen_copy_label", "chat_screen_copied"),
+            "chat_screen_busy", "chat_screen_options", "chat_screen_copy", "chat_screen_copy_label", "chat_screen_copied",
+            "chat_screen_mute", "chat_screen_unmute", "chat_screen_muted_done", "chat_screen_unmuted_done"),
             ChatXmlTexts.ownStrings - used.toSet())
     }
 
@@ -848,9 +849,10 @@ class ChatModelTest {
     @Test fun theMenuOfAHeldMessageCopiesAndReportsWhatItShows() {
         val done = mutableListOf<String>()
         val copy: (String) -> Unit = { text -> done += "copy $text" }
+        val openLinks: (String, List<LinkText.Link>) -> Unit = { id, links -> done += "links $id ${links.map { it.url }}" }
         val report: (String, String) -> Unit = { about, id -> done += "report $about, $id" }
         var now: ChatItem.Say? = inGroup(page = page(message("t", author = ravi))).say("t")
-        val menu = chatSayMenu(now!!.options, copy, report) { now }
+        val menu = chatSayMenu(now!!.options, copy, openLinks, report) { now }
         assertEquals(listOf(R.id.chat_copy to R.string.chat_screen_copy, R.id.chat_report to R.string.chat_screen_report),
             menu.map { it.first to it.second })
         for (row in menu) row.third()
@@ -862,10 +864,94 @@ class ChatModelTest {
         assertEquals(emptyList<String>(), done)
         // An own message offers Copy alone.
         val own = personal(page = page(message("m"))).say("m")
-        val ownMenu = chatSayMenu(own.options, copy, report) { own }
+        val ownMenu = chatSayMenu(own.options, copy, openLinks, report) { own }
         assertEquals(listOf(R.id.chat_copy), ownMenu.map { it.first })
         ownMenu.single().third()
         assertEquals(listOf("copy Bring the big torch, it gets dark early."), done)
+    }
+
+    // Tappable links (design B): menu order, TalkBack's double tap, nothing in a retracted message.
+
+    @Test fun aMessageWithALinkOffersOpenLinkBetweenCopyAndReport() {
+        val text = "See https://example.com/a and http://b.example.org."
+        val own = personal(page = page(message("m", text = text))).say("m")
+        assertEquals(listOf(ChatOption.COPY, ChatOption.OPEN_LINK), own.options)
+        assertEquals(listOf("https://example.com/a", "http://b.example.org"), own.links.map { it.url })
+        assertEquals("https://example.com/a", text.substring(own.links[0].start, own.links[0].end))
+        assertEquals(text, own.copyText)
+        val received = personal(page = page(message("t", author = anna, text = text))).say("t")
+        assertEquals(listOf(ChatOption.COPY, ChatOption.OPEN_LINK, ChatOption.REPORT), received.options)
+        // The menu row for Open link hands over this message's links, and nothing once retracted.
+        val done = mutableListOf<String>()
+        val menu = chatSayMenu(received.options, { _ -> }, { id, links -> done += "$id ${links.map { it.url }}" }, { _, _ -> }) { received }
+        assertEquals(listOf(R.id.chat_copy, R.id.chat_open_link, R.id.chat_report), menu.map { it.first })
+        assertEquals(listOf(R.string.chat_screen_copy, R.string.link_menu, R.string.chat_screen_report), menu.map { it.second })
+        menu[1].third()
+        assertEquals(listOf("t [https://example.com/a, http://b.example.org]"), done)
+    }
+
+    @Test fun aRetractedMessageHasNoLinks() {
+        val screen = inGroup(page = page(message("m", text = null), message("r", author = ravi, text = null)))
+        assertEquals(emptyList<LinkText.Link>(), screen.say("m").links)
+        assertEquals(emptyList<ChatOption>(), screen.say("m").options)
+        assertEquals(emptyList<LinkText.Link>(), screen.say("r").links)
+        assertEquals(emptyList<ChatOption>(), screen.say("r").options)
+        // Even the menu row built for the message before its retraction opens nothing any more.
+        var now: ChatItem.Say? = screen.say("r")
+        var opened = false
+        val menu = chatSayMenu(listOf(ChatOption.OPEN_LINK), { _ -> }, { _, _ -> opened = true }, { _, _ -> }) { now }
+        menu.single().third()
+        assertFalse(opened)
+        now = inGroup(page = page(message("l", author = ravi, text = "https://example.com"))).say("l")
+        menu.single().third()
+        assertTrue(opened)
+    }
+
+    @Test fun talkBackNamesOpenLinkOnlyWhereTheTapOpensNothingElse() {
+        val text = "See https://example.com/a"
+        // A received personal message opens nothing today: its double tap is Open link.
+        val received = personal(page = page(message("t", author = anna, text = text))).say("t")
+        assertFalse(received.opens)
+        assertEquals(ChatXmlTexts.text(ChatMsg.TAP_OPEN_LINK), received.tapName)
+        assertEquals("Open link", received.tapName)
+        // Without a link there is no tap name, as before.
+        assertNull(personal(page = page(message("t", author = anna))).say("t").tapName)
+        // An own message keeps its details tap; Open link is in its menu instead.
+        val own = personal(page = page(message("m", text = text))).say("m")
+        assertTrue(own.opens)
+        assertEquals("Show what happened to it", own.tapName)
+        // A group message that can be retracted keeps "Show more".
+        val retractible = inGroup(page = page(message("t", author = ravi, text = text, canRetract = true))).say("t")
+        assertTrue(retractible.opens)
+        assertEquals("Show more", retractible.tapName)
+    }
+
+    @Test fun aClickWithoutTouchOpensAReceivedMessagesLinks() {
+        val one = LinkText.find("https://a.example.com").single()
+        val two = LinkText.find("https://b.example.org").single()
+        // Received (opens nothing else), one link: a click without touch opens it; several: all of them.
+        assertEquals(ChatTap.Links(listOf(one)), chatTap(opens = false, links = listOf(one), recent = false, onLink = null))
+        assertEquals(ChatTap.Links(listOf(one, two)), chatTap(opens = false, links = listOf(one, two), recent = false, onLink = null))
+        // A finger tap beside the link on such a bubble still does nothing, as today.
+        assertEquals(ChatTap.Nothing, chatTap(opens = false, links = listOf(one), recent = true, onLink = null))
+        // A finger tap on a link opens that link only, on any bubble.
+        assertEquals(ChatTap.Links(listOf(two)), chatTap(opens = false, links = listOf(one, two), recent = true, onLink = two))
+        assertEquals(ChatTap.Links(listOf(one)), chatTap(opens = true, links = listOf(one), recent = true, onLink = one))
+        // A bubble that opens details keeps its tap, with or without touch.
+        assertEquals(ChatTap.Toggle, chatTap(opens = true, links = listOf(one), recent = false, onLink = null))
+        assertEquals(ChatTap.Toggle, chatTap(opens = true, links = listOf(one), recent = true, onLink = null))
+        assertEquals(ChatTap.Nothing, chatTap(opens = false, links = emptyList(), recent = false, onLink = null))
+    }
+
+    @Test fun aFailedPageReadKeepsTheSheetButARetractionClosesIt() {
+        // No page (not read yet, or a failed read): the message may still be there, sheet stays.
+        assertFalse(sheetMessageGone(null, "m"))
+        assertFalse(sheetMessageGone(page(message("m", text = "https://example.com")), "m"))
+        assertFalse(sheetMessageGone(page(message("m"), message("x")), "m"))
+        // Retracted (no text) or gone from a successfully read page: the sheet closes.
+        assertTrue(sheetMessageGone(page(message("m", text = null)), "m"))
+        assertTrue(sheetMessageGone(page(message("x")), "m"))
+        assertTrue(sheetMessageGone(page(), "m"))
     }
 
     @Test fun aRetractedOrEmptyMessageHasNothingToCopy() {

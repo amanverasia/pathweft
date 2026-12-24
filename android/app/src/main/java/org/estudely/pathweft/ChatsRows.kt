@@ -233,7 +233,11 @@ internal class ChatRow(context: Context, private val look: Look, private val act
         addView(dots, LayoutParams(WRAP_CONTENT, MATCH_PARENT).apply { marginEnd = look.px(62f - 20f + DotsView.INSET - DotsView.WIDTH) })
         val column = LinearLayout(context).apply {
             orientation = VERTICAL
-            addView(name)
+            // Explicitly only as wide as the name (and its muted bell): the bell sits right after the name, not
+            // at the far end of the column. The column itself is still bounded by its share of the row, so a
+            // long name is cut before the bell. Gravity and text direction stay the defaults, so a name in the
+            // other direction aligns exactly as before.
+            addView(name, LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
             addView(preview, LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = look.px(1f) })
         }
         addView(column, LayoutParams(0, WRAP_CONTENT, 1f))
@@ -286,6 +290,25 @@ internal class ChatRow(context: Context, private val look: Look, private val act
         fittedTo = -1 // Other words may need another size.
         state.setTextColor(when (item.stateInk) { Ink.LIVE -> look.live; Ink.WAIT -> look.wait; Ink.SOFT -> look.soft })
         badge.showText(item.unread)
+        // A muted chat: the crossed-out bell (pw_soft, 16 dp growing with the text size) as the name's end
+        // drawable, so a long name is cut before the bell; and the count grey on pw_line instead of the path
+        // colour. Both are reset here, so a row reused for another chat never keeps them.
+        if (item.muted) {
+            val size = (look.px(16f) * resources.configuration.fontScale).toInt().coerceAtLeast(look.px(16f))
+            context.getDrawable(R.drawable.ic_chats_muted)?.mutate()?.apply {
+                setBounds(0, 0, size, size)
+                setTint(look.soft)
+                name.setCompoundDrawablesRelative(null, null, this, null)
+            }
+            name.compoundDrawablePadding = look.px(6f)
+            badge.setTextColor(look.soft)
+            badge.background = look.chatShape(look.line, 11f)
+        } else {
+            name.setCompoundDrawablesRelative(null, null, null, null)
+            name.compoundDrawablePadding = 0
+            badge.setTextColor(look.onLive)
+            badge.background = look.chatShape(look.live, 11f)
+        }
         contentDescription = item.description
     }
 }

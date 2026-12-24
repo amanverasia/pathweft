@@ -68,6 +68,9 @@ mod scoped_routes;
 // delivery check (D-94)
 #[path = "check.rs"]
 pub(crate) mod check;
+// iroh trial (D-97): direct-check rules without iroh; remove with direct_check.rs.
+#[path = "direct_check.rs"]
+pub(crate) mod direct_check;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(200);
@@ -1136,6 +1139,8 @@ pub(crate) struct State {
     inbox: Mutex<Inbox>,
     /// delivery check (D-94)
     check: Arc<check::CheckState>,
+    /// iroh trial (D-97): direct-check state; remove with direct_check.rs.
+    direct: Arc<direct_check::DirectState>,
     /// One personal conversation is deleted at a time (E-49).
     chat_deletion: Mutex<()>,
     apps: Option<Arc<Mutex<Registry>>>,
@@ -1426,6 +1431,8 @@ impl State {
             crate::groups::Groups::new(&config.control_socket, owner, config.public_relay)?;
         // delivery check (D-94)
         let check = check::CheckState::open(&config.control_socket, owner, &identity, None);
+        // iroh trial (D-97): own sealed store; off unless its own switch says on.
+        let direct = direct_check::DirectState::open(&config.control_socket, owner, &identity);
         Ok(Self {
             name: config.name.clone(),
             group_network: groupnet::Network::open(
@@ -1478,6 +1485,8 @@ impl State {
             inbox: Mutex::new(inbox),
             // delivery check (D-94)
             check,
+            // iroh trial (D-97)
+            direct,
             chat_deletion: Mutex::new(()),
             apps: None,
             app_queue_lock: tokio::sync::Mutex::new(()),
@@ -1655,6 +1664,7 @@ impl State {
             let cancel = outbox.cancel_waiting_for_contact(contact, outbox::now_ms().unwrap_or(0));
             (added, cancel)
         };
+        self.direct.wake.notify_one(); // iroh trial (D-97): settle any run (H4)
         let key = self.contact(&contact);
         let is_mailbox_route = self
             .mailbox_route_contacts
@@ -1864,6 +1874,7 @@ impl State {
             );
         }
         self.outbox_wake.notify_one();
+        self.direct.wake.notify_one(); // iroh trial (D-97): settle any run (H4)
         let invitations = self.close_invitations_with(contact).await?;
         let mut result = json!({
             "contact": contact,
@@ -10480,12 +10491,17 @@ impl Node {
     }
 
     pub async fn shutdown(mut self) -> Result<()> {
+        self.state.direct_stop_all(); // iroh trial (D-97): stop a runner call (M10)
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
         if let Some(job) = self.job.take() {
             job.await.context("node task failed")??;
         }
+        // iroh trial (D-97): again after the node task ends, so a pass that
+        // was in progress during the first stop cannot leave a runner call
+        // running past shutdown (Low).
+        self.state.direct_stop_all();
         self.state.save_reached();
         Ok(())
     }
@@ -11315,6 +11331,18 @@ async fn serve(
                     _ = node.check.wake.notified() => {},
                 }
                 node.check_pass().await;
+            }
+        });
+    }
+    // iroh trial (D-97): the direct pass (run timers, schedule). No ticker (H1):
+    // it waits only on wake-ups (arrivals, runner online/finish, the 5 s check
+    // loop after its pass, block/removal, shutdown). Remove with direct_check.rs.
+    {
+        let node = state.clone();
+        background_jobs.spawn(async move {
+            loop {
+                node.direct.wake.notified().await;
+                node.direct_pass().await;
             }
         });
     }

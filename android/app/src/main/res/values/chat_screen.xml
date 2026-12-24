@@ -138,6 +138,10 @@
     <string name="chat_screen_back">Back</string>
     <string name="chat_screen_menu">More options</string>
     <string name="chat_screen_group_details">Group details</string>
+    <string name="chat_screen_mute">Mute</string>
+    <string name="chat_screen_unmute">Unmute</string>
+    <string name="chat_screen_muted_done">Muted. New messages arrive without a notification.</string>
+    <string name="chat_screen_unmuted_done">Unmuted.</string>
     <string name="chat_screen_report">Report this message</string>
     <!-- Holding a message (E-75): a menu with Copy, and Report for someone else's message. TalkBack reads the first
          after "Double-tap and hold to". -->

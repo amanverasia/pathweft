@@ -23,11 +23,14 @@ internal object ChatInbox {
         /** Sent, and its lifetime ended without a receipt: nothing sends it again (`gave_up`, D-56). */
         val gaveUp: Boolean = false,
         val member: Boolean = true,
+        /** [muted] chats keep their unread count on their row, but the badge totals below leave them out (D-99). */
+        val muted: Boolean = false,
     )
     data class Snapshot(
         val rows: List<Row>, val contacts: List<String>, val invitations: Int, val incomplete: Boolean,
     ) {
-        val unread: Int get() = rows.sumOf { it.unread }
+        /** The badge total on every screen: only unmuted rows count, so muting corrects it everywhere at once. */
+        val unread: Int get() = rows.filterNot { it.muted }.sumOf { it.unread }
     }
 
     fun ids(array: JSONArray?): Set<String> = buildSet {
@@ -52,7 +55,8 @@ internal object ChatInbox {
         return JSONArray(next.sortedBy { if (it in live) 2 else if (it in viewed) 1 else 0 }.takeLast(cap)).toString()
     }
 
-    fun row(key: ChatKey, name: String?, result: JSONObject, owner: String, seen: Set<String>, member: Boolean = true): Row {
+    fun row(key: ChatKey, name: String?, result: JSONObject, owner: String, seen: Set<String>, member: Boolean = true,
+            muted: Boolean = false): Row {
         val last = result.optJSONObject("last")
         val mine = last?.optString("author") == owner
         val preview = when {
@@ -80,7 +84,7 @@ internal object ChatInbox {
             gaveUp = mine && !key.group && last?.optBoolean("gave_up") == true,
             author = last?.optString("author")?.takeIf { key.group && !mine && it.isNotEmpty() && last.optString("kind") == "message" &&
                 !last.optBoolean("plain_after_secure") && !last.optBoolean("unconfirmed") },
-            member = member || !key.group)
+            member = member || !key.group, muted = muted)
     }
 
     fun sorted(rows: List<Row>) = rows.sortedWith(compareByDescending<Row> { it.timeMs }

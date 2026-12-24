@@ -537,7 +537,8 @@ async fn links_go_when_a_node_leaves_the_network_or_stops() {
         a.node().status()["discovery"]["links"] == 0
     })
     .await;
-    assert_eq!(b.lan_status()["on"], false);
+    // The status follows the reply a moment later (seen on 24 December 2026: 1 of 240 runs).
+    until("B says that it is off", 3, || b.lan_status()["on"] == false).await;
     // B is back, and a message goes again.
     assert!(b.lan(Some(LOOPBACK), port).await.ok);
     for peer in [&a, &b] {
