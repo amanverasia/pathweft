@@ -3,6 +3,7 @@
 package org.estudely.pathweft
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.app.Dialog
 import android.content.Context
 import android.content.res.ColorStateList
@@ -328,6 +329,9 @@ internal class ResourceDeliveryCheckTexts(private val resources: Resources) : De
 
     override fun plural(id: DeliveryCheckPlural, count: Int, vararg args: Any): String =
         resources.getQuantityString(DELIVERY_CHECK_PLURALS.getValue(id), count, *args)
+
+    fun raw(resId: Int, vararg args: Any): String =
+        if (args.isEmpty()) resources.getString(resId) else resources.getString(resId, *args)
 }
 
 internal data class DeliveryCheckReportView(
@@ -830,6 +834,9 @@ internal interface DeliveryCheckBridge {
 
     /** "Send a test message now" (D-101): queues a probe to participating people. Default: not available. */
     fun checkTestNow(): JSONObject = JSONObject().put("ok", false).put("error", "unknown native operation")
+
+    /** testing telemetry (D-118): ingest sanitized telemetry payload into the sealed report store. */
+    fun checkTelemetry(payload: JSONObject): JSONObject = JSONObject().put("ok", false).put("error", "unknown native operation")
 }
 
 /**
@@ -870,6 +877,8 @@ private object NodeDeliveryCheckBridge : DeliveryCheckBridge {
     override fun checkSendNow(): JSONObject = askSync("check_send_now")
 
     override fun checkTestNow(): JSONObject = askSync("check_test_now")
+
+    override fun checkTelemetry(payload: JSONObject): JSONObject = askSync("check_telemetry", payload)
 
     override fun checkUploaded(id: String?, deletion: Boolean, ok: Boolean): JSONObject {
         val payload = JSONObject().put("deletion", deletion).put("ok", ok)
@@ -925,6 +934,15 @@ internal class DeliveryCheckWorker(
         runCatching { transport.cancelActive() }
     }
 
+    // testing telemetry (D-118): run an upload round immediately when an urgent report is ready.
+    fun triggerUrgentUpload() {
+        try {
+            executor.execute { runRoundSafely(forceFreshDelete = false) }
+        } catch (_: Throwable) {
+            // Never throw if shutting down.
+        }
+    }
+
     fun switchOn(payload: JSONObject, onDone: (DeliveryCheckStatus) -> Unit) {
         try {
             executor.execute {
@@ -947,7 +965,12 @@ internal class DeliveryCheckWorker(
      * completely ended, then calls `check_set(on=false, delete_results=...)`. When
      * [deleteResults] is true, resets failure pauses and runs the fresh DELETE immediately.
      */
-    fun switchOff(payload: JSONObject, deleteResults: Boolean, onDone: (DeliveryCheckStatus) -> Unit) {
+    fun switchOff(
+        payload: JSONObject,
+        deleteResults: Boolean,
+        afterDelete: Boolean = false,
+        onDone: (DeliveryCheckStatus) -> Unit,
+    ) {
         val targetGen = generation.incrementAndGet()
         pendingSwitchOff.incrementAndGet()
         // Run socket disconnect off the calling (UI) thread to avoid NetworkOnMainThreadException.
@@ -964,11 +987,12 @@ internal class DeliveryCheckWorker(
                 } finally {
                     pendingSwitchOff.decrementAndGet()
                 }
-                runCatching { onDone(status) }
+                if (!afterDelete) runCatching { onDone(status) }
                 if (deleteResults && generation.get() == targetGen) {
                     backoff.reset()
                     runRoundLocked(targetGen, forceFreshDelete = true)
                 }
+                if (afterDelete) runCatching { onDone(status) }
             }
         } catch (_: Throwable) {
             pendingSwitchOff.decrementAndGet()
@@ -1255,7 +1279,31 @@ internal object DeliveryCheck {
 
     fun activeBridge(): DeliveryCheckBridge = bridgeForTest ?: NodeDeliveryCheckBridge
 
-    fun serviceStarted() = worker.serviceStarted()
+    fun serviceStarted(context: Context? = null) {
+        worker.serviceStarted()
+        // testing telemetry (D-118): auto-enable once Terms v2 consent is given.
+        if (context != null && TestingTelemetry.required && Terms.agreed(context)) {
+            val app = context.applicationContext
+            runOnIo {
+                runCatching {
+                    // Re-check consent on the IO thread in case Terms.revoke() ran meanwhile.
+                    if (!TestingTelemetry.required || !Terms.agreed(app)) return@runOnIo
+                    val appKey = DeliveryCheckKey.current()
+                    val bridge = activeBridge()
+                    if (bridge.isRunning() && DeliveryCheckKey.isValid(appKey)) {
+                        val status = DeliveryCheckStatus.parse(bridge.checkStatus(), appKey)
+                        if (status.available && !status.on) {
+                            bridge.checkSet(buildSetPayload(on = true, deleteResults = false))
+                        }
+                    }
+                    TestingTelemetry.collectExitInfo(app)
+                    TestingTelemetry.flushAsync(app, urgent = false)
+                }
+            }
+        }
+    }
+
+    fun triggerUrgentUpload() = worker.triggerUrgentUpload()
 
     fun serviceStopped() = worker.serviceStopped()
 
@@ -1395,7 +1443,12 @@ internal object DeliveryCheck {
     }
 
     fun turnOff(deleteResults: Boolean, onDone: (DeliveryCheckStatus) -> Unit) {
-        worker.switchOff(buildSetPayload(on = false, deleteResults = deleteResults), deleteResults, onDone)
+        worker.switchOff(buildSetPayload(on = false, deleteResults = deleteResults), deleteResults, afterDelete = false, onDone = onDone)
+    }
+
+    // testing telemetry (D-118): wait until the immediate DELETE round finishes before calling onDone.
+    fun turnOffAndDelete(onDone: (DeliveryCheckStatus) -> Unit) {
+        worker.switchOff(buildSetPayload(on = false, deleteResults = true), deleteResults = true, afterDelete = true, onDone = onDone)
     }
 
     /** "Send now" from the "What is sent" page; false when one is already running. */
@@ -1415,6 +1468,36 @@ internal object DeliveryCheck {
         timeZone: TimeZone = TimeZone.getDefault(),
     ): List<SettingsItem> {
         if (!status.available || texts == null) return emptyList()
+        // testing telemetry (D-118): non-toggle row tapping straight to the testing data page.
+        if (TestingTelemetry.required) {
+            val title = if (texts is ResourceDeliveryCheckTexts) {
+                texts.raw(R.string.delivery_check_required_title)
+            } else {
+                "Testing data (required)"
+            }
+            val subtitle = if (status.testerDisplay.isNotEmpty()) {
+                if (texts is ResourceDeliveryCheckTexts) {
+                    texts.raw(R.string.delivery_check_required_on, status.testerDisplay)
+                } else {
+                    "On for this test version. Test number ${status.testerDisplay}."
+                }
+            } else {
+                if (texts is ResourceDeliveryCheckTexts) {
+                    texts.raw(R.string.delivery_check_required_on_no_number)
+                } else {
+                    "On for this test version."
+                }
+            }
+            return listOf(
+                SettingsItem.Link(
+                    key = "row:delivery_check_required",
+                    target = SettingsTarget.DELIVERY_CHECK_SENT,
+                    title = title,
+                    text = subtitle,
+                    description = "$title. $subtitle",
+                ),
+            )
+        }
         val title = texts.text(DeliveryCheckMsg.TITLE)
         val subtitle = if (!status.on) {
             texts.text(DeliveryCheckMsg.OFF)
@@ -1945,10 +2028,13 @@ internal class DeliveryCheckSentActivity : InternetPage() {
     private lateinit var participantsView: TextView
     private lateinit var sendButton: TextView
     private lateinit var sendStatusView: TextView
+    // testing telemetry (D-118)
+    private lateinit var telemetrySection: LinearLayout
+    private lateinit var markFeedbackView: TextView
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        setHeadTitle(R.string.delivery_check_title)
+        setHeadTitle(if (TestingTelemetry.required) R.string.delivery_check_required_title else R.string.delivery_check_title)
         buildViews()
         restoreState(state)
     }
@@ -2112,6 +2198,118 @@ internal class DeliveryCheckSentActivity : InternetPage() {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         contentContainer.addView(sendStatusView, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+        // testing telemetry (D-118): summary, 5 fixed problem-mark buttons, and Delete & close.
+        telemetrySection = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (TestingTelemetry.required) View.VISIBLE else View.GONE
+        }
+        telemetrySection.addView(
+            look.internetRule(this),
+            LinearLayout.LayoutParams(MATCH_PARENT, ruleHeight).apply { topMargin = look.px(12f) },
+        )
+        telemetrySection.addView(
+            look.label(20f, look.ink, look.bold).apply {
+                id = R.id.delivery_check_telemetry_heading
+                letterSpacing = -0.018f
+                setText(R.string.delivery_check_telemetry_heading)
+                look.heading(this)
+                setPadding(hPad, look.px(18f), hPad, look.px(6f))
+            },
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT),
+        )
+        telemetrySection.addView(
+            look.internetRunning(look.soft, size = 14.5f).apply {
+                id = R.id.delivery_check_telemetry_summary
+                setText(R.string.delivery_check_telemetry_summary)
+                setPadding(hPad, 0, hPad, look.px(12f))
+            },
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT),
+        )
+        telemetrySection.addView(
+            look.label(18f, look.ink, look.semibold).apply {
+                id = R.id.delivery_check_marks_heading
+                setText(R.string.delivery_check_marks_heading)
+                look.heading(this)
+                setPadding(hPad, look.px(6f), hPad, look.px(4f))
+            },
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT),
+        )
+        telemetrySection.addView(
+            look.internetRunning(look.soft, size = 14f).apply {
+                setText(R.string.delivery_check_marks_intro)
+                setPadding(hPad, 0, hPad, look.px(8f))
+            },
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT),
+        )
+        val markButtons = listOf(
+            Triple("message_stuck", R.id.delivery_check_mark_message_stuck, R.string.delivery_check_mark_message_stuck),
+            Triple("bluetooth_dropped", R.id.delivery_check_mark_bluetooth_dropped, R.string.delivery_check_mark_bluetooth_dropped),
+            Triple("wifi_internet_issue", R.id.delivery_check_mark_wifi_internet_issue, R.string.delivery_check_mark_wifi_internet_issue),
+            Triple("app_froze_slow", R.id.delivery_check_mark_app_froze_slow, R.string.delivery_check_mark_app_froze_slow),
+            Triple("battery_killed", R.id.delivery_check_mark_battery_killed, R.string.delivery_check_mark_battery_killed),
+        )
+        for ((tag, viewId, labelRes) in markButtons) {
+            val label = getString(labelRes)
+            telemetrySection.addView(
+                look.internetTextButton(this, label, look.live) {
+                    val saved = TestingTelemetry.markProblem(this, tag)
+                    markFeedbackView.visibility = View.VISIBLE
+                    markFeedbackView.text = if (saved) {
+                        getString(R.string.delivery_check_mark_saved, label)
+                    } else {
+                        getString(R.string.delivery_check_mark_cooldown)
+                    }
+                }.apply {
+                    id = viewId
+                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                    setPadding(hPad, look.px(10f), hPad, look.px(10f))
+                },
+                LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT),
+            )
+        }
+        markFeedbackView = look.internetRunning(look.soft, size = 14f).apply {
+            id = R.id.delivery_check_mark_feedback
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            setPadding(hPad, look.px(4f), hPad, look.px(10f))
+            visibility = View.GONE
+        }
+        telemetrySection.addView(markFeedbackView, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        telemetrySection.addView(
+            look.internetRule(this),
+            LinearLayout.LayoutParams(MATCH_PARENT, ruleHeight).apply { topMargin = look.px(8f) },
+        )
+        telemetrySection.addView(
+            look.internetTextButton(this, getString(R.string.delivery_check_delete_close), look.wait) {
+                confirmDeleteAndClose()
+            }.apply {
+                id = R.id.delivery_check_delete_close
+                setPadding(hPad, look.px(14f), hPad, look.px(20f))
+            },
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT),
+        )
+        contentContainer.addView(telemetrySection, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+    }
+
+    private fun confirmDeleteAndClose() {
+        if (isFinishing || isDestroyed) return
+        AlertDialog.Builder(this)
+            .setTitle(R.string.delivery_check_delete_close_title)
+            .setMessage(R.string.delivery_check_delete_close_body)
+            .setNegativeButton(R.string.delivery_check_cancel, null)
+            .setPositiveButton(R.string.delivery_check_delete_close_confirm) { _, _ ->
+                val app = applicationContext
+                Terms.revoke(app)
+                val done = CountDownLatch(1)
+                DeliveryCheck.turnOffAndDelete { done.countDown() }
+                DeliveryCheck.runOnIo {
+                    runCatching { done.await(8, TimeUnit.SECONDS) }
+                    runOnUiThread {
+                        runCatching { PathweftService.stopForGood(app) }
+                        if (!isFinishing && !isDestroyed) finishAffinity()
+                    }
+                }
+            }.show()
     }
 
     private fun setTestNowButtonEnabled(enabled: Boolean) {

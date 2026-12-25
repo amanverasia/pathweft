@@ -12,7 +12,7 @@ use pathweft_core::{
 use pathweft_node::DirectRunner;
 use pathweft_node::{
     AppOperation, BlockList, Config, DeviceValues, DiscoveryLink, FeedsConfig, MailboxRelay,
-    MailboxRoute, Node, PickupConfig, Request, Response, Route, storage,
+    MailboxRoute, Node, PickupConfig, Request, Response, Route, TelemetryInput, storage,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -905,6 +905,16 @@ impl Bridge {
                     request.ok,
                 )?))
             }
+            // testing telemetry (D-118): ingest bounded telemetry snapshot/deltas/events.
+            "check_telemetry" => {
+                let host = self.host.as_ref().context("node is stopped")?;
+                let input: TelemetryInput =
+                    serde_json::from_str(payload).context("invalid telemetry request")?;
+                Ok(Response::success(
+                    host.runtime
+                        .block_on(host.node.check_ingest_telemetry(input))?,
+                ))
+            }
             #[cfg(test)]
             "panic_for_test" => panic!("test-only panic inside a native call"),
             _ => bail!("unknown native operation"),
@@ -1023,7 +1033,34 @@ fn handle(directory: &str, operation: &str, payload: &str) -> String {
     let response = match result {
         Ok(Ok(response)) => response,
         Ok(Err(error)) => Response::failure(format!("{error:#}")),
-        Err(_) => Response::failure("native operation panicked"),
+        Err(_) => {
+            // testing telemetry (D-118): best-effort non-blocking native_panic record (op only).
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some(bridge) = BRIDGE.get() {
+                    let guard = match bridge.try_lock() {
+                        Ok(guard) => Some(guard),
+                        Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                            bridge.clear_poison();
+                            Some(poisoned.into_inner())
+                        }
+                        Err(std::sync::TryLockError::WouldBlock) => None,
+                    };
+                    if let Some(guard) = guard
+                        && let Some(host) = &guard.host
+                    {
+                        host.node.check_record_native_panic(operation);
+                    }
+                }
+            }));
+            let mut value = serde_json::to_value(Response::failure("native operation panicked"))
+                .unwrap_or_else(|_| json!({"ok":false,"error":"native operation panicked"}));
+            if let Some(map) = value.as_object_mut() {
+                map.insert("panic_op".into(), json!(operation));
+            }
+            return serde_json::to_string(&value).unwrap_or_else(|_| {
+                "{\"ok\":false,\"error\":\"response encoding failed\"}".into()
+            });
+        }
     };
     serde_json::to_string(&response)
         .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"response encoding failed\"}".into())
@@ -1107,6 +1144,7 @@ mod tests {
         assert_eq!(started["ok"], true, "{started}");
         let panicked = call("panic_for_test", json!({}));
         assert_eq!(panicked["error"], "native operation panicked", "{panicked}");
+        assert_eq!(panicked["panic_op"], "panic_for_test", "{panicked}");
         let events = call("events", json!({}));
         assert_eq!(events["ok"], true, "{events}");
         let stopped = call("stop", json!({}));

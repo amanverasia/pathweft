@@ -76,14 +76,21 @@ private const val QUESTION_DELIVERY =
     " messages, names or keys. The results are encrypted so that only the team can read them. Cloudflare " +
     "stores them for us and sees your IP address. We keep them for 90 days."
 private const val PRIVACY_APP =
-    "Nothing, unless you are a tester and turn on “Help test delivery”: then your phone sends test " +
-    "messages to other testers who turned it on, by itself and when you tap Send a test message now. Once" +
-    " a day, or when you tap Send the results now, it sends us when each test message was due, left and " +
-    "arrived, a running number for each test message, which way it went, how often it was tried and why " +
-    "it failed, whether you sent it with the button, and the test numbers of both phones, with your phone" +
-    " model, Android version, app version and time zone, when Pathweft started, and when internet chat " +
-    "could or could not use your connection, and why, encrypted, under a random number, never your " +
-    "messages, names or keys; Cloudflare stores them for us and sees your IP address; kept for 90 days."
+    "In internal test versions, testing data is required and turns on after you agree in the “Before you start” screen. " +
+    "Once a day, when an urgent event occurs, or when you tap Send the results now, your phone sends sealed technical " +
+    "diagnostics to the team under a random test number: device info (brand, manufacturer, Android API and patch level, " +
+    "whether Play Services and Bluetooth/Direct Wi-Fi features are present), app health (standby bucket, battery setting, " +
+    "power-save state, RAM, app data size, free storage bucket, permission and switch states, onboarding milestones, and " +
+    "deltas for Doze entries, uptime, boot restores/refusals, CPU time and app network bytes), radio and relay counters, " +
+    "scrubbed crash and process-exit records (class name and Pathweft/Android stack frames only — never exception message " +
+    "text), problem marks from the 5 fixed buttons you tap, and aggregate test and message delivery counts (including " +
+    "test-message paths, timings, failure reasons and both phones’ test numbers). Never your messages, chat or group names, " +
+    "contact or group IDs, keys, invites, custom relay URLs, Wi-Fi names, Bluetooth addresses, phone numbers, e-mail " +
+    "addresses, or location. Reports are encrypted so only the team can read them. Cloudflare delivers them for us; our " +
+    "Worker does not store your IP address. We keep reports for 90 days. You can remove your sent results and withdraw " +
+    "consent at any time in Settings → Testing data (required) → “Delete my sent results &amp; close”, which requests " +
+    "deletion, turns testing data off, stops Pathweft, and closes the app. This testing pipeline is removed before the " +
+    "public beta."
 private const val QUESTION_DIRECT_1 =
     "Your phone and the phones of contacts who also turn this on will try to connect directly, up to " +
     "twice a day with each of them, and when one of you taps Test now. Only test data is sent. Your " +
@@ -105,12 +112,11 @@ private const val QUESTION_DIRECT_4 =
     "It uses about 1 MB of data a day, more if you tap Test now often. Mobile data is used only if “Use " +
     "mobile data” is on, and never while roaming. Turn it off at any time."
 private const val PRIVACY_APP_DIRECT =
-    "If you also turn on “Test direct connections”, the results also say when each test ran, which phone " +
-    "started it, and whether by itself or with Test now, a random number for each test, the test numbers " +
-    "of both phones, whether it worked and how long it took, whether you were on Wi-Fi or mobile data and" +
-    " whether Android counts the Wi-Fi as limited (metered), your mobile operator, which kinds of " +
-    "internet address (IPv4 or IPv6) your phone had and used, and whether both phones were on the same " +
-    "network, never your IP address."
+    "Separately, “Test direct connections” (iroh) remains an optional opt-in: if you also turn it on, the results say " +
+    "when each test ran, which phone started it, and whether by itself or with Test now, a random number for each test, " +
+    "the test numbers of both phones, whether it worked and how long it took, whether you were on Wi-Fi or mobile data " +
+    "and whether Android counts the Wi-Fi as limited (metered), your mobile operator, which kinds of internet address " +
+    "(IPv4 or IPv6) your phone had and used, and whether both phones were on the same network, never your IP address."
 private const val PRIVACY_DIRECT =
     "Only if you are a tester and turn on “Test direct connections”: your phone then connects now and " +
     "then to the phones of contacts who turned it on too. Those phones see " +

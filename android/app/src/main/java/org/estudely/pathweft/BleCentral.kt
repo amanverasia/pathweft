@@ -298,14 +298,17 @@ internal class BleCentral(
                         onDialledLinkClosed(gen, attempt.key, stays)
                     }
                     if (attached is BleLinkTable.AttachResult.Opened) {
+                        TestingTelemetry.recordBleDialled(budgets.total()) // testing telemetry (D-118)
                         policy.dialSucceeded(attempt.key)
                         dialledSince[attempt.key] = clock()
                     } else {
+                        TestingTelemetry.recordBleDialFail("attach_refused") // testing telemetry (D-118)
                         runCatching { socket.close() }
                         policy.dialFailed(attempt.key)
                     }
                 }
                 is BleDialResult.Failed -> {
+                    TestingTelemetry.recordBleDialFail(TestingTelemetry.classifyBleDialError(result.reason)) // testing telemetry (D-118)
                     // A note must never keep the failed dial from being counted.
                     runCatching {
                         trace.add("dial_failed") {
@@ -330,7 +333,10 @@ internal class BleCentral(
             if (opened != null && stays == null) {
                 // The closing link's seat is still held here.
                 if (clock() - opened >= BleDialPolicy.GOOD_LINK_MS) stack.worked(budgets.total() - 1)
-                else stackFailed(key, budgets.total() - 1)
+                else {
+                    TestingTelemetry.recordBleShortDrop() // testing telemetry (D-118)
+                    stackFailed(key, budgets.total() - 1)
+                }
             }
             refreshScan(false)
             refreshDial()

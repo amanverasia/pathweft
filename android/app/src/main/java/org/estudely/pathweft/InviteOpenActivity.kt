@@ -238,6 +238,7 @@ internal class InviteOpenActivity : InternetPage() {
             return
         }
         link = opened
+        TestingTelemetry.recordInviteLinkApp() // testing telemetry (D-118)
         head.title.text = titleText(opened.name)
         gate()
     }
@@ -286,6 +287,7 @@ internal class InviteOpenActivity : InternetPage() {
             return
         }
         link = opened
+        TestingTelemetry.recordInviteLinkApp() // testing telemetry (D-118)
         head.title.text = titleText(opened.name)
         gate()
     }

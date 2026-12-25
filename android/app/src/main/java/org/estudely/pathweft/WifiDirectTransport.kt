@@ -1354,8 +1354,10 @@ internal class WifiDirectTransport(
             made.set(bridge)
             bridges[slot] = bridge
             bridge.start()
+            TestingTelemetry.recordP2pOk() // testing telemetry (D-118)
             true
         } catch (_: Exception) {
+            TestingTelemetry.recordP2pFail("p2p_bridge_failed") // testing telemetry (D-118)
             made.get()?.let { if (bridges[slot] === it) bridges.remove(slot) }
             runCatching { socket.close() }
             false
@@ -1899,7 +1901,10 @@ internal class WifiDirectTransport(
         onFailure: (Int) -> Unit = {},
     ) = object : WifiP2pManager.ActionListener {
         override fun onSuccess() = onSuccess()
-        override fun onFailure(reason: Int) = onFailure(reason)
+        override fun onFailure(reason: Int) {
+            TestingTelemetry.recordWifiError("p2p_$reason") // testing telemetry (D-118)
+            onFailure(reason)
+        }
     }
 
     internal enum class GroupMatch { MATCHES_WANTED, ROLE_MISMATCH_WANTED, STALE_OURS, FOREIGN }

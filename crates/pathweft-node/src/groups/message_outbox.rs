@@ -784,6 +784,8 @@ pub(crate) struct GroupOutboxes {
     /// reserved before the ratchet advances, so no step is spent for a packet that cannot be
     /// kept.
     reserved: BTreeMap<NodeId, std::collections::BTreeSet<([u8; 32], NodeId)>>,
+    /// testing telemetry (D-118): lock-free aggregate counters.
+    telemetry: Option<std::sync::Arc<crate::node::check::TelemetryCounters>>,
     #[cfg(test)]
     pub(crate) limit_records: Option<usize>,
 }
@@ -793,6 +795,13 @@ fn file_name(group: NodeId) -> String {
 }
 
 impl GroupOutboxes {
+    /// testing telemetry (D-118)
+    pub(crate) fn set_telemetry(
+        &mut self,
+        telemetry: std::sync::Arc<crate::node::check::TelemetryCounters>,
+    ) {
+        self.telemetry = Some(telemetry);
+    }
     pub(crate) fn directory(control: &Path) -> Result<PathBuf> {
         storage::state_path(control, ".group-outbox")
     }
@@ -840,6 +849,7 @@ impl GroupOutboxes {
             groups,
             cursor: 0,
             reserved: BTreeMap::new(),
+            telemetry: None, // testing telemetry (D-118)
             #[cfg(test)]
             limit_records: None,
         })
@@ -1084,10 +1094,10 @@ impl GroupOutboxes {
             None => self.room(group)?,
         }
         let sealed = identity.seal_at_rest(&label(group, &message), wire)?;
-        self.mutate(group, move |outbox| {
+        let added = self.mutate(group, move |outbox| {
             outbox.enqueued_through = outbox.enqueued_through.max(seq);
             if outbox.record(&message).is_some() {
-                return Ok(());
+                return Ok(false);
             }
             outbox.records.push(Record {
                 message,
@@ -1100,8 +1110,14 @@ impl GroupOutboxes {
                 deliveries: rows,
                 skipped,
             });
-            Ok(())
+            Ok(true)
         })?;
+        if added
+            && kind == Kind::Message
+            && let Some(telemetry) = &self.telemetry
+        {
+            telemetry.record_grp_sent(queued.fanout); // testing telemetry (D-118)
+        }
         Ok(queued)
     }
 
@@ -1641,11 +1657,23 @@ impl GroupOutboxes {
                 row.finish(State::Delivered, None);
                 // D-56: the one place where a copy of the person's message is known to have
                 // arrived.
-                if record.kind == Kind::Message {
-                    row.confirmed_ms = crate::outbox::now_ms().ok();
-                }
-                Ok(Some(()))
+                let delivered_tel = if record.kind == Kind::Message {
+                    let now = crate::outbox::now_ms().ok();
+                    row.confirmed_ms = now;
+                    let latency = now.and_then(|n| {
+                        (record.created_at_ms > 0).then(|| n.saturating_sub(record.created_at_ms))
+                    });
+                    Some((row.left.map(|l| l.over), latency))
+                } else {
+                    None
+                };
+                Ok(Some(delivered_tel))
             })?
+            .inspect(|delivered_tel| {
+                if let (Some(telemetry), Some((over, latency))) = (&self.telemetry, delivered_tel) {
+                    telemetry.record_grp_delivered(*over, *latency); // testing telemetry (D-118)
+                }
+            })
             .is_some())
     }
 
@@ -1823,6 +1851,7 @@ impl GroupOutboxes {
             if !due {
                 continue;
             }
+            let mut expired_tel: Vec<Option<Reason>> = Vec::new(); // testing telemetry (D-118)
             changed += self.mutate(group, |outbox| {
                 let mut count = 0;
                 for record in &mut outbox.records {
@@ -1833,6 +1862,9 @@ impl GroupOutboxes {
                         }
                         if expired {
                             row.finish(State::Expired, row.reason);
+                            if record.kind == Kind::Message {
+                                expired_tel.push(row.reason);
+                            }
                             count += 1;
                         } else if row.state == State::InFlight
                             && row
@@ -1848,6 +1880,11 @@ impl GroupOutboxes {
                 }
                 Ok(count)
             })?;
+            if let Some(telemetry) = &self.telemetry {
+                for reason in expired_tel {
+                    telemetry.record_grp_expired(reason.map(Reason::name)); // testing telemetry (D-118)
+                }
+            }
         }
         Ok(changed)
     }

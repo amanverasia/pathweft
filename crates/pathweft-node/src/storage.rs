@@ -131,6 +131,13 @@ pub(crate) fn write_private_state(
     write_private_state_if(path, owner, bytes, limit, || Some(())).map(|_| ())
 }
 
+/// testing telemetry (D-118): count of private state writes taking longer than 200 ms.
+static SLOW_SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn slow_saves() -> u64 {
+    SLOW_SAVES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Stage the file before acquiring the caller's commit guard.
 pub(crate) fn write_private_state_if<G>(
     path: &Path,
@@ -139,6 +146,7 @@ pub(crate) fn write_private_state_if<G>(
     limit: usize,
     commit_guard: impl FnOnce() -> Option<G>,
 ) -> Result<bool> {
+    let telemetry_started = std::time::Instant::now(); // testing telemetry (D-118)
     ensure!(bytes.len() <= limit, "state exceeds size limit");
     private_directory(path.parent().context("state needs a parent directory")?)?;
     match fs::symlink_metadata(path) {
@@ -174,6 +182,9 @@ pub(crate) fn write_private_state_if<G>(
     })();
     if !matches!(result, Ok(true)) {
         let _ = fs::remove_file(&temporary);
+    }
+    if telemetry_started.elapsed() > std::time::Duration::from_millis(200) {
+        SLOW_SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed); // testing telemetry (D-118)
     }
     result
 }

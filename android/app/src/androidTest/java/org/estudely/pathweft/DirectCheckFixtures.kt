@@ -57,6 +57,7 @@ internal class DirectFixture {
     }
 
     fun install(context: Context) {
+        TestingTelemetry.requiredForTest = false
         DeliveryCheckKey.appKeyForTest = "0123456789abcdef0123456789abcdef"
         DeliveryCheck.bridgeForTest = delivery
         DeliveryCheck.contactNamesForTest = mapOf("id_bea" to "Bea", "id_dev" to "Dev")
@@ -73,6 +74,7 @@ internal class DirectFixture {
         DeliveryCheck.bridgeForTest = null
         DeliveryCheck.contactNamesForTest = null
         DeliveryCheckKey.appKeyForTest = null
+        TestingTelemetry.requiredForTest = null
     }
 
     private fun ok(result: JSONObject): JSONObject = JSONObject().put("ok", true).put("result", result)

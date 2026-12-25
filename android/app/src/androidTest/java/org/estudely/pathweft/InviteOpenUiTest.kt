@@ -59,7 +59,7 @@ class InviteOpenUiTest {
 
     /** The terms and the guide gate the page like the rest of the app; the test passes them first. */
     private fun passGates() {
-        context.getSharedPreferences("terms", Context.MODE_PRIVATE).edit().putInt("agreed", 1).commit()
+        context.getSharedPreferences("terms", Context.MODE_PRIVATE).edit().putInt("agreed", Terms.VERSION).commit()
         context.getSharedPreferences("guide", Context.MODE_PRIVATE).edit().putBoolean("seen", true).commit()
     }
 

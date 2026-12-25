@@ -59,6 +59,16 @@ const MAX_REPORT_DAYS: usize = 16;
 const MAX_PENDING_DELETES: usize = 16;
 const MAX_DEVICE_FIELD_CHARS: usize = 80;
 const MAX_REPORT_BYTES: usize = 64 * 1024;
+/// testing telemetry (D-118): hard cap on serialized `"telemetry"` JSON inside a report.
+const MAX_TELEMETRY_REPORT_BYTES: usize = 16 * 1024;
+const MAX_TELEMETRY_DEVICE_STR_CHARS: usize = 40;
+const MAX_TELEMETRY_MAP_KEYS: usize = 16;
+const MAX_TELEMETRY_KEY_CHARS: usize = 32;
+const MAX_TELEMETRY_LIST_PER_DAY: usize = 16;
+const MAX_TELEMETRY_CRASH_NAME_CHARS: usize = 80;
+const MAX_TELEMETRY_CRASH_WHERE_CHARS: usize = 100;
+const MAX_TELEMETRY_CRASH_FRAMES: usize = 8;
+const MAX_TELEMETRY_CRASH_FRAME_CHARS: usize = 120;
 const PROBE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 /// Lifetime of a first `on` note: 2 hours (was 24 hours, which let unreachable contacts
 /// hold waiting places for a day).
@@ -621,6 +631,9 @@ struct Stored {
     /// The newest press of the button.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_button_press_ms: Option<u64>,
+    /// testing telemetry (D-118): kept optional with default so 0.3.20 stores upgrade cleanly.
+    #[serde(default, skip_serializing_if = "TelemetryStore::is_empty")]
+    telemetry: TelemetryStore,
 }
 
 impl Stored {
@@ -649,6 +662,7 @@ impl Stored {
             off_waiting: BTreeMap::new(),
             later_button: BTreeMap::new(),
             last_button_press_ms: None,
+            telemetry: TelemetryStore::default(),
         }
     }
 }
@@ -800,6 +814,7 @@ impl Stored {
         self.sent.retain(|row| row.queued_ms >= cutoff);
         self.got.retain(|row| row.at_ms >= cutoff);
         self.phone.retain(|row| row.at_ms >= cutoff);
+        self.telemetry.prune(cutoff); // testing telemetry (D-118)
         while self.rows() > MAX_ROWS {
             let sent = self.sent.iter().enumerate();
             let got = self.got.iter().enumerate();
@@ -849,6 +864,8 @@ pub(crate) struct CheckState {
     receipted: Mutex<VecDeque<(NodeId, Uuid)>>,
     /// Contacts internet chat is set up with, working now or not (told by the host; D-101).
     internet_bindings: Mutex<BTreeSet<NodeId>>,
+    /// testing telemetry (D-118): lock-free counters for engine, radios and message buckets.
+    pub(crate) telemetry: Arc<TelemetryCounters>,
     #[cfg(test)]
     pub(crate) sent_counts: Mutex<BTreeMap<NodeId, usize>>,
     #[cfg(test)]
@@ -913,6 +930,7 @@ impl CheckState {
             internet_seen: Mutex::new(BTreeMap::new()),
             receipted: Mutex::new(VecDeque::new()),
             internet_bindings: Mutex::new(BTreeSet::new()),
+            telemetry: Arc::new(TelemetryCounters::default()), // testing telemetry (D-118)
             #[cfg(test)]
             sent_counts: Mutex::new(BTreeMap::new()),
             #[cfg(test)]
@@ -1060,7 +1078,7 @@ fn wire_text(
     serde_json::to_string(&msg).unwrap_or(base)
 }
 
-fn failure_name(failure: Failure) -> &'static str {
+pub(crate) fn failure_name(failure: Failure) -> &'static str {
     match failure {
         Failure::NoRoute => "no_route",
         Failure::RecipientNotPinned => "recipient_not_pinned",
@@ -1550,6 +1568,7 @@ impl State {
     async fn check_pass_inner(&self) {
         let mut direct_report_built = false; // iroh trial (D-97)
         let now = self.check.now();
+        let engine_now = self.engine_snapshot(); // testing telemetry (D-118): before check.inner lock
         let contacts = self.check_contacts();
         let contact_set: BTreeSet<NodeId> = contacts.iter().copied().collect();
         // Ways to each contact, asked before the check lock is taken (see `check_has_way`).
@@ -1879,6 +1898,7 @@ impl State {
                     false,
                     &self.direct,
                     direct_rows,
+                    engine_now,
                 ) {
                     dirty = true;
                     direct_report_built = true;
@@ -2450,6 +2470,7 @@ impl State {
     /// Build and store today's sealed report if none was built today and a key is available.
     /// With `force` (the manual "Send now" operation) a report builds even when the automatic
     /// daily report was already built today; the eight-per-day id limit still applies either way.
+    #[allow(clippy::too_many_arguments)]
     fn check_build_report(
         check: &CheckState,
         stored: &mut Stored,
@@ -2459,6 +2480,8 @@ impl State {
         // iroh trial (D-97): unreported direct rows plus their store; remove with it.
         direct: &super::direct_check::DirectState,
         direct_rows: Vec<super::direct_check::DirectReportRow>,
+        // testing telemetry (D-118): snapshot of engine counters and bucket counts.
+        engine_now: EngineSnapshot,
     ) -> bool {
         if !stored.on || (!force && stored.last_report_day.as_deref() == Some(today)) {
             return false;
@@ -2520,11 +2543,20 @@ impl State {
             trimmed_direct.push(key);
         }
         let report_id = format!("{}-{}", today, count);
+        // testing telemetry (D-118): build optional telemetry section (omitted when empty).
+        let (telemetry_value, telemetry_commit) = build_telemetry_report(
+            &stored.telemetry,
+            &check.telemetry,
+            &engine_now,
+            offset,
+            today,
+        );
         let build = |sent: &[(usize, Value, u64)],
                      got: &[(usize, Value, u64)],
                      phone: &[(usize, Value, u64)],
                      direct_part: &[(super::direct_check::DirectRowKey, Value, u64)],
                      direct_present: bool,
+                     telemetry_value: Option<&Value>,
                      trimmed: bool| {
             let mut value = json!({
                 "v": 1,
@@ -2548,6 +2580,10 @@ impl State {
                         .collect::<Vec<_>>()
                 );
             }
+            // testing telemetry (D-118): omit when empty so 0.3.15-0.3.20 reports stay byte-compatible.
+            if let Some(telemetry) = telemetry_value {
+                value["telemetry"] = telemetry.clone();
+            }
             if trimmed {
                 value["trimmed"] = json!(true);
             }
@@ -2562,6 +2598,7 @@ impl State {
                 &phone,
                 &direct_part,
                 !direct_part.is_empty() || !trimmed_direct.is_empty(), // iroh trial (D-97)
+                telemetry_value.as_ref(),
                 trimmed,
             );
             let Ok(bytes) = serde_json::to_vec(&value) else {
@@ -2597,6 +2634,13 @@ impl State {
                         direct_part.iter().map(|(k, _, _)| k.clone()).collect();
                     direct.mark_reported(&keys);
                 }
+                // testing telemetry (D-118): commit deltas and mark reported entries.
+                commit_telemetry_report(
+                    &mut stored.telemetry,
+                    &check.telemetry,
+                    &engine_now,
+                    telemetry_commit,
+                );
                 stored.reports.push(PendingReport {
                     id: report_id.clone(),
                     tester: credentials.tester.clone(),
@@ -2951,6 +2995,7 @@ impl State {
                     stored.reports.clear();
                     stored.last_report = None;
                     stored.last_report_day = None;
+                    stored.telemetry = TelemetryStore::default(); // testing telemetry (D-118)
                     // The per-day report count survives a switch off and on within the same
                     // day, so a report id (`<day>-<n>`) is never reused that day.
                     let today = day_string(now, utc_offset_secs);
@@ -2994,6 +3039,7 @@ impl State {
                 stored.reports.clear();
                 stored.last_report = None;
                 stored.last_report_day = None;
+                stored.telemetry = TelemetryStore::default(); // testing telemetry (D-118)
                 for to in taking {
                     stored.off_sends.retain(|o| o.to != to);
                     if stored.off_sends.len() < 256 {
@@ -3090,6 +3136,7 @@ impl State {
         let _guard = self.check.pass_lock.lock().await;
         self.check_pass_inner().await;
         let now = self.check.now();
+        let engine_now = self.engine_snapshot(); // testing telemetry (D-118): before check.inner lock
         let mut inner = self.check.inner.lock().unwrap();
         if inner.damaged
             || !inner.stored.on
@@ -3113,7 +3160,10 @@ impl State {
                 || stored.got.iter().any(|row| !row.reported)
                 || stored.phone.iter().any(|row| !row.reported)
                 // iroh trial (D-97): unreported direct rows also make "Send now" build.
-                || self.direct.has_unreported();
+                || self.direct.has_unreported()
+                // testing telemetry (D-118)
+                || stored.telemetry.has_unreported()
+                || self.check.telemetry.has_unreported(&engine_now);
             let no_report_today = stored.last_report_day.as_deref() != Some(today.as_str());
             if !has_unreported && !no_report_today {
                 if stored.reports.is_empty() {
@@ -3143,6 +3193,7 @@ impl State {
                     true,
                     &self.direct, // iroh trial (D-97)
                     direct_rows,  // iroh trial (D-97)
+                    engine_now,   // testing telemetry (D-118)
                 ) {
                     built = true;
                     "made"
@@ -3367,6 +3418,16 @@ impl super::Node {
         self.state.check_record_internet(reason);
     }
 
+    /// Ingest testing telemetry from the Android host (testing telemetry (D-118)).
+    pub async fn check_ingest_telemetry(&self, input: TelemetryInput) -> Result<Value> {
+        self.state.check_ingest_telemetry(input).await
+    }
+
+    /// Record a native panic op name without blocking or panicking (testing telemetry (D-118)).
+    pub fn check_record_native_panic(&self, op: &str) {
+        self.state.check_record_native_panic(op);
+    }
+
     /// tests only: drop sealed waiting reports (simulates uploads drained).
     #[cfg(any(test, feature = "test-support"))]
     pub fn check_drain_waiting_reports_for_test(&self) {
@@ -3442,6 +3503,1472 @@ pub fn check_open_report(key_path: &Path, sealed_path: &Path) -> Result<String> 
         }
     }
     Ok(safe)
+}
+
+// --- testing telemetry (D-118) -----------------------------------------------------------------
+
+const FREE_STORAGE_ALLOWLIST: &[&str] = &["lt500mb", "lt2gb", "ok", "unknown"];
+const STANDBY_BUCKET_ALLOWLIST: &[&str] = &[
+    "active",
+    "working_set",
+    "frequent",
+    "rare",
+    "restricted",
+    "exempt",
+    "unknown",
+];
+const KEEP_RUNNING_ALLOWLIST: &[&str] =
+    &["allowed", "may_pause", "background_restricted", "unknown"];
+const GUIDE_ALLOWLIST: &[&str] = &["unseen", "done", "skipped"];
+const CRASH_KIND_ALLOWLIST: &[&str] = &[
+    "kotlin_crash",
+    "native_panic",
+    "node_start_failed",
+    "fgs_refused",
+];
+const EXIT_REASON_ALLOWLIST: &[&str] = &[
+    "anr",
+    "crash",
+    "crash_native",
+    "excessive_resource_usage",
+    "freezer",
+    "initialization_failure",
+    "low_memory",
+    "other",
+    "permission_change",
+    "self_exit",
+    "signaled",
+    "user_requested",
+    "user_stopped",
+    "unknown",
+];
+const EXIT_IMPORTANCE_ALLOWLIST: &[&str] = &[
+    "foreground",
+    "foreground_service",
+    "visible",
+    "perceptible",
+    "cached",
+    "gone",
+    "other",
+    "unknown",
+];
+const MARK_TAG_ALLOWLIST: &[&str] = &[
+    "message_stuck",
+    "bluetooth_dropped",
+    "wifi_internet_issue",
+    "app_froze_slow",
+    "battery_killed",
+];
+
+fn allowlisted(value: &str, allowed: &[&str]) -> bool {
+    allowed.contains(&value)
+}
+
+fn sanitize_printable_ascii(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn sanitize_safe_key(text: &str) -> Option<String> {
+    let key: String = text
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'))
+        .take(MAX_TELEMETRY_KEY_CHARS)
+        .collect();
+    if key.is_empty() { None } else { Some(key) }
+}
+
+fn merge_count_map(dst: &mut BTreeMap<String, u64>, src: &BTreeMap<String, u64>) {
+    for (raw_key, &count) in src {
+        if count == 0 {
+            continue;
+        }
+        let Some(key) = sanitize_safe_key(raw_key) else {
+            continue;
+        };
+        if let Some(existing) = dst.get_mut(&key) {
+            *existing = existing.saturating_add(count);
+        } else if dst.len() < MAX_TELEMETRY_MAP_KEYS {
+            dst.insert(key, count);
+        }
+    }
+}
+
+fn merge_fail_map(dst: &mut BTreeMap<String, u32>, raw_reason: &str) {
+    let Some(key) = sanitize_safe_key(raw_reason) else {
+        return;
+    };
+    if let Some(existing) = dst.get_mut(&key) {
+        *existing = existing.saturating_add(1);
+    } else if dst.len() < MAX_TELEMETRY_MAP_KEYS {
+        dst.insert(key, 1);
+    }
+}
+
+fn contacts_bucket(count: usize) -> &'static str {
+    match count {
+        0 => "0",
+        1..=3 => "1-3",
+        4..=10 => "4-10",
+        _ => "11+",
+    }
+}
+
+fn groups_bucket(count: usize) -> &'static str {
+    match count {
+        0 => "0",
+        1..=2 => "1-2",
+        _ => "3+",
+    }
+}
+
+fn path_index(over: Option<crate::outbox::Over>) -> usize {
+    match over {
+        Some(crate::outbox::Over::Bluetooth) => 0,
+        Some(crate::outbox::Over::Lan) => 1,
+        _ => 4,
+    }
+}
+
+fn latency_index(ms: u64) -> usize {
+    if ms < 5_000 {
+        0
+    } else if ms < 30_000 {
+        1
+    } else if ms < 300_000 {
+        2
+    } else if ms < 3_600_000 {
+        3
+    } else {
+        4
+    }
+}
+
+/// Top-level input for `"check_telemetry"` (docs/testing-telemetry-design.md).
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetryInput {
+    #[serde(default)]
+    pub device: Option<TelemetryDeviceInput>,
+    #[serde(default)]
+    pub health: Option<TelemetryHealthInput>,
+    #[serde(default)]
+    pub radios: Option<TelemetryRadiosInput>,
+    #[serde(default)]
+    pub crashes: Vec<TelemetryCrashInput>,
+    #[serde(default)]
+    pub exits: Vec<TelemetryExitInput>,
+    #[serde(default)]
+    pub marks: Vec<TelemetryMarkInput>,
+    #[serde(default)]
+    pub urgent: bool,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetryDeviceInput {
+    #[serde(default)]
+    pub brand: Option<String>,
+    #[serde(default)]
+    pub manufacturer: Option<String>,
+    #[serde(default)]
+    pub api: Option<u32>,
+    #[serde(default)]
+    pub patch: Option<String>,
+    #[serde(default)]
+    pub play_services: Option<bool>,
+    #[serde(default)]
+    pub ble_central: Option<bool>,
+    #[serde(default)]
+    pub wifi_aware: Option<bool>,
+    #[serde(default)]
+    pub wifi_direct: Option<bool>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetryPermsInput {
+    #[serde(default)]
+    pub ble_connect: Option<bool>,
+    #[serde(default)]
+    pub ble_advertise: Option<bool>,
+    #[serde(default)]
+    pub ble_scan: Option<bool>,
+    #[serde(default)]
+    pub nearby_wifi: Option<bool>,
+    #[serde(default)]
+    pub notifications: Option<bool>,
+    #[serde(default)]
+    pub local_network: Option<bool>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetrySwitchesInput {
+    #[serde(default)]
+    pub network: Option<bool>,
+    #[serde(default)]
+    pub internet: Option<bool>,
+    #[serde(default)]
+    pub mobile_data: Option<bool>,
+    #[serde(default)]
+    pub protected_links: Option<bool>,
+    #[serde(default)]
+    pub forward_secrecy: Option<bool>,
+    #[serde(default)]
+    pub start_by_itself: Option<bool>,
+    #[serde(default)]
+    pub direct_trial: Option<bool>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetryMilestonesInput {
+    #[serde(default)]
+    pub guide: Option<String>,
+    #[serde(default)]
+    pub has_contact: Option<bool>,
+    #[serde(default)]
+    pub has_group: Option<bool>,
+    #[serde(default)]
+    pub invite_link_app: Option<u32>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetryHealthInput {
+    #[serde(default)]
+    pub standby_bucket: Option<String>,
+    #[serde(default)]
+    pub keep_running: Option<String>,
+    #[serde(default)]
+    pub power_save: Option<bool>,
+    #[serde(default)]
+    pub ram_median_mb: Option<u32>,
+    #[serde(default)]
+    pub ram_peak_mb: Option<u32>,
+    #[serde(default)]
+    pub data_kb: Option<u64>,
+    #[serde(default)]
+    pub free_storage: Option<String>,
+    #[serde(default)]
+    pub perms: Option<TelemetryPermsInput>,
+    #[serde(default)]
+    pub switches: Option<TelemetrySwitchesInput>,
+    #[serde(default)]
+    pub milestones: Option<TelemetryMilestonesInput>,
+    #[serde(default)]
+    pub doze_entries_delta: Option<u64>,
+    #[serde(default)]
+    pub uptime_min_delta: Option<u64>,
+    #[serde(default)]
+    pub boot_restores_delta: Option<u64>,
+    #[serde(default)]
+    pub boot_refusals_delta: Option<u64>,
+    #[serde(default)]
+    pub cpu_ms_delta: Option<u64>,
+    #[serde(default)]
+    pub tx_kb_delta: Option<u64>,
+    #[serde(default)]
+    pub rx_kb_delta: Option<u64>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetryRadiosInput {
+    #[serde(default)]
+    pub ble_accepted: Option<u64>,
+    #[serde(default)]
+    pub ble_dialled: Option<u64>,
+    #[serde(default)]
+    pub ble_dial_fail: Option<u64>,
+    #[serde(default)]
+    pub ble_short_drop: Option<u64>,
+    #[serde(default)]
+    pub ble_peak_links: Option<u32>,
+    #[serde(default)]
+    pub ble_errors: Option<BTreeMap<String, u64>>,
+    #[serde(default)]
+    pub lan_peers: Option<u32>,
+    #[serde(default)]
+    pub aware_ok: Option<u64>,
+    #[serde(default)]
+    pub aware_fail: Option<u64>,
+    #[serde(default)]
+    pub p2p_ok: Option<u64>,
+    #[serde(default)]
+    pub p2p_fail: Option<u64>,
+    #[serde(default)]
+    pub wifi_errors: Option<BTreeMap<String, u64>>,
+    #[serde(default)]
+    pub relay_connects: Option<u64>,
+    #[serde(default)]
+    pub relay_disconnects: Option<u64>,
+    #[serde(default)]
+    pub relay_429: Option<u64>,
+    #[serde(default)]
+    pub relay_pub_fail: Option<u64>,
+    #[serde(default)]
+    pub relay_qualify: Option<BTreeMap<String, u64>>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetryCrashInput {
+    pub at_ms: u64,
+    pub kind: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default, rename = "where")]
+    pub where_: Option<String>,
+    #[serde(default)]
+    pub frames: Vec<String>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetryExitInput {
+    pub at_ms: u64,
+    pub reason: String,
+    pub importance: String,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetryMarkInput {
+    pub at_ms: u64,
+    pub tag: String,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TelemetryDevice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    brand: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manufacturer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    api: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    patch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    play_services: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ble_central: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wifi_aware: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wifi_direct: Option<bool>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TelemetryPerms {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ble_connect: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ble_advertise: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ble_scan: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    nearby_wifi: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notifications: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_network: Option<bool>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TelemetrySwitches {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    network: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    internet: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mobile_data: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protected_links: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    forward_secrecy: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start_by_itself: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    direct_trial: Option<bool>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TelemetryMilestones {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guide: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    has_contact: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    has_group: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    invite_link_app: Option<u32>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TelemetryHealth {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    standby_bucket: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keep_running: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    power_save: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ram_median_mb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ram_peak_mb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    data_kb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    free_storage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    perms: Option<TelemetryPerms>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    switches: Option<TelemetrySwitches>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    milestones: Option<TelemetryMilestones>,
+    #[serde(default)]
+    doze_entries_delta: u64,
+    #[serde(default)]
+    uptime_min_delta: u64,
+    #[serde(default)]
+    boot_restores_delta: u64,
+    #[serde(default)]
+    boot_refusals_delta: u64,
+    #[serde(default)]
+    cpu_ms_delta: u64,
+    #[serde(default)]
+    tx_kb_delta: u64,
+    #[serde(default)]
+    rx_kb_delta: u64,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TelemetryRadios {
+    #[serde(default)]
+    ble_accepted: u64,
+    #[serde(default)]
+    ble_dialled: u64,
+    #[serde(default)]
+    ble_dial_fail: u64,
+    #[serde(default)]
+    ble_short_drop: u64,
+    #[serde(default)]
+    ble_peak_links: u32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    ble_errors: BTreeMap<String, u64>,
+    #[serde(default)]
+    lan_peers: u32,
+    #[serde(default)]
+    aware_ok: u64,
+    #[serde(default)]
+    aware_fail: u64,
+    #[serde(default)]
+    p2p_ok: u64,
+    #[serde(default)]
+    p2p_fail: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    wifi_errors: BTreeMap<String, u64>,
+    #[serde(default)]
+    relay_connects: u64,
+    #[serde(default)]
+    relay_disconnects: u64,
+    #[serde(default)]
+    relay_429: u64,
+    #[serde(default)]
+    relay_pub_fail: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    relay_qualify: BTreeMap<String, u64>,
+}
+
+impl TelemetryRadios {
+    fn is_empty(&self) -> bool {
+        self.ble_accepted == 0
+            && self.ble_dialled == 0
+            && self.ble_dial_fail == 0
+            && self.ble_short_drop == 0
+            && self.ble_peak_links == 0
+            && self.ble_errors.is_empty()
+            && self.lan_peers == 0
+            && self.aware_ok == 0
+            && self.aware_fail == 0
+            && self.p2p_ok == 0
+            && self.p2p_fail == 0
+            && self.wifi_errors.is_empty()
+            && self.relay_connects == 0
+            && self.relay_disconnects == 0
+            && self.relay_429 == 0
+            && self.relay_pub_fail == 0
+            && self.relay_qualify.is_empty()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TelemetryCrash {
+    at_ms: u64,
+    day: String,
+    kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(default, rename = "where", skip_serializing_if = "Option::is_none")]
+    where_: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    frames: Vec<String>,
+    #[serde(default)]
+    reported: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TelemetryExit {
+    at_ms: u64,
+    day: String,
+    reason: String,
+    importance: String,
+    #[serde(default)]
+    reported: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TelemetryMark {
+    at_ms: u64,
+    day: String,
+    tag: String,
+    #[serde(default)]
+    reported: bool,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TelemetryStore {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device: Option<TelemetryDevice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    health: Option<TelemetryHealth>,
+    #[serde(default, skip_serializing_if = "TelemetryRadios::is_empty")]
+    radios: TelemetryRadios,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    crashes: Vec<TelemetryCrash>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    exits: Vec<TelemetryExit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    marks: Vec<TelemetryMark>,
+    #[serde(default)]
+    dirty: bool,
+}
+
+impl TelemetryStore {
+    fn is_empty(&self) -> bool {
+        self.device.is_none()
+            && self.health.is_none()
+            && self.radios.is_empty()
+            && self.crashes.is_empty()
+            && self.exits.is_empty()
+            && self.marks.is_empty()
+            && !self.dirty
+    }
+
+    fn has_unreported(&self) -> bool {
+        self.dirty
+            || self.crashes.iter().any(|c| !c.reported)
+            || self.exits.iter().any(|e| !e.reported)
+            || self.marks.iter().any(|m| !m.reported)
+    }
+
+    fn prune(&mut self, cutoff_ms: u64) {
+        self.crashes.retain(|c| c.at_ms >= cutoff_ms);
+        self.exits.retain(|e| e.at_ms >= cutoff_ms);
+        self.marks.retain(|m| m.at_ms >= cutoff_ms);
+    }
+
+    fn ingest(&mut self, input: TelemetryInput, offset_secs: i32) -> bool {
+        let mut changed = false;
+        if let Some(d) = input.device {
+            let dev = self.device.get_or_insert_with(TelemetryDevice::default);
+            if let Some(v) = d.brand {
+                dev.brand = Some(sanitize_printable_ascii(&v, MAX_TELEMETRY_DEVICE_STR_CHARS));
+            }
+            if let Some(v) = d.manufacturer {
+                dev.manufacturer =
+                    Some(sanitize_printable_ascii(&v, MAX_TELEMETRY_DEVICE_STR_CHARS));
+            }
+            if let Some(v) = d.api {
+                dev.api = Some(v);
+            }
+            if let Some(v) = d.patch {
+                dev.patch = Some(sanitize_printable_ascii(&v, MAX_TELEMETRY_DEVICE_STR_CHARS));
+            }
+            if let Some(v) = d.play_services {
+                dev.play_services = Some(v);
+            }
+            if let Some(v) = d.ble_central {
+                dev.ble_central = Some(v);
+            }
+            if let Some(v) = d.wifi_aware {
+                dev.wifi_aware = Some(v);
+            }
+            if let Some(v) = d.wifi_direct {
+                dev.wifi_direct = Some(v);
+            }
+            changed = true;
+        }
+        if let Some(h) = input.health {
+            let health = self.health.get_or_insert_with(TelemetryHealth::default);
+            if let Some(v) = h.standby_bucket
+                && allowlisted(&v, STANDBY_BUCKET_ALLOWLIST)
+            {
+                health.standby_bucket = Some(v);
+            }
+            if let Some(v) = h.keep_running
+                && allowlisted(&v, KEEP_RUNNING_ALLOWLIST)
+            {
+                health.keep_running = Some(v);
+            }
+            if let Some(v) = h.power_save {
+                health.power_save = Some(v);
+            }
+            if let Some(v) = h.ram_median_mb {
+                health.ram_median_mb = Some(v);
+            }
+            if let Some(v) = h.ram_peak_mb {
+                health.ram_peak_mb = Some(health.ram_peak_mb.map_or(v, |prev| prev.max(v)));
+            }
+            if let Some(v) = h.data_kb {
+                health.data_kb = Some(v);
+            }
+            if let Some(v) = h.free_storage
+                && allowlisted(&v, FREE_STORAGE_ALLOWLIST)
+            {
+                health.free_storage = Some(v);
+            }
+            if let Some(p) = h.perms {
+                let perms = health.perms.get_or_insert_with(TelemetryPerms::default);
+                if let Some(v) = p.ble_connect {
+                    perms.ble_connect = Some(v);
+                }
+                if let Some(v) = p.ble_advertise {
+                    perms.ble_advertise = Some(v);
+                }
+                if let Some(v) = p.ble_scan {
+                    perms.ble_scan = Some(v);
+                }
+                if let Some(v) = p.nearby_wifi {
+                    perms.nearby_wifi = Some(v);
+                }
+                if let Some(v) = p.notifications {
+                    perms.notifications = Some(v);
+                }
+                if let Some(v) = p.local_network {
+                    perms.local_network = Some(v);
+                }
+            }
+            if let Some(s) = h.switches {
+                let sw = health
+                    .switches
+                    .get_or_insert_with(TelemetrySwitches::default);
+                if let Some(v) = s.network {
+                    sw.network = Some(v);
+                }
+                if let Some(v) = s.internet {
+                    sw.internet = Some(v);
+                }
+                if let Some(v) = s.mobile_data {
+                    sw.mobile_data = Some(v);
+                }
+                if let Some(v) = s.protected_links {
+                    sw.protected_links = Some(v);
+                }
+                if let Some(v) = s.forward_secrecy {
+                    sw.forward_secrecy = Some(v);
+                }
+                if let Some(v) = s.start_by_itself {
+                    sw.start_by_itself = Some(v);
+                }
+                if let Some(v) = s.direct_trial {
+                    sw.direct_trial = Some(v);
+                }
+            }
+            if let Some(m) = h.milestones {
+                let ms = health
+                    .milestones
+                    .get_or_insert_with(TelemetryMilestones::default);
+                if let Some(v) = m.guide
+                    && allowlisted(&v, GUIDE_ALLOWLIST)
+                {
+                    ms.guide = Some(v);
+                }
+                if let Some(v) = m.has_contact {
+                    ms.has_contact = Some(v);
+                }
+                if let Some(v) = m.has_group {
+                    ms.has_group = Some(v);
+                }
+                if let Some(v) = m.invite_link_app {
+                    ms.invite_link_app = Some(ms.invite_link_app.unwrap_or(0).saturating_add(v));
+                }
+            }
+            if let Some(v) = h.doze_entries_delta {
+                health.doze_entries_delta = health.doze_entries_delta.saturating_add(v);
+            }
+            if let Some(v) = h.uptime_min_delta {
+                health.uptime_min_delta = health.uptime_min_delta.saturating_add(v);
+            }
+            if let Some(v) = h.boot_restores_delta {
+                health.boot_restores_delta = health.boot_restores_delta.saturating_add(v);
+            }
+            if let Some(v) = h.boot_refusals_delta {
+                health.boot_refusals_delta = health.boot_refusals_delta.saturating_add(v);
+            }
+            if let Some(v) = h.cpu_ms_delta {
+                health.cpu_ms_delta = health.cpu_ms_delta.saturating_add(v);
+            }
+            if let Some(v) = h.tx_kb_delta {
+                health.tx_kb_delta = health.tx_kb_delta.saturating_add(v);
+            }
+            if let Some(v) = h.rx_kb_delta {
+                health.rx_kb_delta = health.rx_kb_delta.saturating_add(v);
+            }
+            changed = true;
+        }
+        if let Some(r) = input.radios {
+            let rad = &mut self.radios;
+            if let Some(v) = r.ble_accepted {
+                rad.ble_accepted = rad.ble_accepted.saturating_add(v);
+            }
+            if let Some(v) = r.ble_dialled {
+                rad.ble_dialled = rad.ble_dialled.saturating_add(v);
+            }
+            if let Some(v) = r.ble_dial_fail {
+                rad.ble_dial_fail = rad.ble_dial_fail.saturating_add(v);
+            }
+            if let Some(v) = r.ble_short_drop {
+                rad.ble_short_drop = rad.ble_short_drop.saturating_add(v);
+            }
+            if let Some(v) = r.ble_peak_links {
+                rad.ble_peak_links = rad.ble_peak_links.max(v);
+            }
+            if let Some(ref map) = r.ble_errors {
+                merge_count_map(&mut rad.ble_errors, map);
+            }
+            if let Some(v) = r.lan_peers {
+                rad.lan_peers = rad.lan_peers.max(v);
+            }
+            if let Some(v) = r.aware_ok {
+                rad.aware_ok = rad.aware_ok.saturating_add(v);
+            }
+            if let Some(v) = r.aware_fail {
+                rad.aware_fail = rad.aware_fail.saturating_add(v);
+            }
+            if let Some(v) = r.p2p_ok {
+                rad.p2p_ok = rad.p2p_ok.saturating_add(v);
+            }
+            if let Some(v) = r.p2p_fail {
+                rad.p2p_fail = rad.p2p_fail.saturating_add(v);
+            }
+            if let Some(ref map) = r.wifi_errors {
+                merge_count_map(&mut rad.wifi_errors, map);
+            }
+            if let Some(v) = r.relay_connects {
+                rad.relay_connects = rad.relay_connects.saturating_add(v);
+            }
+            if let Some(v) = r.relay_disconnects {
+                rad.relay_disconnects = rad.relay_disconnects.saturating_add(v);
+            }
+            if let Some(v) = r.relay_429 {
+                rad.relay_429 = rad.relay_429.saturating_add(v);
+            }
+            if let Some(v) = r.relay_pub_fail {
+                rad.relay_pub_fail = rad.relay_pub_fail.saturating_add(v);
+            }
+            if let Some(ref map) = r.relay_qualify {
+                merge_count_map(&mut rad.relay_qualify, map);
+            }
+            changed = true;
+        }
+        for c in input.crashes {
+            if !allowlisted(&c.kind, CRASH_KIND_ALLOWLIST) {
+                continue;
+            }
+            let day = day_string(c.at_ms, offset_secs);
+            if self.crashes.iter().filter(|x| x.day == day).count() >= MAX_TELEMETRY_LIST_PER_DAY {
+                continue;
+            }
+            let name = c
+                .name
+                .map(|s| sanitize_printable_ascii(&s, MAX_TELEMETRY_CRASH_NAME_CHARS))
+                .filter(|s| !s.is_empty());
+            let where_ = c
+                .where_
+                .map(|s| sanitize_printable_ascii(&s, MAX_TELEMETRY_CRASH_WHERE_CHARS))
+                .filter(|s| !s.is_empty());
+            let frames: Vec<String> = c
+                .frames
+                .into_iter()
+                .take(MAX_TELEMETRY_CRASH_FRAMES)
+                .map(|s| sanitize_printable_ascii(&s, MAX_TELEMETRY_CRASH_FRAME_CHARS))
+                .filter(|s| !s.is_empty())
+                .collect();
+            self.crashes.push(TelemetryCrash {
+                at_ms: c.at_ms,
+                day,
+                kind: c.kind,
+                name,
+                where_,
+                frames,
+                reported: false,
+            });
+            changed = true;
+        }
+        for e in input.exits {
+            if !allowlisted(&e.reason, EXIT_REASON_ALLOWLIST)
+                || !allowlisted(&e.importance, EXIT_IMPORTANCE_ALLOWLIST)
+            {
+                continue;
+            }
+            let day = day_string(e.at_ms, offset_secs);
+            if self.exits.iter().filter(|x| x.day == day).count() >= MAX_TELEMETRY_LIST_PER_DAY {
+                continue;
+            }
+            self.exits.push(TelemetryExit {
+                at_ms: e.at_ms,
+                day,
+                reason: e.reason,
+                importance: e.importance,
+                reported: false,
+            });
+            changed = true;
+        }
+        for m in input.marks {
+            if !allowlisted(&m.tag, MARK_TAG_ALLOWLIST) {
+                continue;
+            }
+            let day = day_string(m.at_ms, offset_secs);
+            if self.marks.iter().filter(|x| x.day == day).count() >= MAX_TELEMETRY_LIST_PER_DAY {
+                continue;
+            }
+            self.marks.push(TelemetryMark {
+                at_ms: m.at_ms,
+                day,
+                tag: m.tag,
+                reported: false,
+            });
+            changed = true;
+        }
+        if changed {
+            self.dirty = true;
+        }
+        changed
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct EngineSnapshot {
+    pub forwarded: u64,
+    pub duplicates: u64,
+    pub rejected: u64,
+    pub connect_retries: u64,
+    pub undecryptable: u64,
+    pub resets_sent: u64,
+    pub resets_received: u64,
+    pub session_full: u64,
+    pub slow_saves: u64,
+    pub contacts_count: usize,
+    pub groups_count: usize,
+}
+
+/// Lock-free counters updated from hot paths (node, outbox, group outbox, LAN).
+pub(crate) struct TelemetryCounters {
+    pub ble_silent_closed: std::sync::atomic::AtomicU64,
+    pub lan_unreachable: std::sync::atomic::AtomicU64,
+    pub peak_outbox: std::sync::atomic::AtomicU64,
+    // Bucket 5a: DM aggregates (excludes CHECK_CHANNEL and hello/reset)
+    pub dm_sent: std::sync::atomic::AtomicU64,
+    pub dm_delivered: std::sync::atomic::AtomicU64,
+    pub dm_expired: std::sync::atomic::AtomicU64,
+    pub dm_by_path: [std::sync::atomic::AtomicU64; 5],
+    pub dm_latency: [std::sync::atomic::AtomicU64; 5],
+    pub dm_hops: [std::sync::atomic::AtomicU64; 2],
+    pub dm_fail: Mutex<BTreeMap<String, u32>>,
+    // Bucket 5a: Group message aggregates
+    pub grp_sent: std::sync::atomic::AtomicU64,
+    pub grp_delivered: std::sync::atomic::AtomicU64,
+    pub grp_expired: std::sync::atomic::AtomicU64,
+    pub grp_by_path: [std::sync::atomic::AtomicU64; 5],
+    pub grp_latency: [std::sync::atomic::AtomicU64; 5],
+    pub grp_fail: Mutex<BTreeMap<String, u32>>,
+    // Last reported engine baseline (memory-only)
+    last_engine: Mutex<EngineSnapshot>,
+}
+
+impl Default for TelemetryCounters {
+    fn default() -> Self {
+        Self {
+            ble_silent_closed: std::sync::atomic::AtomicU64::new(0),
+            lan_unreachable: std::sync::atomic::AtomicU64::new(0),
+            peak_outbox: std::sync::atomic::AtomicU64::new(0),
+            dm_sent: std::sync::atomic::AtomicU64::new(0),
+            dm_delivered: std::sync::atomic::AtomicU64::new(0),
+            dm_expired: std::sync::atomic::AtomicU64::new(0),
+            dm_by_path: Default::default(),
+            dm_latency: Default::default(),
+            dm_hops: Default::default(),
+            dm_fail: Mutex::new(BTreeMap::new()),
+            grp_sent: std::sync::atomic::AtomicU64::new(0),
+            grp_delivered: std::sync::atomic::AtomicU64::new(0),
+            grp_expired: std::sync::atomic::AtomicU64::new(0),
+            grp_by_path: Default::default(),
+            grp_latency: Default::default(),
+            grp_fail: Mutex::new(BTreeMap::new()),
+            last_engine: Mutex::new(EngineSnapshot::default()),
+        }
+    }
+}
+
+impl TelemetryCounters {
+    pub(crate) fn record_outbox_len(&self, len: usize) {
+        self.peak_outbox
+            .fetch_max(len as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_ble_silent_closed(&self) {
+        self.ble_silent_closed
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_lan_unreachable(&self, count: usize) {
+        if count > 0 {
+            self.lan_unreachable
+                .fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn record_dm_sent(&self) {
+        self.dm_sent
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_dm_delivered(
+        &self,
+        over: Option<crate::outbox::Over>,
+        latency_ms: Option<u64>,
+    ) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.dm_delivered.fetch_add(1, Relaxed);
+        self.dm_by_path[path_index(over)].fetch_add(1, Relaxed);
+        if let Some(ms) = latency_ms {
+            self.dm_latency[latency_index(ms)].fetch_add(1, Relaxed);
+        }
+        let multi = !matches!(
+            over,
+            Some(crate::outbox::Over::Bluetooth | crate::outbox::Over::Lan)
+        );
+        self.dm_hops[usize::from(multi)].fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn record_dm_expired(&self, reason: Option<&str>) {
+        self.dm_expired
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(reason) = reason
+            && let Ok(mut map) = self.dm_fail.lock()
+        {
+            merge_fail_map(&mut map, reason);
+        }
+    }
+
+    pub(crate) fn record_grp_sent(&self, count: usize) {
+        if count > 0 {
+            self.grp_sent
+                .fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn record_grp_delivered(
+        &self,
+        over: Option<crate::outbox::Over>,
+        latency_ms: Option<u64>,
+    ) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.grp_delivered.fetch_add(1, Relaxed);
+        self.grp_by_path[path_index(over)].fetch_add(1, Relaxed);
+        if let Some(ms) = latency_ms {
+            self.grp_latency[latency_index(ms)].fetch_add(1, Relaxed);
+        }
+    }
+
+    pub(crate) fn record_grp_expired(&self, reason: Option<&str>) {
+        self.grp_expired
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(reason) = reason
+            && let Ok(mut map) = self.grp_fail.lock()
+        {
+            merge_fail_map(&mut map, reason);
+        }
+    }
+
+    fn has_unreported(&self, _engine_now: &EngineSnapshot) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.ble_silent_closed.load(Relaxed) > 0
+            || self.lan_unreachable.load(Relaxed) > 0
+            || self.peak_outbox.load(Relaxed) > 0
+            || self.dm_sent.load(Relaxed) > 0
+            || self.dm_delivered.load(Relaxed) > 0
+            || self.dm_expired.load(Relaxed) > 0
+            || self.grp_sent.load(Relaxed) > 0
+            || self.grp_delivered.load(Relaxed) > 0
+            || self.grp_expired.load(Relaxed) > 0
+    }
+}
+
+struct TelemetryCommit {
+    crash_indices: Vec<usize>,
+    exit_indices: Vec<usize>,
+    mark_indices: Vec<usize>,
+    had_health: bool,
+    had_radios: bool,
+    had_engine: bool,
+    had_messages: bool,
+}
+
+fn path_map(arr: &[std::sync::atomic::AtomicU64; 5]) -> Value {
+    use std::sync::atomic::Ordering::Relaxed;
+    json!({
+        "bluetooth": arr[0].load(Relaxed),
+        "lan": arr[1].load(Relaxed),
+        "direct_wifi": arr[2].load(Relaxed),
+        "internet": arr[3].load(Relaxed),
+        "other": arr[4].load(Relaxed),
+    })
+}
+
+fn latency_map(arr: &[std::sync::atomic::AtomicU64; 5]) -> Value {
+    use std::sync::atomic::Ordering::Relaxed;
+    json!({
+        "lt5s": arr[0].load(Relaxed),
+        "5_30s": arr[1].load(Relaxed),
+        "30s_5m": arr[2].load(Relaxed),
+        "5_60m": arr[3].load(Relaxed),
+        "gt1h": arr[4].load(Relaxed),
+    })
+}
+
+fn build_telemetry_report(
+    store: &TelemetryStore,
+    counters: &TelemetryCounters,
+    engine_now: &EngineSnapshot,
+    offset: i32,
+    _today: &str,
+) -> (Option<Value>, TelemetryCommit) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut obj = serde_json::Map::new();
+    if let Some(ref device) = store.device
+        && let Ok(v) = serde_json::to_value(device)
+    {
+        obj.insert("device".into(), v);
+    }
+    let had_health = store.health.is_some();
+    if let Some(ref health) = store.health
+        && let Ok(v) = serde_json::to_value(health)
+    {
+        obj.insert("health".into(), v);
+    }
+    let ble_silent_closed = counters.ble_silent_closed.load(Relaxed);
+    let lan_unreachable = counters.lan_unreachable.load(Relaxed);
+    let had_radios = !store.radios.is_empty() || ble_silent_closed > 0 || lan_unreachable > 0;
+    if had_radios {
+        let mut rad = serde_json::to_value(&store.radios)
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        if ble_silent_closed > 0 {
+            rad.insert("ble_silent_closed".into(), json!(ble_silent_closed));
+        }
+        if lan_unreachable > 0 {
+            rad.insert("lan_unreachable".into(), json!(lan_unreachable));
+        }
+        obj.insert("radios".into(), Value::Object(rad));
+    }
+    let last = *counters.last_engine.lock().unwrap();
+    let forwarded = engine_now.forwarded.saturating_sub(last.forwarded);
+    let duplicates = engine_now.duplicates.saturating_sub(last.duplicates);
+    let rejected = engine_now.rejected.saturating_sub(last.rejected);
+    let connect_retries = engine_now
+        .connect_retries
+        .saturating_sub(last.connect_retries);
+    let undecryptable = engine_now.undecryptable.saturating_sub(last.undecryptable);
+    let resets_sent = engine_now.resets_sent.saturating_sub(last.resets_sent);
+    let resets_received = engine_now
+        .resets_received
+        .saturating_sub(last.resets_received);
+    let session_full = engine_now.session_full.saturating_sub(last.session_full);
+    let slow_saves = engine_now.slow_saves.saturating_sub(last.slow_saves);
+    let dm_sent = counters.dm_sent.load(Relaxed);
+    let dm_delivered = counters.dm_delivered.load(Relaxed);
+    let dm_expired = counters.dm_expired.load(Relaxed);
+    let grp_sent = counters.grp_sent.load(Relaxed);
+    let grp_delivered = counters.grp_delivered.load(Relaxed);
+    let grp_expired = counters.grp_expired.load(Relaxed);
+    let had_messages = dm_sent > 0
+        || dm_delivered > 0
+        || dm_expired > 0
+        || grp_sent > 0
+        || grp_delivered > 0
+        || grp_expired > 0;
+    let peak_outbox = counters.peak_outbox.load(Relaxed);
+    let had_engine = !store.is_empty() || had_messages || had_radios || peak_outbox > 0;
+    if had_engine {
+        obj.insert(
+            "engine".into(),
+            json!({
+                "forwarded": forwarded,
+                "duplicates": duplicates,
+                "rejected": rejected,
+                "connect_retries": connect_retries,
+                "undecryptable": undecryptable,
+                "resets_sent": resets_sent,
+                "resets_received": resets_received,
+                "session_full": session_full,
+                "slow_saves": slow_saves,
+                "contacts_bucket": contacts_bucket(engine_now.contacts_count),
+                "groups_bucket": groups_bucket(engine_now.groups_count),
+                "peak_outbox": peak_outbox,
+            }),
+        );
+    }
+    if had_messages {
+        let dm_fail = counters.dm_fail.lock().unwrap().clone();
+        let grp_fail = counters.grp_fail.lock().unwrap().clone();
+        obj.insert(
+            "messages".into(),
+            json!({
+                "dm_sent": dm_sent,
+                "dm_delivered": dm_delivered,
+                "dm_expired": dm_expired,
+                "dm_fail": dm_fail,
+                "dm_by_path": path_map(&counters.dm_by_path),
+                "dm_latency": latency_map(&counters.dm_latency),
+                "dm_hops": {
+                    "one": counters.dm_hops[0].load(Relaxed),
+                    "multi": counters.dm_hops[1].load(Relaxed),
+                },
+                "grp_sent": grp_sent,
+                "grp_delivered": grp_delivered,
+                "grp_expired": grp_expired,
+                "grp_fail": grp_fail,
+                "grp_by_path": path_map(&counters.grp_by_path),
+                "grp_latency": latency_map(&counters.grp_latency),
+            }),
+        );
+    }
+    let mut crash_indices = Vec::new();
+    let mut crashes_json: Vec<Value> = Vec::new();
+    for (i, c) in store.crashes.iter().enumerate() {
+        if c.reported {
+            continue;
+        }
+        crash_indices.push(i);
+        let mut entry = json!({
+            "day": c.day,
+            "at": secs_on(&c.day, c.at_ms, offset),
+            "kind": c.kind,
+        });
+        if let Some(ref n) = c.name {
+            entry["name"] = json!(n);
+        }
+        if let Some(ref w) = c.where_ {
+            entry["where"] = json!(w);
+        }
+        if !c.frames.is_empty() {
+            entry["frames"] = json!(c.frames);
+        }
+        crashes_json.push(entry);
+    }
+    let mut exit_indices = Vec::new();
+    let mut exits_json: Vec<Value> = Vec::new();
+    for (i, e) in store.exits.iter().enumerate() {
+        if e.reported {
+            continue;
+        }
+        exit_indices.push(i);
+        exits_json.push(json!({
+            "day": e.day,
+            "at": secs_on(&e.day, e.at_ms, offset),
+            "reason": e.reason,
+            "importance": e.importance,
+        }));
+    }
+    let mut mark_indices = Vec::new();
+    let mut marks_json: Vec<Value> = Vec::new();
+    for (i, m) in store.marks.iter().enumerate() {
+        if m.reported {
+            continue;
+        }
+        mark_indices.push(i);
+        marks_json.push(json!({
+            "day": m.day,
+            "at": secs_on(&m.day, m.at_ms, offset),
+            "tag": m.tag,
+        }));
+    }
+    if !crashes_json.is_empty() {
+        obj.insert("crashes".into(), Value::Array(crashes_json));
+    }
+    if !exits_json.is_empty() {
+        obj.insert("exits".into(), Value::Array(exits_json));
+    }
+    if !marks_json.is_empty() {
+        obj.insert("marks".into(), Value::Array(marks_json));
+    }
+    let commit = TelemetryCommit {
+        crash_indices,
+        exit_indices,
+        mark_indices,
+        had_health,
+        had_radios,
+        had_engine,
+        had_messages,
+    };
+    if obj.is_empty() {
+        return (None, commit);
+    }
+    // Enforce MAX_TELEMETRY_REPORT_BYTES (16 KiB): trim oldest marks -> exits -> crashes frames -> crashes entries.
+    let fits = |map: &serde_json::Map<String, Value>| {
+        serde_json::to_vec(map).is_ok_and(|b| b.len() <= MAX_TELEMETRY_REPORT_BYTES)
+    };
+    while !fits(&obj) {
+        if let Some(Value::Array(marks)) = obj.get_mut("marks")
+            && !marks.is_empty()
+        {
+            marks.remove(0);
+            if marks.is_empty() {
+                obj.remove("marks");
+            }
+            continue;
+        }
+        if let Some(Value::Array(exits)) = obj.get_mut("exits")
+            && !exits.is_empty()
+        {
+            exits.remove(0);
+            if exits.is_empty() {
+                obj.remove("exits");
+            }
+            continue;
+        }
+        let mut trimmed_frame = false;
+        if let Some(Value::Array(crashes)) = obj.get_mut("crashes") {
+            for crash in crashes.iter_mut() {
+                if let Some(Value::Array(frames)) = crash.get_mut("frames")
+                    && !frames.is_empty()
+                {
+                    frames.pop();
+                    if frames.is_empty() {
+                        crash.as_object_mut().map(|m| m.remove("frames"));
+                    }
+                    trimmed_frame = true;
+                    break;
+                }
+            }
+            if trimmed_frame {
+                continue;
+            }
+            if !crashes.is_empty() {
+                crashes.remove(0);
+                if crashes.is_empty() {
+                    obj.remove("crashes");
+                }
+                continue;
+            }
+        }
+        break;
+    }
+    (Some(Value::Object(obj)), commit)
+}
+
+fn commit_telemetry_report(
+    store: &mut TelemetryStore,
+    counters: &TelemetryCounters,
+    engine_now: &EngineSnapshot,
+    commit: TelemetryCommit,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    store.dirty = false;
+    for i in commit.crash_indices {
+        if let Some(c) = store.crashes.get_mut(i) {
+            c.reported = true;
+        }
+    }
+    for i in commit.exit_indices {
+        if let Some(e) = store.exits.get_mut(i) {
+            e.reported = true;
+        }
+    }
+    for i in commit.mark_indices {
+        if let Some(m) = store.marks.get_mut(i) {
+            m.reported = true;
+        }
+    }
+    if commit.had_health
+        && let Some(ref mut h) = store.health
+    {
+        h.doze_entries_delta = 0;
+        h.uptime_min_delta = 0;
+        h.boot_restores_delta = 0;
+        h.boot_refusals_delta = 0;
+        h.cpu_ms_delta = 0;
+        h.tx_kb_delta = 0;
+        h.rx_kb_delta = 0;
+        if let Some(ref mut ms) = h.milestones {
+            ms.invite_link_app = Some(0);
+        }
+    }
+    if commit.had_radios {
+        store.radios = TelemetryRadios::default();
+        counters.ble_silent_closed.store(0, Relaxed);
+        counters.lan_unreachable.store(0, Relaxed);
+    }
+    if commit.had_engine {
+        *counters.last_engine.lock().unwrap() = *engine_now;
+        counters.peak_outbox.store(0, Relaxed);
+    }
+    if commit.had_messages {
+        counters.dm_sent.store(0, Relaxed);
+        counters.dm_delivered.store(0, Relaxed);
+        counters.dm_expired.store(0, Relaxed);
+        for c in &counters.dm_by_path {
+            c.store(0, Relaxed);
+        }
+        for c in &counters.dm_latency {
+            c.store(0, Relaxed);
+        }
+        for c in &counters.dm_hops {
+            c.store(0, Relaxed);
+        }
+        counters.dm_fail.lock().unwrap().clear();
+        counters.grp_sent.store(0, Relaxed);
+        counters.grp_delivered.store(0, Relaxed);
+        counters.grp_expired.store(0, Relaxed);
+        for c in &counters.grp_by_path {
+            c.store(0, Relaxed);
+        }
+        for c in &counters.grp_latency {
+            c.store(0, Relaxed);
+        }
+        counters.grp_fail.lock().unwrap().clear();
+    }
+}
+
+impl State {
+    fn engine_snapshot(&self) -> EngineSnapshot {
+        use std::sync::atomic::Ordering::Relaxed;
+        EngineSnapshot {
+            forwarded: self.counters.forwarded.load(Relaxed),
+            duplicates: self.counters.duplicates.load(Relaxed),
+            rejected: self.counters.rejected.load(Relaxed),
+            connect_retries: self.counters.connect_retries.load(Relaxed),
+            undecryptable: self.counters.undecryptable.load(Relaxed),
+            resets_sent: self.counters.resets_sent.load(Relaxed),
+            resets_received: self.counters.resets_received.load(Relaxed),
+            session_full: self.counters.session_full.load(Relaxed),
+            slow_saves: storage::slow_saves(),
+            contacts_count: self.check_contacts().len(),
+            groups_count: self.groups.held_groups().len(),
+        }
+    }
+
+    pub(crate) async fn check_ingest_telemetry(&self, input: TelemetryInput) -> Result<Value> {
+        let _guard = self.check.pass_lock.lock().await;
+        let urgent = input.urgent;
+        let now = self.check.now();
+        let engine_now = self.engine_snapshot();
+        let direct_rows = if urgent {
+            let offset = self
+                .check
+                .inner
+                .lock()
+                .unwrap()
+                .stored
+                .device
+                .utc_offset_secs;
+            self.direct.report_snapshot(offset)
+        } else {
+            Vec::new()
+        };
+        let mut inner = self.check.inner.lock().unwrap();
+        if inner.damaged || !inner.stored.on {
+            return Ok(json!({"accepted": false, "urgent_ready": false}));
+        }
+        let offset = inner.stored.device.utc_offset_secs;
+        let changed = inner.stored.telemetry.ingest(input, offset);
+        if changed {
+            self.check.save_locked(&self.identity, &mut inner);
+        }
+        let mut urgent_ready = false;
+        let mut direct_built = false;
+        if urgent && !inner.damaged && inner.stored.on {
+            let today = day_string(now, offset);
+            if inner.stored.report_count_for(&today) < 8
+                && inner.stored.reports.len() < MAX_REPORTS_WAITING
+                && Self::check_build_report(
+                    &self.check,
+                    &mut inner.stored,
+                    now,
+                    &today,
+                    true,
+                    &self.direct,
+                    direct_rows,
+                    engine_now,
+                )
+            {
+                self.check.save_locked(&self.identity, &mut inner);
+                if !inner.damaged {
+                    urgent_ready = true;
+                    direct_built = true;
+                }
+            }
+        }
+        drop(inner);
+        if direct_built {
+            self.direct.save_after_report(&self.identity);
+        }
+        Ok(json!({"accepted": true, "urgent_ready": urgent_ready}))
+    }
+
+    /// Record a native panic op name without blocking or panicking (called from catch_unwind).
+    pub(crate) fn check_record_native_panic(&self, op: &str) {
+        let Ok(mut inner) = self.check.inner.try_lock() else {
+            return;
+        };
+        if inner.damaged || !inner.stored.on {
+            return;
+        }
+        let now = crate::outbox::now_ms().unwrap_or(0);
+        let offset = inner.stored.device.utc_offset_secs;
+        let input = TelemetryInput {
+            crashes: vec![TelemetryCrashInput {
+                at_ms: now,
+                kind: "native_panic".into(),
+                name: Some("native_panic".into()),
+                where_: Some(op.to_owned()),
+                frames: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        if inner.stored.telemetry.ingest(input, offset) {
+            self.check.save_locked(&self.identity, &mut inner);
+        }
+    }
 }
 
 #[cfg(test)]

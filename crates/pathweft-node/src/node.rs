@@ -1440,6 +1440,14 @@ impl State {
             crate::groups::Groups::new(&config.control_socket, owner, config.public_relay)?;
         // delivery check (D-94)
         let check = check::CheckState::open(&config.control_socket, owner, &identity, None);
+        // testing telemetry (D-118): attach lock-free counters to outbox and group outboxes.
+        let mut outbox = outbox;
+        outbox.set_telemetry(Arc::clone(&check.telemetry));
+        groups
+            .message_outboxes
+            .lock()
+            .unwrap()
+            .set_telemetry(Arc::clone(&check.telemetry));
         // iroh trial (D-97): own sealed store; off unless its own switch says on.
         let direct = direct_check::DirectState::open(&config.control_socket, owner, &identity);
         Ok(Self {
@@ -3036,6 +3044,7 @@ impl State {
                 let stays = rt.also_on(&slot);
                 self.emit("second_link_closed", json!({"slot": slot, "stays": stays}));
             } else {
+                self.check.telemetry.record_ble_silent_closed(); // testing telemetry (D-118)
                 self.emit("silent_link_closed", json!({"slot": slot}));
             }
             tokio::spawn(async move { handle.close().await });
@@ -8245,6 +8254,14 @@ impl State {
             owner_summary["first_flight"] = json!(first_flight);
         }
         self.emit("queued", owner_summary.clone());
+        // testing telemetry (D-118): count DM sends (excludes CHECK_CHANNEL).
+        if owner_summary
+            .get("channel")
+            .and_then(Value::as_str)
+            .is_none_or(|c| c != check::CHECK_CHANNEL)
+        {
+            self.check.telemetry.record_dm_sent();
+        }
         self.outbox_wake.notify_one();
         Ok((owner_summary, app_summary))
     }

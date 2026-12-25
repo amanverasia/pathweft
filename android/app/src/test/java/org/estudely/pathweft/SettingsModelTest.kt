@@ -170,14 +170,19 @@ class SettingsModelTest {
             }
             override fun plural(id: DeliveryCheckPlural, count: Int, vararg args: Any): String = ""
         }
-        val withDelivery = screen(input().copy(
-            deliveryCheck = DeliveryCheckStatus(available = true, on = false),
-            deliveryCheckTexts = deliveryTexts,
-        ))
-        val keepAt = withDelivery.items.indexOf(withDelivery.keepRunning())
-        val deliveryAt = withDelivery.items.indexOfFirst { it is SettingsItem.DeliveryCheckToggle }
-        assertEquals(5, keepAt)
-        assertTrue("the delivery check row follows", deliveryAt == keepAt + 1)
+        TestingTelemetry.requiredForTest = false
+        try {
+            val withDelivery = screen(input().copy(
+                deliveryCheck = DeliveryCheckStatus(available = true, on = false),
+                deliveryCheckTexts = deliveryTexts,
+            ))
+            val keepAt = withDelivery.items.indexOf(withDelivery.keepRunning())
+            val deliveryAt = withDelivery.items.indexOfFirst { it is SettingsItem.DeliveryCheckToggle }
+            assertEquals(5, keepAt)
+            assertTrue("the delivery check row follows", deliveryAt == keepAt + 1)
+        } finally {
+            TestingTelemetry.requiredForTest = null
+        }
     }
 
     @Test fun theNodeSwitchesAreOnUnlessTheSavedSettingsSayFalse() {

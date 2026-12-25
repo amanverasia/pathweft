@@ -22,6 +22,17 @@
     <item name="delivery_check_test_empty" type="id" />
     <item name="delivery_check_people_list" type="id" />
     <item name="delivery_check_results_heading" type="id" />
+    <!-- testing telemetry (D-118) -->
+    <item name="delivery_check_telemetry_heading" type="id" />
+    <item name="delivery_check_telemetry_summary" type="id" />
+    <item name="delivery_check_marks_heading" type="id" />
+    <item name="delivery_check_mark_message_stuck" type="id" />
+    <item name="delivery_check_mark_bluetooth_dropped" type="id" />
+    <item name="delivery_check_mark_wifi_internet_issue" type="id" />
+    <item name="delivery_check_mark_app_froze_slow" type="id" />
+    <item name="delivery_check_mark_battery_killed" type="id" />
+    <item name="delivery_check_mark_feedback" type="id" />
+    <item name="delivery_check_delete_close" type="id" />
 
     <string name="delivery_check_title">Help test delivery</string>
     <string name="delivery_check_off">For testers. Sends test messages to other testers who turned this on, and sends the results to the Pathweft team.</string>
@@ -191,4 +202,24 @@
     </plurals>
     <string name="delivery_check_test_cooldown">Wait a moment before sending another test message.</string>
     <string name="delivery_check_test_failed">Could not send a test message. Try again.</string>
+
+    <!-- testing telemetry (D-118) -->
+    <string name="delivery_check_required_title">Testing data (required)</string>
+    <string name="delivery_check_required_on">On for this test version. Test number %1$s.</string>
+    <string name="delivery_check_required_on_no_number">On for this test version.</string>
+    <string name="delivery_check_telemetry_heading">Testing data collected</string>
+    <string name="delivery_check_telemetry_summary">This test version sends sealed technical diagnostics to the team: device info, app health, radio and relay counters, scrubbed crash and exit records (no exception message text), problem marks you tap, and aggregate test and message counts. Never your messages, names, IDs, keys, invites, custom relay URLs, Wi-Fi names, Bluetooth addresses, or location. Kept for 90 days.</string>
+    <string name="delivery_check_marks_heading">Mark a problem</string>
+    <string name="delivery_check_marks_intro">Tap one tag when something goes wrong. No free text is sent.</string>
+    <string name="delivery_check_mark_message_stuck">Message stuck</string>
+    <string name="delivery_check_mark_bluetooth_dropped">Bluetooth dropped</string>
+    <string name="delivery_check_mark_wifi_internet_issue">Wi-Fi / internet issue</string>
+    <string name="delivery_check_mark_app_froze_slow">App froze / slow</string>
+    <string name="delivery_check_mark_battery_killed">Battery killed</string>
+    <string name="delivery_check_mark_saved">Marked “%1$s”. Sending with the next report.</string>
+    <string name="delivery_check_mark_cooldown">Wait 15 seconds before marking another problem.</string>
+    <string name="delivery_check_delete_close">Delete my sent results &amp; close</string>
+    <string name="delivery_check_delete_close_title">Delete sent results and close?</string>
+    <string name="delivery_check_delete_close_body">Pathweft will request deletion of your sent results, turn off testing data, revoke your agreement, stop Pathweft, and close the app. You can agree again next time you open Pathweft.</string>
+    <string name="delivery_check_delete_close_confirm">Delete &amp; close</string>
 </resources>

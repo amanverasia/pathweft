@@ -17,7 +17,7 @@ import android.widget.TextView
 /** Whether the person has agreed to the terms of use, and what a report to the project says. */
 internal object Terms {
     /** Raise this when the terms change in a way that matters. Then everybody is asked again. */
-    const val VERSION = 1
+    const val VERSION = 2
     const val CONTACT = "support@pathweft.com"
 
     private fun preferences(context: Context) = context.getSharedPreferences("terms", 0)
@@ -25,6 +25,10 @@ internal object Terms {
     fun agreed(context: Context): Boolean = preferences(context).getInt("agreed", 0) >= VERSION
 
     fun agree(context: Context) = preferences(context).edit().putInt("agreed", VERSION).apply()
+
+    // testing telemetry (D-118): synchronous revoke so closing immediately cannot lose withdrawal.
+    @android.annotation.SuppressLint("ApplySharedPref")
+    fun revoke(context: Context): Boolean = preferences(context).edit().putInt("agreed", 0).commit()
 
     /** Who or what it is about, in public IDs, and the versions. The person sees and can change all of it in the mail app. */
     fun reportDetails(about: String?, app: String, android: String): String =

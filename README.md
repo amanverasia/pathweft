@@ -8,11 +8,11 @@ Pathweft is an open-source peer-to-peer networking platform and shared local net
 
 Relaying is always on in the Android app and on by default on computers and relay devices. Pathweft is built as a shared platform that independent apps can build on, with a built-in private chat app for everyday use and testing.
 
-## Status (0.3.20)
+## Status (0.3.21)
 
 Pathweft is an active early-stage release for testing. Verified current capabilities are listed separately from future direction below.
 
-- **Android `0.3.20` (internal testing, no Google Play Services required):**
+- **Android `0.3.21` (internal testing, no Google Play Services required):**
   - 1:1 and private group chat (up to 25 members locally, up to 8 over optional internet chat), offline unread counts, mute, tappable links, private notifications (with optional names and Reply), and message retraction.
   - Protected Links v1 (scrambled radio and LAN links) and experimental Double Ratchet forward secrecy on by default.
   - Phone-to-phone Bluetooth LE with automatic scanning, dialling, and silent-link recovery.
@@ -20,6 +20,7 @@ Pathweft is an active early-stage release for testing. Verified current capabili
   - Node Map, offline relay mailboxes and invites, and the app-access approval interface (up to 32 contacts per grant, plus Groups permission).
   - Optional internet chat over Nostr relays (off by default; automatically pairs nearby contacts who both enable it, and supports custom/self-hosted relays).
   - Opt-in direct-connection (iroh) trial (off by default; real chats keep the existing route while mobile-to-mobile connection rates are measured).
+  - Internal-testing diagnostic telemetry (required behind a launch pop-up in internal test builds; encrypted to the project, zero message text/names/keys/location, removed before public beta).
 - **Desktop and multi-machine:** `A ↔ B ↔ C` LAN relay works on macOS and Linux; Bluetooth LE relay works across Mac, Linux, and Android.
 - **Security and limits:** Pathweft uses established cryptographic primitives (`X25519`, `Ed25519`, `XSalsa20-Poly1305`, HKDF/HMAC-SHA256 via libsodium, plus NIP-44 v2 for the optional internet carrier). It has had informal reviews and parser fuzzing, **not** a formal independent cryptographic audit yet. Do not rely on Pathweft for sensitive or emergency messages. No iOS, LoRa, or full battery/range campaign yet.
 

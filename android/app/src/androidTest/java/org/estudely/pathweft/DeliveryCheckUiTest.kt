@@ -112,6 +112,7 @@ class DeliveryCheckUiTest {
         lastDeleteResults = null
         fakePeople = null
         fakeTestNowReply = null
+        TestingTelemetry.requiredForTest = false
         DeliveryCheckKey.appKeyForTest = "0123456789abcdef0123456789abcdef"
         DeliveryCheck.bridgeForTest = fakeBridge
         DeliveryCheck.contactNamesForTest = mapOf(
@@ -131,6 +132,7 @@ class DeliveryCheckUiTest {
         DeliveryCheck.bridgeForTest = null
         DeliveryCheck.contactNamesForTest = null
         DeliveryCheckKey.appKeyForTest = null
+        TestingTelemetry.requiredForTest = null
         device.setOrientationNatural()
         device.unfreezeRotation()
     }
@@ -653,6 +655,40 @@ class DeliveryCheckUiTest {
             while ((NodeController.running || PathweftService.active) && System.currentTimeMillis() < stopDeadline) {
                 SystemClock.sleep(150)
             }
+        }
+    }
+
+    // testing telemetry (D-118)
+    @Test fun requiredModeShowsSettingsLinkFiveMarkButtonsAndDeleteClose() {
+        TestingTelemetry.requiredForTest = true
+        TestingTelemetry.resetForTest()
+        checkOn = true
+        try {
+            context.startActivity(
+                Intent(context, SettingsPlaceActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK),
+            )
+            val row = findAnywhere(By.text("Testing data (required)"), "required testing data row")
+            row.click()
+            assertNotNull(findAnywhere(res("delivery_check_telemetry_heading"), "telemetry heading"))
+            for (id in listOf(
+                "delivery_check_mark_message_stuck",
+                "delivery_check_mark_bluetooth_dropped",
+                "delivery_check_mark_wifi_internet_issue",
+                "delivery_check_mark_app_froze_slow",
+                "delivery_check_mark_battery_killed",
+            )) {
+                assertNotNull(findAnywhere(res(id), "mark button $id"))
+            }
+            findAnywhere(res("delivery_check_mark_message_stuck"), "mark message stuck").click()
+            assertNotNull(findAnywhere(res("delivery_check_mark_feedback"), "mark feedback"))
+            val deleteBtn = findAnywhere(res("delivery_check_delete_close"), "delete and close button")
+            deleteBtn.click()
+            assertNotNull(device.wait(Until.findObject(By.text("Delete sent results and close?")), 5000))
+            device.findObject(By.res("android", "button2"))?.click()
+        } finally {
+            TestingTelemetry.requiredForTest = null
+            TestingTelemetry.resetForTest()
         }
     }
 }

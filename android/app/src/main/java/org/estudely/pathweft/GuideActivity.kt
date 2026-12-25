@@ -56,8 +56,9 @@ internal class GuideActivity : Activity() {
         if (page == Page.WELCOME) complete() else show(Page.entries[page.ordinal - 1])
     }
 
-    private fun complete() {
+    private fun complete(skipped: Boolean = false) {
         Guide.markSeen(this)
+        TestingTelemetry.recordGuideState(this, if (skipped) "skipped" else "done") // testing telemetry (D-118)
         finish()
     }
 
@@ -79,7 +80,7 @@ internal class GuideActivity : Activity() {
             }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             addView(look.button(this@GuideActivity, ButtonStyle.QUIET).apply {
                 setText(R.string.guide_skip)
-                setOnClickListener { complete() }
+                setOnClickListener { complete(skipped = true) }
             })
         }
         column.addView(header)

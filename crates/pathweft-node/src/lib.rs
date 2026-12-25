@@ -45,9 +45,12 @@ pub use node::direct_check::{
     DirectVerdict,
 };
 pub use outbox::stopped_cancel_waiting_for_contact;
-// delivery check (D-94)
+// delivery check (D-94) and testing telemetry (D-118)
 pub use node::check::{
-    CHECK_SERVER, DeviceValues, check_keygen, check_open_report, tester_display,
+    CHECK_SERVER, DeviceValues, TelemetryCrashInput, TelemetryDeviceInput, TelemetryExitInput,
+    TelemetryHealthInput, TelemetryInput, TelemetryMarkInput, TelemetryMilestonesInput,
+    TelemetryPermsInput, TelemetryRadiosInput, TelemetrySwitchesInput, check_keygen,
+    check_open_report, tester_display,
 };
 use pathweft_core::{AppChannel, NodeId, PublicKey};
 pub use protected::{AdapterAttach, AdapterRole, AdapterTransport};

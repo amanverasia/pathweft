@@ -911,10 +911,17 @@ impl State {
                         .filter(|entry| entry.lan_dial.as_ref().is_some_and(|dial| dial.failed.load(Ordering::Relaxed)))
                         .map(|entry| entry.id)
                         .collect();
+                    let unreachable_before = peers.unreachable_count(); // testing telemetry (D-118)
                     for (address, link) in peers.expire(Instant::now(), &bound, &failed) {
                         self.lan_link_down(rt, address, link);
                     }
-                    rt.lan.show(|shown| shown.unreachable = peers.unreachable_count());
+                    let unreachable_after = peers.unreachable_count();
+                    if unreachable_after > unreachable_before {
+                        self.check
+                            .telemetry
+                            .record_lan_unreachable(unreachable_after - unreachable_before);
+                    }
+                    rt.lan.show(|shown| shown.unreachable = unreachable_after);
                 }
                 _ = setting.changed() => break Ok(()),
             }

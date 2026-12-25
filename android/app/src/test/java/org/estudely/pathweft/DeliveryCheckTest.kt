@@ -69,7 +69,8 @@ private class FakeSendNowBridge(private val uploadKey: String) : DeliveryCheckBr
 
     override fun isRunning() = true
     override fun checkStatus() = JSONObject().put("ok", true).put(
-        "result", JSONObject().put("available", true).put("on", isOn).put("tester", "7F3K92QD"),
+        "result", JSONObject().put("available", true).put("on", isOn).put("tester", "7F3K92QD")
+            .put("delete_pending", deletePending),
     )
     override fun checkSet(payload: JSONObject): JSONObject {
         isOn = payload.optBoolean("on", false)
@@ -199,6 +200,35 @@ class DeliveryCheckTest {
     // --- Settings row texts for each state ----------------------------------------------------
 
     @Test fun settingsRowsForUnavailableOffAndOnStates() {
+        TestingTelemetry.requiredForTest = false
+        try {
+            settingsRowsForUnavailableOffAndOnStatesLegacy()
+        } finally {
+            TestingTelemetry.requiredForTest = null
+        }
+    }
+
+    @Test fun settingsRowsInRequiredModeShowNonToggleLink() {
+        TestingTelemetry.requiredForTest = true
+        DeliveryCheckKey.appKeyForTest = validAppKey
+        try {
+            val status = DeliveryCheckStatus.parse(
+                ok(JSONObject().put("available", true).put("on", true).put("tester", "7F3K92QD").put("tester_display", "7F3K-92QD")),
+                validAppKey,
+            )
+            val items = DeliveryCheck.settingsItems(status, DeliveryCheckXmlTexts)
+            assertEquals(1, items.size)
+            val row = items[0] as SettingsItem.Link
+            assertEquals(SettingsTarget.DELIVERY_CHECK_SENT, row.target)
+            assertEquals("Testing data (required)", row.title)
+            assertTrue(row.text!!.contains("7F3K-92QD"))
+        } finally {
+            TestingTelemetry.requiredForTest = null
+            DeliveryCheckKey.appKeyForTest = null
+        }
+    }
+
+    private fun settingsRowsForUnavailableOffAndOnStatesLegacy() {
         val now = utcMs(2026, 12, 30, 14, 0)
 
         // Unavailable: no rows emitted.
@@ -260,6 +290,15 @@ class DeliveryCheckTest {
     }
 
     @Test fun settingsModelPlacesDeliveryCheckBelowChangeKeysAndBeforeInternet() {
+        TestingTelemetry.requiredForTest = false
+        try {
+            settingsModelPlacesDeliveryCheckBelowChangeKeysAndBeforeInternetLegacy()
+        } finally {
+            TestingTelemetry.requiredForTest = null
+        }
+    }
+
+    private fun settingsModelPlacesDeliveryCheckBelowChangeKeysAndBeforeInternetLegacy() {
         val defaults = JSONObject("""{"name":"Android","listen":"0.0.0.0:0","relay":true,"contacts":[],"routes":[]}""")
         val onStatus = DeliveryCheckStatus.parse(
             ok(JSONObject().put("available", true).put("on", true).put("tester", "7F3K92QD")),
@@ -1213,6 +1252,32 @@ class DeliveryCheckTest {
         assertEquals("No connection you allow for this right now. Your phone tries again by itself.", DeliveryCheckXmlTexts.text(DeliveryCheckMsg.SEND_NO_NETWORK))
         assertEquals("Could not send. Your phone tries again by itself.", DeliveryCheckXmlTexts.text(DeliveryCheckMsg.SEND_FAILED))
         assertEquals("Turn Pathweft on first.", DeliveryCheckXmlTexts.text(DeliveryCheckMsg.SEND_NOT_ON))
+    }
+
+    @Test fun switchOffAfterDeleteWaitsForDeleteRound() {
+        val bridge = FakeSendNowBridge(validUploadKey).apply {
+            deletePending = true
+            reportsWaiting = 0
+        }
+        val transport = FakeSendNowTransport()
+        val executor = Executors.newSingleThreadScheduledExecutor()
+        try {
+            val worker = sendNowWorker(bridge, transport, executor)
+            val done = CountDownLatch(1)
+            var methodsAtDone: List<DeliveryCheckMethod> = emptyList()
+            worker.switchOff(
+                DeliveryCheck.buildSetPayload(on = false, deleteResults = true, nowMs = 50_000L, timeZone = utc),
+                deleteResults = true,
+                afterDelete = true,
+            ) {
+                methodsAtDone = transport.methods.toList()
+                done.countDown()
+            }
+            assertTrue("switch-off finished", done.await(10, TimeUnit.SECONDS))
+            assertEquals(listOf(DeliveryCheckMethod.DELETE), methodsAtDone)
+        } finally {
+            executor.shutdownNow()
+        }
     }
 
     @Test fun everyDeliveryCheckTextExistsInResources() {

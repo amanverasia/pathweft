@@ -150,7 +150,10 @@ internal class BleTransport(
                 override fun onStartSuccess(settings: AdvertiseSettings) = synchronized(lock) {
                     if (generation == epoch) advertising = true
                 }
-                override fun onStartFailure(errorCode: Int) = fail(generation, "Bluetooth advertising failed ($errorCode)")
+                override fun onStartFailure(errorCode: Int) {
+                    TestingTelemetry.recordBleError("adv_$errorCode") // testing telemetry (D-118)
+                    fail(generation, "Bluetooth advertising failed ($errorCode)")
+                }
             }
             advertiser = le
             advertisement = callback
@@ -231,7 +234,10 @@ internal class BleTransport(
             return@synchronized false
         }
         when (val result = host.attachAccepted(socket, mode)) {
-            is BleLinkTable.AttachResult.Opened -> true
+            is BleLinkTable.AttachResult.Opened -> {
+                TestingTelemetry.recordBleAccepted(host.budgets.total()) // testing telemetry (D-118)
+                true
+            }
             is BleLinkTable.AttachResult.Refused -> {
                 if (result.error != null) error = result.error
                 false

@@ -77,6 +77,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        TestingTelemetry.installCrashHandler(this) // testing telemetry (D-118)
         NodeController.initialize(this)
         look = Look(this)
         line = look.label(15.5f, look.soft).apply { id = R.id.network_line }

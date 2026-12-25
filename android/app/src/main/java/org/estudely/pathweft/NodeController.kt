@@ -647,6 +647,7 @@ object NodeController {
                 .put("error", failure.message ?: "Direct Wi-Fi status failed")
         })
         runCatching { refreshInternet(next) }
+        TestingTelemetry.recordLanPeers(LanInput.parse(next).links) // testing telemetry (D-118)
         snapshot = next
         collectEvents()
         refreshSessions()

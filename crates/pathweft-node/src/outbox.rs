@@ -919,9 +919,18 @@ pub(crate) struct Outbox {
     /// Whether group control rows wake the internet worker (internet groups on and a peer with
     /// bit 1); otherwise every local retry would cost an internet pass and a journal write.
     internet_group_hints: bool,
+    /// testing telemetry (D-118): lock-free aggregate counters.
+    telemetry: Option<std::sync::Arc<crate::node::check::TelemetryCounters>>,
 }
 
 impl Outbox {
+    /// testing telemetry (D-118)
+    pub(crate) fn set_telemetry(
+        &mut self,
+        telemetry: std::sync::Arc<crate::node::check::TelemetryCounters>,
+    ) {
+        self.telemetry = Some(telemetry);
+    }
     pub(crate) fn subscribe_internet(
         &mut self,
         group_hints: bool,
@@ -1045,6 +1054,7 @@ impl Outbox {
             drop_off_fallback_ms: DROP_OFF_FALLBACK_MS,
             internet: None,
             internet_group_hints: false,
+            telemetry: None, // testing telemetry (D-118)
         };
         let mut next = outbox.document.clone();
         let mut changed = normalised;
@@ -1473,6 +1483,21 @@ impl Outbox {
         }
         self.signal_internet(&next);
         self.document = next;
+        if let Some(telemetry) = &self.telemetry {
+            let non_check = self
+                .document
+                .entries
+                .iter()
+                .filter(|e| {
+                    e.kind == EntryKind::Message
+                        && e.group_scope.is_none()
+                        && e.channel
+                            .as_ref()
+                            .is_none_or(|c| c.as_str() != crate::node::check::CHECK_CHANNEL)
+                })
+                .count();
+            telemetry.record_outbox_len(non_check); // testing telemetry (D-118)
+        }
         Ok(())
     }
 
@@ -1487,6 +1512,21 @@ impl Outbox {
         Self::validate(&next, self.document.owner)?;
         self.signal_internet(&next);
         self.document = next;
+        if let Some(telemetry) = &self.telemetry {
+            let non_check = self
+                .document
+                .entries
+                .iter()
+                .filter(|e| {
+                    e.kind == EntryKind::Message
+                        && e.group_scope.is_none()
+                        && e.channel
+                            .as_ref()
+                            .is_none_or(|c| c.as_str() != crate::node::check::CHECK_CHANNEL)
+                })
+                .count();
+            telemetry.record_outbox_len(non_check); // testing telemetry (D-118)
+        }
         Ok(())
     }
 
@@ -2676,7 +2716,23 @@ impl Outbox {
             return Ok(false);
         };
         entry.confirmed(receipt_id, now);
+        // testing telemetry (D-118)
+        let dm_tel = (entry.kind == EntryKind::Message
+            && entry.group_scope.is_none()
+            && entry
+                .channel
+                .as_ref()
+                .is_none_or(|c| c.as_str() != crate::node::check::CHECK_CHANNEL))
+        .then(|| {
+            (
+                entry.left.map(|l| l.over),
+                (entry.created_at_ms > 0).then(|| now.saturating_sub(entry.created_at_ms)),
+            )
+        });
         self.commit(next)?;
+        if let (Some(telemetry), Some((over, latency))) = (&self.telemetry, dm_tel) {
+            telemetry.record_dm_delivered(over, latency);
+        }
         Ok(true)
     }
 
@@ -2932,10 +2988,20 @@ impl Outbox {
         );
         let mut next = self.document.clone();
         let mut changed = false;
+        let mut expired_telemetry: Vec<Option<Failure>> = Vec::new(); // testing telemetry (D-118)
         for entry in &mut next.entries {
             if entry.state == DeliveryState::Queued && now >= entry.expires_at_ms {
                 entry.state = DeliveryState::Expired;
                 entry.note_finished(now);
+                if entry.kind == EntryKind::Message
+                    && entry.group_scope.is_none()
+                    && entry
+                        .channel
+                        .as_ref()
+                        .is_none_or(|c| c.as_str() != crate::node::check::CHECK_CHANNEL)
+                {
+                    expired_telemetry.push(entry.last_error);
+                }
                 changed = true;
             } else if entry.state == DeliveryState::InFlight
                 && now.saturating_sub(entry.last_attempt_ms.unwrap()) >= self.receipt_wait_ms
@@ -2948,6 +3014,11 @@ impl Outbox {
         }
         if changed {
             self.commit(next)?;
+            if let Some(telemetry) = &self.telemetry {
+                for err in expired_telemetry {
+                    telemetry.record_dm_expired(err.map(crate::node::check::failure_name)); // testing telemetry (D-118)
+                }
+            }
         }
         let turns = self.turns(now);
         // Ties go to the older entry, never to the random envelope id (E-71).
@@ -3231,7 +3302,23 @@ impl Outbox {
             return self.confirm_older(id, source);
         };
         entry.confirmed(receipt_id, now);
+        // testing telemetry (D-118)
+        let dm_tel = (entry.kind == EntryKind::Message
+            && entry.group_scope.is_none()
+            && entry
+                .channel
+                .as_ref()
+                .is_none_or(|c| c.as_str() != crate::node::check::CHECK_CHANNEL))
+        .then(|| {
+            (
+                entry.left.map(|l| l.over),
+                (entry.created_at_ms > 0).then(|| now.saturating_sub(entry.created_at_ms)),
+            )
+        });
         self.commit(next)?;
+        if let (Some(telemetry), Some((over, latency))) = (&self.telemetry, dm_tel) {
+            telemetry.record_dm_delivered(over, latency);
+        }
         Ok(true)
     }
 

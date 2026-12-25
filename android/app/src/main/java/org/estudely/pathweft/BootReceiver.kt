@@ -16,7 +16,12 @@ class BootReceiver : BroadcastReceiver() {
         val wanted = NodeController.networkWanted(context)
         Log.i("Pathweft", "${intent.action}: the network is wanted: $wanted")
         if (!wanted || !Terms.agreed(context)) return
-        try { context.startForegroundService(Intent(context, PathweftService::class.java).setAction(PathweftService.RESTORE)) }
-        catch (_: Exception) { PathweftService.notifyOff(context) }
+        try {
+            context.startForegroundService(Intent(context, PathweftService::class.java).setAction(PathweftService.RESTORE))
+            TestingTelemetry.recordBootRestore() // testing telemetry (D-118)
+        } catch (_: Exception) {
+            TestingTelemetry.recordBootRefusal() // testing telemetry (D-118)
+            PathweftService.notifyOff(context)
+        }
     }
 }

@@ -5461,3 +5461,403 @@ async fn a_hold_from_a_clock_that_was_ahead_is_dropped() {
     assert!(!held());
     a.stop().await;
 }
+
+// --- testing telemetry (D-118) tests -----------------------------------------------------------
+
+#[test]
+fn telemetry_deny_unknown_fields_and_no_crash_message_field() {
+    assert!(serde_json::from_str::<TelemetryInput>(r#"{"unknown_top": 1}"#).is_err());
+    assert!(
+        serde_json::from_str::<TelemetryInput>(r#"{"device": {"brand": "x", "extra": 1}}"#)
+            .is_err()
+    );
+    assert!(
+        serde_json::from_str::<TelemetryInput>(
+            r#"{"crashes": [{"at_ms": 1000, "kind": "kotlin_crash", "message": "secret"}]}"#
+        )
+        .is_err()
+    );
+    assert!(serde_json::from_str::<TelemetryInput>(r#"{}"#).is_ok());
+}
+
+#[test]
+fn telemetry_bounds_caps_allowlists_and_ascii_sanitization() {
+    let mut store = TelemetryStore::default();
+    let long_brand = format!("mot\norola\x07-{}", "x".repeat(60));
+    let mut ble_errors = BTreeMap::new();
+    for i in 0..25 {
+        ble_errors.insert(format!("gatt_{i}!@#"), 2);
+    }
+    let day_ms = local_ms("2026-12-25", 3600, 0).unwrap();
+    let mut crashes = Vec::new();
+    for i in 0..20 {
+        crashes.push(TelemetryCrashInput {
+            at_ms: day_ms + i * 1000,
+            kind: if i == 0 {
+                "bad_kind".into()
+            } else {
+                "kotlin_crash".into()
+            },
+            name: Some(format!("Err\n{}\t{}", "A".repeat(100), i)),
+            where_: Some(format!("pkg.Cls\x1b:{}", "B".repeat(120))),
+            frames: (0..12)
+                .map(|j| format!("org.estudely.pathweft.F{j}\n{}", "C".repeat(150)))
+                .collect(),
+        });
+    }
+    let mut exits = Vec::new();
+    for i in 0..20 {
+        exits.push(TelemetryExitInput {
+            at_ms: day_ms + i * 1000,
+            reason: if i == 0 {
+                "made_up".into()
+            } else {
+                "low_memory".into()
+            },
+            importance: "foreground_service".into(),
+        });
+    }
+    let mut marks = Vec::new();
+    for i in 0..20 {
+        marks.push(TelemetryMarkInput {
+            at_ms: day_ms + i * 1000,
+            tag: if i == 0 {
+                "free_text".into()
+            } else {
+                "message_stuck".into()
+            },
+        });
+    }
+    let input = TelemetryInput {
+        device: Some(TelemetryDeviceInput {
+            brand: Some(long_brand),
+            ..Default::default()
+        }),
+        health: Some(TelemetryHealthInput {
+            standby_bucket: Some("invalid_bucket".into()),
+            keep_running: Some("allowed".into()),
+            free_storage: Some("lt500mb".into()),
+            ram_peak_mb: Some(50),
+            milestones: Some(TelemetryMilestonesInput {
+                guide: Some("done".into()),
+                ..Default::default()
+            }),
+            doze_entries_delta: Some(3),
+            ..Default::default()
+        }),
+        radios: Some(TelemetryRadiosInput {
+            ble_peak_links: Some(4),
+            ble_errors: Some(ble_errors),
+            ..Default::default()
+        }),
+        crashes,
+        exits,
+        marks,
+        urgent: false,
+    };
+    assert!(store.ingest(input, 0));
+    let brand = store.device.as_ref().unwrap().brand.as_deref().unwrap();
+    assert!(brand.len() <= MAX_TELEMETRY_DEVICE_STR_CHARS);
+    assert!(brand.chars().all(|c| c.is_ascii_graphic() || c == ' '));
+    let health = store.health.as_ref().unwrap();
+    assert_eq!(health.standby_bucket, None);
+    assert_eq!(health.keep_running.as_deref(), Some("allowed"));
+    assert_eq!(health.free_storage.as_deref(), Some("lt500mb"));
+    assert_eq!(health.ram_peak_mb, Some(50));
+    assert_eq!(health.doze_entries_delta, 3);
+    assert_eq!(store.radios.ble_errors.len(), MAX_TELEMETRY_MAP_KEYS);
+    assert!(
+        store
+            .radios
+            .ble_errors
+            .keys()
+            .all(|k| k.len() <= MAX_TELEMETRY_KEY_CHARS && !k.contains('!'))
+    );
+    assert_eq!(store.crashes.len(), MAX_TELEMETRY_LIST_PER_DAY);
+    assert!(store.crashes[0].name.as_deref().unwrap().len() <= MAX_TELEMETRY_CRASH_NAME_CHARS);
+    assert!(store.crashes[0].where_.as_deref().unwrap().len() <= MAX_TELEMETRY_CRASH_WHERE_CHARS);
+    assert_eq!(store.crashes[0].frames.len(), MAX_TELEMETRY_CRASH_FRAMES);
+    assert!(store.crashes[0].frames[0].len() <= MAX_TELEMETRY_CRASH_FRAME_CHARS);
+    assert_eq!(store.exits.len(), MAX_TELEMETRY_LIST_PER_DAY);
+    assert_eq!(store.marks.len(), MAX_TELEMETRY_LIST_PER_DAY);
+    // Max & additive merge check.
+    let second = TelemetryInput {
+        health: Some(TelemetryHealthInput {
+            ram_peak_mb: Some(30),
+            doze_entries_delta: Some(4),
+            ..Default::default()
+        }),
+        radios: Some(TelemetryRadiosInput {
+            ble_peak_links: Some(2),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    store.ingest(second, 0);
+    assert_eq!(store.health.as_ref().unwrap().ram_peak_mb, Some(50));
+    assert_eq!(store.health.as_ref().unwrap().doze_entries_delta, 7);
+    assert_eq!(store.radios.ble_peak_links, 4);
+}
+
+#[test]
+fn telemetry_store_upgrades_from_0_3_20_without_telemetry_field() {
+    let owner = Identity::generate().unwrap().id();
+    let tester = "7F3K92QD";
+    let key = "ab".repeat(32);
+    let legacy = json!({
+        "version": 1,
+        "owner": owner,
+        "on": true,
+        "credentials": {"tester": tester, "upload_key": key},
+        "pending_deletes": [],
+        "device": {"utc_offset_secs": 19800},
+        "pairs": {},
+        "sent": [],
+        "got": [],
+        "phone": [],
+        "reports": [],
+        "reports_today": 1,
+        "reports_day": "2026-12-25",
+        "report_ids_used": {"2026-12-25": 1},
+        "off_sends": [],
+        "off_replies": {},
+        "off_waiting": {}
+    });
+    let stored: Stored = serde_json::from_value(legacy).unwrap();
+    assert_eq!(stored.version, 1);
+    assert!(stored.on);
+    assert_eq!(stored.credentials.as_ref().unwrap().tester, tester);
+    assert!(stored.telemetry.is_empty());
+}
+
+#[test]
+fn telemetry_empty_report_omits_telemetry_key() {
+    let store = TelemetryStore::default();
+    let counters = TelemetryCounters::default();
+    let engine = EngineSnapshot::default();
+    let (value, _) = build_telemetry_report(&store, &counters, &engine, 0, "2026-12-25");
+    assert!(value.is_none());
+}
+
+#[test]
+fn telemetry_16kib_trimming_order_marks_exits_crashes() {
+    let mut store = TelemetryStore::default();
+    for i in 0..10 {
+        store.marks.push(TelemetryMark {
+            at_ms: 1_766_650_000_000 + i,
+            day: "2026-12-25".into(),
+            tag: "message_stuck".into(),
+            reported: false,
+        });
+        store.exits.push(TelemetryExit {
+            at_ms: 1_766_650_000_000 + i,
+            day: "2026-12-25".into(),
+            reason: "low_memory".into(),
+            importance: "foreground_service".into(),
+            reported: false,
+        });
+    }
+    for i in 0..25 {
+        store.crashes.push(TelemetryCrash {
+            at_ms: 1_766_650_000_000 + i,
+            day: "2026-12-25".into(),
+            kind: "kotlin_crash".into(),
+            name: Some("java.lang.IllegalStateException".into()),
+            where_: Some("org.estudely.pathweft.MainActivity.onResume:123".into()),
+            frames: (0..8)
+                .map(|j| format!("org.estudely.pathweft.Frame{j}:{}", "x".repeat(100)))
+                .collect(),
+            reported: false,
+        });
+    }
+    let counters = TelemetryCounters::default();
+    let engine = EngineSnapshot::default();
+    let (value, _) = build_telemetry_report(&store, &counters, &engine, 0, "2026-12-25");
+    let value = value.unwrap();
+    let bytes = serde_json::to_vec(&value).unwrap();
+    assert!(
+        bytes.len() <= MAX_TELEMETRY_REPORT_BYTES,
+        "len={}",
+        bytes.len()
+    );
+    // Marks and exits were trimmed before crashes.
+    assert!(value.get("marks").is_none());
+    assert!(value.get("exits").is_none());
+    assert!(value.get("crashes").is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn telemetry_round_trip_ingest_urgent_seal_and_open() {
+    use base64::Engine as _;
+    let mut a = TestNode::new("A");
+    a.start(&[]).await;
+    a.set_on(true).await;
+    let at_ms = local_ms("2026-12-25", 3661, 0).unwrap();
+    a.state().check.set_now(at_ms);
+    a.node().check_drain_waiting_reports_for_test();
+    let reply = a
+        .node()
+        .check_ingest_telemetry(TelemetryInput {
+            device: Some(TelemetryDeviceInput {
+                brand: Some("motorola".into()),
+                api: Some(37),
+                play_services: Some(false),
+                ..Default::default()
+            }),
+            marks: vec![TelemetryMarkInput {
+                at_ms,
+                tag: "message_stuck".into(),
+            }],
+            urgent: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(reply["urgent_ready"], json!(true), "{reply}");
+    let next = a.node().check_next_upload().await;
+    assert_eq!(next["action"], "put");
+    let sealed = base64::engine::general_purpose::STANDARD
+        .decode(next["bytes_base64"].as_str().unwrap())
+        .unwrap();
+    let opened = Identity::from_seed(OWNER_SEED)
+        .unwrap()
+        .open_anonymous(&sealed)
+        .unwrap();
+    let report: Value = serde_json::from_slice(&opened).unwrap();
+    assert_eq!(report["telemetry"]["device"]["brand"], "motorola");
+    assert_eq!(report["telemetry"]["marks"][0]["day"], "2026-12-25");
+    assert_eq!(report["telemetry"]["marks"][0]["at"], 3661);
+    assert_eq!(report["telemetry"]["marks"][0]["tag"], "message_stuck");
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn telemetry_urgent_respects_on_and_limits() {
+    let mut a = TestNode::new("A");
+    a.start(&[]).await;
+    // Switch off: urgent returns false.
+    let off = a
+        .node()
+        .check_ingest_telemetry(TelemetryInput {
+            urgent: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(off["accepted"], json!(false));
+    assert_eq!(off["urgent_ready"], json!(false));
+    // Native panic while off is also ignored.
+    a.state().check_record_native_panic("test_op");
+    assert!(
+        a.state()
+            .check
+            .inner
+            .lock()
+            .unwrap()
+            .stored
+            .telemetry
+            .crashes
+            .is_empty()
+    );
+    a.set_on(true).await;
+    a.set_now_today(3600);
+    // Invite link app delta accumulates across ingests and resets after sealing.
+    let first_inv = a
+        .node()
+        .check_ingest_telemetry(TelemetryInput {
+            health: Some(TelemetryHealthInput {
+                milestones: Some(TelemetryMilestonesInput {
+                    invite_link_app: Some(2),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(first_inv["accepted"], json!(true));
+    let second_inv = a
+        .node()
+        .check_ingest_telemetry(TelemetryInput {
+            health: Some(TelemetryHealthInput {
+                milestones: Some(TelemetryMilestonesInput {
+                    invite_link_app: Some(0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            urgent: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(second_inv["accepted"], json!(true));
+    assert_eq!(second_inv["urgent_ready"], json!(true));
+    let inv_report = a
+        .state()
+        .check
+        .inner
+        .lock()
+        .unwrap()
+        .stored
+        .last_report
+        .clone()
+        .unwrap();
+    assert_eq!(
+        inv_report["telemetry"]["health"]["milestones"]["invite_link_app"],
+        json!(2)
+    );
+    assert_eq!(
+        a.state()
+            .check
+            .inner
+            .lock()
+            .unwrap()
+            .stored
+            .telemetry
+            .health
+            .as_ref()
+            .and_then(|h| h.milestones.as_ref())
+            .and_then(|m| m.invite_link_app),
+        Some(0)
+    );
+    // Hit 8 reports/day limit.
+    {
+        let mut inner = a.state().check.inner.lock().unwrap();
+        let today = day_string(a.state().check.now(), 0);
+        inner.stored.report_ids_used.insert(today.clone(), 8);
+        inner.stored.reports_day = today;
+        inner.stored.reports_today = 8;
+    }
+    let over_daily = a
+        .node()
+        .check_ingest_telemetry(TelemetryInput {
+            urgent: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(over_daily["urgent_ready"], json!(false));
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn telemetry_check_channel_excluded_from_message_counters() {
+    let (mut a, mut b) = pair_nodes().await;
+    a.set_now_today(3600);
+    b.set_now_today(3600);
+    form_pair(&a, &b).await;
+    // Check pairing messages must NOT increment dm_sent / dm_delivered.
+    assert_eq!(a.state().check.telemetry.dm_sent.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        a.state()
+            .check
+            .telemetry
+            .dm_delivered
+            .load(Ordering::Relaxed),
+        0
+    );
+    a.stop().await;
+    b.stop().await;
+}

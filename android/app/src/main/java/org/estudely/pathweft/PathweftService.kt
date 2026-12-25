@@ -49,16 +49,25 @@ class PathweftService : Service() {
     private var refused = false
     private val handler = Handler(Looper.getMainLooper())
     private val poll = object : Runnable {
-        override fun run() { NodeController.poll(); handler.postDelayed(this, 500) }
+        override fun run() {
+            NodeController.poll()
+            TestingTelemetry.flushIfDue(this@PathweftService) // testing telemetry (D-118)
+            handler.postDelayed(this, 500)
+        }
     }
     private var watchingClock = false
     private val clockChanged = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == android.os.PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED) {
+                if (getSystemService(android.os.PowerManager::class.java)?.isDeviceIdleMode == true) TestingTelemetry.recordDozeEntry() // testing telemetry (D-118)
+                return
+            }
             NodeController.checkAsk("check_device", DeliveryCheck.deviceValues()) {}
         }
     }
     override fun onCreate() {
         super.onCreate()
+        TestingTelemetry.installCrashHandler(this) // testing telemetry (D-118)
         NodeController.initialize(this)
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(NotificationChannel("network", "Pathweft network", NotificationManager.IMPORTANCE_LOW))
@@ -72,12 +81,16 @@ class PathweftService : Service() {
             else startForeground(1, notification)
         } catch (failure: Exception) { // Since Android 12 it may refuse after a start from the background.
             refused = true
+            if (Terms.agreed(this)) TestingTelemetry.recordFgsRefused(this, failure.javaClass.simpleName) // testing telemetry (D-118)
             Log.w("Pathweft", "Android did not allow the foreground service: $failure")
             return
         }
         manager.cancel(OFF)
         // delivery check (E-101): a new time zone or clock reaches the running node at once.
-        registerReceiver(clockChanged, IntentFilter(Intent.ACTION_TIMEZONE_CHANGED).apply { addAction(Intent.ACTION_TIME_CHANGED) })
+        registerReceiver(clockChanged, IntentFilter(Intent.ACTION_TIMEZONE_CHANGED).apply {
+            addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(android.os.PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED) // testing telemetry (D-118)
+        })
         watchingClock = true
         active = true
         handler.post(poll)
@@ -102,12 +115,13 @@ class PathweftService : Service() {
                 val central = intent?.getBooleanExtra(WITH_CENTRAL, false) == true
                 NodeController.submit("start") { response ->
                     if (!response.optBoolean("ok")) {
+                        TestingTelemetry.recordNodeStartFailed(this, TestingTelemetry.classifyStartError(response.optString("error", ""))) // testing telemetry (D-118)
                         // Not when the owner stopped it while this start was still waiting.
                         if (restoring && NodeController.networkWanted(this)) notifyOff(this)
                         stopSelf()
                     } else {
                         // delivery check (D-94)
-                        DeliveryCheck.serviceStarted()
+                        DeliveryCheck.serviceStarted(this) // testing telemetry (D-118)
                         // iroh trial (D-97)
                         DirectCheck.serviceStarted()
                         if (bluetooth) {

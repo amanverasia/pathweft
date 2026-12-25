@@ -455,10 +455,12 @@ internal class WifiAwareTransport(
         if (!allow) return
         val callback = object : AttachCallback() {
             override fun onAttached(session: WifiAwareSession) {
+                TestingTelemetry.recordAwareOk() // testing telemetry (D-118)
                 onSessionAttached(gen, session)
             }
 
             override fun onAttachFailed() {
+                TestingTelemetry.recordAwareFail("aware_attach_failed") // testing telemetry (D-118)
                 failAttachAndScheduleRetry(gen, "Could not start Direct Wi-Fi.")
             }
         }
