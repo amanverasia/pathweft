@@ -2,73 +2,91 @@
 
 # Pathweft
 
-**Every path. One network.** An Estudely project.
+**Every path. One network.** An Estudely project. · [pathweft.com](https://pathweft.com/)
 
-Pathweft is an open-source networking platform that lets devices talk to each other directly over Bluetooth LE, a local network and, later, LoRa radio, and pass messages along through each other. Relaying is on by default; the Android app always relays, and desktops and relay devices can turn it off. No central server and no internet connection are needed. It is not a chat app: it is something other apps can build on.
+Pathweft is an open-source peer-to-peer networking platform and shared local network service. It lets devices communicate directly over Bluetooth LE, Wi-Fi LAN, Direct Wi-Fi (Wi-Fi Aware and Wi-Fi Direct), and optional internet relays (Nostr), passing sealed messages through each other without requiring a central server or Google Play Services.
 
-## Status
+Relaying is always on in the Android app and on by default on computers and relay devices. Pathweft is built as a shared platform that independent apps can build on, with a built-in private chat app for everyday use and testing.
 
-Pathweft is an early prototype (0.1.0). Details and limits are in [CONTEXT.md](CONTEXT.md); everything still open is in [PENDING.md](PENDING.md).
+## Status (0.3.20)
 
-- Encrypted text relays `A ↔ B ↔ C` over a local network on Mac and Linux, and on Android phones.
-- Bluetooth LE relays work between a Mac, a Linux machine and an Android phone (a Pixel 9a and a de-Googled Moto g52 each tested in the middle). WAN stayed connected in every run; a router with its internet unplugged has not been tested.
-- Offline relay mailboxes, invite codes, saved outgoing and incoming messages, contacts and discovery work in tests.
-- Protected Links (scrambled radio and LAN links) and forward secrecy are on by default (built 14 December 2026, waiting for review; the owner can switch either off). Forward secrecy is experimental until an outside review.
-- An informal independent security review took place on 22 Nov 2026 and its fixes are merged. It is not a formal audit; do not rely on Pathweft for anything sensitive yet.
-- No LoRa, iOS, range or battery results yet.
+Pathweft is an active early-stage release for testing. Verified current capabilities are listed separately from future direction below.
 
-## Quick start
+- **Android `0.3.20` (internal testing, no Google Play Services required):**
+  - 1:1 and private group chat (up to 25 members locally, up to 8 over optional internet chat), offline unread counts, mute, tappable links, private notifications (with optional names and Reply), and message retraction.
+  - Protected Links v1 (scrambled radio and LAN links) and experimental Double Ratchet forward secrecy on by default.
+  - Phone-to-phone Bluetooth LE with automatic scanning, dialling, and silent-link recovery.
+  - Automatic Wi-Fi LAN discovery and router-free Direct Wi-Fi (Wi-Fi Aware and Wi-Fi Direct on Android 13+, without Location permission).
+  - Node Map, offline relay mailboxes and invites, and the app-access approval interface (up to 32 contacts per grant, plus Groups permission).
+  - Optional internet chat over Nostr relays (off by default; automatically pairs nearby contacts who both enable it, and supports custom/self-hosted relays).
+  - Opt-in direct-connection (iroh) trial (off by default; real chats keep the existing route while mobile-to-mobile connection rates are measured).
+- **Desktop and multi-machine:** `A ↔ B ↔ C` LAN relay works on macOS and Linux; Bluetooth LE relay works across Mac, Linux, and Android.
+- **Security and limits:** Pathweft uses established cryptographic primitives (`X25519`, `Ed25519`, `XSalsa20-Poly1305`, HKDF/HMAC-SHA256 via libsodium, plus NIP-44 v2 for the optional internet carrier). It has had informal reviews and parser fuzzing, **not** a formal independent cryptographic audit yet. Do not rely on Pathweft for sensitive or emergency messages. No iOS, LoRa, or full battery/range campaign yet.
 
-Requires Rustup, Python 3, a C compiler and Make. The repository pins Rust 1.100.0. The first build downloads dependencies and builds libsodium.
+## Where Pathweft is heading
+
+*Planned direction — not yet built in `0.3.20`.*
+
+- **Wedge-first peer-to-peer networking:** grow from bounded crowds (campuses, meetups, and communities) toward everyday peer-to-peer apps where the internet is one path rather than the sole landlord.
+- **Nearby public channel and discovery:** an upcoming nearby-only public text channel using a temporary daily identity, followed by local-first discovery.
+- **Shared local helper for independent apps:** keep Pathweft as the shared local network service so independent community apps (starting with Estudely) can build on top with their own UI, bots, larger payloads, and community rooms.
+
+## Run the local demos
+
+Requires Rustup, Python 3, a C compiler, and Make. The repository pins Rust `1.100.0` in `rust-toolchain.toml`. The first build downloads dependencies and compiles libsodium.
 
 ```sh
-python3 scripts/demo.py                                              # three local nodes relay encrypted text
+python3 scripts/demo.py                              # three local nodes relay encrypted text
+python3 scripts/discovery_demo.py                    # local on-demand route discovery
+python3 scripts/mailbox_demo.py --discovered         # offline relay mailbox over discovered routes
+
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo fmt --all -- --check
 ```
 
-The demo creates temporary identities, starts three real node processes on localhost, checks delivery and receipts, malformed input, duplicates, relay opt-out and failure when B stops, then cleans up.
+`scripts/demo.py` creates temporary identities, starts three real node processes on localhost, checks delivery and receipts, malformed input, duplicates, relay opt-out, and failure when B stops, then cleans up.
 
 ## Documentation
 
-All documents are indexed in [docs/README.md](docs/README.md). Good starting points:
+Good starting points in this repository:
 
+- [Getting started on Android](docs/getting-started.md)
 - [Desktop commands and configuration](docs/desktop.md)
-- [Three-machine LAN test](docs/lan-test.md)
-- [Android app, build and results](docs/android.md)
-- [Bluetooth LE relaying](docs/ble-relay.md)
-- [Protocol, encryption and limits](docs/protocol.md)
-- [First-demo milestone](docs/first-demo.md)
-- [Accepted decisions and build stages](PROJECT_PLAN.md)
+- [Protocol, encryption, and limits](docs/protocol.md)
+- [Protected Links v1 specification](docs/protected-links-spec.md)
+- [Forward secrecy specification](docs/forward-secrecy-spec.md) and [guide](docs/sessions.md)
+- [Discovery](docs/discovery.md)
+- [Private groups](docs/groups.md)
+- [Optional internet chat over Nostr relays](docs/internet-nostr-spec.md)
+- [Relay mailbox guide](docs/relay-mailbox.md)
+- [App interface](docs/app-interface.md) and [app protocol (version 1, preview)](docs/app-protocol.md)
+- [Peer-to-peer reading list](docs/reading-list.md)
 
 ## Repository layout
 
 | Path | Why it exists |
 |---|---|
 | `README.md` | This front page. |
-| `CONTEXT.md` | Short "start here" for people and agents: rules, facts, current state. |
-| `PROJECT_PLAN.md` | The owner's accepted decisions and build stages. |
-| `PENDING.md` | The one list of everything still open. |
-| `AGENTS.md`, `CLAUDE.md` | Instructions for AI agents (log protocol, constraints, model settings). |
-| `MESSAGES.md` | Shared agent coordination log (internal history) from 22 Nov 2026; older entries are in `docs/archive/`. |
 | `LICENSE` | Apache License 2.0. |
-| `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` | Rust workspace, locked dependencies, pinned toolchain (1.100.0). |
-| `.gitignore` | Keeps build output, local state and caches out of Git. |
+| `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` | Rust workspace, locked dependencies, pinned toolchain (`1.100.0`). |
+| `.gitignore` | Keeps build output, local state, and caches out of Git. |
 | `assets/` | Project icon. |
-| `crates/pathweft-core` | Transport-independent message, crypto and forwarding core. |
-| `crates/pathweft-node` | Shared node service (TCP, receipts, outbox, mailbox) used by desktop and Android. |
+| `branding/` | Interlace logo kit and brand assets. |
+| `website/` | Source for `pathweft.com`, including the privacy policy and terms. |
+| `crates/pathweft-core` | Transport-independent message, crypto, group, discovery, and forwarding core. |
+| `crates/pathweft-node` | Shared node service (TCP, LAN, receipts, outbox, mailbox, groups, internet chat) used by desktop and Android. |
 | `crates/pathweft-cli` | The `pathweft` desktop node and command-line tool. |
 | `crates/pathweft-android` | JNI host that runs the Rust node inside the Android app. |
 | `crates/pathweft-ble` | Bluetooth LE link adapter (Linux BlueZ and macOS CoreBluetooth). |
+| `crates/pathweft-iroh-trial` | Opt-in direct-connection (iroh) trial crate. |
 | `android/app` | The Pathweft Android app (Kotlin: service, UI, radios). |
 | `android/poc-chat` | Small chat app that uses Pathweft through app access. |
 | `android/approval-probe` | Test app for the owner-approval flow. |
-| `docs/` | Specifications, guides and test results ([index](docs/README.md)). |
-| `docs/research/` | Research notes on Reticulum, Knit and others. |
-| `docs/archive/` | Older agent log entries, moved word for word out of `MESSAGES.md`. |
-| `scripts/` | Demos, device test runners and build helpers. |
-| `work/` | Evidence reports, screenshots and the security review. |
+| `docs/` | Public specifications, guides, and the reading list. |
+| `fastlane/` | Store metadata, screenshots, and release changelogs. |
+| `fuzz/` | `cargo-fuzz` harnesses for core and node parsers. |
+| `scripts/` | Local demos, reference checks, and build helpers. |
 
 Created in [T3 Code](https://t3.codes).
 
