@@ -2,9 +2,9 @@
 
 This is the reference for how Pathweft messages are built, encrypted, framed and forwarded today. It describes what is implemented (desktop, Linux and Android share the Rust core); it is not a final interoperability or production-security specification. Pathweft owns its envelope, forwarding logic, connection adapter and local interface. Cryptographic operations use libsodium.
 
-Status, 22 November 2026: the envelope, encryption, forwarding and outbox described here are implemented and tested. Link protection ([Protected Links v1](#protected-links-v1)) and forward secrecy ([sessions](sessions.md)) are built as layers that are on by default since 14 December 2026 (E-41, E-42; built, waiting for review; the owner can switch either off, and forward secrecy stays experimental until an outside review). There has been an informal independent security review (22 Nov, report) but no formal external audit.
+Status, 22 November 2026: the envelope, encryption, forwarding and outbox described here are implemented and tested. Link protection ([Protected Links v1](#protected-links-v1)) and forward secrecy ([sessions](sessions.md)) are built as layers that are on by default since 14 December 2026 (E-41, E-42; built, waiting for review; the owner can switch either off, and forward secrecy stays experimental until an outside review). There has been an informal independent security review (22 Nov, [report](../work/security-review-2026-11-22.md)) but no formal external audit.
 
-Related: [protected links](protected-links-spec.md), [forward secrecy](forward-secrecy-spec.md) and [sessions](sessions.md), [identity v2](identity-v2-spec.md), [contacts](contacts.md), [outbox](outbox.md), [inbox](inbox.md), [discovery](discovery-spec.md). Open work is tracked in PENDING.md.
+Related: [protected links](protected-links-spec.md), [forward secrecy](forward-secrecy-spec.md) and [sessions](sessions.md), [identity v2](identity-v2-spec.md), [contacts](contacts.md), [outbox](outbox.md), [inbox](inbox.md), [discovery](discovery-spec.md). Open work is tracked in [PENDING.md](../PENDING.md).
 
 ## Identity and trust
 
@@ -26,7 +26,7 @@ Using static endpoint keys provides no forward secrecy: compromising a private k
 
 ## TCP framing
 
-Each plain (legacy) connection carries one frame; a persistent [protected link](#protected-links-v1) carries a sequence of encrypted records instead. A frame is a four-byte unsigned big-endian body length, followed by that many UTF-8 JSON bytes. Length must be 1–32768, checked before allocating the body. Unknown fields and unsupported versions are rejected. TCP is the desktop adapter (Bluetooth LE is a second adapter on Android and desktop, see BLE link); the core does not open sockets or call platform radio APIs.
+Each plain (legacy) connection carries one frame; a persistent [protected link](#protected-links-v1) carries a sequence of encrypted records instead. A frame is a four-byte unsigned big-endian body length, followed by that many UTF-8 JSON bytes. Length must be 1–32768, checked before allocating the body. Unknown fields and unsupported versions are rejected. TCP is the desktop adapter (Bluetooth LE is a second adapter on Android and desktop, see [BLE link](ble-link.md)); the core does not open sockets or call platform radio APIs.
 
 An envelope has these fields:
 
@@ -61,7 +61,7 @@ A text carries no time of writing and no sequence number, so the receiver keeps 
 
 ## Protected Links v1
 
-With `protected_links: true` in the node config, TCP and Bluetooth adapter connections use a persistent, encrypted link (a 1-round-trip handshake with fresh ephemeral X25519 keys) before envelopes travel over them, and unprotected peers are refused. A public relay can prove its identity key and a peer can pin the key it expects; personal devices stay anonymous (`public_relay` off). This protects the link only; endpoint encryption of the envelope is unchanged and still applies. Phones never pin or prove a key, so on a phone it stops passive listeners only, not an active attacker on the link. The full design, limits and resource budgets are in [protected-links-spec.md](protected-links-spec.md). Status: phases 1-4 implemented and tested, including three-platform BLE relays on physical phones; default-on (phase 5) is not done. See PENDING.md.
+With `protected_links: true` in the node config, TCP and Bluetooth adapter connections use a persistent, encrypted link (a 1-round-trip handshake with fresh ephemeral X25519 keys) before envelopes travel over them, and unprotected peers are refused. A public relay can prove its identity key and a peer can pin the key it expects; personal devices stay anonymous (`public_relay` off). This protects the link only; endpoint encryption of the envelope is unchanged and still applies. Phones never pin or prove a key, so on a phone it stops passive listeners only, not an active attacker on the link. The full design, limits and resource budgets are in [protected-links-spec.md](protected-links-spec.md). Status: phases 1-4 implemented and tested, including three-platform BLE relays on physical phones; default-on (phase 5) is not done. See [PENDING.md](../PENDING.md).
 
 ## Resource bounds
 

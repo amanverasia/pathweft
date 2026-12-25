@@ -80,8 +80,8 @@ internal class BleDialPolicy(
         const val GOOD_LINK_MS = 15_000L
         /** An advertiser not seen in any scan result for this long is forgotten. */
         const val CANDIDATE_UNSEEN_MS = 60_000L
-        /** Accepted links tracked at once; the oldest is treated as closed beyond this. */
-        private const val MAX_TRACKED_ACCEPTED = 8
+        /** The fewest accepted links tracked at once; the oldest is treated as closed beyond the limit. */
+        private const val MIN_TRACKED_ACCEPTED = 8
     }
 
     sealed class Decision {
@@ -112,8 +112,11 @@ internal class BleDialPolicy(
         var open = true
     }
 
+    /** Room for every accepted link and for the closed ones of the 15 s hint. */
+    private val maxTrackedAccepted = maxOf(MIN_TRACKED_ACCEPTED, 2 * budgets.acceptedLimit)
     private val cooldowns = BleCooldowns<BleAdvertiserKey>()
-    private val candidates = BleCandidates<BleAdvertiserKey>()
+    /** A phone with more links hears more neighbours that it need not dial, so it remembers more advertisers. */
+    private val candidates = BleCandidates<BleAdvertiserKey>(maxOf(BleCandidates.MAX_CANDIDATES, 2 * budgets.limits.total))
     private val entries = HashMap<BleAdvertiserKey, Entry>()
     /** Dialled links that are open, with the time each opened. */
     private val open = HashMap<BleAdvertiserKey, Long>()
@@ -306,7 +309,7 @@ internal class BleDialPolicy(
     private fun pruneAccepted(now: Long) {
         val expired = accepted.filter { (_, link) -> !link.open && now - link.atMs >= INBOUND_HINT_MS }.keys
         for (id in expired) accepted.remove(id)
-        while (accepted.size > MAX_TRACKED_ACCEPTED) {
+        while (accepted.size > maxTrackedAccepted) {
             val oldest = accepted.keys.first()
             releaseBlocker(oldest, now) // Treated as closed: it can no longer hold anything back.
             accepted.remove(oldest)

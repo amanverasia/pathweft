@@ -39,8 +39,8 @@ pub const BACKOFF_MS: [u64; 6] = [1_000, 2_000, 4_000, 8_000, 16_000, 30_000];
 /// A new neighbour ends the pauses between searches, but only this many times in this period.
 pub const SEARCH_AGAIN_TIMES: usize = 3;
 pub const SEARCH_AGAIN_MS: u64 = 15_000;
-/// Entries of a greeting that may say "I am at the other end of that link, too" (E-40). A phone
-/// has at most three other Bluetooth links.
+/// Entries of a greeting that are always kept for saying "I am at the other end of that link,
+/// too" (E-40). A greeting with room to spare says it for more links (E-100).
 pub const MAX_SAME_END: usize = 4;
 /// Two links to one neighbour that opened within this time opened together. The two sides may not
 /// agree which one was first.
@@ -54,6 +54,23 @@ pub const CLOSE_TWIN_MS: u64 = 1_000;
 pub const MAX_CLOSED_TWINS: usize = 4;
 pub const CLOSED_TWINS_MS: u64 = 300_000;
 pub const UNPOWERED_RELAY_COST: u32 = 2;
+// A Bluetooth link can stop carrying one direction without closing (F1). All these times are in
+// the engine's time, which on a phone and a computer stands still while the processor sleeps.
+/// A neighbour that greets on a link and has been quiet on it this long is asked to answer.
+pub const QUIET_ASK_MS: u64 = 65_000;
+/// The link is closed if nothing at all has arrived on it for this long.
+pub const QUIET_CLOSE_MS: u64 = 110_000;
+/// Greetings that do not echo our code: ask after this long.
+pub const UNECHOED_ASK_MS: u64 = 15_000;
+/// ... and close the link with the first such greeting after this long.
+pub const UNECHOED_CLOSE_MS: u64 = 180_000;
+/// Time between two questions on one link.
+pub const ASK_AGAIN_MS: u64 = 15_000;
+/// The node runs the engine several times a second. A longer gap means that it was stopped, with
+/// what had arrived still unread. That time does not count as silence.
+pub const STALL_MS: u64 = 5_000;
+/// What a question's `hop` carries. Nothing sealed is this short.
+pub const QUESTION: [u8; 1] = [0];
 /// The cost of a request starts below this, at random.
 const START_COSTS: u8 = 3;
 /// The saved outgoing counter runs this far ahead of the one in use, so that searches save it only
@@ -245,6 +262,11 @@ pub enum Frame {
 }
 
 impl Frame {
+    /// Whether this is the `hop` of a question to a quiet neighbour, which carries no message.
+    pub fn is_question(&self) -> bool {
+        matches!(self, Self::Hop { sealed, .. } if sealed[..] == QUESTION)
+    }
+
     /// The sender's link code carried by every frame.
     pub fn sender_code(&self) -> Code {
         match self {
@@ -427,6 +449,10 @@ pub enum Output {
     CloseLink {
         link: LinkId,
     },
+    /// Close this link now. It no longer carries both directions.
+    CloseSilent {
+        link: LinkId,
+    },
     Deliver {
         envelope: Envelope,
     },
@@ -455,6 +481,33 @@ struct LinkState {
     close_at: Option<u64>,
     /// When it was decided to close a twin of this link.
     closed_twins: VecDeque<u64>,
+    /// When something last arrived on this link.
+    heard_at: u64,
+    /// Since when the greetings on this link have not echoed our code.
+    unechoed_since: Option<u64>,
+    /// The label of our last question on this link, until it is answered, and when we asked.
+    question: Option<Code>,
+    asked_at: Option<u64>,
+}
+impl LinkState {
+    /// No question of ours is waiting for its answer, or it has waited long enough.
+    fn may_ask(&self, now: u64) -> bool {
+        self.question.is_none()
+            || self
+                .asked_at
+                .is_none_or(|at| now.saturating_sub(at) >= ASK_AGAIN_MS)
+    }
+    /// Whether the rules for silent links apply: a protected Bluetooth link that stays open.
+    fn watched(&self) -> bool {
+        self.kind == LinkKind::Ble && self.handshake.is_some() && self.close_at.is_none()
+    }
+    /// Take `gap`, in which the engine was not run, out of every silence.
+    fn stalled(&mut self, now: u64, gap: u64) {
+        let later = |at: u64| at.saturating_add(gap).min(now);
+        self.heard_at = self.heard_at.saturating_add(gap).min(now);
+        self.unechoed_since = self.unechoed_since.map(later);
+        self.asked_at = self.asked_at.map(later);
+    }
 }
 struct Binding {
     link: LinkId,
@@ -608,6 +661,11 @@ pub struct Discovery {
     searched_again: VecDeque<u64>,
     heard: VecDeque<(Code, u64)>,
     next_sweep: u64,
+    /// When the engine last ran.
+    ran_at: Option<u64>,
+    /// Tests only: behave like a neighbour from before the rules for silent links.
+    #[cfg(test)]
+    before_silence_rules: bool,
 }
 
 /// A path to a contact, as far as we know it. Its length is an estimate from what it costs. Nobody
@@ -716,6 +774,9 @@ impl Discovery {
             searched_again: VecDeque::new(),
             heard: VecDeque::new(),
             next_sweep: 0,
+            ran_at: None,
+            #[cfg(test)]
+            before_silence_rules: false,
         };
         for c in contacts {
             d.add_contact(c);
@@ -835,6 +896,19 @@ impl Discovery {
 
     pub fn handle(&mut self, now: u64, input: Input) -> Vec<Output> {
         let mut outs = Vec::new();
+        if let Some(ran_at) = self.ran_at.replace(now) {
+            let gap = now.saturating_sub(ran_at);
+            if gap > STALL_MS {
+                self.links.values_mut().for_each(|l| l.stalled(now, gap));
+            }
+        }
+        // What has arrived is not silence, also if the timers were about to say so.
+        if let Input::Frame {
+            link: Some(link), ..
+        } = &input
+        {
+            self.arrived(now, *link);
+        }
         self.timers(now, &mut outs);
         match input {
             Input::Tick => {}
@@ -868,6 +942,13 @@ impl Discovery {
             }
         }
         outs
+    }
+
+    /// Something arrived on `link`. The node also says so for what this engine does not read.
+    pub fn arrived(&mut self, now: u64, link: LinkId) {
+        if let Some(l) = self.links.get_mut(&link) {
+            l.heard_at = l.heard_at.max(now);
+        }
     }
 
     // ---------- helpers ----------
@@ -1097,6 +1178,7 @@ impl Discovery {
                 outs.push(Output::CloseLink { link });
             }
         }
+        self.silent_links(now, outs);
         let hello_due: Vec<LinkId> = self
             .links
             .iter()
@@ -1104,9 +1186,132 @@ impl Discovery {
             .map(|(k, _)| *k)
             .collect();
         for link in hello_due {
-            self.send_hello(now, link, outs);
+            self.send_hello(now, link, None, outs);
             if let Some(l) = self.links.get_mut(&link) {
                 l.next_hello = now + HELLO_INTERVAL_MS;
+            }
+        }
+    }
+
+    // ---------- links that fall silent ----------
+
+    /// A neighbour that has greeted on a link does so every 30 s. One that has been quiet may be
+    /// asleep, so it is asked first: its answer needs none of its timers.
+    fn silent_links(&mut self, now: u64, outs: &mut Vec<Output>) {
+        #[cfg(test)]
+        if self.before_silence_rules {
+            return;
+        }
+        let mut ask = Vec::new();
+        let mut close = Vec::new();
+        for (&link, l) in self.links.iter().filter(|(_, l)| l.watched()) {
+            let age = |at: u64| now.saturating_sub(at);
+            // A neighbour that never greeted may not do discovery at all.
+            let quiet = l.theirs.map(|_| age(l.heard_at));
+            if quiet.is_some_and(|quiet| quiet >= QUIET_CLOSE_MS) {
+                close.push(link);
+            } else if (quiet.is_some_and(|quiet| quiet >= QUIET_ASK_MS)
+                || l.unechoed_since
+                    .is_some_and(|at| age(at) >= UNECHOED_ASK_MS))
+                && l.may_ask(now)
+            {
+                ask.push(link);
+            }
+        }
+        for link in close {
+            self.close_silent(link, outs);
+        }
+        for link in ask {
+            self.ask(now, link, outs);
+        }
+    }
+
+    fn close_silent(&mut self, link: LinkId, outs: &mut Vec<Output>) {
+        if let Some(l) = self.links.get_mut(&link) {
+            l.close_at = Some(u64::MAX);
+            outs.push(Output::CloseSilent { link });
+        }
+    }
+
+    /// Ask the neighbour on `link` to answer now: a greeting, so that it knows our code, then a
+    /// `hop` on a label that nobody has. Every version answers that with `route_error`.
+    fn ask(&mut self, now: u64, link: LinkId, outs: &mut Vec<Output>) {
+        let label = self.rand16();
+        let Some(l) = self.links.get_mut(&link) else {
+            return;
+        };
+        l.question = Some(label);
+        l.asked_at = Some(now);
+        let theirs = l.theirs;
+        self.send_hello(now, link, theirs, outs);
+        self.send(outs, link, |link| Frame::Hop {
+            link,
+            label,
+            dir: Direction::TowardTarget,
+            hops_left: None,
+            sealed: QUESTION.to_vec(),
+        });
+    }
+
+    /// The answer to our question on `asked`: what we send on it arrives.
+    fn answered(&mut self, now: u64, asked: LinkId) {
+        let Some(l) = self.links.get_mut(&asked) else {
+            return;
+        };
+        l.question = None;
+        l.unechoed_since = None;
+        // Both directions were seen since we asked: a second link can go.
+        if l.asked_at.is_some_and(|at| l.heard_at >= at) && self.closes_twins_of(asked) {
+            let twins = self.links[&asked].twins.clone();
+            for other in twins {
+                if self.links[&other].close_at.is_none()
+                    && self.may_close_twin(now, asked)
+                    && let Some(l) = self.links.get_mut(&other)
+                {
+                    l.close_at = Some(now + CLOSE_TWIN_MS);
+                }
+            }
+        }
+    }
+
+    /// Whether `link` is the one that stays and we are the side that closes the others. Both
+    /// sides know whose handshake is the smallest, so only one of them does.
+    fn closes_twins_of(&self, link: LinkId) -> bool {
+        let Some(l) = self.links.get(&link) else {
+            return false;
+        };
+        let smallest = l
+            .twins
+            .iter()
+            .chain([&link])
+            .filter_map(|k| self.links[k].handshake)
+            .min_by_key(|h| *h.binding.as_bytes());
+        !l.twins.is_empty() && self.stays(link) == link && smallest.is_some_and(|h| h.dialled)
+    }
+
+    /// A greeting on `link` shows whether the neighbour hears us there: it echoes our code for
+    /// 90 s after it last did. A full greeting may have left the echo out.
+    fn judge_echo(
+        &mut self,
+        now: u64,
+        link: LinkId,
+        code: Code,
+        heard: &[Code],
+        outs: &mut Vec<Output>,
+    ) {
+        #[cfg(test)]
+        if self.before_silence_rules {
+            return;
+        }
+        let Some(l) = self.links.get_mut(&link).filter(|l| l.watched()) else {
+            return;
+        };
+        if heard.contains(&echo(&l.code, &code)) {
+            l.unechoed_since = None;
+        } else if heard.len() < MAX_HEARD {
+            let since = *l.unechoed_since.get_or_insert(now);
+            if now.saturating_sub(since) >= UNECHOED_CLOSE_MS {
+                self.close_silent(link, outs);
             }
         }
     }
@@ -1165,9 +1370,13 @@ impl Discovery {
                 twins: BTreeSet::new(),
                 close_at: None,
                 closed_twins: VecDeque::new(),
+                heard_at: now,
+                unechoed_since: None,
+                question: None,
+                asked_at: None,
             },
         );
-        self.send_hello(now, link, outs);
+        self.send_hello(now, link, None, outs);
     }
 
     fn link_down(&mut self, link: LinkId, outs: &mut Vec<Output>) {
@@ -1268,7 +1477,8 @@ impl Discovery {
         }
     }
 
-    fn send_hello(&mut self, now: u64, link: LinkId, outs: &mut Vec<Output>) {
+    /// `first` is a code of the neighbour that the greeting echoes in any case.
+    fn send_hello(&mut self, now: u64, link: LinkId, first: Option<Code>, outs: &mut Vec<Output>) {
         let Some(l) = self.links.get(&link) else {
             return;
         };
@@ -1281,7 +1491,12 @@ impl Discovery {
             .collect();
         // If there is not room for everybody, strangers are left out first (as in `on_hello`).
         codes.sort_by_key(|c| self.resolve(now, c).is_none());
-        let mut heard = self.same_ends(link);
+        // A greeting has room for 16 entries. What the codes leave free is for links that may lead
+        // to the same neighbour, and a few are always for them.
+        let room = MAX_HEARD.saturating_sub(codes.len()).max(MAX_SAME_END);
+        let mut heard: Vec<Code> = first.iter().map(|c| echo(c, &own)).collect();
+        heard.extend(self.same_ends(link, room));
+        codes.retain(|c| first != Some(*c));
         heard.extend(codes.iter().map(|c| echo(c, &own)));
         heard.truncate(MAX_HEARD);
         outs.push(Output::Send {
@@ -1296,7 +1511,7 @@ impl Discovery {
 
     /// Tells the neighbour on `link` at which other adapter links of the same kind we are its other
     /// end, too. We do not know which of them lead to it, so there is an entry for each, the known ones first.
-    fn same_ends(&self, link: LinkId) -> Vec<Code> {
+    fn same_ends(&self, link: LinkId, room: usize) -> Vec<Code> {
         let Some((on, this_kind, twins)) = self
             .links
             .get(&link)
@@ -1309,13 +1524,15 @@ impl Discovery {
             .iter()
             .filter(|(k, l)| **k != link && l.kind == this_kind)
             .collect();
-        others.sort_by_key(|(k, _)| !twins.contains(k));
+        // Known second links first, then the newest: a second link to a neighbour is usually a new
+        // one (E-100: with many links, the oldest few would hide it).
+        others.sort_by_key(|(k, l)| (!twins.contains(k), std::cmp::Reverse((l.opened_at, **k))));
         let entry = |l: &LinkState| {
             let other = l.handshake?;
             Some(same_end(&l.theirs?, &on.binding, &other.binding))
         };
         let entries = others.into_iter().filter_map(|(_, l)| entry(l));
-        entries.take(MAX_SAME_END).collect()
+        entries.take(room).collect()
     }
 
     /// Two phones that dial each other have two links of the same kind, and a phone that changed
@@ -1379,23 +1596,29 @@ impl Discovery {
             }
             outs.push(Output::SameNeighbour { links });
         }
-        // Both sides know whose handshake is the smallest, so only one of them closes links. It
-        // does that when the link that stays has just carried a greeting, so it surely works.
-        let smallest = all
-            .iter()
-            .filter_map(|l| self.links[l].handshake)
-            .min_by_key(|h| *h.binding.as_bytes());
-        if link == stays && smallest.is_some_and(|h| h.dialled) {
-            for other in proven {
-                if self.links[&other].close_at.is_none()
-                    && self.may_close_twin(now, stays)
-                    && let Some(l) = self.links.get_mut(&other)
-                {
-                    l.close_at = Some(now + CLOSE_TWIN_MS);
-                }
-            }
+        // A greeting that arrived proves only one direction of the link that stays. So before
+        // the others are closed, the neighbour has to answer a question on it.
+        let open = |other: &LinkId| self.links[other].close_at.is_none();
+        if link == stays
+            && self.links[&link].may_ask(now)
+            && self.may_close_more(now, link)
+            && self.closes_twins_of(link)
+            && self.links[&link].twins.iter().any(open)
+        {
+            self.ask(now, link, outs);
         }
         (true, if news { all } else { BTreeSet::new() })
+    }
+
+    /// Whether `stays` has a closing left, so that it is worth asking a question for one.
+    fn may_close_more(&self, now: u64, stays: LinkId) -> bool {
+        let recent = |at: &&u64| now < **at + CLOSED_TWINS_MS;
+        self.links[&stays]
+            .closed_twins
+            .iter()
+            .filter(recent)
+            .count()
+            < MAX_CLOSED_TWINS
     }
 
     fn may_close_twin(&mut self, now: u64, stays: LinkId) -> bool {
@@ -1454,6 +1677,9 @@ impl Discovery {
                     .map(|(id, _)| *id),
             },
         };
+        if let Some(link) = arrived {
+            self.judge_echo(now, link, code, heard, outs);
+        }
         let (twins, mut greet) = match arrived {
             Some(link) => self.on_twins(now, link, code, heard, outs),
             None => (false, BTreeSet::new()),
@@ -1494,7 +1720,7 @@ impl Discovery {
             }
         }
         for link in greet {
-            self.send_hello(now, link, outs);
+            self.send_hello(now, link, None, outs);
         }
         // After our own hello: a neighbour that has not seen it drops our requests. A second link
         // to a neighbour that we have does not count.
@@ -1536,6 +1762,13 @@ impl Discovery {
         } = &frame
         {
             self.on_hello(now, link, *code, heard, *powered, outs);
+            return;
+        }
+        if let Frame::RouteError { label, .. } = &frame
+            && link.is_some()
+            && let Some((&asked, _)) = self.links.iter().find(|(_, l)| l.question == Some(*label))
+        {
+            self.answered(now, asked);
             return;
         }
         let Some(from) = self.resolve(now, &frame.sender_code()) else {

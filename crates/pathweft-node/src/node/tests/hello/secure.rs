@@ -876,7 +876,7 @@ async fn turning_forward_secrecy_off_and_on_again_strands_then_delivers_an_estab
     // for this value when it computes its sleep after the attempt; changing it while the copy is
     // already in flight does not wake the worker, which keeps sleeping for the old 10 s wait, so
     // under load the test's 5 s wait could expire with the row still in_flight (one failure in
-    // three full workspace runs on a Linux test computer; 5 of 40 loaded solo runs on 15 Dec).
+    // three full workspace runs on office-linux; 5 of 40 loaded solo runs on 15 Dec).
     a.state().outbox.lock().unwrap().set_receipt_wait_ms(500);
     let queued = queue(&a, &b, "while off").await;
     let id = uuid_of(&queued["message_id"]);

@@ -40,8 +40,9 @@ pub use node::{
 };
 // iroh trial (D-97/D-98): step 2 implements DirectRunner in its own crate.
 pub use node::direct_check::{
-    DirectMeasured, DirectNetKind, DirectNetworkFacts, DirectOperator, DirectPath,
-    DirectReadySignal, DirectRunRequest, DirectRunner, DirectRunnerOutcome, DirectVerdict,
+    DirectMeasured, DirectNetKind, DirectNetworkFacts, DirectOperator, DirectPath, DirectProgress,
+    DirectReadySignal, DirectRunRequest, DirectRunner, DirectRunnerOutcome, DirectStage,
+    DirectVerdict,
 };
 pub use outbox::stopped_cancel_waiting_for_contact;
 // delivery check (D-94)

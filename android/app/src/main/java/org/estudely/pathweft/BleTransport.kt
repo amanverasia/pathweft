@@ -18,16 +18,22 @@ import kotlin.random.Random
 
 /** Android's LE L2CAP peripheral and (in protected mode) central. No pairing, device renaming or radio toggles. */
 @SuppressLint("MissingPermission") // Every start checks runtime permissions before Bluetooth access.
-internal class BleTransport(private val context: Context, private val slotEvents: LiveLinks? = null) {
+internal class BleTransport(
+    private val context: Context,
+    private val slotEvents: LiveLinks? = null,
+    /** Asked at every start of the radio; anything but the shipped numbers comes from a debug switch (E-100). */
+    private val limits: () -> BleLinkLimits = { BleLinkLimits.SHIPPED },
+    /** Where each link's bytes go. The link test screen answers them itself instead of the node (E-100). */
+    private val connectLocal: (String) -> RawPipeStream = ::connectLocalSocketPipe,
+    /** The link test screen has its own, so that it never dials somebody's everyday Pathweft. */
+    private val serviceUuid: UUID = SERVICE,
+) {
     companion object {
         val SERVICE: UUID = UUID.fromString("7e1f0001-5a7f-4c3b-9d1e-70a7f0e5b001")
         val PSM_CHARACTERISTIC: UUID = UUID.fromString("7e1f0002-5a7f-4c3b-9d1e-70a7f0e5b001")
-        /** Links the phone accepts (it is the peripheral) and links it dials (it is the central), each counted alone. */
-        const val MAX_ACCEPTED_LINKS = 2
-        const val MAX_DIALLED_LINKS = 2
-        const val MAX_LINKS = MAX_ACCEPTED_LINKS + MAX_DIALLED_LINKS
     }
     private val lock = Any()
+    private val trace = BleTrace({ SystemClock.elapsedRealtime() })
     private var epoch = 0L
     private var listener: BluetoothServerSocket? = null
     private var gatt: BluetoothGattServer? = null
@@ -71,8 +77,12 @@ internal class BleTransport(private val context: Context, private val slotEvents
             links = links,
             central = centralStatus,
             dialled = dialled,
+            limits = currentHost?.limits ?: limits(),
         )
     }
+
+    /** What happened to the links lately (E-100). Only the debug control asks for it. */
+    fun trace(): JSONObject = trace.json()
 
     /** Whether the owner started Bluetooth and has not stopped it since. It may be waiting for Bluetooth to be on. */
     fun wanted(): Boolean = synchronized(lock) { wish.wanted != null }
@@ -117,10 +127,16 @@ internal class BleTransport(private val context: Context, private val slotEvents
         val adapter = checkNotNull(manager.adapter) { "No Bluetooth adapter" }
         if (!adapter.isEnabled) throw BluetoothOff()
         val le = checkNotNull(adapter.bluetoothLeAdvertiser) { "Bluetooth advertising is unavailable" }
-        val activeHost = host ?: BleLinkHost(
+        val wanted = limits()
+        // Every link was closed when the radio stopped, so a host with other numbers can take over.
+        val activeHost = host?.takeIf { it.limits == wanted } ?: BleLinkHost(
             lock = lock,
-            connectLocal = { path -> connectLocalSocketPipe(path) },
+            connectLocal = connectLocal,
             slotEvents = slotEvents,
+            limits = wanted,
+            scanStartHistory = host?.scanStartHistory ?: BleScanStartHistory(),
+            trace = trace,
+            clock = { SystemClock.elapsedRealtime() },
         ).also { host = it }
         val server = adapter.listenUsingInsecureL2capChannel()
         val generation = ++epoch
@@ -145,8 +161,8 @@ internal class BleTransport(private val context: Context, private val slotEvents
                         if (status != BluetoothGatt.GATT_SUCCESS) { fail(generation, "Bluetooth service registration failed ($status)"); return }
                         // Keep each legacy packet below 31 bytes. The service UUID
                         // is in the main packet; its channel data is in the scan response.
-                        val data = AdvertiseData.Builder().addServiceUuid(ParcelUuid(SERVICE)).build()
-                        val response = AdvertiseData.Builder().addServiceData(ParcelUuid(SERVICE), channelBytes).build()
+                        val data = AdvertiseData.Builder().addServiceUuid(ParcelUuid(serviceUuid)).build()
+                        val response = AdvertiseData.Builder().addServiceData(ParcelUuid(serviceUuid), channelBytes).build()
                         try {
                             le.startAdvertising(AdvertiseSettings.Builder().setConnectable(true)
                                 .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY).build(), data, response, callback)
@@ -163,7 +179,7 @@ internal class BleTransport(private val context: Context, private val slotEvents
                     }
                 }
             }
-            val service = BluetoothGattService(SERVICE, BluetoothGattService.SERVICE_TYPE_PRIMARY)
+            val service = BluetoothGattService(serviceUuid, BluetoothGattService.SERVICE_TYPE_PRIMARY)
             service.addCharacteristic(BluetoothGattCharacteristic(PSM_CHARACTERISTIC,
                 BluetoothGattCharacteristic.PROPERTY_READ, BluetoothGattCharacteristic.PERMISSION_READ))
             gatt = checkNotNull(manager.openGattServer(context, gattCallback)) { "Could not open Bluetooth service" }
@@ -177,7 +193,7 @@ internal class BleTransport(private val context: Context, private val slotEvents
                     linkTable = activeHost.table,
                     budgets = activeHost.budgets,
                     adapterSocketPath = protected.adapterSocketPath,
-                    scanner = AndroidBleScanner(adapter),
+                    scanner = AndroidBleScanner(adapter, serviceUuid),
                     dialer = BleL2capDialer(AndroidBleL2capConnector(adapter), scheduler),
                     scheduler = scheduler,
                     clock = { SystemClock.elapsedRealtime() },
@@ -186,6 +202,7 @@ internal class BleTransport(private val context: Context, private val slotEvents
                     },
                     scanStartHistory = activeHost.scanStartHistory,
                     lock = lock,
+                    trace = trace,
                 )
                 activeHost.setCentral(centralInstance)
                 centralInstance.start()

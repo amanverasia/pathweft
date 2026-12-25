@@ -23,7 +23,7 @@ RUSTFLAGS="--cfg fuzzing" cargo run --manifest-path seeds/Cargo.toml -- corpus  
 cargo +nightly fuzz run -O -a network_frame corpus/network_frame -- -max_total_time=600 -max_len=32768
 ```
 
-`-a` keeps debug assertions and integer-overflow checks on; with `-O` alone cargo-fuzz turns them off. The 23 Nov 2026 results are in work/fuzzing-2026-11-23.md.
+`-a` keeps debug assertions and integer-overflow checks on; with `-O` alone cargo-fuzz turns them off. The 23 Nov 2026 results are in [work/fuzzing-2026-11-23.md](../work/fuzzing-2026-11-23.md).
 
 A crash is saved under `artifacts/<target>/`. Replay it with `cargo +nightly fuzz run <target> <file>`.
 

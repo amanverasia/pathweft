@@ -13,9 +13,11 @@ Pathweft sends text straight from phone to phone over Bluetooth. There is no acc
 
 **From Google Play:** open the invitation link that you got, accept the invitation, and install Pathweft from Google Play.
 
+**As a file:** download `pathweft-….apk` from the release page on your phone and open it. Android asks whether your browser or file app may install apps. Allow it, then tap **Install**.
+
 ## 2. Turn it on
 
-1. Open **Pathweft**. Read the note and tap **I agree**.
+1. Open **Pathweft**. Read the note and tap **I agree**. A short guide opens. Tap **Skip** to follow these steps. You can open it again in **Settings → Show the guide**.
 2. Turn on the switch at the top. Android asks up to three questions: about local connections, notifications and **Nearby devices**. Allow all of them. Pathweft does not use your location.
 3. Check that the line below the name says **On since …** and that Bluetooth says **Looking for devices nearby**. If your phone's Bluetooth is off, tap **Turn on Bluetooth**.
 

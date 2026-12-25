@@ -1,0 +1,1 @@
+New: opt-in Test direct connections trial (off by default; under Tests and results, after you turn on Help test delivery) to test whether phones can connect directly over mobile networks. Real chats keep their normal route. Fixed: a Bluetooth link that goes silent one way without closing is now checked and dropped instead of staying stuck or closing a working link.

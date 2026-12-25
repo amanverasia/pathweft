@@ -87,7 +87,7 @@ class DeliveryCheckTestNowModelTest {
     private fun ok(result: JSONObject): JSONObject = JSONObject().put("ok", true).put("result", result)
     private fun err(message: String): JSONObject = JSONObject().put("ok", false).put("error", message)
 
-    // --- Resources & exact wording -------------------------------------------
+    // --- Resources & exact wording from docs/connections-design.md part 2 ---------------------
 
     @Test fun everyTestNowTextPluralAndIdExistsInResources() {
         assertEquals(TestNowMsg.entries.toSet(), TEST_NOW_STRINGS.keys)

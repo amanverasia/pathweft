@@ -16,6 +16,7 @@ use pathweft_node::internet::{
     transport_store::TransportStore,
     url_policy::ApprovedRelay,
 };
+use pathweft_node::{DirectNetKind, DirectNetworkFacts, DirectOperator};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
@@ -65,6 +66,83 @@ pub(super) struct NetworkFacts {
     cellular: bool,
     metered: bool,
     roaming: bool,
+    // iroh trial (D-97): the nested `direct` object (step 3, decision 3).
+    // Absent below API 31 and without a network; then no facts reach the node.
+    #[serde(default)]
+    direct: Option<DirectFacts>,
+}
+
+/// The `direct` object of a network report (step 3, section 4.1). The
+/// operator word is one of the fixed `DirectOperator` words: an unknown
+/// word refuses the whole report (T2). No address ever appears here.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DirectFacts {
+    wifi: bool,
+    vpn: bool,
+    v4: bool,
+    v6: bool,
+    network: u64,
+    #[serde(default, deserialize_with = "de_operator_word")]
+    operator: Option<DirectOperator>,
+}
+
+/// The operator word, matched exactly. The error is a fixed phrase: a
+/// stock serde error would repeat the unknown value back (T2).
+fn de_operator_word<'de, D>(deserializer: D) -> Result<Option<DirectOperator>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let word = Option::<String>::deserialize(deserializer)?;
+    match word.as_deref() {
+        None => Ok(None),
+        Some("airtel") => Ok(Some(DirectOperator::Airtel)),
+        Some("jio") => Ok(Some(DirectOperator::Jio)),
+        Some("vi") => Ok(Some(DirectOperator::Vi)),
+        Some("bsnl") => Ok(Some(DirectOperator::Bsnl)),
+        Some("other") => Ok(Some(DirectOperator::Other)),
+        Some(_) => Err(serde::de::Error::custom("unknown direct operator")),
+    }
+}
+
+/// iroh trial (D-97): map one network report plus the saved internet
+/// policy onto the node's direct-check facts. `None` without a network
+/// or without a `direct` object; an unreadable policy counts as the
+/// default, which allows nothing. The operator word is made in Kotlin
+/// (C1); only the fixed word arrives here.
+pub(super) fn direct_facts(
+    network: Option<&NetworkFacts>,
+    dir: &Path,
+) -> Option<DirectNetworkFacts> {
+    let network = network?;
+    let direct = network.direct.as_ref()?;
+    let policy = Policy::load(&dir.join("internet")).unwrap_or_default();
+    let kind = if network.cellular {
+        DirectNetKind::Mobile
+    } else if direct.wifi {
+        DirectNetKind::Wifi
+    } else {
+        DirectNetKind::Other
+    };
+    let operator = if kind == DirectNetKind::Mobile {
+        Some(direct.operator.unwrap_or_default())
+    } else {
+        None
+    };
+    Some(DirectNetworkFacts {
+        kind,
+        metered: network.metered,
+        roaming: network.roaming,
+        vpn: direct.vpn,
+        captive: network.captive,
+        validated: network.available && network.validated && !network.blocked && !network.suspended,
+        internet_chat: policy.enabled,
+        mobile_data_allowed: policy.mobile_data,
+        operator,
+        v4: direct.v4,
+        v6: direct.v6,
+        network: direct.network,
+    })
 }
 impl NetworkFacts {
     // delivery check (D-94): the bridge reads the reason for the check report.
@@ -422,6 +500,13 @@ pub(super) struct Shared {
     inputs: tokio::sync::Mutex<Inputs>,
     cache: Mutex<StatusCache>,
     wake: Notify,
+}
+impl Shared {
+    /// Test only (T8): whether the internet service has been told to end.
+    #[cfg(test)]
+    pub(super) fn is_closed(&self) -> bool {
+        self.inputs.blocking_lock().closed
+    }
 }
 pub(super) struct InternetHost {
     pub(super) store: TransportStore,

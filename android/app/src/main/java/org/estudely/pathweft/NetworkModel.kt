@@ -116,7 +116,7 @@ internal data class BluetoothInput(
     /** The owner switched it on and Pathweft waits for it. */
     val wanted: Boolean = false,
     val links: Int = 0,
-    val maxLinks: Int = 4,
+    val maxLinks: Int = BleLinkLimits.SHIPPED.total,
     /** The app's own text about a problem. */
     val error: String? = null,
 ) {

@@ -88,7 +88,7 @@ object NodeController {
         if (::app.isInitialized) return
         app = context.applicationContext as Application
         directory = File(app.filesDir, "pathweft").absolutePath
-        bluetooth = BleTransport(app, liveLinks)
+        bluetooth = BleTransport(app, liveLinks, ::bluetoothLimits)
         app.registerActivityLifecycleCallbacks(InternetResume)
         internetNetwork = InternetNetwork(app, linkWorker) { native("internet_network", it) }
         lan = LanWatch(app, LanRequests { request ->
@@ -146,6 +146,10 @@ object NodeController {
             lastMessage = nativeFailure!!
             JSONObject().put("ok", false).put("error", nativeFailure)
         }
+        // iroh trial (D-97): the network watcher follows the trial's switch.
+        DirectNetwork.trialSaid(operation, response)?.let { on ->
+            if (::internetNetwork.isInitialized) internetNetwork.setTrial(on)
+        }
         // Any operation that needs the identity reports an old one the same way.
         if (!response.optBoolean("ok") && OldIdentity.isOldIdentityError(response.optString("error"))) oldIdentity = true
         return response
@@ -197,6 +201,30 @@ object NodeController {
 
     private fun setCentralEnabled(enabled: Boolean) {
         centralPrefs().edit().putBoolean("enabled", enabled).apply()
+    }
+
+    /** E-100: how many Bluetooth links the phone holds. A release build never reads the saved test numbers. */
+    private fun bluetoothLimits(): BleLinkLimits {
+        if (!BuildConfig.DEBUG) return BleLinkLimits.SHIPPED
+        val prefs = centralPrefs()
+        fun saved(name: String) = if (prefs.contains(name)) prefs.getInt(name, 0) else null
+        return BleLinkLimits.resolve(true, saved("links_total"), saved("links_kept_accepted"), saved("links_kept_dialled"))
+    }
+
+    /** The test numbers for the next start of Bluetooth; without `total`, the shipped ones again. */
+    private fun setBluetoothLimits(payload: JSONObject): BleLinkLimits {
+        val edit = centralPrefs().edit()
+        if (payload.has("total")) {
+            val limits = BleLinkLimits(payload.getInt("total"),
+                payload.optInt("kept_accepted", BleLinkLimits.SHIPPED.keptAccepted),
+                payload.optInt("kept_dialled", BleLinkLimits.SHIPPED.keptDialled))
+            edit.putInt("links_total", limits.total).putInt("links_kept_accepted", limits.keptAccepted)
+                .putInt("links_kept_dialled", limits.keptDialled)
+        } else {
+            edit.remove("links_total").remove("links_kept_accepted").remove("links_kept_dialled")
+        }
+        check(edit.commit()) { "Could not save the numbers" }
+        return bluetoothLimits()
     }
 
     private fun appRemovalStore() = object : KeyValueStore {
@@ -475,7 +503,7 @@ object NodeController {
 
     // delivery check (D-94)
     internal fun checkAsk(command: String, payload: JSONObject = JSONObject(), done: (JSONObject) -> Unit) {
-        require(command.startsWith("check_") || command == "internet_status")
+        require(command.startsWith("check_") || command.startsWith("direct_") || command == "internet_status")
         val failure = JSONObject().put("ok", false).put("error", "check:busy")
         try {
             worker().execute {
@@ -1444,6 +1472,8 @@ object NodeController {
                     JSONObject().put("ok", true).put("result", bluetooth.listen(start, again = payload.optBoolean("wait")))
                         .also { asked?.let(wish::bluetoothStarted) }
                 }
+                "ble_trace" -> if (BuildConfig.DEBUG) JSONObject().put("ok", true).put("result", bluetooth.trace())
+                    else JSONObject().put("ok", false).put("error", "Only available in debug builds")
                 "ble_stop" -> { bluetooth.stop(); JSONObject().put("ok", true).put("result", bluetooth.status()) }
                 // E-40 debug switch: choose which phone may dial during the phone runs. Release builds ignore it.
                 "central", "central_off", "central_on" -> {
@@ -1457,6 +1487,16 @@ object NodeController {
                         }
                         setCentralEnabled(enabled)
                         JSONObject().put("ok", true).put("result", JSONObject().put("enabled", enabled))
+                    }
+                }
+                // E-100 debug switch: try other numbers of links. It counts from the next start of Bluetooth.
+                "ble_limits" -> {
+                    if (!BuildConfig.DEBUG) {
+                        JSONObject().put("ok", false).put("error", "The link numbers can only be set in debug builds")
+                    } else {
+                        val limits = setBluetoothLimits(payload)
+                        JSONObject().put("ok", true).put("result", JSONObject().put("total", limits.total)
+                            .put("max_accepted", limits.maxAccepted).put("max_dialled", limits.maxDialled))
                     }
                 }
                 "configure" -> {
@@ -1593,7 +1633,7 @@ object NodeController {
                     "mailbox_drop_status", "mailbox_drop_set", "mailbox_drop_clear",
                     "mailbox_drop_automatic", "mailbox_drop_retry", "mailbox_drop_manual_only",
                     "feed_list", "feed_read", "contact_ids", "contact_blocks", "sessions",
-                    "dismiss_restart_notices", "apply_removed_apps", "groups_overview", "group_detail",
+                    "dismiss_restart_notices", "apply_removed_apps", "groups_overview", "group_detail", "ble_trace",
                     "save_internet_contact")) {
                 lastMessage = if (response.optBoolean("ok")) {
                     when (operation) {
@@ -1634,6 +1674,7 @@ object NodeController {
                             else "Strict mode off for this contact."
                         "approve_restart" -> RestartWording.APPROVED_RESULT
                         "reject_restart" -> RestartWording.REJECTED_RESULT
+                        "ble_limits" -> "Link numbers saved."
                         "central", "central_off", "central_on" ->
                             if (response.getJSONObject("result").optBoolean("enabled")) "Dialling other devices is on."
                             else "Dialling other devices is off."

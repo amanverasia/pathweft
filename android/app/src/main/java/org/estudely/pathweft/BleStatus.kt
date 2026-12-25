@@ -17,6 +17,7 @@ internal fun bleStatusJson(
     links: List<BleLinkTable.LinkStatus>,
     central: BleCentralStatus?,
     dialled: Int,
+    limits: BleLinkLimits = BleLinkLimits.SHIPPED,
 ): JSONObject {
     val linkArray = JSONArray()
     for (link in links) {
@@ -27,7 +28,11 @@ internal fun bleStatusJson(
                 .put("local", link.local)
                 .put("slot", link.slot)
                 .put("inbound", link.inbound)
-                .put("outbound", link.outbound),
+                .put("outbound", link.outbound)
+                .put("origin", link.origin.name.lowercase())
+                .put("age_ms", link.ageMs)
+                .put("in_bytes", link.inboundBytes)
+                .put("out_bytes", link.outboundBytes),
         )
     }
     val centralJson = JSONObject()
@@ -39,6 +44,7 @@ internal fun bleStatusJson(
         .put("paused_advertisers", central?.pausedAdvertisers ?: 0)
         .put("backoff_remaining_ms", central?.backoffRemainingMs ?: 0L)
         .put("error", central?.error ?: JSONObject.NULL)
+        .put("stack_ceiling", central?.stackCeiling ?: JSONObject.NULL)
     return JSONObject()
         .put("listening", listening)
         .put("advertising", advertising)
@@ -46,5 +52,8 @@ internal fun bleStatusJson(
         .put("protected", protectedMode)
         .put("error", error ?: JSONObject.NULL)
         .put("links", linkArray)
+        .put("max_links", limits.total)
+        .put("max_accepted", limits.maxAccepted)
+        .put("max_dialled", limits.maxDialled)
         .put("central", centralJson)
 }

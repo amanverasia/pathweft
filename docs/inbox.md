@@ -2,7 +2,7 @@
 
 **What this is.** The shared Rust node saves authenticated incoming text, encrypted, before it shows it or sends a receipt. A sender whose receipt went missing can ask the recipient again, without resending the text. This complements the [outbox](outbox.md).
 
-**Status, 22 Nov 2026.** Built in the shared Rust node, used by desktop and Android. Tested on desktop processes (Mac and Linux), and saved inboxes survive restarts on the phones. Open items: PENDING. The file format history is in the [appendix](#appendix-file-format-versions).
+**Status, 22 Nov 2026.** Built in the shared Rust node, used by desktop and Android. Tested on desktop processes (Mac and Linux), and saved inboxes survive restarts on the phones. Open items: [PENDING](../PENDING.md). The file format history is in the [appendix](#appendix-file-format-versions).
 
 ## What happens when text arrives
 
@@ -70,13 +70,13 @@ Built on 15 December 2026. The Android app uses it (`Node::start_with_history`).
 
 Unit tests cover the unconfirmed flag (saving, listing, reading, an app seeing it only for its own contacts, loading older versions, refusing the field below version 7 and above 7, the version falling back when the last flagged message is forgotten, and a repeat never changing it), a restart text staying flagged after the node restarts and after promotion, encrypted persistence across restart, duplicates with changed hop budgets, authentication and non-text rejection, private ownership and I/O failures blocking acknowledgement, capacity and forgotten-message markers, and recovery scheduling. Redelivery tests add maximum-size text, unchanged inner identity and ciphertext, matching endpoints, non-text rejection and a late receipt preventing redelivery.
 
-Process proofs (17-18 Nov): the eight-check Mac and Linux reports (initial inbox and receipt-query milestone), and the nine-check Mac process proof, which adds:
+Process proofs (17-18 Nov): the eight-check [Mac](../work/inbox-receipt-process-mac.json) and [Linux](../work/inbox-receipt-process-linux.json) reports (initial inbox and receipt-query milestone), and the nine-check [Mac process proof](../work/redelivery-process-mac.json), which adds:
 
 - **Text never arrived:** after a crash right after writing, a receipt-query attempt is followed by redelivery through the relay. The recipient saves and shows the text once, and the original outbox entry becomes `delivered`.
 - **Receipt lost and text already saved:** the recipient is force-killed and kept down through the first query, then restarted. Redelivery matches its durable inbox and produces a receipt without showing the text twice. The relay never sees the plaintext.
 - **Receipt query succeeds later:** an authenticated answer from the restarted recipient's saved inbox confirms delivery; a real-socket regression separately proves that such an answer can arrive before any redelivery.
 
-Saved inboxes survive restarts on the phones too (see CONTEXT). Power-loss behaviour has not been tested. Run locally with:
+Saved inboxes survive restarts on the phones too (see [CONTEXT](../CONTEXT.md)). Power-loss behaviour has not been tested. Run locally with:
 
 ```sh
 cargo build --locked -p pathweft

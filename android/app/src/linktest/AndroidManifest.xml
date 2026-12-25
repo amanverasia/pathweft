@@ -1,0 +1,26 @@
+<!-- E-100: the manifest of the link test build (-PpathweftLinkTest=true), instead of the debug one. Its one screen is
+     the meetup test; the everyday screens stay installed for the computer test, which starts them by name. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
+    <application>
+        <provider android:name=".DebugControlProvider" android:authorities="${applicationId}.debug"
+            android:exported="true" android:permission="android.permission.DUMP" />
+        <!-- Parts of the everyday app that other apps or links could reach, and that a test build does not need. -->
+        <activity android:name=".InviteLinkEntryActivity" tools:node="remove" />
+        <provider android:name=".AppAccessProvider" android:authorities="${applicationId}.apps" tools:node="remove" />
+        <!-- The computer test starts it over adb; no other app may. -->
+        <activity android:name=".MainActivity" android:exported="true" android:permission="android.permission.DUMP"
+            tools:node="merge">
+            <intent-filter tools:node="removeAll" />
+        </activity>
+        <activity android:name=".LinkTestActivity" android:exported="true" android:label="${pathweftLabel}"
+            android:launchMode="singleTask" android:theme="@style/PathweftNetworkTheme"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <provider android:name=".LinkTestFiles" android:authorities="${applicationId}.results"
+            android:exported="false" android:grantUriPermissions="true" />
+    </application>
+</manifest>

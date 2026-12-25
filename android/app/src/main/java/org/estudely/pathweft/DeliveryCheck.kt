@@ -1476,7 +1476,8 @@ internal object DeliveryCheckDialogs {
         }
     }
 
-    private fun openBottomSheet(activity: Activity, windowTitle: String, buildInner: (Dialog, Look, LinearLayout) -> Unit, onDismiss: () -> Unit) {
+    /** Also used by the iroh trial's question (DirectCheck.kt). */
+    fun openBottomSheet(activity: Activity, windowTitle: String, buildInner: (Dialog, Look, LinearLayout) -> Unit, onDismiss: () -> Unit) {
         if (activity.isFinishing || activity.isDestroyed) return
         if (openSheet?.get()?.let { it.isShowing && it.ownerActivity?.isDestroyed == false } == true) return
         val look = Look(activity)
@@ -1933,6 +1934,8 @@ internal class DeliveryCheckSentActivity : InternetPage() {
     private lateinit var testSummaryView: TextView
     private lateinit var testEmptyView: TextView
     private lateinit var peopleList: LinearLayout
+    // iroh trial (D-97): the "Direct connections" part.
+    private var directSection: DirectPageSection? = null
     private lateinit var resultsDivider: View
     private lateinit var resultsHeading: TextView
     private lateinit var reportHeaderView: TextView
@@ -2047,6 +2050,13 @@ internal class DeliveryCheckSentActivity : InternetPage() {
         )
         contentContainer.addView(testSection, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
+        // iroh trial (D-97)
+        if (DirectTrial.shown) {
+            directSection = DirectPageSection(this, look).also {
+                contentContainer.addView(it.view, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            }
+        }
+
         // --- Results section ---
         resultsDivider = look.internetRule(this).apply { visibility = View.GONE }
         contentContainer.addView(resultsDivider, LinearLayout.LayoutParams(MATCH_PARENT, ruleHeight))
@@ -2159,9 +2169,11 @@ internal class DeliveryCheckSentActivity : InternetPage() {
         }
         handler.removeCallbacks(pollRunnable)
         load()
+        directSection?.start()
     }
 
     override fun onPause() {
+        directSection?.stop()
         active = false
         loading = false
         reloadAfterLoad = false

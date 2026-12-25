@@ -4,7 +4,7 @@
 
 ## Why Wi-Fi Direct
 
-[E-79](android-wifi-aware-design.md) links phones without a router over Wi-Fi Aware. On 17 December 2026 two test phones showed the gap:
+[E-79](android-wifi-aware-design.md) links phones without a router over Wi-Fi Aware. On 17 December 2026 the owner's two phones showed the gap ([MESSAGES.md](../MESSAGES.md), 16:55 UTC entry):
 
 - The **Moto g52** (LineageOS, Android 17) has `android.hardware.wifi.direct` but **no** `android.hardware.wifi.aware`, so Direct Wi-Fi never started on it. The **Pixel 9a** has both.
 - Both phones were on the same 2.4 GHz router, which kept wireless clients apart (client isolation): same-router Wi-Fi (E-18) could not link them, and the app gave no hint why.

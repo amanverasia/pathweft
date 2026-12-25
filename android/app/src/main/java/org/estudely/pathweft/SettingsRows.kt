@@ -25,6 +25,8 @@ internal interface SettingsActions {
     fun internetToggle(on: Boolean)
     // delivery check (D-94)
     fun deliveryCheckToggle(on: Boolean)
+    // iroh trial (D-97)
+    fun directCheckToggle(on: Boolean)
     fun keepRunning()
     fun open(target: SettingsTarget)
 }
@@ -153,6 +155,41 @@ private class DeliveryCheckToggleRow(context: Context, look: Look, private val a
         val changed = this.item?.on != item.on
         this.item = item
         id = R.id.settings_delivery_check
+        title.showText(item.title)
+        text.showText(item.text)
+        pill.checked = item.on
+        contentDescription = item.title + ". " + item.text
+        if (changed) sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
+    }
+
+    override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+        super.onInitializeAccessibilityNodeInfo(info)
+        info.className = "android.widget.Switch"
+        info.isCheckable = true
+        info.isChecked = item?.on == true
+    }
+}
+
+// iroh trial (D-97): switch row for "Test direct connections".
+private class DirectToggleRow(context: Context, look: Look, private val actions: SettingsActions) : LineRow(context, look), SettingsRow {
+    private val pill = PillSwitch(context, look)
+    private var item: SettingsItem.DirectToggle? = null
+
+    init {
+        pill.isClickable = false
+        pill.isFocusable = false
+        pill.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        addView(pill, LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = -look.px(8f); bottomMargin = -look.px(8f) })
+        setOnClickListener { item?.let { actions.directCheckToggle(!it.on) } }
+    }
+
+    override fun accepts(item: SettingsItem) = item is SettingsItem.DirectToggle
+
+    override fun bind(item: SettingsItem) {
+        item as SettingsItem.DirectToggle
+        val changed = this.item?.on != item.on
+        this.item = item
+        id = R.id.settings_direct_check
         title.showText(item.title)
         text.showText(item.text)
         pill.checked = item.on
@@ -340,6 +377,7 @@ internal class SettingsRowList(private val container: ViewGroup, private val loo
         is SettingsItem.Toggle -> ToggleRow(container.context, look, actions)
         // delivery check (D-94)
         is SettingsItem.DeliveryCheckToggle -> DeliveryCheckToggleRow(container.context, look, actions)
+        is SettingsItem.DirectToggle -> DirectToggleRow(container.context, look, actions)
         is SettingsItem.KeepRunning -> KeepRunningRow(container.context, look, actions)
         is SettingsItem.Link -> LinkRow(container.context, look, actions)
         is SettingsItem.Gap -> GapRow(container.context, look)

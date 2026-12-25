@@ -43,6 +43,8 @@ internal data class BleCentralStatus(
     val pausedAdvertisers: Int,
     val backoffRemainingMs: Long,
     val error: String?,
+    /** The most links the phone's own Bluetooth seemed to take, while dialling is held back for that. */
+    val stackCeiling: Int? = null,
 )
 
 /**
@@ -63,6 +65,7 @@ internal class BleCentral(
     randomDelayMs: (Long, Long) -> Long,
     scanStartHistory: BleScanStartHistory = BleScanStartHistory(),
     private val lock: Any = Any(),
+    private val trace: BleTrace = BleTrace(),
 ) {
     companion object {
         const val SCAN_RETRY_MS = 1_000L
@@ -72,10 +75,14 @@ internal class BleCentral(
 
     private val policy = BleDialPolicy(ownPsm, budgets, clock, linkTable::isOpen, randomDelayMs)
     private val scanPlan = BleScanPlan(budgets, scanner, scanStartHistory, clock)
+    private val stack = BleStackCeiling(clock)
+    /** Open dialled links and when each opened, to tell one that was gone at once. */
+    private val dialledSince = HashMap<BleAdvertiserKey, Long>()
     private var active = false
     private var generation = 0L
     private var scanWakeMs: Long? = null
     private var dialWakeMs: Long? = null
+    private var stackWakeMs: Long? = null
     private var wakeAtMs: Long? = null
     private var wakeHandle: Closeable? = null
     private var scanNeedsBegin = false
@@ -92,6 +99,7 @@ internal class BleCentral(
             scanNeedsBegin = false
             currentDial = null
             policy.reset()
+            forgetStack()
             cancelWake()
             val gen = generation
             scanner.onSighting = { sighting -> onSighting(gen, sighting) }
@@ -117,6 +125,7 @@ internal class BleCentral(
             runCatching { scanPlan.end() }
             runCatching { dialer.cancel() }
             policy.reset()
+            forgetStack()
             scanWakeMs = null
             dialWakeMs = null
             scanNeedsBegin = false
@@ -133,6 +142,8 @@ internal class BleCentral(
     fun linkAccepted(address: String?): Long? = synchronized(lock) {
         if (!active) return@synchronized null
         val id = policy.linkAccepted(address)
+        stack.worked(budgets.total())
+        applyStack()
         refreshDial()
         scheduleNext()
         id
@@ -169,6 +180,7 @@ internal class BleCentral(
             pausedAdvertisers = if (active) policyStatus.pausedAdvertisers else 0,
             backoffRemainingMs = if (active) policyStatus.backoffRemainingMs else 0L,
             error = scanError,
+            stackCeiling = stack.links,
         )
     }
 
@@ -194,6 +206,27 @@ internal class BleCentral(
             scanWakeMs = clock() + SCAN_RETRY_MS
             scheduleNext()
         }
+    }
+
+    private fun stackFailed(key: BleAdvertiserKey, held: Int = budgets.total()) {
+        val before = stack.links
+        stack.failed(key, held)
+        applyStack()
+        val now = stack.links
+        if (now != null && now != before) runCatching { trace.add("stack_ceiling") { put("links", now) } }
+    }
+
+    private fun applyStack() {
+        val until = stack.until()
+        val applies = budgets.limits.appliesStackCeiling
+        stackWakeMs = until.takeIf { applies }
+        budgets.setDialCeiling(stack.links.takeIf { applies })
+    }
+
+    private fun forgetStack() {
+        stack.reset()
+        dialledSince.clear()
+        applyStack()
     }
 
     private fun refreshScan(first: Boolean) {
@@ -266,12 +299,22 @@ internal class BleCentral(
                     }
                     if (attached is BleLinkTable.AttachResult.Opened) {
                         policy.dialSucceeded(attempt.key)
+                        dialledSince[attempt.key] = clock()
                     } else {
                         runCatching { socket.close() }
                         policy.dialFailed(attempt.key)
                     }
                 }
-                is BleDialResult.Failed -> policy.dialFailed(attempt.key)
+                is BleDialResult.Failed -> {
+                    // A note must never keep the failed dial from being counted.
+                    runCatching {
+                        trace.add("dial_failed") {
+                            put("held", budgets.total()).put("reason", BleTrace.clean(result.reason))
+                        }
+                    }
+                    policy.dialFailed(attempt.key)
+                    stackFailed(attempt.key)
+                }
             }
             refreshScan(false)
             refreshDial()
@@ -283,6 +326,12 @@ internal class BleCentral(
         synchronized(lock) {
             if (!active || gen != generation) return
             policy.linkClosed(key, sameAs = stays)
+            val opened = dialledSince.remove(key)
+            if (opened != null && stays == null) {
+                // The closing link's seat is still held here.
+                if (clock() - opened >= BleDialPolicy.GOOD_LINK_MS) stack.worked(budgets.total() - 1)
+                else stackFailed(key, budgets.total() - 1)
+            }
             refreshScan(false)
             refreshDial()
             scheduleNext()
@@ -290,7 +339,7 @@ internal class BleCentral(
     }
 
     private fun scheduleNext() {
-        val next = listOfNotNull(scanWakeMs, dialWakeMs).minOrNull()
+        val next = listOfNotNull(scanWakeMs, dialWakeMs, stackWakeMs).minOrNull()
         if (!active || next == null) {
             cancelWake()
             return
@@ -318,6 +367,7 @@ internal class BleCentral(
             if (!active || gen != generation) return
             wakeHandle = null
             wakeAtMs = null
+            applyStack()
             refreshScan(false)
             refreshDial()
             scheduleNext()

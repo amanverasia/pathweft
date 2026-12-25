@@ -12,7 +12,7 @@ class BleDialPolicyTest {
         var now = 0L
         val asked = mutableListOf<Pair<Long, Long>>()
         val openLinks = mutableSetOf<Long>()
-        val budgets = BleLinkBudgets(2, 2)
+        val budgets = BleLinkBudgets()
         val policy = BleDialPolicy(own, budgets, { now }, { it in openLinks }, { lo, hi -> asked.add(lo to hi); delayMs })
 
         fun poll(): BleDialPolicy.Decision = policy.poll()

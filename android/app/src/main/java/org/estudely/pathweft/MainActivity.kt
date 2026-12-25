@@ -250,7 +250,7 @@ class MainActivity : Activity() {
             listening = ble.optBoolean("listening"),
             wanted = ble.optBoolean("wanted"),
             links = ble.optJSONArray("links")?.length() ?: 0,
-            maxLinks = BleTransport.MAX_LINKS,
+            maxLinks = ble.optInt("max_links", BleLinkLimits.SHIPPED.total),
             error = ble.optString("error").takeIf { it != "null" && it.isNotEmpty() },
         )
     }

@@ -1,0 +1,103 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- iroh trial (D-97), step 4: all strings and view ids of "Test direct connections". Leaves with the trial. -->
+    <item name="settings_direct_check" type="id" />
+    <item name="direct_check_sheet_title" type="id" />
+    <item name="direct_check_sheet_body" type="id" />
+    <item name="direct_check_turn_on" type="id" />
+    <item name="direct_check_not_now" type="id" />
+    <item name="direct_check_section" type="id" />
+    <item name="direct_check_heading" type="id" />
+    <item name="direct_check_taking" type="id" />
+    <item name="direct_check_summary" type="id" />
+    <item name="direct_check_card" type="id" />
+    <item name="direct_check_card_title" type="id" />
+    <item name="direct_check_picture" type="id" />
+    <item name="direct_check_steps" type="id" />
+    <item name="direct_check_detail" type="id" />
+    <item name="direct_check_then" type="id" />
+    <item name="direct_check_note" type="id" />
+    <item name="direct_check_test_now" type="id" />
+
+    <!-- Settings row, word for word from docs/iroh-trial-design.md section 9. -->
+    <string name="direct_check_title">Test direct connections</string>
+    <string name="direct_check_off">For testers. Tries whether your phone and another tester’s phone can connect directly over the internet.</string>
+    <string name="direct_check_on_last">On. Last test %1$s: %2$s.</string>
+    <string name="direct_check_on_none">On. No test yet.</string>
+    <string name="direct_check_wait_internet">On. Waiting: needs Internet chat.</string>
+    <string name="direct_check_wait_connection">On. Waiting for a connection you allow.</string>
+    <string name="direct_check_wait_vpn">On. Paused while a VPN is on.</string>
+    <string name="direct_check_stopped">Stopped after errors. Turn Pathweft off and on again.</string>
+    <string name="direct_check_on_failed">Could not turn this on. Try again.</string>
+    <string name="direct_check_end_direct">direct</string>
+    <string name="direct_check_end_relay">through a relay</string>
+    <string name="direct_check_end_failed">did not work</string>
+
+    <!-- Turning on question, word for word from section 9. -->
+    <string name="direct_check_on_title">Test direct connections?</string>
+    <string name="direct_check_on_p1">Your phone and the phones of contacts who also turn this on will try to connect directly, up to twice a day with each of them, and when one of you taps Test now. Only test data is sent. Your messages keep their usual way.</string>
+    <string name="direct_check_on_p2"><b>The other phone sees all your phone’s IP addresses, including those of your home network, mobile data, hotspot or VPN. Relay servers run by the company number 0, which makes iroh, the software we are testing, see the IP address you connect from.</b> An IP address can show your internet provider and roughly where you are. The relay also sees when your phone connects and to which other phone, but not your name or what is sent.</string>
+    <string name="direct_check_on_p3">The results go to the Pathweft team with your other test results: when each test ran, which phone started it, and whether by itself or with Test now, a random number for each test, the test numbers of both phones, whether it worked and how long it took, Wi-Fi or mobile data and whether Android counts the Wi-Fi as limited (metered), your mobile operator, which kinds of internet address (IPv4 or IPv6) your phone had and used, and whether both phones were on the same network. Never your IP address.</string>
+    <string name="direct_check_on_p4">It uses about 1 MB of data a day, more if you tap Test now often. Mobile data is used only if “Use mobile data” is on, and never while roaming. Turn it off at any time.</string>
+    <string name="direct_check_not_now">Not now</string>
+    <string name="direct_check_turn_on">Turn on</string>
+
+    <!-- The part on the tests page: section 9 and docs/connections-design.md section 3 with its picture. -->
+    <string name="direct_check_heading">Direct connections</string>
+    <string name="direct_check_taking_part">Taking part: %1$s (names as on this phone, never sent).</string>
+    <string name="direct_check_nobody">No contact has turned this on yet.</string>
+    <string name="direct_check_test_now">Test now</string>
+    <string name="direct_check_note_mobile">For a test over mobile data, turn Wi-Fi off on both phones first.</string>
+    <string name="direct_check_limit">Enough tests for now. Try again in a few minutes.</string>
+    <string name="direct_check_testing">Testing with %1$s…</string>
+    <string name="direct_check_title_direct">%1$s: direct</string>
+    <string name="direct_check_title_relay">%1$s: through a relay</string>
+    <string name="direct_check_title_failed">%1$s: did not work</string>
+    <string name="direct_check_then">Then: %1$s</string>
+
+    <string name="direct_check_asking">Asking %1$s’s phone</string>
+    <string name="direct_check_getting_ready">Getting ready for %1$s’s test</string>
+    <string name="direct_check_is_ready">%1$s’s phone is ready</string>
+    <string name="direct_check_was_ready">%1$s’s phone was ready</string>
+    <string name="direct_check_finding">Finding each other through the relay</string>
+    <string name="direct_check_found">Found each other through the relay</string>
+    <string name="direct_check_try">Try directly</string>
+    <string name="direct_check_trying">Trying directly, up to 30 s</string>
+    <string name="direct_check_still_direct">Direct, and still direct after 30 s</string>
+    <string name="direct_check_no_direct">No direct way within 30 s</string>
+    <string name="direct_check_dropped_back">Was direct for a moment, then through the relay.</string>
+    <string name="direct_check_result">Result</string>
+    <string name="direct_check_result_direct">Direct</string>
+    <string name="direct_check_result_relay">Through a relay</string>
+    <string name="direct_check_result_failed">Did not work</string>
+    <string name="direct_check_no_answer">%1$s’s phone did not answer.</string>
+    <string name="direct_check_slept">A phone went to sleep.</string>
+    <string name="direct_check_network_changed">The network changed.</string>
+    <string name="direct_check_relay_down">The relay did not answer.</string>
+    <string name="direct_check_declined">%1$s’s phone could not take part just now.</string>
+    <string name="direct_check_test_stopped">The test was stopped.</string>
+    <string name="direct_check_there_both">There and back: %1$d ms direct, %2$d ms through the relay.</string>
+    <string name="direct_check_useful">This is a useful result too.</string>
+    <string name="direct_check_there_relay">There and back: %1$d ms.</string>
+
+    <string name="direct_check_seconds">%1$s s</string>
+    <string name="direct_check_seconds_running">%1$d s…</string>
+    <string name="direct_check_day_today">today</string>
+    <string name="direct_check_day_yesterday">yesterday</string>
+    <string name="direct_check_day_on">on %1$s</string>
+
+    <string name="direct_check_this_phone">This phone</string>
+    <string name="direct_check_relay_label">Relay of number 0</string>
+
+    <!-- "6 tests yesterday. 4 direct (median 2 s), 1 through a relay, 1 not counted (the other phone did not answer)." -->
+    <plurals name="direct_check_tests">
+        <item quantity="one">%1$d test %2$s.</item>
+        <item quantity="other">%1$d tests %2$s.</item>
+    </plurals>
+    <string name="direct_check_n_direct_median" tools:ignore="PluralsCandidate">%1$d direct (median %2$s)</string>
+    <string name="direct_check_n_direct" tools:ignore="PluralsCandidate">%1$d direct</string>
+    <string name="direct_check_n_relay" tools:ignore="PluralsCandidate">%1$d through a relay</string>
+    <string name="direct_check_n_failed" tools:ignore="PluralsCandidate">%1$d did not work</string>
+    <string name="direct_check_n_not_counted_answer" tools:ignore="PluralsCandidate">%1$d not counted (the other phone did not answer)</string>
+    <string name="direct_check_n_not_counted" tools:ignore="PluralsCandidate">%1$d not counted</string>
+</resources>

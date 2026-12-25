@@ -29,7 +29,7 @@ class BleScanPlanTest {
 
     private class Rig {
         var now = 0L
-        val budgets = BleLinkBudgets(2, 2)
+        val budgets = BleLinkBudgets()
         val scanner = FakeScanner { now }
         val plan = BleScanPlan(budgets, scanner) { now }
 

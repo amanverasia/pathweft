@@ -54,6 +54,10 @@ internal data class SettingsInput(
     val deliveryCheckTexts: DeliveryCheckTexts? = null,
     val deliveryCheckNowMs: Long = System.currentTimeMillis(),
     val deliveryCheckTimeZone: java.util.TimeZone = java.util.TimeZone.getDefault(),
+    // iroh trial (D-97)
+    val directCheck: DirectStatus = DirectStatus.UNAVAILABLE,
+    val directCheckTexts: DirectTexts? = null,
+    val directCheckFailed: Boolean = false,
     /** "Show names in notifications" (D-96): a plain app preference, off unless the owner turned it on. */
     val showNames: Boolean = false,
     /** What Android says about Pathweft in the background; UNKNOWN until it was read (or when it cannot be). */
@@ -67,6 +71,9 @@ internal sealed interface SettingsItem {
 
     // delivery check (D-94)
     data class DeliveryCheckToggle(override val key: String, val title: String, val text: String, val on: Boolean) : SettingsItem
+
+    // iroh trial (D-97)
+    data class DirectToggle(override val key: String, val title: String, val text: String, val on: Boolean) : SettingsItem
 
     /**
      * A row that leads on. [text] null: the row has its title only. Empty: not known yet, and the row keeps its room,
@@ -168,7 +175,12 @@ internal object SettingsModel {
         // Directly after the four switches, before the delivery check row: what Android says about the background.
         items += keepRunning(input, texts)
         // delivery check (D-94)
-        items += DeliveryCheck.settingsItems(input.deliveryCheck, input.deliveryCheckTexts, input.deliveryCheckNowMs, input.deliveryCheckTimeZone)
+        val delivery = DeliveryCheck.settingsItems(input.deliveryCheck, input.deliveryCheckTexts, input.deliveryCheckNowMs, input.deliveryCheckTimeZone)
+        items += delivery.take(1)
+        // iroh trial (D-97): directly under "Help test delivery".
+        items += DirectCheck.settingsItems(input.deliveryCheck, input.directCheck, input.directCheckTexts,
+            input.deliveryCheckTexts, input.deliveryCheckNowMs, input.deliveryCheckTimeZone, input.directCheckFailed)
+        items += delivery.drop(1)
         // Directly after the four switches, as in picture 01: internet chat is a switch first, a page second.
         items += internetToggle(input, texts)
         items += link(SettingsTarget.BLOCKED_PEOPLE, texts.text(SettingsMsg.BLOCKED), blocked(input.blocked, texts), texts)

@@ -1,7 +1,8 @@
 [workspace]
-members = ["crates/pathweft-core", "crates/pathweft-node", "crates/pathweft-cli", "crates/pathweft-android", "crates/pathweft-ble"]
+members = ["crates/pathweft-core", "crates/pathweft-node", "crates/pathweft-cli", "crates/pathweft-android", "crates/pathweft-ble", "crates/pathweft-iroh-trial"]
 # Fuzzing (cargo-fuzz, nightly) is its own workspace: see fuzz/README.md.
-exclude = ["fuzz"]
+# The relay tests of the iroh trial keep their packages in a lock of their own.
+exclude = ["fuzz", "crates/pathweft-iroh-trial/relay-tests"]
 resolver = "3"
 
 [workspace.package]

@@ -966,6 +966,23 @@ async fn report_is_sealed_correct_and_a_retry_sends_identical_bytes() {
     let report: Value = serde_json::from_slice(&opened).unwrap();
     assert_eq!(report["id"], json!(id));
     assert_eq!(report["tester"], a.node().check_status()["tester"]);
+    // A new field needs a new text first: see `every_sent_field_has_been_named`.
+    assert_eq!(
+        sorted_keys(&report),
+        [
+            "android",
+            "app",
+            "day",
+            "got",
+            "id",
+            "phone",
+            "phone_events",
+            "sent",
+            "tester",
+            "utc_offset",
+            "v",
+        ]
+    );
     let sent = report["sent"].as_array().unwrap();
     assert_eq!(sent.len(), 1, "{report}");
     assert_eq!(sent[0]["result"], json!("delivered"));
@@ -3315,6 +3332,14 @@ async fn answer_queues_even_when_daily_attempts_are_used_up() {
     b.stop().await;
 }
 
+/// The node's own check loop runs passes beside the test's steps: one that began before the
+/// test moved the clock or gave the node a way can end after it, and then sends with half of the
+/// old state. This stops the loop's passes, after one that is running.
+async fn hold_check_loop(node: &TestNode) {
+    node.state().check.loop_held.store(true, Ordering::Relaxed);
+    drop(node.state().check.pass_lock.lock().await);
+}
+
 /// A node, switched on, with `dead` contacts sorting before one live contact and its outbox
 /// held still. Either the live contact or all the dead ones were heard from. The only way
 /// to them (internet) appears last, so the next pass is the first that can send.
@@ -3336,6 +3361,7 @@ async fn internet_only_with_dead(
     all.push((live.public_key(), live.id()));
     let contacts: Vec<_> = all.iter().map(|(key, _)| (*key, a.addr)).collect();
     a.start_subset(&contacts, &[]).await;
+    hold_check_loop(&a).await;
     let release = pause_outbox_worker(&a).await;
     a.set_now_days(2, 3600);
     a.set_on(true).await;
@@ -4679,6 +4705,7 @@ async fn five_places_full(secs: u64) -> (TestNode, Arc<Notify>, u64) {
         .map(|_| (Identity::generate().unwrap().public_key(), a.addr))
         .collect();
     a.start(&contacts).await;
+    hold_check_loop(&a).await;
     let release = pause_outbox_worker(&a).await;
     a.set_now_today(secs);
     a.set_on(true).await;
@@ -5181,6 +5208,78 @@ async fn a_button_test_that_cannot_be_queued_saves_nothing() {
     // Sealed with a fresh nonce each time, so any save changes the bytes.
     assert_eq!(before, std::fs::read(&path).unwrap());
     a.stop().await;
+}
+
+fn sorted_keys(value: &Value) -> Vec<&str> {
+    let mut keys: Vec<&str> = value
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    keys
+}
+
+/// What the report holds for each test message, arrival and phone event. A new
+/// field needs a new text for the owner first: the question and both privacy pages
+/// name what is sent. (The `direct` rows: direct_check_tests.rs.)
+#[test]
+fn every_sent_field_has_been_named() {
+    let peer = Identity::generate().unwrap().id();
+    let text = || Some("x".to_owned());
+    let sent = SentRow {
+        peer,
+        to_tester: "Q8MZ41TA".to_owned(),
+        seq: 1,
+        planned: 1,
+        queued_ms: 1,
+        day: "2026-12-25".to_owned(),
+        message_id: Uuid::nil(),
+        left_ms: Some(1),
+        over: text(),
+        internet_ms: Some(1),
+        receipt_ms: Some(1),
+        tries: 1,
+        last_error: text(),
+        result: text(),
+        reported: false,
+        by: text(),
+    };
+    assert_eq!(
+        sorted_keys(&sent_value(&sent, 0)),
+        [
+            "by", "day", "failure", "left", "over", "planned", "queued", "receipt", "result",
+            "seq", "to", "tries",
+        ]
+    );
+    let got = GotRow {
+        from: peer,
+        from_tester: "Q8MZ41TA".to_owned(),
+        seq: 1,
+        at_ms: 1,
+        day: "2026-12-25".to_owned(),
+        reported: false,
+    };
+    assert_eq!(
+        sorted_keys(&got_value(&got, 0)),
+        ["at", "day", "from", "seq"]
+    );
+    let phone = |internet: Option<String>| PhoneRow {
+        at_ms: 1,
+        day: "2026-12-25".to_owned(),
+        event: "app_started".to_owned(),
+        internet,
+        reported: false,
+    };
+    assert_eq!(
+        sorted_keys(&phone_value(&phone(None), 0)),
+        ["at", "day", "event"]
+    );
+    assert_eq!(
+        sorted_keys(&phone_value(&phone(text()), 0)),
+        ["at", "day", "internet"]
+    );
 }
 
 /// E-101: the values of an app version that was updated since the switch was turned on.

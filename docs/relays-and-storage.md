@@ -2,7 +2,7 @@
 
 These are the owner's design decisions for relays, offline storage and how long a message lives (started 18 November 2026). A designated relay holds sealed copies for an offline recipient, who collects them automatically.
 
-Status, 22 November 2026: implemented in the [relay mailbox](relay-mailbox-spec.md) and its [invite codes](mailbox-invites-spec.md), with an Android client. It has been verified on desktop and the Pi, on the Pixel 9a and Moto g52 over the LAN, and in a two-hop Bluetooth run through the Moto (22 Nov). GPS and area limits remain a separate discussion. Open work is in PENDING.md. Background: Meshtastic and MeshCore research.
+Status, 22 November 2026: implemented in the [relay mailbox](relay-mailbox-spec.md) and its [invite codes](mailbox-invites-spec.md), with an Android client. It has been verified on desktop and the Pi, on the Pixel 9a and Moto g52 over the LAN, and in a two-hop Bluetooth run through the Moto (22 Nov). GPS and area limits remain a separate discussion. Open work is in [PENDING.md](../PENDING.md). Background: [Meshtastic and MeshCore research](research/research-mesh-roles.md).
 
 ## Decided
 
@@ -41,7 +41,7 @@ A hash chain is one candidate. With a fixed checkpoint that the verifier can aut
 
 A stronger design needs to show how relays verify a checkpoint on sealed private packets without exposing the sender, how it handles replay, and what it costs on narrow links. The hash chain and its scope across private packets and announcements remain open. Today Pathweft's `remaining_hops` and the route request's hop and cost fields are unauthenticated.
 
-Reticulum and LXMF are design references. In particular, storing encrypted messages on dedicated nodes and pacing announcements are ideas Pathweft can adapt to its own protocol. See Reticulum research.
+Reticulum and LXMF are design references. In particular, storing encrypted messages on dedicated nodes and pacing announcements are ideas Pathweft can adapt to its own protocol. See [Reticulum research](research/research-reticulum.md).
 
 ## Deleting delivered copies (decided 18 November 2026)
 
@@ -103,13 +103,13 @@ Order of work: (1) the relay owner registers a mailbox by hand, as in the protot
 - **Limits (Q1).** Until 1 December 2026 a relay kept at most 128 records in all, 32 per label and 8 waiting per label, and a delivered copy's record kept counting until the sender's lifetime ended (up to 7 days), so a late repeat was recognised. There was no limit per mailbox. As a result, 32 delivered messages used up a contact's label, four busy labels filled the relay for every mailbox, and one mailbox's 16 labels could take all 128 waiting places. Decided: delivered copies stop counting against the deposit limits (only a small marker is kept to catch late repeats), and each mailbox may use at most a quarter of the relay's waiting places. Built on 1 December 2026 (E-20): at most 32 waiting copies per mailbox, and markers bounded separately (32 per label, 1024 per relay). Tested on the M1 and Linux, and on the Pi Zero W on 3 December. The owner confirmed the numbers on 3 December 2026 ([relay mailbox](relay-mailbox-spec.md)).
 - **Labels (Q2).** No automatic rotation. A contact's label is replaced only when the person cuts that contact off (for example by blocking, E-14). Since 4 December 2026 the node removes the label itself when the person blocks the contact, on desktop and Android alike. It keeps a private list of which label it gave which contact (M1) and retries a failed removal in the background until the relay confirms. A removed label is never reused. See [relay mailbox storage](relay-mailbox-spec.md#where-the-node-keeps-its-mailbox-labels-m1-and-the-contacts-mailboxes-m2). Rotating on a timer would hide nothing from the relay, which already links a mailbox's labels, and each new label must reach the contact privately, so mail could be lost while they are offline.
 - **Relay choice (Q3).** One chosen pickup relay for now. Later, a second, backup relay, but only one whose key the person saved ([discovery](discovery.md) decision 9). Pathweft never chooses a stranger's relay on its own to hold someone's mail, because that relay would hold the copies and see pickup times. Automatic choice among saved relays can come with the public relay work (E-18).
-- **"Groups-only relay setting" dropped (Q4).** The phrase in PROJECT_PLAN since the first commit was never defined. Storing is already limited by invite codes, and filtering passed-on traffic by group would reveal who is talking on discovered paths.
+- **"Groups-only relay setting" dropped (Q4).** The phrase in [PROJECT_PLAN](../PROJECT_PLAN.md) since the first commit was never defined. Storing is already limited by invite codes, and filtering passed-on traffic by group would reveal who is talking on discovered paths.
 - **Not decided here:** pickup intervals, batch sizes and backoff are implementation choices (Automatic pickup, above); battery and bandwidth numbers for relaying phones come from measurements (H-6); moving a mailbox key and lost-key recovery were decided under D-10 (above).
 
 ## Geographic reach (pinned 19 November 2026)
 
-Parked for later by the owner. Leading idea: a base-layer "short-range links only" packet flag, with declared areas enforced by fixed relays for announcement channels later, and phone GPS always optional and never sent to relays. This is not scheduled; it is listed under later stages in PENDING.md.
+Parked for later by the owner. Leading idea: a base-layer "short-range links only" packet flag, with declared areas enforced by fixed relays for announcement channels later, and phone GPS always optional and never sent to relays. This is not scheduled; it is listed under later stages in [PENDING.md](../PENDING.md).
 
 ## Implementation status
 
-The mailbox deposits while the recipient is offline, retains the sealed copy across a relay restart and collects it automatically, including over discovered routes with separate transit nodes on each leg. It passes on macOS, Linux and the Pi Zero W (loopback), on the Android emulator, on a Pixel 9a and a Moto g52 over Wi-Fi LAN, and in a two-hop Bluetooth run through the Moto (22 Nov 2026). Remaining items are in PENDING.md. [Relay mailbox specification](relay-mailbox-spec.md)
+The mailbox deposits while the recipient is offline, retains the sealed copy across a relay restart and collects it automatically, including over discovered routes with separate transit nodes on each leg. It passes on macOS, Linux and the Pi Zero W (loopback), on the Android emulator, on a Pixel 9a and a Moto g52 over Wi-Fi LAN, and in a two-hop Bluetooth run through the Moto (22 Nov 2026). Remaining items are in [PENDING.md](../PENDING.md). [Relay mailbox specification](relay-mailbox-spec.md)

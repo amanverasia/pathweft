@@ -1,5 +1,6 @@
 package org.estudely.pathweft
 
+import org.json.JSONObject
 import java.io.Closeable
 import java.net.InetSocketAddress
 import java.util.concurrent.atomic.AtomicBoolean
@@ -22,6 +23,8 @@ internal class BleLinkTable(
     private val slotEvents: LiveLinks? = null,
     private val onSeatReleased: () -> Unit = {},
     private val lock: Any = Any(),
+    private val trace: BleTrace = BleTrace(),
+    private val clock: () -> Long = { 0L },
 ) {
     data class AttachedLink(
         val id: Long,
@@ -37,6 +40,10 @@ internal class BleLinkTable(
         val slot: String,
         val inbound: Long,
         val outbound: Long,
+        val origin: BleLinkBudgets.Origin = BleLinkBudgets.Origin.ACCEPTED,
+        val ageMs: Long = 0,
+        val inboundBytes: Long = 0,
+        val outboundBytes: Long = 0,
     )
 
     sealed class AttachResult {
@@ -55,6 +62,9 @@ internal class BleLinkTable(
         @Volatile var bridge: Closeable? = null
         val inbound = AtomicLong()
         val outbound = AtomicLong()
+        val inboundBytes = AtomicLong()
+        val outboundBytes = AtomicLong()
+        val openedMs = clock()
         @Volatile var opened = false
         val released = AtomicBoolean(false)
     }
@@ -76,7 +86,16 @@ internal class BleLinkTable(
         }
         // The close callback runs before the seat is freed (and outside the table lock), so the
         // dial policy has applied its retry gap or back-off before any other dial can take the seat.
-        if (opened) runCatching { link.onClosed(link.attached, stays) }
+        if (opened) {
+            note("closed") {
+                put("link", link.id).put("origin", link.attached.origin.name.lowercase())
+                put("age_ms", clock() - link.openedMs)
+                put("in_bytes", link.inboundBytes.get()).put("out_bytes", link.outboundBytes.get())
+                put("reason", (link.bridge as? BleRawPipeBridge)?.endReason ?: "closed")
+                put("second_link", stays != null)
+            }
+            runCatching { link.onClosed(link.attached, stays) }
+        }
         synchronized(lock) {
             links.remove(link.id)
             budgets.release(link.seat)
@@ -84,6 +103,11 @@ internal class BleLinkTable(
             if (freed && link.mode is BleLinkMode.Legacy) slotEvents?.slotDown(link.lease.port)
         }
         runCatching { onSeatReleased() }
+    }
+
+    /** A note for test runs. It must never cost a link or a place, whatever goes wrong in it. */
+    private fun note(what: String, details: JSONObject.() -> Unit) {
+        runCatching { trace.add(what, details) }
     }
 
     fun isOpen(id: Long): Boolean = synchronized(lock) { links[id]?.released?.get() == false }
@@ -108,6 +132,7 @@ internal class BleLinkTable(
         }
         val seat = budgets.claim(origin)
         if (seat == null) {
+            note("refused_full") { put("origin", origin.name.lowercase()).put("held", links.size) }
             runCatching { socket.close() }
             return@synchronized AttachResult.Refused(null)
         }
@@ -152,6 +177,9 @@ internal class BleLinkTable(
                             "outbound" -> link.outbound.incrementAndGet()
                         } },
                         closed = { alsoOn -> release(link, alsoOn) },
+                        moved = { inbound, count ->
+                            (if (inbound) link.inboundBytes else link.outboundBytes).addAndGet(count.toLong())
+                        },
                     )
                     link.bridge = bridge
                     links[id] = link
@@ -162,6 +190,9 @@ internal class BleLinkTable(
                 return@synchronized AttachResult.Refused("link closed while opening")
             }
             link.opened = true
+            note("opened") {
+                put("link", id).put("origin", origin.name.lowercase()).put("held", links.size)
+            }
             AttachResult.Opened(attached)
         } catch (failure: Exception) {
             runCatching { link.bridge?.close() }
@@ -180,6 +211,10 @@ internal class BleLinkTable(
                 link.attached.slot,
                 link.inbound.get(),
                 link.outbound.get(),
+                link.attached.origin,
+                clock() - link.openedMs,
+                link.inboundBytes.get(),
+                link.outboundBytes.get(),
             )
         }
     }

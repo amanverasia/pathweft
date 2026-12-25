@@ -554,7 +554,7 @@ async fn group_network_rate_limits_and_malformed_penalty() {
     seed(&a, &b, other).await;
     let root = events(&a, other).await.pop().unwrap();
     // The initial manual copy counts as one packet from this peer. E-32 (D-51): the test took
-    // 3.3 to 10.4 s even on an idle Linux test computer and fails more often under load, so the
+    // 3.3 to 10.4 s even on an idle office-linux and fails more often under load, so the
     // scheduling wait is 30 s. The rate row holds for an hour, so the awaited result is
     // unchanged.
     let mut batches = 1u64;

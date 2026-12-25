@@ -9,10 +9,15 @@ license.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# iroh trial (D-97): test builds only. A release refuses it.
+direct-test = ["pathweft-iroh-trial/test-support"]
+
 [dependencies]
 anyhow = "1"
 jni = "=0.21.1"
 pathweft-core = { path = "../pathweft-core" }
+pathweft-iroh-trial = { path = "../pathweft-iroh-trial" }
 pathweft-node = { path = "../pathweft-node" }
 qrcode = { version = "=0.14.1", default-features = false }
 serde.workspace = true

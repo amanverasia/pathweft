@@ -55,6 +55,8 @@ struct FakeState {
     dial_calls: usize,
     dial_finished: usize,
     stop_calls: usize,
+    progress: Option<DirectProgress>,
+    last_run: String,
     captured_keys: Vec<String>,
     secrets_seen: Vec<String>,
     publics_seen: Vec<String>,
@@ -143,6 +145,11 @@ async fn wait_gate(gate: &Option<Arc<AtomicBool>>) {
 }
 
 impl DirectRunner for FakeRunner {
+    fn progress(&self, run: &str) -> Option<DirectProgress> {
+        let state = self.state.lock().unwrap();
+        state.progress.filter(|_| state.last_run == run)
+    }
+
     fn public_key(&self, secret: &[u8; 32]) -> [u8; 32] {
         if self.state.lock().unwrap().panic_public_key {
             panic!("fake public_key panic");
@@ -166,6 +173,7 @@ impl DirectRunner for FakeRunner {
         let (outcome, signal, pre_gate, gate, hang, panic) = {
             let mut state = self.state.lock().unwrap();
             state.answer_calls += 1;
+            state.last_run = req.run.clone();
             state.captured_keys.push(hex::encode(req.peer_key));
             state.captured_keys.push(hex::encode(*req.own_secret));
             (
@@ -204,6 +212,7 @@ impl DirectRunner for FakeRunner {
         let (outcome, gate, hang, panic) = {
             let mut state = self.state.lock().unwrap();
             state.dial_calls += 1;
+            state.last_run = req.run.clone();
             state.captured_keys.push(hex::encode(req.peer_key));
             state.captured_keys.push(hex::encode(*req.own_secret));
             (
@@ -477,6 +486,7 @@ fn wifi_facts() -> DirectNetworkFacts {
         vpn: false,
         captive: false,
         validated: true,
+        internet_chat: true,
         mobile_data_allowed: true,
         operator: None,
         v4: true,
@@ -493,6 +503,7 @@ fn mobile_facts(operator: DirectOperator) -> DirectNetworkFacts {
         vpn: false,
         captive: false,
         validated: true,
+        internet_chat: true,
         mobile_data_allowed: true,
         operator: Some(operator),
         v4: true,
@@ -1270,6 +1281,12 @@ async fn three_errors_in_a_row_stop_until_restart() {
         }
         a.set_clocks(base + i * 181_000 + 4_000, i * 181_000 + 4_000);
         b.set_clocks(base + i * 181_000 + 4_000, i * 181_000 + 4_000);
+        if i == 2 {
+            // A contact still waiting for its turn when the stop comes.
+            let waiting = Identity::generate().unwrap().id();
+            let mut runtime = a.node().state.direct.runtime.lock().unwrap();
+            runtime.test_now_queue.push_back(waiting);
+        }
         wait_passing("error row", &[&a, &b], || {
             a.results().iter().filter(|r| **r == "error").count() == (i as usize) + 1
         })
@@ -1278,6 +1295,8 @@ async fn three_errors_in_a_row_stop_until_restart() {
     let status = a.node().direct_status();
     assert_eq!(status["error_disabled"], json!(true));
     assert_eq!(status["available"], json!(false));
+    assert_eq!(status["state"], json!("error_disabled"));
+    assert_eq!(status["next"], json!([]), "the queue goes with the stop");
     assert_eq!(
         a.node().direct_test_now().await["outcome"],
         json!("unavailable")
@@ -1513,7 +1532,15 @@ async fn network_facts_block_every_run_kind() {
     unvalidated.validated = false;
     let mut roaming = wifi_facts();
     roaming.roaming = true;
+    let mut no_chat = wifi_facts();
+    no_chat.internet_chat = false;
+    let mut no_chat_roaming = wifi_facts();
+    no_chat_roaming.internet_chat = false;
+    no_chat_roaming.roaming = true;
     for (facts, reason) in [
+        (no_chat, "internet_chat"),
+        // Internet chat is checked first, ahead of every other block (C2).
+        (no_chat_roaming, "internet_chat"),
         (roaming, "roaming"),
         (vpn, "vpn"),
         (captive, "captive"),
@@ -1535,33 +1562,23 @@ async fn network_facts_block_every_run_kind() {
     assert_eq!(a.node().direct_status()["state"], json!("ready"));
 }
 
-#[test]
-fn operator_names_map_to_fixed_words() {
-    assert_eq!(
-        DirectOperator::from_operator_name("Airtel India"),
-        DirectOperator::Airtel
-    );
-    assert_eq!(
-        DirectOperator::from_operator_name("Reliance Jio"),
-        DirectOperator::Jio
-    );
-    assert_eq!(DirectOperator::from_operator_name("VI"), DirectOperator::Vi);
-    assert_eq!(
-        DirectOperator::from_operator_name("Vodafone Idea"),
-        DirectOperator::Vi
-    );
-    assert_eq!(
-        DirectOperator::from_operator_name("BSNL"),
-        DirectOperator::Bsnl
-    );
-    assert_eq!(
-        DirectOperator::from_operator_name("Somewhere Net"),
-        DirectOperator::Other
-    );
-    assert_eq!(
-        DirectOperator::from_operator_name("violin"),
-        DirectOperator::Other
-    );
+#[tokio::test]
+async fn clearing_network_facts_ends_a_run() {
+    // C3/T9: taking the facts away (None) ends a running dial as
+    // `network_changed`, like any other facts change.
+    let (a, b) = pair_nodes().await;
+    let fa = FakeRunner::new();
+    let fb = FakeRunner::new();
+    let gate_a = Arc::new(AtomicBool::new(false));
+    fa.set_dial_gate(gate_a.clone());
+    paired_direct(&a, &b, &fa, &fb, true, true).await;
+    a.node().direct_test_now().await;
+    wait_for("dial measuring", || fa.counts().1 == 1).await;
+    a.node().direct_set_network_facts(None);
+    a.pass().await;
+    assert_eq!(a.results(), ["network_changed"]);
+    assert!(fa.counts().2 >= 1, "runner was told to stop");
+    gate_a.store(true, Ordering::Relaxed);
 }
 
 #[tokio::test]
@@ -1570,7 +1587,8 @@ async fn mobile_run_reports_operator_word_only() {
     let fa = FakeRunner::new();
     let fb = FakeRunner::new();
     paired_direct(&a, &b, &fa, &fb, true, true).await;
-    let operator = DirectOperator::from_operator_name("Reliance Jio");
+    // C1: the operator word is mapped in Kotlin; Rust only carries the word.
+    let operator = DirectOperator::Jio;
     a.set_facts(mobile_facts(operator));
     b.set_facts(mobile_facts(operator));
     a.node().direct_test_now().await;
@@ -3963,4 +3981,304 @@ async fn wake_after_runner_panic_stamps_without_manual_pass() {
     a.set_clocks(base + 4_000, 4_000);
     a.pass().await;
     assert_eq!(a.results(), ["error"]);
+}
+
+// --- step 4: what the page reads ------------------------------------------------------------------
+
+#[tokio::test]
+async fn status_shows_the_running_step_then_the_last_run() {
+    let (a, b) = pair_nodes().await;
+    let fa = FakeRunner::new();
+    let fb = FakeRunner::new();
+    let ready_gate = Arc::new(AtomicBool::new(false));
+    let dial_gate = Arc::new(AtomicBool::new(false));
+    fb.set_answer_gate_before_signal(ready_gate.clone());
+    fa.set_dial_gate(dial_gate.clone());
+    paired_direct(&a, &b, &fa, &fb, true, true).await;
+    let idle = a.node().direct_status();
+    assert_eq!(idle["run"], Value::Null);
+    assert_eq!(idle["next"], json!([]));
+    assert_eq!(idle["summary"], Value::Null);
+    a.node().direct_test_now().await;
+    let asking = a.node().direct_status();
+    assert_eq!(asking["run"]["peer"], json!(b.id));
+    assert_eq!(asking["run"]["role"], json!("ask"));
+    assert_eq!(asking["run"]["stage"], json!("asking"));
+    assert!(asking["run"]["stage_since_ms"].as_u64().unwrap() > 0);
+    wait_passing("answerer accepted", &[&a, &b], || fb.counts().0 == 1).await;
+    let getting_ready = b.node().direct_status();
+    assert_eq!(getting_ready["run"]["role"], json!("answer"));
+    assert_eq!(getting_ready["run"]["stage"], json!("asking"));
+    ready_gate.store(true, Ordering::Relaxed);
+    wait_passing("dialling", &[&a, &b], || fa.counts().1 == 1).await;
+    let connecting = a.node().direct_status();
+    assert_eq!(connecting["run"]["stage"], json!("connecting"));
+    assert!(connecting["run"]["ready_ms"].is_u64(), "{connecting}");
+    // The other phone's runner counts from when it accepted; the step from when it began.
+    let began = connecting["run"]["stage_since_ms"].as_u64().unwrap();
+    fa.state.lock().unwrap().progress = Some(DirectProgress {
+        stage: DirectStage::Connecting,
+        for_ms: 100_000,
+        connect_ms: None,
+    });
+    assert_eq!(
+        a.node().direct_status()["run"]["stage_since_ms"].as_u64(),
+        Some(began)
+    );
+    fa.state.lock().unwrap().progress = Some(DirectProgress {
+        stage: DirectStage::Trying,
+        for_ms: 2_000,
+        connect_ms: Some(600),
+    });
+    let trying = a.node().direct_status();
+    assert_eq!(trying["run"]["stage"], json!("trying"));
+    assert_eq!(trying["run"]["connect_ms"], json!(600));
+    fa.state.lock().unwrap().progress = Some(DirectProgress {
+        stage: DirectStage::DirectNow,
+        for_ms: 9_000,
+        connect_ms: Some(600),
+    });
+    assert_eq!(
+        a.node().direct_status()["run"]["stage"],
+        json!("direct_now")
+    );
+    dial_gate.store(true, Ordering::Relaxed);
+    wait_passing("done", &[&a, &b], || a.results() == ["direct"]).await;
+    let done = a.node().direct_status();
+    assert_eq!(done["run"], Value::Null);
+    let last = &done["last"];
+    assert_eq!(last["result"], json!("direct"));
+    assert_eq!(last["peer"], json!(b.id));
+    assert_eq!(last["role"], json!("ask"));
+    assert_eq!(last["connect_ms"], json!(120));
+    assert_eq!(last["direct_ms"], json!(340));
+    assert_eq!(last["rtt_relay_ms"], json!(90));
+    assert_eq!(last["rtt_direct_ms"], json!(30));
+    assert_eq!(last["dropped_back"], json!(false));
+    assert!(last["ready_ms"].is_u64(), "{last}");
+    assert!(last["at_ms"].as_u64().unwrap() > 0);
+    let summary = &done["summary"];
+    assert_eq!(summary["total"], json!(1));
+    assert_eq!(summary["direct"], json!(1));
+    assert_eq!(summary["direct_median_ms"], json!(340));
+    let text = done.to_string();
+    for key in fa.captured_keys().into_iter().chain(fb.captured_keys()) {
+        assert!(!text.contains(&key), "status leaked a run key");
+    }
+    assert!(!text.contains("127.0.0.1"));
+}
+
+#[test]
+fn summary_counts_the_newest_day_only() {
+    let row = |day: &str, result: DirectResult, direct_ms: Option<u64>| DirectRow {
+        peer: Identity::generate().unwrap().id(),
+        peer_tester: String::new(),
+        run: fresh_run(1),
+        role: DirectRole::Ask,
+        by: DirectBy::Button,
+        day: day.to_owned(),
+        at_ms: 1,
+        net: DirectNetKind::Wifi,
+        metered: false,
+        operator: None,
+        v4: true,
+        v6: false,
+        result,
+        connect_ms: None,
+        direct_ms,
+        path: None,
+        same_lan: false,
+        rtt_relay_ms: None,
+        rtt_direct_ms: None,
+        dropped_back: false,
+        verdicts: None,
+        reported: false,
+    };
+    assert_eq!(direct_summary(&[], 0, 0), Value::Null);
+    let rows = [
+        row("2026-12-25", DirectResult::Direct, Some(9)),
+        row("2026-12-26", DirectResult::Direct, Some(3_000)),
+        row("2026-12-26", DirectResult::Direct, Some(1_000)),
+        row("2026-12-26", DirectResult::Relay, None),
+        row("2026-12-26", DirectResult::NoAnswer, None),
+        row("2026-12-26", DirectResult::Slept, None),
+        row("2026-12-26", DirectResult::Unconfirmed, None),
+    ];
+    assert_eq!(
+        direct_summary(&rows, 1_798_374_000_000, 0),
+        json!({
+            "day": "2026-12-26", "age_days": 1, "total": 6, "direct": 2, "direct_median_ms": 2000,
+            "relay": 1, "failed": 1, "not_counted": 2, "no_answer": 1,
+        })
+    );
+}
+
+/// "Test now" contacts that wait for a usable network are dropped after five minutes.
+#[tokio::test]
+async fn a_waiting_queue_is_dropped_after_five_minutes() {
+    let (a, b) = pair_nodes().await;
+    let fa = FakeRunner::new();
+    let fb = FakeRunner::new();
+    paired_direct(&a, &b, &fa, &fb, true, true).await;
+    let base = a.clock_base(50_000);
+    let roaming = DirectNetworkFacts {
+        roaming: true,
+        ..wifi_facts()
+    };
+    // A contact that would be tested as soon as the network is back.
+    let queue = || {
+        let mut runtime = a.node().state.direct.runtime.lock().unwrap();
+        runtime.test_now_queue.push_back(b.id);
+    };
+    let waiting = || a.node().direct_status()["next"].as_array().unwrap().len();
+    a.set_clocks(base, 0);
+    a.set_facts(roaming);
+    queue();
+    a.pass().await;
+    a.set_clocks(base + 299_000, 299_000);
+    a.pass().await;
+    assert_eq!(waiting(), 1, "still waiting before five minutes");
+    // Also when the first pass after the wait already has a network again.
+    a.set_facts(wifi_facts());
+    a.set_clocks(base + 301_000, 301_000);
+    a.pass().await;
+    assert_eq!(waiting(), 0);
+    assert_eq!(a.node().direct_status()["run"], Value::Null);
+}
+
+/// What the report holds for one direct run. A new field needs a new text for the
+/// owner first: the question and both privacy pages name what is sent.
+#[test]
+fn every_sent_field_has_been_named() {
+    let row = DirectRow {
+        peer: Identity::generate().unwrap().id(),
+        peer_tester: "Q8MZ41TA".to_owned(),
+        run: fresh_run(1),
+        role: DirectRole::Ask,
+        by: DirectBy::Button,
+        day: "2026-12-25".to_owned(),
+        at_ms: 1,
+        net: DirectNetKind::Wifi,
+        metered: true,
+        operator: Some(DirectOperator::Other),
+        v4: true,
+        v6: true,
+        result: DirectResult::Direct,
+        connect_ms: Some(1),
+        direct_ms: Some(1),
+        path: Some(DirectPath::V4),
+        same_lan: true,
+        rtt_relay_ms: Some(1),
+        rtt_direct_ms: Some(1),
+        dropped_back: true,
+        verdicts: Some(DirectVerdicts::Both),
+        reported: false,
+    };
+    let value = report_value(&row, 0);
+    let mut keys: Vec<&str> = value
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "at",
+            "by",
+            "connect_ms",
+            "day",
+            "direct_ms",
+            "dropped_back",
+            "metered",
+            "net",
+            "operator",
+            "path",
+            "peer",
+            "result",
+            "role",
+            "rtt_direct_ms",
+            "rtt_relay_ms",
+            "run",
+            "same_lan",
+            "v4",
+            "v6",
+            "verdicts",
+        ]
+    );
+}
+
+/// A phone that slept with contacts queued does not test them when it wakes hours later,
+/// and a press then starts afresh.
+#[tokio::test]
+async fn a_queue_from_before_a_long_sleep_is_dropped() {
+    let (a, b) = pair_nodes().await;
+    let fa = FakeRunner::new();
+    let fb = FakeRunner::new();
+    paired_direct(&a, &b, &fa, &fb, true, true).await;
+    let base = a.clock_base(10_800);
+    let later = base + 3 * 3_600_000;
+    let waiting = || a.node().direct_status()["next"].as_array().unwrap().len();
+    let queue_and_see = || {
+        a.set_clocks(base, 0);
+        let mut runtime = a.node().state.direct.runtime.lock().unwrap();
+        runtime.test_now_queue.push_back(b.id);
+        drop(runtime);
+        // The last pass before the sleep, with a usable network.
+        a.node().state.direct_drop_waiting_queue(base);
+        assert_eq!(waiting(), 1);
+        a.set_clocks(later, 3 * 3_600_000);
+    };
+    queue_and_see();
+    a.pass().await;
+    assert_eq!(waiting(), 0);
+    assert_eq!(a.node().direct_status()["run"], Value::Null);
+    queue_and_see();
+    assert_eq!(
+        a.node().direct_test_now().await["outcome"],
+        json!("started")
+    );
+}
+
+/// The schedule follows the time zone the app renews (E-101).
+#[tokio::test]
+async fn windows_follow_a_renewed_time_zone() {
+    let (a, b) = pair_nodes().await;
+    let fa = FakeRunner::new();
+    let fb = FakeRunner::new();
+    paired_direct(&a, &b, &fa, &fb, true, true).await;
+    let tester = |node: &TestNode| {
+        node.node().check_status()["tester"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let (asker, other, peer) = if tester(&a) < tester(&b) {
+        (&a, &b, b.id)
+    } else {
+        (&b, &a, a.id)
+    };
+    // 03:00 UTC: night where the switch was turned on.
+    let night = asker.clock_base(10_800);
+    asker.set_clocks(night, 0);
+    other.set_clocks(night, 0);
+    for _ in 0..3 {
+        asker.pass().await;
+    }
+    assert_eq!(asker.direct_sent(peer, "direct_ask"), 0);
+    // The phone moves east, where it is the last second of the morning window.
+    asker
+        .node()
+        .check_renew_device(crate::node::check::DeviceValues {
+            utc_offset_secs: 32_399,
+            phone_model: None,
+            android_version: None,
+            app_version: None,
+        })
+        .await;
+    wait_passing("a run in the new zone's window", &[&a, &b], || {
+        asker.direct_sent(peer, "direct_ask") == 1
+    })
+    .await;
 }

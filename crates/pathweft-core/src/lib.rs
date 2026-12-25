@@ -11,10 +11,12 @@ pub mod group_invite;
 pub mod internet;
 pub mod link;
 pub mod mailbox_invite;
+pub mod nearby;
 pub mod ratchet;
 mod router;
 mod secret_json;
 mod secure;
+pub mod spread;
 
 mod contact_mailbox;
 mod group_catchup;

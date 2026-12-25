@@ -24,6 +24,18 @@ ACCEPTED = {"CC0-1.0 OR MIT-0 OR Apache-2.0": "MIT-0",
             "Apache-2.0 AND ISC": "Apache-2.0 AND ISC",
             "ISC": "ISC",
             "CDLA-Permissive-2.0": "CDLA-Permissive-2.0",
+            # iroh trial (D-98), step 2: expressions from its new packages,
+            # each read and chosen under a permissive alternative. Since
+            # step 3 they are linked into the app (pathweft-android).
+            "Apache-2.0": "Apache-2.0",
+            "Apache-2.0 OR BSL-1.0": "Apache-2.0",
+            "BSD-3-Clause OR MIT OR Apache-2.0": "MIT",
+            "CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception": "Apache-2.0",
+            "Apache-2.0 / MIT": "MIT",  # fnv 1.0.7 (step 3, C7)
+            "MIT OR Apache-2.0 OR Zlib": "MIT",
+            "Unicode-3.0": "Unicode-3.0",
+            "Zlib": "Zlib",
+            "Zlib OR Apache-2.0 OR MIT": "MIT",
             **dict.fromkeys(["MIT", "Unlicense OR MIT", "MIT OR Apache-2.0", "Apache-2.0 OR MIT", "MIT/Apache-2.0",
                              "Apache-2.0/MIT", "0BSD OR MIT OR Apache-2.0", "MIT OR Zlib OR Apache-2.0",
                              "Apache-2.0 OR ISC OR MIT", "BSD-2-Clause OR Apache-2.0 OR MIT"], "MIT")}
@@ -45,6 +57,51 @@ JAVA = {
         "Copyright ZXing authors\n\nIt contains parts of Barcode4J:\nCopyright 2002-2010 Jeremias Märki\n"
         "Copyright 2005-2006 Dietmar Bürkle\nPortions of this software were contributed under section 5 of the\n"
         "Apache License. Contributors are listed under:\nhttp://barcode4j.sourceforge.net/contributors.html"),
+}
+
+
+# Crates whose package holds no licence file (step 3, section 7): the MIT
+# text as a file here, named with the version so an update stops the script.
+# Sources: iroh* 1.7.0 LICENSE-MIT at n0-computer/iroh 21eba9a79aacee3542db5ca2e820c8414e36f26f;
+# netwatch 0.20.3 at n0-computer/net-tools 900a2e64d244f21bbf0dfd610506d511fae5a45a;
+# jni 0.22.5 at jni-rs/jni-rs f396f5a9d21583e62df38d78bb66b705167bdde3;
+# ndk-context 0.1.1 at rust-windowing/android-ndk-rs 10f2ba388fca20f7349996ebae26ccda7a6fda5c;
+# dlopen2 0.8.2 LICENSE at OpenByteDev/dlopen2 cc80e4a0a90d499b677fdf7743699b4b3a43a989;
+# rustls-platform-verifier-android 0.2.0: LICENSE-MIT inside rustls-platform-verifier 0.7.1.
+MANUAL_TEXTS = {
+    ("iroh", "1.7.0"): "iroh-1.7.0-MIT.txt",
+    ("iroh-base", "1.7.0"): "iroh-1.7.0-MIT.txt",
+    ("iroh-dns", "1.7.0"): "iroh-1.7.0-MIT.txt",
+    ("iroh-relay", "1.7.0"): "iroh-1.7.0-MIT.txt",
+    ("netwatch", "0.20.3"): "netwatch-0.20.3-MIT.txt",
+    ("jni", "0.22.5"): "jni-0.22.5-MIT.txt",
+    ("ndk-context", "0.1.1"): "ndk-context-0.1.1-MIT.txt",
+    ("dlopen2", "0.8.2"): "dlopen2-0.8.2-MIT.txt",
+    ("rustls-platform-verifier-android", "0.2.0"): "rustls-platform-verifier-android-0.2.0-MIT.txt",
+}
+LICENCE_TEXTS = Path(__file__).resolve().parent / "licence_texts"
+# Second notices printed after a crate's main licence text (step 3, section
+# 7.4): BSD-3 parts (Tailscale in iroh/iroh-relay) and third-party bundles.
+SECOND_NOTICES = {
+    "iroh": ["LICENSE-BSD3"],
+    "iroh-relay": ["LICENSE-BSD3"],
+    "atomic-waker": ["LICENSE-THIRD-PARTY"],
+    "futures-lite": ["LICENSE-THIRD-PARTY"],
+    "parking": ["LICENSE-THIRD-PARTY"],
+}
+SECOND_NOTICE_RE = re.compile(r"LICEN[CS]E.*(BSD|THIRD)|NOTICE.*")
+# (name, version, file) reviewed and deliberately not printed, with the
+# reason in a comment beside the entry.
+REVIEWED_EXCEPTIONS = {
+    # adler2's whole 0BSD alternative text; the crate is used under MIT,
+    # whose text is printed. Not a notice for parts of other code.
+    ("adler2", "2.0.1", "LICENSE-0BSD"),
+    # BSD is an alternative in both expressions, not a notice for parts:
+    # num_enum is BSD-3-Clause OR MIT OR Apache-2.0 and zerocopy is
+    # BSD-2-Clause OR Apache-2.0 OR MIT; both are used under MIT, whose
+    # text is printed (review finding 3).
+    ("num_enum", "0.7.6", "LICENSE-BSD"),
+    ("zerocopy", "0.8.66", "LICENSE-BSD"),
 }
 
 
@@ -71,14 +128,56 @@ def linked_crates():
     return sorted(found.values(), key=lambda package: (package["name"], package["version"]))
 
 
-def licence_file(package):
+def licence_file(package, chosen="MIT"):
     folder = Path(package["manifest_path"]).parent
     names = sorted(path.name for path in folder.iterdir())
-    for pattern in [r"LICENSE-MIT0?(\.\w+)?", r"LICENSE(\.\w+)?", r"COPYRIGHT.*"]:
+    patterns = [r"LICENSE-MIT0?(\.\w+)?", r"LICENSE(\.\w+)?", r"COPYRIGHT.*"]
+    if chosen == "Apache-2.0":
+        # ryu's LICENSE-APACHE and blake3's LICENSE_A2 (step 3, section 7.2).
+        patterns += [r"LICENSE-APACHE", r"LICENSE_A2"]
+    for pattern in patterns:
         for name in names:
             if re.fullmatch(pattern, name):
                 return folder / name
-    raise SystemExit(f"{package['name']} has no licence file; find its notice and add it by hand")
+    manual = MANUAL_TEXTS.get((package["name"], package["version"]))
+    if manual is not None:
+        path = LICENCE_TEXTS / manual
+        if path.is_file():
+            return path
+        raise SystemExit(f"{path} (the {package['name']} text in MANUAL_TEXTS) is missing")
+    raise SystemExit(f"{package['name']} {package['version']} has no licence file; "
+                     "find its notice and add it by hand (a table in MANUAL_TEXTS)")
+
+
+def second_notices(package, by_name):
+    """Texts printed after the main licence, and the files they came from."""
+    folder = Path(package["manifest_path"]).parent
+    texts, printed = [], set()
+    for name in SECOND_NOTICES.get(package["name"], []):
+        path = folder / name
+        if not path.is_file():
+            raise SystemExit(f"{package['name']} {package['version']}: listed second notice {name} is missing")
+        texts.append(path.read_text())
+        printed.add(name)
+    if package["name"] == "netwatch":
+        # netwatch mentions Tailscale in its source but ships no BSD notice:
+        # print iroh's Tailscale notice for it too (section 7.4).
+        iroh = by_name.get("iroh")
+        if iroh is None:
+            raise SystemExit("netwatch needs iroh's Tailscale notice, but iroh is not among the crates")
+        texts.append((Path(iroh["manifest_path"]).parent / "LICENSE-BSD3").read_text())
+        printed.add("LICENSE-BSD3")
+    return texts, printed
+
+
+def check_second_notices(package, printed):
+    """Stop when a crate folder holds a second notice this script did not print."""
+    folder = Path(package["manifest_path"]).parent
+    for entry in folder.iterdir():
+        key = (package["name"], package["version"], entry.name)
+        if SECOND_NOTICE_RE.search(entry.name) and entry.name not in printed and key not in REVIEWED_EXCEPTIONS:
+            raise SystemExit(f"{package['name']} {package['version']}: unprinted second notice {entry.name}; "
+                             "read it, print it (SECOND_NOTICES) or add a reviewed exception")
 
 
 def standard_library_crates(sysroot):
@@ -138,10 +237,14 @@ def runtime(sysroot):
 
 def components():
     sysroot = Path(output("rustc", "--print", "sysroot").strip())
-    for package in linked_crates() + standard_library_crates(sysroot):
+    packages = linked_crates() + standard_library_crates(sysroot)
+    by_name = {package["name"]: package for package in packages}
+    for package in packages:
         licence = ACCEPTED.get(package["license"])
         if licence is None:
             raise SystemExit(f"{package['name']}: check the licence {package['license']!r} before shipping it")
+        extras, printed = second_notices(package, by_name)
+        check_second_notices(package, printed)
         if package["name"] == "ring":
             crate_root = Path(package["manifest_path"]).parent
             notice = "\n\n".join((crate_root / rel).read_text().strip() for rel in (
@@ -152,7 +255,12 @@ def components():
             ))
             yield f"{package['name']} {package['version']}", licence, notice
         else:
-            yield f"{package['name']} {package['version']}", licence, licence_file(package).read_text()
+            text = licence_file(package, licence).read_text()
+            if extras:
+                text = text.rstrip() + "\n\n" + "\n\n".join(extra.rstrip() for extra in extras)
+                if licence == "MIT" and printed & {"LICENSE-BSD3", "LICENSE-BSD"}:
+                    licence = "MIT AND BSD-3-Clause"
+            yield f"{package['name']} {package['version']}", licence, text
         if package["name"] == "libsodium-sys-stable":
             with tarfile.open(Path(package["manifest_path"]).parent / "LATEST.tar.gz") as archive:
                 text = archive.extractfile("libsodium-stable/LICENSE").read().decode()

@@ -24,7 +24,7 @@ import java.util.concurrent.TimeUnit
 
 /**
  * E-7 part 2c on Android and D-39: the Groups screens and the per-app Groups switch, on a disposable emulator.
- * Run on the emulator pw37 of a Linux test computer (API 37) on 7 December 2026. The key-approval and invitation-accept paths
+ * Run on the office-linux emulator pw37 (API 37) on 7 December 2026. The key-approval and invitation-accept paths
  * need a second node and are covered by the node's own tests and the JVM model tests, not here.
  */
 @FixMethodOrder(MethodSorters.NAME_ASCENDING)

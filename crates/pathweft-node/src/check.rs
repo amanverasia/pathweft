@@ -493,6 +493,56 @@ struct PhoneRow {
     reported: bool,
 }
 
+// What leaves the phone, row by row. A new field needs a new text for the owner
+// first (question and privacy pages): see `every_sent_field_has_been_named`.
+fn sent_value(row: &SentRow, offset: i32) -> Value {
+    let [queued, left, receipt] = secs_in_row(
+        &row.day,
+        [Some(row.queued_ms), row.left_ms, row.receipt_ms],
+        offset,
+    );
+    let mut value = json!({
+        "to": row.to_tester,
+        "seq": row.seq,
+        "day": row.day,
+        "planned": row.planned,
+        "queued": queued,
+        "tries": row.tries,
+        "result": row.result.clone().unwrap_or_default(),
+    });
+    if let Some(left) = left {
+        value["left"] = json!(left);
+    }
+    if let Some(over) = &row.over {
+        value["over"] = json!(over);
+    }
+    if let Some(receipt) = receipt {
+        value["receipt"] = json!(receipt);
+    }
+    if let Some(error) = &row.last_error {
+        value["failure"] = json!(error);
+    }
+    if let Some(by) = &row.by {
+        value["by"] = json!(by);
+    }
+    value
+}
+
+fn got_value(row: &GotRow, offset: i32) -> Value {
+    json!({"from": row.from_tester, "seq": row.seq, "day": row.day,
+           "at": secs_on(&row.day, row.at_ms, offset)})
+}
+
+fn phone_value(row: &PhoneRow, offset: i32) -> Value {
+    if let Some(internet) = &row.internet {
+        json!({"day": row.day, "at": secs_on(&row.day, row.at_ms, offset),
+               "internet": internet})
+    } else {
+        json!({"day": row.day, "at": secs_on(&row.day, row.at_ms, offset),
+               "event": row.event})
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PendingReport {
@@ -788,6 +838,9 @@ pub(crate) struct CheckState {
     inner: Mutex<CheckInner>,
     pub(crate) wake: Notify,
     pass_lock: tokio::sync::Mutex<()>,
+    /// Tests only: the node's own check loop makes no passes.
+    #[cfg(test)]
+    loop_held: std::sync::atomic::AtomicBool,
     /// Outbox message ids the internet publisher first reported as waiting for the recipient,
     /// with the wall time in seconds. Memory only; the pass folds them into the sent rows.
     internet_seen: Mutex<BTreeMap<Uuid, u64>>,
@@ -855,6 +908,8 @@ impl CheckState {
             inner: Mutex::new(CheckInner { stored, damaged }),
             wake: Notify::new(),
             pass_lock: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            loop_held: Default::default(),
             internet_seen: Mutex::new(BTreeMap::new()),
             receipted: Mutex::new(VecDeque::new()),
             internet_bindings: Mutex::new(BTreeSet::new()),
@@ -1469,7 +1524,23 @@ impl State {
     /// sends, and build the daily report when one is due. Runs from the serve loop, from
     /// `check_next_upload`, and directly in tests.
     pub(crate) async fn check_pass(&self) {
-        let _guard = self.check.pass_lock.lock().await;
+        let guard = self.check.pass_lock.lock().await;
+        self.check_pass_holding(guard).await;
+    }
+
+    /// The pass of the serve loop.
+    pub(crate) async fn check_loop_pass(&self) {
+        let guard = self.check.pass_lock.lock().await;
+        // Looked at under the lock, so that a test that holds the loop and then takes the lock
+        // knows that no pass of the loop follows.
+        #[cfg(test)]
+        if self.check.loop_held.load(Ordering::Relaxed) {
+            return;
+        }
+        self.check_pass_holding(guard).await;
+    }
+
+    async fn check_pass_holding(&self, _guard: tokio::sync::MutexGuard<'_, ()>) {
         self.check_pass_inner().await;
         // iroh trial (D-97): the direct loop has no ticker; the 5 s check loop
         // wakes it after this pass when the trial has work (H1).
@@ -2405,51 +2476,9 @@ impl State {
         let offset = stored.device.utc_offset_secs;
         // Fixed format: every row carries its own `day`, and its times are whole seconds
         // after that day's local midnight (past 86400 when they fall on a following day).
-        let mk_sent = |row: &SentRow| {
-            let [queued, left, receipt] = secs_in_row(
-                &row.day,
-                [Some(row.queued_ms), row.left_ms, row.receipt_ms],
-                offset,
-            );
-            let mut value = json!({
-                "to": row.to_tester,
-                "seq": row.seq,
-                "day": row.day,
-                "planned": row.planned,
-                "queued": queued,
-                "tries": row.tries,
-                "result": row.result.clone().unwrap_or_default(),
-            });
-            if let Some(left) = left {
-                value["left"] = json!(left);
-            }
-            if let Some(over) = &row.over {
-                value["over"] = json!(over);
-            }
-            if let Some(receipt) = receipt {
-                value["receipt"] = json!(receipt);
-            }
-            if let Some(error) = &row.last_error {
-                value["failure"] = json!(error);
-            }
-            if let Some(by) = &row.by {
-                value["by"] = json!(by);
-            }
-            value
-        };
-        let mk_got = |row: &GotRow| {
-            json!({"from": row.from_tester, "seq": row.seq, "day": row.day,
-                   "at": secs_on(&row.day, row.at_ms, offset)})
-        };
-        let mk_phone = |row: &PhoneRow| {
-            if let Some(internet) = &row.internet {
-                json!({"day": row.day, "at": secs_on(&row.day, row.at_ms, offset),
-                       "internet": internet})
-            } else {
-                json!({"day": row.day, "at": secs_on(&row.day, row.at_ms, offset),
-                       "event": row.event})
-            }
-        };
+        let mk_sent = |row: &SentRow| sent_value(row, offset);
+        let mk_got = |row: &GotRow| got_value(row, offset);
+        let mk_phone = |row: &PhoneRow| phone_value(row, offset);
         let mut sent: Vec<(usize, Value, u64)> = stored
             .sent
             .iter()

@@ -2,7 +2,7 @@
 
 **What this is.** The technical spec of announcement feeds: one-way public channels where one admin signs every post and anyone with the feed's card can read and verify it. Phase 1 covers keys, card, signed post, verification, local store and CLI. Phase 2 covers spreading and catch-up between devices.
 
-**Status, 22 Nov 2026.** Both phases are built and tested on the M1 (loopback, multi-process demo). Catch-up from a listed relay passed on the Android emulator (repeated under identity v2) and on the Moto g52 (Android 16, 19 Nov). Android has feed UI (Android feeds); publishing is desktop-only. Not tried: Bluetooth or LAN paths, live push to a phone. Owner decisions are marked "decided"; the rest of Phase 2 is the implemented design. Open items: PENDING.
+**Status, 22 Nov 2026.** Both phases are built and tested on the M1 (loopback, multi-process demo). Catch-up from a listed relay passed on the Android emulator (repeated under identity v2) and on the Moto g52 (Android 16, 19 Nov). Android has feed UI ([Android feeds](android.md#feeds-on-android)); publishing is desktop-only. Not tried: Bluetooth or LAN paths, live push to a phone. Owner decisions are marked "decided"; the rest of Phase 2 is the implemented design. Open items: [PENDING](../PENDING.md).
 
 A **feed** is a one-way public channel. One admin signs every post; anyone who has the feed's card can read and verify it. It is public by design: it is signed, not encrypted. Private groups come later.
 
@@ -145,7 +145,7 @@ Feed neighbour and `sync_from` addresses can be on other networks. Config loadin
 - **Static neighbours stay after `link_down`.** A static neighbour (an address fixed in the node's `feeds.neighbours` setting rather than discovered on the fly) is no longer dropped from the feed neighbour list when a `link_down` command reports that a dynamic link to that address went away. Dynamic-only neighbours are still removed.
 - **CLI `--socket` for `new`, `card` and `ingest`.** All `pathweft feed` commands now work through `--socket` (talking to a running node over its local control socket, a private command channel on the same machine) as well as through `--dir` (file-only mode). `feed_ingest` stores a verified post locally without forwarding it to other devices.
 
-Remaining to-dos and untested paths: PENDING.
+Remaining to-dos and untested paths: [PENDING](../PENDING.md).
 
 ### Tests and evidence
 

@@ -10,9 +10,10 @@
 //! Host API (step 3 connects it; all on `State`, with thin `Node` wrappers below):
 //! - `direct_set_runner(Option<Arc<dyn DirectRunner>>)` — install the runner at start.
 //!   `None` (the default) means unavailable and hidden.
-//! - `direct_set_network_facts(DirectNetworkFacts)` — the host's current network facts.
-//!   Not set means no runs. Call it again whenever the network changes; a change that
-//!   breaks the rules ends any run as `network_changed` at the next pass.
+//! - `direct_set_network_facts(impl Into<Option<DirectNetworkFacts>>)` — the host's
+//!   current network facts, or `None` to take them away. Not set means no runs.
+//!   Call it again whenever the network changes; a change that breaks the rules
+//!   (or clearing the facts) ends any run as `network_changed` at the next pass.
 //! - `direct_status()` — JSON for the settings row: fixed words and local contact ids
 //!   only (never sent anywhere, as with the delivery-check status).
 //! - `direct_set(on)` — turn the trial on or off. On requires the delivery check on, a
@@ -104,6 +105,8 @@ const STORE_VERSION: u8 = 2;
 const MAX_STORE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ROWS: usize = 1024;
 const MAX_PAIRS: usize = 512;
+/// How long queued "Test now" contacts wait for a usable network.
+const QUEUE_WAIT_MS: u64 = 5 * 60 * 1000;
 /// Serialized `direct` section of one report at most (design section 10).
 pub(crate) const MAX_DIRECT_REPORT_BYTES: usize = 16 * 1024;
 const DAY_MS: u64 = 86_400_000;
@@ -157,8 +160,9 @@ pub enum DirectNetKind {
     Other,
 }
 
-/// The mobile operator category. Built from the raw operator name by the host-side
-/// helper below; the raw name itself is never stored anywhere.
+/// The mobile operator category. Mapped in Kotlin (step 3, C1) from the raw
+/// operator name there; only this fixed word crosses JNI, and the raw name is
+/// never stored anywhere.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DirectOperator {
@@ -168,25 +172,6 @@ pub enum DirectOperator {
     Bsnl,
     #[default]
     Other,
-}
-
-impl DirectOperator {
-    /// Map a raw Android operator name onto a fixed word. Anything unrecognised is
-    /// `Other`; the raw text is used for the match and then dropped.
-    pub fn from_operator_name(raw: &str) -> Self {
-        let name = raw.to_ascii_lowercase();
-        if name.contains("airtel") {
-            Self::Airtel
-        } else if name.contains("jio") {
-            Self::Jio
-        } else if name.contains("bsnl") {
-            Self::Bsnl
-        } else if name.contains("vodafone") || name.contains("idea") || name.trim() == "vi" {
-            Self::Vi
-        } else {
-            Self::Other
-        }
-    }
 }
 
 /// The host's current network facts, set from outside (step 3). Not set means no runs.
@@ -199,6 +184,9 @@ pub struct DirectNetworkFacts {
     pub vpn: bool,
     pub captive: bool,
     pub validated: bool,
+    /// The host's internet-chat switch: the agreeing messages must reach a
+    /// phone elsewhere, so no run starts or continues while it is off (C2).
+    pub internet_chat: bool,
     /// The host's "Use mobile data" switch: mobile data, metered Wi-Fi and metered
     /// other networks need it on.
     pub mobile_data_allowed: bool,
@@ -213,6 +201,7 @@ pub struct DirectNetworkFacts {
 /// Why a network forbids a run, as fixed words for status only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NetworkBlock {
+    InternetChat,
     NotValidated,
     Captive,
     Vpn,
@@ -222,6 +211,9 @@ enum NetworkBlock {
 
 impl DirectNetworkFacts {
     fn block(&self) -> Option<NetworkBlock> {
+        if !self.internet_chat {
+            return Some(NetworkBlock::InternetChat);
+        }
         if !self.validated {
             return Some(NetworkBlock::NotValidated);
         }
@@ -410,6 +402,11 @@ impl DirectReadySignal {
 /// in `direct_ask`/`direct_ready`, and implementations must never put an address,
 /// key, secret or error text into a return value.
 pub trait DirectRunner: Send + Sync {
+    /// Where the call for `run` is, for the screen only. `None` when the runner
+    /// does not say (the screen then shows the step before it). Must be quick.
+    fn progress(&self, _run: &str) -> Option<DirectProgress> {
+        None
+    }
     /// The public key for a per-run secret (step 2: `SecretKey::from_bytes(s)
     /// .public()`). Must be a pure, deterministic function of the secret.
     fn public_key(&self, secret: &[u8; 32]) -> [u8; 32];
@@ -427,6 +424,27 @@ pub trait DirectRunner: Send + Sync {
     /// the future as well; either path ends the run as `stopped` while the switch
     /// is being turned off.
     fn stop(&self);
+}
+
+/// The stage of a running call, as a fixed word. No address or key is in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectStage {
+    /// Finding each other through the relay.
+    Connecting,
+    /// Connected; the path goes through the relay, a direct one is tried.
+    Trying,
+    /// Connected and the selected path is direct right now.
+    DirectNow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectProgress {
+    pub stage: DirectStage,
+    /// How long ago the step began (for `Trying` and `DirectNow`: the trying).
+    pub for_ms: u64,
+    /// Time to connect, once connected.
+    pub connect_ms: Option<u64>,
 }
 
 // --- delivery-check snapshot (built in check.rs, iroh trial (D-97)) ----------------------------
@@ -719,6 +737,9 @@ struct ActiveRun {
     peer_key: Option<[u8; 32]>,
     ready_sent: bool,
     ask_message_id: Option<Uuid>,
+    /// How long the first step took: ask to ready (asker) or ask to our ready
+    /// sent (answerer). For the screen only, never saved or reported.
+    ready_ms: Option<u64>,
 }
 
 #[derive(Default)]
@@ -738,6 +759,12 @@ struct DirectRuntime {
     consecutive_errors: u8,
     error_disabled: bool,
     test_now_queue: VecDeque<NodeId>,
+    /// Since when queued contacts have waited for a usable network.
+    queue_blocked_ms: Option<u64>,
+    /// The last pass that saw contacts queued.
+    queue_seen_ms: Option<u64>,
+    /// Run number and first-step time of the last finished run (screen only).
+    last_ready: Option<(String, u64)>,
     /// Last own tester number seen while the delivery check was on; the off
     /// sends need it after the delivery check has cleared its credentials.
     last_tester: String,
@@ -822,6 +849,54 @@ fn planned_secs(contact: &NodeId, day: &str, window: usize) -> u64 {
     let digest = hash.finalize();
     let span = end - start;
     start + u64::from(u16::from_be_bytes([digest[0], digest[1]])) % span
+}
+
+/// The newest day with tests, counted for the page. Words and numbers only.
+fn direct_summary(rows: &[DirectRow], wall_now: u64, offset_secs: i32) -> Value {
+    let Some(day) = rows.iter().map(|row| row.day.as_str()).max() else {
+        return Value::Null;
+    };
+    // Rows are kept for 7 days; an older day keeps its date.
+    let age_days = (0..=7).find(|age| {
+        super::check::day_string(wall_now.saturating_sub(age * DAY_MS), offset_secs) == day
+    });
+    let (mut total, mut direct, mut relay, mut failed, mut not_counted, mut no_answer) =
+        (0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
+    let mut times = Vec::new();
+    for row in rows.iter().filter(|row| row.day == day) {
+        total += 1;
+        match row.result {
+            DirectResult::Direct => {
+                direct += 1;
+                times.extend(row.direct_ms);
+            }
+            DirectResult::Relay => relay += 1,
+            DirectResult::Unconfirmed | DirectResult::NoConnection => failed += 1,
+            other => {
+                not_counted += 1;
+                if other == DirectResult::NoAnswer {
+                    no_answer += 1;
+                }
+            }
+        }
+    }
+    times.sort_unstable();
+    let median = match times.len() {
+        0 => None,
+        n if n % 2 == 1 => Some(times[n / 2]),
+        n => Some((times[n / 2 - 1] + times[n / 2]) / 2),
+    };
+    json!({
+        "day": day,
+        "age_days": age_days,
+        "total": total,
+        "direct": direct,
+        "direct_median_ms": median,
+        "relay": relay,
+        "failed": failed,
+        "not_counted": not_counted,
+        "no_answer": no_answer,
+    })
 }
 
 /// The report JSON for one row: fixed words, numbers and bools only.
@@ -1182,9 +1257,11 @@ impl State {
         runtime.runner = runner;
     }
 
-    /// Set the host's current network facts. Not set means no runs.
-    pub fn direct_set_network_facts(&self, facts: DirectNetworkFacts) {
-        self.direct.runtime.lock().unwrap().facts = Some(facts);
+    /// Set the host's current network facts, or clear them with `None` (C3).
+    /// Not set means no runs; clearing them ends any run as `network_changed`
+    /// at the next pass, like any other facts change.
+    pub fn direct_set_network_facts(&self, facts: impl Into<Option<DirectNetworkFacts>>) {
+        self.direct.runtime.lock().unwrap().facts = facts.into();
         self.direct.wake.notify_one();
     }
 
@@ -1518,6 +1595,7 @@ impl State {
                 runtime.consecutive_errors = runtime.consecutive_errors.saturating_add(1);
                 if runtime.consecutive_errors >= 3 {
                     runtime.error_disabled = true;
+                    runtime.test_now_queue.clear();
                 }
             } else {
                 runtime.consecutive_errors = 0;
@@ -1525,6 +1603,7 @@ impl State {
             runtime.active = None;
             runtime.ready_rx = None;
             runtime.pending = None;
+            runtime.last_ready = active.ready_ms.map(|ms| (active.run.clone(), ms));
         }
     }
 
@@ -1601,6 +1680,7 @@ impl State {
                 peer_key: None,
                 ready_sent: false,
                 ask_message_id: None,
+                ready_ms: None,
             });
         }
         // A panicking `public_key` ends the run as `error` (N8); counters were
@@ -1754,6 +1834,7 @@ impl State {
                 return;
             }
             active.ready_sent = true;
+            active.ready_ms = Some(self.direct_mono_ms().saturating_sub(active.accept_mono_ms));
             // The answerer's waiting and measuring budgets start here (M6, M7).
             active.phase_wall_ms = self.direct_wall_ms();
             active.phase_mono_ms = self.direct_mono_ms();
@@ -1966,6 +2047,7 @@ impl State {
             peer_key: Some(key),
             ready_sent: false,
             ask_message_id: None,
+            ready_ms: None,
         };
         {
             let mut runtime = self.direct.runtime.lock().unwrap();
@@ -2008,6 +2090,7 @@ impl State {
             } else {
                 let Some(key) = key else { return };
                 active.phase = DirectPhase::Dialing;
+                active.ready_ms = Some(self.direct_mono_ms().saturating_sub(active.accept_mono_ms));
                 active.peer_key = Some(key);
                 // The dial budget and the `slept` baseline start at the dial (C2, M7).
                 active.phase_wall_ms = self.direct_wall_ms();
@@ -2082,6 +2165,37 @@ impl State {
         }
         let _guard = self.direct.pass_lock.lock().await;
         self.direct_pass_inner().await;
+    }
+
+    /// "Test now" means now: contacts that have waited five minutes for a usable
+    /// network are not tested hours later when it returns.
+    fn direct_drop_waiting_queue(&self, wall_now: u64) {
+        let mut runtime = self.direct.runtime.lock().unwrap();
+        if runtime.test_now_queue.is_empty() {
+            runtime.queue_blocked_ms = None;
+            runtime.queue_seen_ms = None;
+            return;
+        }
+        // Passes run every few seconds while contacts wait. A longer gap means the
+        // phone slept.
+        if let Some(seen) = runtime.queue_seen_ms.replace(wall_now)
+            && wall_now.saturating_sub(seen) > QUEUE_WAIT_MS
+        {
+            runtime.test_now_queue.clear();
+            runtime.queue_blocked_ms = None;
+            runtime.queue_seen_ms = None;
+            return;
+        }
+        let usable = runtime.facts.is_some_and(|facts| facts.block().is_none());
+        match runtime.queue_blocked_ms {
+            Some(since) if wall_now.saturating_sub(since) >= QUEUE_WAIT_MS => {
+                runtime.test_now_queue.clear();
+                runtime.queue_blocked_ms = None;
+            }
+            _ if usable => runtime.queue_blocked_ms = None,
+            None => runtime.queue_blocked_ms = Some(wall_now),
+            Some(_) => {}
+        }
     }
 
     async fn direct_pass_inner(&self) {
@@ -2162,6 +2276,7 @@ impl State {
         }
 
         self.direct_poll_active().await;
+        self.direct_drop_waiting_queue(wall_now);
 
         // Queued asks and readys, oldest first.
         let events: Vec<DirectEvent> = {
@@ -2981,6 +3096,7 @@ impl State {
         if facts_now.is_none_or(|f| f.block().is_some()) {
             return json!({"outcome": "waiting", "queued": 0, "skipped_limit": 0});
         }
+        self.direct_drop_waiting_queue(wall_now);
         let mut queued = 0usize;
         let mut skipped_limit = 0usize;
         let mut fresh: Vec<NodeId> = Vec::new();
@@ -3024,7 +3140,7 @@ impl State {
     /// status); no key, address or raw operator name can appear here.
     pub fn direct_status(&self) -> Value {
         let snap = self.check_pairs_snapshot();
-        let (on_stored, damaged, runs_today, taking, last) = {
+        let (on_stored, damaged, runs_today, taking, mut last, summary) = {
             let inner = self.direct.inner.lock().unwrap();
             let today = super::check::day_string(self.direct_wall_ms(), snap.utc_offset_secs);
             let runs_today = if inner.stored.phone_day == today {
@@ -3046,23 +3162,58 @@ impl State {
                 .map(|(id, _)| *id)
                 .collect();
             let last = inner.stored.rows.last().map(|row| {
-                json!({
-                    "result": row.result,
-                    "day": row.day,
-                    "at": super::check::secs_on(&row.day, row.at_ms, snap.utc_offset_secs),
-                })
+                (
+                    row.run.clone(),
+                    json!({
+                        "result": row.result,
+                        "day": row.day,
+                        "at": super::check::secs_on(&row.day, row.at_ms, snap.utc_offset_secs),
+                        "at_ms": row.at_ms,
+                        "peer": row.peer,
+                        "role": row.role,
+                        "connect_ms": row.connect_ms,
+                        "direct_ms": row.direct_ms,
+                        "rtt_relay_ms": row.rtt_relay_ms,
+                        "rtt_direct_ms": row.rtt_direct_ms,
+                        "dropped_back": row.dropped_back,
+                    }),
+                )
             });
-            (inner.stored.on, inner.damaged, runs_today, taking, last)
+            let summary = direct_summary(
+                &inner.stored.rows,
+                self.direct_wall_ms(),
+                snap.utc_offset_secs,
+            );
+            (
+                inner.stored.on,
+                inner.damaged,
+                runs_today,
+                taking,
+                last,
+                summary,
+            )
         };
-        let (runner_present, error_disabled, facts_now, running) = {
+        let (runner_present, error_disabled, facts_now, running, active, next, runner) = {
             let runtime = self.direct.runtime.lock().unwrap();
+            if let Some((run, value)) = last.as_mut()
+                && let Some((ready_run, ms)) = &runtime.last_ready
+                && ready_run == run
+            {
+                value["ready_ms"] = json!(ms);
+            }
             (
                 runtime.runner.is_some(),
                 runtime.error_disabled,
                 runtime.facts,
                 runtime.active.is_some(),
+                runtime.active.clone(),
+                runtime.test_now_queue.iter().copied().collect::<Vec<_>>(),
+                runtime.runner.clone(),
             )
         };
+        let run = active
+            .map(|active| self.direct_run_status(&active, runner.as_ref()))
+            .unwrap_or(Value::Null);
         let available = runner_present && !damaged && !error_disabled;
         let (state, reason): (&'static str, Option<&'static str>) = if damaged {
             ("damaged", None)
@@ -3086,6 +3237,7 @@ impl State {
                     Some(NetworkBlock::Captive) => ("waiting", Some("captive")),
                     Some(NetworkBlock::NotValidated) => ("waiting", Some("not_validated")),
                     Some(NetworkBlock::NeedsMobileData) => ("waiting", Some("needs_mobile_data")),
+                    Some(NetworkBlock::InternetChat) => ("waiting", Some("internet_chat")),
                 },
             }
         };
@@ -3100,7 +3252,57 @@ impl State {
             "delivery_on": snap.on,
             "taking_part": taking,
             "runs_today": runs_today,
-            "last": last.unwrap_or(Value::Null),
+            "last": last.map_or(Value::Null, |(_, value)| value),
+            "run": run,
+            "next": next,
+            "summary": summary,
+        })
+    }
+
+    /// The running test for the screen: who, which side, which step and since
+    /// when. A panicking runner gives no progress, never a dead bridge.
+    fn direct_run_status(
+        &self,
+        active: &ActiveRun,
+        runner: Option<&Arc<dyn DirectRunner>>,
+    ) -> Value {
+        let wall_now = self.direct_wall_ms();
+        let waiting_for_ready = active.phase == DirectPhase::Asking
+            || (active.phase == DirectPhase::Answering && !active.ready_sent);
+        let progress = runner.filter(|_| !waiting_for_ready).and_then(|runner| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                runner.progress(&active.run)
+            }))
+            .ok()
+            .flatten()
+        });
+        let (stage, since, connect_ms) = match progress {
+            _ if waiting_for_ready => ("asking", active.phase_wall_ms, None),
+            Some(progress) => (
+                match progress.stage {
+                    DirectStage::Connecting => "connecting",
+                    DirectStage::Trying => "trying",
+                    DirectStage::DirectNow => "direct_now",
+                },
+                match progress.stage {
+                    // The other phone's runner starts its clock when it accepts, before
+                    // the step "finding each other" begins.
+                    DirectStage::Connecting => wall_now
+                        .saturating_sub(progress.for_ms)
+                        .max(active.phase_wall_ms),
+                    _ => wall_now.saturating_sub(progress.for_ms),
+                },
+                progress.connect_ms,
+            ),
+            None => ("connecting", active.phase_wall_ms, None),
+        };
+        json!({
+            "peer": active.peer,
+            "role": active.role,
+            "stage": stage,
+            "stage_since_ms": since,
+            "ready_ms": active.ready_ms,
+            "connect_ms": connect_ms,
         })
     }
 }
@@ -3127,8 +3329,9 @@ impl super::Node {
         self.state.direct_set_runner(runner);
     }
 
-    /// Set the host's current network facts (iroh trial (D-97)).
-    pub fn direct_set_network_facts(&self, facts: DirectNetworkFacts) {
+    /// Set the host's current network facts, or clear them with `None`
+    /// (iroh trial (D-97), C3).
+    pub fn direct_set_network_facts(&self, facts: impl Into<Option<DirectNetworkFacts>>) {
         self.state.direct_set_network_facts(facts);
     }
 }

@@ -3,14 +3,20 @@ use crate::{
     Config, DiscoveryLink, DiscoveryLinkKind, FeedsConfig, MailboxConfig, MailboxRelay, Node,
     PublishKind, Request, Route, feeds::FeedPublisher, storage,
 };
-use pathweft_core::{Identity, InviteCard, NodeId, PublicKey};
+use pathweft_core::{
+    Identity, InviteCard, NodeId, PublicKey,
+    discovery::{Code, Frame},
+};
 use serde_json::{Value, json};
 use std::{
     fs,
     net::SocketAddr,
     os::unix::fs::PermissionsExt,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -2093,4 +2099,272 @@ async fn adapter_hello_validates_direct_wifi_transport() {
         .await
         .is_err()
     );
+}
+
+// ---------- links that stop carrying one direction without closing (F1) ----------
+
+/// A radio link between two adapter sockets. A direction can stop carrying anything, also the end
+/// of the link, while both adapters keep their sockets open.
+struct Radio {
+    /// Whether what end 0 and end 1 send is lost.
+    lost: Arc<[AtomicBool; 2]>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Radio {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// `ends[0]` dials.
+async fn radio(ends: [(PathBuf, u16); 2]) -> Radio {
+    let mut streams = Vec::new();
+    for (end, (socket, port)) in ends.into_iter().enumerate() {
+        let attach = AdapterAttach {
+            adapter: 1,
+            role: [AdapterRole::Initiator, AdapterRole::Responder][end],
+            kind: DiscoveryLinkKind::Ble,
+            slot: format!("127.0.0.1:{port}"),
+            expected_peer: None,
+            transport: None,
+        };
+        let mut stream = UnixStream::connect(socket).await.unwrap();
+        write_attach(&mut stream, &serde_json::to_vec(&attach).unwrap()).await;
+        streams.push(stream);
+    }
+    let lost: Arc<[AtomicBool; 2]> = Arc::default();
+    let second = streams.pop().unwrap().into_split();
+    let first = streams.pop().unwrap().into_split();
+    let carry = |mut from: tokio::net::unix::OwnedReadHalf,
+                 mut to: tokio::net::unix::OwnedWriteHalf,
+                 lost: Arc<[AtomicBool; 2]>,
+                 end: usize| async move {
+        let mut buf = [0_u8; 4096];
+        loop {
+            let n = from.read(&mut buf).await.unwrap_or(0);
+            if lost[end].load(Ordering::Relaxed) {
+                if n == 0 {
+                    // The other side hears nothing of this end either.
+                    std::future::pending::<()>().await;
+                }
+                continue;
+            }
+            if n == 0 || to.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
+        }
+        let _ = to.shutdown().await;
+    };
+    let (a, b) = (
+        carry(first.0, second.1, lost.clone(), 0),
+        carry(second.0, first.1, lost.clone(), 1),
+    );
+    let task = tokio::spawn(async move {
+        tokio::join!(a, b);
+    });
+    Radio { lost, task }
+}
+
+fn neighbours(peer: &TestPeer) -> u64 {
+    peer.node().status()["discovery"]["neighbours"]
+        .as_u64()
+        .unwrap()
+}
+
+/// Seconds of the engines' clocks, while frames move on the real one.
+async fn pass(peers: [&TestPeer; 2], seconds: u64) {
+    for _ in 0..seconds {
+        for peer in peers {
+            peer.node().pass_discovery_time(1_000).await;
+        }
+        sleep(Duration::from_millis(4)).await;
+    }
+}
+
+async fn one_dead_direction(second_link: bool) {
+    // The end that dialled stops being heard, or the end that was dialled.
+    for dead in [0, 1] {
+        for a_dials in [true, false] {
+            let case = format!("dead {dead}, A dials {a_dials}");
+            let (mut a, mut b) = (TestPeer::new("A_quiet"), TestPeer::new("B_quiet"));
+            for peer in [&mut a, &mut b] {
+                let socket = peer.dir.path("adapter.sock");
+                peer.start(|cfg| {
+                    cfg.discovery = true;
+                    cfg.adapter_socket = Some(socket);
+                })
+                .await;
+            }
+            let ends = |ports: [u16; 2]| {
+                let mut ends = [
+                    (a.dir.path("adapter.sock"), ports[0]),
+                    (b.dir.path("adapter.sock"), ports[1]),
+                ];
+                if !a_dials {
+                    ends.swap(0, 1);
+                }
+                ends
+            };
+            let old = radio(ends([47201, 47202])).await;
+            wait_for("neighbours", || neighbours(&a) == 1 && neighbours(&b) == 1).await;
+            pass([&a, &b], 40).await;
+            for peer in [&a, &b] {
+                assert!(!peer.has_event("silent_link_closed"), "{case}");
+            }
+
+            old.lost[dead].store(true, Ordering::Relaxed);
+            let _good = if second_link {
+                let good = radio(ends([47203, 47204])).await;
+                wait_for("two links", || {
+                    a.node().status()["adapter_links"] == 2
+                        && b.node().status()["adapter_links"] == 2
+                })
+                .await;
+                Some(good)
+            } else {
+                None
+            };
+            pass([&a, &b], 250).await;
+            let left = usize::from(second_link);
+            wait_for(&format!("{left} link left: {case}"), || {
+                [&a, &b].iter().all(|peer| {
+                    peer.node().status()["adapter_links"] == left && neighbours(peer) == left as u64
+                })
+            })
+            .await;
+            assert!(
+                a.has_event("silent_link_closed") || b.has_event("silent_link_closed"),
+                "{case}"
+            );
+            for peer in [&a, &b] {
+                assert!(peer.has_event("adapter_link_down"), "{case}");
+                // A question is not traffic that this node passed on.
+                assert_eq!(peer.node().status()["forwarded"], 0, "{case}");
+                assert!(!peer.has_event("forwarded"), "{case}");
+            }
+            a.stop().await;
+            b.stop().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_dead_in_one_direction_is_closed_by_the_node() {
+    one_dead_direction(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_good_link_outlives_the_dead_one() {
+    one_dead_direction(true).await;
+}
+
+/// A talks to B, and C is a quiet neighbour of A. The step that sends a message also runs the
+/// timers, so it can produce a question to C. The message must leave all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_sent_in_the_step_of_a_question_still_leaves() {
+    let (mut a, mut b, mut c) = (
+        TestPeer::new("A_ask"),
+        TestPeer::new("B_ask"),
+        TestPeer::new("C_ask"),
+    );
+    let (ak, bk) = (a.key, b.key);
+    for (peer, contact) in [(&mut a, Some(bk)), (&mut b, Some(ak)), (&mut c, None)] {
+        let socket = peer.dir.path("adapter.sock");
+        peer.start(|cfg| {
+            cfg.discovery = true;
+            cfg.adapter_socket = Some(socket);
+            cfg.contacts = contact.into_iter().collect();
+        })
+        .await;
+    }
+    let sock = |peer: &TestPeer| peer.dir.path("adapter.sock");
+    let _ab = radio([(sock(&a), 47301), (sock(&b), 47302)]).await;
+    let ac = radio([(sock(&a), 47303), (sock(&c), 47304)]).await;
+    wait_for("neighbours", || neighbours(&a) == 2 && neighbours(&b) == 1).await;
+    send_ok(&a, &b, "first").await;
+    ac.lost[1].store(true, Ordering::Relaxed);
+    pass([&a, &b], 58).await;
+    for i in 0..20 {
+        // No tick of our own: the send is what finds the question due.
+        a.node().skew_discovery_clock(1_000);
+        send_ok(&a, &b, &format!("m{i}")).await;
+    }
+    assert_eq!(texts(&b).await.len(), 21);
+    for mut peer in [a, b, c] {
+        peer.stop().await;
+    }
+}
+
+/// The neighbour here is this test. It greets once and then sends only something that the
+/// discovery engine does not read. Handling that takes a long time: the event that reports it
+/// does not return.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_frame_the_engine_does_not_read_counts_on_arrival_and_after_its_handling() {
+    let mut a = TestPeer::new("A_slow");
+    let socket = a.dir.path("adapter.sock");
+    let cfg = a.config(|cfg| {
+        cfg.discovery = true;
+        cfg.adapter_socket = Some(socket.clone());
+    });
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = Mutex::new(released);
+    let events = a.events.clone();
+    let node = Node::start(
+        cfg,
+        Arc::new(move |event| {
+            let slow = event["event"] == "rejected";
+            events.lock().unwrap().push(event);
+            if slow {
+                entered_tx.send(()).unwrap();
+                let _ = released.lock().unwrap().recv();
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    a.node = Some(node);
+
+    let attach = AdapterAttach {
+        adapter: 1,
+        role: AdapterRole::Responder,
+        kind: DiscoveryLinkKind::Ble,
+        slot: "127.0.0.1:47305".into(),
+        expected_peer: None,
+        transport: None,
+    };
+    let mut stream = UnixStream::connect(&socket).await.unwrap();
+    write_attach(&mut stream, &serde_json::to_vec(&attach).unwrap()).await;
+    let mut neighbour = ProtectedStream::connect_initiator(stream, LinkAuthConfig::anonymous(None))
+        .await
+        .unwrap();
+    let greeting = Frame::Hello {
+        link: Code([7; 16]),
+        heard: Vec::new(),
+        powered: false,
+    };
+    neighbour
+        .send_data(&greeting.to_bytes().unwrap())
+        .await
+        .unwrap();
+    // Frames are handled in order: once this one is, the greeting is, too.
+    neighbour.send_data(b"{}").await.unwrap();
+    entered.recv_timeout(Duration::from_secs(10)).unwrap();
+    release.send(()).unwrap();
+
+    // Whether the node wants the link closed within `seconds` of its engine's clock.
+    let closes = |seconds: u64| {
+        let asked = (0..seconds).any(|_| a.node().tick_discovery_clock(1_000));
+        asked || a.has_event("silent_link_closed")
+    };
+    assert!(!closes(100));
+    neighbour.send_data(b"{}").await.unwrap();
+    entered.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(!closes(60), "the frame counts when it arrives");
+    release.send(()).unwrap();
+    sleep(Duration::from_millis(500)).await;
+    assert!(!closes(80), "the time spent handling it is no silence");
+    assert!(closes(40), "silence after that closes the link");
+    a.stop().await;
 }

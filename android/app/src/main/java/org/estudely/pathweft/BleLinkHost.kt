@@ -9,16 +9,22 @@ internal class BleLinkHost(
     val lock: Any = Any(),
     private val connectLocal: (String) -> RawPipeStream,
     private val slotEvents: LiveLinks? = null,
+    val limits: BleLinkLimits = BleLinkLimits.SHIPPED,
+    /** Kept when a host is made again with other limits, so that Android's scan limit still holds. */
+    val scanStartHistory: BleScanStartHistory = BleScanStartHistory(),
+    val trace: BleTrace = BleTrace(),
+    clock: () -> Long = { 0L },
 ) {
-    val budgets = BleLinkBudgets()
-    val slots = BleLinkSlots(BleLinkSlots.MAX_CAPACITY)
-    val scanStartHistory = BleScanStartHistory()
+    val budgets = BleLinkBudgets(limits)
+    val slots = BleLinkSlots(limits.total)
     val table = BleLinkTable(
         slots, budgets,
         connectLocal = connectLocal,
         slotEvents = slotEvents,
         onSeatReleased = { onSeatReleased() },
         lock = lock,
+        trace = trace,
+        clock = clock,
     )
     private var central: BleCentral? = null
 

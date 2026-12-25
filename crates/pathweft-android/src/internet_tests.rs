@@ -3143,6 +3143,160 @@ fn delivery_check_probe_travels_over_the_internet() {
     let _ = a_id;
 }
 
+// --- iroh trial (D-97), step 3: T1 and T2 -------------------------------------
+//
+// The literal direct example of step3-spec section 4.1, copied into T2
+// (Rust) and T13 (Kotlin): a rename on either side fails a test.
+const DIRECT_EXAMPLE: &str = r#"{"available":true,"handle":"432","validated":true,"captive":false,"suspended":false,"blocked":false,"cellular":true,"metered":true,"roaming":false,"direct":{"wifi":false,"vpn":false,"v4":true,"v6":true,"operator":"airtel","network":7}}"#;
+
+fn direct_report(mutate: impl Fn(&mut serde_json::Value)) -> internet::NetworkFacts {
+    let mut value: serde_json::Value = serde_json::from_str(DIRECT_EXAMPLE).unwrap();
+    mutate(&mut value);
+    serde_json::from_value(value).unwrap()
+}
+
+fn direct_policy_dir(enabled: bool, mobile_data: bool) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("pw-direct-{}", Uuid::new_v4()));
+    let mut policy = Policy::load(&root.join("internet")).unwrap();
+    policy.enabled = enabled;
+    policy.mobile_data = mobile_data;
+    policy.save(&root.join("internet")).unwrap();
+    root
+}
+
+#[test]
+fn direct_facts_map_every_field() {
+    use pathweft_node::{DirectNetKind, DirectOperator};
+    let dir = direct_policy_dir(true, true);
+    let facts = |report: &internet::NetworkFacts| {
+        internet::direct_facts(Some(report), &dir).expect("facts")
+    };
+    let base = direct_report(|_| {});
+    let got = facts(&base);
+    assert_eq!(got.kind, DirectNetKind::Mobile);
+    assert_eq!(got.operator, Some(DirectOperator::Airtel));
+    assert!(got.validated && got.internet_chat && got.mobile_data_allowed);
+    assert!(got.metered && !got.roaming && !got.vpn && !got.captive);
+    assert!(got.v4 && got.v6);
+    assert_eq!(got.network, 7);
+    // validated = available && validated && !blocked && !suspended: one row
+    // per factor.
+    for key in ["available", "validated"] {
+        let report = direct_report(|v| {
+            v[key] = serde_json::json!(false);
+        });
+        assert!(!facts(&report).validated, "{key} off must unvalidate");
+    }
+    for key in ["blocked", "suspended"] {
+        let report = direct_report(|v| {
+            v[key] = serde_json::json!(true);
+        });
+        assert!(!facts(&report).validated, "{key} on must unvalidate");
+    }
+    let captive = direct_report(|v| v["captive"] = serde_json::json!(true));
+    assert!(facts(&captive).captive);
+    let roaming = direct_report(|v| v["roaming"] = serde_json::json!(true));
+    assert!(facts(&roaming).roaming);
+    let unmetered = direct_report(|v| v["metered"] = serde_json::json!(false));
+    assert!(!facts(&unmetered).metered);
+    let vpn = direct_report(|v| v["direct"]["vpn"] = serde_json::json!(true));
+    assert!(facts(&vpn).vpn);
+    let v4off = direct_report(|v| v["direct"]["v4"] = serde_json::json!(false));
+    assert!(!facts(&v4off).v4 && facts(&v4off).v6);
+    // Kind: cellular wins, then Wi-Fi, then other. The operator word is
+    // kept only on mobile data (C1: mapped in Kotlin, word only here).
+    let wifi = direct_report(|v| {
+        v["cellular"] = serde_json::json!(false);
+        v["direct"]["wifi"] = serde_json::json!(true);
+    });
+    let got = facts(&wifi);
+    assert_eq!(got.kind, DirectNetKind::Wifi);
+    assert_eq!(got.operator, None);
+    let other = direct_report(|v| {
+        v["cellular"] = serde_json::json!(false);
+        v["direct"]["wifi"] = serde_json::json!(false);
+    });
+    assert_eq!(facts(&other).kind, DirectNetKind::Other);
+    let no_operator = direct_report(|v| {
+        v["direct"].as_object_mut().unwrap().remove("operator");
+    });
+    assert_eq!(facts(&no_operator).operator, Some(DirectOperator::Other));
+    let bumped = direct_report(|v| v["direct"]["network"] = serde_json::json!(9));
+    assert_eq!(facts(&bumped).network, 9);
+    // Internet chat and mobile data come from the saved policy.
+    let off = direct_policy_dir(false, true);
+    assert!(
+        !internet::direct_facts(Some(&base), &off)
+            .unwrap()
+            .internet_chat
+    );
+    let _ = fs::remove_dir_all(&off);
+    let nomobile = direct_policy_dir(true, false);
+    assert!(
+        !internet::direct_facts(Some(&base), &nomobile)
+            .unwrap()
+            .mobile_data_allowed
+    );
+    let _ = fs::remove_dir_all(&nomobile);
+    // No `direct` object, or no network at all: no facts.
+    let plain = direct_report(|v| {
+        v.as_object_mut().unwrap().remove("direct");
+    });
+    assert!(internet::direct_facts(Some(&plain), &dir).is_none());
+    assert!(internet::direct_facts(None, &dir).is_none());
+    // An unreadable policy counts as the default, which allows nothing:
+    // a directory where the settings file belongs cannot be read.
+    let broken = direct_policy_dir(true, true);
+    let settings = broken.join("internet/settings.json");
+    let _ = fs::remove_file(&settings);
+    let _ = fs::remove_dir_all(&settings);
+    fs::create_dir_all(&settings).unwrap();
+    let got = internet::direct_facts(Some(&base), &broken).unwrap();
+    assert!(!got.internet_chat && !got.mobile_data_allowed);
+    let _ = fs::remove_dir_all(&broken);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn direct_reports_are_strict() {
+    let parse = |text: &str| serde_json::from_str::<internet::NetworkFacts>(text);
+    // The section 4.1 example parses.
+    assert!(parse(DIRECT_EXAMPLE).is_ok());
+    // A report without `direct` is accepted (older phones, no network).
+    let mut value: serde_json::Value = serde_json::from_str(DIRECT_EXAMPLE).unwrap();
+    value.as_object_mut().unwrap().remove("direct");
+    assert!(serde_json::from_value::<internet::NetworkFacts>(value).is_ok());
+    let bad = |mutate: &dyn Fn(&mut serde_json::Value)| -> String {
+        let mut value: serde_json::Value = serde_json::from_str(DIRECT_EXAMPLE).unwrap();
+        mutate(&mut value);
+        serde_json::from_value::<internet::NetworkFacts>(value)
+            .err()
+            .expect("the report must be refused")
+            .to_string()
+    };
+    // An unknown operator word refuses the report, and the error text
+    // does not repeat the value.
+    let err = bad(&|v| v["direct"]["operator"] = serde_json::json!("Airtel IN"));
+    assert!(
+        !err.contains("Airtel IN"),
+        "error repeated the value: {err}"
+    );
+    let err = bad(&|v| v["direct"]["operator"] = serde_json::json!("AIRTEL"));
+    assert!(!err.contains("AIRTEL"), "error repeated the value: {err}");
+    // An extra field anywhere in the direct object refuses it.
+    let err = bad(&|v| v["direct"]["bogus"] = serde_json::json!(1));
+    assert!(err.contains("bogus") || err.contains("unknown"), "{err}");
+    // A missing field refuses it.
+    let err = bad(&|v| {
+        v["direct"].as_object_mut().unwrap().remove("vpn");
+    });
+    assert!(err.contains("vpn"), "{err}");
+}
+
+/// delivery check (D-101): `check_test_now` sends a real probe over the lab internet relay,
+/// reports `internet_set_up: true` and `stage: "arrived"` with `over: "internet"` in
+/// `check_status`, marks the report row `"by": "button"`, and never leaks into chat or inbox
+/// or exposes the upload key.
 /// The way of a test is known as soon as the first relay took it, not when all have answered:
 /// a receipt can come in between.
 #[test]
@@ -3165,18 +3319,22 @@ fn delivery_check_test_is_at_a_relay_once_the_first_one_took_it() {
         phone.call("check_status", json!({}))["people"][0].clone()
     };
     wait(|| state(&mut a)["state"] == "taking_part" && state(&mut b)["state"] == "taking_part");
-    // Nobody confirms, and the relay that is asked last (they go by address) does not answer.
+    // Nobody confirms, and the relay that is asked last does not answer. A phone asks them in the
+    // order of their names, and `Phone::online` names them relay-0 and relay-1 by their place in
+    // the lab (the lab's own local ports are random and say nothing about the order).
     b.call("stop", json!({}));
-    let mut relays: Vec<&LabRelay> = lab.relays.iter().collect();
-    relays.sort_by_key(|relay| relay.url());
+    let relays = &lab.relays;
     let taken = || relays[0].events.lock().unwrap().len();
-    // Receipts of the pairing go first and would wait for the silent relay too.
+    // What is left of the pairing goes before the test and would wait for the silent relay too,
+    // or use up the answering relay's allowance for the moment. The check passes are run here, so
+    // that no note is queued only later, and the quiet outlasts the allowance's four-second step.
     let mut quiet = (taken(), Instant::now());
     wait(|| {
+        state(&mut a);
         if taken() != quiet.0 {
             quiet = (taken(), Instant::now());
         }
-        quiet.1.elapsed() > Duration::from_secs(4)
+        quiet.1.elapsed() > Duration::from_secs(8)
     });
     relays[1].silent.store(1_000, Ordering::Relaxed);
     let before = taken();

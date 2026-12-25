@@ -51,8 +51,14 @@ class SettingsPlaceActivity : Activity() {
     private var deliveryCheckStatus = DeliveryCheckStatus.UNAVAILABLE
     private var deliveryCheckAt = 0L
     private var readingDeliveryCheck = false
+    private val ownerChanges = OwnerChanges()
     private var deliveryCheckSheet: String? = null
     private var deliveryCheckDelete = true
+    // iroh trial (D-97)
+    private val directCheckTexts by lazy { ResourceDirectTexts(resources) }
+    private var directCheckStatus = DirectStatus.UNAVAILABLE
+    private var directCheckSheet = false
+    private var directCheckFailed = false
     /** What Android says about Pathweft in the background; read off the drawing path, again on every resume. */
     private var keepRunningState = KeepRunningState.UNKNOWN
     private var keepRunningAt = 0L
@@ -87,6 +93,7 @@ class SettingsPlaceActivity : Activity() {
         // delivery check (D-94): restore sheet across activity recreation.
         if (state != null) {
             deliveryCheckDelete = state.getBoolean("delivery_check_delete", true)
+            if (state.getBoolean("direct_check_sheet")) openDirectCheckSheet()
             when (state.getString("delivery_check_sheet")) {
                 "on" -> openDeliveryCheckOnSheet()
                 "off" -> openDeliveryCheckOffSheet()
@@ -99,6 +106,7 @@ class SettingsPlaceActivity : Activity() {
         super.onSaveInstanceState(out)
         // delivery check (D-94)
         deliveryCheckSheet?.let { out.putString("delivery_check_sheet", it) }
+        out.putBoolean("direct_check_sheet", directCheckSheet)
         out.putBoolean("delivery_check_delete", deliveryCheckDelete)
     }
 
@@ -191,11 +199,15 @@ class SettingsPlaceActivity : Activity() {
         if (!readingDeliveryCheck && now - deliveryCheckAt >= DELIVERY_CHECK_MS) {
             readingDeliveryCheck = true
             deliveryCheckAt = now
-            DeliveryCheck.readStatus { status ->
+            // iroh trial (D-97): the trial's status is read with it.
+            DirectCheck.readBoth(ownerChanges, DeliveryCheck::readStatus) { status, direct, outdated ->
                 runOnUiThread {
                     if (seq != generation) return@runOnUiThread
                     readingDeliveryCheck = false
+                    // The owner changed a switch meanwhile: the next tick reads again.
+                    if (outdated()) return@runOnUiThread
                     deliveryCheckStatus = status
+                    directCheckStatus = direct
                     show()
                 }
             }
@@ -225,6 +237,9 @@ class SettingsPlaceActivity : Activity() {
             // delivery check (D-94)
             deliveryCheck = if (running || DeliveryCheck.bridgeForTest != null) deliveryCheckStatus else DeliveryCheckStatus.UNAVAILABLE,
             deliveryCheckTexts = deliveryCheckTexts,
+            directCheck = if (running || DirectCheck.bridgeForTest != null) directCheckStatus else DirectStatus.UNAVAILABLE,
+            directCheckTexts = directCheckTexts,
+            directCheckFailed = directCheckFailed,
             keepRunning = keepRunningState,
         )
         // A change shows at once. It counts until what is saved says the same, or for a while: a refused change is
@@ -291,6 +306,19 @@ class SettingsPlaceActivity : Activity() {
             }
         }
 
+        // iroh trial (D-97): turning it on asks first; turning it off does not.
+        override fun directCheckToggle(on: Boolean) {
+            if (on) {
+                // Stopped after errors: the row says why, and asking again could not help.
+                if (!directCheckStatus.stopped) openDirectCheckSheet()
+            } else {
+                ownerChanges.changed()
+                directCheckStatus = directCheckStatus.copy(on = false)
+                show()
+                setDirectCheck(false)
+            }
+        }
+
         override fun keepRunning() {
             showKeepRunningSheet()
         }
@@ -336,6 +364,33 @@ class SettingsPlaceActivity : Activity() {
         dialog.show()
     }
 
+    // iroh trial (D-97)
+    private fun openDirectCheckSheet() {
+        directCheckSheet = true
+        DirectCheck.showTurnOnSheet(
+            this,
+            onConfirm = {
+                directCheckSheet = false
+                setDirectCheck(true)
+            },
+            onDismiss = { directCheckSheet = false },
+        )
+    }
+
+    private fun setDirectCheck(on: Boolean) {
+        ownerChanges.changed()
+        DirectCheck.set(on) { status ->
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                ownerChanges.changed()
+                directCheckStatus = status
+                directCheckFailed = on && !status.on
+                deliveryCheckAt = 0
+                show()
+            }
+        }
+    }
+
     // delivery check (D-94)
     private fun openDeliveryCheckOnSheet() {
         deliveryCheckSheet = "on"
@@ -343,9 +398,11 @@ class SettingsPlaceActivity : Activity() {
             activity = this,
             onConfirm = {
                 deliveryCheckSheet = null
+                ownerChanges.changed()
                 DeliveryCheck.turnOn { status ->
                     runOnUiThread {
                         if (isFinishing || isDestroyed) return@runOnUiThread
+                        ownerChanges.changed()
                         if (status.available) {
                             deliveryCheckStatus = status
                         } else {
@@ -369,9 +426,11 @@ class SettingsPlaceActivity : Activity() {
             onDeleteCheckedChanged = { deliveryCheckDelete = it },
             onConfirm = { deleteResults ->
                 deliveryCheckSheet = null
+                ownerChanges.changed()
                 DeliveryCheck.turnOff(deleteResults) { status ->
                     runOnUiThread {
                         if (isFinishing || isDestroyed) return@runOnUiThread
+                        ownerChanges.changed()
                         if (status.available) {
                             deliveryCheckStatus = status
                         } else {

@@ -668,6 +668,9 @@ struct DiscoveryRuntime {
     /// Woken whenever a route is found, fails or is invalidated.
     changed: Notify,
     started: std::time::Instant,
+    /// Tests only: milliseconds that the engine's clock is ahead.
+    #[cfg(test)]
+    skew: std::sync::atomic::AtomicU64,
 }
 
 impl DiscoveryRuntime {
@@ -733,11 +736,16 @@ impl DiscoveryRuntime {
             owner,
             changed: Notify::new(),
             started: std::time::Instant::now(),
+            #[cfg(test)]
+            skew: Default::default(),
         })
     }
 
     fn now(&self) -> u64 {
-        self.started.elapsed().as_millis() as u64
+        let now = self.started.elapsed().as_millis() as u64;
+        #[cfg(test)]
+        let now = now + self.skew.load(Ordering::Relaxed);
+        now
     }
 
     fn link_entry(&self, link: LinkId) -> Option<DiscoveryLinkEntry> {
@@ -2742,12 +2750,49 @@ impl State {
         }
     }
 
+    /// Tests only: let `ms` pass on the discovery engine's clock, then run its timers.
+    #[cfg(test)]
+    async fn pass_discovery_time(&self, ms: u64) {
+        if let Some(rt) = &self.discovery {
+            rt.skew.fetch_add(ms, Ordering::Relaxed);
+            self.discover(Input::Tick).await;
+        }
+    }
+
+    /// Tests only: let `ms` pass on the discovery engine's clock without running anything.
+    #[cfg(test)]
+    fn skew_discovery_clock(&self, ms: u64) {
+        if let Some(rt) = &self.discovery {
+            rt.skew.fetch_add(ms, Ordering::Relaxed);
+        }
+    }
+
+    /// Tests only: let `ms` pass on the discovery engine's clock and run its timers, without
+    /// waiting for anything that they send. Whether they want a silent link closed.
+    #[cfg(test)]
+    fn tick_discovery_clock(&self, ms: u64) -> bool {
+        self.skew_discovery_clock(ms);
+        let outputs = self.step(Input::Tick).outputs;
+        outputs
+            .iter()
+            .any(|o| matches!(o, Output::CloseSilent { .. }))
+    }
+
+    /// Something arrived on a discovery link, also what the engine does not read.
+    fn discovery_arrived(&self, link: LinkId) {
+        if let Some(rt) = &self.discovery {
+            let mut engine = rt.engine.lock().unwrap();
+            engine.arrived(rt.now(), link);
+        }
+    }
+
     /// Run the state machine; counters are persisted before any send of the same batch.
     ///
     /// The frames get their places in the queues of their links here, in the order of the
     /// decisions (E-58). Otherwise a message could overtake the answer that opens its path, and
-    /// the neighbour would drop it. Only the hop of a [`Input::SendEnvelope`] stays in `outputs`:
-    /// its caller checks the link first.
+    /// the neighbour would drop it. Only the message's hop of a [`Input::SendEnvelope`] stays in
+    /// `outputs`: its caller checks the link first. A question that is due in the same step is
+    /// sent like any other frame.
     fn step(&self, input: Input) -> Stepped {
         let Some(rt) = &self.discovery else {
             return Stepped::default();
@@ -2793,7 +2838,9 @@ impl State {
         for output in outputs {
             match output {
                 Output::Send { link, frame }
-                    if !(keep_hop && matches!(frame, Frame::Hop { .. })) =>
+                    if !(keep_hop
+                        && matches!(frame, Frame::Hop { .. })
+                        && !frame.is_question()) =>
                 {
                     stepped.sending.extend(self.start_sending(
                         rt,
@@ -2905,7 +2952,7 @@ impl State {
         {
             // A relay records only the label and size: it never opens a hop.
             let relayed = match (&frame, relaying) {
-                (Frame::Hop { label, sealed, .. }, true) => {
+                (Frame::Hop { label, sealed, .. }, true) if !frame.is_question() => {
                     Some((hex::encode(label.0), sealed.len()))
                 }
                 _ => None,
@@ -2938,7 +2985,8 @@ impl State {
                 }
                 Output::NoRoute { .. } => summary.no_route = true,
                 Output::SameNeighbour { links } => rt.note_same_neighbour(&links),
-                Output::CloseLink { link } => self.close_second_link(rt, link),
+                Output::CloseLink { link } => self.close_adapter_link(rt, link, true),
+                Output::CloseSilent { link } => self.close_adapter_link(rt, link, false),
                 Output::Deliver { envelope } => summary.deliver.push(envelope),
                 Output::DeliverDatagram {
                     source,
@@ -2975,17 +3023,21 @@ impl State {
         }
     }
 
-    /// E-40: end an adapter's link, because its neighbour has another one to us. The adapter sees
-    /// an ordinary end and frees the seat.
-    fn close_second_link(&self, rt: &DiscoveryRuntime, link: LinkId) {
+    /// End an adapter's link, because its neighbour has another one to us (E-40) or because it no
+    /// longer carries both directions. The adapter sees an ordinary end and frees the seat.
+    fn close_adapter_link(&self, rt: &DiscoveryRuntime, link: LinkId, second: bool) {
         let Some((DiscoveryTarget::Adapter { slot, link_id }, _)) = rt.target(link) else {
             return;
         };
         if let Ok(Some(handle)) = self.links.lookup_adapter(&slot, None)
             && handle.id() == link_id
         {
-            let stays = rt.also_on(&slot);
-            self.emit("second_link_closed", json!({"slot": slot, "stays": stays}));
+            if second {
+                let stays = rt.also_on(&slot);
+                self.emit("second_link_closed", json!({"slot": slot, "stays": stays}));
+            } else {
+                self.emit("silent_link_closed", json!({"slot": slot}));
+            }
             tokio::spawn(async move { handle.close().await });
         }
     }
@@ -10519,6 +10571,24 @@ impl Node {
         })
     }
 
+    /// Tests only: see [`State::pass_discovery_time`].
+    #[cfg(test)]
+    pub(crate) async fn pass_discovery_time(&self, ms: u64) {
+        self.state.pass_discovery_time(ms).await;
+    }
+
+    /// Tests only: see [`State::skew_discovery_clock`].
+    #[cfg(test)]
+    pub(crate) fn skew_discovery_clock(&self, ms: u64) {
+        self.state.skew_discovery_clock(ms);
+    }
+
+    /// Tests only: see [`State::tick_discovery_clock`].
+    #[cfg(test)]
+    pub(crate) fn tick_discovery_clock(&self, ms: u64) -> bool {
+        self.state.tick_discovery_clock(ms)
+    }
+
     pub fn status(&self) -> Value {
         self.state.status()
     }
@@ -11358,6 +11428,7 @@ async fn handle_adapter_conn(
     state.emit("adapter_link_up", link_event);
     let state_reader = state.clone();
     let greeting_handle = handle.clone();
+    let listed = disc_entry.map(|(link, _)| link);
     let link = run_duplex_link(
         stream,
         session,
@@ -11368,10 +11439,17 @@ async fn handle_adapter_conn(
             let s = state_reader.clone();
             let handle = handle.clone();
             Box::pin(async move {
+                if let Some(link) = listed {
+                    s.discovery_arrived(link);
+                }
                 if let Err(err) = s.dispatch_adapter_frame(&frame, &handle).await
                     && !invitations::is_silent_refusal(&err)
                 {
                     s.record_rejected(&err);
+                }
+                // Nothing else is read while a frame is handled: that time is no silence.
+                if let Some(link) = listed {
+                    s.discovery_arrived(link);
                 }
             })
         },
@@ -11565,7 +11643,7 @@ async fn serve(
                     _ = ticks.tick() => {},
                     _ = node.check.wake.notified() => {},
                 }
-                node.check_pass().await;
+                node.check_loop_pass().await;
             }
         });
     }

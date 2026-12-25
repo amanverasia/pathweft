@@ -1,19 +1,11 @@
 package org.estudely.pathweft
 
 /**
- * Separate seat budgets for links the phone accepts and links it dials (design E-40 section 2).
- * A phone full of accepted links can still dial, and the reverse. A seat is a [Ticket]; releasing
- * a ticket twice frees it once. Pure Kotlin; safe to call from several threads.
+ * Seats for links the phone accepts and links it dials (design E-40 section 2, E-100). They share
+ * [BleLinkLimits.total], and some are kept for each direction, so neither can take all. A seat is a
+ * [Ticket]; releasing a ticket twice frees it once. Pure Kotlin; safe to call from several threads.
  */
-internal class BleLinkBudgets(
-    val acceptedLimit: Int = DEFAULT_ACCEPTED,
-    val dialledLimit: Int = DEFAULT_DIALLED,
-) {
-    companion object {
-        const val DEFAULT_ACCEPTED = 2
-        const val DEFAULT_DIALLED = 2
-    }
-
+internal class BleLinkBudgets(val limits: BleLinkLimits = BleLinkLimits.SHIPPED) {
     enum class Origin { ACCEPTED, DIALLED }
 
     /** One held seat. Compared by identity, so a late second release cannot free another seat. */
@@ -21,18 +13,17 @@ internal class BleLinkBudgets(
 
     private val held = mutableListOf<Ticket>()
 
-    init {
-        require(acceptedLimit >= 0 && dialledLimit >= 0)
-        require(acceptedLimit + dialledLimit in 1..BleLinkSlots.MAX_CAPACITY) {
-            "seat budgets must fit in the slot pool of ${BleLinkSlots.MAX_CAPACITY}"
-        }
-    }
+    /** While set, no dial beyond this many links in all: the phone's own Bluetooth refused more ([BleStackCeiling]). */
+    private var dialCeiling: Int? = null
 
-    private fun limit(origin: Origin): Int = if (origin == Origin.ACCEPTED) acceptedLimit else dialledLimit
+    val acceptedLimit: Int get() = limits.maxAccepted
+    val dialledLimit: Int get() = limits.maxDialled
 
-    /** A seat of this kind, or null if that kind's budget is full. */
+    @Synchronized fun setDialCeiling(links: Int?) { dialCeiling = links }
+
+    /** A seat of this kind, or null if there is none. */
     @Synchronized fun claim(origin: Origin): Ticket? {
-        if (held.count { it.origin == origin } >= limit(origin)) return null
+        if (free(origin) <= 0) return null
         return Ticket(origin).also { held.add(it) }
     }
 
@@ -41,7 +32,14 @@ internal class BleLinkBudgets(
 
     @Synchronized fun used(origin: Origin): Int = held.count { it.origin == origin }
 
-    @Synchronized fun free(origin: Origin): Int = limit(origin) - used(origin)
+    /** How many more links of this kind fit. The dial ceiling never turns an accepted link away. */
+    @Synchronized fun free(origin: Origin): Int {
+        val limit = if (origin == Origin.ACCEPTED) limits.maxAccepted else limits.maxDialled
+        var room = minOf(limit - used(origin), limits.total - held.size)
+        val ceiling = dialCeiling
+        if (origin == Origin.DIALLED && ceiling != null) room = minOf(room, ceiling - held.size)
+        return maxOf(0, room)
+    }
 
     @Synchronized fun total(): Int = held.size
 }

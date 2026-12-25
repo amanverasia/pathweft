@@ -14,6 +14,10 @@ impl Random for TestRng {
     }
 }
 
+/// How long a sleeping phone's processor runs for one arriving frame, in the simulation. The
+/// budgets of a sleeping neighbour, among them the one for `route_error` answers, refill only then.
+const WAKE_MS: u64 = 50;
+
 struct SimNode {
     d: Discovery,
     ident: Identity,
@@ -47,6 +51,19 @@ struct Net {
     /// What is on its way, and when it arrives: a frame, or the end of the link.
     queue: VecDeque<(u64, usize, LinkId, Option<Vec<u8>>)>,
     delay_ms: u64,
+    /// Directions that carry nothing any more, although nothing says so (F1): what node `.0` sends
+    /// on link `.1` is lost, also the end of the link.
+    mute: HashSet<(usize, LinkId)>,
+    /// Greetings from these directions are lost; everything else arrives.
+    lose_greetings: HashSet<(usize, LinkId)>,
+    /// Sleeping nodes: no timer runs, and their clock stands still but for the moment in which an
+    /// arriving frame is handled.
+    asleep: HashSet<usize>,
+    /// How long each node's clock has stood still.
+    slept: HashMap<usize, u64>,
+    /// Stopped processes: their clock goes on, and frames wait for them.
+    paused: HashSet<usize>,
+    held: Vec<(usize, LinkId, Option<Vec<u8>>)>,
     /// Frames that arrived before this side knew the link. They wait for it, as in a socket.
     early: Vec<(usize, LinkId, Vec<u8>)>,
     now: u64,
@@ -99,6 +116,12 @@ impl Net {
             drop_hops_at: HashSet::new(),
             queue: VecDeque::new(),
             delay_ms: 0,
+            mute: HashSet::new(),
+            lose_greetings: HashSet::new(),
+            asleep: HashSet::new(),
+            slept: HashMap::new(),
+            paused: HashSet::new(),
+            held: Vec::new(),
             early: Vec::new(),
             now: 1_000,
         }
@@ -164,8 +187,10 @@ impl Net {
         if let Some((peer, peer_link)) = self.peers.remove(&(n, link)) {
             self.queue.retain(|(_, to, l, _)| (*to, *l) != (n, link));
             self.input(n, Input::LinkDown { link });
-            self.queue
-                .push_back((self.now + self.delay_ms, peer, peer_link, None));
+            if !self.mute.contains(&(n, link)) {
+                self.queue
+                    .push_back((self.now + self.delay_ms, peer, peer_link, None));
+            }
             self.drain();
         }
     }
@@ -177,8 +202,13 @@ impl Net {
         self.cut.remove(&(a, b));
         self.cut.remove(&(b, a));
     }
+    /// The time on node `n`'s clock.
+    fn clock(&self, n: usize) -> u64 {
+        self.now - self.slept.get(&n).copied().unwrap_or(0)
+    }
     fn input(&mut self, n: usize, input: Input) {
-        let mut outs = self.nodes[n].d.handle(self.now, input);
+        let now = self.clock(n);
+        let mut outs = self.nodes[n].d.handle(now, input);
         // As the node does: save the counters before the batch's sends, or drop the sends.
         if outs.iter().any(|o| matches!(o, Output::CountersChanged)) {
             if self.nodes[n].save_fails {
@@ -204,6 +234,11 @@ impl Net {
                         }
                         continue;
                     }
+                    let lost = matches!(frame, Frame::Hello { .. })
+                        && self.lose_greetings.contains(&(n, link));
+                    if lost || self.mute.contains(&(n, link)) {
+                        continue;
+                    }
                     let bytes = frame.to_bytes().unwrap();
                     self.queue
                         .push_back((self.now + self.delay_ms, peer, plink, Some(bytes)));
@@ -215,7 +250,9 @@ impl Net {
                 }
                 Output::NoRoute { destination } => self.nodes[n].no_route.push(destination),
                 Output::SameNeighbour { links } => self.nodes[n].same.push(links),
-                Output::CloseLink { link } => self.nodes[n].closes.push(link),
+                Output::CloseLink { link } | Output::CloseSilent { link } => {
+                    self.nodes[n].closes.push(link)
+                }
                 Output::Deliver { envelope } => self.nodes[n].delivered.push(envelope),
                 Output::DeliverDatagram {
                     source,
@@ -231,6 +268,15 @@ impl Net {
             let Some((_, n, link, bytes)) = self.queue.pop_front() else {
                 return;
             };
+            if self.paused.contains(&n) {
+                self.held.push((n, link, bytes));
+                continue;
+            }
+            if self.asleep.contains(&n)
+                && let Some(slept) = self.slept.get_mut(&n)
+            {
+                *slept = slept.saturating_sub(WAKE_MS);
+            }
             let Some(bytes) = bytes else {
                 self.peers.remove(&(n, link));
                 self.input(n, Input::LinkDown { link });
@@ -256,11 +302,44 @@ impl Net {
         let end = self.now + ms;
         while self.now < end {
             self.now += 50;
+            for n in &self.asleep {
+                *self.slept.entry(*n).or_default() += 50;
+            }
             for n in 0..self.nodes.len() {
+                if self.asleep.contains(&n) || self.paused.contains(&n) {
+                    continue;
+                }
                 self.input(n, Input::Tick);
             }
             self.drain();
         }
+    }
+    /// Let time pass and close what the nodes want closed, as the node does.
+    fn run(&mut self, ms: u64) -> usize {
+        let mut closed = 0;
+        for _ in 0..ms / 1_000 {
+            self.advance(1_000);
+            closed += self.close_links();
+        }
+        closed
+    }
+    /// The stopped process runs again and finds what has arrived meanwhile.
+    fn resume(&mut self, n: usize) {
+        self.paused.remove(&n);
+        let now = self.now;
+        let held: Vec<_> = self.held.extract_if(.., |(to, ..)| *to == n).collect();
+        for (to, link, bytes) in held.into_iter().rev() {
+            self.queue.push_front((now, to, link, bytes));
+        }
+        // A timer may well run before the waiting frames are read.
+        self.input(n, Input::Tick);
+        self.drain();
+    }
+    fn links_of(&self, n: usize) -> Vec<LinkId> {
+        self.nodes[n].d.links.keys().copied().collect()
+    }
+    fn neighbours(&self, n: usize) -> usize {
+        self.nodes[n].d.neighbour_count(self.clock(n))
     }
     fn want(&mut self, n: usize, dest: usize) {
         let destination = self.nodes[dest].id;
@@ -1064,6 +1143,20 @@ fn an_adapter_that_keeps_dialling_keeps_its_link() {
         closed += net.close_links();
     }
     assert_eq!(closed, MAX_CLOSED_TWINS);
+    // With no closing left, there is nothing to ask for.
+    let asked = |net: &Net| net.count_sent(0, |f| matches!(f, Frame::Hop { .. }));
+    let asked_before = (
+        asked(&net),
+        net.count_sent(1, |f| matches!(f, Frame::Hop { .. })),
+    );
+    net.advance(4 * HELLO_INTERVAL_MS);
+    assert_eq!(
+        (
+            asked(&net),
+            net.count_sent(1, |f| matches!(f, Frame::Hop { .. }))
+        ),
+        asked_before
+    );
     // Later it is tried again, for the links that are left as well.
     net.advance(CLOSED_TWINS_MS + 2 * HELLO_INTERVAL_MS);
     assert_eq!(net.close_links(), 2);
@@ -1158,6 +1251,36 @@ fn an_older_neighbour_keeps_both_links() {
     net.discover(0, 1);
     let envelope = net.send(0, 1);
     assert_eq!(net.nodes[1].delivered, [envelope]);
+}
+
+/// E-100: a phone with more than four Bluetooth links still notices a second link to a neighbour
+/// among them, with both links newer than all the others, and with one of them an old one.
+#[test]
+fn a_doubled_link_is_found_among_many_links() {
+    for others in [3, 5, 6] {
+        for first_link_early in [false, true] {
+            let mut net = Net::simple(2 + 2 * others);
+            if first_link_early {
+                net.connect(0, 1, LinkKind::Ble);
+            }
+            for n in 0..others {
+                net.connect(0, 2 + n, LinkKind::Ble);
+                net.connect(1, 2 + others + n, LinkKind::Ble);
+            }
+            net.advance(60_000);
+            if !first_link_early {
+                net.connect(0, 1, LinkKind::Ble);
+                net.advance(400);
+            }
+            net.connect(1, 0, LinkKind::Ble);
+            net.advance(HELLO_INTERVAL_MS + CLOSE_TWIN_MS + 1_000);
+            assert_eq!(
+                net.close_links(),
+                1,
+                "{others} other links, first link early: {first_link_early}"
+            );
+        }
+    }
 }
 
 /// E-40 and discovery review D-2: the new entries leave room for the codes of real neighbours,
@@ -2812,4 +2935,417 @@ fn ble_and_direct_wifi_to_same_neighbour_both_stay_and_direct_wifi_is_preferred(
     assert_eq!(net.path(0, 1).link, ble);
     let env2 = net.send(0, 1);
     assert_eq!(net.nodes[1].delivered, vec![env1, env2]);
+}
+
+// ---------- links that stop carrying one direction without closing (F1) ----------
+
+/// Two phones with one Bluetooth link, which node 0 dialled.
+fn bluetooth_pair() -> (Net, LinkId, LinkId) {
+    let mut net = Net::simple(2);
+    let (a, b) = net.connect(0, 1, LinkKind::Ble);
+    assert_eq!(net.run(60_000), 0);
+    assert_eq!((net.neighbours(0), net.neighbours(1)), (1, 1));
+    (net, a, b)
+}
+
+#[test]
+fn a_link_dead_in_one_direction_is_closed_at_both_ends() {
+    // Node 0 dialled: its direction and the other one.
+    for dead in [0, 1] {
+        let (mut net, a, b) = bluetooth_pair();
+        net.mute.insert((dead, [a, b][dead]));
+        assert_eq!(
+            net.run(75_000),
+            0,
+            "not before two greetings are long overdue"
+        );
+        // The end that hears nothing closes first; its close reaches the other end here.
+        net.run(75_000);
+        assert_eq!(net.links_of(0), [], "dead from {dead}");
+        assert_eq!(net.links_of(1), [], "dead from {dead}");
+    }
+}
+
+#[test]
+fn a_dead_link_gives_way_to_a_second_good_one() {
+    // Which direction of the old link is dead, which link has the smaller handshake, and how long
+    // after the failure the second link opens: at once (while echoes still live) or much later.
+    for dead in [0, 1] {
+        for new_is_smaller in [false, true] {
+            for after in [2_000, 40_000, 80_000, 200_000] {
+                for new_dialler in [0, 1] {
+                    let case = format!("{dead} {new_is_smaller} {after} {new_dialler}");
+                    let (mut net, a, b) = bluetooth_pair();
+                    net.mute.insert((dead, [a, b][dead]));
+                    net.run(after);
+                    if new_is_smaller {
+                        net.next_handshake = 1;
+                    }
+                    let other = 1 - new_dialler;
+                    let (from, to) = net.connect(new_dialler, other, LinkKind::Ble);
+                    let good = if new_dialler == 0 {
+                        [from, to]
+                    } else {
+                        [to, from]
+                    };
+                    net.close_links();
+                    net.run(300_000);
+                    assert_eq!(net.links_of(0), [good[0]], "{case}");
+                    assert_eq!(net.links_of(1), [good[1]], "{case}");
+                    assert_eq!((net.neighbours(0), net.neighbours(1)), (1, 1), "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_link_that_never_carried_our_greetings_is_closed_by_who_hears_them_lack_us() {
+    let mut net = Net::simple(2);
+    net.mute.insert((0, LinkId(0)));
+    net.connect(0, 1, LinkKind::Ble);
+    net.advance(200_000);
+    // Node 0 hears greetings that never echo it. Node 1 never heard one, so it cannot tell
+    // whether this neighbour greets at all.
+    assert!(!net.nodes[0].closes.is_empty());
+    assert_eq!(net.nodes[1].closes, []);
+}
+
+#[test]
+fn an_answer_on_the_other_link_closes_no_second_link() {
+    for on_asked_link in [false, true] {
+        let (mut net, stays, _) = bluetooth_pair();
+        let (other, _) = net.connect(0, 1, LinkKind::Ble);
+        // Both links are kept, as if the second one had not been closed yet.
+        net.advance(100);
+        net.nodes[0].closes.clear();
+        for l in net.nodes[0].d.links.values_mut() {
+            l.close_at = None;
+        }
+        // Node 1 falls quiet, and node 0 asks it on the link that stays.
+        net.paused.insert(1);
+        net.advance(QUIET_ASK_MS + 1_000);
+        let label = net.nodes[0].d.links[&stays].question.expect("asked");
+        let answer = Frame::RouteError {
+            link: Code([0; 16]),
+            label,
+        };
+        let link = Some(if on_asked_link { stays } else { other });
+        net.input(
+            0,
+            Input::Frame {
+                link,
+                frame: answer,
+            },
+        );
+        let closing = net.nodes[0].d.links[&other].close_at.is_some();
+        assert_eq!(closing, on_asked_link);
+    }
+}
+
+#[test]
+fn an_end_whose_greetings_are_lost_closes_by_itself() {
+    // The other end closes nothing, as if it ran an earlier version: by the missing echo.
+    for dead in [0, 1] {
+        let (mut net, a, b) = bluetooth_pair();
+        net.nodes[1 - dead].d.before_silence_rules = true;
+        net.mute.insert((dead, [a, b][dead]));
+        // The echo lasts 90 s, then greetings without it have to come for 180 s.
+        assert_eq!(net.run(250_000), 0, "{dead}");
+        net.run(100_000);
+        assert_eq!(net.links_of(dead), [], "{dead}");
+    }
+}
+
+#[test]
+fn an_end_that_hears_nothing_closes_beside_an_earlier_version() {
+    for dead in [0, 1] {
+        let (mut net, a, b) = bluetooth_pair();
+        net.nodes[dead].d.before_silence_rules = true;
+        net.mute.insert((dead, [a, b][dead]));
+        net.run(150_000);
+        assert_eq!(net.links_of(1 - dead), [], "{dead}");
+    }
+}
+
+#[test]
+fn an_earlier_version_neighbour_keeps_its_link_also_while_it_sleeps() {
+    for old in [0, 1] {
+        let (mut net, ..) = bluetooth_pair();
+        net.nodes[old].d.before_silence_rules = true;
+        let mut closed = net.run(3_600_000);
+        net.asleep.insert(old);
+        closed += net.run(3_600_000);
+        net.asleep = [1 - old].into();
+        closed += net.run(3_600_000);
+        net.asleep.clear();
+        closed += net.run(600_000);
+        assert_eq!(closed, 0, "{old}");
+        assert_eq!((net.neighbours(0), net.neighbours(1)), (1, 1));
+    }
+}
+
+#[test]
+fn what_the_engine_does_not_read_is_no_silence_either() {
+    let (mut net, a, b) = bluetooth_pair();
+    net.mute.insert((1, b));
+    for _ in 0..300 {
+        net.nodes[0].d.arrived(net.now, a);
+        net.advance(1_000);
+    }
+    assert_eq!(net.nodes[0].closes, []);
+}
+
+#[test]
+fn an_answer_shows_that_we_are_heard_whatever_the_greetings_say() {
+    let (mut net, a, b) = bluetooth_pair();
+    let code = net.nodes[1].d.link_code(b).unwrap();
+    net.lose_greetings.insert((1, b));
+    for _ in 0..20 {
+        let frame = Frame::Hello {
+            link: code,
+            heard: Vec::new(),
+            powered: true,
+        };
+        net.input(
+            0,
+            Input::Frame {
+                link: Some(a),
+                frame,
+            },
+        );
+        assert_eq!(net.run(30_000), 0);
+    }
+}
+
+#[test]
+fn a_neighbour_that_floods_cannot_get_a_link_to_somebody_else_closed() {
+    let mut net = Net::simple(3);
+    net.connect(0, 1, LinkKind::Ble);
+    let (to_flooder, _) = net.connect(1, 2, LinkKind::Ble);
+    net.advance(60_000);
+    let own = net.nodes[1].d.link_code(to_flooder).unwrap();
+    for round in 0..60_u8 {
+        // Codes that all bind, so that they push everybody else out of the list.
+        for i in 0..2 * MAX_HEARD as u8 {
+            let code = Code([round.wrapping_mul(40).wrapping_add(i); 16]);
+            let frame = Frame::Hello {
+                link: code,
+                heard: vec![echo(&own, &code)],
+                powered: true,
+            };
+            net.input(
+                1,
+                Input::Frame {
+                    link: Some(to_flooder),
+                    frame,
+                },
+            );
+        }
+        net.advance(20_000);
+        assert_eq!(net.nodes[0].closes, [], "round {round}");
+        assert_eq!(net.nodes[1].closes, [], "round {round}");
+    }
+}
+
+#[test]
+fn one_dead_link_in_a_room_closes_and_the_others_stay() {
+    let mut net = Net::simple(4);
+    let mut first = None;
+    for a in 0..4 {
+        for b in a + 1..4 {
+            let links = net.connect(a, b, LinkKind::Ble);
+            first.get_or_insert(links);
+        }
+    }
+    net.run(60_000);
+    net.mute.insert((0, first.unwrap().0));
+    assert_eq!(net.run(1_800_000), 1);
+    for (n, linked) in [2, 2, 3, 3].into_iter().enumerate() {
+        assert_eq!(net.links_of(n).len(), linked, "phone {n}");
+        assert_eq!(net.neighbours(n), linked, "phone {n}");
+    }
+}
+
+/// The neighbour must know our code to answer, also when we have long forgotten its greeting.
+#[test]
+fn a_question_echoes_the_neighbour_that_fell_quiet() {
+    let (mut net, a, b) = bluetooth_pair();
+    let ours = net.nodes[0].d.link_code(a).unwrap();
+    let theirs = net.nodes[1].d.link_code(b).unwrap();
+    net.mute.insert((1, b));
+    net.advance(100_000);
+    let sent = &net.nodes[0].sent;
+    let question = sent
+        .iter()
+        .rposition(|(_, f)| matches!(f, Frame::Hop { .. }))
+        .unwrap();
+    let Frame::Hello { heard, .. } = &sent[question - 1].1 else {
+        panic!("a greeting goes before the question");
+    };
+    assert!(heard.contains(&echo(&theirs, &ours)));
+}
+
+#[test]
+fn a_healthy_link_asks_nothing_and_is_never_closed() {
+    let (mut net, ..) = bluetooth_pair();
+    assert_eq!(net.run(3 * 3_600_000), 0);
+    for n in 0..2 {
+        assert_eq!(net.count_sent(n, |f| matches!(f, Frame::Hop { .. })), 0);
+        assert_eq!(net.neighbours(n), 1);
+    }
+}
+
+#[test]
+fn sleeping_phones_keep_their_links() {
+    let (mut net, ..) = bluetooth_pair();
+    let mut closed = 0;
+    for _ in 0..6 {
+        // One sleeps and the other is awake, the other way round, both sleep, both are awake.
+        for sleeping in [vec![1], vec![0], vec![0, 1], vec![]] {
+            net.asleep = sleeping.into_iter().collect();
+            closed += net.run(600_000);
+        }
+    }
+    assert_eq!(closed, 0);
+    net.run(120_000);
+    assert_eq!((net.neighbours(0), net.neighbours(1)), (1, 1));
+    // The sleeper was quiet long enough to be asked, and it answered.
+    for n in 0..2 {
+        assert!(net.count_sent(n, |f| matches!(f, Frame::Hop { .. })) > 0);
+        assert!(net.count_sent(n, |f| matches!(f, Frame::RouteError { .. })) > 0);
+    }
+}
+
+#[test]
+fn a_phone_that_wakes_only_now_and_then_keeps_its_link() {
+    for sleeper in [0, 1] {
+        for (asleep, awake) in [(97_000, 3_000), (300_000, 20_000), (100_000, 70_000)] {
+            let (mut net, ..) = bluetooth_pair();
+            for _ in 0..30 {
+                net.asleep.insert(sleeper);
+                assert_eq!(net.run(asleep), 0, "{sleeper} {asleep}");
+                net.asleep.clear();
+                assert_eq!(net.run(awake), 0, "{sleeper} {awake}");
+            }
+        }
+    }
+}
+
+#[test]
+fn lost_greetings_do_not_close_a_link() {
+    let (mut net, a, b) = bluetooth_pair();
+    for round in 0..120 {
+        // Two greetings in a row are lost, first one way, then the other, then both.
+        let lost: &[(usize, LinkId)] = match round % 3 {
+            0 => &[(0, a)],
+            1 => &[(1, b)],
+            _ => &[(0, a), (1, b)],
+        };
+        net.lose_greetings.extend(lost);
+        assert_eq!(net.run(60_000), 0, "round {round}");
+        net.lose_greetings.clear();
+        assert_eq!(net.run(45_000), 0, "round {round}");
+    }
+}
+
+#[test]
+fn a_stopped_process_reads_what_waited_before_it_judges() {
+    let (mut net, ..) = bluetooth_pair();
+    net.paused.insert(1);
+    net.advance(1_200_000);
+    net.nodes[1].closes.clear();
+    net.resume(1);
+    net.advance(60_000);
+    assert_eq!(net.nodes[1].closes, []);
+
+    // The whole computer stood still.
+    let (mut net, ..) = bluetooth_pair();
+    net.paused.extend([0, 1]);
+    net.advance(1_200_000);
+    net.resume(0);
+    net.resume(1);
+    assert_eq!(net.run(120_000), 0);
+}
+
+#[test]
+fn a_neighbour_that_never_greets_is_left_alone() {
+    // Its discovery is off: it sends nothing that this engine sees.
+    let mut net = Net::simple(2);
+    net.mute.insert((1, LinkId(0)));
+    net.connect(0, 1, LinkKind::Ble);
+    net.advance(3_600_000);
+    assert_eq!(net.nodes[0].closes, []);
+}
+
+#[test]
+fn a_full_greeting_without_our_echo_proves_nothing() {
+    for (entries, closes) in [(MAX_HEARD, false), (MAX_HEARD - 1, true)] {
+        let (mut net, a, b) = bluetooth_pair();
+        let code = net.nodes[1].d.link_code(b).unwrap();
+        net.mute.insert((1, b));
+        for round in 0..20_u8 {
+            let heard = (0..entries).map(|i| Code([round ^ i as u8; 16])).collect();
+            let frame = Frame::Hello {
+                link: code,
+                heard,
+                powered: true,
+            };
+            net.input(
+                0,
+                Input::Frame {
+                    link: Some(a),
+                    frame,
+                },
+            );
+            net.advance(30_000);
+        }
+        assert_eq!(!net.nodes[0].closes.is_empty(), closes, "{entries}");
+    }
+}
+
+#[test]
+fn links_that_are_not_bluetooth_links_of_an_adapter_are_never_closed_for_silence() {
+    for kind in [LinkKind::Lan, LinkKind::DirectWifi, LinkKind::Other] {
+        let mut net = Net::simple(2);
+        let (a, _) = net.connect(0, 1, kind);
+        net.run(60_000);
+        net.mute.insert((0, a));
+        assert_eq!(net.run(600_000), 0, "{kind:?}");
+    }
+    // A Bluetooth route without a handshake of its own.
+    let mut net = Net::simple(2);
+    net.handshakes.clear();
+    let (a, b) = (LinkId(0), LinkId(0));
+    net.peers.insert((0, a), (1, b));
+    net.peers.insert((1, b), (0, a));
+    net.link_up(0, a, LinkKind::Ble);
+    net.handshakes.clear();
+    net.link_up(1, b, LinkKind::Ble);
+    net.drain();
+    net.run(60_000);
+    net.mute.insert((0, a));
+    assert_eq!(net.run(600_000), 0);
+}
+
+#[test]
+fn full_rooms_stay_linked_while_phones_sleep_and_wake() {
+    for size in [4, 6] {
+        let mut net = Net::simple(size);
+        for a in 0..size {
+            for b in a + 1..size {
+                net.connect(a, b, LinkKind::Ble);
+            }
+        }
+        net.run(60_000);
+        for round in 0..3 * size {
+            net.asleep = [round % size, (round + 1) % size].into();
+            assert_eq!(net.run(400_000), 0, "{size} phones, round {round}");
+        }
+        net.asleep.clear();
+        assert_eq!(net.run(200_000), 0);
+        for n in 0..size {
+            assert_eq!(net.neighbours(n), size - 1, "{size} phones, phone {n}");
+        }
+    }
 }

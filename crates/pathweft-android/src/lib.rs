@@ -8,6 +8,8 @@ use jni::{
 use pathweft_core::{
     AppChannel, ContactCard, Identity, InviteCard, NodeId, PublicKey, verification_code,
 };
+#[cfg(test)]
+use pathweft_node::DirectRunner;
 use pathweft_node::{
     AppOperation, BlockList, Config, DeviceValues, DiscoveryLink, FeedsConfig, MailboxRelay,
     MailboxRoute, Node, PickupConfig, Request, Response, Route, storage,
@@ -22,6 +24,8 @@ use std::{
 use tokio::runtime::{Builder, Runtime};
 use uuid::Uuid;
 
+// iroh trial (D-97)
+mod direct;
 mod internet;
 mod internet_settings;
 #[cfg(test)]
@@ -247,6 +251,13 @@ struct Bridge {
     /// Test only: opt in to the internet-groups features (D-87 keeps them off in production).
     #[cfg(test)]
     internet_groups: bool,
+    /// iroh trial (D-97), test only: the runner handed to the node at start
+    /// instead of the process-wide one (`direct::runner_for`).
+    #[cfg(test)]
+    direct_runner: Option<Arc<dyn DirectRunner>>,
+    /// Test only (T3): hand the node no runner at start at all.
+    #[cfg(test)]
+    direct_runner_absent: bool,
 }
 
 fn identity(directory: &Path) -> Result<Identity> {
@@ -306,7 +317,40 @@ impl Bridge {
 
     fn dispatch(&mut self, directory: &Path, operation: &str, payload: &str) -> Result<Response> {
         if operation.starts_with("internet_") {
-            return Ok(internet::dispatch(self, directory, operation, payload));
+            let mut answer = internet::dispatch(self, directory, operation, payload);
+            // iroh trial (D-97): only these three change the network, the
+            // internet-chat switch or the mobile-data switch, so only they
+            // push fresh direct facts. `internet_status` is polled and
+            // must never push.
+            if matches!(
+                operation,
+                "internet_network" | "internet_configure" | "internet_reset"
+            ) {
+                self.direct_push_facts(directory);
+            }
+            // iroh trial (D-97): the network report's answer says whether the
+            // trial is on; only then does the app read the operator name.
+            if operation == "internet_network"
+                && let Some(host) = &self.host
+                && let Some(result) = answer.result.as_mut().and_then(|v| v.as_object_mut())
+            {
+                result.insert(
+                    "direct_on".to_owned(),
+                    host.node.direct_status()["on"].clone(),
+                );
+            }
+            return Ok(answer);
+        }
+        // iroh trial (D-97): every build has the switch's operations; the
+        // others exist only in direct-test builds, and shipped builds answer
+        // them as unknown.
+        #[cfg(feature = "direct-test")]
+        if operation.starts_with("direct_") {
+            return direct::dispatch(self, directory, operation, payload);
+        }
+        #[cfg(not(feature = "direct-test"))]
+        if operation.starts_with("direct_") {
+            return direct::switch_dispatch(self, operation, payload);
         }
         ensure!(
             payload.len() <= 128 * 1024,
@@ -471,6 +515,12 @@ impl Bridge {
                     node,
                     settings_use_mailbox_key,
                 });
+                // iroh trial (D-97): hand the runner over and push the
+                // current facts. Neither can fail the start.
+                if let Some(host) = &self.host {
+                    host.node.direct_set_runner(direct::runner_for(self));
+                }
+                self.direct_push_facts(directory);
                 Ok(Response::success(status))
             }
             "request" => {
@@ -751,6 +801,9 @@ impl Bridge {
             }
             "stop" => {
                 if let Some(host) = self.host.take() {
+                    // iroh trial (D-97): end the runner first, so iroh
+                    // cannot run on while internet chat winds down.
+                    host.node.direct_set_runner(None);
                     if let Some(internet) = host.internet {
                         host.runtime.block_on(internet.stop());
                     }
@@ -905,6 +958,16 @@ fn parse_utc_offset(value: &Value) -> Result<i32> {
 }
 
 impl Bridge {
+    /// iroh trial (D-97): push the current direct facts (or their
+    /// absence) to the running node, while holding the bridge lock and
+    /// never the internet inputs lock (step 3, section 3.5).
+    fn direct_push_facts(&self, directory: &Path) {
+        if let Some(host) = &self.host {
+            host.node
+                .direct_set_network_facts(internet::direct_facts(self.network.as_ref(), directory));
+        }
+    }
+
     /// delivery check (D-94): record the current internet reason in the check log when it
     /// changed (the node deduplicates). Mobile data counts as eligible here, matching the
     /// upload rule's best case; the other reasons are recorded as they are.
@@ -1003,10 +1066,14 @@ pub extern "system" fn Java_org_estudely_pathweft_NativeBridge_call(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pathweft_node::{DirectReadySignal, DirectRunRequest, DirectRunnerOutcome};
     use std::{
         fs,
+        future::Future,
         os::unix::fs::PermissionsExt,
         path::PathBuf,
+        pin::Pin,
+        sync::atomic::{AtomicUsize, Ordering},
         time::{Duration, Instant},
     };
 
@@ -1241,6 +1308,660 @@ mod tests {
             .unwrap();
         assert!(!refused.ok, "the reserved channel reached an app caller");
         invoke(&mut bridge, &directory.0, "stop", json!({}));
+    }
+
+    // --- iroh trial (D-97), step 3: T3 to T8 -----------------------------------
+    //
+    // A runner that hangs: answers signal ready then hang, dials hang.
+    // `stop()` is counted with its time, for T8.
+    struct FakeHangRunner {
+        dials: AtomicUsize,
+        stops: AtomicUsize,
+        stop_at: Mutex<Option<Instant>>,
+    }
+
+    impl FakeHangRunner {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                dials: AtomicUsize::new(0),
+                stops: AtomicUsize::new(0),
+                stop_at: Mutex::new(None),
+            })
+        }
+    }
+
+    impl DirectRunner for FakeHangRunner {
+        fn public_key(&self, secret: &[u8; 32]) -> [u8; 32] {
+            let mut out = *secret;
+            for byte in &mut out {
+                *byte ^= 0xA5;
+            }
+            out
+        }
+
+        fn answer<'a>(
+            &'a self,
+            _req: DirectRunRequest,
+            ready: DirectReadySignal,
+        ) -> Pin<Box<dyn Future<Output = DirectRunnerOutcome> + Send + 'a>> {
+            Box::pin(async move {
+                ready.signal();
+                std::future::pending().await
+            })
+        }
+
+        fn dial<'a>(
+            &'a self,
+            _req: DirectRunRequest,
+        ) -> Pin<Box<dyn Future<Output = DirectRunnerOutcome> + Send + 'a>> {
+            self.dials.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { std::future::pending().await })
+        }
+
+        fn stop(&self) {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+            *self.stop_at.lock().unwrap() = Some(Instant::now());
+        }
+    }
+
+    struct DirectPair {
+        root: PathBuf,
+        alice: Bridge,
+        bob: Bridge,
+        alice_dir: PathBuf,
+        bob_dir: PathBuf,
+        alice_runner: Arc<FakeHangRunner>,
+    }
+
+    fn direct_network_report(network: u64, vpn: bool, with_direct: bool) -> Value {
+        let mut report = json!({
+            "available": true, "handle": "432", "validated": true, "captive": false,
+            "suspended": false, "blocked": false, "cellular": false, "metered": false,
+            "roaming": false,
+        });
+        if with_direct {
+            report["direct"] = json!({
+                "wifi": true, "vpn": vpn, "v4": true, "v6": false, "network": network,
+            });
+        }
+        report
+    }
+
+    /// Like `wait_for` but with a minute: pairing two real nodes under a
+    /// loaded machine (another suite running beside this one) needs room.
+    fn direct_wait_for(description: &str, mut ready: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !ready() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {description}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn direct_status_of(bridge: &Bridge) -> Value {
+        bridge.host.as_ref().unwrap().node.direct_status()
+    }
+
+    /// Two bridges linked over loopback, delivery checks paired, direct
+    /// trial on both, hanging fake runners installed, facts reported.
+    fn direct_pair() -> DirectPair {
+        let root = PathBuf::from(format!("/tmp/pw-android-{}", Uuid::new_v4().simple()));
+        let alice_dir = root.join("a");
+        let bob_dir = root.join("b");
+        let mut alice = Bridge::default();
+        let mut bob = Bridge::default();
+        let alice_runner = FakeHangRunner::new();
+        let bob_runner = FakeHangRunner::new();
+        alice.direct_runner = Some(alice_runner.clone());
+        bob.direct_runner = Some(bob_runner.clone());
+        let alice_id = invoke(&mut alice, &alice_dir, "identity", json!({}))["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let bob_id = invoke(&mut bob, &bob_dir, "identity", json!({}));
+        let bob_pub = bob_id["public_key"].clone();
+        let bob_id = bob_id["id"].as_str().unwrap().to_owned();
+        // Fixed loopback ports (bound, read, released) so both nodes can
+        // carry a route to each other from their first start, the way the
+        // node tests link their pairs. Plain mode: no discovery, no
+        // protected links, no forward secrecy -- the pairing path under
+        // test is the check channel, not the transports.
+        fn free_port() -> u16 {
+            use std::sync::atomic::AtomicU64;
+            static CALLS: AtomicU64 = AtomicU64::new(0);
+            static GIVEN: std::sync::LazyLock<Mutex<std::collections::HashSet<u16>>> =
+                std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos() as u64);
+            let call = CALLS.fetch_add(1, Ordering::SeqCst);
+            let seed = nanos ^ (u64::from(std::process::id()) << 32) ^ call;
+            let mut given = GIVEN.lock().unwrap();
+            for step in 0..18_000u64 {
+                let port = 12_000 + ((seed + step) % 18_000) as u16;
+                if given.contains(&port) {
+                    continue;
+                }
+                if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                    given.insert(port);
+                    return port;
+                }
+            }
+            panic!("no free loopback port in the fixed test range");
+        }
+        let (alice_port, bob_port) = (free_port(), free_port());
+        invoke(
+            &mut bob,
+            &bob_dir,
+            "start",
+            plain_mode(json!({"listen": format!("127.0.0.1:{bob_port}"),
+                "contacts": [invoke(&mut alice, &alice_dir, "identity", json!({}))["public_key"]],
+                "routes": [{"destination": alice_id, "via": format!("127.0.0.1:{alice_port}")}]})),
+        );
+        invoke(
+            &mut alice,
+            &alice_dir,
+            "start",
+            plain_mode(json!({"listen": format!("127.0.0.1:{alice_port}"),
+                "contacts": [bob_pub],
+                "routes": [{"destination": bob_id, "via": format!("127.0.0.1:{bob_port}")}]})),
+        );
+        // Both phones live at about 01:00 local time, outside the daily run
+        // windows: otherwise the phone with the lower tester number may start a
+        // run by itself, depending on the time of day.
+        let utc = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let mut offset = (3_600 - utc).rem_euclid(86_400);
+        if offset > 43_200 {
+            offset -= 86_400;
+        }
+        let offset = offset.to_string();
+        for (bridge, dir) in [(&mut alice, &alice_dir), (&mut bob, &bob_dir)] {
+            let revision = invoke(bridge, dir, "internet_status", json!({}))["revision"].clone();
+            invoke(
+                bridge,
+                dir,
+                "internet_configure",
+                json!({"revision": revision, "enabled": true, "mobile_data": true}),
+            );
+            invoke(
+                bridge,
+                dir,
+                "internet_network",
+                direct_network_report(7, false, true),
+            );
+            invoke(
+                bridge,
+                dir,
+                "check_set",
+                json!({"on": true, "utc_offset": offset, "phone_model": "test",
+                       "android_version": "17", "app_version": "0", "delete_results": false}),
+            );
+        }
+        direct_wait_for("delivery pairing", || {
+            alice.host.as_ref().unwrap().node.check_status()["taking_part"]
+                .as_array()
+                .is_some_and(|t| t.iter().any(|id| id == &json!(bob_id)))
+                && bob.host.as_ref().unwrap().node.check_status()["taking_part"]
+                    .as_array()
+                    .is_some_and(|t| t.iter().any(|id| id == &json!(alice_id)))
+        });
+        for bridge in [&alice, &bob] {
+            let host = bridge.host.as_ref().unwrap();
+            host.runtime.block_on(host.node.direct_set(true)).unwrap();
+        }
+        direct_wait_for("direct pairing", || {
+            direct_status_of(&alice)["taking_part"]
+                .as_array()
+                .is_some_and(|t| t.iter().any(|id| id == &json!(bob_id)))
+                && direct_status_of(&bob)["taking_part"]
+                    .as_array()
+                    .is_some_and(|t| t.iter().any(|id| id == &json!(alice_id)))
+        });
+        DirectPair {
+            root,
+            alice,
+            bob,
+            alice_dir,
+            bob_dir,
+            alice_runner,
+        }
+    }
+
+    fn direct_begin_run(pair: &DirectPair) {
+        let host = pair.alice.host.as_ref().unwrap();
+        host.runtime.block_on(host.node.direct_test_now());
+        direct_wait_for("the dial to start", || {
+            pair.alice_runner.dials.load(Ordering::SeqCst) >= 1
+        });
+    }
+
+    fn direct_assert_ended(pair: &DirectPair) {
+        direct_wait_for("the run to end as network_changed", || {
+            direct_status_of(&pair.alice)["last"]["result"] == json!("network_changed")
+        });
+        assert!(
+            pair.alice_runner.stops.load(Ordering::SeqCst) >= 1,
+            "the runner was told to stop"
+        );
+    }
+
+    fn direct_stop_pair(pair: &mut DirectPair) {
+        invoke(&mut pair.alice, &pair.alice_dir, "stop", json!({}));
+        invoke(&mut pair.bob, &pair.bob_dir, "stop", json!({}));
+        let _ = fs::remove_dir_all(&pair.root);
+    }
+
+    /// T3: after start the status shows a runner and the trial off;
+    /// a panicking runner creation gives None; a node without a runner
+    /// starts, answers and stops.
+    #[test]
+    fn runner_is_installed_and_its_failure_is_harmless() {
+        let made: Option<Arc<dyn DirectRunner>> = direct::create(|| panic!("made in a test"));
+        assert!(made.is_none());
+        let directory = TestDirectory::new();
+        let mut bridge = Bridge {
+            direct_runner: Some(FakeHangRunner::new()),
+            ..Default::default()
+        };
+        invoke(
+            &mut bridge,
+            &directory.0,
+            "start",
+            json!({"listen": "127.0.0.1:0"}),
+        );
+        let status = direct_status_of(&bridge);
+        assert_eq!(status["runner"], json!(true), "{status}");
+        assert_eq!(status["on"], json!(false), "{status}");
+        let answer = invoke(
+            &mut bridge,
+            &directory.0,
+            "internet_network",
+            direct_network_report(1, false, true),
+        );
+        assert_eq!(answer["direct_on"], json!(false), "{answer}");
+        bridge.host.as_ref().unwrap().node.direct_set_runner(None);
+        assert_eq!(direct_status_of(&bridge)["runner"], json!(false));
+        let answered = invoke(
+            &mut bridge,
+            &directory.0,
+            "request",
+            json!({"command": "status"}),
+        );
+        assert!(answered.is_object(), "{answered}");
+        invoke(&mut bridge, &directory.0, "stop", json!({}));
+        // A node that never had a runner: starts, sends and stops.
+        let other_dir = TestDirectory::new();
+        let mut other = Bridge::default();
+        let other_id = invoke(&mut other, &other_dir.0, "identity", json!({}));
+        let mut bare = Bridge {
+            direct_runner_absent: true,
+            ..Default::default()
+        };
+        invoke(
+            &mut bare,
+            &directory.0,
+            "start",
+            json!({"listen": "127.0.0.1:0"}),
+        );
+        assert_eq!(direct_status_of(&bare)["runner"], json!(false));
+        invoke(
+            &mut bare,
+            &directory.0,
+            "request",
+            json!({"command": "add_contact", "public_key": other_id["public_key"]}),
+        );
+        let queued = invoke(
+            &mut bare,
+            &directory.0,
+            "request",
+            json!({"command": "queue", "to": other_id["id"], "message": "without a runner", "ttl_ms": 3600000}),
+        );
+        assert!(
+            queued["message_id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty()),
+            "the message was not queued: {queued}"
+        );
+        invoke(&mut bare, &directory.0, "stop", json!({}));
+    }
+
+    /// Step 4: turning the switch off ends a running test before the
+    /// operation answers, through the same operation the app uses.
+    #[test]
+    fn switching_off_ends_a_run_at_once() {
+        let mut pair = direct_pair();
+        direct_begin_run(&pair);
+        let answer = invoke(
+            &mut pair.alice,
+            &pair.alice_dir,
+            "direct_set",
+            json!({"on": false}),
+        );
+        assert_eq!(answer["on"], json!(false), "{answer}");
+        assert_eq!(answer["run"], Value::Null, "{answer}");
+        assert!(pair.alice_runner.stops.load(Ordering::SeqCst) > 0);
+        assert_eq!(answer["last"]["result"], json!("stopped"), "{answer}");
+        direct_stop_pair(&mut pair);
+    }
+
+    /// T4: a bridge report that changes the facts ends a hanging run;
+    /// the same report again ends nothing.
+    #[test]
+    fn bridge_changes_end_a_run() {
+        // A higher network number ends the run.
+        let mut pair = direct_pair();
+        // The network report's answer says that the trial is on, for the app.
+        let answer = invoke(
+            &mut pair.alice,
+            &pair.alice_dir,
+            "internet_network",
+            direct_network_report(7, false, true),
+        );
+        assert_eq!(answer["direct_on"], json!(true), "{answer}");
+        direct_begin_run(&pair);
+        invoke(
+            &mut pair.alice,
+            &pair.alice_dir,
+            "internet_network",
+            direct_network_report(7, false, true),
+        );
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(
+            pair.alice_runner.stops.load(Ordering::SeqCst),
+            0,
+            "the same report again must end nothing"
+        );
+        invoke(
+            &mut pair.alice,
+            &pair.alice_dir,
+            "internet_network",
+            direct_network_report(8, false, true),
+        );
+        direct_assert_ended(&pair);
+        direct_stop_pair(&mut pair);
+        // VPN on ends the run.
+        let mut pair = direct_pair();
+        direct_begin_run(&pair);
+        invoke(
+            &mut pair.alice,
+            &pair.alice_dir,
+            "internet_network",
+            direct_network_report(7, true, true),
+        );
+        direct_assert_ended(&pair);
+        direct_stop_pair(&mut pair);
+        // Internet chat off ends the run at once (the configure push).
+        let mut pair = direct_pair();
+        direct_begin_run(&pair);
+        let revision = invoke(
+            &mut pair.alice,
+            &pair.alice_dir,
+            "internet_status",
+            json!({}),
+        )["revision"]
+            .clone();
+        invoke(
+            &mut pair.alice,
+            &pair.alice_dir,
+            "internet_configure",
+            json!({"revision": revision, "enabled": false, "mobile_data": true}),
+        );
+        direct_assert_ended(&pair);
+        direct_stop_pair(&mut pair);
+        // A report without `direct` (no network) ends the run.
+        let mut pair = direct_pair();
+        direct_begin_run(&pair);
+        invoke(
+            &mut pair.alice,
+            &pair.alice_dir,
+            "internet_network",
+            direct_network_report(7, false, false),
+        );
+        direct_assert_ended(&pair);
+        direct_stop_pair(&mut pair);
+    }
+
+    /// T5 (guard): without the direct-test feature the only direct operations
+    /// are the switch's three; it is off, also after an update, and nothing
+    /// is written for somebody who never turns it on.
+    #[cfg(not(feature = "direct-test"))]
+    #[test]
+    fn shipped_bridge_has_only_the_switch_operations() {
+        let directory = TestDirectory::new();
+        let mut bridge = Bridge::default();
+        invoke(
+            &mut bridge,
+            &directory.0,
+            "start",
+            json!({"listen": "127.0.0.1:0"}),
+        );
+        for (operation, payload) in [
+            (
+                "direct_test_relay",
+                json!({"url": "https://127.0.0.1:9", "quic_port": 9, "cert": "00"}),
+            ),
+            (
+                "direct_probe",
+                json!({"mode": "pair", "expect": [], "host": "localhost", "seconds": 1}),
+            ),
+            ("direct_probe_result", json!({})),
+            ("direct_purge", json!({"all": true})),
+            ("direct_stop", json!({})),
+        ] {
+            let refused = match bridge.dispatch(&directory.0, operation, &payload.to_string()) {
+                Ok(_) => panic!("{operation} was accepted"),
+                Err(error) => error,
+            };
+            assert_eq!(
+                refused.to_string(),
+                "unknown native operation",
+                "{operation}"
+            );
+        }
+        // Not a valid request: refused before the node (or answered not-ok).
+        if let Ok(answer) = bridge.dispatch(
+            &directory.0,
+            "request",
+            &json!({"command": "direct_set"}).to_string(),
+        ) {
+            assert!(!answer.ok, "direct_set reached the node");
+        }
+        let status = invoke(&mut bridge, &directory.0, "direct_status", json!({}));
+        assert_eq!(status["on"], json!(false), "{status}");
+        assert_eq!(status["run"], Value::Null, "{status}");
+        // The real shipped runner is installed at start (T3 injects a fake;
+        // this is the place that proves the process-wide one exists).
+        assert_eq!(status["runner"], json!(true), "{status}");
+        // Not while "Help test delivery" is off.
+        if let Ok(answer) =
+            bridge.dispatch(&directory.0, "direct_set", &json!({"on": true}).to_string())
+        {
+            assert!(!answer.ok, "turned on without the delivery check");
+        }
+        let test = invoke(&mut bridge, &directory.0, "direct_test_now", json!({}));
+        assert_eq!(test["outcome"], json!("unavailable"), "{test}");
+        let off = invoke(
+            &mut bridge,
+            &directory.0,
+            "direct_set",
+            json!({"on": false}),
+        );
+        assert_eq!(off["on"], json!(false), "{off}");
+        assert!(
+            !directory.0.join("control.sock.check/direct").exists(),
+            "the shipped bridge wrote direct state"
+        );
+        invoke(&mut bridge, &directory.0, "stop", json!({}));
+    }
+
+    /// With the feature: no runner before `direct_test_relay`, and any
+    /// non-local relay host is refused.
+    #[cfg(feature = "direct-test")]
+    #[test]
+    fn direct_test_relay_is_required_and_local_only() {
+        let directory = TestDirectory::new();
+        let mut bridge = Bridge::default();
+        invoke(
+            &mut bridge,
+            &directory.0,
+            "start",
+            json!({"listen": "127.0.0.1:0"}),
+        );
+        let status = invoke(&mut bridge, &directory.0, "direct_status", json!({}));
+        assert_eq!(status["runner"], json!(false), "{status}");
+        let refused = match bridge.dispatch(
+            &directory.0,
+            "direct_test_relay",
+            &json!({"url": "https://example.com:443", "quic_port": 7842, "cert": "00"}).to_string(),
+        ) {
+            Ok(_) => panic!("a non-local relay was accepted"),
+            Err(error) => error,
+        };
+        assert!(!refused.to_string().contains("example"), "{refused}");
+        // Finding 5: a userinfo trick must not pass as local either.
+        let refused = match bridge.dispatch(
+            &directory.0,
+            "direct_test_relay",
+            &json!({"url": "https://localhost:1@example.com:443", "quic_port": 7842, "cert": "00"})
+                .to_string(),
+        ) {
+            Ok(_) => panic!("a userinfo relay URL was accepted"),
+            Err(error) => error,
+        };
+        assert!(!refused.to_string().contains("example"), "{refused}");
+        let status = invoke(&mut bridge, &directory.0, "direct_status", json!({}));
+        assert_eq!(status["runner"], json!(false), "{status}");
+        // Turning it on without a runner is refused, one way or the other.
+        if let Ok(answer) =
+            bridge.dispatch(&directory.0, "direct_set", &json!({"on": true}).to_string())
+        {
+            assert!(!answer.ok, "direct_set succeeded without a runner");
+        }
+        let made = invoke(
+            &mut bridge,
+            &directory.0,
+            "direct_test_relay",
+            json!({"url": "https://127.0.0.1:9", "quic_port": 9, "cert": "00"}),
+        );
+        assert_eq!(made, json!({"runner": true}));
+        let status = invoke(&mut bridge, &directory.0, "direct_status", json!({}));
+        assert_eq!(status["runner"], json!(true), "{status}");
+        invoke(&mut bridge, &directory.0, "stop", json!({}));
+    }
+
+    /// T6: unwinding is on, and no panic setting hides in the workspace
+    /// files. (The abort profile refusing to build is checked by hand:
+    /// `cargo check -p pathweft-android --config 'profile.dev.panic="abort"'`.)
+    #[test]
+    fn abort_is_refused() {
+        if !cfg!(panic = "unwind") {
+            panic!("the trial needs unwinding");
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+        assert!(!manifest.contains("panic"), "root Cargo.toml sets panic");
+        for name in ["config.toml", "config"] {
+            let config = root.join(".cargo").join(name);
+            if let Ok(text) = fs::read_to_string(&config) {
+                assert!(!text.contains("panic"), ".cargo/{name} sets panic");
+            }
+        }
+    }
+
+    /// T7 (guard): no logger installation and no JNI context anywhere in
+    /// the three crates. The banned words are built from parts so this
+    /// test does not match itself.
+    #[test]
+    fn no_logger_and_no_jni_context() {
+        let banned: Vec<String> = [
+            format!("{}_logger", "set"),
+            ["tracing_", "subscriber"].concat(),
+            ["install_android_jni_", "context"].concat(),
+            ["initialize_android_", "context"].concat(),
+            format!("{}_boxed_logger", "set"),
+            ["set_global_", "default"].concat(),
+            ["subscriber::set_", "global_default"].concat(),
+        ]
+        .to_vec();
+        let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut stack = vec![
+            crate_dir.join("src"),
+            crate_dir.join("../pathweft-node/src"),
+            crate_dir.join("../pathweft-iroh-trial/src"),
+        ];
+        let mut files = 0;
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    files += 1;
+                    let text = fs::read_to_string(&path).unwrap();
+                    for word in &banned {
+                        assert!(
+                            !text.contains(word.as_str()),
+                            "a banned call appeared in a trial crate source"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(files > 10, "only {files} sources scanned");
+        assert!(crate_dir.join("src/direct.rs").exists());
+    }
+
+    /// T8: `stop` ends the runner before the internet service ends,
+    /// and a following start works.
+    #[test]
+    fn stop_ends_the_runner_before_internet() {
+        let mut pair = direct_pair();
+        direct_begin_run(&pair);
+        let shared = pair
+            .alice
+            .host
+            .as_ref()
+            .unwrap()
+            .internet
+            .as_ref()
+            .unwrap()
+            .shared
+            .clone();
+        let runner = pair.alice_runner.clone();
+        let watcher = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !shared.is_closed() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the internet service never ended"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let at_stop = runner.stop_at.lock().unwrap().to_owned();
+            (Instant::now(), at_stop)
+        });
+        invoke(&mut pair.alice, &pair.alice_dir, "stop", json!({}));
+        let (internet_closed_at, runner_stopped_at) = watcher.join().unwrap();
+        let runner_stopped_at = runner_stopped_at.expect("the runner was never told to stop");
+        assert!(
+            runner_stopped_at <= internet_closed_at,
+            "the internet service ended before the runner was told to stop"
+        );
+        let restarted = invoke(
+            &mut pair.alice,
+            &pair.alice_dir,
+            "start",
+            json!({"listen": "127.0.0.1:0"}),
+        );
+        assert!(restarted.is_object(), "{restarted}");
+        invoke(&mut pair.alice, &pair.alice_dir, "stop", json!({}));
+        invoke(&mut pair.bob, &pair.bob_dir, "stop", json!({}));
+        let _ = fs::remove_dir_all(&pair.root);
     }
 
     /// delivery check (E-101): the app's phone values come with the start and with a change of

@@ -6,8 +6,8 @@ import java.net.ServerSocket
 /** Stable next-hop addresses for this process; an unused slot has no open listener. */
 internal class BleLinkSlots(capacity: Int) {
     companion object {
-        /** Two accepted and two dialled links (design E-40 section 2). */
-        const val MAX_CAPACITY = 4
+        /** One name for each link the phone can be set to hold (E-100). */
+        const val MAX_CAPACITY = BleLinkLimits.MAX_TOTAL
     }
 
     class Lease internal constructor(val port: Int)

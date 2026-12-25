@@ -10,6 +10,7 @@ import android.os.Bundle
 import android.os.Process
 import android.util.Base64
 import org.json.JSONObject
+import java.io.File
 import java.util.concurrent.TimeUnit
 
 /** Debug APK only. No network control listener; only the ADB shell/app UID may call. */
@@ -34,8 +35,14 @@ class DebugControlProvider : ContentProvider() {
                 while (PathweftService.active && android.os.SystemClock.elapsedRealtime() < deadline) Thread.sleep(20)
                 check(!PathweftService.active) { "Foreground service did not stop" }
             }
+            // iroh trial (D-97) step 3: direct_* and check_set go straight to the
+            // native bridge (the debug build only); NodeController gets no new
+            // operation (section 4.4).
+            if (method.startsWith("direct_") || method == "check_set") {
+                JSONObject(NativeBridge.call(
+                    File(requireNotNull(context).filesDir, "pathweft").absolutePath, method, payload.toString()))
+            } else if (method == "chat" && payload.optString("command") in setOf("group_send", "group_retract")) {
             // "chat": what the built-in group chat asks the node for (group_create, group_add, group_send and so on).
-            if (method == "chat" && payload.optString("command") in setOf("group_send", "group_retract")) {
                 // Use the composer's pending path, including its bounded number check.
                 val post = java.util.concurrent.CompletableFuture<JSONObject>()
                 val draft = if (payload.optString("command") == "group_send") payload.optString("text") else null

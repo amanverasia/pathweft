@@ -2,7 +2,7 @@
 
 **What this is.** How other apps use Pathweft: encrypted app channels, owner approval of each app inside the Pathweft app, and the Android and desktop ways to ask. Design started with the owner on 18 November 2026.
 
-**Status, 22 Nov 2026 (updated 4 Dec 2026).** The desktop and Android prototypes have app channels and approval, edit and revoke for one channel and selected contacts. Two-app approval checks passed on the Android emulator (by touch, twice under identity v2, 21 Nov) and on the Moto g52 (Android 16, 21 Nov, LAN mode over USB from the M4). The approval proof has not been rerun on the Moto's new LineageOS 24 build or on the Pixel, nor over Bluetooth. Per-app storage limits, expiry, background wake and the stable SDK were decided on 1 Dec 2026 (decision 8, D-7). The app requests are written down as a versioned protocol in [app-protocol](app-protocol.md) (E-17 part 1, 4 Dec 2026; preview). Per-app shares, expiry and queued app sends are built in the node and CLI (4 Dec 2026: E-15 part 1, E-16), and Android's App access space screen and uninstall cleanup passed on the emulator (E-15 part 2); Android's new `queue`, `outbox`, `outbox_cancel` and `outbox_forget` provider operations and the cancel on revoke and uninstall are JVM-tested only, while wake and the stable SDK are not built yet (PENDING E-8, E-17).
+**Status, 22 Nov 2026 (updated 4 Dec 2026).** The desktop and Android prototypes have app channels and approval, edit and revoke for one channel and selected contacts. Two-app approval checks passed on the Android emulator (by touch, twice under identity v2, 21 Nov) and on the Moto g52 (Android 16, 21 Nov, LAN mode over USB from the M4). The approval proof has not been rerun on the Moto's new LineageOS 24 build or on the Pixel, nor over Bluetooth. Per-app storage limits, expiry, background wake and the stable SDK were decided on 1 Dec 2026 (decision 8, D-7). The app requests are written down as a versioned protocol in [app-protocol](app-protocol.md) (E-17 part 1, 4 Dec 2026; preview). Per-app shares, expiry and queued app sends are built in the node and CLI (4 Dec 2026: E-15 part 1, E-16), and Android's App access space screen and uninstall cleanup passed on the emulator (E-15 part 2); Android's new `queue`, `outbox`, `outbox_cancel` and `outbox_forget` provider operations and the cancel on revoke and uninstall are JVM-tested only, while wake and the stable SDK are not built yet ([PENDING](../PENDING.md) E-8, E-17).
 
 ## Try app channels on the desktop
 
@@ -71,7 +71,7 @@ Run `python3 scripts/app_access_demo.py --binary target/debug/pathweft` for the 
 
 ## Group status for apps (D-39)
 
-An app can ask which groups of its own channel exist and whether the owner needs to act. It is built for the desktop node and, since 7 December 2026, for the Android provider too (see [Group status on Android](#group-status-on-android-d-39-7-december-2026)). On Android it passed its JVM, native bridge and emulator tests (a Linux test computer emulator pw37, API 37, 7 December 2026); it has not run on a phone.
+An app can ask which groups of its own channel exist and whether the owner needs to act. It is built for the desktop node and, since 7 December 2026, for the Android provider too (see [Group status on Android](#group-status-on-android-d-39-7-december-2026)). On Android it passed its JVM, native bridge and emulator tests (office-linux emulator pw37, API 37, 7 December 2026); it has not run on a phone.
 
 **The groups permission.** It is off for every app. Only the owner turns it on, for an app that is already approved, with a command on the owner socket. It changes no contact in the grant. Approving the app again leaves it as it was. Revoking the app removes it, and a new request starts with it off.
 
@@ -151,7 +151,7 @@ Each delivery has only `member` and `state`: `queued`, `in_flight`, `unconfirmed
 
 Results by date are in [Tests and evidence](#tests-and-evidence-android-approval).
 
-Identity v2 (19 November 2026): contact choices on the **App access** screen use the node IDs the Rust bridge returns for each saved contact (a node ID is derived from both keys of the identity and the app never computes it). A saved contact the bridge refuses, such as an old 64-hex key, shows the bridge's message. When the owner starts fresh after an older identity, the saved approvals are set aside (kept under a `set_aside_<folder>` entry) and apps ask again. See Android.
+Identity v2 (19 November 2026): contact choices on the **App access** screen use the node IDs the Rust bridge returns for each saved contact (a node ID is derived from both keys of the identity and the app never computes it). A saved contact the bridge refuses, such as an old 64-hex key, shows the bridge's message. When the owner starts fresh after an older identity, the saved approvals are set aside (kept under a `set_aside_<folder>` entry) and apps ask again. See [Android](android.md#identity-v2-on-android-19-november-2026).
 
 The requesting app asks for access. Open **App access** inside Pathweft, or tap the request notification when notifications are enabled. Select the app, choose which of your pinned contacts it can message, and tap **Approve**. Return to the same screen to edit the contacts or revoke the approval. Choose an empty list to grant access to zero contacts.
 
@@ -187,7 +187,7 @@ Current limits of `queue` and `outbox` (4 Dec 2026):
 
 ### Group status on Android (D-39, 7 December 2026)
 
-**Built in Kotlin and the Rust bridge. Passed JVM and native bridge tests and, on the emulator pw37 of a Linux test computer (API 37) on 7 December 2026, the instrumented test `GroupsUiTest#d_appGroupsSwitchGatesGroupStatus` (off by default, answered while on, refused again when off, revoked). Not run on a phone.**
+**Built in Kotlin and the Rust bridge. Passed JVM and native bridge tests and, on the office-linux emulator pw37 (API 37) on 7 December 2026, the instrumented test `GroupsUiTest#d_appGroupsSwitchGatesGroupStatus` (off by default, answered while on, refused again when off, revoked). Not run on a phone.**
 
 - **The switch.** An approved app has a **Groups** switch in its review dialog on the **App access** screen. It is off after approval. It changes at once and changes no contact in the grant. A pending app has no switch, so it cannot be given the permission. Approving again keeps the switch as it was. Revoking removes it with the rest of the record, so a new request starts with it off. The app list shows "Groups on" in the row of an app that has it.
 - **The request.** `group_status` takes an optional `start`, a whole number from 0 up. Any other field, or a negative or non-numeric `start`, is refused like every other unknown field. Without the switch the app hears `app has no groups permission`, the same words as on the desktop, and the answer names no group. A pending or unknown app hears the usual "not approved" answer.
@@ -197,7 +197,7 @@ Current limits of `queue` and `outbox` (4 Dec 2026):
 
 ### Group operations on Android (15 December 2026)
 
-**Built in Kotlin and Rust. The Rust node, bridge and CLI tests and the JVM tests pass on a Linux workstation. On a Linux test computer (16 December, `f137a3d`) the four APKs build for both CPU types with 310 of 310 JVM tests and no lint errors, and two fresh passes on emulator pw37 succeed: the uninstall test, the contact picker at its limit, the full instrumented suite, `GroupsUiTest#d_appGroupsSwitchGatesGroupStatus` with a probe app that creates, writes and reads its own group, and the approval demo. Not run on a phone.** Report
+**Built in Kotlin and Rust. The Rust node, bridge and CLI tests and the JVM tests pass on amans-workstation. On office-linux (16 December, `f137a3d`) the four APKs build for both CPU types with 310 of 310 JVM tests and no lint errors, and two fresh passes on emulator pw37 succeed: the uninstall test, the contact picker at its limit, the full instrumented suite, `GroupsUiTest#d_appGroupsSwitchGatesGroupStatus` with a probe app that creates, writes and reads its own group, and the approval demo. Not run on a phone.** [Report](../work/e7-android-app-groups-2026-12-15.json)
 
 The Groups switch now lets an approved Android app use groups of its own package, as [on the desktop](#desktop-group-history-and-delivery). An app whose switch was already on gets these operations too. The switch's text in Pathweft says so.
 
@@ -225,14 +225,14 @@ The Groups switch now lets an approved Android app use groups of its own package
 
 ### Built-in Android chat (15 December 2026)
 
-The built-in chat uses the same restricted operation parser through the private, in-process Android host. The host fixes the channel to the installed package and supplies the selected contact only for an invitation. `group_activity` is for the built-in chat only; the provider does not offer it.
+The [built-in chat](android.md#built-in-group-chat-15-december-2026) uses the same restricted operation parser through the private, in-process Android host. The host fixes the channel to the installed package and supplies the selected contact only for an invitation. `group_activity` is for the built-in chat only; the provider does not offer it.
 
 - `group_create` signs the group name and the host's channel. `group_add` needs an admin and a granted, pinned, unblocked contact. It proposes an invitation; the recipient still decides in Pathweft.
 - `group_messages` starts with the latest 32 visible rows in the order of writing (E-72, [as above](#desktop-group-history-and-delivery)). Pass `next_start` as `start` for older rows. For the built-in chat only, the reply also has `last_arrived`, the ID of the visible row that arrived last, and the chat may pass such an ID back as `since`; the reply then has `earlier`, how many visible texts of other members (not retracted) arrived after it and stand above a visible row that arrived no later than it, `earlier_ids`, the `message_id`s of all of them on any page (at most 256; added in the E-72 review, a caller that does not know it ignores it), and each such row on the page has `earlier: true`. `earlier` counts only rows that arrived after `since`: a row that was there already and moved up, because a message that arrived later had seen it, is not counted. A `since` that names no visible row (forgotten, its author blocked, pruned) gives neither `earlier` nor `earlier_ids`. Another app gets none of these fields and is refused if it passes `since`. A retracted message has no text. Control records and blocked authors are omitted. Only the sender's visible texts can include `deliveries`: a list of `member` and `state` from the retained outbox record, including `skipped` without the private reason. An empty list means there were no recipients. Missing delivery history makes no claim about receipt. For the built-in chat only (D-56 step 2, 16 Dec 2026), an entry also has `left` (when and over what the copy first left, see [group messages](group-messages-spec.md#structure-of-one-group-outbox-record)) and `confirmed_ms` (when its receipt came) once they are known. Android's bridge tells the node so for the channel `com.pathweft.app`, which no other app can have; another app never gets them, because they are about the person's network.
 - `group_activity` takes a group ID and returns the last visible row in the order of writing, the one the chat shows at its bottom, as a preview (or `null`) and the retained, visible incoming message IDs for local unread counts. The counts go by ID, so the order does not change them. It requires the same channel and membership as a chat page. A retraction can leave a placeholder but never contributes to the count.
 - `group_send` and `group_retract` require current membership. A retraction needs a visible target and author or admin authority. Check `queued` even on a successful reply: `false` means the write was refused or deferred. `fanout_copies` counts queued copies, not receipts.
 
-Personal conversations in Inbox use a separate, owner-only `personal_messages` host call. It reads retained personal texts from the inbox and outbox, not app channels or protocol traffic. It is not an app operation, with or without the Groups switch. Since D-56 step 2 a row of the person's own text also has `left` and `confirmed_ms` once they are known, and `gave_up: true` when it was sent but its lifetime ended without a receipt ([outbox](outbox.md#when-a-text-left-and-was-confirmed-d-56-step-2-no-new-version)).
+Personal conversations in [Inbox](android.md#inbox-and-notifications-15-december-2026) use a separate, owner-only `personal_messages` host call. It reads retained personal texts from the inbox and outbox, not app channels or protocol traffic. It is not an app operation, with or without the Groups switch. Since D-56 step 2 a row of the person's own text also has `left` and `confirmed_ms` once they are known, and `gave_up: true` when it was sent but its lifetime ended without a receipt ([outbox](outbox.md#when-a-text-left-and-was-confirmed-d-56-step-2-no-new-version)).
 
 ### Limits of the outbox (D-16)
 
@@ -241,7 +241,7 @@ Decided by the owner and built on 4 Dec 2026. An app's finished sends (delivered
 - **Caps.** One app holds at most **8** outbox entries and all apps together at most **24**. Every entry counts in any state. At a cap, `queue` fails with a clear error, saves nothing and does not use up a forward-secrecy message number. The person's own entries are not limited, so at least 40 of the 64 places stay for them and the node.
 - **Cleanup.** A finished entry is removed automatically 24 hours after it finished, only while the device clock is set. An entry still waiting is never removed.
 - **Cancel and forget.** `outbox_cancel` and `outbox_forget` (above) let an app give places back sooner. They reach only that app's own entries.
-- **Revoke and uninstall.** Revoking an app, or Android reporting it uninstalled, cancels its waiting entries (`queued`, `in_flight`, `unconfirmed`). They are then removed 24 hours later. Removing only a contact from a grant cancels nothing. Approving the app again does not bring the cancelled entries back. On Android the cancel is saved first and sent to the node when the network runs, like the uninstall cleanup of the inbox.
+- **Revoke and uninstall.** Revoking an app, or Android reporting it uninstalled, cancels its waiting entries (`queued`, `in_flight`, `unconfirmed`). They are then removed 24 hours later. Removing only a contact from a grant cancels nothing. Approving the app again does not bring the cancelled entries back. Android saves the revoke and the pending cancel together. Even after reapproval, the worker must finish that cancel and save its acknowledgement before accepting another queue for the app.
 
 The `inbox` reply also has `expired`: how many of this app's messages were deleted for age since the node started (kept in memory, so a node restart resets it to 0; added 4 Dec 2026, E-15). The provider passes the node's reply through unchanged, so Android apps see it. On the Android 17 emulator (4 Dec 2026, twice) an approved app's reply carried `expired: 0` and no `shares`; a non-zero count was not seen on Android, since that needs a day of running time plus 7 days.
 
@@ -261,15 +261,15 @@ Build the same four debug APKs with `-PpathweftIsolatedApproval=true` and select
 
 To rehearse a handset run, install the same four isolated APKs on a disposable Android 17 emulator and run `python3 scripts/android_approval_demo.py --serial "$serial" --binary target/debug/pathweft --isolated`. This uses emulator networking instead of LAN addresses; the option refuses anything that is not an Android 17 emulator. Each APK carries both the arm64-v8a and x86_64 native libraries; the x86_64 emulator loads only the x86_64 one, so an emulator run does not exercise the arm64 library, Android 16 or the LAN path. Use the same APK files on the handset.
 
-**Control path.** Use USB adb from the M4 with `--handset-lan` as the proven fallback: on 21 Nov, `adb reverse` lost frames that the phone wrote and closed at once (which is how Pathweft sends), so receipts never arrived, and the M1's adb server dropped its wireless connection several times. On 22 Nov the M1 did drive both phones over wireless adb, using its own adb server on port 5038 (not part of the approval proof). No source explains why wireless worked then, so check before trusting either path (CONTEXT).
+**Control path.** Use USB adb from the M4 with `--handset-lan` as the proven fallback: on 21 Nov, `adb reverse` lost frames that the phone wrote and closed at once (which is how Pathweft sends), so receipts never arrived, and the M1's adb server dropped its wireless connection several times. On 22 Nov the M1 did drive both phones over wireless adb, using its own adb server on port 5038 (not part of the approval proof). No source explains why wireless worked then, so check before trusting either path ([CONTEXT](../CONTEXT.md#standing-rules)).
 
 ### Tests and evidence (Android approval)
 
 | Date | Where | Result | Report |
 |---|---|---|---|
 | 19 Nov | Moto g52, Android 16 / LineageOS 23.2, office LAN, single-key identity | Passed: request notification, app and contact restrictions, encrypted delivery with receipts both ways, edits, revocation, state after a restart | superseded by identity v2 |
-| 21 Nov | Android 17 emulator (office Linux), identity v2, touch entry into **App access** | Three rehearsals passed (two fresh installs, one repeat); whole instrumentation suite twice: 9 passed, 9 skipped by design | report |
-| 21 Nov | Moto g52, Android 16 / LineageOS 23.2, identity v2, LAN mode, USB adb from the M4 | Passed twice (fresh install, then the same install; 60 s and 62 s). Packages uninstalled afterwards | report |
+| 21 Nov | Android 17 emulator (office Linux), identity v2, touch entry into **App access** | Three rehearsals passed (two fresh installs, one repeat); whole instrumentation suite twice: 9 passed, 9 skipped by design | [report](../work/android-v2-emulator-2026-11-21.json) |
+| 21 Nov | Moto g52, Android 16 / LineageOS 23.2, identity v2, LAN mode, USB adb from the M4 | Passed twice (fresh install, then the same install; 60 s and 62 s). Packages uninstalled afterwards | [report](../work/android-v2-emulator-2026-11-21.json) |
 | not run | Moto LineageOS 24 build, Pixel 9a, Bluetooth path | not yet run | |
 
 Two runs on one phone over LAN, with USB adb for control, is the total handset evidence.
@@ -295,7 +295,7 @@ The run found and fixed two display bugs: the conversation heading was clipped n
 
 ## App shares and expiry (E-15)
 
-Built 4 December 2026 in the node and CLI (E-15 part 1), from decision 8 and two owner choices made that day. The Android part (E-15 part 2, same day) shows each app's share on the App access screen and deletes an uninstalled app's messages; both passed twice on the Android 17 emulator (android).
+Built 4 December 2026 in the node and CLI (E-15 part 1), from decision 8 and two owner choices made that day. The Android part (E-15 part 2, same day) shows each app's share on the App access screen and deletes an uninstalled app's messages; both passed twice on the Android 17 emulator ([android](android.md#app-inbox-space-and-uninstall-cleanup-e-15-part-2-4-december-2026)).
 
 - **Shares:**
   - Each app channel may hold at most 16 messages and 512 KiB.
@@ -352,7 +352,7 @@ Pathweft is the platform; chat and other apps are built on it, by us or by anyon
 
 5. **Size: larger items now, live connections later.** Pathweft splits larger items (up to a few megabytes at first) into pieces, sends them with recovery for lost pieces, and reassembles them. Apps receive **path information** (link types on the path, rough speed, estimated transfer time, whether a slow radio is involved) and decide what to do and tell the user. Pathweft paces large transfers on shared slow radios for fairness but does not refuse them. Live connections (voice/video streams) come later, offered wherever the path can actually carry them.
 
-6. **Groups, in order (decided 18 November 2026).** First **announcement channels** (called feeds in code; [spec](feeds-spec.md)): one admin (initially the owner), every post signed by the admin, anyone may read. Then **private groups**: roles, and a signed membership log. The first version sends sealed copies to each member, with no shared group key (see [groups](groups.md), decision 1; a shared key may be added later for large groups; research notes). Later: forward-secret encryption for small sensitive groups, open discussion channels, and encrypted "blind" storage on the backbone. Signing keys are a new building block that both need.
+6. **Groups, in order (decided 18 November 2026).** First **announcement channels** (called feeds in code; [spec](feeds-spec.md)): one admin (initially the owner), every post signed by the admin, anyone may read. Then **private groups**: roles, and a signed membership log. The first version sends sealed copies to each member, with no shared group key (see [groups](groups.md), decision 1; a shared key may be added later for large groups; [research notes](research/research-groups.md)). Later: forward-secret encryption for small sensitive groups, open discussion channels, and encrypted "blind" storage on the backbone. Signing keys are a new building block that both need.
 
 7. **Groups through the app interface (decided 1 December 2026, D-6).** A group belongs to the app that created it, and only that app sees it; the Pathweft app lists every group. Joining a group and accepting a member's changed key are confirmed only in the Pathweft app, never by the group's app alone. Groups need their own **groups** permission (the first piece, a read-only `group_status` on the desktop, was built on 7 December 2026 as D-39; see [Group status for apps](#group-status-for-apps-d-39)). An app adds only its granted contacts, up to 32 contacts per grant (D-17). Personal blocking is one list in Pathweft, applied before any app sees a message. Details: [groups](groups.md) decisions 11 to 13.
 
@@ -365,4 +365,4 @@ Pathweft is the platform; chat and other apps are built on it, by us or by anyon
 
 ## Open questions
 
-None for the app interface. Limiting reach by area stays parked (later stages in PENDING). Group moderation and blocking were decided on 1 December 2026 ([groups](groups.md) decisions 11 and 12).
+None for the app interface. Limiting reach by area stays parked (later stages in [PENDING](../PENDING.md)). Group moderation and blocking were decided on 1 December 2026 ([groups](groups.md) decisions 11 and 12).

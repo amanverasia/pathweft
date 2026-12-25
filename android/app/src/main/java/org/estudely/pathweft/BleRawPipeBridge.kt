@@ -67,6 +67,8 @@ internal class BleRawPipeBridge(
     private val radioWriteTimeoutMs: Long = RADIO_WRITE_TIMEOUT_MS,
     private val kind: String = "ble",
     private val transport: String? = null,
+    /** Bytes that crossed the radio: true for received ones. */
+    private val moved: (inbound: Boolean, count: Int) -> Unit = { _, _ -> },
 ) : Closeable {
     companion object {
         const val ADAPTER_PROTOCOL_VERSION = 1
@@ -151,6 +153,9 @@ internal class BleRawPipeBridge(
     private val stopping = AtomicBoolean(false)
     private val localRef = AtomicReference<RawPipeStream?>(null)
     @Volatile private var alsoOn: String? = null
+    private val why = AtomicReference<String?>(null)
+    /** Why the link ended, for test runs; the first cause counts. */
+    val endReason: String get() = why.get() ?: "closed_here"
     private val factory = Executors.defaultThreadFactory()
     private val watchdog = Executors.newSingleThreadScheduledExecutor { task ->
         factory.newThread(task).apply {
@@ -187,7 +192,7 @@ internal class BleRawPipeBridge(
                     attachDeadline.cancel(false)
                 }
             } catch (_: Exception) {
-                if (!stopping.get()) event("attach_failed")
+                if (!stopping.get()) { because("attach_failed"); event("attach_failed") }
                 close()
                 return@thread
             }
@@ -204,18 +209,26 @@ internal class BleRawPipeBridge(
                 try {
                     while (!stopping.get()) {
                         val n = pipe.inputStream.read(outBuf)
-                        if (n <= 0) break
-                        val deadline = watchdog.schedule({ close() }, radioWriteTimeoutMs, TimeUnit.MILLISECONDS)
+                        if (n <= 0) {
+                            because("node_closed")
+                            break
+                        }
+                        val deadline = watchdog.schedule({ because("radio_write_stalled"); close() },
+                            radioWriteTimeoutMs, TimeUnit.MILLISECONDS)
                         try {
                             radioOutput.write(outBuf, 0, n)
                             radioOutput.flush()
+                            moved(false, n)
                             event("outbound")
                         } finally {
                             deadline.cancel(false)
                         }
                     }
-                } catch (_: Exception) {
-                    if (!stopping.get()) event("link_write_failed")
+                } catch (failure: Exception) {
+                    if (!stopping.get()) {
+                        because("radio_write_failed: " + BleTrace.clean(failure.message))
+                        event("link_write_failed")
+                    }
                 } finally {
                     finish()
                 }
@@ -227,10 +240,13 @@ internal class BleRawPipeBridge(
                 while (!stopping.get()) {
                     val n = radioInput.read(inBuf)
                     if (n <= 0) {
+                        because("radio_closed")
                         pipe.shutdownOutput()
                         break
                     }
-                    val deadline = watchdog.schedule({ close() }, localTimeoutMs, TimeUnit.MILLISECONDS)
+                    moved(true, n)
+                    val deadline = watchdog.schedule({ because("node_stalled"); close() },
+                        localTimeoutMs, TimeUnit.MILLISECONDS)
                     try {
                         pipe.outputStream.write(inBuf, 0, n)
                         pipe.outputStream.flush()
@@ -239,13 +255,18 @@ internal class BleRawPipeBridge(
                         deadline.cancel(false)
                     }
                 }
-            } catch (_: Exception) {
-                if (!stopping.get()) event("link_read_failed")
+            } catch (failure: Exception) {
+                if (!stopping.get()) {
+                    because("radio_read_failed: " + BleTrace.clean(failure.message))
+                    event("link_read_failed")
+                }
             } finally {
                 finish()
             }
         }
     }
+
+    private fun because(reason: String) { why.compareAndSet(null, reason) }
 
     /** The link is over, on one side or the other. */
     private fun finish() {

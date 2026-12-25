@@ -108,6 +108,8 @@ class PathweftService : Service() {
                     } else {
                         // delivery check (D-94)
                         DeliveryCheck.serviceStarted()
+                        // iroh trial (D-97)
+                        DirectCheck.serviceStarted()
                         if (bluetooth) {
                             // A refusal shows on the screen, as the state of Bluetooth.
                             try { NodeController.submit("ble_start", JSONObject().put("central", central).put("wait", true)) }

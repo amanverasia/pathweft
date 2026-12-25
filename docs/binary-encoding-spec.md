@@ -7,15 +7,15 @@
 
 Today, Pathweft sends network messages as **JSON** (JavaScript Object Notation: human-readable text with field names, quotes, brackets, and commas). Inside JSON, encrypted data is written as a list of decimal numbers separated by commas, which makes every encrypted byte take about 3.6 to 4 bytes on the wire. That works on fast Wi-Fi and Bluetooth during early testing, but it is far too large for **LoRa** (Long Range radio: a low-power radio that sends tiny packets slowly over long distances).
 
-This specification designs **Pathweft Wire v2** for PENDING item E-6:
+This specification designs **Pathweft Wire v2** for [PENDING item E-6](../PENDING.md):
 
 1. **A compact, versioned binary format.** Raw bytes replace text labels, hex strings, and number arrays. Typical messages shrink by **5× to 20×**, without changing Pathweft's cryptography or message ceilings.
 2. **Hop-by-hop packet splitting (fragmentation and reassembly).** Messages larger than a slow radio's single-packet limit are split cleanly into numbered pieces and put back together at the next device.
 3. **Restart-safe duplicate checks (persistent replay handling).** Nodes remember recent authenticated messages on disk so an attacker cannot trick a restarted phone or relay into repeating old actions.
 
-**Related documents:** [protocol](protocol.md), [protected links](protected-links-spec.md), Bluetooth LE link, Android BLE, [discovery spec](discovery-spec.md), [discovery decisions](discovery.md), [relay mailbox spec](relay-mailbox-spec.md), [mailbox invites](mailbox-invites-spec.md), [feeds spec](feeds-spec.md), [inbox](inbox.md), [outbox](outbox.md), [relays and storage](relays-and-storage.md), [app interface](app-interface.md), [identity v2](identity-v2-spec.md), [forward secrecy](forward-secrecy-spec.md), [group membership](groups-membership-spec.md), Knit research, Reticulum research, PROJECT_PLAN, PENDING.
+**Related documents:** [protocol](protocol.md), [protected links](protected-links-spec.md), [Bluetooth LE link](ble-link.md), [Android BLE](android-ble.md), [discovery spec](discovery-spec.md), [discovery decisions](discovery.md), [relay mailbox spec](relay-mailbox-spec.md), [mailbox invites](mailbox-invites-spec.md), [feeds spec](feeds-spec.md), [inbox](inbox.md), [outbox](outbox.md), [relays and storage](relays-and-storage.md), [app interface](app-interface.md), [identity v2](identity-v2-spec.md), [forward secrecy](forward-secrecy-spec.md), [group membership](groups-membership-spec.md), [Knit research](research/research-knit.md), [Reticulum research](research/research-reticulum.md), [PROJECT_PLAN](../PROJECT_PLAN.md), [PENDING](../PENDING.md).
 
-**Design provenance (PROJECT_PLAN.md, decision of 20 November 2026):** Pathweft Wire v2 is designed independently from public manuals and ideas. It credits **Reticulum** (compact binary framing and LoRa airtime discipline; research) and **Knit** (layered wire compatibility, forwarding signed/encrypted bytes untouched, never reusing retired type codes, golden test vectors; research) as design influences. No code is copied from either project.
+**Design provenance ([PROJECT_PLAN.md](../PROJECT_PLAN.md), decision of 20 November 2026):** Pathweft Wire v2 is designed independently from public manuals and ideas. It credits **Reticulum** (compact binary framing and LoRa airtime discipline; [research](research/research-reticulum.md)) and **Knit** (layered wire compatibility, forwarding signed/encrypted bytes untouched, never reusing retired type codes, golden test vectors; [research](research/research-knit.md)) as design influences. No code is copied from either project.
 
 ---
 
@@ -55,15 +55,15 @@ Every rule in this specification rests on decisions already recorded in the repo
 
 | Source | Decision / Date | Rule carried into this specification |
 |---|---|---|
-| PROJECT_PLAN.md, PENDING.md E-6, Knit research Q3 | **D-11 K3** (1 Dec 2026) | Build a **versioned** compact binary format **before** any LoRa work, **designed together with the link layer**. Put **additive compatibility rules** in this spec so relays forward newer versions instead of black-holing them. |
-| [app-interface.md](app-interface.md) decision 8, PROJECT_PLAN.md | **D-7** (1 Dec 2026) | **Additive compatibility rule:** within a major version, changes only add; existing codes and fields never change meaning or disappear. |
-| PROJECT_PLAN.md Stage 4, PENDING.md H-16 | **Stage 4** (18 Nov 2026) | LoRa targets the LilyGO T-Beam and Seeed XIAO ESP32S3 + Wio-SX1262 kit (exact board revisions and firmware remain unchecked). Do not assume interoperability with Meshtastic, MeshCore, Reticulum, or RNode without building and testing it. |
-| [protected-links-spec.md](protected-links-spec.md) §1–2, §5, §8, PROJECT_PLAN.md | **Protected Links v1** (21–22 Nov 2026) | Fresh temporary (ephemeral) keys per link; personal devices stay anonymous while public relays prove their Identity v2 Ed25519 key; no silent downgrade; no wall clocks; keep the `32,768`-byte inner frame limit and `24,000`-byte discovery hop limit; future datagram radios (LoRa, ~200–255 byte MTUs) reuse the same handshake cryptography with sequence numbers and a replay window. |
+| [PROJECT_PLAN.md](../PROJECT_PLAN.md), [PENDING.md](../PENDING.md) E-6, [Knit research](research/research-knit.md) Q3 | **D-11 K3** (1 Dec 2026) | Build a **versioned** compact binary format **before** any LoRa work, **designed together with the link layer**. Put **additive compatibility rules** in this spec so relays forward newer versions instead of black-holing them. |
+| [app-interface.md](app-interface.md) decision 8, [PROJECT_PLAN.md](../PROJECT_PLAN.md) | **D-7** (1 Dec 2026) | **Additive compatibility rule:** within a major version, changes only add; existing codes and fields never change meaning or disappear. |
+| [PROJECT_PLAN.md](../PROJECT_PLAN.md) Stage 4, [PENDING.md](../PENDING.md) H-16 | **Stage 4** (18 Nov 2026) | LoRa targets the LilyGO T-Beam and Seeed XIAO ESP32S3 + Wio-SX1262 kit (exact board revisions and firmware remain unchecked). Do not assume interoperability with Meshtastic, MeshCore, Reticulum, or RNode without building and testing it. |
+| [protected-links-spec.md](protected-links-spec.md) §1–2, §5, §8, [PROJECT_PLAN.md](../PROJECT_PLAN.md) | **Protected Links v1** (21–22 Nov 2026) | Fresh temporary (ephemeral) keys per link; personal devices stay anonymous while public relays prove their Identity v2 Ed25519 key; no silent downgrade; no wall clocks; keep the `32,768`-byte inner frame limit and `24,000`-byte discovery hop limit; future datagram radios (LoRa, ~200–255 byte MTUs) reuse the same handshake cryptography with sequence numbers and a replay window. |
 | [protocol.md](protocol.md), [identity-v2-spec.md](identity-v2-spec.md), `crates/pathweft-core` | **Core bounds & crypto** | Reuse established cryptographic primitives already in `crates/pathweft-core/src/crypto.rs` (`libsodium-sys-stable` 1.24.5 and `sha2` 0.10), with zero custom cipher math. Existing payload and store limits stay unchanged (`MAX_TEXT_BYTES = 512`, `MAX_CHANNEL_BYTES = 64`, `DEFAULT_HOPS = 8`, `MAX_HOPS = 16`, `MAX_PLAINTEXT_BYTES = 8192`, `MAX_INNER_BYTES = 4096`, `MAX_FRAME_BYTES = 32768`, `MAX_SEALED_HOP_BYTES = 24000`, `MAX_SEALED_BYTES = 16 KiB` for mailbox copies, `MAX_FEED_POST_BYTES = 2180`). |
-| [relays-and-storage.md](relays-and-storage.md), PROJECT_PLAN.md | **D-9, D-10, D-14** (18 Nov, 1 & 4 Dec 2026) | Relaying stays on by default (opt-out). Only dedicated relays store packets for others. Packet lifetimes run 1 s to 7 days (default 24 h). Private messages travel up to 8 hops; announcements up to 3 hops. Relays need not have a trusted wall clock. |
+| [relays-and-storage.md](relays-and-storage.md), [PROJECT_PLAN.md](../PROJECT_PLAN.md) | **D-9, D-10, D-14** (18 Nov, 1 & 4 Dec 2026) | Relaying stays on by default (opt-out). Only dedicated relays store packets for others. Packet lifetimes run 1 s to 7 days (default 24 h). Private messages travel up to 8 hops; announcements up to 3 hops. Relays need not have a trusted wall clock. |
 | [app-interface.md](app-interface.md) principle & decision 5 | **Platform principle** (18 Nov 2026) | Pathweft paces large transfers on shared slow radios for fairness rather than hiding or blocking them. Multi-megabyte item splitting (`E-8`) sits above single-frame fragmentation. |
-| [inbox.md](inbox.md), PROJECT_PLAN.md | **S-21** (23 Nov 2026) | Received messages are keyed by **(sender, message ID)** so one contact reusing an ID can never block another contact's message. |
-| PENDING.md, [sessions.md](sessions.md) | **E-23, D-13** (3–4 Dec 2026) | Time-based expiry of skipped keys (8 days) uses the device clock only when set (`>= 1 Jan 2025`); clockless hosts rely on count caps until D-13 is revisited with `H-8`. |
+| [inbox.md](inbox.md), [PROJECT_PLAN.md](../PROJECT_PLAN.md) | **S-21** (23 Nov 2026) | Received messages are keyed by **(sender, message ID)** so one contact reusing an ID can never block another contact's message. |
+| [PENDING.md](../PENDING.md), [sessions.md](sessions.md) | **E-23, D-13** (3–4 Dec 2026) | Time-based expiry of skipped keys (8 days) uses the device clock only when set (`>= 1 Jan 2025`); clockless hosts rely on count caps until D-13 is revisited with `H-8`. |
 
 ---
 
@@ -226,7 +226,7 @@ Strict validation rules (every decoder enforces all of these before accepting):
 
 ### 4.4 Additive compatibility rules (D-11 K3, D-7)
 
-Following owner decisions **D-11 K3** and **D-7** (and Knit's `WIRE_COMPAT.md` lessons recorded in research-knit.md):
+Following owner decisions **D-11 K3** and **D-7** (and Knit's `WIRE_COMPAT.md` lessons recorded in [research-knit.md](research/research-knit.md)):
 
 1. **Append/TLV only within `major_version = 2`:** Existing fixed fields never move, shrink, widen, or change endianness.
 2. **Burned codes (never reuse):** Retired `frame_type`, `payload_kind`, `inner_kind`, error codes, or TLV `tag` numbers are permanently burned and documented as retired; they are never reassigned to a new meaning.

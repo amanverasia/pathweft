@@ -237,6 +237,7 @@ class BleCentralTest {
     private class Rig(
         connectLocal: ((String) -> RawPipeStream)? = null,
         dialerOverride: BleDialer? = null,
+        limits: BleLinkLimits = BleLinkLimits.SHIPPED,
     ) {
         val lock = Any()
         val clock = FakeClock()
@@ -244,6 +245,7 @@ class BleCentralTest {
         val host = BleLinkHost(
             lock = lock,
             connectLocal = connectLocal ?: { _: String -> throw IOException("no adapter socket") },
+            limits = limits,
         )
         val scanner = FakeScanner()
         val connector = FakeConnector()
@@ -269,6 +271,7 @@ class BleCentralTest {
                 randomDelayMs = { minMs, _ -> minMs },
                 scanStartHistory = host.scanStartHistory,
                 lock = lock,
+                trace = host.trace,
             )
 
         fun restartCentral(scanner: FakeScanner = this.scanner, dialer: BleDialer = this.dialer): BleCentral {
@@ -276,6 +279,69 @@ class BleCentralTest {
             central = replacement
             host.setCentral(replacement)
             return replacement
+        }
+    }
+
+    /** E-100: a phone whose own Bluetooth takes no more than the five links it has. */
+    @Test fun aPhoneThatRefusesMoreLinksIsNotDialledIntoForEver() {
+        val dialer = FakeDialer()
+        val rig = Rig(dialerOverride = dialer, limits = BleLinkLimits(8, 2, 2))
+        repeat(5) { assertNotNull(rig.host.budgets.claim(accepted)) }
+        try {
+            rig.central.start()
+            var answered = 0
+            fun run(untilMs: Long) {
+                while (rig.clock.now < untilMs) {
+                    rig.scanner.sighting(computer("AA:AA:AA:AA:AA:01", 0xa0))
+                    rig.scanner.sighting(computer("AA:AA:AA:AA:AA:02", 0xa1))
+                    if (dialer.calls.size > answered) {
+                        answered = dialer.calls.size
+                        dialer.lastCallback!!(BleDialResult.Failed("no resources"))
+                    }
+                    rig.scheduler.advanceTo(rig.clock.now + 1_000)
+                }
+            }
+            run(120_000)
+            assertEquals(5, rig.central.status().stackCeiling)
+            val tried = dialer.calls.size
+            assertTrue("$tried dials", tried in 3..6)
+            run(250_000)
+            assertEquals("nothing is dialled during the pause", tried, dialer.calls.size)
+            assertFalse("and nothing is looked for", rig.central.status().scanning)
+            run(600_000)
+            assertTrue("it tries again later", dialer.calls.size > tried)
+            assertTrue("but not in a loop: ${dialer.calls.size}", dialer.calls.size <= tried + 6)
+        } finally {
+            rig.host.shutdown()
+        }
+    }
+
+    /** E-100 review F3: the link test writes the guess down and goes on dialling. */
+    @Test fun theLinkTestRecordsTheStackGuessAndGoesOnDialling() {
+        val dialer = FakeDialer()
+        val rig = Rig(dialerOverride = dialer, limits = BleLinkLimits(8, 2, 2, appliesStackCeiling = false))
+        repeat(5) { assertNotNull(rig.host.budgets.claim(accepted)) }
+        try {
+            rig.central.start()
+            var answered = 0
+            fun run(untilMs: Long) {
+                while (rig.clock.now < untilMs) {
+                    rig.scanner.sighting(computer("AA:AA:AA:AA:AA:01", 0xa0))
+                    rig.scanner.sighting(computer("AA:AA:AA:AA:AA:02", 0xa1))
+                    if (dialer.calls.size > answered) {
+                        answered = dialer.calls.size
+                        dialer.lastCallback!!(BleDialResult.Failed("no resources"))
+                    }
+                    rig.scheduler.advanceTo(rig.clock.now + 1_000)
+                }
+            }
+            run(120_000)
+            val tried = dialer.calls.size
+            run(250_000) // inside the pause that the shipped app would make
+            assertTrue("dialling goes on: $tried, then ${dialer.calls.size}", dialer.calls.size > tried)
+            assertTrue(rig.host.trace.json().getJSONObject("counts").optInt("stack_ceiling") >= 1)
+        } finally {
+            rig.host.shutdown()
         }
     }
 
