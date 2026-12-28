@@ -24,26 +24,26 @@ class TogetherModelTest {
         assertEquals(AddInternetSwitch.AfterAdd.NOTHING, sheet.afterAdd())
     }
 
-    @Test fun internetOffHereStartsOffAndTurningOnWaitsForTheSheet() {
+    @Test fun internetOffHereStartsOffUntilItIsOn() {
         val sheet = AddInternetSwitch(internetOn = false)
         assertFalse(sheet.on)
         assertEquals(AddInternetSwitch.TextKind.OFF, sheet.textKind)
-        assertEquals(AddInternetSwitch.Toggle.NEEDS_TURN_ON_SHEET, sheet.toggle(true))
-        // Until the sheet's own Turn on tap answers, nothing has changed: cancelling leaves it off.
+        assertEquals(AddInternetSwitch.Toggle.NEEDS_TURN_ON, sheet.toggle(true))
+        // Until internet chat answers that it is on, nothing has changed.
         assertFalse(sheet.on)
         assertFalse(sheet.internetOnNow)
         assertEquals(AddInternetSwitch.AfterAdd.NOTHING, sheet.afterAdd())
     }
 
-    @Test fun internetOffHereSheetTurningOnSwitchesOnWithoutMoreAction() {
+    @Test fun turningOnSwitchesOnWithoutMoreAction() {
         val sheet = AddInternetSwitch(internetOn = false)
         sheet.toggle(true)
-        sheet.sheetTurnedOn()
+        sheet.turnedOn()
         assertTrue(sheet.internetOnNow)
         assertTrue(sheet.on)
         assertEquals(AddInternetSwitch.TextKind.ON, sheet.textKind)
         assertEquals(AddInternetSwitch.AfterAdd.NOTHING, sheet.afterAdd())
-        // Turning it off again after the sheet turned internet chat on stops only this person.
+        // Turning it off again after internet chat went on stops only this person.
         assertEquals(AddInternetSwitch.Toggle.APPLIED, sheet.toggle(false))
         assertEquals(AddInternetSwitch.AfterAdd.REVOKE_AFTER_ADD, sheet.afterAdd())
     }

@@ -775,7 +775,6 @@ internal object TestingTelemetry {
         val switches = JSONObject()
             .put("network", NodeController.running || PathweftService.active)
             .put("internet", internet.enabled)
-            .put("mobile_data", true)
             .put("protected_links", NodeSwitches.protectedLinks(settings))
             .put("forward_secrecy", NodeSwitches.forwardSecrecy(settings))
             .put("start_by_itself", StartByItself.on(context))

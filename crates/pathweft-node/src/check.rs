@@ -9,6 +9,7 @@
 //! Messages on this channel are always consumed at once by this module: they never reach the
 //! chat, never emit `app_text_received` and never stay in the inbox.
 use super::State;
+use super::direct_check::DIRECT_REPORTS_PER_DAY;
 use crate::inbox::Scope;
 use crate::outbox::{DeliveryState, Failure};
 use crate::storage;
@@ -56,6 +57,8 @@ const MAX_REPORTS_WAITING_FORCED: usize = 2;
 /// Days whose used report-id counts are kept (about the server's retention), so an id is
 /// never reused on a day even if the clock went forward and back.
 const MAX_REPORT_DAYS: usize = 16;
+/// The server refuses a report whose day is further back than this.
+const SERVER_REPORT_AGE_MS: u64 = 10 * 24 * 60 * 60 * 1000;
 const MAX_PENDING_DELETES: usize = 16;
 const MAX_DEVICE_FIELD_CHARS: usize = 80;
 const MAX_REPORT_BYTES: usize = 64 * 1024;
@@ -1885,17 +1888,39 @@ impl State {
                 }
                 // iroh trial (D-97): direct rows join a due report; their store
                 // saves only after this store saves below (M8).
-                let direct_rows = if stored.last_report_day.as_deref() == Some(today.as_str()) {
-                    Vec::new()
-                } else {
+                let lost = self.direct.take_lost_rows();
+                if lost > 0 {
+                    stored.phone.push(PhoneRow {
+                        at_ms: now,
+                        day: today.clone(),
+                        event: format!("direct_rows_dropped {lost}"),
+                        internet: None,
+                        reported: false,
+                    });
+                    dirty = true;
+                }
+                let first_today = stored.last_report_day.as_deref() != Some(today.as_str());
+                // A further report the same day while a full section of rows waits.
+                // The saved count gates it too (four of the day's eight report
+                // numbers stay free for other reports), so a restart, which
+                // resets the in-memory row cap, cannot spend them all on rows.
+                let more_rows = !first_today
+                    && stored.reports.len() < MAX_REPORTS_WAITING_FORCED
+                    && stored.report_count_for(&today) < DIRECT_REPORTS_PER_DAY
+                    && self
+                        .direct
+                        .wants_report(&today, offset, stored.report_count_for(&today));
+                let direct_rows = if first_today || more_rows {
                     self.direct.report_snapshot(offset)
+                } else {
+                    Vec::new()
                 };
                 if Self::check_build_report(
                     &self.check,
                     stored,
                     now,
                     &today,
-                    false,
+                    more_rows,
                     &self.direct,
                     direct_rows,
                     engine_now,
@@ -2530,18 +2555,23 @@ impl State {
             .into_iter()
             .map(|row| (row.key, row.value, row.at_ms))
             .collect();
-        let mut trimmed_direct: Vec<super::direct_check::DirectRowKey> = Vec::new();
-        while !direct_part.is_empty() {
-            let array: Vec<Value> = direct_part.iter().map(|(_, v, _)| v.clone()).collect();
-            let Ok(bytes) = serde_json::to_vec(&array) else {
-                break;
-            };
-            if bytes.len() <= super::direct_check::MAX_DIRECT_REPORT_BYTES {
-                break;
-            }
-            let (key, _, _) = direct_part.remove(0);
-            trimmed_direct.push(key);
+        // Only a report built with fewer than two waiting carries rows, so it is
+        // never one of those pushed out below.
+        if stored.reports.len() >= MAX_REPORTS_WAITING_FORCED || !direct.report_section_free(today)
+        {
+            direct_part.clear();
         }
+        // The oldest rows go first; what does not fit waits for the next report.
+        let mut size = 1;
+        let fits = direct_part
+            .iter()
+            .take_while(|(_, v, _)| {
+                size += v.to_string().len() + 1;
+                size <= super::direct_check::MAX_DIRECT_REPORT_BYTES
+            })
+            .count();
+        let direct_waits = fits < direct_part.len();
+        direct_part.truncate(fits);
         let report_id = format!("{}-{}", today, count);
         // testing telemetry (D-118): build optional telemetry section (omitted when empty).
         let (telemetry_value, telemetry_commit) = build_telemetry_report(
@@ -2597,7 +2627,7 @@ impl State {
                 &got,
                 &phone,
                 &direct_part,
-                !direct_part.is_empty() || !trimmed_direct.is_empty(), // iroh trial (D-97)
+                !direct_part.is_empty() || direct_waits, // iroh trial (D-97)
                 telemetry_value.as_ref(),
                 trimmed,
             );
@@ -2633,6 +2663,9 @@ impl State {
                     let keys: Vec<super::direct_check::DirectRowKey> =
                         direct_part.iter().map(|(k, _, _)| k.clone()).collect();
                     direct.mark_reported(&keys);
+                    if !keys.is_empty() {
+                        direct.note_report_section(today);
+                    }
                 }
                 // testing telemetry (D-118): commit deltas and mark reported entries.
                 commit_telemetry_report(
@@ -2647,7 +2680,19 @@ impl State {
                     sealed,
                 });
                 while stored.reports.len() > MAX_REPORTS_WAITING {
-                    stored.reports.remove(0);
+                    // The two oldest may hold test rows, which must not be lost, so
+                    // the third goes. A head the server no longer takes (over 10
+                    // days old) goes first, or it would block the queue for good.
+                    let cutoff = day_string(now.saturating_sub(SERVER_REPORT_AGE_MS), offset);
+                    let stale = stored.reports[0].id < cutoff;
+                    stored.reports.remove(if stale { 0 } else { 2 });
+                    stored.phone.push(PhoneRow {
+                        at_ms: now,
+                        day: today.to_owned(),
+                        event: "report_dropped".into(),
+                        internet: None,
+                        reported: false,
+                    });
                 }
                 stored.last_report = Some(value);
                 stored.last_report_day = Some(today.to_owned());
@@ -2655,7 +2700,6 @@ impl State {
                 stored.reports_today = count + 1;
                 stored.report_ids_used.insert(today.to_owned(), count + 1);
                 stored.prune_report_days(today);
-                let _ = now;
                 return true;
             }
             trimmed = true;
@@ -2705,8 +2749,8 @@ impl State {
                         trimmed_indices.push((2, i));
                     }
                     _ => {
-                        let (key, _, _) = direct_part.remove(0); // iroh trial (D-97)
-                        trimmed_direct.push(key);
+                        // iroh trial (D-97): the newest waits; it stays unsent.
+                        direct_part.pop();
                     }
                 }
             }
@@ -3079,7 +3123,7 @@ impl State {
             // iroh trial (D-97): stop the direct trial first (run cancelled, rows
             // and pairs cleared, off sends saved); the sends go out after the
             // waiting-row cancellation below so they are not cancelled too (H7).
-            self.direct_stop_delivery_off().await;
+            self.direct_stop_delivery_off(delete_results).await;
             // Drop waiting probes (and any in-flight `on`s) and forget finished/cancelled check
             // outbox rows so `off` notices have free slots immediately, then tell peers.
             {

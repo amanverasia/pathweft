@@ -57,7 +57,6 @@ class SettingsPlaceActivity : Activity() {
     // iroh trial (D-97)
     private val directCheckTexts by lazy { ResourceDirectTexts(resources) }
     private var directCheckStatus = DirectStatus.UNAVAILABLE
-    private var directCheckSheet = false
     private var directCheckFailed = false
     /** What Android says about Pathweft in the background; read off the drawing path, again on every resume. */
     private var keepRunningState = KeepRunningState.UNKNOWN
@@ -93,7 +92,6 @@ class SettingsPlaceActivity : Activity() {
         // delivery check (D-94): restore sheet across activity recreation.
         if (state != null) {
             deliveryCheckDelete = state.getBoolean("delivery_check_delete", true)
-            if (state.getBoolean("direct_check_sheet")) openDirectCheckSheet()
             when (state.getString("delivery_check_sheet")) {
                 "on" -> openDeliveryCheckOnSheet()
                 "off" -> openDeliveryCheckOffSheet()
@@ -106,7 +104,6 @@ class SettingsPlaceActivity : Activity() {
         super.onSaveInstanceState(out)
         // delivery check (D-94)
         deliveryCheckSheet?.let { out.putString("delivery_check_sheet", it) }
-        out.putBoolean("direct_check_sheet", directCheckSheet)
         out.putBoolean("delivery_check_delete", deliveryCheckDelete)
     }
 
@@ -259,11 +256,7 @@ class SettingsPlaceActivity : Activity() {
 
     private val actions = object : SettingsActions {
         override fun internetToggle(on: Boolean) {
-            if (on && !getSharedPreferences("internet", MODE_PRIVATE).getBoolean("explained", false)) {
-                explainInternet { show() }
-            } else {
-                internetChange("internet_configure", JSONObject().put("enabled", on)) { show() }
-            }
+            internetChange("internet_configure", JSONObject().put("enabled", on)) { show() }
             show()
         }
 
@@ -310,7 +303,7 @@ class SettingsPlaceActivity : Activity() {
         override fun directCheckToggle(on: Boolean) {
             if (on) {
                 // Stopped after errors: the row says why, and asking again could not help.
-                if (!directCheckStatus.stopped) openDirectCheckSheet()
+                if (!directCheckStatus.stopped) setDirectCheck(true)
             } else {
                 ownerChanges.changed()
                 directCheckStatus = directCheckStatus.copy(on = false)
@@ -365,18 +358,6 @@ class SettingsPlaceActivity : Activity() {
     }
 
     // iroh trial (D-97)
-    private fun openDirectCheckSheet() {
-        directCheckSheet = true
-        DirectCheck.showTurnOnSheet(
-            this,
-            onConfirm = {
-                directCheckSheet = false
-                setDirectCheck(true)
-            },
-            onDismiss = { directCheckSheet = false },
-        )
-    }
-
     private fun setDirectCheck(on: Boolean) {
         ownerChanges.changed()
         DirectCheck.set(on) { status ->

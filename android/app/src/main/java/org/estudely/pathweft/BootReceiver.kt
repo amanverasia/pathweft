@@ -15,7 +15,14 @@ class BootReceiver : BroadcastReceiver() {
         if (intent.action != Intent.ACTION_BOOT_COMPLETED && intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
         val wanted = NodeController.networkWanted(context)
         Log.i("Pathweft", "${intent.action}: the network is wanted: $wanted")
-        if (!wanted || !Terms.agreed(context)) return
+        if (!wanted) return
+        // After an update to changed terms: nothing starts, but the owner is told once
+        // instead of wondering why no messages arrive until the app is opened.
+        if (Terms.agreedToOlder(context)) {
+            PathweftService.notifyOff(context, termsChanged = true)
+            return
+        }
+        if (!Terms.agreed(context)) return
         try {
             context.startForegroundService(Intent(context, PathweftService::class.java).setAction(PathweftService.RESTORE))
             TestingTelemetry.recordBootRestore() // testing telemetry (D-118)

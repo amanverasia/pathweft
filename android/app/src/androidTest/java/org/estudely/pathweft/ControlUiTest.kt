@@ -144,12 +144,9 @@ class ControlUiTest {
             assertTrue(device.wait(Until.hasObject(resultLine().textContains("needs local network access")), 5000))
             assertFalse(NodeController.running)
         }
-        // "Not now" on our explanation: no system prompt, clear message.
-        answer("Allow local connections", positive = false)
-        expectRefusalNotice()
-        // Continue, then refuse in Android's own prompt, twice.
+        // No question of our own (D-122): Android's prompt comes at once. Refused twice.
         repeat(2) {
-            answer("Allow local connections", positive = true)
+            view("start_network").click()
             // The second prompt offers "Don't allow" with a different ID: deny and don't ask again.
             settled(By.res(Pattern.compile(
                 "com\\.android\\.permissioncontroller:id/permission_deny(_and_dont_ask_again)?_button")),

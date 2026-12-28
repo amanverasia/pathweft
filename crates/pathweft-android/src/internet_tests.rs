@@ -315,6 +315,88 @@ fn off_makes_no_connections() {
     }
 }
 #[test]
+fn turns_on_by_itself_once_and_without_a_network() {
+    let mut a = Phone::new();
+    a.start();
+    // No network report at all: the switch goes on, saved, and waits.
+    assert_eq!(a.call("internet_default_on", json!({}))["turned_on"], true);
+    let status = a.status();
+    assert_eq!(status["enabled"], true);
+    assert_eq!(status["state"], "waiting_network");
+    assert_eq!(a.call("internet_default_on", json!({}))["turned_on"], false);
+    assert_eq!(a.status()["revision"], status["revision"]);
+    // The network arrives later and the worker goes on from there. A test
+    // build has no address for a default relay, so nothing is contacted.
+    a.network("1", false);
+    wait(|| a.status()["state"] == "checking");
+}
+#[test]
+fn turned_off_by_choice_stays_off_after_restart_and_forgetting() {
+    let mut a = Phone::new();
+    a.start();
+    assert_eq!(a.call("internet_default_on", json!({}))["turned_on"], true);
+    a.enable(false);
+    a.call("stop", json!({}));
+    a.start();
+    assert_eq!(a.call("internet_default_on", json!({}))["turned_on"], false);
+    assert_eq!(a.status()["enabled"], false);
+    // "Forget internet setup" leaves it off too, also after another start.
+    a.call("internet_reset", json!({"enroll":false}));
+    a.call("stop", json!({}));
+    a.start();
+    assert_eq!(a.call("internet_default_on", json!({}))["turned_on"], false);
+    assert_eq!(a.status()["enabled"], false);
+}
+#[test]
+fn settings_saved_by_0_3_22_keep_their_choice() {
+    let file = |enrolled, revision, check: &str| {
+        format!(
+            r#"{{"version":1,"revision":{revision},"enabled":false,"enrolled":{enrolled},"mobile_data":false,"custom_only":false,"relays":[{{"url":"wss://nos.lol/","source":"default","check":{check}}}]}}"#
+        )
+    };
+    let unchecked = r#"{"verdict":"unchecked"}"#;
+    let open = r#"{"verdict":"open","at":111}"#;
+    // Turned off (still enrolled), and forgotten after use (check results left).
+    for saved in [file(true, 3, open), file(false, 4, open)] {
+        let mut a = Phone::new();
+        fs::create_dir_all(a.dir.join("internet")).unwrap();
+        fs::write(a.dir.join("internet/settings.json"), &saved).unwrap();
+        a.start();
+        assert_eq!(a.call("internet_default_on", json!({}))["turned_on"], false);
+        assert_eq!(a.status()["enabled"], false);
+        assert!(!a.dir.join("internet/auth").exists());
+    }
+    // A revision from another setting is no choice: the switch was never on.
+    let mut a = Phone::new();
+    fs::create_dir_all(a.dir.join("internet")).unwrap();
+    fs::write(
+        a.dir.join("internet/settings.json"),
+        file(false, 2, unchecked),
+    )
+    .unwrap();
+    assert_eq!(a.call("internet_default_on", json!({}))["turned_on"], true);
+    // A file that cannot be read may have said off.
+    let mut a = Phone::new();
+    fs::create_dir_all(a.dir.join("internet")).unwrap();
+    fs::write(a.dir.join("internet/settings.json"), "{").unwrap();
+    assert_eq!(a.call("internet_default_on", json!({}))["turned_on"], false);
+    assert_eq!(a.call("internet_default_on", json!({}))["turned_on"], false);
+    assert_eq!(a.status()["enabled"], false);
+    // Never turned on: 0.3.22 wrote no file at all.
+    let mut a = Phone::new();
+    assert_eq!(a.call("internet_default_on", json!({}))["turned_on"], true);
+    assert_eq!(a.status()["enabled"], true);
+}
+#[test]
+fn turning_on_finishes_after_an_interrupted_save() {
+    let mut a = Phone::new();
+    assert_eq!(a.call("internet_default_on", json!({}))["turned_on"], true);
+    // Enrolled, but the settings never reached the disk.
+    fs::remove_file(a.dir.join("internet/settings.json")).unwrap();
+    assert_eq!(a.call("internet_default_on", json!({}))["turned_on"], true);
+    assert_eq!(a.status()["enabled"], true);
+}
+#[test]
 fn configure_saves_before_reply_and_rejects_stale() {
     use std::os::unix::fs::PermissionsExt;
     let mut a = Phone::new();
@@ -915,6 +997,22 @@ fn network_policy_precedence_and_mobile_data_allowed() {
     assert_eq!(a.call("internet_network", facts.clone())["eligible"], true);
     facts["roaming"] = json!(true);
     assert_eq!(a.call("internet_network", facts)["reason"], "roaming");
+}
+#[test]
+fn an_old_configure_payload_with_mobile_data_still_applies() {
+    let mut a = Phone::new();
+    a.call(
+        "internet_configure",
+        json!({"revision":0,"mobile_data":false,"enabled":true}),
+    );
+    assert_eq!(a.status()["enabled"], true);
+    // Alone it changes nothing: it is not a switch any more.
+    let revision = a.status()["revision"].clone();
+    a.err(
+        "internet_configure",
+        json!({"revision":revision,"mobile_data":false}),
+        "failed",
+    );
 }
 #[test]
 fn relay_edits_are_offline_and_revision_guarded() {

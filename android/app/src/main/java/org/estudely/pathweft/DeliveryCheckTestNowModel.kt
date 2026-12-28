@@ -601,7 +601,7 @@ internal object DeliveryCheckTestNowModel {
             )
             TestNowPersonState.WAITING_ANSWER -> Triple(
                 texts.text(TestNowMsg.STATE_WAITING_ANSWER_TITLE),
-                texts.text(TestNowMsg.STATE_WAITING_ANSWER_TEXT),
+                texts.text(TestNowMsg.STATE_WAITING_ANSWER_TEXT, name),
                 notSentBadge,
             )
             TestNowPersonState.WAITING_DELIVERY -> Triple(

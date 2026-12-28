@@ -36,13 +36,20 @@ class PathweftService : Service() {
         }
 
         /** Pathweft is wanted but could not start. One quiet notice, no loop: a tap opens the app, which tries again. */
-        fun notifyOff(context: Context) {
+        fun notifyOff(context: Context, termsChanged: Boolean = false) {
             val manager = context.getSystemService(NotificationManager::class.java)
             manager.createNotificationChannel(NotificationChannel("off", "Pathweft is off", NotificationManager.IMPORTANCE_LOW))
             val open = PendingIntent.getActivity(context, 0, Intent(context, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-            manager.notify(OFF, Notification.Builder(context, "off").setSmallIcon(R.drawable.ic_pathweft)
-                .setContentTitle("Pathweft is off").setContentText("Messages do not arrive. Tap to open Pathweft and start it again.")
-                .setContentIntent(open).setAutoCancel(true).build())
+            val text = if (termsChanged) {
+                "The terms have changed. Tap to read them and agree, then messages arrive again."
+            } else {
+                "Messages do not arrive. Tap to open Pathweft and start it again."
+            }
+            val builder = Notification.Builder(context, "off").setSmallIcon(R.drawable.ic_pathweft)
+                .setContentTitle("Pathweft is off").setContentText(text)
+                .setContentIntent(open).setAutoCancel(true)
+            if (termsChanged) builder.setStyle(Notification.BigTextStyle().bigText(text))
+            manager.notify(OFF, builder.build())
         }
     }
     /** Android refused to run this service in the foreground (it was started from the background). */
@@ -103,11 +110,22 @@ class PathweftService : Service() {
             intent?.action == "STOP" -> { NodeController.stopWanted(); stopSelf() }
             // Every start comes here, also after a reboot, an update or when Android brings the service back. Without
             // agreement to the current terms nothing runs; the wish stays, and agreeing starts it again (Terms.kt).
-            !Terms.agreed(this) -> stopSelf()
+            !Terms.agreed(this) -> {
+                // A start by itself after an update, with only an earlier agreement to fall
+                // back on: one notice says why nothing arrives. Starts by the app stay silent.
+                if (restoring && Terms.agreedToOlder(this)) notifyOff(this, termsChanged = true)
+                stopSelf()
+            }
             refused || (restoring && !NodeController.networkWanted(this)) -> {
                 // Not for a start by itself that is no longer wanted (the owner stopped it meanwhile): the notice's tap
                 // would open an app that starts nothing.
-                if (refused && (!restoring || NodeController.networkWanted(this))) notifyOff(this)
+                if (refused && (!restoring || NodeController.networkWanted(this))) {
+                    notifyOff(this)
+                } else if (restoring && !NodeController.networkWanted(this)) {
+                    // Agreed to the current terms (past the gate above) but the network is not
+                    // wanted: a leftover terms-changed notice has nothing left to say.
+                    getSystemService(NotificationManager::class.java).cancel(OFF)
+                }
                 stopSelf()
             }
             else -> {
@@ -124,6 +142,9 @@ class PathweftService : Service() {
                         DeliveryCheck.serviceStarted(this) // testing telemetry (D-118)
                         // iroh trial (D-97)
                         DirectCheck.serviceStarted()
+                        // D-122: internet chat turns on by itself once. Only asked here, after the terms were agreed to.
+                        // It saves to disk and does not wait for a network; the next start asks again if it failed.
+                        NodeController.internetAsk("internet_default_on") {}
                         if (bluetooth) {
                             // A refusal shows on the screen, as the state of Bluetooth.
                             try { NodeController.submit("ble_start", JSONObject().put("central", central).put("wait", true)) }

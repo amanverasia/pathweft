@@ -74,7 +74,7 @@ internal object DirectNetwork {
         }
         val key = when (operation) {
             "internet_network" -> "direct_on"
-            "direct_status", "direct_set" -> "on"
+            "direct_status", "direct_set", "direct_default_on" -> "on"
             else -> return null
         }
         val result = if (response.optBoolean("ok")) response.optJSONObject("result") else null

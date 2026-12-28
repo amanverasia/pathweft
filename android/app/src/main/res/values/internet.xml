@@ -39,7 +39,6 @@
     <string name="internet_default">Default</string>
     <string name="internet_custom">Added by you</string>
     <string name="internet_default_voice">default relay</string>
-    <string name="internet_explain">Turn on internet chat?</string>
     <string name="internet_enable">Turn on</string>
     <string name="internet_enabled">Internet chat</string>
     <string name="internet_enable_help">When nobody is nearby, messages go through free relays on the internet. Pathweft never uses roaming data.</string>
@@ -48,9 +47,7 @@
     <string name="internet_relays_see_line">They see your IP address, when you send or check, and how much data.</string>
     <string name="internet_relays_run">Relays are run by others for free. They can be slow or lose messages.</string>
     <string name="internet_read_more">Read more</string>
-    <string name="internet_show_less">Show less</string>
     <string name="internet_how_title">How internet chat works</string>
-    <string name="internet_not_now">Not now</string>
     <string name="internet_relays_see">What relays see</string>
     <string name="internet_relays_see_text">Relays pass on your sealed messages. They see your IP address, when you send or check, and how much. Never the text.</string>
     <string name="internet_advanced">Advanced</string>

@@ -88,7 +88,7 @@ internal class AddInternetSwitch(internetOn: Boolean) {
     var on = internetOn
         private set
 
-    enum class Toggle { APPLIED, NEEDS_TURN_ON_SHEET }
+    enum class Toggle { APPLIED, NEEDS_TURN_ON }
     enum class AfterAdd { NOTHING, REVOKE_AFTER_ADD }
 
     /** Which explanatory text the sheet shows under the switch. */
@@ -96,13 +96,13 @@ internal class AddInternetSwitch(internetOn: Boolean) {
     val textKind: TextKind get() = if (internetOnNow) TextKind.ON else TextKind.OFF
 
     fun toggle(requested: Boolean): Toggle {
-        if (requested && !internetOnNow) return Toggle.NEEDS_TURN_ON_SHEET
+        if (requested && !internetOnNow) return Toggle.NEEDS_TURN_ON
         on = requested
         return Toggle.APPLIED
     }
 
-    /** The Turn on sheet was confirmed and internet chat is on now: the switch goes on with it. */
-    fun sheetTurnedOn() {
+    /** Internet chat is on now: the switch goes on with it. */
+    fun turnedOn() {
         internetOnNow = true
         on = true
     }

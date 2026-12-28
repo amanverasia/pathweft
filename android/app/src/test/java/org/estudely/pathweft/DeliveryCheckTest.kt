@@ -680,7 +680,7 @@ class DeliveryCheckTest {
         assertTrue(view.sentParagraph, "1 did not arrive within 24 h (no path found)." in view.sentParagraph)
         assertEquals("Received 2 test messages.", view.receivedParagraph)
         assertTrue(view.participantsParagraph, "Taking part with: Bea, Chen (names as on this phone, never sent)." in view.participantsParagraph)
-        assertTrue(view.participantsParagraph, "Not taking part: id_eli_12345… (has not turned it on, or has an older version)." in view.participantsParagraph)
+        assertTrue(view.participantsParagraph, "Not taking part: id_eli_12345… (not reached yet, has an older version, or turned it off)." in view.participantsParagraph)
 
         // Missing fields in last_report do not throw and still produce readable text.
         val sparseStatus = DeliveryCheckStatus.parse(

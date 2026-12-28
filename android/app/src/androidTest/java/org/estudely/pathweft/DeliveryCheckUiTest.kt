@@ -268,17 +268,16 @@ class DeliveryCheckUiTest {
         assertNotNull(findAnywhere(By.text("Test messages"), "Test messages heading"))
         assertNotNull(findAnywhere(By.text("Taking part"), "Taking part title"))
         assertTrue(findAnywhere(By.textContains("Last test today at"), "last test wording").text.contains("Bluetooth"))
-        assertNotNull(findAnywhere(By.text("Asked, no answer yet"), "Asked title"))
-        assertNotNull(findAnywhere(By.text("The question arrived. Help test delivery may be off there, or the app is too old."), "waiting answer text"))
-        assertNotNull(findAnywhere(By.text("Question on its way"), "Question on its way title"))
-        assertNotNull(findAnywhere(By.text("Mira’s phone has not confirmed it yet."), "waiting delivery text"))
-        assertNotNull(findAnywhere(By.text("Will ask again"), "Will ask again title"))
-        assertNotNull(findAnywhere(By.text("Eli’s phone did not confirm the question in time. Pathweft asks again by itself."), "waiting retry text"))
+        assertNotNull(findAnywhere(By.text("Not started yet"), "Not started title"))
+        assertNotNull(findAnywhere(By.textEndsWith("may have an older version, or turned test messages off."), "waiting answer text"))
+        assertNotNull(findAnywhere(By.text("Getting ready"), "Getting ready title"))
+        assertNotNull(findAnywhere(By.text("Starts by itself when Mira’s phone is reached."), "waiting delivery text"))
+        assertNotNull(findAnywhere(By.text("Eli’s phone was not reached yet. Pathweft tries again by itself."), "waiting retry text"))
         assertNotNull(findAnywhere(By.text("No way there now"), "No way title"))
         assertNotNull(findAnywhere(By.text("Not nearby, and no internet chat with Sam."), "no way text"))
         assertNotNull(findAnywhere(By.text("Not nearby, and internet chat is not working right now."), "no way internet text"))
         assertNotNull(findAnywhere(By.text("Turned off there"), "Turned off title"))
-        assertNotNull(findAnywhere(By.text("Chen turned this off."), "off text"))
+        assertNotNull(findAnywhere(By.text("Chen turned test messages off."), "off text"))
         assertFalse("Not sent badge must not appear before any run", device.hasObject(By.text("Not sent")))
         assertNotNull(findAnywhere(By.text("Results"), "Results heading"))
         assertNotNull(findAnywhere(By.textContains("In the last report: sent"), "what the results cover"))
@@ -636,7 +635,7 @@ class DeliveryCheckUiTest {
             assertNotNull(device.wait(Until.findObject(By.text("Test messages")), 10_000))
             assertNotNull(
                 findAnywhere(
-                    By.text("Nobody is taking part yet. Ask your contacts to turn on Help test delivery."),
+                    By.text("Nobody is taking part yet. It starts by itself when a contact’s phone is reached."),
                     "nobody taking part notice from real core",
                 ),
             )

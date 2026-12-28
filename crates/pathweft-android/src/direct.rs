@@ -117,6 +117,15 @@ pub(super) fn switch_dispatch(
                 .map_err(|_| anyhow::anyhow!("direct set failed"))?;
             Ok(Response::success(answer))
         }
+        // D-122: turns the switch on once for a person who never chose.
+        "direct_default_on" => {
+            let host = bridge.host.as_ref().context("node is stopped")?;
+            let answer = host
+                .runtime
+                .block_on(host.node.direct_default_on())
+                .map_err(|_| anyhow::anyhow!("direct set failed"))?;
+            Ok(Response::success(answer))
+        }
         "direct_test_now" => {
             let host = bridge.host.as_ref().context("node is stopped")?;
             Ok(Response::success(

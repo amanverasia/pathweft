@@ -2096,6 +2096,99 @@ async fn two_send_now_calls_at_once_lose_and_repeat_nothing() {
     a.stop().await;
 }
 
+// D-121: the two oldest waiting reports may hold test rows, so a full queue
+// loses the third, and says so; a head the server no longer takes goes first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_queue_keeps_the_two_oldest_reports_while_the_server_takes_them() {
+    let mut a = TestNode::new("A");
+    a.start(&[]).await;
+    a.set_now_today(3600);
+    a.set_on(true).await;
+    let start = crate::outbox::now_ms().unwrap();
+    let day = |n: u64| day_string(start + n * 86_400_000, 0);
+    let mut ids = Vec::new();
+    for n in 0..12 {
+        a.state().check.set_now(start + n * 86_400_000);
+        a.push_got(n + 1);
+        a.state().check_pass().await;
+        ids = a.report_ids();
+        if n == 8 {
+            assert_eq!(ids.len(), MAX_REPORTS_WAITING);
+            assert_eq!(ids[..2], [format!("{}-0", day(0)), format!("{}-0", day(1))]);
+            assert_eq!(ids[2], format!("{}-0", day(4)));
+        }
+    }
+    assert!(
+        !ids.contains(&format!("{}-0", day(0))),
+        "too old for the server"
+    );
+    let inner = a.state().check.inner.lock().unwrap();
+    assert!(
+        inner
+            .stored
+            .phone
+            .iter()
+            .any(|row| row.event == "report_dropped")
+    );
+}
+
+// D-121 review: with test rows in the two oldest waiting reports, a full
+// queue still drops the third report first, so those rows reach the team.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_queue_keeps_test_rows_in_the_two_oldest_reports() {
+    let mut a = TestNode::new("A");
+    a.start(&[]).await;
+    a.set_now_today(3600);
+    a.set_on(true).await;
+    let start = crate::outbox::now_ms().unwrap();
+    // Start tomorrow: turning the check on already built today's first report.
+    let day = |n: u64| day_string(start + (n + 1) * 86_400_000, 0);
+    let peer: NodeId = "cd".repeat(32).parse().unwrap();
+    for n in 0..9u64 {
+        let now = start + (n + 1) * 86_400_000;
+        a.state().check.set_now(now);
+        if n < 2 {
+            for i in 0..3u64 {
+                a.state().direct.insert_test_row(
+                    peer,
+                    format!("{:032x}", n * 10 + i),
+                    day(n),
+                    now - 1000,
+                );
+            }
+        }
+        a.push_got(n + 1);
+        a.state().check_pass().await;
+        if n == 0 {
+            let last = a.node().check_status()["last_report"].clone();
+            assert_eq!(
+                last["direct"].as_array().map(Vec::len),
+                Some(3),
+                "first loop day's report carries its test rows: {last}"
+            );
+        }
+        if n == 1 {
+            // Two reports already wait, so this day's rows stay unreported
+            // for a later report instead of joining this one.
+            assert_eq!(a.state().direct.report_snapshot(0).len(), 3);
+        }
+        if n == 8 {
+            let ids = a.report_ids();
+            assert_eq!(ids.len(), MAX_REPORTS_WAITING);
+            // ids[0] is the report built when the check was turned on;
+            // ids[1] is the first loop day's, the one carrying the rows.
+            assert_eq!(
+                ids[..2],
+                [
+                    format!("{}-0", day_string(start, 0)),
+                    format!("{}-0", day(0))
+                ],
+                "the two oldest reports are kept, rows with them"
+            );
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn send_now_with_two_waiting_builds_nothing_and_loses_no_report_or_row() {
     let mut a = TestNode::new("A");

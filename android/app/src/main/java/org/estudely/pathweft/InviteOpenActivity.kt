@@ -551,7 +551,7 @@ internal class InviteOpenActivity : InternetPage() {
             body.addView(conflict)
         }
 
-        // Internet chat off: the short consent stays on this page, and nothing turns on without its tap.
+        // Internet chat off, so turned off by the person: it stays off without a tap here.
         val off = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = look.internetRounded(look.waitTint)
@@ -561,13 +561,13 @@ internal class InviteOpenActivity : InternetPage() {
                 orientation = LinearLayout.HORIZONTAL
                 setPadding(0, look.px(10f), 0, 0)
                 addView(look.internetFilledButton(context, getString(R.string.internet_enable), attention = true) {
-                    explainInternet {
+                    turnOnInternet {
                         maybeStartNetwork()
                         readStatus()
                     }
                 }.apply { filterTouchesWhenObscured = true })
                 addView(look.internetTextButton(context, getString(R.string.internet_read_more), look.wait) {
-                    explainInternet(enabled = true) {}
+                    showInternetExplanation()
                 }.apply { filterTouchesWhenObscured = true })
             }
             addView(actions)

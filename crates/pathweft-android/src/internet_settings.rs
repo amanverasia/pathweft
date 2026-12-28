@@ -213,6 +213,13 @@ impl Policy {
             Ok(())
         }
     }
+    /// Whether any relay was ever checked, which happens only while internet
+    /// chat is on.
+    pub fn was_checked(&self) -> bool {
+        self.relays
+            .iter()
+            .any(|r| r.check.at.is_some() || r.retry.is_some())
+    }
     pub fn contains(&self, url: &str) -> bool {
         self.relays.iter().any(|r| r.url == url)
     }

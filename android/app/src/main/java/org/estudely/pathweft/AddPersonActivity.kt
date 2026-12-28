@@ -332,7 +332,7 @@ internal class AddPersonActivity : Activity() {
             }
             InviteStep.CONSENT -> {
                 val request = action
-                explainInternet { if (action == request) awaitInvite() }
+                turnOnInternet { if (action == request) awaitInvite() }
             }
             InviteStep.RETRY -> {
                 val reason = if (stopped) start.notice ?: getString(R.string.internet_start) else internetLabel(model)

@@ -9,6 +9,7 @@ import androidx.test.uiautomator.BySelector
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.UiObject2
 import androidx.test.uiautomator.Until
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -22,7 +23,20 @@ class AddPersonUiTest {
     private val context = instrumentation.targetContext
     private val device = UiDevice.getInstance(instrumentation)
 
+    /** Internet chat turns itself on when the service runs (D-122), so this turns it off, as a person would. */
+    private fun turnInternetOff() {
+        NodeController.initialize(context)
+        fun ask(command: String, body: JSONObject = JSONObject()): JSONObject {
+            val answer = java.util.concurrent.ArrayBlockingQueue<JSONObject>(1)
+            NodeController.internetAsk(command, body) { answer.put(it) }
+            return checkNotNull(answer.poll(10, java.util.concurrent.TimeUnit.SECONDS)) { command }
+        }
+        val revision = ask("internet_status").getJSONObject("result").getLong("revision")
+        assertTrue(ask("internet_configure", JSONObject().put("revision", revision).put("enabled", false)).optBoolean("ok"))
+    }
+
     @Before fun launch() {
+        turnInternetOff()
         context.startActivity(Intent(context, AddPersonActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
         find(By.descStartsWith("We’re together, "))
@@ -41,7 +55,7 @@ class AddPersonUiTest {
         val together = row("We’re together")
         val far = row("We’re far apart")
         assertTrue(together.visibleBounds.top < far.visibleBounds.top)
-        assertEquals("We’re far apart, Send an invite link. Asks to turn on internet chat first.",
+        assertEquals("We’re far apart, Send an invite link. Turns on internet chat.",
             device.findObject(By.descStartsWith("We’re far apart, ")).contentDescription)
         val got = row("I got an invite")
         assertEquals("I got an invite, Open the link they sent, or paste their message here.", got.contentDescription)
@@ -49,21 +63,6 @@ class AddPersonUiTest {
         assertFalse(device.hasObject(By.descStartsWith("Scan a QR code, ")))
         assertFalse(device.hasObject(By.descStartsWith("Show my card, ")))
         find(By.desc("Internet chat, Off"))
-    }
-
-    @Test fun cancellingTheExplanationLeavesInternetChatOff() {
-        row("We’re far apart").click()
-        val title = By.text("Turn on internet chat?")
-        find(title)
-        find(By.text("Turn on"))
-        find(By.text("Read more")).click()
-        find(By.text("Show less")).click()
-        find(By.text("Read more"))
-        find(By.text("Not now")).click()
-        assertTrue(device.wait(Until.gone(title), 5000))
-        assertTrue(row("We’re far apart").isEnabled)
-        find(By.desc("Internet chat, Off"))
-        assertFalse(NodeController.internet?.enabled == true)
     }
 
     @Test fun gotAnInviteWithNothingUsableOpensThePasteSheet() {

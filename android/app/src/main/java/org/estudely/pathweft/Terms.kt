@@ -17,12 +17,25 @@ import android.widget.TextView
 /** Whether the person has agreed to the terms of use, and what a report to the project says. */
 internal object Terms {
     /** Raise this when the terms change in a way that matters. Then everybody is asked again. */
-    const val VERSION = 2
+    const val VERSION = 3
     const val CONTACT = "support@pathweft.com"
 
     private fun preferences(context: Context) = context.getSharedPreferences("terms", 0)
 
-    fun agreed(context: Context): Boolean = preferences(context).getInt("agreed", 0) >= VERSION
+    fun agreed(context: Context): Boolean = covers(preferences(context).getInt("agreed", 0))
+
+    /** Whether having agreed to version [agreed] is enough for these terms. */
+    fun covers(agreed: Int): Boolean = agreed >= VERSION
+
+    fun agreedToOlder(context: Context): Boolean =
+        agreedToOlder(preferences(context).getInt("agreed", 0))
+
+    /**
+     * Whether the person agreed to an earlier version of the terms, but not to the current
+     * one. 0 says only that there is no agreement to fall back on (never agreed, or withdrawn
+     * by "Delete my sent results & close"), so it is not this case.
+     */
+    fun agreedToOlder(agreed: Int): Boolean = agreed in 1 until VERSION
 
     fun agree(context: Context) = preferences(context).edit().putInt("agreed", VERSION).apply()
 

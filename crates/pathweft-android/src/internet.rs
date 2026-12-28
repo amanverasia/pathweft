@@ -436,6 +436,9 @@ struct Inputs {
     closed: bool,
     changed: bool,
     refresh_routes: bool,
+    /// Internet chat was just turned on by itself: no automatic relay check
+    /// before this moment (D-122).
+    hold_checks: Option<Instant>,
     #[cfg(test)]
     lab: std::collections::HashMap<String, u16>,
 }
@@ -490,6 +493,15 @@ impl Inputs {
         approved(url, handle)
     }
 }
+/// The empty file that says "Forget internet setup" was used (D-122).
+const FORGOTTEN: &str = "forgotten";
+/// The random wait before the first relay checks after internet chat turned
+/// itself on, so that phones turning on together do not check together.
+const FIRST_CHECK_SPREAD_SECS: u64 = 60;
+fn first_check_delay(random: u64) -> Duration {
+    Duration::from_secs(random % FIRST_CHECK_SPREAD_SECS)
+}
+
 #[derive(Default)]
 pub(super) struct Shared {
     // The synchronous bridge holds this across disk transactions. Runtime
@@ -650,6 +662,15 @@ pub(super) fn finish_check(root: &Path, shared: &Shared, (url, revision, result)
         }
     }
 }
+#[cfg(test)]
+#[test]
+fn the_first_checks_wait_under_a_minute() {
+    let delays: std::collections::BTreeSet<_> = (0..600).map(first_check_delay).collect();
+    assert_eq!(delays.len(), 60);
+    assert!(delays.iter().all(|d| *d < Duration::from_secs(60)));
+    assert!(first_check_delay(u64::MAX) < Duration::from_secs(60));
+}
+
 #[cfg(test)]
 #[path = "internet_policy_tests.rs"]
 mod policy_tests;
@@ -894,10 +915,11 @@ async fn run(
                 input
                     .manual
                     .retain(|url| p.relays.iter().any(|r| r.url == *url && p.allowed(r)));
+                let held = input.hold_checks.is_some_and(|t| Instant::now() < t);
                 let next = input.manual.pop_front().or_else(|| {
                     p.relays
                         .iter()
-                        .find(|r| p.allowed(r) && r.due(at))
+                        .find(|r| !held && p.allowed(r) && r.due(at))
                         .map(|r| r.url.clone())
                 });
                 if let Some(url) = next
@@ -1060,7 +1082,8 @@ macro_rules! request{
     }
 }
 request!(Empty {});
-request!(Configure{revision:u64,enabled:Option<bool>,custom_only:Option<bool>});
+// `mobile_data` is the removed switch (D-121): still accepted, never read.
+request!(Configure{revision:u64,enabled:Option<bool>,mobile_data:Option<bool>,custom_only:Option<bool>});
 request!(Edit {
     revision: u64,
     url: String
@@ -1164,6 +1187,10 @@ fn command(bridge: &mut Bridge, dir: &Path, op: &str, payload: &str) -> Outcome<
             }
             p.enabled = enroll;
             p.enrolled = enroll;
+            if !enroll {
+                std::fs::create_dir_all(&root).map_err(|_| FAILED)?;
+                std::fs::write(root.join(FORGOTTEN), b"").map_err(|_| FAILED)?;
+            }
             Ok(json!({"enrolled":enroll,"revision":p.save(&root)?}))
         })();
         let groups = bridge.groups_opt_in();
@@ -1285,6 +1312,7 @@ fn command(bridge: &mut Bridge, dir: &Path, op: &str, payload: &str) -> Outcome<
             revision,
             enabled,
             custom_only,
+            mobile_data: _old_switch,
         } = parse(payload)?;
         p.require(revision)?;
         if enabled.is_none() && custom_only.is_none() {
@@ -1311,6 +1339,46 @@ fn command(bridge: &mut Bridge, dir: &Path, op: &str, payload: &str) -> Outcome<
         input.changed = true;
         shared.wake.notify_one();
         return Ok(json!({"revision":revision}));
+    }
+    // D-122: internet chat turns on by itself once, for a person who never
+    // chose. The host asks only after the person agreed to the terms.
+    if op == "internet_default_on" {
+        parse::<Empty>(payload)?;
+        // Turning the switch off leaves `enrolled` set. "Forget internet setup"
+        // does not: it leaves its mark, and before 0.3.24 only the relay check
+        // results, which are written only while the switch is on. A revision
+        // alone says nothing (other settings save it too). A settings file that
+        // could not be read may have said off.
+        if p.enabled
+            || p.enrolled
+            || p.was_checked()
+            || root.join(FORGOTTEN).exists()
+            || root.join("settings.json.bad").exists()
+        {
+            return Ok(json!({"turned_on":false}));
+        }
+        // Disk only, so it works without a network. The worker checks the
+        // relays once there is one.
+        match rt.block_on(store.enroll()).map_err(code) {
+            Ok(()) => {}
+            // An earlier attempt enrolled and could not save the settings.
+            Err("needs_enrollment") if rt.block_on(store.invites(now())).is_ok() => {}
+            Err("needs_enrollment") => return Ok(json!({"turned_on":false})),
+            Err(e) => return Err(e),
+        }
+        p.enabled = true;
+        p.enrolled = true;
+        let revision = p.save(&root)?;
+        #[cfg(not(test))]
+        {
+            let mut random = [0; 8];
+            random.copy_from_slice(&pathweft_core::random_secret()[..8]);
+            input.hold_checks =
+                Some(Instant::now() + first_check_delay(u64::from_le_bytes(random)));
+        }
+        input.changed = true;
+        shared.wake.notify_one();
+        return Ok(json!({"turned_on":true,"revision":revision}));
     }
     let at = now();
     let inspect = |text: &str| {

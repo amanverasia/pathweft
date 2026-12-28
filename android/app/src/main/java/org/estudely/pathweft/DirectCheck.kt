@@ -7,7 +7,6 @@ import android.content.res.Resources
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
@@ -86,6 +85,9 @@ internal data class DirectSummary(
     val ageDays: Long? = null,
 )
 
+/** Why "Test now" would start nothing now: `gap`, `peer`, `pair_day` or `phone_day`, about [peers]. */
+internal data class DirectLimit(val kind: String, val peers: List<String> = emptyList(), val seconds: Int = 0)
+
 internal data class DirectStatus(
     val available: Boolean = false,
     val on: Boolean = false,
@@ -96,14 +98,21 @@ internal data class DirectStatus(
     val next: List<String> = emptyList(),
     val last: DirectLast? = null,
     val summary: DirectSummary? = null,
+    val limit: DirectLimit? = null,
+    /** The contact whose phone last answered that it wants a break from tests. */
+    val refusedBy: String? = null,
+    val refusedSeconds: Int = 0,
 ) {
     val running: Boolean get() = run != null || next.isNotEmpty()
+
+    /** The line under the button counts seconds down. */
+    val countingDown: Boolean get() = limit?.kind == "gap" || limit?.kind == "peer" || refusedBy != null
 
     /** Three errors in a row: nothing runs again until Pathweft restarts. */
     val stopped: Boolean get() = state == "error_disabled"
 
     fun contactIds(): Set<String> =
-        (takingPart + next + listOfNotNull(run?.peer, last?.peer)).toSet()
+        (takingPart + next + listOfNotNull(run?.peer, last?.peer, refusedBy) + limit?.peers.orEmpty()).toSet()
 
     companion object {
         val UNAVAILABLE = DirectStatus()
@@ -117,6 +126,11 @@ internal data class DirectStatus(
                 on = result.optBoolean("on", false),
                 state = result.optString("state", ""),
                 reason = result.stringOrNull("reason"),
+                limit = result.optJSONObject("limit")?.let { limit ->
+                    DirectLimit(limit.optString("kind"), strings(limit.optJSONArray("peers")), limit.optInt("seconds"))
+                },
+                refusedBy = result.stringOrNull("refused_by"),
+                refusedSeconds = result.optInt("refused_seconds"),
                 takingPart = strings(result.optJSONArray("taking_part")),
                 run = result.optJSONObject("run")?.let { run ->
                     DirectRun(
@@ -295,7 +309,6 @@ internal object DirectModel {
         timeZone: TimeZone,
         texts: DirectTexts,
         testing: Boolean,
-        limitReached: Boolean,
     ): DirectPage {
         val taking = if (status.takingPart.isEmpty()) {
             texts.text(R.string.direct_check_nobody)
@@ -312,7 +325,11 @@ internal object DirectModel {
         val then = status.next.takeIf { run != null && it.isNotEmpty() }
             ?.let { ids -> texts.text(R.string.direct_check_then, ids.joinToString(", ") { name(it) }) }
         val waiting = waitingText(status, texts)
-        val feedback = if (status.stopped) texts.text(R.string.direct_check_stopped) else waiting ?: if (limitReached && !status.running) texts.text(R.string.direct_check_limit) else null
+        val feedback = if (status.stopped) {
+            texts.text(R.string.direct_check_stopped)
+        } else {
+            waiting ?: if (status.running) null else limitText(status, name, texts)
+        }
         return DirectPage(
             taking = taking,
             summary = status.summary?.takeIf { it.total > 0 }?.let { summary(it, nowMs, timeZone, texts) },
@@ -320,8 +337,25 @@ internal object DirectModel {
             detail = last?.let { detail(it, texts) },
             then = then,
             feedback = feedback,
-            buttonEnabled = !testing && !status.stopped && !status.running && waiting == null && status.takingPart.isNotEmpty(),
+            buttonEnabled = !testing && !status.stopped && !status.running && waiting == null &&
+                status.limit == null && status.takingPart.isNotEmpty(),
         )
+    }
+
+    /** Why the button is off; with it on, a contact whose phone asked for a break. */
+    private fun limitText(status: DirectStatus, name: (String) -> String, texts: DirectTexts): String? {
+        val limit = status.limit
+        val people = limit?.peers.orEmpty().joinToString(", ") { name(it) }
+        fun pause(person: String, seconds: Int) =
+            texts.plural(R.plurals.direct_check_limit_peer, seconds, person, seconds)
+        return when {
+            limit?.kind == "phone_day" -> texts.text(R.string.direct_check_limit_phone)
+            limit?.kind == "pair_day" -> texts.text(R.string.direct_check_limit_pair, people)
+            limit?.kind == "peer" -> pause(people, limit.seconds)
+            limit?.kind == "gap" -> texts.plural(R.plurals.direct_check_limit_gap, limit.seconds, people, limit.seconds)
+            status.refusedBy != null -> pause(name(status.refusedBy), status.refusedSeconds)
+            else -> null
+        }
     }
 
     private fun running(run: DirectRun, person: String, nowMs: Long, texts: DirectTexts): DirectCard {
@@ -440,6 +474,8 @@ internal interface DirectBridge {
     fun status(): JSONObject
     fun set(on: Boolean): JSONObject
     fun testNow(): JSONObject
+    /** D-122: turns the switch on for a person who never chose. */
+    fun defaultOn(): JSONObject = JSONObject().put("ok", false)
 }
 
 private object NodeDirectBridge : DirectBridge {
@@ -458,6 +494,7 @@ private object NodeDirectBridge : DirectBridge {
     override fun status(): JSONObject = ask("direct_status")
     override fun set(on: Boolean): JSONObject = ask("direct_set", JSONObject().put("on", on))
     override fun testNow(): JSONObject = ask("direct_test_now")
+    override fun defaultOn(): JSONObject = ask("direct_default_on")
 }
 
 internal object DirectCheck {
@@ -513,6 +550,13 @@ internal object DirectCheck {
         onDone(reply?.optJSONObject("result")?.optString("outcome").orEmpty())
     }
 
+    /** D-122: on by itself, once. The core keeps an off that the person chose. Blocking; call off the main thread. */
+    fun defaultOn() {
+        if (!DirectTrial.shown) return
+        val bridge = bridge()
+        if (bridge.isRunning()) bridge.defaultOn()
+    }
+
     /** A build that hides the trial turns off what an earlier one left on. */
     fun serviceStarted(waitMs: Long = 2_000) {
         if (DirectTrial.shown) return
@@ -551,44 +595,7 @@ internal object DirectCheck {
         )
     }
 
-    fun showTurnOnSheet(activity: Activity, onConfirm: () -> Unit, onDismiss: () -> Unit) {
-        if (!DirectTrial.shown) return
-        val title = activity.getString(R.string.direct_check_on_title)
-        DeliveryCheckDialogs.openBottomSheet(activity, title, { dialog, look, inner ->
-            inner.addView(look.label(20f, look.ink, look.semibold).apply {
-                id = R.id.direct_check_sheet_title
-                letterSpacing = -0.018f
-                text = title
-                look.heading(this)
-            })
-            val body = android.text.SpannableStringBuilder()
-            listOf(
-                R.string.direct_check_on_p1, R.string.direct_check_on_p2,
-                R.string.direct_check_on_p3, R.string.direct_check_on_p4,
-            ).forEachIndexed { index, id ->
-                if (index > 0) body.append("\n\n")
-                body.append(activity.getText(id))
-            }
-            inner.addView(look.internetRunning(look.soft).apply {
-                id = R.id.direct_check_sheet_body
-                text = body
-                setPadding(0, look.px(10f), 0, look.px(6f))
-            })
-            inner.addView(
-                look.internetFilledButton(activity, activity.getString(R.string.direct_check_turn_on)) {
-                    dialog.dismiss()
-                    onConfirm()
-                }.apply { id = R.id.direct_check_turn_on },
-                LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = look.px(16f) },
-            )
-            inner.addView(
-                look.internetTextButton(activity, activity.getString(R.string.direct_check_not_now), look.live) {
-                    dialog.dismiss()
-                }.apply { id = R.id.direct_check_not_now },
-                LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = look.px(4f) },
-            )
-        }, onDismiss)
-    }
+
 }
 
 /** The "Direct connections" part of the "Help test delivery" page. */
@@ -600,8 +607,8 @@ internal class DirectPageSection(private val activity: Activity, private val loo
     private var active = false
     private var generation = 0
     private var testing = false
-    /** When a press last ran into the limit. */
-    private var limitAt: Long? = null
+    /** The kind of limit last drawn, so a countdown is read out once and not every second. */
+    private var shownLimit: String? = null
     private var names = TestNowNames()
     private var status = DirectStatus.UNAVAILABLE
     private var shownSteps: List<DirectStep>? = null
@@ -717,7 +724,8 @@ internal class DirectPageSection(private val activity: Activity, private val loo
             names = found
             render()
             handler.removeCallbacks(poll)
-            handler.postDelayed(poll, if (read.running || testing) FAST_POLL_MS else SLOW_POLL_MS)
+            val fast = read.running || testing || read.countingDown
+            handler.postDelayed(poll, if (fast) FAST_POLL_MS else SLOW_POLL_MS)
         }
     }
 
@@ -746,14 +754,13 @@ internal class DirectPageSection(private val activity: Activity, private val loo
     private fun press() {
         if (testing || !button.isEnabled) return
         testing = true
-        limitAt = null
         setButton(false)
         val seq = generation
-        DirectCheck.testNow { outcome ->
+        // What ran into a limit is in the status that is read next.
+        DirectCheck.testNow {
             handler.post {
                 if (seq != generation) return@post
                 testing = false
-                limitAt = if (outcome == "limit") SystemClock.elapsedRealtime() else null
                 load()
             }
         }
@@ -774,15 +781,20 @@ internal class DirectPageSection(private val activity: Activity, private val loo
         view.visibility = View.VISIBLE
         val fallback = activity.getString(R.string.network_internet_contact)
         val shown = names.shown(status.contactIds(), fallback)
-        // The limit between two tests of a pair is three minutes.
-        if (status.running || limitAt?.let { SystemClock.elapsedRealtime() - it >= LIMIT_LINE_MS } == true) limitAt = null
         val page = DirectModel.page(
-            status, { shown[it] ?: fallback }, DirectCheck.now(), TimeZone.getDefault(), texts, testing, limitAt != null,
+            status, { shown[it] ?: fallback }, DirectCheck.now(), TimeZone.getDefault(), texts, testing,
         )
         taking.internetPut(page.taking)
         summary.internetPut(page.summary)
         detail.internetPut(page.detail)
         then.internetPut(page.then)
+        val limit = if (status.countingDown) "countdown" else status.limit?.kind
+        feedback.accessibilityLiveRegion = if (limit == "countdown" && shownLimit == "countdown") {
+            View.ACCESSIBILITY_LIVE_REGION_NONE
+        } else {
+            View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        shownLimit = limit
         feedback.internetPut(page.feedback)
         setButton(page.buttonEnabled)
         val next = page.card
@@ -811,7 +823,6 @@ internal class DirectPageSection(private val activity: Activity, private val loo
     private companion object {
         const val FAST_POLL_MS = 1_000L
         const val SLOW_POLL_MS = 3_000L
-        const val LIMIT_LINE_MS = 3 * 60_000L
     }
 }
 

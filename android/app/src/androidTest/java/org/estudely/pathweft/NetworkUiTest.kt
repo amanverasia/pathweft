@@ -207,8 +207,8 @@ class NetworkUiTest {
     @Test fun g_theTermsComeFirstAndOnlyOnce() {
         assertTrue(context.getSharedPreferences("guide", 0).edit().clear().commit())
         val agreement = context.getSharedPreferences("terms", 0)
-        // Simulate an upgrade from 0.3.20 (agreed = 1 < Terms.VERSION = 2): must ask again.
-        assertTrue(agreement.edit().putInt("agreed", 1).commit())
+        // Simulate an upgrade from 0.3.22 (agreed = 2 < Terms.VERSION = 3): must ask again.
+        assertTrue(agreement.edit().putInt("agreed", 2).commit())
         assertFalse(Terms.agreed(context))
         assertTrue(agreement.edit().clear().commit())
         val open = {

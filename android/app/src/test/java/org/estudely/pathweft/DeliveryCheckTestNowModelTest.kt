@@ -161,16 +161,16 @@ class DeliveryCheckTestNowModelTest {
 
         assertEquals("Taking part", TestNowXmlTexts.text(TestNowMsg.STATE_TAKING_PART_TITLE))
         assertEquals("No test yet.", TestNowXmlTexts.text(TestNowMsg.LAST_TEST_NONE))
-        assertEquals("Asked, no answer yet", TestNowXmlTexts.text(TestNowMsg.STATE_WAITING_ANSWER_TITLE))
+        assertEquals("Not started yet", TestNowXmlTexts.text(TestNowMsg.STATE_WAITING_ANSWER_TITLE))
         assertEquals(
-            "The question arrived. Help test delivery may be off there, or the app is too old.",
-            TestNowXmlTexts.text(TestNowMsg.STATE_WAITING_ANSWER_TEXT),
+            "Dev may have an older version, or turned test messages off.",
+            TestNowXmlTexts.text(TestNowMsg.STATE_WAITING_ANSWER_TEXT, "Dev"),
         )
-        assertEquals("Question on its way", TestNowXmlTexts.text(TestNowMsg.STATE_WAITING_DELIVERY_TITLE))
-        assertEquals("Bea\u2019s phone has not confirmed it yet.", TestNowXmlTexts.text(TestNowMsg.STATE_WAITING_DELIVERY_TEXT, "Bea"))
-        assertEquals("Will ask again", TestNowXmlTexts.text(TestNowMsg.STATE_WAITING_RETRY_TITLE))
+        assertEquals("Getting ready", TestNowXmlTexts.text(TestNowMsg.STATE_WAITING_DELIVERY_TITLE))
+        assertEquals("Starts by itself when Bea\u2019s phone is reached.", TestNowXmlTexts.text(TestNowMsg.STATE_WAITING_DELIVERY_TEXT, "Bea"))
+        assertEquals("Getting ready", TestNowXmlTexts.text(TestNowMsg.STATE_WAITING_RETRY_TITLE))
         assertEquals(
-            "Bea\u2019s phone did not confirm the question in time. Pathweft asks again by itself.",
+            "Bea\u2019s phone was not reached yet. Pathweft tries again by itself.",
             TestNowXmlTexts.text(TestNowMsg.STATE_WAITING_RETRY_TEXT, "Bea"),
         )
         assertEquals("No way there now", TestNowXmlTexts.text(TestNowMsg.STATE_NO_WAY_TITLE))
@@ -180,7 +180,7 @@ class DeliveryCheckTestNowModelTest {
             TestNowXmlTexts.text(TestNowMsg.STATE_NO_WAY_INTERNET_TEXT),
         )
         assertEquals("Turned off there", TestNowXmlTexts.text(TestNowMsg.STATE_OFF_TITLE))
-        assertEquals("Bea turned this off.", TestNowXmlTexts.text(TestNowMsg.STATE_OFF_TEXT, "Bea"))
+        assertEquals("Bea turned test messages off.", TestNowXmlTexts.text(TestNowMsg.STATE_OFF_TEXT, "Bea"))
 
         assertEquals("Sent", TestNowXmlTexts.text(TestNowMsg.STEP_SENT))
         assertEquals("Not sent yet", TestNowXmlTexts.text(TestNowMsg.STEP_NOT_SENT_YET))
@@ -197,12 +197,12 @@ class DeliveryCheckTestNowModelTest {
         )
         assertEquals("Did not arrive in 24 hours", TestNowXmlTexts.text(TestNowMsg.NOTE_NOT_ARRIVED))
         assertEquals(
-            "Nobody is taking part yet. Ask your contacts to turn on Help test delivery.",
+            "Nobody is taking part yet. It starts by itself when a contact’s phone is reached.",
             TestNowXmlTexts.text(TestNowMsg.TEST_EMPTY),
         )
         assertEquals("The last test message is still on its way.", TestNowXmlTexts.text(TestNowMsg.TEST_STILL_WAITING))
         assertEquals(
-            "Your phone sends short test messages to your contacts who also turned this on \u2014 about 3 times a day (one at night), and whenever you tap \u201CSend a test message now\u201D. They never appear in your chats and make no sound.",
+            "Your phone sends short test messages to your contacts who have testing data on \u2014 about 3 times a day (one at night), and whenever you tap \u201CSend a test message now\u201D. They never appear in your chats and make no sound.",
             TestNowXmlTexts.text(DeliveryCheckMsg.ON_P1),
         )
         assertEquals(
@@ -284,19 +284,19 @@ class DeliveryCheckTestNowModelTest {
 
         // Before any press/run, non-participating states do not show "Not sent".
         val r2 = screen.rows[2] as DeliveryCheckRowUi.State
-        assertEquals("Asked, no answer yet", r2.title)
-        assertEquals("The question arrived. Help test delivery may be off there, or the app is too old.", r2.subtitle)
+        assertEquals("Not started yet", r2.title)
+        assertEquals("Dev may have an older version, or turned test messages off.", r2.subtitle)
         assertNull(r2.badge)
 
         val r3 = screen.rows[3] as DeliveryCheckRowUi.State
-        assertEquals("Question on its way", r3.title)
-        assertEquals("Eli\u2019s phone has not confirmed it yet.", r3.subtitle)
+        assertEquals("Getting ready", r3.title)
+        assertEquals("Starts by itself when Eli\u2019s phone is reached.", r3.subtitle)
         assertNull(r3.badge)
 
         val rRetry = screen.rows[4] as DeliveryCheckRowUi.State
         assertEquals(TestNowPersonState.WAITING_RETRY, rRetry.state)
-        assertEquals("Will ask again", rRetry.title)
-        assertEquals("Mia\u2019s phone did not confirm the question in time. Pathweft asks again by itself.", rRetry.subtitle)
+        assertEquals("Getting ready", rRetry.title)
+        assertEquals("Mia\u2019s phone was not reached yet. Pathweft tries again by itself.", rRetry.subtitle)
         assertNull(rRetry.badge)
 
         val r4 = screen.rows[5] as DeliveryCheckRowUi.State
@@ -311,7 +311,7 @@ class DeliveryCheckTestNowModelTest {
 
         val r6 = screen.rows[7] as DeliveryCheckRowUi.State
         assertEquals("Turned off there", r6.title)
-        assertEquals("Hal turned this off.", r6.subtitle)
+        assertEquals("Hal turned test messages off.", r6.subtitle)
         assertNull(r6.badge)
 
         val r7 = screen.rows[8] as DeliveryCheckRowUi.State
@@ -572,7 +572,7 @@ class DeliveryCheckTestNowModelTest {
         assertTrue(emptyScreen.hasPeople)
         assertEquals(0, emptyScreen.participatingCount)
         assertFalse(emptyScreen.buttonEnabled)
-        assertEquals("Nobody is taking part yet. Ask your contacts to turn on Help test delivery.", emptyScreen.emptyNotice)
+        assertEquals("Nobody is taking part yet. It starts by itself when a contact’s phone is reached.", emptyScreen.emptyNotice)
 
         val noisyPeople = JSONArray()
             .put(JSONObject.NULL)

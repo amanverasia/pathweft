@@ -107,23 +107,7 @@ class InternetPageModelTest {
         val strings = R.string::class.java.fields.associate { it.getInt(null) to it.name }
         for ((id, resource) in INTERNET_PAGE_STRINGS) assertEquals(id.resource, strings[resource])
         for (id in InternetPageMsg.values()) assertTrue(id.resource, InternetPageXmlTexts.has(id.resource))
-        // The renamed switch, and the one sentence of the full explanation that changed with it.
+        // The renamed switch.
         assertEquals("Internet chat", InternetPageXmlTexts.text(InternetPageMsg.SWITCH_TITLE))
-        assertEquals("Turn on internet chat?", InputStreamTexts.explain)
-    }
-
-    /** Not a text of the page: the sheet's title, read from the same file. */
-    private object InputStreamTexts {
-        val explain: String
-        init {
-            val root = DocumentBuilderFactory.newInstance().newDocumentBuilder()
-                .parse(File("src/main/res/values/internet.xml")).documentElement
-            var found = ""
-            for (index in 0 until root.childNodes.length) {
-                val node = root.childNodes.item(index) as? Element ?: continue
-                if (node.tagName == "string" && node.getAttribute("name") == "internet_explain") found = node.textContent
-            }
-            explain = found
-        }
     }
 }

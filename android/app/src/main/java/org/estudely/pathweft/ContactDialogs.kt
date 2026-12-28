@@ -226,9 +226,9 @@ class ContactDialogs(
                 switch?.let { state ->
                     when (state.toggle(requested)) {
                         AddInternetSwitch.Toggle.APPLIED -> bindSwitch()
-                        // Turning it on opens the Turn on sheet first; cancelling leaves the switch off.
-                        AddInternetSwitch.Toggle.NEEDS_TURN_ON_SHEET ->
-                            activity.explainInternet { state.sheetTurnedOn(); bindSwitch() }
+                        // Internet chat is off: the tap turns it on, and the switch follows once it is.
+                        AddInternetSwitch.Toggle.NEEDS_TURN_ON ->
+                            activity.turnOnInternet { state.turnedOn(); bindSwitch() }
                     }
                 }
             }

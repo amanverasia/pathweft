@@ -324,7 +324,10 @@ impl Bridge {
             // must never push.
             if matches!(
                 operation,
-                "internet_network" | "internet_configure" | "internet_reset"
+                "internet_network"
+                    | "internet_configure"
+                    | "internet_reset"
+                    | "internet_default_on"
             ) {
                 self.direct_push_facts(directory);
             }

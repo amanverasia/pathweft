@@ -5,7 +5,6 @@ import android.app.AlertDialog
 import android.app.Dialog
 import android.content.res.ColorStateList
 import android.graphics.drawable.GradientDrawable
-import android.os.Build
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
@@ -20,30 +19,27 @@ import org.json.JSONObject
 internal fun Activity.internetChange(command: String, body: JSONObject, done: () -> Unit) {
     internetCall("internet_status") { now ->
         internetCall(command, body.put("revision", now.getLong("revision"))) {
-            if (body.optBoolean("enabled")) {
-                getSharedPreferences("internet", Activity.MODE_PRIVATE).edit().putBoolean("explained", true).apply()
-            }
             done()
         }
     }
 }
 
-/**
- * The Turn on sheet (design 4.3): a bottom sheet in the colours of the app, with the short honest consent first.
- * **Read more** opens the full explanation, and **Show less** closes it. **Turn on** sets `explained`, as the old dialog did, through
- * [internetChange]. With [enabled] already on, the sheet only shows the explanation (How it works).
- */
-/** The one Turn on sheet that may be open at a time, so two taps can never stack two sheets. */
+/** Turning the switch on: it just turns on (D-122). How it works stays a tap away. */
+internal fun Activity.turnOnInternet(turnedOn: () -> Unit) =
+    internetChange("internet_configure", JSONObject().put("enabled", true), turnedOn)
+
+/** The one sheet that may be open at a time, so two taps can never stack two sheets. */
 private var internetSheet: java.lang.ref.WeakReference<Dialog>? = null
 
-internal fun Activity.explainInternet(enabled: Boolean = false, turnedOn: () -> Unit) {
+/** **How internet chat works** (design 4.3): a bottom sheet in the colours of the app, with the full explanation. */
+internal fun Activity.showInternetExplanation() {
     if (isFinishing || isDestroyed) return
     if (internetSheet?.get()?.let { it.isShowing && it.ownerActivity?.isDestroyed == false } == true) return
     val look = Look(this)
     val dialog = Dialog(this).apply {
         requestWindowFeature(Window.FEATURE_NO_TITLE)
         // No drawn title bar, but TalkBack names the window after this.
-        setTitle(if (enabled) getString(R.string.internet_how_title) else getString(R.string.internet_explain))
+        setTitle(getString(R.string.internet_how_title))
     }
     internetSheet = java.lang.ref.WeakReference(dialog)
     dialog.setOwnerActivity(this)
@@ -63,49 +59,9 @@ internal fun Activity.explainInternet(enabled: Boolean = false, turnedOn: () -> 
     }
     val full = look.internetRunning(look.soft).apply {
         setText(R.string.internet_explanation)
-        visibility = if (enabled) View.VISIBLE else View.GONE
         setPadding(0, look.px(8f), 0, look.px(4f))
     }
     val scrollView = CappedSheetScrollView(this)
-    fun scrollTo(view: View) {
-        scrollView.post {
-            var y = 0
-            var current: View? = view
-            while (current != null && current !== scrollView) { y += current.top; current = current.parent as? View }
-            scrollView.smoothScrollTo(0, y)
-        }
-    }
-    val readMore = look.label(16f, look.live, look.semibold).apply {
-        letterSpacing = -0.008f
-        gravity = Gravity.CENTER_VERTICAL
-        minimumHeight = look.px(48f)
-        background = look.internetPressed(null)
-        isClickable = true
-        isFocusable = true
-        fun describe(open: Boolean) {
-            // The label says what the next tap does; TalkBack also hears whether the text is open.
-            val label = getString(if (open) R.string.internet_show_less else R.string.internet_read_more)
-            val state = getString(if (open) R.string.internet_expanded else R.string.internet_collapsed)
-            text = label
-            if (Build.VERSION.SDK_INT >= 30) {
-                contentDescription = label
-                stateDescription = state
-            } else {
-                contentDescription = "$label, $state"
-            }
-        }
-        describe(open = false)
-        setOnClickListener {
-            val opening = full.visibility != View.VISIBLE
-            full.visibility = if (opening) View.VISIBLE else View.GONE
-            describe(opening)
-            if (Build.VERSION.SDK_INT < 30) {
-                @Suppress("DEPRECATION")
-                announceForAccessibility(getString(if (opening) R.string.internet_expanded else R.string.internet_collapsed))
-            }
-            if (opening) scrollTo(full)
-        }
-    }
     val column = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         gravity = Gravity.CENTER_HORIZONTAL
@@ -115,7 +71,7 @@ internal fun Activity.explainInternet(enabled: Boolean = false, turnedOn: () -> 
             orientation = LinearLayout.VERTICAL
             addView(look.label(20f, look.ink, look.semibold).apply {
                 letterSpacing = -0.018f
-                setText(if (enabled) R.string.internet_how_title else R.string.internet_explain)
+                setText(R.string.internet_how_title)
                 look.heading(this)
             })
             addView(look.internetRunning(look.soft).apply {
@@ -125,19 +81,9 @@ internal fun Activity.explainInternet(enabled: Boolean = false, turnedOn: () -> 
             addView(iconRow(R.drawable.ic_internet_lock, getString(R.string.internet_relays_cant_read)))
             addView(iconRow(R.drawable.ic_internet_eye, getString(R.string.internet_relays_see_line)))
             addView(iconRow(R.drawable.ic_internet_cloud, getString(R.string.internet_relays_run)))
-            if (!enabled) addView(readMore)
             addView(full, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-            if (enabled) {
-                addView(look.internetFilledButton(context, getString(R.string.internet_done)) { dialog.dismiss() },
-                    LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = look.px(16f) })
-            } else {
-                addView(look.internetFilledButton(context, getString(R.string.internet_enable)) {
-                    dialog.dismiss()
-                    internetChange("internet_configure", JSONObject().put("enabled", true), turnedOn)
-                }.apply { filterTouchesWhenObscured = true }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = look.px(16f) })
-                addView(look.internetTextButton(context, getString(R.string.internet_not_now), look.live) { dialog.dismiss() },
-                    LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = look.px(4f) })
-            }
+            addView(look.internetFilledButton(context, getString(R.string.internet_done)) { dialog.dismiss() },
+                LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = look.px(16f) })
         }
         addView(inner, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
     }

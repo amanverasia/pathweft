@@ -358,7 +358,7 @@ class PersonActivity : Activity() {
                     .putExtra("create", true)
                     .putExtra(InternetInviteActivity.EXTRA_FOR_NAME, savedName))
                 if (internetModel?.enabled == true) invite()
-                else explainInternet { internetAt = 0; invite() }
+                else turnOnInternet { internetAt = 0; invite() }
             }
             PersonAction.INTERNET_REVIEW -> {
                 if (!internetTap()) return
@@ -369,7 +369,7 @@ class PersonActivity : Activity() {
             }
             PersonAction.INTERNET_TURN_ON -> {
                 if (!internetTap()) return
-                explainInternet { internetAt = 0; internetReading = false; readInternet(generation) }
+                turnOnInternet { internetAt = 0; internetReading = false; readInternet(generation) }
             }
             PersonAction.WRITE -> startActivity(Intent(this, GroupChatActivity::class.java)
                 .putExtra(GroupChatActivity.EXTRA_CONTACT, person).putExtra("name", name))

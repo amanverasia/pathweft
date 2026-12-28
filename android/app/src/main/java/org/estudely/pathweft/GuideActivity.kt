@@ -93,8 +93,7 @@ internal class GuideActivity : Activity() {
         column.paragraph(page.first)
         page.second?.let { column.paragraph(it) }
         when (page) {
-            Page.WELCOME, Page.PEOPLE -> column.action(R.string.guide_next) { show(Page.entries[current.ordinal + 1]) }
-            Page.INTERNET -> internetActions(column)
+            Page.WELCOME, Page.PEOPLE, Page.INTERNET -> column.action(R.string.guide_next) { show(Page.entries[current.ordinal + 1]) }
             Page.CHAT -> {
                 column.action(R.string.guide_add) {
                     startActivity(Intent(this, AddPersonActivity::class.java).putExtra(AddPersonActivity.START, true))
@@ -102,23 +101,6 @@ internal class GuideActivity : Activity() {
                 }
                 column.action(R.string.guide_later, ButtonStyle.QUIET, ::complete)
             }
-        }
-    }
-
-    private fun internetActions(column: LinearLayout) {
-        fun choices(enabled: Boolean) {
-            if (enabled) {
-                column.paragraph(R.string.guide_on)
-                column.action(R.string.guide_next) { show(Page.CHAT) }
-            } else {
-                column.action(R.string.guide_turn_on) {
-                    explainInternet { if (column.parent == scroll) show(Page.CHAT) }
-                }
-                column.action(R.string.guide_not_now, ButtonStyle.QUIET) { show(Page.CHAT) }
-            }
-        }
-        internetCall("internet_status", failed = { choices(NodeController.internet.enabled) }) {
-            choices(InternetModel(it).enabled)
         }
     }
 

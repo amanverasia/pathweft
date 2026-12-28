@@ -113,15 +113,8 @@ internal class StartFlow(private val activity: Activity, private val changed: ()
             if (preferences().getBoolean("localNetworkAsked", false) && !activity.shouldShowRequestPermissionRationale(LOCAL_NETWORK)) {
                 showLocalNetworkSettings()
             } else {
-                AlertDialog.Builder(activity).setTitle("Allow local connections")
-                    .setMessage("Pathweft sends and relays messages by connecting directly to other devices on the same Wi-Fi.\n\n" +
-                        "Android calls this \"Nearby devices\" and mentions finding their relative position. " +
-                        "Pathweft only uses it to connect to devices on your local network. It does not use your location.")
-                    .setNegativeButton("Not now") { _, _ -> refused() }.setOnCancelListener { refused() }
-                    .setPositiveButton("Continue") { _, _ ->
-                        preferences().edit().putBoolean("localNetworkAsked", true).apply()
-                        activity.requestPermissions(arrayOf(LOCAL_NETWORK), LOCAL_NETWORK_ASKED)
-                    }.show()
+                preferences().edit().putBoolean("localNetworkAsked", true).apply()
+                activity.requestPermissions(arrayOf(LOCAL_NETWORK), LOCAL_NETWORK_ASKED)
             }
             return
         }

@@ -659,6 +659,120 @@ async fn existing_tester_not_enrolled_and_no_runner_means_unavailable() {
 }
 
 #[tokio::test]
+async fn turns_on_by_itself_once_and_an_off_survives_restart() {
+    let mut a = TestNode::new("A");
+    a.start(&[]).await;
+    a.set_runner(FakeRunner::new());
+    // Without the delivery check nothing happens and nothing is remembered.
+    assert!(a.node().direct_default_on().await.is_err());
+    a.set_on(true).await;
+    assert_eq!(
+        a.node().direct_default_on().await.unwrap()["on"],
+        json!(true)
+    );
+    a.node().direct_set(false).await.unwrap();
+    a.stop().await;
+    a.start(&[]).await;
+    a.set_runner(FakeRunner::new());
+    assert_eq!(
+        a.node().direct_default_on().await.unwrap()["on"],
+        json!(false)
+    );
+    // An off stays off even when its state file is gone (a failed save).
+    let state = storage::state_path(&a.dir.join("control.sock"), ".check/direct").unwrap();
+    std::fs::remove_file(&state).unwrap();
+    a.stop().await;
+    a.start(&[]).await;
+    a.set_runner(FakeRunner::new());
+    assert_eq!(
+        a.node().direct_default_on().await.unwrap()["on"],
+        json!(false)
+    );
+}
+
+#[tokio::test]
+async fn an_off_saved_by_an_earlier_version_stays_off() {
+    let mut a = TestNode::new("A");
+    a.start(&[]).await;
+    a.set_runner(FakeRunner::new());
+    a.set_on(true).await;
+    a.node().direct_set(true).await.unwrap();
+    a.node().direct_set(false).await.unwrap();
+    // 0.3.22 left the state file and no other mark.
+    let state = storage::state_path(&a.dir.join("control.sock"), ".check/direct").unwrap();
+    std::fs::remove_file(state.with_file_name("direct-chosen")).unwrap();
+    a.stop().await;
+    a.start(&[]).await;
+    a.set_runner(FakeRunner::new());
+    assert_eq!(
+        a.node().direct_default_on().await.unwrap()["on"],
+        json!(false)
+    );
+}
+
+#[tokio::test]
+async fn auto_turn_on_retries_after_the_save_fails() {
+    let mut a = TestNode::new("A");
+    a.start(&[]).await;
+    a.set_runner(FakeRunner::new());
+    a.set_on(true).await;
+    // The turn-on's save fails after its rename (the crash window): the chosen
+    // mark must not survive it, or the next start would stay off for good.
+    let state = storage::state_path(&a.dir.join("control.sock"), ".check/direct").unwrap();
+    storage::fail_after_rename::arm(&state);
+    assert!(a.node().direct_default_on().await.is_err());
+    storage::fail_after_rename::disarm(&state);
+    a.stop().await;
+    a.start(&[]).await;
+    a.set_runner(FakeRunner::new());
+    assert_eq!(
+        a.node().direct_default_on().await.unwrap()["on"],
+        json!(true)
+    );
+}
+
+#[tokio::test]
+async fn delete_my_sent_results_turns_direct_on_again_after_a_new_agreement() {
+    let mut a = TestNode::new("A");
+    a.start(&[]).await;
+    a.set_runner(FakeRunner::new());
+    a.set_on(true).await;
+    assert_eq!(
+        a.node().direct_default_on().await.unwrap()["on"],
+        json!(true)
+    );
+    // "Delete my sent results & close": delivery check off with deletion.
+    a.node()
+        .check_set(false, 0, None, None, None, true)
+        .await
+        .unwrap();
+    assert_eq!(a.node().direct_status()["on"], json!(false));
+    // A new agreement turns the delivery check on, then asks for direct again.
+    a.node()
+        .check_set(true, 0, None, None, None, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        a.node().direct_default_on().await.unwrap()["on"],
+        json!(true)
+    );
+    // An explicit switch-off stays off, also across a later delete-and-close.
+    a.node().direct_set(false).await.unwrap();
+    a.node()
+        .check_set(false, 0, None, None, None, true)
+        .await
+        .unwrap();
+    a.node()
+        .check_set(true, 0, None, None, None, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        a.node().direct_default_on().await.unwrap()["on"],
+        json!(false)
+    );
+}
+
+#[tokio::test]
 async fn no_run_unless_both_agreed() {
     let (a, b) = pair_nodes().await;
     let fa = FakeRunner::new();
@@ -1055,6 +1169,191 @@ async fn wrong_contact_and_unknown_ready_dropped() {
     wait_for("genuine ready dialled", || fa.counts().1 == 1).await;
 }
 
+// D-121: the status gives the real reason a press would do nothing, and the
+// seconds left of the gap between two tests with one person.
+#[tokio::test]
+async fn status_gives_each_limit_and_the_seconds_left() {
+    let (a, b) = pair_nodes().await;
+    let fa = FakeRunner::new();
+    let fb = FakeRunner::new();
+    paired_direct(&a, &b, &fa, &fb, true, true).await;
+    let base = a.clock_base(50_000);
+    a.set_clocks(base, 0);
+    b.set_clocks(base, 0);
+    let limit = |node: &TestNode| node.node().direct_status()["limit"].clone();
+    assert_eq!(limit(&a), Value::Null);
+    a.node().direct_test_now().await;
+    wait_passing("first run", &[&a, &b], || {
+        a.results() == ["direct"] && b.results() == ["direct"]
+    })
+    .await;
+    let gap = |seconds: u64| json!({"kind": "gap", "peers": [b.id], "seconds": seconds});
+    for (after, seconds) in [(0, 60), (20_000, 40), (59_001, 1)] {
+        a.set_clocks(base + after, after);
+        assert_eq!(limit(&a), gap(seconds), "after {after} ms");
+    }
+    a.set_clocks(base + 60_000, 60_000);
+    assert_eq!(limit(&a), Value::Null, "the button comes back by itself");
+    let today = day_string(base, 0);
+    let counters = |asks: u32, phone: u32| {
+        let mut inner = a.state().direct.inner.lock().unwrap();
+        let pair = inner.stored.pairs.get_mut(&b.id).unwrap();
+        pair.asks_day.clone_from(&today);
+        pair.asks_today = asks;
+        pair.last_ask_ms = None;
+        inner.stored.phone_day.clone_from(&today);
+        inner.stored.phone_runs_today = phone;
+    };
+    counters(49, 149);
+    assert_eq!(limit(&a), Value::Null, "one test left of each day limit");
+    counters(50, 149);
+    assert_eq!(limit(&a), json!({"kind": "pair_day", "peers": [b.id]}));
+    counters(50, 150);
+    assert_eq!(limit(&a), json!({"kind": "phone_day", "peers": []}));
+    a.set_clocks(base + DAY_MS, DAY_MS);
+    assert_eq!(limit(&a), Value::Null, "the next day");
+}
+
+// D-121: a phone that still has the 3-minute and 20-a-day limits answers
+// `limit` to an ask this phone may already send. The status names it.
+#[tokio::test]
+async fn refusal_by_a_phone_with_older_limits_is_named() {
+    let (a, b) = pair_nodes().await;
+    let fa = FakeRunner::new();
+    let fb = FakeRunner::new();
+    paired_direct(&a, &b, &fa, &fb, true, true).await;
+    let base = a.clock_base(50_000);
+    a.set_clocks(base, 0);
+    b.set_clocks(base, 0);
+    assert_eq!(a.node().direct_status()["refused_by"], Value::Null);
+    {
+        // The other phone counts this ask as inside its own, longer gap.
+        let mut inner = b.state().direct.inner.lock().unwrap();
+        inner.stored.pairs.get_mut(&a.id).unwrap().last_ask_ms = Some(base);
+    }
+    a.node().direct_test_now().await;
+    wait_passing("asker declined", &[&a, &b], || a.results() == ["declined"]).await;
+    assert_eq!(fb.counts().0, 0);
+    // "Test now" leaves that contact out for three minutes, past our own gap.
+    let asks = a.direct_sent(b.id, "direct_ask");
+    for (after, left) in [(0, 180), (60_000, 120), (179_001, 1)] {
+        a.set_clocks(base + after, after);
+        let status = a.node().direct_status();
+        assert_eq!(
+            status["limit"],
+            json!({"kind": "peer", "peers": [b.id], "seconds": left}),
+            "after {after} ms"
+        );
+        assert_eq!(status["refused_by"], json!(b.id));
+        assert_eq!(status["refused_seconds"], json!(left));
+        assert_eq!(a.node().direct_test_now().await["outcome"], json!("limit"));
+    }
+    assert_eq!(a.direct_sent(b.id, "direct_ask"), asks);
+    a.set_clocks(base + 180_000, 180_000);
+    b.set_clocks(base + 180_000, 180_000);
+    let status = a.node().direct_status();
+    assert_eq!(status["refused_by"], Value::Null);
+    assert_eq!(status["limit"], Value::Null);
+    assert_eq!(
+        a.node().direct_test_now().await["outcome"],
+        json!("started")
+    );
+}
+
+// D-121: when the store is full, rows the team already has go first; unsent
+// rows that are pruned are counted.
+#[test]
+fn a_full_store_drops_sent_rows_first_and_counts_unsent_ones() {
+    let owner = Identity::generate().unwrap().id();
+    let mut stored = DirectStored::fresh(owner);
+    let now = 20 * DAY_MS;
+    let row = |i: usize, at_ms: u64, reported: bool| -> DirectRow {
+        serde_json::from_value(json!({
+            "peer": owner, "peer_tester": "", "run": format!("{i:032x}"), "role": "ask",
+            "by": "button", "day": "1970-01-21", "at_ms": at_ms, "net": "wifi",
+            "metered": false, "operator": null, "v4": true, "v6": false, "result": "direct",
+            "connect_ms": null, "direct_ms": null, "path": null, "same_lan": false,
+            "rtt_relay_ms": null, "rtt_direct_ms": null, "reported": reported,
+        }))
+        .unwrap()
+    };
+    stored.rows = (0..MAX_ROWS + 2).map(|i| row(i, now, i == 5)).collect();
+    stored.prune(now);
+    assert_eq!(stored.rows.len(), MAX_ROWS);
+    assert!(
+        stored.rows.iter().all(|row| !row.reported),
+        "sent row first"
+    );
+    assert_eq!(stored.rows[0].run, format!("{:032x}", 1), "then the oldest");
+    assert_eq!(stored.lost_rows, 1);
+    // Rows over a week old: only the unsent one counts.
+    stored.lost_rows = 0;
+    stored.rows = vec![
+        row(1, DAY_MS, true),
+        row(2, DAY_MS, false),
+        row(3, now, false),
+    ];
+    stored.prune(now);
+    assert_eq!((stored.rows.len(), stored.lost_rows), (1, 1));
+    let saved = serde_json::to_value(&stored).unwrap();
+    assert!(saved.get("lost_rows").is_none(), "0.3.22 reads the store");
+}
+
+// D-121 review: the in-memory count of reports with test rows resets when
+// the phone starts again, so the saved count gates too: with four report
+// numbers used today, no further report carries rows, whatever this start
+// has built; with three, a full section still goes out.
+#[tokio::test]
+async fn a_restart_does_not_reset_the_row_report_cap() {
+    let (a, _b) = pair_nodes().await;
+    let now = crate::outbox::now_ms().unwrap();
+    let today = day_string(now, 0);
+    {
+        let mut inner = a.state().direct.inner.lock().unwrap();
+        for i in 0..250u64 {
+            inner.stored.rows.push(DirectRow {
+                peer: a.id,
+                peer_tester: String::new(),
+                run: format!("{i:032x}"),
+                role: DirectRole::Ask,
+                by: DirectBy::Schedule,
+                day: today.clone(),
+                at_ms: now - (250 - i) * 1000,
+                net: DirectNetKind::Mobile,
+                metered: true,
+                operator: Some(DirectOperator::Airtel),
+                v4: true,
+                v6: false,
+                result: DirectResult::Direct,
+                connect_ms: Some(10),
+                direct_ms: Some(20),
+                path: Some(DirectPath::V6),
+                same_lan: false,
+                rtt_relay_ms: Some(30),
+                rtt_direct_ms: Some(4),
+                dropped_back: false,
+                verdicts: Some(DirectVerdicts::Both),
+                reported: false,
+            });
+        }
+    }
+    // As after a restart: this start has built nothing, but the saved count
+    // for today is already four.
+    assert!(
+        !a.state().direct.wants_report(&today, 0, 4),
+        "four numbers used: rows wait, and no row JSON is built"
+    );
+    assert!(
+        a.state().direct.wants_report(&today, 0, 3),
+        "three used: a full section still wants a report"
+    );
+    // Within one start the in-memory cap still holds on its own.
+    for _ in 0..DIRECT_REPORTS_PER_DAY {
+        a.state().direct.note_report_section(&today);
+    }
+    assert!(!a.state().direct.wants_report(&today, 0, 0));
+}
+
 #[tokio::test]
 async fn pair_gap_limit_on_both_sides() {
     let (a, b) = pair_nodes().await;
@@ -1113,7 +1412,7 @@ async fn pair_day_limit_on_both_sides() {
             .get_mut(&node_peer(node, &[&a, &b]))
             .unwrap();
         pair.asks_day.clone_from(&today);
-        pair.asks_today = 20;
+        pair.asks_today = 50;
         pair.last_ask_ms = None;
         node.state()
             .direct
@@ -1145,7 +1444,7 @@ async fn phone_day_limit_on_both_sides() {
     for node in [&a, &b] {
         let mut inner = node.state().direct.inner.lock().unwrap();
         inner.stored.phone_day = today.clone();
-        inner.stored.phone_runs_today = 60;
+        inner.stored.phone_runs_today = 150;
         node.state()
             .direct
             .save_locked(&node.state().identity, &mut inner);
@@ -1759,9 +2058,8 @@ async fn report_unchanged_without_switch_and_capped_with_rows() {
         .expect("direct rows in the report");
     assert!(
         !direct.is_empty() && direct.len() < 250,
-        "oldest left out first"
+        "what does not fit waits"
     );
-    assert_ne!(direct[0]["run"], json!(format!("{:032x}", 0)));
     let direct_bytes = serde_json::to_vec(&direct).unwrap().len();
     assert!(
         direct_bytes <= 16 * 1024,
@@ -1775,13 +2073,69 @@ async fn report_unchanged_without_switch_and_capped_with_rows() {
     // Included rows are marked reported; trimmed rows stay for the next report.
     {
         let inner = a.state().direct.inner.lock().unwrap();
-        assert!(!inner.stored.rows[0].reported, "oldest trimmed row waits");
-        assert!(inner.stored.rows[249].reported, "newest included row sent");
+        // "Send now" runs a pass first, so two reports with rows were built:
+        // the oldest rows went, in order, and the newest wait.
+        let sent = inner
+            .stored
+            .rows
+            .iter()
+            .take_while(|row| row.reported)
+            .count();
         assert_eq!(
             inner.stored.rows.iter().filter(|row| row.reported).count(),
-            direct.len()
+            sent,
+            "oldest first"
+        );
+        assert!(sent > direct.len() && sent < 250);
+        assert_eq!(
+            direct.last().unwrap()["run"],
+            json!(inner.stored.rows[sent - 1].run)
         );
     }
+    // Further passes the same day build the other reports: three with rows in
+    // all. The day's first number went to the row-less report above, and the
+    // saved-count gate (D-121 review) stops row reports at four numbers used
+    // today, so four numbers stay free for other reports. (When the first
+    // report of the day carries rows, as usual, four row reports fit.)
+    let unsent = || {
+        let inner = a.state().direct.inner.lock().unwrap();
+        inner.stored.rows.iter().filter(|row| !row.reported).count()
+    };
+    let mut reports_with_rows = 2;
+    for _ in 0..6 {
+        a.node().check_drain_waiting_reports_for_test();
+        let before = unsent();
+        a.state().check_pass().await;
+        reports_with_rows += u32::from(unsent() < before);
+    }
+    assert_eq!(
+        reports_with_rows, 3,
+        "no fourth row report, with rows waiting"
+    );
+    assert!(
+        250 - unsent() >= 120,
+        "most of a day's tests reach the team"
+    );
+    assert!(unsent() > 0);
+    {
+        let mut inner = a.state().direct.inner.lock().unwrap();
+        inner.stored.lost_rows = 7;
+    }
+    a.node().check_drain_waiting_reports_for_test();
+    a.state().check_pass().await;
+    a.node().check_drain_waiting_reports_for_test();
+    assert_eq!(a.node().check_send_now().await["outcome"], json!("made"));
+    let report = a.node().check_status()["last_report"].clone();
+    // "Send now" is not gated by the saved count (that gate is for the
+    // automatic extra reports), so it may carry the rows still waiting.
+    assert!(
+        report["phone_events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["event"] == "direct_rows_dropped 7"),
+        "{report}"
+    );
     // Scan: fixed words only, no address, no key-shaped field, no raw operator name.
     let allowed: std::collections::BTreeSet<&str> = [
         "run",
@@ -2259,6 +2613,34 @@ async fn off_with_failing_save_errors_instead_of_reviving() {
 }
 
 #[tokio::test]
+async fn explicit_off_whose_mark_fails_changes_nothing() {
+    let mut a = TestNode::new("A");
+    a.start(&[]).await;
+    a.set_runner(FakeRunner::new());
+    a.set_on(true).await;
+    assert_eq!(
+        a.node().direct_default_on().await.unwrap()["on"],
+        json!(true)
+    );
+    let state = storage::state_path(&a.dir.join("control.sock"), ".check/direct").unwrap();
+    let chosen = state.with_file_name("direct-chosen");
+    std::fs::remove_file(&chosen).unwrap();
+    let dir = state.parent().unwrap().to_path_buf();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let result = a.node().direct_set(false).await;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        result.is_err(),
+        "the failed mark reaches the host: {result:?}"
+    );
+    assert_eq!(a.node().direct_status()["on"], json!(true));
+    assert!(!chosen.exists(), "no mark was written");
+    a.node().direct_set(false).await.unwrap();
+    assert_eq!(a.node().direct_status()["on"], json!(false));
+}
+
+#[tokio::test]
 async fn damaged_store_during_run_cancels_it() {
     let (a, b) = pair_nodes().await;
     let fa = FakeRunner::new();
@@ -2369,6 +2751,45 @@ async fn answerer_gap_tolerance_accepts_at_160s() {
         sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(fb.counts().0, 2, "160 s is inside the answerer's tolerance");
+}
+
+// D-121 review: a first ask that reaches the answerer 20 s after the asker
+// sent it is stamped 20 s late, so the second ask, sent when the asker's
+// minute is up, arrives 40 s after the stamp. The answerer's 30 s gap
+// takes it (a 45 s gap refused it).
+#[tokio::test]
+async fn an_ask_40s_after_a_late_stamp_is_accepted() {
+    let (a, b) = pair_nodes().await;
+    let fa = FakeRunner::new();
+    let fb = FakeRunner::new();
+    paired_direct(&a, &b, &fa, &fb, true, true).await;
+    let base = a.clock_base(50_000);
+    a.set_clocks(base, 0);
+    b.set_clocks(base, 0);
+    a.node().direct_test_now().await;
+    wait_passing("first run", &[&a, &b], || a.results() == ["direct"]).await;
+    {
+        let mut inner = b.state().direct.inner.lock().unwrap();
+        inner.stored.pairs.get_mut(&a.id).unwrap().last_ask_ms = Some(base + 20_000);
+    }
+    a.set_clocks(base + 60_000, 60_000);
+    b.set_clocks(base + 60_000, 60_000);
+    b.state().direct_handle(
+        a.id,
+        &ask_text(&fresh_run(162), base + 60_000, &fresh_key(162)),
+    );
+    for _ in 0..50 {
+        b.pass().await;
+        if fb.counts().0 == 2 {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        fb.counts().0,
+        2,
+        "40 s after the late stamp is past the answerer's 30 s gap"
+    );
 }
 
 #[tokio::test]
@@ -2514,7 +2935,7 @@ async fn limit_replies_are_paced_under_flood() {
         let mut inner = b.state().direct.inner.lock().unwrap();
         let pair = inner.stored.pairs.get_mut(&a.id).unwrap();
         pair.asks_day = today;
-        pair.asks_today = 20;
+        pair.asks_today = 50;
         pair.last_ask_ms = None;
         b.state()
             .direct
@@ -2531,7 +2952,7 @@ async fn limit_replies_are_paced_under_flood() {
     assert_eq!(
         b.direct_sent(a.id, "direct_ready") - ready_before,
         1,
-        "one limit reply per 3 minutes, then silence"
+        "one limit reply per minute, then silence"
     );
     assert_eq!(fb.counts().0, 0);
 }
@@ -2829,7 +3250,7 @@ async fn gap_counts_across_midnight_and_ignores_future_stamps() {
         let pair = inner.stored.pairs.get_mut(&b.id).unwrap();
         pair.asks_day = yesterday;
         pair.asks_today = 5;
-        pair.last_ask_ms = Some(base - 60_000);
+        pair.last_ask_ms = Some(base - 59_000);
         a.state()
             .direct
             .save_locked(&a.state().identity, &mut inner);
@@ -3505,7 +3926,7 @@ async fn direct_on_row_survives_check_passes() {
     // manual/background direct passes and lost at 4 threads).
     let state = a.state();
     let _hold = state.direct.pass_lock.lock().await;
-    state.direct_set_inner(true).await.unwrap();
+    state.direct_set_inner(true, false).await.unwrap();
     let pending_ids = state.direct.pending_on_ids();
     assert!(!pending_ids.is_empty(), "our direct_on is still pending");
     // `_hold` stays held to the end of the test: no direct pass can clear the

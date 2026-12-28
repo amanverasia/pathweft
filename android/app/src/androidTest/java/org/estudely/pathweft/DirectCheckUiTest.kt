@@ -9,6 +9,7 @@ import androidx.test.uiautomator.UiObject2
 import androidx.test.uiautomator.UiScrollable
 import androidx.test.uiautomator.UiSelector
 import androidx.test.uiautomator.Until
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -60,26 +61,17 @@ class DirectCheckUiTest {
         assertTrue(device.wait(Until.hasObject(By.text("Help test delivery")), 10_000))
     }
 
-    @Test fun offUntilTheQuestionIsAnsweredThenOnAndOffAgain() {
+    @Test fun theSwitchTurnsOnAndOffWithoutAQuestion() {
         openSettings()
         val row = find(res("settings_direct_check"), "Test direct connections switch")
         assertTrue(row.isCheckable)
-        assertFalse("off by default", row.isChecked)
-        assertNotNull(find(By.textStartsWith("For testers."), "off text"))
+        assertFalse(row.isChecked)
+        assertNotNull(find(By.textContains("see your phone’s IP addresses."), "off text"))
 
         row.click()
-        assertNotNull(device.wait(Until.findObject(By.text("Test direct connections?")), 5000))
-        assertNotNull(find(By.textContains("The other phone sees all your phone’s IP addresses, including those of your home network, mobile data, hotspot or VPN."), "IP address sentence"))
-        find(res("direct_check_not_now"), "Not now").click()
-        assertTrue(device.wait(Until.gone(res("direct_check_turn_on")), 5000))
-        assertTrue(fixture.sets.isEmpty())
-
-        find(res("settings_direct_check"), "switch").click()
-        find(res("direct_check_turn_on"), "Turn on").click()
         assertTrue(device.wait(Until.hasObject(res("settings_direct_check").checked(true)), 5000))
         assertNotNull(find(By.text("On. No test yet."), "on text"))
 
-        // Turning off needs no question.
         find(res("settings_direct_check"), "switch").click()
         assertTrue(device.wait(Until.hasObject(res("settings_direct_check").checked(false)), 5000))
         assertEquals(listOf(true, false), fixture.sets.toList())
@@ -133,7 +125,7 @@ class DirectCheckUiTest {
             fixture.direct = DirectFixture.status(run = DirectFixture.run(stage, now), next = listOf("id_dev"))
             assertNotNull("$stage: $expected", find(By.desc(expected), expected))
         }
-        show("asking", "Asking Bea’s phone, 7 s…")
+        show("asking", "Starting with Bea’s phone, 7 s…")
         show("connecting", "Finding each other through the relay, 7 s…")
         show("trying", "Trying directly, up to 30 s, 7 s…")
         show("direct_now", "Trying directly, up to 30 s, 7 s…")
@@ -152,18 +144,19 @@ class DirectCheckUiTest {
         end("slept", "Bea: did not work", "A phone went to sleep.")
         end("network_changed", "Bea: did not work", "The network changed.")
         end("relay_down", "Bea: did not work", "The relay did not answer.")
-        end("no_answer", "Bea: did not work", "Bea’s phone did not answer.")
+        end("no_answer", "Bea: did not work", "Not started. Bea isn’t reachable right now, has an older version, or turned direct tests off.")
     }
 
     @Test fun nobodyTakingPartAndTheLimit() {
         fixture.direct = DirectFixture.status(takingPart = emptyList())
         openTests()
-        assertNotNull(find(By.text("No contact has turned this on yet."), "nobody"))
+        assertNotNull(find(By.text("Getting ready. It starts by itself with contacts whose phone has this on."), "nobody"))
         assertFalse(find(res("direct_check_test_now"), "button").isEnabled)
 
         fixture.direct = DirectFixture.status()
         fixture.testNowOutcome = "limit"
         find(res("direct_check_test_now").enabled(true), "Test now").click()
-        assertNotNull(find(By.text("Enough tests for now. Try again in a few minutes."), "limit"))
+        fixture.direct = DirectFixture.status().put("limit", JSONObject().put("kind", "phone_day"))
+        assertNotNull(find(By.text("That’s all the tests this phone can do today."), "limit"))
     }
 }

@@ -1282,9 +1282,10 @@ internal object DeliveryCheck {
     fun serviceStarted(context: Context? = null) {
         worker.serviceStarted()
         // testing telemetry (D-118): auto-enable once Terms v2 consent is given.
-        if (context != null && TestingTelemetry.required && Terms.agreed(context)) {
-            val app = context.applicationContext
-            runOnIo {
+        if (context == null || !Terms.agreed(context)) return
+        val app = context.applicationContext
+        runOnIo {
+            if (TestingTelemetry.required) {
                 runCatching {
                     // Re-check consent on the IO thread in case Terms.revoke() ran meanwhile.
                     if (!TestingTelemetry.required || !Terms.agreed(app)) return@runOnIo
@@ -1300,6 +1301,8 @@ internal object DeliveryCheck {
                     TestingTelemetry.flushAsync(app, urgent = false)
                 }
             }
+            // D-122: after the testing data above, which the direct tests need to be on.
+            if (Terms.agreed(app)) runCatching { DirectCheck.defaultOn() }
         }
     }
 

@@ -193,13 +193,9 @@ internal class InternetSettingsActivity : InternetPage() {
     private fun render(model: InternetModel) {
         current = model
         setHeadTitle(R.string.settings_internet)
-        val prefs = getSharedPreferences("internet", MODE_PRIVATE)
         fun change(command: String, body: JSONObject) = internetChange(command, body, ::refresh)
         fun configure(key: String, value: Boolean) = change("internet_configure", JSONObject().put(key, value))
-        fun toggleInternet(on: Boolean) {
-            if (on && !prefs.getBoolean("explained", false)) explainInternet(model.enabled, ::refresh)
-            else configure("enabled", on)
-        }
+        fun toggleInternet(on: Boolean) = configure("enabled", on)
         val relays = model.relays.map { row ->
             val (detail, _) = relayDetail(model, row)
             InternetRelayInput(row.getString("host"), row.getString("url"), detail,
@@ -270,7 +266,7 @@ internal class InternetSettingsActivity : InternetPage() {
             is InternetPageItem.RelaysSee -> {
                 column.addView(look.internetFact(this, item.title, item.text))
                 column.addView(look.internetTextButton(this, item.link, look.live) {
-                    explainInternet(model.enabled, ::refresh)
+                    showInternetExplanation()
                 }.apply {
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding(look.px(20f), 0, look.px(20f), 0)
@@ -395,7 +391,6 @@ internal class InternetSettingsActivity : InternetPage() {
 
     private fun reset(enroll: Boolean) {
         internetCall("internet_reset", JSONObject().put("enroll", enroll)) {
-            if (!enroll) getSharedPreferences("internet", MODE_PRIVATE).edit().remove("explained").apply()
             last = ""
             shownItems = emptyList()
             refresh()

@@ -84,47 +84,32 @@ private const val PRIVACY_APP =
     "deltas for Doze entries, uptime, boot restores/refusals, CPU time and app network bytes), radio and relay counters, " +
     "scrubbed crash and process-exit records (class name and Pathweft/Android stack frames only — never exception message " +
     "text), problem marks from the 5 fixed buttons you tap, and aggregate test and message delivery counts (including " +
-    "test-message paths, timings, failure reasons and both phones’ test numbers). Never your messages, chat or group names, " +
+    "test-message paths, timings, failure reasons and both phones’ test numbers). For this your phone also sends short " +
+    "test messages by itself to the phones of contacts who have testing data on, the same ways your messages go. Never your messages, chat or group names, " +
     "contact or group IDs, keys, invites, custom relay URLs, Wi-Fi names, Bluetooth addresses, phone numbers, e-mail " +
     "addresses, or location. Reports are encrypted so only the team can read them. Cloudflare delivers them for us; our " +
     "Worker does not store your IP address. We keep reports for 90 days. You can remove your sent results and withdraw " +
     "consent at any time in Settings → Testing data (required) → “Delete my sent results &amp; close”, which requests " +
     "deletion, turns testing data off, stops Pathweft, and closes the app. This testing pipeline is removed before the " +
     "public beta."
-private const val QUESTION_DIRECT_1 =
-    "Your phone and the phones of contacts who also turn this on will try to connect directly, up to " +
-    "twice a day with each of them, and when one of you taps Test now. Only test data is sent. Your " +
-    "messages keep their usual way."
-private const val QUESTION_DIRECT_2 =
-    "The other phone sees all your phone’s IP addresses, including those of your home network, mobile " +
-    "data, hotspot or VPN. Relay servers run by the company number 0, which makes iroh, the software we " +
-    "are testing, see the IP address you connect from. An IP address can show your internet provider and roughly where " +
-    "you are. The relay also sees when your phone connects and to which other phone, but not your name or" +
-    " what is sent."
-private const val QUESTION_DIRECT_3 =
-    "The results go to the Pathweft team with your other test results: when each test ran, which phone " +
-    "started it, and whether by itself or with Test now, a random number for each test, the test numbers " +
-    "of both phones, whether it worked and how long it took, Wi-Fi or mobile data and whether Android " +
-    "counts the Wi-Fi as limited (metered), your mobile operator, which kinds of internet address (IPv4 " +
-    "or IPv6) your phone had and used, and whether both phones were on the same network. Never your IP " +
-    "address."
-private const val QUESTION_DIRECT_4 =
-    "It uses about 1 MB of data a day, more if you tap Test now often. It also uses mobile data, " +
-    "but never while roaming. Turn it off at any time."
 private const val PRIVACY_APP_DIRECT =
-    "Separately, “Test direct connections” (iroh) remains an optional opt-in: if you also turn it on, the results say " +
+    "“Test direct connections” (iroh) is also on after you agree, and you can turn it off in Settings. While it is on, the results say " +
     "when each test ran, which phone started it, and whether by itself or with Test now, a random number for each test, " +
     "the test numbers of both phones, whether it worked and how long it took, whether you were on Wi-Fi or mobile data " +
     "and whether Android counts the Wi-Fi as limited (metered), your mobile operator, which kinds of internet address " +
     "(IPv4 or IPv6) your phone had and used, and whether both phones were on the same network, never your IP address."
 private const val PRIVACY_DIRECT =
-    "Only if you are a tester and turn on “Test direct connections”: your phone then connects now and " +
-    "then to the phones of contacts who turned it on too. Those phones see " +
+    "“Test direct connections” is on after you agree, and you can turn it off in Settings. If you turned it off in an earlier " +
+    "version, it stays off. While it is on, your phone connects now and " +
+    "then to the phones of contacts who have it on too. Those phones see " +
     "all your phone’s IP addresses, including those of your home network, mobile data, hotspot or VPN. " +
+    "An IP address can show your internet provider and roughly where you are. " +
     "A relay server run by the company number 0 helps the phones find " +
     "each other. It sees your IP address, when you connect, how much is sent and which two phones are " +
     "connected, under keys made new for each test. It cannot read what is sent. Only test data goes this " +
-    "way, never your messages. This test ends before the public beta."
+    "way, never your messages. It uses an estimated 1 MB of data a day by itself with 5 contacts taking part, " +
+    "more if you tap Test now often, and at most about 15 MB a day at the limit of 150 tests a day. " +
+    "It also uses mobile data, but never while roaming. This test ends before the public beta."
 
 class DirectCheckTest {
     /** Both values of the constant and both sides of API 31 are set here, never taken from the build. */
@@ -165,8 +150,8 @@ class DirectCheckTest {
         readyMs: Long? = 3_000,
     ) = DirectLast("b", answering, result, now - 60_000, readyMs, connectMs, directMs, 118, 46, droppedBack)
 
-    private fun page(status: DirectStatus, testing: Boolean = false, limit: Boolean = false) =
-        DirectModel.page(status, { names[it] ?: it }, now, zone, texts, testing, limit)
+    private fun page(status: DirectStatus, testing: Boolean = false) =
+        DirectModel.page(status, { names[it] ?: it }, now, zone, texts, testing)
 
     private fun row(status: DirectStatus) = DirectModel.rowText(status, texts) { "today at 18:20" }
 
@@ -174,7 +159,8 @@ class DirectCheckTest {
 
     @Test fun rowSaysEveryState() {
         assertEquals(
-            "For testers. Tries whether your phone and another tester’s phone can connect directly over the internet.",
+            "For testers. Tries whether your phone and a contact’s phone can connect directly over the internet. " +
+                "That contact’s phone and a relay of the company number 0 see your phone’s IP addresses.",
             row(status(on = false, state = "off")),
         )
         assertEquals("On. No test yet.", row(status()))
@@ -382,7 +368,7 @@ class DirectCheckTest {
         assertEquals("Testing with Bea…", asking.card!!.title)
         assertEquals(
             listOf(
-                listOf("Asking Bea’s phone", "9 s…", "NOW"),
+                listOf("Starting with Bea’s phone", "9 s…", "NOW"),
                 listOf("Finding each other through the relay", "", "NEXT"),
                 listOf("Try directly", "", "NEXT"),
                 listOf("Result", "", "NEXT"),
@@ -448,7 +434,7 @@ class DirectCheckTest {
         fun failed(result: String, answering: Boolean = false) =
             page(status(last = last(result, answering, connectMs = null, readyMs = if (result == "no_answer") null else 3_000)))
         assertEquals(
-            listOf(listOf("Bea’s phone did not answer.", "", "FAILED"), listOf("Result", "Did not work", "FAILED")),
+            listOf(listOf("Not started. Bea isn’t reachable right now, has an older version, or turned direct tests off.", "", "FAILED"), listOf("Result", "Did not work", "FAILED")),
             lines(failed("no_answer").card!!),
         )
         for ((result, line) in listOf(
@@ -489,7 +475,7 @@ class DirectCheckTest {
     }
 
     /**
-     * The question and the privacy texts as they name what is sent (see the lists in the Rust tests
+     * The texts as they name what is sent (see the lists in the Rust tests
      * `every_sent_field_has_been_named`). Changing them needs the owner's yes.
      */
     @Test fun theTextsNameWhatIsSent() {
@@ -503,10 +489,6 @@ class DirectCheckTest {
         assertEquals(
             QUESTION_DELIVERY,
             xml("delivery_check.xml", "delivery_check_on_p2"),
-        )
-        assertEquals(
-            listOf(QUESTION_DIRECT_1, QUESTION_DIRECT_2, QUESTION_DIRECT_3, QUESTION_DIRECT_4),
-            (1..4).map { xml("direct_check.xml", "direct_check_on_p$it") },
         )
         for (path in listOf("src/main/assets/privacy.html", "../../website/privacy.html")) {
             val page = File(path).readText()
@@ -522,12 +504,57 @@ class DirectCheckTest {
         }
     }
 
+    @Test fun eachLimitGivesItsReason() {
+        fun limited(kind: String, seconds: Int = 0, vararg peers: String) =
+            page(status().copy(limit = DirectLimit(kind, peers.toList(), seconds)))
+        val gap = limited("gap", 40, "b")
+        assertEquals("You can test with Bea again in 40 seconds.", gap.feedback)
+        assertFalse(gap.buttonEnabled)
+        assertEquals("You can test with Bea again in 1 second.", limited("gap", 1, "b").feedback)
+        val pair = limited("pair_day", 0, "b")
+        assertEquals("That’s all for today with Bea. You can go on tomorrow.", pair.feedback)
+        assertFalse(pair.buttonEnabled)
+        val phone = limited("phone_day")
+        assertEquals("That’s all the tests this phone can do today.", phone.feedback)
+        assertFalse(phone.buttonEnabled)
+        val words = "Bea’s phone isn’t taking tests right now. Try again in 150 seconds."
+        // Only contact: the button is off for as long as the line says.
+        val held = limited("peer", 150, "b")
+        assertEquals(words, held.feedback)
+        assertFalse(held.buttonEnabled)
+        // Others can still be tested: the line stays, the button is on.
+        val refused = status().copy(refusedBy = "b", refusedSeconds = 150)
+        assertEquals(words, page(refused).feedback)
+        assertTrue(page(refused).buttonEnabled)
+        assertEquals(
+            "That’s all for today with Bea. You can go on tomorrow.",
+            page(refused.copy(limit = DirectLimit("pair_day", listOf("b")))).feedback,
+        )
+    }
+
+    @Test fun limitIsReadFromTheStatus() {
+        val reply = JSONObject().put("ok", true).put(
+            "result",
+            JSONObject().put("limit", JSONObject().put("kind", "gap").put("peers", JSONArray().put("b")).put("seconds", 40))
+                .put("refused_by", "d").put("refused_seconds", 90),
+        )
+        val read = DirectStatus.parse(reply)
+        assertEquals(DirectLimit("gap", listOf("b"), 40), read.limit)
+        assertEquals("d", read.refusedBy)
+        assertEquals(90, read.refusedSeconds)
+        assertTrue(read.contactIds().containsAll(listOf("b", "d")))
+        val none = DirectStatus.parse(JSONObject().put("ok", true).put(
+            "result", JSONObject().put("limit", JSONObject.NULL).put("refused_by", JSONObject.NULL),
+        ))
+        assertNull(none.limit)
+        assertNull(none.refusedBy)
+    }
+
     @Test fun nobodyLimitAndWaiting() {
         val nobody = page(status(takingPart = emptyList()))
-        assertEquals("No contact has turned this on yet.", nobody.taking)
+        assertEquals("Getting ready. It starts by itself with contacts whose phone has this on.", nobody.taking)
         assertFalse(nobody.buttonEnabled)
         assertEquals("Taking part: Bea, Dev (names as on this phone, never sent).", page(status()).taking)
-        assertEquals("Enough tests for now. Try again in a few minutes.", page(status(), limit = true).feedback)
         assertNull(page(status()).feedback)
         assertNull(page(status()).summary)
         val waiting = page(status(state = "waiting", reason = "vpn"))

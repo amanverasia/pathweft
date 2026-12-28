@@ -1,0 +1,3 @@
+Internet chat, test messages and direct tests are now on after you tap "I agree", with no extra questions. If you turned one off yourself, it stays off. You can turn internet chat and direct tests off in Settings.
+Terms and privacy policy changed, so you are asked to agree once more.
+"Test now" works once a minute, up to 50 times a day with one person. If a test can't start, Pathweft says why.

@@ -57,9 +57,9 @@
 //!   (H3/N2). A held result is lost if Pathweft stops within those few seconds
 //!   (no row is written); only failures can be lost this way (R6).
 //! - Counters: a valid ask (accepted or declined `busy`/`network`) starts the pair's
-//!   3-minute and 20-a-day counts on both sides; a phone's 60-a-day counts runs that
-//!   actually started on this phone. The answerer's gap is 150 s (tolerance for a
-//!   slow first ask). Over-limit asks get one `limit` reply per 3 minutes, then
+//!   1-minute and 50-a-day counts on both sides; a phone's 150-a-day counts runs that
+//!   actually started on this phone (D-121). The answerer's gap is 30 s (tolerance
+//!   for a slow first ask). Over-limit asks get one `limit` reply per minute, then
 //!   silence with no counter or write (flood protection). Both tapping "Test now"
 //!   at once: the lower tester number's ask wins, the other yields.
 //! - `direct_ask` also carries `by` (`button`/`schedule`) so the answerer's row can say
@@ -133,11 +133,20 @@ const DIAL_HARD_MS: u64 = 80 * 1000;
 const ANSWER_TOTAL_MS: u64 = 250 * 1000;
 /// Wall-vs-monotonic gap over this means the phone was suspended (`slept`).
 const SLEPT_GAP_MS: u64 = 2_000;
-const PAIR_GAP_MS: u64 = 3 * 60 * 1000;
-/// Answerer's shorter gap (150 s, M5); the asker keeps the full 3 minutes.
-const PAIR_GAP_ANSWER_MS: u64 = 150 * 1000;
-const PAIR_DAY_LIMIT: u32 = 20;
-const PHONE_DAY_LIMIT: u32 = 60;
+const PAIR_GAP_MS: u64 = 60 * 1000;
+/// Answerer's shorter gap (30 s, M5); the asker keeps the full minute. Thirty
+/// leaves room for a first ask that reaches the answerer 20 s late: the second
+/// ask, sent when the asker's minute is up, is then 40 s after the stamp.
+const PAIR_GAP_ANSWER_MS: u64 = 30 * 1000;
+const PAIR_DAY_LIMIT: u32 = 50;
+const PHONE_DAY_LIMIT: u32 = 150;
+/// How long "Test now" leaves a contact alone after their phone answered
+/// `limit`. A build with the older limits takes no test for up to 150 s and
+/// answers only one ask in 3 minutes.
+const PEER_REFUSED_HOLD_MS: u64 = 3 * 60 * 1000;
+/// Reports with test rows a day at most: 16 KiB holds about 45 rows, so this
+/// covers the 150 tests a phone may do.
+pub(crate) const DIRECT_REPORTS_PER_DAY: u32 = 4;
 const MAX_SENDS_PER_PASS: usize = 4;
 const MAX_WAITING_ON_OFF: usize = 3;
 /// Daytime windows [09:00, 12:00) and [16:00, 21:00), local seconds of day.
@@ -587,7 +596,10 @@ struct DirectStored {
     pairs: BTreeMap<NodeId, DirectPair>,
     #[serde(default)]
     rows: Vec<DirectRow>,
-    /// Runs started on this phone on `phone_day` (the 60-a-day limit).
+    /// Unsent rows pruned and not yet noted in the check log. Never saved.
+    #[serde(skip)]
+    lost_rows: usize,
+    /// Runs started on this phone on `phone_day` (the 150-a-day limit).
     #[serde(default)]
     phone_day: String,
     #[serde(default)]
@@ -605,6 +617,7 @@ impl DirectStored {
             on: false,
             pairs: BTreeMap::new(),
             rows: Vec::new(),
+            lost_rows: 0,
             phone_day: String::new(),
             phone_runs_today: 0,
             off_sends: Vec::new(),
@@ -648,9 +661,89 @@ impl DirectStored {
 
     fn prune(&mut self, now_ms: u64) {
         let cutoff = now_ms.saturating_sub(7 * DAY_MS);
+        let unsent = self.unsent();
         self.rows.retain(|row| row.at_ms >= cutoff);
         while self.rows.len() > MAX_ROWS {
-            self.rows.remove(0);
+            // What the team already has goes first.
+            let sent = self.rows.iter().position(|row| row.reported);
+            self.rows.remove(sent.unwrap_or(0));
+        }
+        self.lost_rows += unsent - self.unsent();
+    }
+
+    fn unsent(&self) -> usize {
+        self.rows.iter().filter(|row| !row.reported).count()
+    }
+}
+
+/// Why this phone would not ask one contact now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PairLimit {
+    PhoneDay,
+    PairDay,
+    /// Still inside the gap after the last ask, with this long to go.
+    Gap(u64),
+    /// The contact's phone said `limit`; held for this long.
+    Refused(u64),
+    Unpaired,
+}
+
+impl DirectStored {
+    /// The pair and phone limits for starting an ask now, read without recording.
+    /// The gap counts from the last ask on any day, so midnight never resets it.
+    fn pair_limit(&self, peer: &NodeId, today: &str, wall_now: u64) -> Option<PairLimit> {
+        if self.phone_day == today && self.phone_runs_today >= PHONE_DAY_LIMIT {
+            return Some(PairLimit::PhoneDay);
+        }
+        let Some(pair) = self.pairs.get(peer) else {
+            return Some(PairLimit::Unpaired);
+        };
+        if pair.asks_day == today && pair.asks_today >= PAIR_DAY_LIMIT {
+            return Some(PairLimit::PairDay);
+        }
+        let stamp = pair.last_ask_ms?;
+        State::direct_within_gap(Some(stamp), wall_now, PAIR_GAP_MS)
+            .then(|| PairLimit::Gap(PAIR_GAP_MS - (wall_now - stamp)))
+    }
+
+    /// Why "Test now" would start nothing: set only when every taking-part contact
+    /// is over a limit. The soonest gap wins over contacts done for the day.
+    fn own_limit(
+        &self,
+        taking: &[NodeId],
+        today: &str,
+        wall_now: u64,
+        held: &BTreeMap<NodeId, u64>,
+    ) -> Value {
+        let mut limits = Vec::new();
+        for peer in taking {
+            let limit = match (self.pair_limit(peer, today, wall_now), held.get(peer)) {
+                (None, Some(&left)) => Some(PairLimit::Refused(left)),
+                (Some(PairLimit::Gap(gap)), Some(&left)) if left >= gap => {
+                    Some(PairLimit::Refused(left))
+                }
+                (limit, _) => limit,
+            };
+            match limit {
+                None => return Value::Null,
+                Some(PairLimit::PhoneDay) => return json!({"kind": "phone_day", "peers": []}),
+                Some(limit) => limits.push((*peer, limit)),
+            }
+        }
+        let soonest = limits
+            .iter()
+            .filter_map(|(peer, limit)| match limit {
+                PairLimit::Gap(left) => Some((*left, "gap", *peer)),
+                PairLimit::Refused(left) => Some((*left, "peer", *peer)),
+                _ => None,
+            })
+            .min();
+        match soonest {
+            Some((left, kind, peer)) => {
+                json!({"kind": kind, "peers": [peer], "seconds": left.div_ceil(1000)})
+            }
+            None if limits.is_empty() => Value::Null,
+            None => json!({"kind": "pair_day", "peers": taking}),
         }
     }
 }
@@ -757,6 +850,10 @@ struct DirectRuntime {
     queue_seen_ms: Option<u64>,
     /// Run number and first-step time of the last finished run (screen only).
     last_ready: Option<(String, u64)>,
+    /// Contacts whose phone answered `limit`, and when.
+    refused: BTreeMap<NodeId, u64>,
+    /// Reports with test rows built on this local day (since the node started).
+    report_sections: (String, u32),
     /// Last own tester number seen while the delivery check was on; the off
     /// sends need it after the delivery check has cleared its credentials.
     last_tester: String,
@@ -1144,6 +1241,84 @@ impl DirectState {
             .collect()
     }
 
+    /// Whether one more report may carry test rows on `today`.
+    pub(crate) fn report_section_free(&self, today: &str) -> bool {
+        let runtime = self.runtime.lock().unwrap();
+        runtime.report_sections.0 != today || runtime.report_sections.1 < DIRECT_REPORTS_PER_DAY
+    }
+
+    pub(crate) fn note_report_section(&self, today: &str) {
+        let mut runtime = self.runtime.lock().unwrap();
+        if runtime.report_sections.0 != today {
+            runtime.report_sections = (today.to_owned(), 0);
+        }
+        runtime.report_sections.1 += 1;
+    }
+
+    /// Unsent rows lost since the last call.
+    pub(crate) fn take_lost_rows(&self) -> usize {
+        std::mem::take(&mut self.inner.lock().unwrap().stored.lost_rows)
+    }
+
+    /// Contacts still held after their `limit` answer, with the time left.
+    fn held(&self, wall_now: u64) -> BTreeMap<NodeId, u64> {
+        self.runtime
+            .lock()
+            .unwrap()
+            .refused
+            .iter()
+            .filter(|&(_, &at)| State::direct_within_gap(Some(at), wall_now, PEER_REFUSED_HOLD_MS))
+            .map(|(peer, &at)| (*peer, PEER_REFUSED_HOLD_MS - (wall_now - at)))
+            .collect()
+    }
+
+    /// Whether the unsent rows are more than one report can carry today. The
+    /// saved count gates first, before any row JSON is built: the in-memory
+    /// cap resets on a restart, so row reports may take at most
+    /// DIRECT_REPORTS_PER_DAY of the day's eight report numbers, and four
+    /// numbers always stay free for other reports (check.rs).
+    pub(crate) fn wants_report(&self, today: &str, offset_secs: i32, saved_today: u32) -> bool {
+        if saved_today >= DIRECT_REPORTS_PER_DAY || !self.report_section_free(today) {
+            return false;
+        }
+        let mut size = 1;
+        self.report_snapshot(offset_secs).iter().any(|row| {
+            size += row.value.to_string().len() + 1;
+            size > MAX_DIRECT_REPORT_BYTES
+        })
+    }
+
+    /// Test support (D-121 review): add one unreported test row.
+    #[cfg(test)]
+    pub(crate) fn insert_test_row(&self, peer: NodeId, run: String, day: String, at_ms: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.stored.on = true;
+        inner.stored.rows.push(DirectRow {
+            peer,
+            peer_tester: String::new(),
+            run,
+            role: DirectRole::Ask,
+            by: DirectBy::Schedule,
+            day,
+            at_ms,
+            net: DirectNetKind::Wifi,
+            metered: false,
+            operator: None,
+            v4: true,
+            v6: false,
+            result: DirectResult::Direct,
+            connect_ms: None,
+            direct_ms: None,
+            path: None,
+            same_lan: false,
+            rtt_relay_ms: None,
+            rtt_direct_ms: None,
+            dropped_back: false,
+            verdicts: None,
+            reported: false,
+        });
+    }
+
     pub(crate) fn mark_reported(&self, keys: &[DirectRowKey]) {
         if keys.is_empty() {
             return;
@@ -1478,7 +1653,7 @@ impl State {
         (wall_delta - mono_delta).unsigned_abs() > SLEPT_GAP_MS as u128
     }
 
-    /// The 3-minute pair gap for a last-ask stamp (any day; a stamp in the future
+    /// The pair gap for a last-ask stamp (any day; a stamp in the future
     /// from a clock once set ahead never blocks, Low).
     fn direct_within_gap(last: Option<u64>, now: u64, gap_ms: u64) -> bool {
         last.is_some_and(|stamp| stamp <= now && now - stamp < gap_ms)
@@ -1877,7 +2052,7 @@ impl State {
     /// Act on one accepted `direct_ask`. Every valid ask (right contact, eligible pair,
     /// fresh enough) starts the pair's counters on this side too; declines reply with a
     /// fixed reason and write no row here. Stale, repeated, unknown and ineligible asks
-    /// are dropped silently, and over-limit asks get at most one reply per 3 minutes.
+    /// are dropped silently, and over-limit asks get at most one reply per minute.
     async fn direct_handle_ask(
         &self,
         from: NodeId,
@@ -1978,7 +2153,7 @@ impl State {
             self.direct_cancel_active(DirectResult::Stopped).await;
             bypass_gap = true;
         }
-        // Over the limit: one paced reply per 3 minutes, then silence, and no
+        // Over the limit: one paced reply per minute, then silence, and no
         // counter or synced write for the dropped asks (M13).
         let over_limit = !bypass_gap
             && (Self::direct_within_gap(prev_last, wall_now, PAIR_GAP_ANSWER_MS)
@@ -2092,6 +2267,16 @@ impl State {
                 Next::Dial(active.clone())
             }
         };
+        {
+            // What the other phone said about limits, for the status.
+            let mut runtime = self.direct.runtime.lock().unwrap();
+            if reason == Some(DeclineReason::Limit) {
+                let now = self.direct_wall_ms();
+                runtime.refused.insert(from, now);
+            } else {
+                runtime.refused.remove(&from);
+            }
+        }
         match next {
             Next::Decline(active) => {
                 self.direct_finish(active, DirectResult::Declined, None)
@@ -2232,7 +2417,7 @@ impl State {
         let today = super::check::day_string(wall_now, snap.utc_offset_secs);
         // The delivery check off (not damaged): stop, clear, tell the contacts.
         if !snap.on && !snap.damaged {
-            self.direct_stop_delivery_off_inner().await;
+            self.direct_stop_delivery_off_inner(false).await;
             self.direct_send_pending_offs().await;
             return;
         }
@@ -2660,20 +2845,12 @@ impl State {
         )
     }
 
-    /// The pair and phone limits for starting an ask now, read without recording.
-    /// The gap counts from the last ask on any day, so midnight never resets it.
     fn direct_limits_block(&self, peer: &NodeId, today: &str, wall_now: u64) -> bool {
+        if self.direct.held(wall_now).contains_key(peer) {
+            return true;
+        }
         let inner = self.direct.inner.lock().unwrap();
-        if inner.stored.phone_day == today && inner.stored.phone_runs_today >= PHONE_DAY_LIMIT {
-            return true;
-        }
-        let Some(pair) = inner.stored.pairs.get(peer) else {
-            return true;
-        };
-        if Self::direct_within_gap(pair.last_ask_ms, wall_now, PAIR_GAP_MS) {
-            return true;
-        }
-        pair.asks_day == today && pair.asks_today >= PAIR_DAY_LIMIT
+        inner.stored.pair_limit(peer, today, wall_now).is_some()
     }
 
     async fn direct_start_test_now(&self, snap: &CheckSnap) -> bool {
@@ -2782,7 +2959,10 @@ impl State {
 
     /// Turn the trial on or off (pass lock held by the caller). Turning off cancels
     /// any run first (a `stopped` row), saves the off sends, then tries to send them.
-    async fn direct_set_inner(&self, on: bool) -> Result<Value> {
+    /// `auto` is the once-only turn-on of `direct_default_on`: it writes the chosen
+    /// mark only after the state is saved, so a failed save or a kill in between is
+    /// retried at the next start instead of staying off for good.
+    async fn direct_set_inner(&self, on: bool, auto: bool) -> Result<Value> {
         let snap = self.check_pairs_snapshot();
         if on {
             ensure!(!snap.damaged && snap.on, "direct check is unavailable");
@@ -2797,6 +2977,12 @@ impl State {
             {
                 let mut inner = self.direct.inner.lock().unwrap();
                 ensure!(!inner.damaged, "direct check is unavailable");
+                // First, so that an off which later cannot be saved (and so
+                // removes the state file) is still never undone by itself. The
+                // automatic turn-on writes its mark after the save, below.
+                if !auto {
+                    self.remember_chosen()?;
+                }
                 if !inner.stored.on {
                     // A fresh agreement exchange: counters and schedule stay, the
                     // on/off flags between this pair of phones start again, and
@@ -2818,6 +3004,13 @@ impl State {
                 }
                 self.direct.save_locked(&self.identity, &mut inner);
                 ensure!(!inner.damaged, "direct check is unavailable");
+                if auto {
+                    // The saved state alone proves the turn-on; the next start
+                    // rewrites the mark if this write is lost.
+                    let _ = self.remember_chosen();
+                } else {
+                    self.forget_again();
+                }
             }
             self.direct.wake.notify_one();
             self.direct_pass_inner().await;
@@ -2841,6 +3034,14 @@ impl State {
                 (true, recipients, waiting_ids)
             }
         };
+        if was_on {
+            // An explicit switch-off stays off: write its mark before anything
+            // changes in memory (run, rows, stored state), so a failed write
+            // leaves everything as it was and the error reaches the host. Any
+            // pending turn-on-again from a delete-and-close goes too.
+            self.remember_chosen()?;
+            self.forget_again();
+        }
         let ask_id = {
             let runtime = self.direct.runtime.lock().unwrap();
             runtime.active.as_ref().and_then(|a| a.ask_message_id)
@@ -2948,7 +3149,7 @@ impl State {
     /// Stop the trial because the delivery check went off (pass lock held): cancel
     /// any run, save the off sends, and clear rows and pairs so nothing from the
     /// old tester number can ever be reported under a new one (H7).
-    async fn direct_stop_delivery_off_inner(&self) {
+    async fn direct_stop_delivery_off_inner(&self, delete_results: bool) {
         let snap = self.check_pairs_snapshot();
         let own_tester = if !snap.tester.is_empty() {
             snap.tester.clone()
@@ -2987,6 +3188,13 @@ impl State {
             }
             inner.stored.phone_runs_today = 0;
             inner.stored.phone_day.clear();
+            if delete_results && was_on {
+                // "Delete my sent results & close" is not the person switching
+                // direct tests off: after a new agreement they turn on again,
+                // like the delivery check. Only from a real on, so an explicit
+                // switch-off before it stays off.
+                let _ = self.remember_again();
+            }
             // Best effort here (the delivery switch is already going off): the
             // saved list above is what a later start retries or supersedes.
             let _ = self.direct.persist_off_locked(&self.identity, &mut inner);
@@ -2996,9 +3204,9 @@ impl State {
     /// Stop for a delivery-check off, then send the saved offs. The `check_set`
     /// hook calls the stop before cancelling waiting check rows and this send
     /// after, so the offs are not cancelled with everything else (H7).
-    pub(crate) async fn direct_stop_delivery_off(&self) {
+    pub(crate) async fn direct_stop_delivery_off(&self, delete_results: bool) {
         let _guard = self.direct.pass_lock.lock().await;
-        self.direct_stop_delivery_off_inner().await;
+        self.direct_stop_delivery_off_inner(delete_results).await;
     }
 
     pub(crate) async fn direct_send_offs_now(&self) {
@@ -3014,7 +3222,60 @@ impl State {
     /// not turn this on.
     pub async fn direct_set(&self, on: bool) -> Result<Value> {
         let _guard = self.direct.pass_lock.lock().await;
-        self.direct_set_inner(on).await
+        self.direct_set_inner(on, false).await
+    }
+
+    /// The empty file that says the switch was on once. With it, or with the
+    /// state file, the switch never turns on by itself again.
+    fn chosen_path(&self) -> PathBuf {
+        self.direct.path.with_file_name("direct-chosen")
+    }
+
+    fn remember_chosen(&self) -> Result<()> {
+        storage::write_private_state(&self.chosen_path(), self.direct.owner, b"1", 1)
+    }
+
+    /// The empty file that says a "Delete my sent results & close" stopped the
+    /// trial while it was on: the next `direct_default_on` (after a new
+    /// agreement) turns it on again, once. An explicit switch by the person
+    /// removes it (`forget_again`), so their choice still wins.
+    fn again_path(&self) -> PathBuf {
+        self.direct.path.with_file_name("direct-again")
+    }
+
+    fn remember_again(&self) -> Result<()> {
+        storage::write_private_state(&self.again_path(), self.direct.owner, b"1", 1)
+    }
+
+    fn forget_again(&self) {
+        let _ = storage::remove_private_state(&self.again_path(), self.direct.owner, 1);
+    }
+
+    /// Turn the switch on for a person who never chose (D-122). A saved state
+    /// means it was on before, so an off stays off; so does a damaged one. Needs
+    /// the delivery check on and a runner, like the switch itself: the host asks
+    /// again at its next start when they are not there yet.
+    pub async fn direct_default_on(&self) -> Result<Value> {
+        let _guard = self.direct.pass_lock.lock().await;
+        if self.again_path().try_exists()? {
+            // Stopped by "Delete my sent results & close" while on: turn on
+            // again, like the delivery check. The mark stays until the turn-on
+            // is saved, so a failure or a kill in between retries next start.
+            let turned = self.direct_set_inner(true, true).await?;
+            self.forget_again();
+            return Ok(turned);
+        }
+        if self.chosen_path().try_exists()? {
+            return Ok(self.direct_status());
+        }
+        if self.direct.path.try_exists()? {
+            // Turned on by an earlier version: its choice is the saved one.
+            // A saved off from 0.3.23 or earlier cannot say why it is off, so
+            // it stays off too (the safe side).
+            self.remember_chosen()?;
+            return Ok(self.direct_status());
+        }
+        self.direct_set_inner(true, true).await
     }
 
     /// Whether a direct pass has anything to do (for the 5 s check loop to wake it).
@@ -3132,9 +3393,10 @@ impl State {
     /// status); no key, address or raw operator name can appear here.
     pub fn direct_status(&self) -> Value {
         let snap = self.check_pairs_snapshot();
-        let (on_stored, damaged, runs_today, taking, mut last, summary) = {
+        let (on_stored, damaged, runs_today, taking, mut last, summary, limit, refused) = {
             let inner = self.direct.inner.lock().unwrap();
-            let today = super::check::day_string(self.direct_wall_ms(), snap.utc_offset_secs);
+            let wall_now = self.direct_wall_ms();
+            let today = super::check::day_string(wall_now, snap.utc_offset_secs);
             let runs_today = if inner.stored.phone_day == today {
                 inner.stored.phone_runs_today
             } else {
@@ -3176,6 +3438,14 @@ impl State {
                 self.direct_wall_ms(),
                 snap.utc_offset_secs,
             );
+            let held = self.direct.held(wall_now);
+            let limit = inner.stored.own_limit(&taking, &today, wall_now, &held);
+            // Also named while others can still be tested.
+            let refused = held
+                .iter()
+                .filter(|(peer, _)| taking.contains(peer))
+                .map(|(peer, left)| (*left, *peer))
+                .min();
             (
                 inner.stored.on,
                 inner.damaged,
@@ -3183,6 +3453,8 @@ impl State {
                 taking,
                 last,
                 summary,
+                limit,
+                refused,
             )
         };
         let (runner_present, error_disabled, facts_now, running, active, next, runner) = {
@@ -3243,6 +3515,9 @@ impl State {
             "delivery_on": snap.on,
             "taking_part": taking,
             "runs_today": runs_today,
+            "limit": limit,
+            "refused_by": refused.map(|(_, peer)| peer),
+            "refused_seconds": refused.map(|(left, _)| left.div_ceil(1000)),
             "last": last.map_or(Value::Null, |(_, value)| value),
             "run": run,
             "next": next,
@@ -3302,6 +3577,11 @@ impl super::Node {
     /// Direct-check status for the host (iroh trial (D-97); step 3 connects it).
     pub fn direct_status(&self) -> Value {
         self.state.direct_status()
+    }
+
+    /// Turn the direct trial on for a person who never chose (D-122).
+    pub async fn direct_default_on(&self) -> Result<Value> {
+        self.state.direct_default_on().await
     }
 
     /// Switch the direct trial on or off (iroh trial (D-97)).
