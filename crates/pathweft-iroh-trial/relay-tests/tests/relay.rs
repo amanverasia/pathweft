@@ -49,7 +49,6 @@ fn facts() -> DirectNetworkFacts {
         captive: false,
         validated: true,
         internet_chat: true,
-        mobile_data_allowed: true,
         operator: None,
         v4: true,
         v6: false,

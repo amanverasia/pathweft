@@ -1,0 +1,2 @@
+Fixed: on some phones the "I agree" and "Close" buttons of the first screen were not visible, so Pathweft could not be started. They now always stay at the bottom while the text scrolls.
+Mobile data now works like Wi-Fi: the "Use mobile data" switch is gone. Pathweft still pauses internet chat while roaming.

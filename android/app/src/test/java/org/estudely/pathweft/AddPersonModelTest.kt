@@ -118,8 +118,6 @@ class AddPersonModelTest {
         checkState(waiting("captive"), "Sign in to this Wi-Fi first")
         checkState(waiting("blocked"), "Allow background data for Pathweft in Android settings.", attention = true)
         checkState(waiting("roaming"), "Paused while roaming")
-        checkState(waiting("cellular"), "Connect to Wi-Fi or turn on Use mobile data in Internet chat.")
-        checkState(waiting("metered"), "Use an unmetered network or turn on Use mobile data in Internet chat.")
     }
 
     @Test fun requestsAndActiveInvitesAppearIndependentlyInOrder() {

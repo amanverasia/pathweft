@@ -133,6 +133,7 @@
     <item name="nav_apps" type="id" />
     <item name="nav_settings" type="id" />
     <item name="terms_open" type="id" />
+    <item name="safe_scroll" type="id" />
     <item name="privacy_open" type="id" />
     <item name="terms_document" type="id" />
     <item name="terms_of_use" type="id" />

@@ -37,7 +37,7 @@ class InternetPageModelTest {
         attention: Boolean = false, needsEnrollment: Boolean = false,
         relays: List<InternetRelayInput> = listOf(relay()), advancedOpen: Boolean? = null,
     ) = InternetPageInput(enabled, state, stateText, attention, needsEnrollment,
-        mobileData = false, customOnly = false, relays = relays, advancedOpen = advancedOpen)
+        customOnly = false, relays = relays, advancedOpen = advancedOpen)
 
     private fun items(input: InternetPageInput) = InternetPageModel.build(input, InternetPageXmlTexts)
 
@@ -47,7 +47,7 @@ class InternetPageModelTest {
         val offSwitch = off.filterIsInstance<InternetPageItem.Switch>().single()
         assertFalse(offSwitch.on)
         assertEquals("Internet chat", offSwitch.title)
-        assertEquals("When nobody is nearby, messages go through free relays on the internet.", offSwitch.text)
+        assertEquals("When nobody is nearby, messages go through free relays on the internet. Pathweft never uses roaming data.", offSwitch.text)
         assertEquals(InternetPageTone.SOFT, offSwitch.tone)
         assertFalse(off.any { it is InternetPageItem.SetupAgain })
         assertFalse(off.any { it is InternetPageItem.AdvancedHeader && it.expanded })
@@ -55,7 +55,7 @@ class InternetPageModelTest {
         // On: the state line is live, and the rows of the picture are there in order (Advanced's rows are built
         // too, and hidden by the page while it is closed).
         val on = items(input())
-        assertEquals(listOf("switch", "relays_see", "mobile_data", "advanced", "relays_caption",
+        assertEquals(listOf("switch", "relays_see", "advanced", "relays_caption",
             "relay:wss://nos.lol/", "custom_only", "add_relay", "forget"), on.map { it.key })
         assertEquals(InternetPageTone.LIVE, on.filterIsInstance<InternetPageItem.Switch>().single().tone)
         assertEquals("What relays see", on.filterIsInstance<InternetPageItem.RelaysSee>().single().title)
@@ -83,7 +83,7 @@ class InternetPageModelTest {
         assertTrue(closed.any { it is InternetPageItem.Relay && it.host == "nos.lol" })
         // Open: caption, one row per relay, only-relays, add, forget — in that order.
         val open = items(input(advancedOpen = true))
-        assertEquals(listOf("switch", "relays_see", "mobile_data", "advanced", "relays_caption",
+        assertEquals(listOf("switch", "relays_see", "advanced", "relays_caption",
             "relay:wss://nos.lol/", "custom_only", "add_relay", "forget"), open.map { it.key })
         assertTrue(open.filterIsInstance<InternetPageItem.AdvancedHeader>().single().expanded)
         assertEquals("Relays, your own relay, forget setup", open.filterIsInstance<InternetPageItem.AdvancedHeader>().single().text)

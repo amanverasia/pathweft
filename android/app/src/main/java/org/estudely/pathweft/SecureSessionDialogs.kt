@@ -2,6 +2,7 @@ package org.estudely.pathweft
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.Dialog
 import android.graphics.Typeface
 import android.widget.Button
 import android.widget.LinearLayout
@@ -156,16 +157,15 @@ class SecureSessionDialogs(private val activity: Activity, private val changed: 
         row.request?.takeIf { it.firstFlight == "fallback" }?.let { text(RestartWording.FALLBACK_NOTE) }
         val code = text("Verification code: looking it up…", mono = true).apply { id = R.id.restart_request_code }
         lookUpCode(row.id) { code.text = it }
-        AlertDialog.Builder(activity).setTitle(RestartWording.APPROVE_TITLE)
-            .setView(ScrollView(activity).apply { addView(column) })
-            .setNeutralButton("Later", null)
-            .setNegativeButton("Reject…") { _, _ ->
+        activity.safeDialog(RestartWording.APPROVE_TITLE, listOf(column), listOf(
+            SafeButton(Dialog.BUTTON_NEUTRAL, "Later"),
+            SafeButton(Dialog.BUTTON_NEGATIVE, "Reject…") {
                 confirm(RestartWording.REJECT_TITLE, RestartWording.REJECT_MESSAGE, "Reject") {
                     act("reject_restart", answer)
                 }
-            }
-            .setPositiveButton("Approve") { _, _ -> act("approve_restart", answer) }
-            .show()
+            },
+            SafeButton(Dialog.BUTTON_POSITIVE, "Approve") { act("approve_restart", answer) },
+        )).show()
     }
 
     /** The contact's verification code, found through its pinned key (the rows carry only node ids). */

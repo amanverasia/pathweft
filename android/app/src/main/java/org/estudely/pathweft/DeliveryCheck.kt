@@ -659,9 +659,9 @@ internal object DeliveryCheckFormat {
 }
 
 /**
- * Reuses the bridge's `internet_status` network eligibility decision (`NetworkFacts::reason(mobile_data)`
- * in `crates/pathweft-android/src/internet.rs`): validated, not blocked, not captive, not suspended,
- * not roaming, and mobile data or metered Wi-Fi only when "Use mobile data" is on.
+ * Reuses the bridge's `internet_status` network eligibility decision (`NetworkFacts::reason()`
+ * in `crates/pathweft-android/src/internet.rs`): validated, not blocked, not captive, not suspended
+ * and not roaming. Mobile data and metered Wi-Fi count like any other network (D-121).
  */
 internal object DeliveryCheckNetwork {
     fun isEligible(internetStatusResult: JSONObject?): Boolean {

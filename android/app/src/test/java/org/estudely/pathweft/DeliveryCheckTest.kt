@@ -345,7 +345,7 @@ class DeliveryCheckTest {
         assertFalse(DeliveryCheckNetwork.isEligible(JSONObject()))
         assertFalse(DeliveryCheckNetwork.isEligible(net(false, true, "ok")))
         assertFalse(DeliveryCheckNetwork.isEligible(net(true, false, "ok")))
-        for (reason in listOf("no_network", "blocked", "captive", "not_validated", "suspended", "roaming", "cellular", "metered")) {
+        for (reason in listOf("no_network", "blocked", "captive", "not_validated", "suspended", "roaming")) {
             assertFalse(reason, DeliveryCheckNetwork.isEligible(net(true, false, reason)))
             assertFalse("$reason even if eligible flag corrupted", DeliveryCheckNetwork.isEligible(net(true, true, reason)))
         }

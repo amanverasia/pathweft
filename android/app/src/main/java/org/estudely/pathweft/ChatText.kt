@@ -5,7 +5,6 @@ import android.content.res.Resources
 /** The texts of one chat, from `res/values/chat_screen.xml` (a few shared ones elsewhere). ChatModelTest checks the table. */
 internal val CHAT_STRINGS: Map<ChatMsg, Int> = mapOf(
     ChatMsg.INTERNET_INVITE to R.string.chat_screen_internet_invite,
-    ChatMsg.INTERNET_COST to R.string.chat_screen_internet_cost,
     ChatMsg.INTERNET_SIZE to R.string.chat_screen_internet_size,
     ChatMsg.INTERNET_NONE to R.string.chat_screen_internet_none,
     ChatMsg.INTERNET_LEFT to R.string.chat_screen_internet_left,

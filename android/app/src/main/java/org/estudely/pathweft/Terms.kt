@@ -2,6 +2,7 @@ package org.estudely.pathweft
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.Dialog
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
@@ -11,7 +12,6 @@ import android.text.Html
 import android.text.method.LinkMovementMethod
 import android.widget.Button
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
 
 /** Whether the person has agreed to the terms of use, and what a report to the project says. */
@@ -40,7 +40,7 @@ internal object Terms {
  * `scripts/app_texts.py`), and reports by e-mail. There is no server of ours that a report could go to.
  */
 internal class TermsDialogs(private val activity: Activity) {
-    private var first: AlertDialog? = null
+    private var first: Dialog? = null
 
     /** Pathweft cannot be used before the person has agreed. */
     fun askOnce(onAgreed: () -> Unit) {
@@ -60,17 +60,18 @@ internal class TermsDialogs(private val activity: Activity) {
                 })
             }
         }
-        first = AlertDialog.Builder(activity).setTitle(R.string.terms_first_title).setMessage(R.string.terms_first_text)
-            .setView(links).setCancelable(false)
-            .setNegativeButton(R.string.terms_close) { _, _ -> activity.finish() }
-            .setPositiveButton(R.string.terms_agree) { _, _ ->
+        val words = activity.safeText(activity.getString(R.string.terms_first_text))
+        first = activity.safeDialog(activity.getString(R.string.terms_first_title), listOf(words, links), listOf(
+            SafeButton(Dialog.BUTTON_NEGATIVE, activity.getString(R.string.terms_close)) { activity.finish() },
+            SafeButton(Dialog.BUTTON_POSITIVE, activity.getString(R.string.terms_agree)) {
                 Terms.agree(activity)
                 // After new terms, a network that was on before the update runs again once the person agrees.
                 if (!PathweftService.active && NodeController.networkWanted(activity)) {
                     try { activity.startForegroundService(Intent(activity, PathweftService::class.java)) } catch (_: Exception) { }
                 }
                 onAgreed()
-            }.show()
+            },
+        ), cancelable = false).apply { show() }
     }
 
     fun close() { first?.dismiss(); first = null }
@@ -80,24 +81,24 @@ internal class TermsDialogs(private val activity: Activity) {
     fun showPrivacy() = show(R.string.privacy_title, PRIVACY)
 
     private fun show(title: Int, asset: String) {
-        val padding = (20 * activity.resources.displayMetrics.density).toInt()
-        val document = TextView(activity).apply {
+        val document = activity.safeText(
+            Html.fromHtml(activity.assets.open(asset).bufferedReader().use { it.readText() }, Html.FROM_HTML_MODE_LEGACY),
+        ).apply {
             id = R.id.terms_document
-            text = Html.fromHtml(activity.assets.open(asset).bufferedReader().use { it.readText() }, Html.FROM_HTML_MODE_LEGACY)
             textSize = 15f
             movementMethod = LinkMovementMethod.getInstance()
-            setPadding(padding, padding / 2, padding, padding / 2)
         }
-        AlertDialog.Builder(activity).setTitle(title).setView(ScrollView(activity).apply { addView(document) })
-            .setPositiveButton(R.string.terms_close, null).show()
+        activity.safeDialog(activity.getString(title), listOf(document),
+            listOf(SafeButton(Dialog.BUTTON_POSITIVE, activity.getString(R.string.terms_close)))).show()
     }
 
     /** [about]: the public ID of a person or a group, or null. [message]: its text, if one was chosen. */
     fun report(about: String? = null, message: String? = null) {
-        AlertDialog.Builder(activity).setTitle(R.string.report_title)
-            .setMessage(activity.getString(R.string.report_text, Terms.CONTACT))
-            .setNegativeButton(android.R.string.cancel, null)
-            .setPositiveButton(R.string.report_write) { _, _ -> write(about, message) }.show()
+        val words = activity.safeText(activity.getString(R.string.report_text, Terms.CONTACT))
+        activity.safeDialog(activity.getString(R.string.report_title), listOf(words), listOf(
+            SafeButton(Dialog.BUTTON_NEGATIVE, activity.getString(android.R.string.cancel)),
+            SafeButton(Dialog.BUTTON_POSITIVE, activity.getString(R.string.report_write)) { write(about, message) },
+        )).show()
     }
 
     private fun write(about: String?, message: String?) {

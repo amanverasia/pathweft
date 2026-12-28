@@ -188,8 +188,8 @@ impl Phone {
     fn status(&mut self) -> Value {
         self.call("internet_status", json!({}))
     }
-    fn network(&mut self, handle: &str, cellular: bool) {
-        self.call("internet_network",json!({"available":true,"handle":handle,"validated":true,"captive":false,"blocked":false,"suspended":false,"roaming":false,"metered":false,"cellular":cellular}));
+    fn network(&mut self, handle: &str, roaming: bool) {
+        self.call("internet_network",json!({"available":true,"handle":handle,"validated":true,"captive":false,"blocked":false,"suspended":false,"roaming":roaming,"metered":false,"cellular":false}));
     }
     fn enable(&mut self, v: bool) {
         let rev = self.status()["revision"].clone();
@@ -561,7 +561,7 @@ fn ineligible_network_closes_sockets() {
     wait(|| lab.active() == 0);
     let s = a.status();
     assert_eq!(s["state"], "waiting_network");
-    assert_eq!(s["network"]["reason"], "cellular");
+    assert_eq!(s["network"]["reason"], "roaming");
 }
 #[test]
 fn stop_stops_internet_first() {
@@ -886,7 +886,7 @@ fn switch_lab(phone: &mut Phone, lab: &Lab, handle: &str) {
 }
 
 #[test]
-fn network_policy_precedence_and_mobile_opt_in() {
+fn network_policy_precedence_and_mobile_data_allowed() {
     let mut a = Phone::new();
     assert_eq!(a.status()["network"]["known"], false);
     let mut facts = json!({"available":false,"handle":"1","blocked":true,"validated":false,"captive":true,"suspended":true,"roaming":true,"cellular":true,"metered":true});
@@ -897,20 +897,21 @@ fn network_policy_precedence_and_mobile_opt_in() {
         ("validated", "not_validated"),
         ("suspended", "suspended"),
         ("roaming", "roaming"),
-        ("cellular", "cellular"),
-        ("metered", "metered"),
     ] {
         let report = a.call("internet_network", facts.clone());
         assert_eq!(report["reason"], reason);
         assert_eq!(report["eligible"], false);
         facts[key] = json!(!facts[key].as_bool().unwrap());
     }
-    a.call(
-        "internet_configure",
-        json!({"mobile_data":true,"revision":0}),
-    );
-    facts["metered"] = json!(true);
+    // D-121: mobile data and metered Wi-Fi count like any other network,
+    // each alone and both together.
+    for (cellular, metered) in [(true, false), (false, true)] {
+        facts["cellular"] = json!(cellular);
+        facts["metered"] = json!(metered);
+        assert_eq!(a.call("internet_network", facts.clone())["reason"], "ok");
+    }
     facts["cellular"] = json!(true);
+    facts["metered"] = json!(true);
     assert_eq!(a.call("internet_network", facts.clone())["eligible"], true);
     facts["roaming"] = json!(true);
     assert_eq!(a.call("internet_network", facts)["reason"], "roaming");
@@ -3155,11 +3156,10 @@ fn direct_report(mutate: impl Fn(&mut serde_json::Value)) -> internet::NetworkFa
     serde_json::from_value(value).unwrap()
 }
 
-fn direct_policy_dir(enabled: bool, mobile_data: bool) -> PathBuf {
+fn direct_policy_dir(enabled: bool) -> PathBuf {
     let root = std::env::temp_dir().join(format!("pw-direct-{}", Uuid::new_v4()));
     let mut policy = Policy::load(&root.join("internet")).unwrap();
     policy.enabled = enabled;
-    policy.mobile_data = mobile_data;
     policy.save(&root.join("internet")).unwrap();
     root
 }
@@ -3167,7 +3167,7 @@ fn direct_policy_dir(enabled: bool, mobile_data: bool) -> PathBuf {
 #[test]
 fn direct_facts_map_every_field() {
     use pathweft_node::{DirectNetKind, DirectOperator};
-    let dir = direct_policy_dir(true, true);
+    let dir = direct_policy_dir(true);
     let facts = |report: &internet::NetworkFacts| {
         internet::direct_facts(Some(report), &dir).expect("facts")
     };
@@ -3175,7 +3175,7 @@ fn direct_facts_map_every_field() {
     let got = facts(&base);
     assert_eq!(got.kind, DirectNetKind::Mobile);
     assert_eq!(got.operator, Some(DirectOperator::Airtel));
-    assert!(got.validated && got.internet_chat && got.mobile_data_allowed);
+    assert!(got.validated && got.internet_chat);
     assert!(got.metered && !got.roaming && !got.vpn && !got.captive);
     assert!(got.v4 && got.v6);
     assert_eq!(got.network, 7);
@@ -3223,21 +3223,14 @@ fn direct_facts_map_every_field() {
     assert_eq!(facts(&no_operator).operator, Some(DirectOperator::Other));
     let bumped = direct_report(|v| v["direct"]["network"] = serde_json::json!(9));
     assert_eq!(facts(&bumped).network, 9);
-    // Internet chat and mobile data come from the saved policy.
-    let off = direct_policy_dir(false, true);
+    // Internet chat comes from the saved policy.
+    let off = direct_policy_dir(false);
     assert!(
         !internet::direct_facts(Some(&base), &off)
             .unwrap()
             .internet_chat
     );
     let _ = fs::remove_dir_all(&off);
-    let nomobile = direct_policy_dir(true, false);
-    assert!(
-        !internet::direct_facts(Some(&base), &nomobile)
-            .unwrap()
-            .mobile_data_allowed
-    );
-    let _ = fs::remove_dir_all(&nomobile);
     // No `direct` object, or no network at all: no facts.
     let plain = direct_report(|v| {
         v.as_object_mut().unwrap().remove("direct");
@@ -3246,13 +3239,13 @@ fn direct_facts_map_every_field() {
     assert!(internet::direct_facts(None, &dir).is_none());
     // An unreadable policy counts as the default, which allows nothing:
     // a directory where the settings file belongs cannot be read.
-    let broken = direct_policy_dir(true, true);
+    let broken = direct_policy_dir(true);
     let settings = broken.join("internet/settings.json");
     let _ = fs::remove_file(&settings);
     let _ = fs::remove_dir_all(&settings);
     fs::create_dir_all(&settings).unwrap();
     let got = internet::direct_facts(Some(&base), &broken).unwrap();
-    assert!(!got.internet_chat && !got.mobile_data_allowed);
+    assert!(!got.internet_chat);
     let _ = fs::remove_dir_all(&broken);
     let _ = fs::remove_dir_all(&dir);
 }

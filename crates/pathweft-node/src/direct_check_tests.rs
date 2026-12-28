@@ -487,7 +487,6 @@ fn wifi_facts() -> DirectNetworkFacts {
         captive: false,
         validated: true,
         internet_chat: true,
-        mobile_data_allowed: true,
         operator: None,
         v4: true,
         v6: true,
@@ -504,7 +503,6 @@ fn mobile_facts(operator: DirectOperator) -> DirectNetworkFacts {
         captive: false,
         validated: true,
         internet_chat: true,
-        mobile_data_allowed: true,
         operator: Some(operator),
         v4: true,
         v6: false,
@@ -1519,11 +1517,6 @@ async fn network_facts_block_every_run_kind() {
     let status = solo.node().direct_status();
     assert_eq!(status["state"], json!("waiting"));
     assert_eq!(status["reason"], json!("no_facts"));
-    let mut mobile_no_switch = mobile_facts(DirectOperator::Airtel);
-    mobile_no_switch.mobile_data_allowed = false;
-    let mut metered_wifi_no_switch = wifi_facts();
-    metered_wifi_no_switch.metered = true;
-    metered_wifi_no_switch.mobile_data_allowed = false;
     let mut vpn = wifi_facts();
     vpn.vpn = true;
     let mut captive = wifi_facts();
@@ -1545,8 +1538,6 @@ async fn network_facts_block_every_run_kind() {
         (vpn, "vpn"),
         (captive, "captive"),
         (unvalidated, "not_validated"),
-        (mobile_no_switch, "needs_mobile_data"),
-        (metered_wifi_no_switch, "needs_mobile_data"),
     ] {
         a.set_facts(facts);
         let status = a.node().direct_status();
@@ -1558,8 +1549,17 @@ async fn network_facts_block_every_run_kind() {
         );
         assert_eq!(fb.counts().0, 0, "{reason} must not start a run");
     }
-    a.set_facts(wifi_facts());
-    assert_eq!(a.node().direct_status()["state"], json!("ready"));
+    // D-121: mobile data and metered Wi-Fi count like any other network.
+    let mut metered_wifi = wifi_facts();
+    metered_wifi.metered = true;
+    for facts in [
+        mobile_facts(DirectOperator::Airtel),
+        metered_wifi,
+        wifi_facts(),
+    ] {
+        a.set_facts(facts);
+        assert_eq!(a.node().direct_status()["state"], json!("ready"));
+    }
 }
 
 #[tokio::test]

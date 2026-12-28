@@ -2,7 +2,7 @@ package org.estudely.pathweft
 
 /*
  * What the internet page shows (design 4.2): the switch and its state, Set up again when enrollment is missing,
- * what relays see, mobile data, and Advanced (relays, add a relay, forget setup) under a header. Advanced is
+ * what relays see, and Advanced (relays, add a relay, forget setup) under a header. Advanced is
  * closed by default, opens by itself when a relay needs attention, and otherwise keeps the owner's choice.
  * No Android types: InternetSettingsActivity only draws the result, and InternetPageModelTest checks every state,
  * with the texts read from the real resources (as SettingsModelTest does for Settings).
@@ -21,7 +21,6 @@ internal data class InternetPageInput(
     val stateText: String,
     val attention: Boolean,
     val needsEnrollment: Boolean,
-    val mobileData: Boolean,
     val customOnly: Boolean,
     val relays: List<InternetRelayInput>,
     val advancedOpen: Boolean? = null,
@@ -37,8 +36,6 @@ internal enum class InternetPageMsg(val resource: String) {
     RELAYS_SEE_TITLE("internet_relays_see"),
     RELAYS_SEE_TEXT("internet_relays_see_text"),
     HOW("internet_how"),
-    MOBILE_TITLE("internet_mobile"),
-    MOBILE_TEXT("internet_mobile_help"),
     ADVANCED_TITLE("internet_advanced"),
     ADVANCED_TEXT("internet_advanced_text"),
     RELAYS_CAPTION("internet_relays"),
@@ -59,7 +56,6 @@ internal sealed interface InternetPageItem {
     data class Switch(override val key: String, val title: String, val text: String, val on: Boolean, val stateText: String, val tone: InternetPageTone) : InternetPageItem
     data class SetupAgain(override val key: String, val text: String, val button: String) : InternetPageItem
     data class RelaysSee(override val key: String, val title: String, val text: String, val link: String) : InternetPageItem
-    data class MobileData(override val key: String, val title: String, val text: String, val on: Boolean) : InternetPageItem
     data class AdvancedHeader(override val key: String, val title: String, val text: String, val expanded: Boolean) : InternetPageItem
     data class RelaysCaption(override val key: String, val text: String) : InternetPageItem
     data class Relay(override val key: String, val host: String, val url: String, val detail: String, val custom: Boolean) : InternetPageItem
@@ -83,8 +79,6 @@ internal object InternetPageModel {
             text(InternetPageMsg.SETUP_AGAIN_TEXT), text(InternetPageMsg.SETUP_AGAIN))
         items += InternetPageItem.RelaysSee("relays_see", text(InternetPageMsg.RELAYS_SEE_TITLE),
             text(InternetPageMsg.RELAYS_SEE_TEXT), text(InternetPageMsg.HOW))
-        items += InternetPageItem.MobileData("mobile_data", text(InternetPageMsg.MOBILE_TITLE),
-            text(InternetPageMsg.MOBILE_TEXT), input.mobileData)
         val expanded = input.advancedOpen ?: needsAttention(input)
         items += InternetPageItem.AdvancedHeader("advanced", text(InternetPageMsg.ADVANCED_TITLE),
             text(InternetPageMsg.ADVANCED_TEXT), expanded)

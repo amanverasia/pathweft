@@ -109,8 +109,8 @@ private const val QUESTION_DIRECT_3 =
     "or IPv6) your phone had and used, and whether both phones were on the same network. Never your IP " +
     "address."
 private const val QUESTION_DIRECT_4 =
-    "It uses about 1 MB of data a day, more if you tap Test now often. Mobile data is used only if “Use " +
-    "mobile data” is on, and never while roaming. Turn it off at any time."
+    "It uses about 1 MB of data a day, more if you tap Test now often. It also uses mobile data, " +
+    "but never while roaming. Turn it off at any time."
 private const val PRIVACY_APP_DIRECT =
     "Separately, “Test direct connections” (iroh) remains an optional opt-in: if you also turn it on, the results say " +
     "when each test ran, which phone started it, and whether by itself or with Test now, a random number for each test, " +
@@ -187,7 +187,7 @@ class DirectCheckTest {
         fun waiting(reason: String) = row(status(state = "waiting", reason = reason, last = last("direct")))
         assertEquals("On. Waiting: needs Internet chat.", waiting("internet_chat"))
         assertEquals("On. Paused while a VPN is on.", waiting("vpn"))
-        for (reason in listOf("needs_mobile_data", "roaming", "captive", "not_validated", "no_facts", "delivery_off")) {
+        for (reason in listOf("roaming", "captive", "not_validated", "no_facts", "delivery_off")) {
             assertEquals(reason, "On. Waiting for a connection you allow.", waiting(reason))
         }
     }

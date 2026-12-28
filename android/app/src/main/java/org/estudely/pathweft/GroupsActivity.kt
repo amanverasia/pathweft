@@ -1,8 +1,8 @@
 package org.estudely.pathweft
 
+import android.app.Dialog
 import android.Manifest
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
@@ -48,7 +48,7 @@ class GroupsActivity : Activity() {
     private var generation = 0
     /** Opened from an invitation row: with exactly one invitation to decide, its review opens by itself, once. */
     private var reviewAsked = false
-    private var reviewing: AlertDialog? = null
+    private var reviewing: Dialog? = null
     private var draft = ""
 
     private val tick = object : Runnable {
@@ -229,17 +229,19 @@ class GroupsActivity : Activity() {
     private fun review(line: InvitationLine) {
         val invitation = overview?.invitations?.firstOrNull { "invitation:${it.group}:${it.offer}" == line.key } ?: return
         if (!GroupsUse.canDecide(invitation) || reviewing?.isShowing == true) return
-        val dialog = AlertDialog.Builder(this)
-            .setTitle(R.string.groups_invite_review_title)
-            .setMessage(GroupsUse.reviewMessage(invitation, names))
-            .setNeutralButton(R.string.groups_invite_close, null)
-        if (GroupsUse.canAccept(invitation)) {
-            dialog.setPositiveButton(R.string.groups_invite_accept) { _, _ -> decide("group_invite_accept", invitation) }
-        }
+        val buttons = mutableListOf(SafeButton(Dialog.BUTTON_NEUTRAL, getString(R.string.groups_invite_close)))
         if (GroupsUse.canDecline(invitation)) {
-            dialog.setNegativeButton(R.string.groups_invite_decline) { _, _ -> decide("group_invite_decline", invitation) }
+            buttons.add(SafeButton(Dialog.BUTTON_NEGATIVE, getString(R.string.groups_invite_decline)) {
+                decide("group_invite_decline", invitation)
+            })
         }
-        reviewing = dialog.show()
+        if (GroupsUse.canAccept(invitation)) {
+            buttons.add(SafeButton(Dialog.BUTTON_POSITIVE, getString(R.string.groups_invite_accept)) {
+                decide("group_invite_accept", invitation)
+            })
+        }
+        reviewing = safeDialog(getString(R.string.groups_invite_review_title),
+            listOf(safeText(GroupsUse.reviewMessage(invitation, names))), buttons).apply { show() }
     }
 
     private fun decide(operation: String, invitation: GroupsUse.Invitation) {

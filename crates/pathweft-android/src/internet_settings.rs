@@ -24,6 +24,8 @@ pub struct Policy {
     pub revision: u64,
     pub enabled: bool,
     pub enrolled: bool,
+    /// The removed "Use mobile data" switch (D-121): nothing reads it. It is
+    /// always written as true, because 0.3.22 requires the field.
     pub mobile_data: bool,
     pub custom_only: bool,
     pub relays: Vec<Entry>,
@@ -165,6 +167,7 @@ impl Policy {
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(_) => return Err(FAILED),
         }
+        p.mobile_data = true;
         p.relays
             .retain(|r| r.source == Source::Custom || DEFAULT_RELAYS.contains(&r.url.as_str()));
         for url in DEFAULT_RELAYS {
@@ -447,6 +450,36 @@ fn load_keeps_offchain_pub_the_owner_added_and_it_is_never_a_default() {
         !p.default_allowed()
             .contains(&"wss://offchain.pub/".to_owned())
     );
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// `settings.json` as written by the 0.3.22 code (revision 35293e62), with
+/// "Use mobile data" left off.
+#[cfg(test)]
+const OLD_SETTINGS: &str = r#"{"version":1,"revision":2,"enabled":true,"enrolled":true,"mobile_data":false,"custom_only":false,"relays":[{"url":"wss://nos.lol/","source":"default","check":{"verdict":"open","at":1766900000}},{"url":"wss://relay.primal.net/","source":"default","check":{"verdict":"unchecked"}},{"url":"wss://nostr.mom/","source":"default","check":{"verdict":"unchecked"}}]}"#;
+
+#[cfg(test)]
+#[test]
+fn a_saved_mobile_data_false_from_0_3_22_no_longer_counts() {
+    // The bytes 0.3.22 wrote after "Use mobile data" was left off. They load,
+    // count as allowed, and are written back with the field, which 0.3.22
+    // requires (D-121).
+    let dir = std::env::temp_dir().join(format!("pw-android-{}", uuid::Uuid::new_v4()));
+    let root = dir.join("internet");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("settings.json"), OLD_SETTINGS).unwrap();
+    let mut p = Policy::load(&root).unwrap();
+    assert!(p.enabled && p.enrolled && p.mobile_data);
+    assert_eq!(p.revision, 2);
+    assert!(!root.join("settings.json.bad").exists());
+    p.save(&root).unwrap();
+    let saved = fs::read_to_string(root.join("settings.json")).unwrap();
+    assert!(saved.contains(r#""mobile_data":true"#), "{saved}");
+    // A phone that never had a file writes the field as true too.
+    let fresh = dir.join("fresh");
+    Policy::load(&fresh).unwrap().save(&fresh).unwrap();
+    let saved = fs::read_to_string(fresh.join("settings.json")).unwrap();
+    assert!(saved.contains(r#""mobile_data":true"#), "{saved}");
     let _ = fs::remove_dir_all(dir);
 }
 

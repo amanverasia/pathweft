@@ -1,5 +1,6 @@
 package org.estudely.pathweft
 
+import android.app.Dialog
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ClipData
@@ -11,7 +12,6 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONObject
@@ -506,13 +506,10 @@ class SettingsPlaceActivity : Activity() {
 
 /** The notices of the software inside this app, written by `scripts/third_party_licenses.py`. */
 internal fun Activity.showLicences() {
-    val padding = (16 * resources.displayMetrics.density).toInt()
-    val notices = TextView(this).apply {
+    val notices = safeText(assets.open("licenses.txt").bufferedReader().use { it.readText() }).apply {
         id = R.id.licenses_text
-        text = assets.open("licenses.txt").bufferedReader().use { it.readText() }
         textSize = 12f
-        setPadding(padding, padding, padding, padding)
     }
-    AlertDialog.Builder(this).setTitle(R.string.licenses).setView(ScrollView(this).apply { addView(notices) })
-        .setPositiveButton(R.string.terms_close, null).show()
+    safeDialog(getString(R.string.licenses), listOf(notices),
+        listOf(SafeButton(Dialog.BUTTON_POSITIVE, getString(R.string.terms_close)))).show()
 }

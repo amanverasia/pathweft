@@ -69,8 +69,6 @@ internal class InternetModel(val data: JSONObject = JSONObject()) {
             "captive" -> InternetMsg.CAPTIVE
             "blocked" -> InternetMsg.BLOCKED
             "roaming" -> InternetMsg.ROAMING
-            "cellular" -> InternetMsg.CELLULAR
-            "metered" -> InternetMsg.METERED
             else -> InternetMsg.NO_NETWORK
         }
         "checking" -> InternetMsg.CHECKING
@@ -123,7 +121,6 @@ internal class InternetModel(val data: JSONObject = JSONObject()) {
             status == "no_relay" -> ChatMsg.INTERNET_NONE
             status == "size_failure" -> ChatMsg.INTERNET_SIZE
             status.isNotEmpty() -> null
-            state == "waiting_network" && reason in listOf("cellular", "metered") -> ChatMsg.INTERNET_COST
             state == "on" && noPath && contact(person) == null -> ChatMsg.INTERNET_INVITE
             else -> null
         }

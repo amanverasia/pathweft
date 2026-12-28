@@ -1,5 +1,6 @@
 package org.estudely.pathweft
 
+import android.app.Dialog
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
@@ -481,18 +482,17 @@ class GroupDetailActivity : Activity() {
     }
 
     private fun decide(change: GroupsUse.KeyChange) {
-        val dialog = AlertDialog.Builder(this)
-            .setTitle(R.string.group_key_title)
-            .setMessage(GroupsUse.decisionMessage(change))
-            .setPositiveButton(R.string.group_key_approve) { _, _ -> send("group_key_approve", change) }
-            .setNegativeButton(R.string.group_key_reject) { _, _ -> send("group_key_reject", change) }
-        if (GroupsUse.canBlockNew(change)) {
-            // A third action, kept apart from the decision: it never happens as a side effect of approve or reject.
-            dialog.setNeutralButton(R.string.group_block_new) { _, _ -> confirmBlockNew(change) }
+        // A third action, kept apart from the decision: it never happens as a side effect of approve or reject.
+        val apart = if (GroupsUse.canBlockNew(change)) {
+            SafeButton(Dialog.BUTTON_NEUTRAL, getString(R.string.group_block_new)) { confirmBlockNew(change) }
         } else {
-            dialog.setNeutralButton(R.string.group_key_cancel, null)
+            SafeButton(Dialog.BUTTON_NEUTRAL, getString(R.string.group_key_cancel))
         }
-        dialog.show()
+        safeDialog(getString(R.string.group_key_title), listOf(safeText(GroupsUse.decisionMessage(change))), listOf(
+            apart,
+            SafeButton(Dialog.BUTTON_NEGATIVE, getString(R.string.group_key_reject)) { send("group_key_reject", change) },
+            SafeButton(Dialog.BUTTON_POSITIVE, getString(R.string.group_key_approve)) { send("group_key_approve", change) },
+        )).show()
     }
 
     private fun send(operation: String, change: GroupsUse.KeyChange) = request(operation,

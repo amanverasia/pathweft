@@ -15,7 +15,14 @@ internal fun Activity.ifOpen(show: () -> Unit) = runOnUiThread { if (!isFinishin
  * a bar of the screen's own can reach under it.
  */
 internal fun Activity.setScreen(view: View, keyboard: Boolean = false, bottomBar: ((Int) -> Unit)? = null) {
-    view.setOnApplyWindowInsetsListener { _, insets ->
+    view.padForBars(keyboard, bottomBar)
+    setContentView(view)
+}
+
+/** Keep the content of this view clear of the system bars and a camera cutout; see [setScreen]. */
+internal fun View.padForBars(keyboard: Boolean = false, bottomBar: ((Int) -> Unit)? = null) {
+    val view = this
+    setOnApplyWindowInsetsListener { _, insets ->
         val left: Int
         val top: Int
         val right: Int
@@ -35,5 +42,4 @@ internal fun Activity.setScreen(view: View, keyboard: Boolean = false, bottomBar
         bottomBar?.invoke(bottom)
         insets
     }
-    setContentView(view)
 }

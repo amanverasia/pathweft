@@ -161,6 +161,5 @@
     <string name="chat_screen_internet_left">Left at internet relays. Delivered appears when their device confirms it.</string>
     <string name="chat_screen_internet_none">No internet relay available</string>
     <string name="chat_screen_internet_size">Too large for the internet relays</string>
-    <string name="chat_screen_internet_cost">Waiting for unmetered internet</string>
     <string name="chat_screen_internet_invite">Internet invite needed</string>
 </resources>

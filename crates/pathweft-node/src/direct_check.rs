@@ -69,10 +69,10 @@
 //!   a late direct ask would pair badly with the answerer's own window). A window
 //!   that comes due during a run is kept and fires after the run, still inside
 //!   its window; a window attempted with a full outbox is spent, not retried.
-//! - Network facts carry fields beyond the design's list — `validated`,
-//!   `mobile_data_allowed` (the host's "Use mobile data" switch) and `network`
-//!   (bumped by the host on every network change; any difference ends a run) —
-//!   because section 6 makes all three conditions of any run.
+//! - Network facts carry fields beyond the design's list — `validated` and
+//!   `network` (bumped by the host on every network change; any difference ends
+//!   a run) — because section 6 makes both conditions of any run. Mobile data
+//!   and metered networks count like any other (D-121).
 //! - Turning the delivery check off stops this trial, clears its rows and pairs
 //!   (so nothing reports under a new tester number), saves the off sends, and only
 //!   then sends them, after waiting check rows are cancelled.
@@ -187,9 +187,6 @@ pub struct DirectNetworkFacts {
     /// The host's internet-chat switch: the agreeing messages must reach a
     /// phone elsewhere, so no run starts or continues while it is off (C2).
     pub internet_chat: bool,
-    /// The host's "Use mobile data" switch: mobile data, metered Wi-Fi and metered
-    /// other networks need it on.
-    pub mobile_data_allowed: bool,
     pub operator: Option<DirectOperator>,
     pub v4: bool,
     pub v6: bool,
@@ -206,7 +203,6 @@ enum NetworkBlock {
     Captive,
     Vpn,
     Roaming,
-    NeedsMobileData,
 }
 
 impl DirectNetworkFacts {
@@ -225,10 +221,6 @@ impl DirectNetworkFacts {
         }
         if self.roaming {
             return Some(NetworkBlock::Roaming);
-        }
-        let needs_switch = self.kind == DirectNetKind::Mobile || self.metered;
-        if needs_switch && !self.mobile_data_allowed {
-            return Some(NetworkBlock::NeedsMobileData);
         }
         None
     }
@@ -3236,7 +3228,6 @@ impl State {
                     Some(NetworkBlock::Roaming) => ("waiting", Some("roaming")),
                     Some(NetworkBlock::Captive) => ("waiting", Some("captive")),
                     Some(NetworkBlock::NotValidated) => ("waiting", Some("not_validated")),
-                    Some(NetworkBlock::NeedsMobileData) => ("waiting", Some("needs_mobile_data")),
                     Some(NetworkBlock::InternetChat) => ("waiting", Some("internet_chat")),
                 },
             }

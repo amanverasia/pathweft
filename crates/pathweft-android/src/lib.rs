@@ -979,11 +979,10 @@ impl Bridge {
     }
 
     /// delivery check (D-94): record the current internet reason in the check log when it
-    /// changed (the node deduplicates). Mobile data counts as eligible here, matching the
-    /// upload rule's best case; the other reasons are recorded as they are.
+    /// changed (the node deduplicates).
     fn check_record_internet_now(&self, host: &Host) {
         if let Some(facts) = &self.network {
-            host.node.check_record_internet(facts.reason(true));
+            host.node.check_record_internet(facts.reason());
         }
     }
 }
@@ -1524,7 +1523,7 @@ mod tests {
                 bridge,
                 dir,
                 "internet_configure",
-                json!({"revision": revision, "enabled": true, "mobile_data": true}),
+                json!({"revision": revision, "enabled": true}),
             );
             invoke(
                 bridge,
@@ -1747,7 +1746,7 @@ mod tests {
             &mut pair.alice,
             &pair.alice_dir,
             "internet_configure",
-            json!({"revision": revision, "enabled": false, "mobile_data": true}),
+            json!({"revision": revision, "enabled": false}),
         );
         direct_assert_ended(&pair);
         direct_stop_pair(&mut pair);

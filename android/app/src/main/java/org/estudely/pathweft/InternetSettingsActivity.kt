@@ -208,7 +208,7 @@ internal class InternetSettingsActivity : InternetPage() {
         val input = InternetPageInput(
             enabled = model.enabled, state = model.state, stateText = internetLabel(model),
             attention = model.attention, needsEnrollment = model.state == "needs_enrollment",
-            mobileData = model.data.optBoolean("mobile_data"), customOnly = model.data.optBoolean("custom_only"),
+            customOnly = model.data.optBoolean("custom_only"),
             relays = relays, advancedOpen = advancedChoice)
         val texts = ResourceInternetPageTexts(resources)
         val built = InternetPageModel.build(input, texts)
@@ -276,11 +276,6 @@ internal class InternetSettingsActivity : InternetPage() {
                     setPadding(look.px(20f), 0, look.px(20f), 0)
                     minimumHeight = look.px(48f)
                 }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { bottomMargin = look.px(6f) })
-            }
-            is InternetPageItem.MobileData -> {
-                column.addView(look.internetRule(this), LinearLayout.LayoutParams(MATCH_PARENT, 1.coerceAtLeast(look.px(1f))))
-                val on = item.on
-                column.addView(look.internetSwitchRow(this, item.title, item.text, on) { configure("mobile_data", it) })
             }
             is InternetPageItem.AdvancedHeader -> {
                 column.addView(look.internetRule(this), LinearLayout.LayoutParams(MATCH_PARENT, 1.coerceAtLeast(look.px(1f))))

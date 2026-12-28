@@ -13,8 +13,6 @@
     <string name="internet_captive">Sign in to this Wi-Fi first</string>
     <string name="internet_blocked">Allow background data for Pathweft in Android settings.</string>
     <string name="internet_roaming">Paused while roaming</string>
-    <string name="internet_cellular">Connect to Wi-Fi or turn on Use mobile data in Internet chat.</string>
-    <string name="internet_metered">Use an unmetered network or turn on Use mobile data in Internet chat.</string>
     <string name="internet_active">Connected · renews by itself</string>
     <string name="internet_setting_up">Setting up…</string>
     <string name="internet_waiting_for_them">Waiting for them to approve</string>
@@ -30,7 +28,7 @@
     <string name="internet_busy">Pathweft is busy. Wait a moment and try again.</string>
     <string name="internet_default_fixed">Default relays cannot be removed. Turn on Use only relays you added to skip them.</string>
     <string name="internet_too_large">Too much text. Paste just the message with the invite or card.</string>
-    <string name="internet_check_network">Check your connection and the mobile data setting in Internet chat.</string>
+    <string name="internet_check_network">Check your connection.</string>
     <string name="internet_unused">Works · not used</string>
     <string name="internet_auth_one_key">This relay requires a sign-in Pathweft cannot use. Choose another relay.</string>
     <string name="internet_refused">The relay refused the test message. Try another relay.</string>
@@ -44,7 +42,7 @@
     <string name="internet_explain">Turn on internet chat?</string>
     <string name="internet_enable">Turn on</string>
     <string name="internet_enabled">Internet chat</string>
-    <string name="internet_enable_help">When nobody is nearby, messages go through free relays on the internet.</string>
+    <string name="internet_enable_help">When nobody is nearby, messages go through free relays on the internet. Pathweft never uses roaming data.</string>
     <string name="internet_turn_on_body">When nobody is nearby, Pathweft leaves your sealed messages at free relays on the internet. Your contact picks them up later.</string>
     <string name="internet_relays_cant_read">Relays can’t read your messages.</string>
     <string name="internet_relays_see_line">They see your IP address, when you send or check, and how much data.</string>
@@ -64,8 +62,6 @@
     <string name="internet_safety_code">Safety code</string>
     <string name="internet_collapsed">Collapsed</string>
     <string name="internet_expanded">Expanded</string>
-    <string name="internet_mobile">Use mobile data</string>
-    <string name="internet_mobile_help">Turn this on to allow mobile data and metered Wi-Fi. Pathweft never uses roaming data.</string>
     <string name="internet_invite">Invite someone</string>
     <string name="internet_invites">Active invites</string>
     <string name="internet_cancel_invite">Cancel invite</string>

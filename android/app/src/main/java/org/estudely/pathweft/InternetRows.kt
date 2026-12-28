@@ -14,6 +14,7 @@ import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 
@@ -185,6 +186,9 @@ private class InternetButton(context: Context) : TextView(context) {
         super.setEnabled(enabled)
         alpha = if (enabled) 1f else 0.4f
     }
+
+    /** It is a TextView to Android, and TalkBack would leave out the word "button". */
+    override fun getAccessibilityClassName(): CharSequence = Button::class.java.name
 }
 
 private fun Look.internetButtonView(context: Context, color: Int): TextView = InternetButton(context).apply {

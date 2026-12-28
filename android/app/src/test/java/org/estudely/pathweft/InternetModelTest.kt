@@ -7,7 +7,7 @@ import org.junit.Test
 class InternetModelTest {
     private val fixture = """{
   "state": "on",
-  "enabled": true, "mobile_data": false, "custom_only": false, "revision": 8,
+  "enabled": true, "custom_only": false, "revision": 8,
   "network": {"known": true, "eligible": true, "reason": "ok"},
   "degraded": false,
   "relays": [{"url":"wss://nos.lol/","host":"nos.lol","source":"default",
@@ -74,7 +74,7 @@ class InternetModelTest {
             assertEquals(state.uppercase(), InternetModel(data.put("state", state)).label?.name)
         }
         data.put("state", "waiting_network")
-        for (reason in listOf("no_network", "blocked", "captive", "not_validated", "suspended", "roaming", "cellular", "metered")) {
+        for (reason in listOf("no_network", "blocked", "captive", "not_validated", "suspended", "roaming")) {
             data.getJSONObject("network").put("reason", reason)
             val waiting = InternetModel(data)
             assertEquals(if (reason == "suspended") "NOT_VALIDATED" else reason.uppercase(), waiting.label?.name)
@@ -144,8 +144,6 @@ class InternetModelTest {
         messages.remove(id)
         assertEquals(ChatMsg.INTERNET_INVITE, model.detail(id, "queued", "other", true))
         assertNull(model.detail(id, "queued", "other", false))
-        model.data.put("state", "waiting_network").getJSONObject("network").put("reason", "cellular")
-        assertEquals(ChatMsg.INTERNET_COST, InternetModel(model.data).detail(id, "queued", "other", true))
     }
 
     /** 5E: the bridge's bounded group delivery map, read per message and member, only while internet chat is on. */

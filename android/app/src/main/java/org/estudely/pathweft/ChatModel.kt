@@ -195,7 +195,6 @@ internal data class ChatScreen(val header: ChatHeader, val items: List<ChatItem>
 /** Every text of the chat. The Android side reads them from `res/values/chat_screen.xml` (see ChatText.kt). */
 internal enum class ChatMsg {
     INTERNET_INVITE,
-    INTERNET_COST,
     INTERNET_SIZE,
     INTERNET_NONE,
     INTERNET_LEFT,

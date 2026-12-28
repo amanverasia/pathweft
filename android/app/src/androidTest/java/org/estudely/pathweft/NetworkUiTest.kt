@@ -225,13 +225,18 @@ class NetworkUiTest {
         open()
         find(title, "the question again")
         for ((button, sentence) in listOf("terms_open" to "3. Not for emergencies", "privacy_open" to "What stays on your phone")) {
+            // The links stand after the text, which may need scrolling first.
+            repeat(8) {
+                if (!device.hasObject(res(button))) device.findObject(res("safe_scroll"))?.scroll(androidx.test.uiautomator.Direction.DOWN, 0.8f)
+            }
             find(res(button), button).click()
             assertTrue(button, sentence in find(res("terms_document"), "the text").text)
             find(By.res("android", "button1"), "Close").click()
             assertTrue(device.wait(Until.gone(res("terms_document")), 5000))
         }
         device.pressBack()
-        find(title, "the question, which Back does not answer")
+        // The title may have scrolled away with the text, so the button stands for the question.
+        find(By.res("android", "button1").text("I agree"), "the question, which Back does not answer")
         find(By.res("android", "button1"), "I agree").click()
         await("agreed") { Terms.agreed(context) }
         val welcome = By.text("Welcome to Pathweft")

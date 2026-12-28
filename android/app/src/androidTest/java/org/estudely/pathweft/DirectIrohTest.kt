@@ -192,7 +192,7 @@ class DirectInternetTest {
         val reply = java.util.concurrent.atomic.AtomicReference<JSONObject>()
         NodeController.internetAsk(
             "internet_configure",
-            JSONObject().put("revision", revision).put("enabled", true).put("mobile_data", true).put("custom_only", true)
+            JSONObject().put("revision", revision).put("enabled", true).put("custom_only", true)
         ) { reply.set(it); latch.countDown() }
         assertTrue("internet_configure never answered",
             latch.await(30, java.util.concurrent.TimeUnit.SECONDS))

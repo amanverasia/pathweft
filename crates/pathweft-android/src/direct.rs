@@ -423,7 +423,6 @@ fn probe_facts() -> DirectNetworkFacts {
         captive: false,
         validated: true,
         internet_chat: true,
-        mobile_data_allowed: true,
         operator: Some(DirectOperator::Other),
         v4: true,
         v6: true,

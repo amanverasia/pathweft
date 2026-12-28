@@ -137,7 +137,6 @@ pub(super) fn direct_facts(
         captive: network.captive,
         validated: network.available && network.validated && !network.blocked && !network.suspended,
         internet_chat: policy.enabled,
-        mobile_data_allowed: policy.mobile_data,
         operator,
         v4: direct.v4,
         v6: direct.v6,
@@ -146,7 +145,7 @@ pub(super) fn direct_facts(
 }
 impl NetworkFacts {
     // delivery check (D-94): the bridge reads the reason for the check report.
-    pub(super) fn reason(&self, mobile: bool) -> &'static str {
+    pub(super) fn reason(&self) -> &'static str {
         for (condition, reason) in [
             (!self.available, "no_network"),
             (self.blocked, "blocked"),
@@ -154,8 +153,6 @@ impl NetworkFacts {
             (!self.validated, "not_validated"),
             (self.suspended, "suspended"),
             (self.roaming, "roaming"),
-            (!mobile && self.cellular, "cellular"),
-            (!mobile && self.metered, "metered"),
         ] {
             if condition {
                 return reason;
@@ -798,7 +795,7 @@ async fn run(
         if let Some(bindings) = bindings {
             service.set_internet_bindings(bindings);
         }
-        let online = p.enabled && valid && facts.reason(p.mobile_data) == "ok";
+        let online = p.enabled && valid && facts.reason() == "ok";
         let key = (p.revision, facts.handle.clone());
         let installation = (key.clone(), urls.clone());
         if !online || check_policy.as_ref() != Some(&key) {
@@ -978,7 +975,7 @@ fn state(
     if !p.enrolled || cache.invalid {
         return "needs_enrollment";
     }
-    if facts.reason(p.mobile_data) != "ok" {
+    if facts.reason() != "ok" {
         return "waiting_network";
     }
     if p.eligible().is_empty() {
@@ -1007,7 +1004,7 @@ fn status(
     input: &Inputs,
 ) -> Value {
     let facts = network.cloned().unwrap_or_default();
-    let reason = facts.reason(p.mobile_data);
+    let reason = facts.reason();
     let state = state(p, &facts, cache, input);
     let empty = StatusCache::default();
     let c = cache.unwrap_or(&empty);
@@ -1023,7 +1020,7 @@ fn status(
     for (id, s) in &c.service.messages {
         messages[id.to_string()] = json!(message_status(s));
     }
-    let mut out = json!({"state":state,"enabled":p.enabled,"mobile_data":p.mobile_data,"custom_only":p.custom_only,"revision":p.revision,
+    let mut out = json!({"state":state,"enabled":p.enabled,"custom_only":p.custom_only,"revision":p.revision,
         "network":{"known":network.is_some(),"eligible":reason=="ok","reason":reason},"degraded":c.service.degraded,
         "relays":relays,"contacts":c.summary.contacts,"invites":c.summary.invites,"requests":c.summary.requests,"relay_changes":c.summary.changes,"messages":messages});
     // 5E: present only with internet groups on (the node then sends the map). Never "delivered":
@@ -1063,7 +1060,7 @@ macro_rules! request{
     }
 }
 request!(Empty {});
-request!(Configure{revision:u64,enabled:Option<bool>,mobile_data:Option<bool>,custom_only:Option<bool>});
+request!(Configure{revision:u64,enabled:Option<bool>,custom_only:Option<bool>});
 request!(Edit {
     revision: u64,
     url: String
@@ -1212,7 +1209,7 @@ fn command(bridge: &mut Bridge, dir: &Path, op: &str, payload: &str) -> Outcome<
         }
         "internet_network" => {
             let report: NetworkFacts = parse(payload)?;
-            let reason = report.reason(p.mobile_data);
+            let reason = report.reason();
             bridge.network = Some(report.clone());
             input.facts = Some(report);
             input.changed = true;
@@ -1242,7 +1239,7 @@ fn command(bridge: &mut Bridge, dir: &Path, op: &str, payload: &str) -> Outcome<
                 if !p.enabled {
                     return Err("off");
                 }
-                if facts.reason(p.mobile_data) != "ok" {
+                if facts.reason() != "ok" {
                     return Err("no_network");
                 }
                 if !p.relays.iter().any(|r| r.url == url && p.allowed(r)) {
@@ -1287,11 +1284,10 @@ fn command(bridge: &mut Bridge, dir: &Path, op: &str, payload: &str) -> Outcome<
         let Configure {
             revision,
             enabled,
-            mobile_data,
             custom_only,
         } = parse(payload)?;
         p.require(revision)?;
-        if enabled.is_none() && mobile_data.is_none() && custom_only.is_none() {
+        if enabled.is_none() && custom_only.is_none() {
             return Err(FAILED);
         }
         if let Some(v) = enabled {
@@ -1307,9 +1303,6 @@ fn command(bridge: &mut Bridge, dir: &Path, op: &str, payload: &str) -> Outcome<
                 input.manual.clear();
                 input.sync = false;
             }
-        }
-        if let Some(v) = mobile_data {
-            p.mobile_data = v
         }
         if let Some(v) = custom_only {
             p.custom_only = v
