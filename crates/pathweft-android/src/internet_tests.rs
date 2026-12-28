@@ -345,7 +345,7 @@ fn missing_file_means_defaults_and_writes_nothing() {
     let mut a = Phone::new();
     let s = a.status();
     let relays = s["relays"].as_array().unwrap();
-    assert_eq!(relays.len(), 4);
+    assert_eq!(relays.len(), 3);
     assert!(relays.iter().all(|r| r["verdict"] == "unchecked"));
     assert!(!a.dir.join("internet/settings.json").exists());
 }
@@ -355,8 +355,8 @@ fn check_err_never_stores_ineligible() {
     lab.relays[0].refusals.store(4, Ordering::Relaxed);
     let mut a = Phone::setup(&lab, false);
     a.enable(true);
-    wait(|| a.status()["relays"][4]["retry_after"].is_number());
-    assert_eq!(a.status()["relays"][4]["verdict"], "unchecked");
+    wait(|| a.status()["relays"][3]["retry_after"].is_number());
+    assert_eq!(a.status()["relays"][3]["verdict"], "unchecked");
 }
 #[test]
 fn check_open_makes_relay_eligible() {
@@ -365,10 +365,10 @@ fn check_open_makes_relay_eligible() {
     a.enable(true);
     wait(|| a.status()["state"] == "on");
     let s = a.status();
-    assert_eq!(s["relays"][4]["verdict"], "open");
-    assert_eq!(s["relays"][4]["in_use"], true);
+    assert_eq!(s["relays"][3]["verdict"], "open");
+    assert_eq!(s["relays"][3]["in_use"], true);
     // Each relay joining the eligible set is one revision: save, enable, two opens.
-    wait(|| a.status()["relays"][5]["verdict"] == "open");
+    wait(|| a.status()["relays"][4]["verdict"] == "open");
     assert_eq!(a.status()["revision"], 4);
 }
 #[test]
@@ -497,8 +497,8 @@ fn invite_and_receipt_beyond_first_five_custom_relays() {
     let status = b.status();
     let rows = status["relays"].as_array().unwrap();
     assert_eq!(rows.iter().filter(|r| r["in_use"] == true).count(), 5);
-    assert!(rows[9..].iter().any(|r| r["in_use"] == true));
-    assert!(rows[4..7].iter().all(|r| r["advertised"] == true));
+    assert!(rows[8..].iter().any(|r| r["in_use"] == true));
+    assert!(rows[3..6].iter().all(|r| r["advertised"] == true));
     let sent = b.call(
         "request",
         json!({"command":"queue","to":a.own["id"],"message":"hello","ttl_ms":300000}),
@@ -942,7 +942,7 @@ fn relay_edits_are_offline_and_revision_guarded() {
         "default_relay",
     );
     a.call("internet_relay_remove", json!({"url":url,"revision":1}));
-    assert_eq!(a.status()["relays"].as_array().unwrap().len(), 4);
+    assert_eq!(a.status()["relays"].as_array().unwrap().len(), 3);
 }
 
 #[test]

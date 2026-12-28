@@ -8,11 +8,11 @@ Pathweft is an open-source peer-to-peer networking platform and shared local net
 
 Relaying is always on in the Android app and on by default on computers and relay devices. Pathweft is built as a shared platform that independent apps can build on, with a built-in private chat app for everyday use and testing.
 
-## Status (0.3.21)
+## Status (0.3.22)
 
 Pathweft is an active early-stage release for testing. Verified current capabilities are listed separately from future direction below.
 
-- **Android `0.3.21` (internal testing, no Google Play Services required):**
+- **Android `0.3.22` (internal testing, no Google Play Services required):**
   - 1:1 and private group chat (up to 25 members locally, up to 8 over optional internet chat), offline unread counts, mute, tappable links, private notifications (with optional names and Reply), and message retraction.
   - Protected Links v1 (scrambled radio and LAN links) and experimental Double Ratchet forward secrecy on by default.
   - Phone-to-phone Bluetooth LE with automatic scanning, dialling, and silent-link recovery.

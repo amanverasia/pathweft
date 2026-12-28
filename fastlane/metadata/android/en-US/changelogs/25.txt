@@ -1,0 +1,1 @@
+Removed offchain.pub from the built-in internet relays: it stopped keeping messages after a few days. The other built-in relays are unchanged, and any relay you added yourself stays.

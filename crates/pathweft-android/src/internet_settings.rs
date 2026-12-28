@@ -11,11 +11,10 @@ use std::{
 
 pub type Outcome<T> = Result<T, &'static str>;
 pub const FAILED: &str = "failed";
-pub(super) const DEFAULT_RELAYS: [&str; 4] = [
+pub(super) const DEFAULT_RELAYS: [&str; 3] = [
     "wss://nos.lol/",
     "wss://relay.primal.net/",
     "wss://nostr.mom/",
-    "wss://offchain.pub/",
 ];
 
 #[derive(Serialize, Deserialize, Default)]
@@ -320,7 +319,7 @@ fn migration_selection_and_retry() {
     p.add("wss://custom.example.org/".into()).unwrap();
     p.save(&dir).unwrap();
     let mut p = Policy::load(&dir).unwrap();
-    assert_eq!(p.relays.len(), 5);
+    assert_eq!(p.relays.len(), 4);
     assert!(p.contains(DEFAULT_RELAYS[0]));
     assert!(!p.contains("wss://obsolete.example.org/"));
     for r in &mut p.relays {
@@ -341,6 +340,114 @@ fn migration_selection_and_retry() {
     assert!(!Policy::load(&dir).unwrap().enabled);
     assert!(dir.join("settings.json.bad").exists());
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn load_drops_only_a_removed_default_and_keeps_everything_else() {
+    // A 0.3.21 settings file: offchain.pub was a Default entry there. On load
+    // it alone goes; every other entry keeps its order, check result and
+    // retry state, and the switches and revision are untouched.
+    let dir = std::env::temp_dir().join(format!("pw-android-{}", uuid::Uuid::new_v4()));
+    let root = dir.join("internet");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("settings.json"),
+        r#"{"version":1,"revision":7,"enabled":true,"enrolled":true,"mobile_data":true,"custom_only":false,"relays":[
+            {"url":"wss://nostr.mom/","source":"default","check":{"verdict":"open","at":111}},
+            {"url":"wss://offchain.pub/","source":"default","check":{"verdict":"open","at":222},"retry":{"failures":1,"after":999,"suspect":true}},
+            {"url":"wss://custom.example.org/","source":"custom","check":{"verdict":"auth_one_key","at":333}},
+            {"url":"wss://nos.lol/","source":"default","check":{"verdict":"refused","reason":"banned","at":444}},
+            {"url":"wss://relay.primal.net/","source":"default","check":{"verdict":"unchecked"},"retry":{"failures":2,"after":555}}
+        ]}"#,
+    )
+    .unwrap();
+    let p = Policy::load(&root).unwrap();
+    let urls: Vec<&str> = p.relays.iter().map(|r| r.url.as_str()).collect();
+    assert_eq!(
+        urls,
+        [
+            "wss://nostr.mom/",
+            "wss://custom.example.org/",
+            "wss://nos.lol/",
+            "wss://relay.primal.net/",
+        ]
+    );
+    assert_eq!(
+        (p.revision, p.enabled, p.enrolled, p.mobile_data),
+        (7, true, true, true)
+    );
+    assert!(!p.custom_only);
+    let mom = &p.relays[0];
+    assert!(mom.check.verdict == Verdict::Open && mom.check.at == Some(111) && mom.retry.is_none());
+    let custom = &p.relays[1];
+    assert!(custom.source == Source::Custom && custom.check.verdict == Verdict::AuthOneKey);
+    let nos = &p.relays[2];
+    assert!(nos.check.verdict == Verdict::Refused && nos.check.reason.as_deref() == Some("banned"));
+    assert_eq!(nos.check.at, Some(444));
+    let primal = &p.relays[3];
+    assert!(primal.check.verdict == Verdict::Unchecked);
+    assert!(
+        primal
+            .retry
+            .as_ref()
+            .is_some_and(|r| r.after == 555 && !r.suspect)
+    );
+    // Only the surviving open default is usable and silently acceptable.
+    assert_eq!(p.eligible(), ["wss://nostr.mom/".to_owned()]);
+    assert_eq!(p.default_allowed(), ["wss://nostr.mom/".to_owned()]);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[cfg(test)]
+#[test]
+fn load_keeps_offchain_pub_the_owner_added_and_it_is_never_a_default() {
+    // The same URL added by the owner as Custom stays, with its check, and
+    // is used like any other custom relay. But it is not a default: a
+    // contact's signed change naming it is not in `default_allowed`, so the
+    // offer path holds it for the owner's consent like any custom relay
+    // (D-90), even while it is open and in use here.
+    let dir = std::env::temp_dir().join(format!("pw-android-{}", uuid::Uuid::new_v4()));
+    let root = dir.join("internet");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("settings.json"),
+        r#"{"version":1,"revision":3,"enabled":true,"enrolled":true,"mobile_data":false,"custom_only":false,"relays":[
+            {"url":"wss://offchain.pub/","source":"custom","check":{"verdict":"open","at":777}},
+            {"url":"wss://nos.lol/","source":"default","check":{"verdict":"open","at":888}}
+        ]}"#,
+    )
+    .unwrap();
+    let mut p = Policy::load(&root).unwrap();
+    let kept = p
+        .relays
+        .iter()
+        .find(|r| r.url == "wss://offchain.pub/")
+        .unwrap();
+    assert!(kept.source == Source::Custom);
+    assert!(kept.check.verdict == Verdict::Open && kept.check.at == Some(777));
+    assert_eq!(
+        p.eligible()[0],
+        "wss://offchain.pub/",
+        "custom relays come first"
+    );
+    assert_eq!(p.default_allowed(), ["wss://nos.lol/".to_owned()]);
+    assert!(
+        !p.default_allowed()
+            .contains(&"wss://offchain.pub/".to_owned())
+    );
+    // Not even as a Default entry (which load would drop) would it count.
+    p.relays
+        .push(Entry::new("wss://offchain.pub/".into(), Source::Default));
+    p.relays
+        .last_mut()
+        .unwrap()
+        .record(Some(Qualification::Open), 999);
+    assert!(
+        !p.default_allowed()
+            .contains(&"wss://offchain.pub/".to_owned())
+    );
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[cfg(test)]

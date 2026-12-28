@@ -5691,9 +5691,11 @@ async fn telemetry_round_trip_ingest_urgent_seal_and_open() {
     use base64::Engine as _;
     let mut a = TestNode::new("A");
     a.start(&[]).await;
-    a.set_on(true).await;
+    // The fixed clock comes before the switch: otherwise the switch reports for the real day, and the pass it
+    // wakes in the background builds an ordinary report for the test day ahead of the urgent one.
     let at_ms = local_ms("2026-12-25", 3661, 0).unwrap();
     a.state().check.set_now(at_ms);
+    a.set_on(true).await;
     a.node().check_drain_waiting_reports_for_test();
     let reply = a
         .node()
