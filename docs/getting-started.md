@@ -13,8 +13,6 @@ Pathweft is a network made of the devices around you. It connects them over Blue
 
 Pathweft is being tested by invited people. Open the invitation link that you got, accept the invitation, and install Pathweft from Google Play. Everyone you test with needs an invitation too.
 
-The app files on the project's GitHub release page are old test versions (up to 0.3.8). Please do not use them; they get no updates.
-
 ## 2. Turn it on
 
 1. Open **Pathweft**. Read the note and tap **I agree**. A short guide opens. Tap **Skip** to follow these steps. You can open it again in **Settings → Show the guide**.
