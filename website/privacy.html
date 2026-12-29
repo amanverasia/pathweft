@@ -56,7 +56,7 @@
         <li>Your messages are encrypted from sender to recipient. We do not run a messaging server.</li>
         <li>Pathweft has no account, no ads and no analytics companies, and it does not use your location. Test versions send sealed technical diagnostics to us. This is required, and you agree to it before you start.</li>
         <li>Your chat history and secret keys stay out of Android backups. Internet relays, used by internet chat, can store encrypted copies and see connection details. Internet chat is on after you agree, and you can turn it off.</li>
-        <li>People nearby can notice that a phone with Pathweft is there. They cannot read what you write.</li>
+        <li>People nearby can notice that a phone with Pathweft is there. They cannot read what you write. Notes you write in Nearby are different: they are public, so anyone around you with Pathweft can read them.</li>
       </ul>
     </section>
 
@@ -72,6 +72,7 @@
         <li><b>Your identity.</b> Secret keys, which the app makes on your phone when you open it for the first time, and the name for your contact card, if you enter one.</li>
         <li><b>Your people.</b> Their public keys, the names you give them, and when their phone was last in reach. These names are never sent to anyone.</li>
         <li><b>Your messages.</b> In each chat, the newest 256 that you sent and the newest 256 that you got. In each group, the newest 256, for up to 30 days. Messages that still have to go out wait for up to 7 days.</li>
+        <li><b>Nearby.</b> While Nearby is on, up to the latest 200 public notes for up to 6 hours, your chosen Nearby name, your daily Nearby keys (an old key is deleted the next time you write in Nearby or Pathweft starts, once its day has ended and its last note has expired), and the names, signs and daily keys of authors you blocked, until you unblock them or turn Nearby off. Turning Nearby off deletes all of this. While Pathweft itself is off, nothing is cleaned up: old notes, or what you turned off, go the next time it starts.</li>
         <li><b>The rest.</b> Your groups and their members, the people you blocked, the apps you allowed, your settings, and records that the encryption needs.</li>
       </ul>
       <p>Saved messages are encrypted, but the key is on the same phone. Whoever can unlock your phone and open Pathweft can read them. Pathweft does not take part in Android’s backup, nor in the copy to a new phone.</p>
@@ -89,7 +90,7 @@
         <dt>The members of your groups</dt>
         <dd>Every member sees the name of the group, the public keys of all members and the messages. Members also hand on messages to others who missed them, and some of them may be people you have not added yourself. If you take a message back, it disappears on the phones that hear about it.</dd>
         <dt>Phones in between</dt>
-        <dd>If someone is too far away, the phones of other people who use Pathweft can pass your message on, and yours does the same for them. They pass on sealed packets. They see how big a packet is, when it comes, and a random label for the path. They do not see who writes to whom or what is written, and they do not store the packets. There is one exception: if you enter fixed routes by hand in the raw settings, the devices on such a route also see the public IDs of the sender and the recipient.</dd>
+        <dd>If someone is too far away, the phones of other people who use Pathweft can pass your message on, and yours does the same for them. They pass on sealed packets. They see how big a packet is, when it comes, and a random label for the path. They do not see who writes to whom or what is written, and they do not store the packets. There is one exception: if you enter fixed routes by hand in the raw settings, the devices on such a route also see the public IDs of the sender and the recipient. Public Nearby notes are not sealed and work differently; see “Nearby (public channel)” below.</dd>
         <dt>Other apps on your phone</dt>
         <dd>They get nothing until you allow it. Then an app gets the IDs of the people you picked for it, and it can exchange its own messages with them. It never sees your chats. What the app does with its messages is up to its maker.</dd>
         <dt>The makers of Pathweft</dt>
@@ -104,11 +105,22 @@
     <section aria-labelledby="nearby">
       <h2 id="nearby">What someone nearby can notice</h2>
       <p>While Pathweft is on, your phone sends a short Bluetooth signal so that other phones can find it. The signal says that it comes from Pathweft and contains no name. It also carries a number that other phones use to connect, and that stays the same while Pathweft runs. Anyone with a Bluetooth scanner can tell from it that a device with Pathweft is near, and can recognise the same phone while it is in range, also after Android has changed its Bluetooth address.</p>
-      <p>On Wi-Fi, Pathweft sends a local signal about every 20 seconds. Anyone on that network can see when your device is present, its network address and the port it offers for connections. The signal carries a fresh random number and no name or key. Android chooses a new port each time you join a network. A desktop can keep the same port across networks, which can help someone recognise it. Turn off “Find paths by itself” to stop these signals.</p>
-      <p>On Android 13 and later phones that support Direct Wi-Fi (Wi-Fi Aware), when Pathweft, “Find paths by itself” and “Protect every link” are on, your phone also sends a short local Wi-Fi signal so nearby Pathweft phones can connect directly without a router. The signal carries a random number that stays the same while Wi-Fi Aware runs (rotating each time Wi-Fi Aware restarts) and no name, ID or key. A scanner nearby can recognise the same phone while it stays in range, even after Android changes its Wi-Fi address. Follow-up setup messages exchange only temporary random numbers, a local port and a temporary passphrase, and Pathweft’s own encryption protects everything sent over the connection. Turn off “Find paths by itself” to stop it.</p>
-      <p>On Android 13 and later phones that support Wi-Fi Direct, when Pathweft, “Find paths by itself” and “Protect every link” are on and Wi-Fi Aware is not already carrying a link, your phone looks in brief periodic windows (about 30 seconds at a time) so phones without Wi-Fi Aware can still meet without a router. During a window it shares a temporary random number, its temporary role (looking or hosting), two yes-or-no capability flags, a temporary local port, short prefixes of nearby phones’ temporary random numbers while preparing to host, and temporary network credentials (a random network name beginning with DIRECT- and a temporary passphrase); no Pathweft name, ID or key is included. Android also puts the phone’s own Wi-Fi Direct device name (such as its model or device name) into Wi-Fi Direct answers and group beacons while hosting. When connecting to a host, a brief setup header checks the two temporary random numbers before Pathweft’s own encryption protects all Pathweft traffic and messages. Anyone nearby can see that a Pathweft phone is looking for Direct Wi-Fi or see a temporary DIRECT- network name while a group is open. Turn off “Find paths by itself” to stop it.</p>
+      <p>On Wi-Fi, Pathweft sends a local signal about every 20 seconds. Anyone on that network can see when your device is present, its network address and the port it offers for connections. The signal carries a fresh random number and no name or key. Android chooses a new port each time you join a network. A desktop can keep the same port across networks, which can help someone recognise it. Switch Pathweft off to stop these signals.</p>
+      <p>On Android 13 and later phones that support Direct Wi-Fi (Wi-Fi Aware), when Pathweft is on, your phone also sends a short local Wi-Fi signal so nearby Pathweft phones can connect directly without a router. The signal carries a random number that stays the same while Wi-Fi Aware runs (rotating each time Wi-Fi Aware restarts) and no name, ID or key. A scanner nearby can recognise the same phone while it stays in range, even after Android changes its Wi-Fi address. Follow-up setup messages exchange only temporary random numbers, a local port and a temporary passphrase, and Pathweft’s own encryption protects everything sent over the connection. Switch Pathweft off to stop it.</p>
+      <p>On Android 13 and later phones that support Wi-Fi Direct, when Pathweft is on and Wi-Fi Aware is not already carrying a link, your phone looks in brief periodic windows (about 30 seconds at a time) so phones without Wi-Fi Aware can still meet without a router. During a window it shares a temporary random number, its temporary role (looking or hosting), two yes-or-no capability flags, a temporary local port, short prefixes of nearby phones’ temporary random numbers while preparing to host, and temporary network credentials (a random network name beginning with DIRECT- and a temporary passphrase); no Pathweft name, ID or key is included. Android also puts the phone’s own Wi-Fi Direct device name (such as its model or device name) into Wi-Fi Direct answers and group beacons while hosting. When connecting to a host, a brief setup header checks the two temporary random numbers before Pathweft’s own encryption protects all Pathweft traffic and messages. Anyone nearby can see that a Pathweft phone is looking for Direct Wi-Fi or see a temporary DIRECT- network name while a group is open. Switch Pathweft off to stop it.</p>
       <p>Anyone on the same Wi-Fi can join as a neighbour. A neighbour who already knows a public key can check whether a search is for that key and may be able to tell who started it. Neighbours can also infer how many devices you hear, whether your device reports external power and whether they see the same device over Bluetooth.</p>
-      <p>The network operator can see which devices connect directly, when and how much data they exchange. Message contents remain encrypted. To stop participating, switch Pathweft off.</p>
+      <p>The network operator can see which devices connect directly, when and how much data they exchange. Private and group message contents remain encrypted. To stop participating, switch Pathweft off.</p>
+    </section>
+
+    <section aria-labelledby="nearby-channel">
+      <h2 id="nearby-channel">Nearby (public channel)</h2>
+      <p>Nearby is a public text channel that sits first in Chats. It is on by default over Bluetooth and local Wi-Fi only, never over the internet, and you can turn it off in Settings → Nearby. Nothing is posted unless you write a note and agree to the Nearby rules first.</p>
+      <ul>
+        <li><b>Public and not deletable.</b> Everyone nearby with Pathweft, including a silent receiver or a computer that logs everything, can read every note, name, daily key and time, and can keep them for ever. Honest phones drop notes after 6 hours (at most 200 kept), but we and you cannot delete a note from other people’s phones.</li>
+        <li><b>Passing on and storing.</b> While Nearby is on, your phone receives, keeps up to the latest 200 public notes for up to 6 hours, and passes them on up to 8 hops — including notes you have not read or from someone you blocked.</li>
+        <li><b>Daily keys and what can be guessed.</b> When you first write each day, your phone makes a fresh random day key (replaced after 04:00 local time) that is not linked to your contact card, plus a separate random link key held in memory only for each run and day. Even so, a direct neighbour, someone with several devices, or a contact standing next to you can often tell which notes came from your phone. Reusing the same name lets others link you across days.</li>
+        <li><b>Reports.</b> Reporting a Nearby note currently opens your e-mail app to write to <!--email_off--><a href="mailto:support@pathweft.com">support@pathweft.com</a><!--/email_off--> with only that note, its name, 4 signs and time, what you add, your e-mail address, and the versions of Pathweft and Android. We do not get your Nearby name or your other messages. We handle and delete these e-mails as described under “If you write to us” (at most 12 months).</li>
+      </ul>
     </section>
 
     <section aria-labelledby="internet">
@@ -183,7 +195,9 @@
         <dt>One group</dt>
         <dd>Open its details and tap “Forget this group”. The others still see you in the list of members.</dd>
         <dt>One person</dt>
-        <dd>You can block a person. There is no button yet that removes one person from your phone.</dd>
+        <dd>You can block a person. To remove one, open the menu of the person and choose “Delete contact”. Pathweft has to be on.</dd>
+        <dt>Nearby</dt>
+        <dd>Turn Nearby off in Settings → Nearby to delete its saved notes, name, daily keys and block list from your phone. Notes you already sent cannot be deleted from other people’s phones.</dd>
         <dt>Everything</dt>
         <dd>Uninstall Pathweft. Or open Android’s settings, then Apps, Pathweft, Storage, and clear the storage. This also deletes your identity. Nobody can bring it back, and your friends have to add you again.</dd>
         <dt>What other people have</dt>
@@ -201,7 +215,7 @@
 
     <section aria-labelledby="safety">
       <h2 id="safety">How safe it is</h2>
-      <p>Pathweft encrypts your messages with published methods that experts know well. But no outside expert has checked Pathweft itself yet. Do not use it for anything that would hurt you if someone read it.</p>
+      <p>Pathweft encrypts your messages with published methods that experts know well. But no outside expert has checked Pathweft itself yet. Do not use it for anything that would hurt you if someone read it. Notes in Nearby are public and not encrypted for one person.</p>
     </section>
 
     <section aria-labelledby="changes">
