@@ -23,14 +23,14 @@ use crate::groups::message_outbox::{
     self as gob, GroupOutboxes, Kind as OutKind, Phase, Reason, Skipped, Work,
 };
 use crate::groups::messages::{
-    Deferral, Entry, EntryKind, Intake, Refusal, Saved, Sent, StoredKind,
+    Deferral, Entry, EntryKind, Intake, Many, Refusal, Saved, Sent, StoredKind,
 };
 use crate::outbox::Left;
 use pathweft_core::group::{Item, MessageId};
 use pathweft_core::{GroupMessageCapability, GroupMessageCopy, GroupMessageReceipt};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 mod catchup;
 mod scoped_path;
@@ -87,6 +87,8 @@ const SCAN_INTERVAL: Duration = Duration::from_secs(10);
 const OUTBOX_PAGE: usize = 4;
 /// Entries in one page of the owner's listing or of an Android app's history.
 pub(super) const MESSAGE_PAGE: usize = 32;
+/// The most rows the owner's own search may take of a group in one read (0.3.23).
+pub(super) const TEXTS_PAGE: usize = 512;
 /// Four 512-byte texts (up to six JSON bytes per byte) with 24 delivery states
 /// each fit the 32 KiB desktop app socket. Android apps use the host bridge.
 pub(super) const APP_MESSAGE_PAGE: usize = 4;
@@ -126,7 +128,7 @@ struct Support {
 impl Support {
     /// An authenticated answer matching the live challenge: single use. The negotiated minimum
     /// version is stored per pinned peer or per scoped pair.
-    fn accept(&mut self, capability: &GroupMessageCapability) -> bool {
+    fn accept(&mut self, capability: &GroupMessageCapability, announced: u8) -> bool {
         let Some((challenge, at)) = self.outstanding else {
             return false;
         };
@@ -137,7 +139,11 @@ impl Support {
             return false;
         }
         self.outstanding = None;
-        self.version = GroupMessageCapability::VERSION.min(capability.version);
+        // The negotiated version is the lower of the two, exactly as answered. The live
+        // row is overwritten with it, as before the saved store existed (third review,
+        // item 2): a peer that now answers lower is believed lower this run. Only the
+        // saved store never goes down (`raise_*` there keeps the higher of saved and live).
+        self.version = announced.min(capability.version);
         true
     }
 
@@ -145,8 +151,8 @@ impl Support {
     /// peer is re-probed for v2 on an eligible readiness trigger (§4.1): the old Boolean
     /// short-circuit would suppress that probe. STEP4A-QUESTION: the owner-requested recheck
     /// named there has no owner command or request shape in the design yet.
-    fn probe(&mut self) -> Option<Uuid> {
-        if self.version >= GroupMessageCapability::VERSION
+    fn probe(&mut self, announced: u8) -> Option<Uuid> {
+        if self.version >= announced
             || self
                 .last_probe
                 .is_some_and(|at| at.elapsed() < PROBE_INTERVAL)
@@ -157,6 +163,36 @@ impl Support {
         self.outstanding = Some((challenge, Instant::now()));
         self.last_probe = Some(Instant::now());
         Some(challenge)
+    }
+
+    /// A fresh challenge even when this version is already known: step R2 re-asks a peer whose
+    /// proof of version 3 has gone stale, so a peer that went back to an older app is found out
+    /// before a reply or reaction goes to it in the new form. The spacing rule is the same as
+    /// `probe`.
+    fn reprobe(&mut self, announced: u8) -> Option<Uuid> {
+        if self
+            .last_probe
+            .is_some_and(|at| at.elapsed() < PROBE_INTERVAL)
+        {
+            return None;
+        }
+        let _ = announced;
+        let challenge = Uuid::new_v4();
+        self.outstanding = Some((challenge, Instant::now()));
+        self.last_probe = Some(Instant::now());
+        Some(challenge)
+    }
+
+    /// A probe is outstanding or was asked within the spacing interval: its answer is still
+    /// coming, so step R2's tick must not spend a session step on a `Features` message that
+    /// the answer would make unnecessary (and that would shift exact ratchet counts in
+    /// session tests). Internet-only contacts never probe, so they are not held back.
+    fn probe_recent(&self) -> bool {
+        self.outstanding
+            .is_some_and(|(_, at)| at.elapsed() <= PROBE_LIFETIME)
+            || self
+                .last_probe
+                .is_some_and(|at| at.elapsed() < PROBE_INTERVAL)
     }
 
     fn live_supported(&self) -> bool {
@@ -312,6 +348,12 @@ pub(super) struct Runtime {
     // commit. It cannot rule out number reuse before this process started.
     committed_numbers: Mutex<VecDeque<(NodeId, u64)>>,
     support: Mutex<HashMap<NodeId, Support>>,
+    /// What peers can do, remembered on disk (`peer_features.rs`, step T3); seeded at startup so
+    /// a restart does not ask again. `None` until the node attaches it.
+    peer_features: Mutex<Option<Arc<crate::peer_features::PeerFeatures>>>,
+    /// The capability version this node announces in probes and answers. Production keeps
+    /// `GroupMessageCapability::VERSION` (2); tests raise it with `set_announced_version_test`.
+    announced_version: AtomicU8,
     /// What the node has learned about a group-only member's support, per (group, peer) and apart
     /// from the contact path's per-peer state: a challenge sent in one group is answered in that
     /// group only, and support learned as a pinned contact never carries over. At most
@@ -355,6 +397,9 @@ pub(super) struct Runtime {
     /// Tests only: how many outbox enqueues to fail after the item was saved.
     #[cfg(test)]
     pub(super) fail_enqueue: std::sync::atomic::AtomicU32,
+    /// Tests only: let that many enqueues pass before `fail_enqueue` bites (fail a later part).
+    #[cfg(test)]
+    pub(super) fail_enqueue_skip: std::sync::atomic::AtomicU32,
     /// Tests only: how many repairs to fail before they read the store.
     #[cfg(test)]
     pub(super) fail_repair: std::sync::atomic::AtomicU32,
@@ -395,6 +440,8 @@ impl Runtime {
             send_commit: Arc::new(tokio::sync::Mutex::new(())),
             committed_numbers: Mutex::default(),
             support: Mutex::new(HashMap::new()),
+            peer_features: Mutex::new(None),
+            announced_version: AtomicU8::new(GroupMessageCapability::VERSION),
             scoped_support: Mutex::new(HashMap::new()),
             proof_retry: Mutex::new(HashMap::new()),
             frames: Mutex::new(HashMap::new()),
@@ -421,6 +468,8 @@ impl Runtime {
             drop_receipts: std::sync::atomic::AtomicU32::new(0),
             #[cfg(test)]
             fail_enqueue: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(test)]
+            fail_enqueue_skip: std::sync::atomic::AtomicU32::new(0),
             #[cfg(test)]
             fail_repair: std::sync::atomic::AtomicU32::new(0),
             #[cfg(test)]
@@ -761,11 +810,109 @@ impl Runtime {
     }
 
     /// Mark support from an authenticated answer matching a live challenge from this very peer.
-    fn accept_response(&self, peer: NodeId, capability: &GroupMessageCapability) -> bool {
+    /// Returns the learned version when the answer counted.
+    fn accept_response(&self, peer: NodeId, capability: &GroupMessageCapability) -> Option<u8> {
         let mut support = self.support.lock().unwrap();
-        support
-            .get_mut(&peer)
-            .is_some_and(|row| row.accept(capability))
+        let row = support.get_mut(&peer)?;
+        row.accept(capability, self.announced())
+            .then_some(row.version)
+    }
+
+    /// The saved capability version for a pinned contact: the in-memory probe state (seeded
+    /// from disk at startup) and the on-disk store agree, and either alone is enough where the
+    /// store was never attached (tests). `0` when nothing was ever learned about the peer.
+    pub(super) fn contact_version(&self, peer: NodeId) -> u8 {
+        let known = self
+            .support
+            .lock()
+            .unwrap()
+            .get(&peer)
+            .map(|row| row.version)
+            .unwrap_or(0);
+        match self.peer_features() {
+            Some(features) => known.max(features.contact_version(peer)),
+            None => known,
+        }
+    }
+
+    /// Raise a contact's known version (a `Features` message, a reply or a reaction proves it):
+    /// the saved store only ever rises here. Review nit: the proof stays OUTSIDE the live
+    /// support rows — nothing except a live probe answer fills those rows, so the first group
+    /// copy after a restart still probes exactly as on main, also for a member whose version
+    /// went down. Readers that ask "what can this phone do" use `contact_version` (the higher
+    /// of saved and live).
+    pub(super) fn raise_contact_version(&self, peer: NodeId, version: u8) {
+        if version == 0 {
+            return;
+        }
+        if let Some(features) = self.peer_features() {
+            features.raise_contact(peer, version);
+        }
+    }
+
+    /// Set a contact's known version to exactly `version`, for the one downgrade path: a fresh
+    /// challenge-bound probe answer negotiated lower than what was saved.
+    pub(super) fn set_contact_version(&self, peer: NodeId, version: u8) {
+        {
+            let mut support = self.support.lock().unwrap();
+            support.entry(peer).or_default().version = version;
+        }
+        if let Some(features) = self.peer_features() {
+            features.set_contact(peer, version);
+        }
+    }
+
+    /// A fresh probe challenge for `peer` even when its version is already known (see
+    /// `Support::reprobe`).
+    /// Whether a probe for `peer` is outstanding or was asked within the spacing interval.
+    pub(super) fn probe_recent(&self, peer: NodeId) -> bool {
+        self.support
+            .lock()
+            .unwrap()
+            .get(&peer)
+            .is_some_and(|row| row.probe_recent())
+    }
+
+    pub(super) fn reprobe(&self, peer: NodeId) -> Option<Uuid> {
+        let mut support = self.support.lock().unwrap();
+        if support.len() > MAX_CONTACTS {
+            support.retain(|_, row| row.version >= 1 || row.outstanding.is_some());
+        }
+        support.entry(peer).or_default().reprobe(self.announced())
+    }
+
+    /// The capability version this node announces (`GroupMessageCapability::VERSION`).
+    pub(super) fn announced(&self) -> u8 {
+        self.announced_version.load(Ordering::Relaxed)
+    }
+
+    /// Tests only: announce a higher capability version, to exercise the saved-version store
+    /// and future features against a peer that really answers that version.
+    #[cfg(test)]
+    pub(super) fn set_announced_version_test(&self, version: u8) {
+        self.announced_version
+            .store(version.max(1), Ordering::Relaxed);
+    }
+
+    /// Attach the on-disk peer-features store. The saved versions deliberately do NOT fill
+    /// the live support rows: those rows are learned since this start only, exactly as
+    /// before the store existed, so the first group copy after a restart still sends its
+    /// probe and the answer's wake drives recovery if the peer lost its session while this
+    /// phone was away (filling the rows suppressed that probe and hung the re-encryption
+    /// test in about a third of runs). Readers that ask "what can this phone do" use
+    /// `contact_version`, the higher of saved and live.
+    pub(super) fn seed_peer_features(&self, features: Arc<crate::peer_features::PeerFeatures>) {
+        *self.peer_features.lock().unwrap() = Some(features);
+    }
+
+    /// A contact was forgotten or blocked: its in-memory support row goes too, so nothing
+    /// here remembers it until it is pinned and answers again (second review, small item).
+    pub(super) fn forget_contact_support(&self, peer: NodeId) {
+        self.support.lock().unwrap().remove(&peer);
+    }
+
+    pub(super) fn peer_features(&self) -> Option<Arc<crate::peer_features::PeerFeatures>> {
+        self.peer_features.lock().unwrap().clone()
     }
 
     /// The same for a group-only member: the answer counts only against the challenge sent for
@@ -775,11 +922,11 @@ impl Runtime {
         group: NodeId,
         peer: NodeId,
         capability: &GroupMessageCapability,
-    ) -> bool {
+    ) -> Option<u8> {
         let mut support = self.scoped_support.lock().unwrap();
-        support
-            .get_mut(&(group, peer))
-            .is_some_and(|row| row.accept(capability))
+        let row = support.get_mut(&(group, peer))?;
+        row.accept(capability, self.announced())
+            .then_some(row.version)
     }
 
     pub(super) fn supports_scoped(&self, group: NodeId, peer: NodeId) -> bool {
@@ -808,13 +955,19 @@ impl Runtime {
                 return None;
             }
         }
-        support.entry((group, peer)).or_default().probe()
+        support
+            .entry((group, peer))
+            .or_default()
+            .probe(self.announced())
     }
 
     /// Forget what was learned about one group-only member (its scope ended).
     pub(super) fn forget_scoped_support(&self, group: NodeId, peer: NodeId) {
         self.scoped_support.lock().unwrap().remove(&(group, peer));
         self.proof_retry.lock().unwrap().remove(&(group, peer));
+        if let Some(features) = self.peer_features() {
+            features.forget_scoped(group, peer);
+        }
     }
 
     /// Keep the scoped support of the pairs `keep` says are still group-only scopes.
@@ -827,6 +980,9 @@ impl Runtime {
             .lock()
             .unwrap()
             .retain(|(group, peer), _| keep(*group, *peer));
+        if let Some(features) = self.peer_features() {
+            features.retain_scoped(&keep);
+        }
     }
 
     /// May a group-only row ask the group network to dial again for a missing proof? At most
@@ -856,7 +1012,7 @@ impl Runtime {
         if support.len() > MAX_CONTACTS {
             support.retain(|_, row| row.version >= 1 || row.outstanding.is_some());
         }
-        support.entry(peer).or_default().probe()
+        support.entry(peer).or_default().probe(self.announced())
     }
 
     /// Tests only: act as if `peer` had answered a capability probe.
@@ -1051,13 +1207,13 @@ impl State {
 
     // ---- sending: owner operations ----
 
-    /// Room for one more record, before anything is signed (D-44): a full outbox first loses its
+    /// Room for `records` more records, before anything is signed (D-44): a full outbox first loses its
     /// oldest fully delivered records, one event and one count for each; one with nothing
     /// removable is refused with the error that names `pathweft group outbox-forget`. The caller
     /// holds the send lock, so nothing takes the place before the new record is queued.
-    fn make_group_room(&self, group: NodeId) -> Result<()> {
+    fn make_group_room(&self, group: NodeId, records: usize) -> Result<()> {
         // A removal saved before a later failure still happened: report it either way.
-        let (pruned, outcome) = self.with_boxes(|boxes| boxes.make_room(group));
+        let (pruned, outcome) = self.with_boxes(|boxes| boxes.make_room(group, records));
         for (from, message) in pruned {
             self.groupmsg
                 .counters
@@ -1095,7 +1251,7 @@ impl State {
             match self.reconcile_group_locked(group).await {
                 Repair::Done => return Ok(true),
                 // Names `pathweft group outbox-forget` when nothing can be removed.
-                Repair::Full => self.make_group_room(group)?,
+                Repair::Full => self.make_group_room(group, 1)?,
                 Repair::Failed => bail!(
                     "an earlier message of this group was saved but is not queued for delivery \
                      yet; try again in a moment"
@@ -1108,7 +1264,7 @@ impl State {
     /// Only after authorization: this may prune a delivered record. Keep the group
     /// marked for repair if a send stops between saving the item and queueing it.
     fn reserve_group_slot(&self, group: NodeId) -> Result<()> {
-        self.make_group_room(group)?;
+        self.make_group_room(group, 1)?;
         // A failed or cancelled reservation must not leave an older witness.
         self.groupmsg
             .committed_numbers
@@ -1381,6 +1537,8 @@ impl State {
             "group unavailable to this app"
         );
         let state = Arc::clone(self);
+        // The built-in chat splits a long text (0.3.23); another app keeps the 512-byte limit.
+        let own_chat = matches!(caller, GroupCaller::Host { own_chat: true, .. });
         self.groups
             .signing_job(
                 Arc::clone(&self.identity),
@@ -1390,11 +1548,108 @@ impl State {
                     state.with_groups_grant(&caller, |grant| {
                         ensure!(grant.channel == &channel, APP_NO_GROUPS_PERMISSION);
                         let admin = state.groups.checked_app_group(group, owner, &channel)?;
-                        let (sent, kind) = match post {
+                        let finish = |saved: &Saved, kind: OutKind| -> Result<Value> {
+                            let result = state.enqueue_locked(group, saved, kind);
+                            let queued = state.complete_group_send(group, saved, result, true)?;
+                            let skipped_keys: Vec<_> = queued
+                                .skipped
+                                .iter()
+                                .filter(|skip| skip.reason == gob::Skip::KeyNotApproved)
+                                .map(|skip| skip.recipient)
+                                .collect();
+                            // First flights are recorded only when the worker seals a copy.
+                            Ok(json!({
+                                "queued":true, "msg_id":hex::encode(saved.id), "seq":saved.seq,
+                                "fanout_copies":queued.fanout, "skipped_count":queued.skipped.len(),
+                                "skipped_pending_keys":skipped_keys, "first_flight_members":[],
+                            }))
+                        };
+                        match post {
                             ChatPost::Text(text) => {
-                                pathweft_core::group::check_text(&text)?;
+                                let ranges =
+                                    if own_chat && text.len() > pathweft_core::MAX_TEXT_BYTES {
+                                        crate::text_split::split_ranges(&text)?
+                                    } else {
+                                        vec![(0, text.len())]
+                                    };
+                                let parts: Vec<String> = ranges
+                                    .iter()
+                                    .map(|(start, end)| text[*start..*end].to_owned())
+                                    .collect();
+                                let count = parts.len();
+                                if count > 1 {
+                                    // Room for every part before the first part is signed:
+                                    // delivered records are removed first.
+                                    state.make_group_room(group, count)?;
+                                    state.with_boxes(|boxes| boxes.room_for(group, count))?;
+                                }
+                                let mut last: Option<Value> = None;
+                                let mut ids: Vec<Value> = Vec::new();
+                                for part in &parts {
+                                    pathweft_core::group::check_text(part)?;
+                                }
                                 state.reserve_group_slot(group)?;
-                                (store.send_text(path, env, &text, budget)?, OutKind::Message)
+                                // All parts are signed and saved in one write (second review
+                                // N3): a signing failure saves none and is a plain error, so
+                                // retrying doubles nothing. Once saved, every part counts as
+                                // sent (the repair queues any `finish` did not reach), so a
+                                // queue failure answers ok with `partial` = the whole count
+                                // and no `rest`.
+                                let saveds = match store.send_texts(path, env, &parts, budget)? {
+                                    Many::Saved(saveds) => saveds,
+                                    Many::Deferred(deferred) => {
+                                        return Ok(
+                                            match state.saved_group_item(
+                                                group,
+                                                Sent::Deferred(deferred),
+                                                true,
+                                            ) {
+                                                Err(reply) => reply,
+                                                Ok(_) => Value::Null,
+                                            },
+                                        );
+                                    }
+                                    Many::Refused(refused) => {
+                                        return Ok(
+                                            match state.saved_group_item(
+                                                group,
+                                                Sent::Refused(refused),
+                                                true,
+                                            ) {
+                                                Err(reply) => reply,
+                                                Ok(_) => Value::Null,
+                                            },
+                                        );
+                                    }
+                                };
+                                let all_ids: Vec<Value> = saveds
+                                    .iter()
+                                    .map(|saved| json!(hex::encode(saved.id)))
+                                    .collect();
+                                for saved in &saveds {
+                                    let reply = match finish(saved, OutKind::Message) {
+                                        Ok(reply) => reply,
+                                        Err(error) if count == 1 => return Err(error),
+                                        Err(error) => {
+                                            return Ok(Self::partial_group_reply(
+                                                last.as_ref(),
+                                                count,
+                                                count,
+                                                "",
+                                                all_ids,
+                                                Some(error.to_string()),
+                                            ));
+                                        }
+                                    };
+                                    ids.push(json!(hex::encode(saved.id)));
+                                    last = Some(reply);
+                                }
+                                let mut returned = last.unwrap_or(Value::Null);
+                                if count > 1 {
+                                    returned["parts"] = json!(count);
+                                    returned["message_ids"] = json!(ids);
+                                }
+                                Ok(returned)
                             }
                             ChatPost::Retract(id) => {
                                 let target = parse_message_id(&id)?;
@@ -1407,34 +1662,44 @@ impl State {
                                     "not authorized to retract this message"
                                 );
                                 state.reserve_group_slot(group)?;
-                                (
-                                    store.retract_with_budget(path, env, target, budget)?,
-                                    OutKind::Retract,
-                                )
+                                let sent = store.retract_with_budget(path, env, target, budget)?;
+                                let saved = match state.saved_group_item(group, sent, true) {
+                                    Ok(saved) => saved,
+                                    Err(reply) => return Ok(reply),
+                                };
+                                finish(&saved, OutKind::Retract)
                             }
-                        };
-                        let saved = match state.saved_group_item(group, sent, true) {
-                            Ok(saved) => saved,
-                            Err(reply) => return Ok(reply),
-                        };
-                        let result = state.enqueue_locked(group, &saved, kind);
-                        let queued = state.complete_group_send(group, &saved, result, true)?;
-                        let skipped_keys: Vec<_> = queued
-                            .skipped
-                            .iter()
-                            .filter(|skip| skip.reason == gob::Skip::KeyNotApproved)
-                            .map(|skip| skip.recipient)
-                            .collect();
-                        // First flights are recorded only when the worker seals a copy.
-                        Ok(json!({
-                            "queued":true, "msg_id":hex::encode(saved.id), "seq":saved.seq,
-                            "fanout_copies":queued.fanout, "skipped_count":queued.skipped.len(),
-                            "skipped_pending_keys":skipped_keys, "first_flight_members":[],
-                        }))
+                        }
                     })
                 },
             )
             .await
+    }
+
+    /// The one shape of a partly sent long group text: a part stands saved (the repair
+    /// queues it), so the answer stays ok with how many stand, the whole count, the exact
+    /// unsent suffix as the draft, and the saved ids. Sending again can then never double
+    /// a saved part (second review: written three times, now once).
+    fn partial_group_reply(
+        base: Option<&Value>,
+        done: usize,
+        count: usize,
+        rest: &str,
+        ids: Vec<Value>,
+        error: Option<String>,
+    ) -> Value {
+        let mut partial = match base {
+            Some(value) if value.is_object() => value.clone(),
+            _ => json!({}),
+        };
+        partial["partial"] = json!(done);
+        partial["parts"] = json!(count);
+        partial["rest"] = json!(rest);
+        if let Some(error) = error {
+            partial["error"] = json!(error);
+        }
+        partial["message_ids"] = json!(ids);
+        partial
     }
 
     pub(super) async fn group_message_send(
@@ -1447,21 +1712,92 @@ impl State {
         self.ensure_not_personal("keep personal groups")?;
         let budget = gob::DeliveryBudget::new(lifetime_ms, hops)?;
         self.wait_for_numbers(group).await?;
+        // The owner's text over one ordinary message goes as several ordinary messages, signed
+        // and queued in order under this one send lock (0.3.23).
+        let ranges = if text.len() > pathweft_core::MAX_TEXT_BYTES {
+            crate::text_split::split_ranges(&text)?
+        } else {
+            vec![(0, text.len())]
+        };
+        let parts: Vec<String> = ranges
+            .iter()
+            .map(|(start, end)| text[*start..*end].to_owned())
+            .collect();
+        let count = parts.len();
         // One send commit at a time. Room first: a full outbox spends no sequence number and
         // writes nothing, and nothing else can take the place between this check and the
         // record below.
         let _commit = self.groupmsg.send_commit.lock().await;
         let repaired = self.begin_group_send(group).await?;
-        let sent = self
+        if count > 1 {
+            // Room for every part before the first part is signed: delivered records are
+            // removed first, so a refusal saves none.
+            self.make_group_room(group, count)?;
+            self.with_boxes(|boxes| boxes.room_for(group, count))?;
+        }
+        // All parts are signed and saved in one job and one write (second review N3): a
+        // signing failure saves none and is a plain error, so retrying doubles nothing. Once
+        // saved, every part counts as sent (the repair queues any the loop below did not
+        // reach), so a queue failure answers ok with `partial` = the whole count and no
+        // `rest`: sending again must never double a saved part.
+        let many = self
             .groups
             .signing_job(
                 Arc::clone(&self.identity),
                 group,
-                move |store, env, path| store.send_text(path, env, &text, budget),
+                move |store, env, path| store.send_texts(path, env, &parts, budget),
             )
             .await?;
-        self.finish_group_send(group, sent, OutKind::Message, repaired)
-            .await
+        let saveds = match many {
+            Many::Saved(saveds) => saveds,
+            Many::Deferred(deferred) => {
+                return self
+                    .finish_group_send(group, Sent::Deferred(deferred), OutKind::Message, repaired)
+                    .await;
+            }
+            Many::Refused(refused) => {
+                return self
+                    .finish_group_send(group, Sent::Refused(refused), OutKind::Message, repaired)
+                    .await;
+            }
+        };
+        let all_ids: Vec<Value> = saveds
+            .iter()
+            .map(|saved| json!(hex::encode(saved.id)))
+            .collect();
+        let mut replies: Vec<Value> = Vec::with_capacity(count);
+        for saved in saveds {
+            match self
+                .finish_group_send(group, Sent::Saved(saved), OutKind::Message, repaired)
+                .await
+            {
+                Ok(reply) => replies.push(reply),
+                Err(error) if count == 1 => return Err(error),
+                Err(error) => {
+                    // Every part stands saved; the repair queues the rest. Nothing is left
+                    // to send again, so there is no draft text.
+                    return Ok(Self::partial_group_reply(
+                        replies.last(),
+                        count,
+                        count,
+                        "",
+                        all_ids,
+                        Some(error.to_string()),
+                    ));
+                }
+            }
+        }
+        let mut returned = replies.pop().unwrap_or(Value::Null);
+        if count > 1 {
+            let mut ids: Vec<Value> = replies
+                .iter()
+                .map(|reply| reply["message_id"].clone())
+                .collect();
+            ids.push(returned["message_id"].clone());
+            returned["parts"] = json!(count);
+            returned["message_ids"] = json!(ids);
+        }
+        Ok(returned)
     }
 
     pub(super) async fn group_message_retract(
@@ -1616,6 +1952,15 @@ impl State {
         let (recipients, skipped) = snapshot.unwrap_or_default();
         #[cfg(test)]
         if self
+            .groupmsg
+            .fail_enqueue_skip
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            // Let this enqueue pass; a later one fails for the test.
+        } else if self
             .groupmsg
             .fail_enqueue
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
@@ -2062,6 +2407,39 @@ impl State {
         }
     }
 
+    /// Step R2: ask again even when the peer's version is already known, because its proof may
+    /// be stale (the peer may have gone back to an older app since). Same nearby-only rule as
+    /// `send_capability_probe`.
+    /// Returns whether a probe was handed to a link.
+    pub(super) async fn send_capability_reprobe(&self, key: PublicKey, peer: NodeId) -> bool {
+        if let Some(rt) = &self.discovery {
+            let configured = self.router.lock().unwrap().next_hop(&peer).is_some();
+            if !configured
+                && self.links.group_adapter(peer).is_none()
+                && !rt.engine.lock().unwrap().has_route(peer)
+            {
+                self.discover(Input::Want { destination: peer }).await;
+                return false;
+            }
+        }
+        let Some(challenge) = self.groupmsg.reprobe(peer) else {
+            return false;
+        };
+        let Ok(mut packet) = self.identity.seal(
+            key,
+            Payload::GroupMsgCapability(GroupMessageCapability {
+                version: self.groupmsg.announced(),
+                challenge,
+                response: false,
+            }),
+        ) else {
+            return false;
+        };
+        packet.remaining_hops = pathweft_core::DEFAULT_HOPS;
+        let written = AtomicBool::new(false);
+        self.group_copy_transmit(&packet, &written).await.is_ok()
+    }
+
     async fn send_capability_probe(&self, key: PublicKey, peer: NodeId) {
         // Two invitees may never have spoken to each other. If the first attempt
         // can only start discovery, don't spend the peer's 12-second probe slot
@@ -2082,7 +2460,7 @@ impl State {
         let Ok(mut packet) = self.identity.seal(
             key,
             Payload::GroupMsgCapability(GroupMessageCapability {
-                version: GroupMessageCapability::VERSION,
+                version: self.groupmsg.announced(),
                 challenge,
                 response: false,
             }),
@@ -3188,7 +3566,28 @@ impl State {
         capability: GroupMessageCapability,
     ) -> Result<()> {
         if capability.response {
-            if self.groupmsg.accept_response(peer, &capability) {
+            if let Some(version) = self.groupmsg.accept_response(peer, &capability) {
+                // Remember what this phone can do, on disk, exactly as it answered.
+                if let Some(features) = self.groupmsg.peer_features() {
+                    features.raise_contact(peer, version);
+                }
+                // Step R2 downgrade path: this answer matched a live challenge from this very
+                // peer, so the negotiated version is current truth. A contact saved as 3 that
+                // now negotiates lower went back to an older app: keeping 3 would send it
+                // reply and reaction forms it drops whole, losing the text. `Features`
+                // messages never lower (design section 4); only this path can. Below 3 the
+                // saved store never goes down, as on main: nothing depends on lowering it.
+                // Compare against the SAVED value: the live row never goes down on accept, and
+                // since the proof-outside-support nit it may legitimately lag the store.
+                let saved = self
+                    .groupmsg
+                    .peer_features()
+                    .map_or(0, |features| features.contact_version(peer));
+                let negotiated = self.groupmsg.announced().min(capability.version);
+                if saved >= features::FEATURES_VERSION && negotiated < features::FEATURES_VERSION {
+                    self.groupmsg.set_contact_version(peer, negotiated);
+                }
+                self.features_note_proof(peer);
                 self.groupmsg.wake.notify_one();
                 self.groupmsg.catchup_wake.notify_one();
             }
@@ -3219,10 +3618,11 @@ impl State {
             return Ok(());
         }
         self.groupmsg.probe_answered(peer, envelope);
+        self.features_probed_by(peer, capability.version);
         let mut packet = self.identity.seal(
             key,
             Payload::GroupMsgCapability(GroupMessageCapability {
-                version: GroupMessageCapability::VERSION.min(capability.version),
+                version: self.groupmsg.announced().min(capability.version),
                 challenge: capability.challenge,
                 response: true,
             }),

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Merge these into the app that uses the library, so it can see Pathweft and its provider
+         without an entry of its own (package visibility, Android 11 and later). -->
+    <queries>
+        <package android:name="com.pathweft.app" />
+        <package android:name="com.pathweft.app.debug" />
+        <package android:name="com.pathweft.app.approvaltest" />
+        <provider android:authorities="com.pathweft.app.apps" />
+        <provider android:authorities="com.pathweft.app.debug.apps" />
+        <provider android:authorities="com.pathweft.app.approvaltest.apps" />
+    </queries>
+
+    <application>
+        <!-- D-15 (E-17): this marker is the intent Pathweft queries for, so Android reports this
+             app's uninstall to Pathweft even if the app never called the provider. It does nothing. -->
+        <receiver
+            android:name=".PathweftClientMarkerReceiver"
+            android:exported="true"
+            android:label="Pathweft client app">
+            <intent-filter>
+                <action android:name="org.estudely.pathweft.client.action.PATHWEFT_CLIENT_APP" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

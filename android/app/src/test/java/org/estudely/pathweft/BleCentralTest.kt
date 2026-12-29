@@ -17,6 +17,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.thread
 
@@ -294,6 +295,7 @@ class BleCentralTest {
                 while (rig.clock.now < untilMs) {
                     rig.scanner.sighting(computer("AA:AA:AA:AA:AA:01", 0xa0))
                     rig.scanner.sighting(computer("AA:AA:AA:AA:AA:02", 0xa1))
+                    rig.scanner.sighting(computer("AA:AA:AA:AA:AA:03", 0xa2))
                     if (dialer.calls.size > answered) {
                         answered = dialer.calls.size
                         dialer.lastCallback!!(BleDialResult.Failed("no resources"))
@@ -328,6 +330,7 @@ class BleCentralTest {
                 while (rig.clock.now < untilMs) {
                     rig.scanner.sighting(computer("AA:AA:AA:AA:AA:01", 0xa0))
                     rig.scanner.sighting(computer("AA:AA:AA:AA:AA:02", 0xa1))
+                    rig.scanner.sighting(computer("AA:AA:AA:AA:AA:03", 0xa2))
                     if (dialer.calls.size > answered) {
                         answered = dialer.calls.size
                         dialer.lastCallback!!(BleDialResult.Failed("no resources"))
@@ -342,6 +345,174 @@ class BleCentralTest {
             assertTrue(rig.host.trace.json().getJSONObject("counts").optInt("stack_ceiling") >= 1)
         } finally {
             rig.host.shutdown()
+        }
+    }
+
+    /** Review F1+F3: real dial timeouts (typed) never set the stack ceiling, however many advertisers. */
+    @Test fun realTimeoutsNeverSetOurStackCeiling() {
+        val dialer = FakeDialer()
+        val rig = Rig(dialerOverride = dialer, limits = BleLinkLimits(8, 2, 2))
+        repeat(5) { assertNotNull(rig.host.budgets.claim(accepted)) }
+        try {
+            rig.central.start()
+            var answered = 0
+            while (rig.clock.now < 180_000) {
+                rig.scanner.sighting(computer("AA:AA:AA:AA:AA:01", 0xa0))
+                rig.scanner.sighting(computer("AA:AA:AA:AA:AA:02", 0xa1))
+                rig.scanner.sighting(computer("AA:AA:AA:AA:AA:03", 0xa2))
+                if (dialer.calls.size > answered) {
+                    answered = dialer.calls.size
+                    dialer.lastCallback!!(BleDialResult.Failed("Timed out after 20000 ms", timedOut = true))
+                }
+                rig.scheduler.advanceTo(rig.clock.now + 1_000)
+            }
+            assertTrue("the dialler kept trying: ${dialer.calls.size}", dialer.calls.size >= 3)
+            assertNull("timeouts prove nothing about our stack", rig.central.status().stackCeiling)
+        } finally {
+            rig.host.shutdown()
+        }
+    }
+
+    /** Review N1: dials that connect between failures reset the stack-ceiling run. */
+    @Test fun connectingDialsResetTheStackCeilingRun() {
+        ServerSocket(0, 16, InetAddress.getByName("127.0.0.1")).use { adapter ->
+            val dialer = FakeDialer()
+            val rig = Rig(connectLocal = adapterPipe(adapter), dialerOverride = dialer, limits = BleLinkLimits(8, 2, 2))
+            repeat(4) { assertNotNull(rig.host.budgets.claim(accepted)) }
+            val pairs = List(2) { loopbackPair() }
+            val sockets = pairs.mapIndexed { index, pair ->
+                FakeRadioSocket("AA:AA:AA:AA:AA:0${index + 3}", pair.second)
+            }
+            val nodes = CopyOnWriteArrayList<Socket>()
+            fun awaitTotal(count: Int) {
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (rig.host.budgets.total() != count) {
+                    check(System.nanoTime() < deadline) { "${rig.host.budgets.total()} links and not $count" }
+                    Thread.sleep(5)
+                }
+            }
+            fun failNext(address: String, psm: Int) {
+                rig.scanner.sighting(computer(address, psm))
+                rig.scheduler.advanceTo(rig.clock.now + 61_000) // Past any retry gap; the dial fires on wake.
+                rig.scanner.sighting(computer(address, psm))
+                dialer.lastCallback!!(BleDialResult.Failed("no resources"))
+                rig.scheduler.advanceTo(rig.clock.now + 61_000)
+            }
+            try {
+                rig.central.start()
+                failNext("AA:AA:AA:AA:AA:01", 0xa0) // One failure at four held.
+                // Two dials connect.
+                for ((index, psm) in listOf(0xa2, 0xa3).withIndex()) {
+                    rig.scanner.sighting(computer("AA:AA:AA:AA:AA:0${index + 3}", psm))
+                    dialer.lastCallback!!(BleDialResult.Connected(sockets[index]))
+                    nodes.add(adapter.accept().apply { soTimeout = 0 })
+                    awaitTotal(5 + index)
+                }
+                failNext("AA:AA:AA:AA:AA:02", 0xa1) // Two more failures, from new devices.
+                failNext("AA:AA:AA:AA:AA:05", 0xa4)
+                assertNull("successes broke the run", rig.central.status().stackCeiling)
+                assertTrue("dial places remain free", rig.host.budgets.free(dialled) > 0)
+            } finally {
+                rig.host.shutdown()
+                nodes.forEach { runCatching { it.close() } }
+                pairs.forEach { (peer, radio) ->
+                    runCatching { peer.close() }
+                    runCatching { radio.close() }
+                }
+                sockets.forEach { runCatching { it.close() } }
+            }
+        }
+    }
+
+    /** Review F1: only the dialler's own timer marks a result timed out. */
+    @Test fun diallerMarksOnlyItsOwnTimerAsTimedOut() {
+        val clock = FakeClock()
+        val scheduler = FakeScheduler(clock)
+        val connector = FakeConnector()
+        val dialer = BleL2capDialer(connector, scheduler)
+        // The dialler's own timer fires.
+        val (peer, radio) = loopbackPair()
+        val closedLatch = CountDownLatch(1)
+        connector.onOpen = { _, _ ->
+            object : BleRadioSocket {
+                override val address = "AA:BB:CC:DD:EE:FF"
+                override val inputStream: InputStream = radio.getInputStream()
+                override val outputStream: OutputStream = radio.getOutputStream()
+                override fun connect() {
+                    closedLatch.await(5, TimeUnit.SECONDS)
+                    throw IOException("closed")
+                }
+                override fun close() {
+                    closedLatch.countDown()
+                    runCatching { radio.close() }
+                }
+            }
+        }
+        val timedOutResult = AtomicReference<BleDialResult?>()
+        val latch = CountDownLatch(1)
+        dialer.dial("AA:BB:CC:DD:EE:FF", 0xa0) { result -> timedOutResult.set(result); latch.countDown() }
+        scheduler.advanceTo(BleL2capDialer.DIAL_TIMEOUT_MS)
+        assertTrue(latch.await(3, TimeUnit.SECONDS))
+        val timedOut = timedOutResult.get() as BleDialResult.Failed
+        assertTrue("our timer says timedOut", timedOut.timedOut)
+        runCatching { peer.close() }
+        runCatching { radio.close() }
+        // Android's quick failure mentioning "timeout" is not our timer.
+        connector.onOpen = { _, _ -> throw IOException("read failed, socket might closed or timeout, read ret: -1") }
+        val quickResult = AtomicReference<BleDialResult?>()
+        val latch2 = CountDownLatch(1)
+        dialer.dial("AA:BB:CC:DD:EE:FF", 0xa1) { result -> quickResult.set(result); latch2.countDown() }
+        assertTrue(latch2.await(3, TimeUnit.SECONDS))
+        val quick = quickResult.get() as BleDialResult.Failed
+        assertFalse("a quick refusal is not a timeout", quick.timedOut)
+        dialer.cancel()
+    }
+
+    /** E-100 review F3: links a full neighbour opens to us and closes at once are its refusal, not our stack's. */
+    @Test fun fullNeighboursClosingLinksAtOnceNeverSetOurStackCeiling() {
+        ServerSocket(0, 16, InetAddress.getByName("127.0.0.1")).use { adapter ->
+            adapter.soTimeout = 4000
+            val nodeSockets = CopyOnWriteArrayList<Socket>()
+            val rig = Rig(connectLocal = adapterPipe(adapter), limits = BleLinkLimits(8, 2, 2))
+            repeat(5) { assertNotNull(rig.host.budgets.claim(accepted)) }
+            val pairs = List(3) { loopbackPair() }
+            val sockets = pairs.mapIndexed { index, pair ->
+                FakeRadioSocket("AA:AA:AA:AA:AA:0${index + 1}", pair.second)
+            }
+            val nextSocket = AtomicInteger(0)
+            rig.connector.onOpen = { _, _ -> sockets[nextSocket.getAndIncrement()] }
+            try {
+                rig.central.start()
+                fun awaitTotal(count: Int) {
+                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                    while (rig.host.budgets.total() != count) {
+                        check(System.nanoTime() < deadline) {
+                            "${rig.host.budgets.total()} links and not $count; opened=${rig.connector.opened}; " +
+                                "paused=${rig.central.status().pausedAdvertisers}; trace=${rig.host.trace.json()}"
+                        }
+                        Thread.sleep(5)
+                    }
+                }
+                // Three neighbours each connect and close at once: before F3 this set the ceiling at 5.
+                for ((index, psm) in listOf(0xa0, 0xa1, 0xa2).withIndex()) {
+                    val address = "AA:AA:AA:AA:AA:0${index + 1}"
+                    rig.scanner.sighting(computer(address, psm))
+                    nodeSockets.add(adapter.accept().apply { soTimeout = 0 })
+                    awaitTotal(6)
+                    pairs[index].first.close() // The full neighbour closes the link at once, at the same fake time.
+                    awaitTotal(5)
+                    rig.clock.now += 61_000 // Past the retry gap; the scheduler's old wakes stay unrun.
+                }
+                assertNull("a neighbour's refusal is not our stack's limit", rig.central.status().stackCeiling)
+            } finally {
+                rig.host.shutdown()
+                pairs.forEach { (peer, radio) ->
+                    runCatching { peer.close() }
+                    runCatching { radio.close() }
+                }
+                sockets.forEach { runCatching { it.close() } }
+                nodeSockets.forEach { runCatching { it.close() } }
+            }
         }
     }
 
@@ -728,9 +899,9 @@ class BleCentralTest {
         ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).use { adapter ->
             adapter.soTimeout = 4000
             val rig = Rig(connectLocal = adapterPipe(adapter))
-            val pairs = List(2) { loopbackPair() }
+            val pairs = List(3) { loopbackPair() }
             val sockets = pairs.mapIndexed { index, pair ->
-                FakeRadioSocket(if (index == 0) "AA:BB:CC:DD:EE:FF" else "BB:BB:CC:DD:EE:FF", pair.second)
+                FakeRadioSocket(listOf("AA:BB:CC:DD:EE:FF", "BB:BB:CC:DD:EE:FF", "CC:BB:CC:DD:EE:FF")[index], pair.second)
             }
             val nextSocket = AtomicInteger(0)
             val nodes = mutableListOf<Socket>()
@@ -759,6 +930,11 @@ class BleCentralTest {
                 nodes.add(adapter.accept().apply { soTimeout = 0 })
                 rig.central.status()
                 assertEquals(2, rig.host.table.snapshot().size)
+
+                rig.scanner.sighting(computer("CC:BB:CC:DD:EE:FF", 0xa2))
+                nodes.add(adapter.accept().apply { soTimeout = 0 })
+                rig.central.status()
+                assertEquals(3, rig.host.table.snapshot().size)
                 assertEquals("stop", rig.scanner.snapshot().last())
                 assertFalse(rig.central.status().scanning)
                 assertNull(rig.central.status().mode)
@@ -772,8 +948,8 @@ class BleCentralTest {
                 }
                 assertTrue(rig.central.status().scanning)
                 assertEquals(BleScanMode.BALANCED, rig.central.status().mode)
-                assertEquals(1, rig.host.table.snapshot().size)
-                assertEquals(1, rig.host.budgets.used(dialled))
+                assertEquals(2, rig.host.table.snapshot().size)
+                assertEquals(2, rig.host.budgets.used(dialled))
             } finally {
                 rig.host.shutdown()
                 nodes.forEach { runCatching { it.close() } }
@@ -848,9 +1024,9 @@ class BleCentralTest {
         ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).use { adapter ->
             adapter.soTimeout = 4000
             val rig = Rig(connectLocal = adapterPipe(adapter))
-            val pairs = List(2) { loopbackPair() }
+            val pairs = List(3) { loopbackPair() }
             val sockets = pairs.mapIndexed { index, pair ->
-                FakeRadioSocket(if (index == 0) "AA:BB:CC:DD:EE:FF" else "BB:BB:CC:DD:EE:FF", pair.second)
+                FakeRadioSocket(listOf("AA:BB:CC:DD:EE:FF", "BB:BB:CC:DD:EE:FF", "CC:BB:CC:DD:EE:FF")[index], pair.second)
             }
             val nextSocket = AtomicInteger(0)
             val nodes = mutableListOf<Socket>()
@@ -864,7 +1040,10 @@ class BleCentralTest {
                 rig.scanner.sighting(computer("BB:BB:CC:DD:EE:FF", 0xa1))
                 nodes.add(adapter.accept().apply { soTimeout = 0 })
                 old.status()
-                assertEquals(2, rig.host.table.snapshot().size)
+                rig.scanner.sighting(computer("CC:BB:CC:DD:EE:FF", 0xa2))
+                nodes.add(adapter.accept().apply { soTimeout = 0 })
+                old.status()
+                assertEquals(3, rig.host.table.snapshot().size)
                 assertFalse(old.status().scanning)
 
                 old.stop()
@@ -881,8 +1060,8 @@ class BleCentralTest {
                 }
                 assertTrue(replacement.status().scanning)
                 assertEquals(BleScanMode.BALANCED, replacement.status().mode)
-                assertEquals(1, rig.host.table.snapshot().size)
-                assertEquals(1, rig.host.budgets.used(dialled))
+                assertEquals(2, rig.host.table.snapshot().size)
+                assertEquals(2, rig.host.budgets.used(dialled))
             } finally {
                 rig.host.shutdown()
                 nodes.forEach { runCatching { it.close() } }
@@ -898,21 +1077,22 @@ class BleCentralTest {
     @Test fun refusedAcceptedLinkLeavesTheDialPolicyUnchanged() {
         ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).use { adapter ->
             val rig = Rig(connectLocal = adapterPipe(adapter))
-            val pairs = List(3) { loopbackPair() }
+            val pairs = List(4) { loopbackPair() }
             val sockets = pairs.mapIndexed { index, pair ->
                 FakeRadioSocket("0$index", pair.second)
             }
             val mode = BleLinkMode.Protected("fake-adapter.sock", null)
             try {
                 rig.central.start()
-                assertTrue(rig.host.attachAccepted(sockets[0], mode) is BleLinkTable.AttachResult.Opened)
-                assertTrue(rig.host.attachAccepted(sockets[1], mode) is BleLinkTable.AttachResult.Opened)
-                assertEquals(2, rig.central.trackedAcceptedLinks())
-                val refused = rig.host.attachAccepted(sockets[2], mode)
+                repeat(3) { index ->
+                    assertTrue(rig.host.attachAccepted(sockets[index], mode) is BleLinkTable.AttachResult.Opened)
+                }
+                assertEquals(3, rig.central.trackedAcceptedLinks())
+                val refused = rig.host.attachAccepted(sockets[3], mode)
                 assertTrue(refused is BleLinkTable.AttachResult.Refused)
-                assertTrue(sockets[2].closed.get())
-                assertEquals("a refused accept must not call linkAccepted", 2, rig.central.trackedAcceptedLinks())
-                assertEquals(2, rig.host.budgets.used(accepted))
+                assertTrue(sockets[3].closed.get())
+                assertEquals("a refused accept must not call linkAccepted", 3, rig.central.trackedAcceptedLinks())
+                assertEquals(3, rig.host.budgets.used(accepted))
                 assertEquals(0, rig.host.budgets.used(dialled))
             } finally {
                 rig.host.shutdown()

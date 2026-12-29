@@ -66,14 +66,15 @@ fn send_room(sends: &mut VecDeque<InternetSend>, peer: NodeId, now: u64) -> bool
             < SENDS_PER_PEER
 }
 
-/// A2: a node-made sealed envelope for an internet peer that is not an outbox row (a group
-/// summary in 5B, an invitation request in 5C). Kept in memory only, never receipted or
-/// redelivered.
+/// A2 / E-117: a node-made sealed envelope for an internet peer that is not an outbox row (a
+/// group summary in 5B, an invitation request in 5C, or a one-to-one reaction / `Features`
+/// message). Kept in memory only, never receipted or redelivered by the publisher.
 #[derive(Clone)]
 pub(crate) struct InternetSend {
     pub packet: Envelope,
-    /// The group the packet speaks for, so the guard can re-check membership (review A M1).
-    pub group: NodeId,
+    /// The group the packet speaks for (`None` for a one-to-one send), so the guard can re-check
+    /// membership for group traffic (review A M1, E-117).
+    pub group: Option<NodeId>,
     /// For an invitation request (5C): which request it is, so the guard can re-check the stage.
     pub request: Option<InternetRequest>,
     pub expires: u64,
@@ -331,10 +332,39 @@ impl State {
         send_room(&mut self.internet_sends.lock().unwrap(), peer, now)
     }
 
-    /// A2: queue a sealed one-shot send and wake the publisher. False when there is no room (the
-    /// caller gives the message number back).
+    /// A2: queue a sealed one-shot group summary send and wake the publisher. False when there is
+    /// no room (the caller gives the message number back).
     pub(super) fn queue_internet_send(&self, packet: Envelope, group: NodeId) -> bool {
-        self.queue_internet(packet, group, None)
+        self.queue_internet(packet, Some(group), None)
+    }
+
+    /// E-117: guard for a one-to-one one-shot internet send (reactions, `Features`): the contact
+    /// is still known, not blocked, and internet chat has an active route to it. Checked before
+    /// sealing and again before every relay write.
+    pub(super) fn internet_direct_allowed(&self, peer: NodeId) -> bool {
+        let endpoint = self.group_endpoint.lock().unwrap().upgrade();
+        let Some(key) = self.internet_peer(peer) else {
+            return false;
+        };
+        endpoint.is_some_and(|e| {
+            e.current()
+                && e.routes.routes().iter().any(|r| r.sender_public_key == key)
+                && e.routes.relays_for(peer).is_some()
+        })
+    }
+
+    /// E-117: whether a one-to-one one-shot send may be sealed and queued for `peer` now.
+    pub(super) fn internet_direct_room(&self, peer: NodeId) -> bool {
+        self.internet_direct_allowed(peer) && self.internet_send_room(peer)
+    }
+
+    /// E-117: queue a sealed one-to-one one-shot send (reaction or `Features`) and wake the
+    /// publisher.
+    pub(super) fn queue_internet_direct(&self, packet: Envelope) -> bool {
+        if !self.internet_direct_allowed(packet.destination) {
+            return false;
+        }
+        self.queue_internet(packet, None, None)
     }
 
     /// 5C (A8.1): queue an invitation request.
@@ -344,13 +374,13 @@ impl State {
         group: NodeId,
         request: InternetRequest,
     ) -> bool {
-        self.queue_internet(packet, group, Some(request))
+        self.queue_internet(packet, Some(group), Some(request))
     }
 
     fn queue_internet(
         &self,
         packet: Envelope,
-        group: NodeId,
+        group: Option<NodeId>,
         request: Option<InternetRequest>,
     ) -> bool {
         let Some(now) = self.internet_clock() else {
@@ -401,12 +431,15 @@ impl State {
             .retain(|s| s.packet.id != id);
     }
 
-    /// A2 guard: the summary may still go to its peer (4.1 rules 1–5), or the invitation request
-    /// may still be written (5C).
+    /// A2 / E-117 guard: a group summary must pass 4.1 rules 1–5, an invitation request must
+    /// still be valid for its stage (5C), and a one-to-one send (reaction or `Features`) requires
+    /// the contact to remain known, unblocked and reachable over internet chat.
     pub(crate) fn internet_send_due(&self, send: &InternetSend) -> bool {
-        match &send.request {
-            Some(request) => self.internet_invitation_due(send.group, request),
-            None => self.internet_summary_allowed(send.packet.destination, send.group),
+        match (send.group, &send.request) {
+            (Some(group), Some(request)) => self.internet_invitation_due(group, request),
+            (Some(group), None) => self.internet_summary_allowed(send.packet.destination, group),
+            (None, None) => self.internet_direct_allowed(send.packet.destination),
+            (None, Some(_)) => false,
         }
     }
 

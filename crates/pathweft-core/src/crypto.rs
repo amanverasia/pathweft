@@ -726,7 +726,10 @@ mod identity_tests {
     #[test]
     fn swapped_halves_cannot_receive_and_the_right_halves_can() {
         let (alice, bob) = (identity(SEED_SEQ), identity(SEED_FF));
-        let payload = Payload::Text { text: "hi".into() };
+        let payload = Payload::Text {
+            reply: None,
+            text: "hi".into(),
+        };
         let envelope = alice.seal(bob.public_key(), payload.clone()).unwrap();
         assert_eq!(bob.open(alice.public_key(), &envelope).unwrap(), payload);
         let swapped =

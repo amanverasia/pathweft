@@ -1,4 +1,6 @@
-use pathweft_node::{self as node, DiscoveryLinkKind, Request, Response, storage, wire};
+use pathweft_node::{
+    self as node, DiscoveryLinkKind, ReplyTarget, Request, Response, storage, wire,
+};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -12,6 +14,7 @@ use std::{
     time::Duration,
 };
 use tokio::net::UnixStream;
+use uuid::Uuid;
 
 mod apps;
 mod feed;
@@ -81,7 +84,9 @@ enum Command {
         #[command(subcommand)]
         command: apps::OwnerCommand,
     },
-    /// Send text and wait for an authenticated receipt from the recipient.
+    /// Send text and wait for an authenticated receipt from the recipient. A personal
+    /// text over 512 bytes goes as several messages, in order; if one part fails, the
+    /// error names the parts that were delivered.
     Send {
         #[arg(long)]
         socket: PathBuf,
@@ -93,10 +98,18 @@ enum Command {
         /// Deliver to this encrypted app channel.
         #[arg(long)]
         channel: Option<AppChannel>,
+        /// Reply to the message with this id. Only the id travels; the other phone shows
+        /// the original from its own copies, and only if its app is new enough.
+        #[arg(long)]
+        reply_to: Option<Uuid>,
+        /// The original was your own text.
+        #[arg(long)]
+        reply_mine: bool,
         #[arg(long, default_value_t = 3000)]
         timeout_ms: u64,
     },
-    /// Save encrypted text for delivery when its next-hop connection is available.
+    /// Save encrypted text for delivery when its next-hop connection is available. A
+    /// personal text over 512 bytes is saved as several messages, in order.
     Queue {
         #[arg(long)]
         socket: PathBuf,
@@ -108,6 +121,13 @@ enum Command {
         /// Deliver to this encrypted app channel.
         #[arg(long)]
         channel: Option<AppChannel>,
+        /// Reply to the message with this id. Only the id travels; the other phone shows
+        /// the original from its own copies, and only if its app is new enough.
+        #[arg(long)]
+        reply_to: Option<Uuid>,
+        /// The original was your own text.
+        #[arg(long)]
+        reply_mine: bool,
         /// How long the message may wait, in seconds: 1 to 604800 (7 days). The default is 86400
         /// (24 hours).
         #[arg(long, default_value_t = 86400, value_parser = clap::value_parser!(u64).range(1..=604800))]
@@ -390,7 +410,15 @@ pub(crate) fn value_or_input(value: String, input: impl std::io::Read) -> Result
 }
 
 /// `value_or_input` with the process's standard input.
-pub(crate) fn value_or_stdin(value: String) -> Result<String> {
+pub(crate) fn reply_target(to: Option<Uuid>, mine: bool) -> Result<Option<ReplyTarget>> {
+    match (to, mine) {
+        (Some(to), mine) => Ok(Some(ReplyTarget { to, mine })),
+        (None, true) => bail!("--reply-mine needs --reply-to"),
+        (None, false) => Ok(None),
+    }
+}
+
+fn value_or_stdin(value: String) -> Result<String> {
     value_or_input(value, std::io::stdin().lock())
 }
 
@@ -557,6 +585,8 @@ async fn main() -> Result<()> {
             to,
             message,
             channel,
+            reply_to,
+            reply_mine,
             ttl_seconds,
         } => {
             let message = value_or_stdin(message)?;
@@ -566,6 +596,7 @@ async fn main() -> Result<()> {
                     to,
                     message,
                     channel,
+                    reply: reply_target(reply_to, reply_mine)?,
                     ttl_ms: ttl_seconds * 1000,
                 },
                 Duration::from_secs(3),
@@ -674,10 +705,21 @@ async fn main() -> Result<()> {
             to,
             message,
             channel,
+            reply_to,
+            reply_mine,
             timeout_ms,
         } => {
             let message = value_or_stdin(message)?;
-            Payload::text(message.clone(), channel.clone()).validate()?;
+            // A personal text may be longer: the node splits it into ordinary messages. An
+            // app's text keeps the 512-byte limit.
+            if channel.is_none() {
+                anyhow::ensure!(
+                    !message.is_empty() && message.len() <= 4000,
+                    "message must contain 1 to 4000 UTF-8 bytes"
+                );
+            } else {
+                Payload::text(message.clone(), channel.clone()).validate()?;
+            }
             anyhow::ensure!(
                 (100..=10_000).contains(&timeout_ms),
                 "timeout-ms must be 100..10000"
@@ -688,6 +730,7 @@ async fn main() -> Result<()> {
                     to,
                     message,
                     channel,
+                    reply: reply_target(reply_to, reply_mine)?,
                     timeout_ms,
                 },
                 Duration::from_millis(timeout_ms + 3000),

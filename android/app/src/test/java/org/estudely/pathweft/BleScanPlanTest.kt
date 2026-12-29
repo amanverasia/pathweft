@@ -65,11 +65,11 @@ class BleScanPlanTest {
         assertEquals(BleScanMode.LOW_POWER, rig.plan.currentMode())
     }
 
-    @Test fun theScanStopsWhenBothDialSeatsAreTakenAndStartsWhenOneIsFree() {
+    @Test fun theScanStopsWhenEveryDialSeatIsTakenAndStartsWhenOneIsFree() {
         val rig = Rig()
         rig.plan.begin()
         val first = rig.budgets.claim(dialled)!!
-        rig.budgets.claim(dialled)
+        repeat(rig.budgets.dialledLimit - 1) { rig.budgets.claim(dialled) }
         rig.now = 5_000
         assertNull(rig.plan.tick())
         assertEquals(listOf("start BALANCED", "stop"), rig.scanner.calls)
@@ -88,7 +88,7 @@ class BleScanPlanTest {
     @Test fun fullAcceptedSeatsDoNotStopTheScan() {
         val rig = Rig()
         rig.plan.begin()
-        rig.budgets.claim(accepted); rig.budgets.claim(accepted)
+        repeat(rig.budgets.acceptedLimit) { rig.budgets.claim(accepted) }
         rig.now = 5_000
         rig.plan.tick()
         assertEquals(listOf("start BALANCED"), rig.scanner.calls)
@@ -141,8 +141,8 @@ class BleScanPlanTest {
         rig.runUntil(120_000) // LOW_POWER since t = 120 s.
         rig.now = 130_000
         val first = rig.budgets.claim(dialled)!!
-        rig.budgets.claim(dialled)
-        rig.plan.tick() // Both seats taken: the scan stops.
+        repeat(rig.budgets.dialledLimit - 1) { rig.budgets.claim(dialled) }
+        rig.plan.tick() // Every seat taken: the scan stops.
         assertFalse(rig.plan.isScanning())
         rig.now = 135_000
         rig.budgets.release(first)
@@ -160,8 +160,8 @@ class BleScanPlanTest {
         for (second in 1..90) {
             rig.now = second * 1_000L
             if (second % 2 == 0) {
-                // Both dial seats taken: the scan stops.
-                repeat(2) { rig.budgets.claim(dialled)?.let { held.add(it) } }
+                // Every dial seat taken: the scan stops.
+                repeat(rig.budgets.dialledLimit) { rig.budgets.claim(dialled)?.let { held.add(it) } }
             } else {
                 // A seat frees: the plan wants to start again.
                 held.forEach { rig.budgets.release(it) }

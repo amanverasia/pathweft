@@ -1,8 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <queries>
-        <package android:name="${pathweftOwner}" />
-        <provider android:authorities="${pathweftOwner}.apps" />
-    </queries>
+    <!-- No <queries> entry of its own: the app-library manifest brings it (and the D-15 marker). -->
     <application
         android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"

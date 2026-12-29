@@ -88,6 +88,7 @@ impl Node {
             .seal(
                 to.pin(),
                 Payload::Text {
+                    reply: None,
                     text: "hello".into(),
                 },
             )
@@ -528,6 +529,7 @@ async fn control_key_separation_rate_and_first_data_confirmation() -> Result<()>
     let packet = b.id.seal(
         a.pin(),
         Payload::Text {
+            reply: None,
             text: "early".into(),
         },
     )?;
@@ -2649,6 +2651,7 @@ async fn data_at(from: &Node, to: &Node, now: u64) -> Value {
         .seal(
             to.pin(),
             Payload::Text {
+                reply: None,
                 text: "hello".into(),
             },
         )
@@ -2947,6 +2950,7 @@ async fn e90_queued_data_packet_survives_repair() -> Result<()> {
     let packet = a.id.seal(
         b.pin(),
         Payload::Text {
+            reply: None,
             text: "hello".into(),
         },
     )?;

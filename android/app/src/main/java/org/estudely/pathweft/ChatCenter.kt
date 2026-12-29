@@ -208,8 +208,10 @@ internal class ChatCenter(
     }
 
     /** Use just this drain, never the replayable event history. Check a burst once per
-     * affected conversation against the same visibility rules as the Inbox. */
-    fun onEvents(owner: String, events: JSONArray) {
+     * affected conversation against the same visibility rules as the Inbox. Returns the chats whose
+     * reply links or reactions changed, for the open chat to refresh itself silently (0.3.23); they are
+     * apart from [revision], so they never refresh Chats, sound, or count as unread. */
+    fun onEvents(owner: String, events: JSONArray): Map<ChatKey, Boolean> {
         val arrivals = ChatInbox.arrivals(events)
         if (arrivals.changed) revision++
         if (arrivals.offers.isNotEmpty() && ready()?.any { it in arrivals.offers } == true) {
@@ -223,7 +225,8 @@ internal class ChatCenter(
             val row = (if (key.group) activity(key.id) else personalRows[key]) ?: continue
             if (ChatInbox.shouldNotify(ids, ChatInbox.ids(row.optJSONArray("incoming")), reads(owner, key))
                 && ChatNotifications.focused != key) {
-                ChatNotifications.post(app, invitation = false) {
+                // One long text rings once: parts from this chat within 5 seconds of its ring update silently.
+                ChatNotifications.post(app, invitation = false, silent = !ChatNotifications.wouldRing(key), ringKey = key) {
                     val notice = MessageNotice()
                     runCatching { snapshot(owner, notice) }.getOrNull() ?: return@post null
                     if (notice.empty) return@post null
@@ -250,5 +253,6 @@ internal class ChatCenter(
                 break
             }
         }
+        return arrivals.extras.associateWith { it in arrivals.dropped }
     }
 }

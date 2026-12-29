@@ -92,11 +92,20 @@ internal object ChatInbox {
 
     /** Only newly drained receive events can notify. Reconcile with the visible IDs, since
      * membership, blocking, a retraction or a forget can change before the worker runs. */
-    data class Arrivals(val messages: Map<ChatKey, Set<String>>, val offers: Set<Pair<String, String>>, val changed: Boolean)
+    data class Arrivals(
+        val messages: Map<ChatKey, Set<String>>, val offers: Set<Pair<String, String>>, val changed: Boolean,
+        /** Chats whose reply links or reactions changed (0.3.23): they refresh silently — never a notice,
+         *  never an unread count, never a new place in Chats. */
+        val extras: Set<ChatKey> = emptySet(),
+        /** Among [extras]: chats where a reaction of the owner's was dropped unsent. */
+        val dropped: Set<ChatKey> = emptySet(),
+    )
 
     fun arrivals(events: JSONArray): Arrivals {
         val messages = mutableMapOf<ChatKey, MutableSet<String>>()
         val offers = mutableSetOf<Pair<String, String>>()
+        val extras = mutableSetOf<ChatKey>()
+        val dropped = mutableSetOf<ChatKey>()
         var changed = false
         for (index in 0 until events.length()) {
             val event = events.optJSONObject(index) ?: continue
@@ -118,9 +127,14 @@ internal object ChatInbox {
                     offers.add(details.optString("group") to details.optString("offer"))
                 }
                 "group_forgotten", "delivery_confirmed", "group_message_delivered" -> changed = true
+                // Reply links and reactions (0.3.23): recorded apart; they change nothing above.
+                "chat_extras_changed" -> details.optString("contact").takeIf { it.isNotEmpty() }?.let {
+                    extras.add(ChatKey(it, false))
+                    if (details.optBoolean("reaction_dropped")) dropped.add(ChatKey(it, false))
+                }
             }
         }
-        return Arrivals(messages, offers, changed)
+        return Arrivals(messages, offers, changed, extras, dropped)
     }
 
     fun shouldNotify(ids: Set<String>, retained: Set<String>, seen: Set<String>): Boolean =

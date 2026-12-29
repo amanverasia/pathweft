@@ -1,0 +1,23 @@
+<resources>
+    <!-- Search in chats (0.3.23). Short plain words, as elsewhere. -->
+    <string name="chat_search_open">Search</string>
+    <string name="chat_search_close">Close search</string>
+    <string name="chat_search_hint">Search</string>
+    <string name="chat_search_in_chat">Search in this chat</string>
+    <string name="chat_search_chats">Chats and people</string>
+    <string name="chat_search_messages">Messages</string>
+    <string name="chat_search_nothing">Nothing found</string>
+    <string name="chat_search_searching">Searching…</string>
+    <string name="chat_search_partial">Some chats could not be read. Showing what was found.</string>
+    <string name="chat_search_stopped">Search stopped early. Showing what was found.</string>
+    <plurals name="chat_search_showing_messages">
+        <item quantity="one">Showing the newest %1$d message</item>
+        <item quantity="other">Showing the newest %1$d messages</item>
+    </plurals>
+    <plurals name="chat_search_showing_chats">
+        <item quantity="one">Showing the first %1$d chat and person</item>
+        <item quantity="other">Showing the first %1$d chats and people</item>
+    </plurals>
+    <string name="chat_search_gone">This message is no longer here.</string>
+    <string name="chat_search_found_message">Found message: %1$s</string>
+</resources>

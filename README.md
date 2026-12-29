@@ -8,12 +8,13 @@ Pathweft is an open-source peer-to-peer networking platform and shared local net
 
 Relaying is always on in the Android app and on by default on computers and relay devices. Pathweft is built as a shared platform that independent apps can build on, with a built-in private chat app for everyday use and testing.
 
-## Status (0.3.24)
+## Status (0.3.25)
 
 Pathweft is an active early-stage release for testing. Verified current capabilities are listed separately from future direction below.
 
-- **Android `0.3.24` (internal testing, no Google Play Services required):**
-  - 1:1 and private group chat (up to 25 members locally, up to 8 over internet chat), offline unread counts, mute, tappable links, private notifications (with optional names and Reply), and message retraction.
+- **Android `0.3.25` (internal testing, no Google Play Services required):**
+  - 1:1 and private group chat (up to 25 members locally, up to 8 over internet chat), offline unread counts, mute, tappable links, private notifications (with optional names and Reply), message retraction, and search in all chats on the phone.
+  - In chats with one person: replies with a quote, six reactions, and longer messages (up to 4,000 bytes, sent in parts).
   - Protected Links v1 (scrambled radio and LAN links) and experimental Double Ratchet forward secrecy on by default.
   - Phone-to-phone Bluetooth LE with automatic scanning, dialling, and silent-link recovery.
   - Automatic Wi-Fi LAN discovery and router-free Direct Wi-Fi (Wi-Fi Aware and Wi-Fi Direct on Android 13+, without Location permission).
@@ -26,7 +27,7 @@ Pathweft is an active early-stage release for testing. Verified current capabili
 
 ## Where Pathweft is heading
 
-*Planned direction — not yet built in `0.3.20`.*
+*Planned direction — not yet built in `0.3.25`.*
 
 - **Wedge-first peer-to-peer networking:** grow from bounded crowds (campuses, meetups, and communities) toward everyday peer-to-peer apps where the internet is one path rather than the sole landlord.
 - **Nearby public channel and discovery:** an upcoming nearby-only public text channel using a temporary daily identity, followed by local-first discovery.

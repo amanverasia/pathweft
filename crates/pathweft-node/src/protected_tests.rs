@@ -166,6 +166,7 @@ async fn send_ok(from: &TestPeer, to: &TestPeer, text: &str) {
     let rep = from
         .node()
         .request(Request::Send {
+            reply: None,
             to: to.id,
             message: text.into(),
             timeout_ms: 4000,
@@ -251,6 +252,7 @@ async fn manual_abc_forwarding_and_tcp_pool_reuse_with_expected_peer() {
     let fail = a
         .node()
         .request(Request::Send {
+            reply: None,
             to: c.id,
             message: "blocked-by-pin".into(),
             timeout_ms: 2000,
@@ -297,6 +299,7 @@ async fn downgrade_refusal_both_directions_no_fallback_no_hang() {
     let r1 = timeout(
         Duration::from_secs(2),
         legacy.node().request(Request::Send {
+            reply: None,
             to: prot.id,
             message: "legacy-attempt".into(),
             timeout_ms: 800,
@@ -315,6 +318,7 @@ async fn downgrade_refusal_both_directions_no_fallback_no_hang() {
     let r2 = timeout(
         Duration::from_secs(2),
         prot.node().request(Request::Send {
+            reply: None,
             to: legacy.id,
             message: "protected-attempt".into(),
             timeout_ms: 800,
@@ -476,6 +480,7 @@ async fn direct_mailbox_pwm1_and_pma1_over_protected_links_and_peer_mismatch() {
     let dep = sender
         .node()
         .request(Request::QueueMailbox {
+            reply: None,
             to: recip.id,
             message: "protected offline mailbox hello".into(),
             relay: MailboxRelay {
@@ -992,6 +997,7 @@ async fn adapter_socket_raw_pipe_manual_and_discovery_drop_and_reconnect() {
     let dropped_send = a
         .node()
         .request(Request::Send {
+            reply: None,
             to: c.id,
             message: "while-disconnected".into(),
             timeout_ms: 400,
@@ -1279,6 +1285,7 @@ async fn a_second_bluetooth_link_to_one_neighbour_is_closed() {
         while began.elapsed() < Duration::from_millis(1_600) {
             for (from, to) in [(&x, &y), (&y, &x)] {
                 let queued = from.node().request(Request::Queue {
+                    reply: None,
                     to: to.id,
                     message: format!("round {round} at {:?}", began.elapsed()),
                     ttl_ms: 60_000,
@@ -1396,6 +1403,7 @@ async fn messages_on_a_fresh_link_arrive_at_once() {
         while began.elapsed() < Duration::from_millis(1_000) {
             for (from, to) in [(&x, &y), (&y, &x)] {
                 let queued = from.node().request(Request::Queue {
+                    reply: None,
                     to: to.id,
                     message: format!("round {round} at {:?}", began.elapsed()),
                     ttl_ms: 60_000,
@@ -1604,6 +1612,7 @@ async fn sr2_idle_anonymous_inbound_links_cannot_starve_outbound_and_adapter_lin
     let rep = b
         .node()
         .request(Request::Send {
+            reply: None,
             to: c.id,
             message: "during-attack".into(),
             timeout_ms: 4000,
@@ -1990,6 +1999,7 @@ async fn direct_wifi_adapter_attaches_delivers_deduplicates_and_coexists_with_bl
     let sent = x
         .node()
         .request(Request::Send {
+            reply: None,
             to: y.id,
             message: "over wifi aware".into(),
             timeout_ms: 4_000,

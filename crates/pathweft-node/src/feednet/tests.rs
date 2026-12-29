@@ -982,6 +982,7 @@ async fn malformed_oversized_and_wrong_kind_frames_are_rejected_and_text_still_w
     let sent = call(
         &sender,
         Request::Send {
+            reply: None,
             to: receiver_identity.id(),
             message: "still here".into(),
             timeout_ms: 5000,

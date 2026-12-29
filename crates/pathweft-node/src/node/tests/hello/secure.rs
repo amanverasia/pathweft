@@ -14,6 +14,7 @@ async fn queue(from: &Peer, to: &Peer, text: &str) -> Value {
     let response = from
         .node()
         .request(Request::Queue {
+            reply: None,
             channel: None,
             to: to.id,
             message: text.into(),
@@ -1050,12 +1051,14 @@ async fn at_950_sends_since_the_last_receive_a_send_is_refused_until_the_peer_wr
     let entries = a.outbox_entries().len();
     for request in [
         Request::Queue {
+            reply: None,
             channel: None,
             to: b.id,
             message: "refused".into(),
             ttl_ms: 60_000,
         },
         Request::Send {
+            reply: None,
             channel: None,
             to: b.id,
             message: "refused too".into(),
@@ -1114,6 +1117,7 @@ async fn an_oversize_first_flight_is_refused_before_the_ratchet_advances_and_the
     let response = a
         .node()
         .request(Request::QueueMailbox {
+            reply: None,
             to: b.id,
             message: escape_heavy(512),
             relay,
@@ -1152,6 +1156,7 @@ async fn a_failure_after_the_session_was_saved_is_a_clean_error_and_a_harmless_g
     let response = a
         .node()
         .request(Request::Queue {
+            reply: None,
             channel: None,
             to: b.id,
             message: "lost number".into(),
@@ -1268,6 +1273,7 @@ async fn an_ascii_512_byte_first_flight_fits_a_mailbox_copy_and_a_redelivery_wra
         let inner = Inner::Text {
             id: Uuid::new_v4(),
             text: escape_heavy(bytes),
+            reply: None,
         }
         .to_bytes()
         .unwrap();
@@ -1304,6 +1310,7 @@ async fn an_ascii_512_byte_first_flight_fits_a_mailbox_copy_and_a_redelivery_wra
         let inner = Inner::Text {
             id: Uuid::new_v4(),
             text: escape_heavy(bytes),
+            reply: None,
         }
         .to_bytes()
         .unwrap();
@@ -2125,6 +2132,7 @@ impl Mail {
         let response = a
             .node()
             .request(Request::QueueMailbox {
+                reply: None,
                 to: b.id,
                 message: text.into(),
                 relay: self.relay_ref(),
@@ -2374,6 +2382,7 @@ async fn an_app_text_travels_secure_and_stays_in_its_channel() {
     let response = a
         .node()
         .request(Request::Queue {
+            reply: None,
             to: b.id,
             message: "app text secret-app-4471".into(),
             ttl_ms: 60_000,
@@ -2421,6 +2430,7 @@ async fn direct_sends_and_app_sends_use_the_same_secure_path() {
     let response = a
         .node()
         .request(Request::Send {
+            reply: None,
             to: b.id,
             message: "direct secure".into(),
             timeout_ms: 3000,
@@ -2439,6 +2449,7 @@ async fn direct_sends_and_app_sends_use_the_same_secure_path() {
     let response = a
         .node()
         .request(Request::Send {
+            reply: None,
             to: b.id,
             message: "direct again".into(),
             timeout_ms: 3000,

@@ -40,4 +40,26 @@ class BleLinkNoteTest {
         table.closeAll()
         assertEquals("the place is given back", 0, budgets.total())
     }
+
+    /** Review N2: closing every link brings the telemetry peak back down with it. */
+    @Test fun closingALinkBringsTheTelemetryPeakDown() {
+        val radios = TestingTelemetry.radios
+        radios.resetAll()
+        try {
+            TestingTelemetry.recordBleDialled(openLinks = 6) // Six links were open.
+            val sent = radios.snapshot()
+            assertEquals(6, sent.blePeakLinks)
+            val budgets = BleLinkBudgets()
+            val table = BleLinkTable(BleLinkSlots(4), budgets, connectLocal = { node() })
+            val mode = BleLinkMode.Protected("node.sock")
+            assertTrue(table.attach(Radio(), mode, BleLinkBudgets.Origin.ACCEPTED) is BleLinkTable.AttachResult.Opened)
+            table.closeAll() // The seat is released: open-now falls to zero.
+            radios.commit(sent)
+            val after = radios.snapshot()
+            assertEquals("no links open, so no peak carried forward", 0, after.blePeakLinks)
+            assertTrue("an empty radio section is left out", after.isEmpty())
+        } finally {
+            radios.resetAll()
+        }
+    }
 }

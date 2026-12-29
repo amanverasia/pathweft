@@ -98,6 +98,18 @@ async fn until(what: &str, seconds: u64, ready: impl Fn() -> bool) {
     assert!(waited.is_ok(), "{what}");
 }
 
+/// Wait until `peer`'s LAN socket is open. Naming a network (`Request::Lan`) only sets
+/// it; the LAN task opens the multicast socket next, and the status says `on` only just
+/// after that. An announcement sent before then reaches nobody, and a stranger in these
+/// tests, unlike a real node, announces only once — under load that race lost the one
+/// datagram and the node never dialled (about 1 run in 20, always the accept timeout).
+async fn until_lan_on(peer: &Peer) {
+    until("the node listens on the network", 10, || {
+        peer.lan_status()["on"] == true
+    })
+    .await;
+}
+
 fn neighbours(peer: &Peer) -> u64 {
     peer.node().status()["discovery"]["neighbours"]
         .as_u64()
@@ -216,6 +228,7 @@ async fn a_stranger_gets_only_a_protected_link_and_no_identity() {
             .unwrap(),
     );
     assert!(a.lan(Some(LOOPBACK), port).await.ok);
+    until_lan_on(&a).await;
     let stranger = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let stranger_port = stranger.local_addr().unwrap().port();
     let socket = group_socket(port);
@@ -266,6 +279,7 @@ async fn a_bound_stranger_receives_anonymous_discovery_frames() {
     let contact = Peer::new("Offline-contact");
     a.start_lan(&[&contact]).await;
     assert!(a.lan(Some(LOOPBACK), held.port).await.ok);
+    until_lan_on(&a).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let announcements = group_socket(held.port);
     announce(

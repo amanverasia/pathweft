@@ -199,7 +199,13 @@ async fn the_queue_is_bounded_and_a_full_queue_refuses_before_sealing() {
     let dummy = |to: &Peer| {
         state
             .identity
-            .seal(to.key, Payload::Text { text: "x".into() })
+            .seal(
+                to.key,
+                Payload::Text {
+                    reply: None,
+                    text: "x".into(),
+                },
+            )
             .unwrap()
     };
     for _ in 0..internet::SENDS_PER_PEER {

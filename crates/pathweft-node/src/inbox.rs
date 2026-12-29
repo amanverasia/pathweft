@@ -1492,6 +1492,7 @@ mod tests {
             .seal(
                 owner.public_key(),
                 Payload::Text {
+                    reply: None,
                     text: "private received 🌍".into(),
                 },
             )
@@ -1653,7 +1654,13 @@ mod tests {
         Envelope {
             ciphertext: vec![7; 1246],
             ..sender
-                .seal(owner.public_key(), Payload::Text { text: "x".into() })
+                .seal(
+                    owner.public_key(),
+                    Payload::Text {
+                        reply: None,
+                        text: "x".into(),
+                    },
+                )
                 .unwrap()
         }
     }
@@ -2713,6 +2720,7 @@ mod tests {
             .seal_with_id(
                 owner.public_key(),
                 Payload::Text {
+                    reply: None,
                     text: "decoy".into(),
                 },
                 real_plain.id,
@@ -2739,6 +2747,7 @@ mod tests {
             .seal_with_id(
                 owner.public_key(),
                 Payload::Text {
+                    reply: None,
                     text: "changed".into(),
                 },
                 real_plain.id,

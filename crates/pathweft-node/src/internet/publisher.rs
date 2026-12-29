@@ -1181,7 +1181,15 @@ impl Worker {
             let peer = send.packet.destination;
             let id = send.packet.id;
             #[cfg(any(test, feature = "test-support"))]
-            book.kinds.insert(id, "summary".into());
+            book.kinds.insert(
+                id,
+                if send.group.is_some() {
+                    "summary"
+                } else {
+                    "direct"
+                }
+                .into(),
+            );
             let node = self.endpoint.node.clone();
             let (Some(target), Ok(carrier)) =
                 (self.target(peer), carrier::encode_carrier(&send.packet))

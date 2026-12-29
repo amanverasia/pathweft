@@ -158,6 +158,7 @@ impl Side {
         let inner = Inner::Text {
             id: Uuid::new_v4(),
             text: text.into(),
+            reply: None,
         };
         let sealed = self
             .store
@@ -206,7 +207,7 @@ impl Side {
                     .unwrap();
                 assert!(!committed.hello_deletion_pending);
                 let (_, payload) = inner.into_payload().unwrap();
-                let pathweft_core::Payload::Text { text } = payload else {
+                let pathweft_core::Payload::Text { text, .. } = payload else {
                     panic!("not text")
                 };
                 Got::Text {
@@ -1719,6 +1720,7 @@ async fn encrypt_with_token(side: &Side, peer: &Side, text: &str) -> Sealed {
     let inner = Inner::Text {
         id: Uuid::new_v4(),
         text: text.into(),
+        reply: None,
     };
     side.store
         .encrypt_locked(&guard, &inner.to_bytes().unwrap())
@@ -2628,6 +2630,7 @@ async fn send_on(side: &Side, peer: &Side, record_id: u32, text: &str) -> Wire {
     let inner = Inner::Text {
         id: Uuid::new_v4(),
         text: text.into(),
+        reply: None,
     };
     let sealed = side
         .store

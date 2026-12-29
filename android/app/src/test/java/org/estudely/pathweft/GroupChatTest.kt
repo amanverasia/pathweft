@@ -43,8 +43,8 @@ class GroupChatTest {
         for (bad in listOf("", "One  two", " Three", "Four ", "Café", "X".repeat(49))) {
             assertNotNull(bad, GroupChat.nameProblem(bad))
         }
-        assertNull(GroupChat.textProblem("🌱".repeat(128)))
-        assertNotNull(GroupChat.textProblem("🌱".repeat(128) + "a"))
+        assertNull(GroupChat.textProblem("🌱".repeat(1000)))
+        assertNotNull(GroupChat.textProblem("🌱".repeat(1000) + "a"))
         assertNotNull(GroupChat.textProblem("hello\u0000"))
         assertNotNull(GroupChat.textProblem("  \n\u202e"))
     }
@@ -188,5 +188,113 @@ class GroupChatTest {
         assertEquals("in_flight", page.messages[0].state)
         assertEquals(SavedMessages.markers(true, true), page.messages[1].warnings)
         assertFalse(page.messages.any { it.canRetract })
+    }
+
+    @Test fun theCounterWarnsNearAndOverTheLimit() {
+        assertEquals(GroupChat.CounterMode.HIDDEN, GroupChat.counterMode(399))
+        assertEquals(GroupChat.CounterMode.BYTES, GroupChat.counterMode(400))
+        assertEquals(GroupChat.CounterMode.BYTES, GroupChat.counterMode(512))
+        assertEquals(GroupChat.CounterMode.PARTS, GroupChat.counterMode(513))
+        assertEquals(GroupChat.CounterMode.PARTS, GroupChat.counterMode(3499))
+        assertEquals(GroupChat.CounterMode.NEAR_LIMIT, GroupChat.counterMode(3500))
+        assertEquals(GroupChat.CounterMode.NEAR_LIMIT, GroupChat.counterMode(4000))
+        assertEquals(GroupChat.CounterMode.TOO_LONG, GroupChat.counterMode(4001))
+    }
+
+    @Test fun aPartlySentLongTextSaysSoAndKeepsOnlyTheRest() {
+        val reply = JSONObject("""{"ok":true,"result":{"queued":true,"partial":2,"parts":5,"rest":"the rest","fanout_copies":3,"message_id":"x","seq":7}}""")
+        val outcome = GroupChat.outcome(reply, retract = false)
+        assertTrue(outcome.queued)
+        assertEquals(R.string.chat_screen_sent_some_rest, outcome.noteRes)
+        assertEquals(listOf(2, 5), outcome.noteArgs)
+        // Every part saved: nothing is left to send again.
+        val allSaved = JSONObject("""{"ok":true,"result":{"queued":true,"partial":5,"parts":5,"rest":"","fanout_copies":3,"message_id":"x","seq":7}}""")
+        val allOutcome = GroupChat.outcome(allSaved, false)
+        assertEquals(R.string.chat_screen_saved_will_send, allOutcome.noteRes)
+        assertEquals(listOf(5), allOutcome.noteArgs)
+        assertEquals(null, allOutcome.rest)
+        assertEquals("the rest", outcome.rest)
+        // Without a partial count the ordinary note stands and nothing is kept back.
+        val whole = GroupChat.outcome(
+            JSONObject("""{"ok":true,"result":{"queued":true,"fanout_copies":3}}"""), retract = false)
+        assertEquals("Message queued for 3 members.", whole.note)
+        assertEquals(null, whole.rest)
+    }
+
+    @Test fun theComposerTakes4000BytesAndCountsThePartsItGoesAs() {
+        assertEquals(4000, GroupChat.MAX_BYTES)
+        assertEquals(512, GroupChat.PART_BYTES)
+        assertEquals(400, GroupChat.COUNTER_FROM_BYTES)
+        assertNull(GroupChat.textProblem("a".repeat(4000)))
+        assertEquals("Shorten your message to 4000 UTF-8 bytes.", GroupChat.textProblem("a".repeat(4001)))
+        assertEquals(1, GroupChat.partCount("hello"))
+        assertEquals(1, GroupChat.partCount("a".repeat(512)))
+        assertEquals(2, GroupChat.partCount("a".repeat(513)))
+        assertEquals(8, GroupChat.partCount("a".repeat(4000)))
+        // Fewer than 400 bytes shows no counter; from 400 the byte count shows.
+        assertTrue(GroupChat.utf8Bytes("a".repeat(399)) < GroupChat.COUNTER_FROM_BYTES)
+        assertTrue(GroupChat.utf8Bytes("a".repeat(400)) >= GroupChat.COUNTER_FROM_BYTES)
+    }
+
+    @Test fun theComposerSplitMatchesTheSharedFixtures() {
+        // The same file the node's split test reads, so the two rules cannot drift apart.
+        var dir: java.io.File? = java.io.File("").absoluteFile
+        var file: java.io.File? = null
+        while (dir != null && file == null) {
+            val candidate = java.io.File(dir, "crates/pathweft-node/src/text_split_cases.json")
+            if (candidate.isFile) file = candidate else dir = dir.parentFile
+        }
+        val root = org.json.JSONObject(file!!.readText(Charsets.UTF_8))
+        val cases = root.getJSONArray("cases")
+        for (index in 0 until cases.length()) {
+            val case = cases.getJSONObject(index)
+            val name = case.getString("name")
+            val expected = case.getJSONArray("parts")
+            val lengths = GroupChat.splitParts(case.getString("text")).map { GroupChat.utf8Bytes(it) }
+            assertEquals("case $name", expected.length(), lengths.size)
+            for (part in 0 until expected.length()) assertEquals("case $name part $part", expected.getInt(part), lengths[part])
+            assertTrue("case $name sends no whitespace-only part", lengths.size == 1 || case.getString("text").isNotBlank())
+        }
+    }
+
+    @Test fun theComposerSplitMatchesTheNodeSplit() {
+        // Words: joined with single spaces the parts give the text back.
+        val words = "word ".repeat(300).trim()
+        val parts = GroupChat.splitParts(words)
+        assertEquals(words, parts.joinToString(" "))
+        assertTrue(parts.all { GroupChat.utf8Bytes(it) <= GroupChat.PART_BYTES && it.isNotEmpty() })
+        // Only spaces: 511 a part, one dropped at each cut.
+        val spaces = GroupChat.splitParts(" ".repeat(4000))
+        assertEquals(8, spaces.size)
+        assertEquals(4000 - 7, spaces.sumOf { GroupChat.utf8Bytes(it) })
+        // Lines: joined with line ends the text comes back.
+        val lines = (0 until 200).joinToString("\n") { "line $it" }
+        assertEquals(lines, GroupChat.splitParts(lines).joinToString("\n"))
+        // A long multibyte word cuts at character boundaries only.
+        val word = "é".repeat(600)
+        val wordParts = GroupChat.splitParts(word)
+        assertEquals(512, GroupChat.utf8Bytes(wordParts[0]))
+        assertEquals(word, wordParts.joinToString(""))
+        // A combining mark stays with its letter (the node backs the cut off to 510 bytes).
+        val combining = "e\u0301".repeat(200)
+        val combiningParts = GroupChat.splitParts(combining)
+        assertEquals(510, GroupChat.utf8Bytes(combiningParts[0]))
+        assertEquals(combining, combiningParts.joinToString(""))
+        // A Hindi conjunct is not torn apart (510 would land before the last consonant).
+        val hindi = "क\u094Dष".repeat(100)
+        val hindiParts = GroupChat.splitParts(hindi)
+        assertEquals(504, GroupChat.utf8Bytes(hindiParts[0]))
+        assertTrue(hindiParts[0].endsWith("ष"))
+        assertEquals(hindi, hindiParts.joinToString(""))
+        // A ZWJ family is not torn apart.
+        val family = "👨\u200D👩\u200D👧\u200D👦".repeat(30)
+        val familyParts = GroupChat.splitParts(family)
+        assertEquals(500, GroupChat.utf8Bytes(familyParts[0]))
+        assertEquals(family, familyParts.joinToString(""))
+        // A flag is not split between its two halves.
+        val flag = "x" + "🇮🇳".repeat(100)
+        val flagParts = GroupChat.splitParts(flag)
+        assertEquals(505, GroupChat.utf8Bytes(flagParts[0]))
+        assertEquals(flag, flagParts.joinToString(""))
     }
 }

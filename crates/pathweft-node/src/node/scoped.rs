@@ -1759,6 +1759,10 @@ impl State {
                 (packet.id, Payload::ReceiptRequest { message_id })
             }
             Inner::SessionAck {} => return Ok(()),
+            // Step R1: reactions and features are not handled yet; ignore, never error.
+            Inner::Reaction { .. } | Inner::GroupReaction { .. } | Inner::Features { .. } => {
+                return Ok(());
+            }
             inner => inner
                 .into_payload()
                 .context("invalid scoped ratchet payload")?,

@@ -1,11 +1,26 @@
 package org.estudely.pathweft.pocchat
 
+import org.estudely.pathweft.client.PathweftClient
+import org.estudely.pathweft.client.PathweftProviderVerifier
+import org.estudely.pathweft.client.ProviderCheck
+import org.estudely.pathweft.client.PathweftResult
+import org.estudely.pathweft.client.PathweftTransport
+import org.estudely.pathweft.client.RELEASE_PACKAGE
+import org.estudely.pathweft.client.RELEASE_SIGNER_SHA256_HEX
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
 class ChatModelTest {
+    // The library client over a scripted transport; the verifier trusts the fake provider.
+    private fun client(transport: PathweftTransport): PathweftClient = PathweftClient(
+        transport,
+        PathweftProviderVerifier {
+            ProviderCheck.Trusted(RELEASE_PACKAGE, "$RELEASE_PACKAGE.apps", setOf(RELEASE_SIGNER_SHA256_HEX))
+        },
+    )
+
     private class MemoryChatStore : ChatStore {
         var value: String? = null
         override fun getString(key: String): String? = if (key == ChatModel.STATE_KEY) value else null
@@ -24,13 +39,19 @@ class ChatModelTest {
         val methodsCalled = ArrayList<String>()
         var sendCounter = 0
 
-        override fun call(method: String, fields: Map<String, String>): String {
+        override fun call(method: String, fields: Map<String, Any>): String {
             methodsCalled.add(method)
             return when (method) {
+                "access_status" -> JSONObject().put("ok", true).put(
+                    "result",
+                    JSONObject().put("status", "approved").put("protocol_version", 1)
+                        .put("protocol_status", "preview")
+                        .put("features", JSONArray(listOf("send", "inbox"))),
+                ).toString()
                 "inbox" -> JSONObject().put("ok", true)
                     .put("result", JSONObject().put("entries", JSONArray(inboxEntries))).toString()
                 "inbox_read" -> {
-                    val id = fields.getValue("message_id")
+                    val id = (fields.getValue("message_id") as String)
                     if (id in failingReads) {
                         JSONObject().put("ok", false).put("error", "corrupt entry").toString()
                     } else {
@@ -42,7 +63,7 @@ class ChatModelTest {
                     }
                 }
                 "inbox_forget" -> JSONObject().put("ok", true)
-                    .put("result", JSONObject().put("forgotten", fields.getValue("message_id"))).toString()
+                    .put("result", JSONObject().put("forgotten", (fields.getValue("message_id") as String))).toString()
                 "send" -> {
                     sendCounter++
                     val id = "00000000-0000-4000-8000-%012x".format(sendCounter)
@@ -51,7 +72,7 @@ class ChatModelTest {
                         JSONObject()
                             .put("status", "delivered")
                             .put("message_id", id)
-                            .put("recipient", fields.getValue("to"))
+                            .put("recipient", (fields.getValue("to") as String))
                             .put("receipt_id", "ffffffff-0000-4000-8000-%012x".format(sendCounter)),
                     ).toString()
                 }
@@ -78,7 +99,7 @@ class ChatModelTest {
             inboxEntries = mutableListOf(inboxItem(id1, alice, 1000L, plainAfterSecure = true)),
             bodies = linkedMapOf(id1 to "Hello\u202E there\u0007\nLine two"),
         )
-        val client = PathweftClient(transport)
+        val client = client(transport)
         val model = ChatModel(store)
 
         val first = model.syncInbox(client) as PathweftResult.Ok
@@ -111,7 +132,7 @@ class ChatModelTest {
             failingReads = setOf(id2),
         )
         val model = ChatModel(store)
-        val report = (model.syncInbox(PathweftClient(transport)) as PathweftResult.Ok).value
+        val report = (model.syncInbox(client(transport)) as PathweftResult.Ok).value
         assertEquals(1, report.added)
         assertEquals(1, report.skippedErrors.size)
         assertEquals(listOf("readable"), model.messagesFor(alice).map { it.text })
@@ -123,7 +144,7 @@ class ChatModelTest {
             inboxEntries = mutableListOf(inboxItem(id1, alice, 1000L)),
             bodies = linkedMapOf(id1 to "keep locally"),
         )
-        val client = PathweftClient(transport)
+        val client = client(transport)
         val model = ChatModel(store)
         model.syncInbox(client)
 
@@ -136,15 +157,23 @@ class ChatModelTest {
 
     /** Answers like the node since S-21: an id two senders used needs `source`, any other must not need it. */
     private class SharedIdTransport(private val entries: List<JSONObject>) : PathweftTransport {
-        val calls = ArrayList<Pair<String, Map<String, String>>>()
+        val calls = ArrayList<Pair<String, Map<String, Any>>>()
 
-        override fun call(method: String, fields: Map<String, String>): String {
+        override fun call(method: String, fields: Map<String, Any>): String {
             calls.add(method to fields)
+            if (method == "access_status") {
+                return JSONObject().put("ok", true).put(
+                    "result",
+                    JSONObject().put("status", "approved").put("protocol_version", 1)
+                        .put("protocol_status", "preview")
+                        .put("features", JSONArray(listOf("send", "inbox"))),
+                ).toString()
+            }
             if (method == "inbox") {
                 return JSONObject().put("ok", true)
                     .put("result", JSONObject().put("entries", JSONArray(entries))).toString()
             }
-            val id = fields.getValue("message_id")
+            val id = (fields.getValue("message_id") as String)
             val matches = entries.filter {
                 it.getString("message_id") == id && (fields["source"] ?: it.getString("source")) == it.getString("source")
             }
@@ -167,7 +196,7 @@ class ChatModelTest {
         val transport = SharedIdTransport(
             listOf(inboxItem(id1, alice, 1000L), inboxItem(id1, bob, 1001L), inboxItem(id2, alice, 1002L)),
         )
-        val client = PathweftClient(transport)
+        val client = client(transport)
         val model = ChatModel(store)
         val report = (model.syncInbox(client) as PathweftResult.Ok).value
         assertEquals(3, report.added)
@@ -191,7 +220,7 @@ class ChatModelTest {
     @Test fun sendEnforcesApprovedContactsAndPersistsOutgoingMessage() {
         val store = MemoryChatStore()
         val transport = ScriptedTransport()
-        val client = PathweftClient(transport)
+        val client = client(transport)
         var now = 5000L
         val model = ChatModel(store) { now }
 
@@ -211,7 +240,7 @@ class ChatModelTest {
             inboxEntries = mutableListOf(inboxItem(id1, bob, 1000L)),
             bodies = linkedMapOf(id1 to "from bob"),
         )
-        val client = PathweftClient(transport)
+        val client = client(transport)
         val model = ChatModel(store)
         model.syncInbox(client)
         model.setNickname(bob, "  Bob\u202E\nDev  ")
@@ -230,7 +259,7 @@ class ChatModelTest {
     @Test fun localHistoryIsCappedAt500NewestMessages() {
         val store = MemoryChatStore()
         val transport = ScriptedTransport()
-        val client = PathweftClient(transport)
+        val client = client(transport)
         var now = 1L
         val model = ChatModel(store) { now++ }
 
@@ -249,7 +278,7 @@ class ChatModelTest {
             inboxEntries = mutableListOf(inboxItem(id1, bob, 1000L)),
             bodies = linkedMapOf(id1 to "from bob"),
         )
-        val client = PathweftClient(transport)
+        val client = client(transport)
         var now = 2000L
         val model = ChatModel(store) { now++ }
         model.syncInbox(client)

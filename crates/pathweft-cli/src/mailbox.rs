@@ -311,6 +311,7 @@ pub(crate) async fn run(command: MailboxCommand) -> Result<()> {
         } => (
             socket,
             Request::QueueMailbox {
+                reply: None,
                 to,
                 message: value_or_stdin(message)?,
                 channel,

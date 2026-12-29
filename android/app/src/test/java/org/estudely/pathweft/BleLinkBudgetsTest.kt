@@ -7,36 +7,34 @@ class BleLinkBudgetsTest {
     private val accepted = BleLinkBudgets.Origin.ACCEPTED
     private val dialled = BleLinkBudgets.Origin.DIALLED
 
-    @Test fun defaultsAreTwoAcceptedAndTwoDialled() {
+    @Test fun defaultsAreThreeAcceptedAndThreeDialledInSix() {
         val budgets = BleLinkBudgets()
-        assertEquals(2, budgets.acceptedLimit)
-        assertEquals(2, budgets.dialledLimit)
-        assertEquals(2, budgets.free(accepted))
-        assertEquals(2, budgets.free(dialled))
+        assertEquals(3, budgets.acceptedLimit)
+        assertEquals(3, budgets.dialledLimit)
+        assertEquals(3, budgets.free(accepted))
+        assertEquals(3, budgets.free(dialled))
         assertEquals(0, budgets.total())
     }
 
     @Test fun fillingTheAcceptedBudgetLeavesTheDialledOneUsable() {
         val budgets = BleLinkBudgets()
-        assertNotNull(budgets.claim(accepted))
-        assertNotNull(budgets.claim(accepted))
-        assertNull("only two accepted links", budgets.claim(accepted))
+        repeat(3) { assertNotNull(budgets.claim(accepted)) }
+        assertNull("only three places stay for accepted links", budgets.claim(accepted))
         assertEquals(0, budgets.free(accepted))
-        assertEquals(2, budgets.free(dialled))
-        assertNotNull(budgets.claim(dialled))
-        assertNotNull(budgets.claim(dialled))
-        assertNull("only two dialled links", budgets.claim(dialled))
-        assertEquals(4, budgets.total())
+        assertEquals(3, budgets.free(dialled))
+        repeat(3) { assertNotNull(budgets.claim(dialled)) }
+        assertNull("only three dialled links", budgets.claim(dialled))
+        assertEquals(6, budgets.total())
     }
 
     @Test fun fillingTheDialledBudgetLeavesTheAcceptedOneUsable() {
         val budgets = BleLinkBudgets()
-        budgets.claim(dialled); budgets.claim(dialled)
+        repeat(3) { budgets.claim(dialled) }
         assertNull(budgets.claim(dialled))
         assertNotNull(budgets.claim(accepted))
-        assertEquals(1, budgets.free(accepted))
+        assertEquals(2, budgets.free(accepted))
         assertEquals(1, budgets.used(accepted))
-        assertEquals(2, budgets.used(dialled))
+        assertEquals(3, budgets.used(dialled))
     }
 
     @Test fun releasingASeatFreesOnlyItsOwnBudgetAndOnlyOnce() {
@@ -46,11 +44,13 @@ class BleLinkBudgetsTest {
         val dial = budgets.claim(dialled)!!
         assertTrue(budgets.release(first))
         assertFalse("a late second release frees nothing", budgets.release(first))
-        assertEquals(1, budgets.free(accepted))
-        assertEquals(1, budgets.free(dialled))
+        assertEquals(2, budgets.free(accepted))
+        assertEquals(2, budgets.free(dialled))
         val replacement = budgets.claim(accepted)!!
         assertFalse("the old ticket cannot release the replacement", budgets.release(first))
-        assertNull(budgets.claim(accepted))
+        val third = budgets.claim(accepted)!!
+        assertNull("accepted places are full again", budgets.claim(accepted))
+        assertTrue(budgets.release(third))
         assertTrue(budgets.release(second))
         assertTrue(budgets.release(replacement))
         assertTrue(budgets.release(dial))
@@ -107,9 +107,10 @@ class BleLinkBudgetsTest {
         assertEquals(BleLinkLimits(8, 2, 2), BleLinkLimits.resolve(true, 8, 2, 2))
         assertEquals(BleLinkLimits.SHIPPED, BleLinkLimits.resolve(false, 8, 2, 2))
         assertEquals(BleLinkLimits.SHIPPED, BleLinkLimits.resolve(true, null, 1, 1))
-        assertEquals(BleLinkLimits(8, 2, 2), BleLinkLimits.resolve(true, 8, null, null))
+        assertEquals(BleLinkLimits(8, 3, 3), BleLinkLimits.resolve(true, 8, null, null))
         assertEquals(BleLinkLimits.SHIPPED, BleLinkLimits.resolve(true, 3, 2, 2))
-        assertEquals(2, BleLinkLimits.SHIPPED.maxAccepted)
-        assertEquals(2, BleLinkLimits.SHIPPED.maxDialled)
+        assertEquals(6, BleLinkLimits.SHIPPED.total)
+        assertEquals(3, BleLinkLimits.SHIPPED.maxAccepted)
+        assertEquals(3, BleLinkLimits.SHIPPED.maxDialled)
     }
 }

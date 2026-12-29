@@ -41,6 +41,13 @@ internal fun sheetMessageGone(page: GroupChat.Page?, id: String): Boolean {
 class GroupChatActivity : Activity() {
     companion object {
         const val EXTRA_CONTACT = "contact"
+        /** A search hit led here (0.3.23): the message to mark, its author, and the page it was read on. */
+        const val EXTRA_HIGHLIGHT_ID = "highlight_id"
+        const val EXTRA_HIGHLIGHT_AUTHOR = "highlight_author"
+        const val EXTRA_HIGHLIGHT_START = "highlight_start"
+        private const val HIGHLIGHT_MS = 3_000L
+        /** The node reads one chat page at a time (personal and group alike): 32 messages. */
+        private const val SEARCH_PAGE = 32
         private const val READ_MS = 3_000L
         /** The node looks for the person while it is asked at least every 15 s; this is well inside. */
         private const val REACH_MS = 4_000L
@@ -51,6 +58,13 @@ class GroupChatActivity : Activity() {
         private const val HELD = "held"
         private const val EARLIER_SINCE = "earlier_since"
         private const val EARLIER_SEEN = "earlier_seen"
+        /** The message being answered (0.3.23): kept across rotation, dropped when the chat is left. */
+        private const val REPLY_TO = "reply_to"
+        private const val REPLY_MINE = "reply_mine"
+        private const val REPLY_AUTHOR = "reply_author"
+        private const val REPLY_PREVIEW = "reply_preview"
+        /** Made-up page for the picture tests (0.3.23), as on the map screen: shown instead of the node's. */
+        @Volatile internal var picturePage: GroupChat.Page? = null
     }
 
     private lateinit var key: ChatKey
@@ -59,6 +73,21 @@ class GroupChatActivity : Activity() {
     private lateinit var header: ChatHeaderView
     private lateinit var history: LinearLayout
     private lateinit var scroll: ScrollView
+    private lateinit var searchPanel: ChatSearchPanel
+    /** The message a search led here to, while it is marked; cleared a few seconds after it was shown. */
+    private var highlightId: String? = null
+    /** The hit's own page start, kept unchanged however the shown page moves, so neighbours are worked out from it. */
+    private var highlightStart = 0
+    /** The mark was already shown (and its clearing armed) for this highlight, so a later read does not extend it. */
+    private var highlightArmed = false
+    /** The neighbouring pages already tried for this highlight, one in each direction (0.3.23 review). */
+    private var highlightTriedNewer = false
+    private var highlightTriedOlder = false
+    private val clearHighlight = Runnable {
+        highlightId = null
+        highlightArmed = false
+        if (active) render()
+    }
     private lateinit var rows: ChatRows
     private lateinit var write: ChatWriteBar
     private lateinit var returnNote: TextView
@@ -66,6 +95,11 @@ class GroupChatActivity : Activity() {
     private val linkSheets by lazy { LinkSheets(look) }
     private var names = emptyMap<String, String>()
     private var page: GroupChat.Page? = null
+    /** The message being answered above the write box (0.3.23, personal chats); null when not replying. */
+    private var replyTarget: ReplyTarget? = null
+    /** The reply that went with the text now being sent, if any (0.3.23): the bar is cleared only when
+     *  it is still this one, so an answer chosen while sending is not thrown away. */
+    private var sentReplyTarget: ReplyTarget? = null
     private val opened = mutableSetOf<String>()
     /** The received messages on the page that were not marked read yet, by the view of their text. */
     private var unreadViews = mutableMapOf<TextView, String>()
@@ -113,11 +147,23 @@ class GroupChatActivity : Activity() {
         val group = intent.getStringExtra(GroupDetailActivity.EXTRA_GROUP)
         key = ChatKey(group ?: intent.getStringExtra(EXTRA_CONTACT).orEmpty(), group != null)
         if (key.id.isEmpty()) { finish(); return }
+        // A search hit (0.3.23): open at its page; the message is marked once it is read. The extras are used
+        // once only: a rebuilt screen (rotation, process death) must not repeat the jump.
+        if (savedInstanceState == null) {
+            highlightId = intent.getStringExtra(EXTRA_HIGHLIGHT_ID)
+            highlightStart = intent.getIntExtra(EXTRA_HIGHLIGHT_START, 0)
+            if (highlightId != null && highlightStart > 0) jumpToPage(highlightStart)
+        }
         // What was open stays open when Android builds the screen again (night mode, text size), and so does what the
         // earlier messages are counted from.
         savedInstanceState?.getStringArrayList(OPENED)?.let { opened += it }
         savedInstanceState?.let { state ->
             above = GroupChat.Earlier(state.getString(EARLIER_SINCE), state.getStringArrayList(EARLIER_SEEN).orEmpty())
+            // The reply being written survives the screen being built again (rotation), as the draft does.
+            if (!key.group) state.getString(REPLY_TO)?.let { to ->
+                replyTarget = ReplyTarget(to, state.getBoolean(REPLY_MINE),
+                    state.getString(REPLY_AUTHOR).orEmpty(), state.getString(REPLY_PREVIEW).orEmpty())
+            }
         }
         look = Look(this)
         header = ChatHeaderView(this, look)
@@ -147,11 +193,26 @@ class GroupChatActivity : Activity() {
             override fun beforeTextChanged(s: CharSequence?, start: Int, before: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, after: Int) {}
             override fun afterTextChanged(s: Editable?) {
-                val size = s.toString().toByteArray().size
-                write.length(if (size == 0) "" else getString(R.string.chat_screen_bytes, size, GroupChat.MAX_BYTES))
+                val text = s.toString()
+                val size = GroupChat.utf8Bytes(text)
+                write.length(when (GroupChat.counterMode(size)) {
+                    GroupChat.CounterMode.HIDDEN -> ""
+                    GroupChat.CounterMode.BYTES ->
+                        getString(R.string.chat_screen_bytes, size, GroupChat.MAX_BYTES)
+                    GroupChat.CounterMode.PARTS ->
+                        getString(R.string.chat_screen_parts, GroupChat.partCount(text))
+                    GroupChat.CounterMode.NEAR_LIMIT ->
+                        getString(R.string.chat_screen_near_limit, GroupChat.partCount(text))
+                    GroupChat.CounterMode.TOO_LONG ->
+                        getString(R.string.chat_screen_too_long, size, GroupChat.MAX_BYTES)
+                })
             }
         })
         write.send.setOnClickListener { send() }
+        write.replyClose.setOnClickListener {
+            replyTarget = null
+            render()
+        }
         write.enable(false)
         val root = LinearLayout(this).apply {
             id = R.id.group_chat_root
@@ -162,10 +223,35 @@ class GroupChatActivity : Activity() {
                 LinearLayout.LayoutParams(MATCH_PARENT, look.px(1f).coerceAtLeast(1)))
             returnNote = look.pageNote(this@GroupChatActivity).apply { visibility = View.GONE }
             addView(returnNote)
+            searchPanel = ChatSearchPanel(this@GroupChatActivity, look,
+                scanChats = { listOf(SearchChat(key, ChatModel.name(key.id, title()))) },
+                nameChats = { emptyList() },
+                names = { names },
+                ownId = { NodeController.publicIdentity.optString("id") },
+                onChat = {},
+                onMessage = { hit ->
+                    searchPanel.close()
+                    highlightId = hit.message.id
+                    highlightStart = hit.message.pageStart
+                    highlightArmed = false
+                    highlightTriedNewer = false
+                    highlightTriedOlder = false
+                    jumpToPage(hit.message.pageStart)
+                    opened.clear()
+                    paging = false
+                    seeking = false
+                    read()
+                },
+                onClosed = { scroll.visibility = View.VISIBLE })
+            addView(searchPanel, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
             addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
             addView(write, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
         setScreen(root, keyboard = true, bottomBar = { write.setBottomInset(it) })
+        if (Build.VERSION.SDK_INT >= 33) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT) { if (!closeSearchIfOpen()) finish() }
+        }
         render()
     }
 
@@ -209,6 +295,18 @@ class GroupChatActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (::searchPanel.isInitialized) searchPanel.onHostResume()
+        // Reply links and reactions changed (0.3.23): re-read this chat at once and silently — the event
+        // itself never notifies, counts as unread, or moves the chat in the list.
+        NodeController.chatExtrasListener = { changed, dropped ->
+            runOnUiThread {
+                if (active && changed == key && !key.group) {
+                    // Reading again takes the dropped reaction back off the screen.
+                    if (dropped) write.note(getString(R.string.chat_screen_reaction_failed), attention = true)
+                    read()
+                }
+            }
+        }
         active = true
         named = false
         fillKeptReply()
@@ -217,12 +315,30 @@ class GroupChatActivity : Activity() {
     }
 
     override fun onDestroy() {
+        // Leaving the chat drops the reply being written (0.3.23); rotation keeps it (saved state above).
+        if (isFinishing) replyTarget = null
         if (::look.isInitialized) linkSheets.dismiss()
+        if (::searchPanel.isInitialized) searchPanel.dispose()
         super.onDestroy()
     }
 
+    private fun closeSearchIfOpen(): Boolean =
+        if (::searchPanel.isInitialized && searchPanel.isOpen()) { searchPanel.close(); true } else false
+
+    @android.annotation.SuppressLint("GestureBackNavigation") // API 33+ uses the platform callback registered in onCreate.
+    @Deprecated("Back before Android 13")
+    override fun onBackPressed() {
+        if (!closeSearchIfOpen()) finish()
+    }
+
     override fun onPause() {
+        NodeController.chatExtrasListener = null
         active = false
+        // The search results are dropped while this screen is away; the typed query stays for the return.
+        if (::searchPanel.isInitialized) searchPanel.onHostPause()
+        if (::history.isInitialized) history.removeCallbacks(clearHighlight)
+        highlightId = null
+        highlightArmed = false
         ++reading
         ++watching
         ++naming
@@ -239,6 +355,12 @@ class GroupChatActivity : Activity() {
         outState.putStringArrayList(OPENED, ArrayList(opened))
         above.since?.let { outState.putString(EARLIER_SINCE, it) }
         outState.putStringArrayList(EARLIER_SEEN, ArrayList(above.seenIds))
+        replyTarget?.let { target ->
+            outState.putString(REPLY_TO, target.to)
+            outState.putBoolean(REPLY_MINE, target.mine)
+            outState.putString(REPLY_AUTHOR, target.author)
+            outState.putString(REPLY_PREVIEW, target.preview)
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -297,8 +419,11 @@ class GroupChatActivity : Activity() {
             times = ChatTimes(ZoneId.systemDefault(), Locale.getDefault(), DateFormat.is24HourFormat(this)),
             earlier = if (key.group) above.unseen else 0,
             holdHint = !getSharedPreferences(HINTS, MODE_PRIVATE).getBoolean(HELD, false),
+            highlightedId = highlightId,
+            replyTarget = if (key.group) null else replyTarget,
         ), texts)
         header.bind(screen.header)
+        write.reply(screen.replyBar)
         if (write.input.hint?.toString() != screen.hint) write.input.hint = screen.hint
         rows.show(screen.items)
         // A sheet whose message was retracted (or paged away) closes with it; a failed page
@@ -331,6 +456,15 @@ class GroupChatActivity : Activity() {
     private fun read() {
         if (!active) return
         history.removeCallbacks(refresh)
+        // The picture tests' made-up page (0.3.23): shown as read, on the same refresh as a real page.
+        picturePage?.let { fake ->
+            page = fake
+            write.enable(!writing && !notMember)
+            render()
+            visibleMessages()
+            history.postDelayed(refresh, READ_MS)
+            return
+        }
         val seq = ++reading
         val since = if (key.group && !sinceRefused) above.since else null
         NodeController.readChat(key, start, since) { reply ->
@@ -345,13 +479,21 @@ class GroupChatActivity : Activity() {
                     return@runOnUiThread
                 }
                 if (!reply.optBoolean("ok")) {
+                    // A searched-for message whose chat is gone (deleted since the search) is told plainly.
+                    val goneChat = highlightId != null && "Contact unavailable" in reply.optString("error")
+                    if (goneChat) {
+                        highlightId = null
+                        highlightArmed = false
+                        android.widget.Toast.makeText(this, R.string.chat_search_gone, android.widget.Toast.LENGTH_LONG).show()
+                    }
                     // The page goes, as before; what was open stays open for when it is back (a busy worker is brief).
                     page = null
                     render()
                     visibleMessages()
                     write.enable(false)
                     readFailed = true
-                    write.note(reply.optString("error", "Conversation unavailable"), attention = true)
+                    write.note(if (goneChat) getString(R.string.chat_search_gone)
+                        else reply.optString("error", "Conversation unavailable"), attention = true)
                     history.postDelayed(refresh, READ_MS)
                     return@runOnUiThread
                 }
@@ -377,10 +519,12 @@ class GroupChatActivity : Activity() {
                         if (seq != reading || !active) return@post
                         if (follow) scroll.scrollTo(0, history.height)
                         if (seeking) seekEarlier()
+                        seekHighlight(next)
                         visibleMessages()
                     }
                 } else {
                     if (seeking) seekEarlier()
+                    seekHighlight(next)
                     visibleMessages()
                 }
                 history.postDelayed(refresh, READ_MS)
@@ -405,8 +549,74 @@ class GroupChatActivity : Activity() {
         }
     }
 
-    /** Another page, older or newer; what was open closes. */
+    /**
+     * Opens at the page a search hit was read on (0.3.23), with the newer pages behind it, as paging there by
+     * hand would leave them.
+     */
+    private fun jumpToPage(pageStart: Int) {
+        previous.clear()
+        var step = 0
+        while (step < pageStart && previous.size < MOST_PAGES_BACK) {
+            previous.addLast(step)
+            step += SEARCH_PAGE
+        }
+        start = pageStart
+    }
+
+    /**
+     * A message a search led here to, marked for a few seconds and announced (0.3.23). Pages shift while a chat
+     * is read, so when it is not on this page the neighbouring pages are tried — one newer, then one older —
+     * before the message is called gone.
+     */
+    private fun seekHighlight(loaded: GroupChat.Page) {
+        val id = highlightId ?: return
+        val message = loaded.messages.firstOrNull { it.id == id }
+        if (highlightArmed && message == null) return // already found: a page turned to by hand changes nothing
+        val (move, nextStart) = highlightNextStart(highlightStart, message != null, highlightTriedOlder,
+            highlightTriedNewer, loaded.older != null && previous.size < MOST_PAGES_BACK, SEARCH_PAGE,
+            foundEarlier = highlightArmed)
+        when (move) {
+            HighlightMove.FOUND_HERE -> {
+                if (highlightArmed) return
+                highlightArmed = true
+                val row = rows.view("${message!!.author}:${message.id}")
+                row?.post {
+                    row.requestRectangleOnScreen(Rect(0, 0, row.width, row.height), false)
+                    val author = if (message.author == NodeController.publicIdentity.optString("id"))
+                        getString(R.string.group_chat_author) else ChatModel.name(message.author, names[message.author])
+                    row.announceForAccessibility(getString(R.string.chat_search_found_message,
+                        listOfNotNull(author.takeIf { it.isNotEmpty() }, message.text).joinToString(": ")))
+                }
+                history.postDelayed(clearHighlight, HIGHLIGHT_MS)
+            }
+            HighlightMove.TRY_NEWER -> {
+                highlightTriedNewer = true
+                jumpToPage(nextStart!!)
+                read()
+            }
+            HighlightMove.TRY_OLDER -> {
+                highlightTriedOlder = true
+                jumpToPage(nextStart!!)
+                read()
+            }
+            HighlightMove.GONE -> {
+                highlightId = null
+                highlightArmed = false
+                history.removeCallbacks(clearHighlight)
+                android.widget.Toast.makeText(this, R.string.chat_search_gone, android.widget.Toast.LENGTH_LONG).show()
+                write.note(getString(R.string.chat_search_gone), attention = true)
+            }
+        }
+    }
+
+    /** Another page, older or newer; what was open closes. A turn by hand ends the search for a hit at once, with no note. */
     private fun turn(older: Boolean) {
+        highlightId = null
+        highlightStart = 0
+        highlightArmed = false
+        highlightTriedNewer = false
+        highlightTriedOlder = false
+        history.removeCallbacks(clearHighlight)
         if (older) {
             val next = page?.older ?: return
             previous.addLast(start)
@@ -528,6 +738,126 @@ class GroupChatActivity : Activity() {
             seeking = true
             seekEarlier()
         }
+
+        override fun reply(id: String, mine: Boolean) {
+            if (key.group) return
+            val message = rowMessage(id, mine)?.takeIf { it.text != null } ?: return
+            val author = if (mine) getString(R.string.group_chat_author)
+                else ChatModel.name(key.id, title())
+            replyTarget = ReplyTarget(message.id, mine, author, message.text.orEmpty())
+            render()
+            write.input.requestFocus()
+        }
+
+        override fun react(id: String, mine: Boolean, emoji: Int) = setReaction(id, mine, emoji)
+
+        override fun reactions(id: String, mine: Boolean) {
+            val message = rowMessage(id, mine) ?: return
+            val details = ChatModel.reactionDetails(message.reactions,
+                ChatModel.name(key.id, title()), texts)
+            if (details.isEmpty()) return
+            // A full-screen safe dialog (SafeDialog.kt): its buttons stay on the screen at 200 % text
+            // and in landscape, where an AlertDialog's would be pushed off.
+            val buttons = mutableListOf<SafeButton>()
+            buttons += SafeButton(android.app.Dialog.BUTTON_NEGATIVE, getString(android.R.string.cancel))
+            // One button, "Remove mine", when the owner reacted.
+            if ((message.reactions?.own ?: 0) != 0) {
+                buttons += SafeButton(android.app.Dialog.BUTTON_POSITIVE,
+                    getString(R.string.chat_screen_remove_mine)) { setReaction(id, mine, 0) }
+            }
+            safeDialog(getString(R.string.chat_screen_reactions), listOf(safeText(details)), buttons).show()
+        }
+
+        override fun goOriginal(to: String, mine: Boolean) = jumpToOriginal(to, mine)
+    }
+
+    /** Sets (or removes, emoji 0) the owner's reaction on one message of this chat (0.3.23). */
+    private fun rowMessage(id: String, mine: Boolean) =
+        ChatModel.rowMessage(page, id, mine, NodeController.publicIdentity.optString("id"))
+
+    private fun setReaction(id: String, mine: Boolean, emoji: Int) {
+        if (key.group) return
+        val message = rowMessage(id, mine) ?: return
+        picturePage?.let { fake ->
+            val peer = message.reactions?.peer ?: 0
+            picturePage = fake.copy(messages = fake.messages.map { row ->
+                if (row === message) row.copy(reactions = GroupChat.Reactions(emoji, peer, emoji != 0)) else row
+            })
+            page = picturePage
+            render()
+            return
+        }
+        try {
+            NodeController.submit("reaction_set", JSONObject()
+                .put("contact", key.id).put("message_id", id)
+                .put("mine", mine)
+                .put("emoji", emoji)) { answer ->
+                runOnUiThread {
+                    if (isDestroyed || isFinishing) return@runOnUiThread
+                    if (answer.optBoolean("ok")) read()
+                    else {
+                        val error = answer.optString("error")
+                        write.note(ChatModel.reactionRefused(error, ChatModel.name(key.id, title()), texts),
+                            attention = true)
+                    }
+                }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            write.note(getString(R.string.chat_screen_busy), attention = true)
+        }
+    }
+
+    /**
+     * A tap on a quote (0.3.23): the node returns the page that holds the original; this chat loads that
+     * page, scrolls to it and marks it briefly, as a search hit does. Not found: the words say so.
+     */
+    private fun jumpToOriginal(to: String, mine: Boolean) {
+        if (key.group) return
+        picturePage?.let { fake ->
+            highlightId = to
+            highlightStart = 0
+            highlightArmed = false
+            highlightTriedNewer = false
+            highlightTriedOlder = false
+            page = fake
+            render()
+            scroll.post { if (active) seekHighlight(fake) }
+            return
+        }
+        NodeController.readMessagePage(key, to, mine) { answer ->
+            runOnUiThread {
+                if (!active || isDestroyed || isFinishing) return@runOnUiThread
+                val result = answer.optJSONObject("result")
+                val loaded = if (answer.optBoolean("ok") && result != null) runCatching {
+                    val at = result.optInt("start", 0).coerceAtLeast(0)
+                    at to GroupChat.page(result, at)
+                }.getOrNull() else null
+                if (loaded == null) {
+                    Toast.makeText(this, R.string.chat_screen_message_gone, Toast.LENGTH_LONG).show()
+                    return@runOnUiThread
+                }
+                val (at, loadedPage) = loaded
+                // A read already under way for the old page must not land afterwards and replace this
+                // one: cancel it (its reply then fails the sequence check) and restart the refresh.
+                ++reading
+                paging = false
+                history.removeCallbacks(refresh)
+                jumpToPage(at)
+                page = loadedPage
+                history.removeCallbacks(clearHighlight)
+                highlightId = to
+                // The neighbouring pages are worked out from the page the original was read on, as for a search hit.
+                highlightStart = at
+                seeking = false
+                highlightArmed = false
+                highlightTriedNewer = false
+                highlightTriedOlder = false
+                opened.clear()
+                render()
+                history.postDelayed(refresh, READ_MS)
+                scroll.post { if (active) seekHighlight(loadedPage) }
+            }
+        }
     }
 
     /**
@@ -541,6 +871,12 @@ class GroupChatActivity : Activity() {
         else linkSheets.show(this, id, link)
     }
 
+    /** Search in this chat only (0.3.23): the panel takes the place of the messages while it is open. */
+    private fun openSearch() {
+        scroll.visibility = View.GONE
+        searchPanel.open()
+    }
+
     private fun menu() {
         // Mute or Unmute, from the ⋮ menu only (D-99): Mute then Delete chat for a person, Group details then
         // Mute for a group; hidden in a group the person left, where nothing new can arrive.
@@ -549,13 +885,14 @@ class GroupChatActivity : Activity() {
         val mute = Triple(R.id.chat_mute, if (muted) R.string.chat_screen_unmute else R.string.chat_screen_mute) {
             setMuted(!muted)
         }
+        val search = Triple(R.id.chat_search, R.string.chat_search_in_chat) { openSearch() }
         val entries = if (key.group) {
             val details = Triple(R.id.chat_group_details, R.string.chat_screen_group_details) {
                 startActivity(Intent(this, GroupDetailActivity::class.java)
                     .putExtra(GroupDetailActivity.EXTRA_GROUP, key.id).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP))
             }
-            if (notMember) listOf(details) else listOf(details, mute)
-        } else listOf(mute, Triple(R.id.chat_delete, R.string.chat_delete) { confirmDelete() })
+            if (notMember) listOf(search, details) else listOf(search, details, mute)
+        } else listOf(search, mute, Triple(R.id.chat_delete, R.string.chat_delete) { confirmDelete() })
         showChatMenu(header.menu, look, entries)
     }
 
@@ -581,7 +918,10 @@ class GroupChatActivity : Activity() {
         val problem = GroupChat.textProblem(text)
         if (problem != null) write.input.error = problem
         else if (key.group) write(JSONObject().put("command", "group_send").put("text", text), text)
-        else write(JSONObject().put("to", key.id).put("message", text).put("ttl_ms", GroupChat.PERSONAL_TTL_MS), text)
+        else {
+            sentReplyTarget = replyTarget
+            write(GroupChat.personalRequest(key.id, text, replyTarget), text)
+        }
     }
 
     private fun confirmDelete() {
@@ -651,9 +991,25 @@ class GroupChatActivity : Activity() {
             write.enable(page != null && !notMember)
             val outcome = if (key.group) GroupChat.outcome(reply, retract = draft == null)
                 else GroupChat.personalOutcome(reply)
-            write.note(outcome.note, attention = !outcome.queued)
+            val sentReply = sentReplyTarget
+            sentReplyTarget = null
+            // A refused reply link is said plainly, never as the node's code; the typed text stays.
+            val plain = if (key.group) null
+                else ChatModel.reactionErrorText(outcome.note, ChatModel.name(key.id, title()), texts)
+            write.note(plain ?: outcome.resolvedNote(this), attention = !outcome.queued)
+            if (!key.group && replyTarget == sentReply &&
+                (outcome.note.startsWith("reply_bad_target") || outcome.note.startsWith("message_gone"))) {
+                // The original is gone or not in this chat: the next Send goes without the quote.
+                replyTarget = null
+            }
             if (outcome.queued && draft != null) {
-                if (write.input.text.toString() == draft) write.input.text.clear()
+                // A partly sent long text has used the reply: its first part went with the link.
+                if (!key.group && replyTarget == sentReply) replyTarget = null
+                if (write.input.text.toString() == draft) {
+                    // A partly sent long text keeps only the unsent rest as the draft.
+                    if (outcome.rest != null) write.input.setText(outcome.rest)
+                    else write.input.text.clear()
+                }
                 previous.clear()
                 start = 0
                 page = null

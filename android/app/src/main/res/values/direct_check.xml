@@ -23,6 +23,7 @@
     <string name="direct_check_wait_internet">On. Waiting: needs Internet chat.</string>
     <string name="direct_check_wait_connection">On. Waiting for a connection you allow.</string>
     <string name="direct_check_wait_vpn">On. Paused while a VPN is on.</string>
+    <string name="direct_check_wait_network_off">On. Turn Pathweft on first.</string>
     <string name="direct_check_stopped">Stopped after errors. Turn Pathweft off and on again.</string>
     <string name="direct_check_on_failed">Could not turn this on. Try again.</string>
     <string name="direct_check_end_direct">direct</string>

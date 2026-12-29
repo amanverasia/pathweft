@@ -199,6 +199,7 @@ async fn nearby_discovered_and_fixed_routes_record_out_then_in_with_exact_over()
     let direct = a
         .node()
         .request(Request::Send {
+            reply: None,
             to: b.id,
             message: "direct fixed secret".into(),
             timeout_ms: 3000,
@@ -528,6 +529,7 @@ async fn group_messages_and_third_party_app_messages_add_no_moves() {
     let direct = a
         .node()
         .request(Request::Send {
+            reply: None,
             channel: Some(other),
             to: b.id,
             message: "app direct".into(),
@@ -594,6 +596,7 @@ async fn failed_connect_on_resend_does_not_record_left_and_real_send_does() {
     let queued = a
         .node()
         .request(Request::QueueMailbox {
+            reply: None,
             to: b.id,
             message: "scenario b".into(),
             relay: dead_relay,
@@ -1072,6 +1075,7 @@ async fn mailbox_moves_work_in_both_directions() {
     let queued = a
         .node()
         .request(Request::QueueMailbox {
+            reply: None,
             to: b.id,
             message: "mail roundtrip".into(),
             relay: relay_ref,
@@ -1325,7 +1329,9 @@ async fn internet_move_out_survives_receipt_during_slow_or_failed_book_save() {
         let removed = removed.clone();
         let publisher_tmp = publisher_tmp.clone();
         store_a.before_rename = Some(Arc::new(move || {
-            if relay_events.lock().unwrap().is_empty() {
+            // Only the publisher's own save: the store saves the work journal too, and that
+            // can come between the relay taking the event and the publisher hearing of it.
+            if relay_events.lock().unwrap().is_empty() || !publisher_tmp.exists() {
                 return;
             }
             if !stalled_once.swap(true, Ordering::SeqCst) {

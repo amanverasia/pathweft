@@ -199,6 +199,16 @@ impl ResetReason {
     }
 }
 
+/// The original a reply answers, named by its inner id only (never its text, so nobody can put
+/// words into someone else's mouth). `mine` is true when the original was written by the one who
+/// replies: it tells the receiver whether to look in its outbox (its own texts) or its inbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplyRef {
+    pub to: Uuid,
+    pub mine: bool,
+}
+
 /// The ratchet's plaintext: what a `Secure` message carries. Slice 3b adds receipts and receipt
 /// requests, which name the message they are about (`message_id`) and have no id of their own.
 /// Slice 4b-2 adds `SessionAck` (payload-free confirmation sent once by an initiator on first
@@ -210,6 +220,9 @@ pub enum Inner {
     Text {
         id: Uuid,
         text: String,
+        /// Left out of the JSON when absent, so a plain text is byte-for-byte the 0.3.22 form.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply: Option<ReplyRef>,
     },
     AppText {
         id: Uuid,
@@ -262,6 +275,34 @@ pub enum Inner {
         record: String,
         answer: bool,
     },
+    /// A reaction to one personal message: `emoji` 0 removes the reactor's reaction, 1 to 6 are
+    /// the fixed set. `n` counts the reactor's changes to that one message; the receiver keeps
+    /// the highest `n`. Who reacted is never a field: it is the authenticated session sender.
+    /// A 0.3.22 phone refuses this kind whole (malformed, no reset, no receipt).
+    Reaction {
+        id: Uuid,
+        to: Uuid,
+        mine: bool,
+        emoji: u8,
+        n: u32,
+    },
+    /// A reaction to one signed group message (`to` is its 32-byte id, hex). Sent as its own
+    /// pairwise message, never inside the signed item, so catch-up cannot pair a false link.
+    GroupReaction {
+        id: Uuid,
+        #[serde(with = "group_id")]
+        group_id: NodeId,
+        #[serde(with = "crate::hex32")]
+        to: [u8; 32],
+        emoji: u8,
+        n: u32,
+    },
+    /// "This phone's feature version is this" over an established session (section 4 of the
+    /// replies design). Struct variant so `deny_unknown_fields` rejects extra fields. A 0.3.22
+    /// phone drops it as malformed (no reset, no receipt), like `InternetOffer`.
+    Features {
+        version: u8,
+    },
 }
 
 impl Inner {
@@ -277,9 +318,12 @@ impl Inner {
             Inner::Text { id, .. }
             | Inner::AppText { id, .. }
             | Inner::InternetOffer { id, .. }
+            | Inner::Reaction { id, .. }
+            | Inner::GroupReaction { id, .. }
             | Inner::GroupEvents { id, .. } => Some(*id),
             Inner::Receipt { .. }
             | Inner::ReceiptRequest { .. }
+            | Inner::Features { .. }
             | Inner::SessionAck {}
             | Inner::GroupHave { .. }
             | Inner::GroupMsgReceipt(_)
@@ -305,6 +349,9 @@ impl Inner {
             | Inner::AppText { .. }
             | Inner::SessionAck {}
             | Inner::InternetOffer { .. }
+            | Inner::Reaction { .. }
+            | Inner::GroupReaction { .. }
+            | Inner::Features { .. }
             | Inner::GroupEvents { .. }
             | Inner::GroupHave { .. } => None,
         }
@@ -323,7 +370,37 @@ impl Inner {
             Inner::GroupMsgWant(want) => return want.validate(),
             Inner::GroupMsgSync(sync) => return sync.validate(),
 
-            Inner::Text { id, text } | Inner::AppText { id, text, .. } => (id, text),
+            Inner::Text { id, text, reply } => {
+                if reply.is_some_and(|reply| reply.to.is_nil()) {
+                    return Err(Error::InvalidEnvelope("nil reply id"));
+                }
+                (id, text)
+            }
+            Inner::AppText { id, text, .. } => (id, text),
+            Inner::Reaction { id, to, emoji, .. } => {
+                if id.is_nil() || to.is_nil() {
+                    return Err(Error::InvalidEnvelope("nil reaction id"));
+                }
+                if *emoji > 6 {
+                    return Err(Error::InvalidEnvelope("invalid emoji"));
+                }
+                return Ok(());
+            }
+            Inner::GroupReaction { id, to, emoji, .. } => {
+                if id.is_nil() || *to == [0; 32] {
+                    return Err(Error::InvalidEnvelope("nil reaction id"));
+                }
+                if *emoji > 6 {
+                    return Err(Error::InvalidEnvelope("invalid emoji"));
+                }
+                return Ok(());
+            }
+            Inner::Features { version } => {
+                if *version == 0 {
+                    return Err(Error::InvalidEnvelope("invalid feature version"));
+                }
+                return Ok(());
+            }
             Inner::Receipt { message_id } | Inner::ReceiptRequest { message_id } => {
                 if message_id.is_nil() {
                     return Err(Error::InvalidEnvelope("nil message id"));
@@ -410,9 +487,10 @@ impl Inner {
             }
             Payload::GroupMsgWant(want) if want.id == id => Some(Inner::GroupMsgWant(want.clone())),
             Payload::GroupMsgSync(sync) if sync.id == id => Some(Inner::GroupMsgSync(sync.clone())),
-            Payload::Text { text } => Some(Inner::Text {
+            Payload::Text { text, reply } => Some(Inner::Text {
                 id,
                 text: text.clone(),
+                reply: *reply,
             }),
             Payload::AppText { channel, text } => Some(Inner::AppText {
                 id,
@@ -457,7 +535,9 @@ impl Inner {
             }
             Inner::GroupMsgWant(want) => Some((want.id, Payload::GroupMsgWant(want))),
             Inner::GroupMsgSync(sync) => Some((sync.id, Payload::GroupMsgSync(sync))),
-            Inner::Text { id, text } => Some((id, Payload::Text { text })),
+            // The reply link is not stored with a received text's payload: the node saves it
+            // to the chat extras instead, so the stored form stays the 0.3.22 bytes.
+            Inner::Text { id, text, .. } => Some((id, Payload::Text { text, reply: None })),
             Inner::AppText { id, channel, text } => Some((id, Payload::AppText { channel, text })),
             Inner::GroupEvents {
                 id,
@@ -470,6 +550,9 @@ impl Inner {
             | Inner::GroupMsgReceipt(_)
             | Inner::GroupMsgReceiptRequest(_)
             | Inner::InternetOffer { .. }
+            | Inner::Reaction { .. }
+            | Inner::GroupReaction { .. }
+            | Inner::Features { .. }
             | Inner::SessionAck {} => None,
         }
     }

@@ -83,6 +83,27 @@ class TestingTelemetryTest {
         assertEquals(40, TestingTelemetry.sanitizeAscii("x".repeat(100), 40).length)
     }
 
+    /** Review F5: after an accepted report the peak is the links open now, never lost. */
+    @Test fun peaksResetToWhatIsOpenNowAndKeepPeaksAfterTheSnapshot() {
+        val counters = TestingTelemetry.RadioCounters()
+        counters.recordBleDialled(openLinks = 4)
+        counters.recordLanPeers(3)
+        val first = counters.snapshot()
+        assertEquals(4, first.blePeakLinks)
+        assertEquals(3, first.lanPeers)
+        counters.commit(first)
+        val cleared = counters.snapshot()
+        assertEquals("reset to the links open now, not to zero", 4, cleared.blePeakLinks)
+        assertEquals(3, cleared.lanPeers)
+
+        // A higher peak after the snapshot is not lost: it stays until its own report.
+        val second = counters.snapshot()
+        counters.recordBleDialled(openLinks = 6)
+        counters.recordBleDialled(openLinks = 5)
+        counters.commit(second)
+        assertEquals("the after-snapshot peak survives", 6, counters.snapshot().blePeakLinks)
+    }
+
     @Test fun radioCountersCommitOnlyOnSuccessAndKeepPeaksAndCapMaps() {
         val counters = TestingTelemetry.RadioCounters()
         counters.recordBleAccepted(openLinks = 2)
@@ -125,8 +146,8 @@ class TestingTelemetryTest {
         assertEquals(0, after.bleDialled)
         assertEquals(0, after.bleDialFail)
         assertEquals(0, after.bleShortDrop)
-        assertEquals(5, after.blePeakLinks)
-        assertEquals(3, after.lanPeers)
+        assertEquals(5, after.blePeakLinks) // Arrived after the snapshot: kept for the next report.
+        assertEquals(1, after.lanPeers) // Nothing higher arrived: reset to the peers open now.
         assertTrue(after.bleErrors.isEmpty())
     }
 
@@ -213,6 +234,12 @@ class TestingTelemetryTest {
     @Test
     fun classifiersStripMacsAndPaths() {
         assertEquals("timeout", TestingTelemetry.classifyBleDialError("Timed out after 10000 ms"))
+        // Review F1: Android's ordinary quick failure mentions "timeout"; it is not our timer.
+        assertEquals(
+            "read_failed",
+            TestingTelemetry.classifyBleDialError("read failed, socket might closed or timeout, read ret: -1"),
+        )
+        assertEquals("dial_failed", TestingTelemetry.classifyBleDialError("socket timeout"))
         assertEquals("gatt_133", TestingTelemetry.classifyBleDialError("GATT status 133 AA:BB:CC:DD:EE:FF"))
         assertEquals("attach_refused", TestingTelemetry.classifyBleDialError("attach_refused"))
         assertEquals("dial_failed", TestingTelemetry.classifyBleDialError("connect failed to Pixel AA:BB:CC:DD:EE:FF"))

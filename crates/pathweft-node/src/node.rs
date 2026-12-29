@@ -21,7 +21,7 @@ use crate::sessions::{
     RECEIPT_SEND_LIMIT, ReceiveKind, Received, ResetApplied, ResetVerdict, RestartEntry,
     SessionError, SessionStore, UndecryptableReason, UnsentToken, reset_verdict,
 };
-use crate::{EventSink, Request, Response, storage, wire};
+use crate::{EventSink, ReplyTarget, Request, Response, storage, wire};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use internet::internet_origin;
 use pathweft_core::{
@@ -56,13 +56,16 @@ use tokio::{
 };
 use uuid::Uuid;
 
+mod features;
 mod group_adapter;
 mod groupmsg;
 mod groupnet;
 mod invitations;
 mod lan;
+mod long_text;
 mod network_view;
 mod personal_chat;
+mod reactions;
 mod scoped;
 mod scoped_routes;
 // delivery check (D-94)
@@ -371,12 +374,32 @@ struct Summary {
     sent_datagram: bool,
 }
 
+/// The reply candidate a payload carries, if any (step R4). The gate in
+/// `prepare_text`/`prepare_secure` decides whether it is sealed; the sender's own link is
+/// saved from the candidate either way.
+fn reply_candidate_of(payload: &Payload) -> Option<pathweft_core::ReplyRef> {
+    match payload {
+        Payload::Text { reply, .. } => *reply,
+        _ => None,
+    }
+}
+
+/// A payload with any reply candidate left out (step R4 plain side).
+fn strip_reply_candidate(payload: Payload) -> Payload {
+    match payload {
+        Payload::Text { text, .. } => Payload::Text { text, reply: None },
+        other => other,
+    }
+}
+
 /// A text envelope ready to send (see `State::prepare_text`).
 struct PreparedText {
     packet: Envelope,
     /// The plain payload to keep sealed at rest beside a `Secure` envelope in the outbox, so a
     /// later slice can re-encrypt it; `None` for a plain envelope.
     inner: Option<Payload>,
+    /// The sealed envelope carries a reply link.
+    linked: bool,
     /// How the session this send started was keyed; `None` when it started none.
     started: Option<FirstFlight>,
     /// Gives the message number back if the send fails before any byte was written (only a direct
@@ -498,6 +521,18 @@ enum Body {
     },
     /// A payload-free `SessionAck` (never stored, never receipted; may have promoted a pending).
     SessionAck,
+    /// A kind this step does not handle yet (group reaction): committed with the session, then
+    /// ignored — no receipt, no event, nothing saved.
+    Ignored,
+    /// A personal reaction (step R5): applied (or confirmed-and-ignored) before the commit;
+    /// `receipt` confirms it when the save landed, `changed` says the extras changed.
+    Reaction {
+        receipt: Option<Uuid>,
+        changed: bool,
+    },
+    /// A `Features` message (step R2): the version was raised and an answer is owed. Never
+    /// receipted.
+    Features,
     Group {
         group: NodeId,
         answer: Option<Uuid>,
@@ -1152,6 +1187,24 @@ pub(crate) struct State {
     direct: Arc<direct_check::DirectState>,
     /// One personal conversation is deleted at a time (E-49).
     chat_deletion: Mutex<()>,
+    /// Per-chat reply links, reactions and unconfirmed sends (0.3.23 step R3). A damaged
+    /// chat file opens empty inside it and never stops the node.
+    chat_extras: Arc<crate::chat_extras::ChatExtras>,
+    /// `Features` throttle and version-proof times (0.3.23 step R2), saved across restarts.
+    features: Arc<features::FeaturesThrottle>,
+    /// Wakes the `features.rs` job: something there is due now.
+    features_wake: Notify,
+    /// One `features_tick` at a time.
+    features_pass: tokio::sync::Mutex<()>,
+    /// Owner reaction intents waiting out their 2 s of rest (step R5): (emoji, generation)
+    /// per (contact, message). Memory only; a restart drops an unsent intent.
+    reaction_intents: Mutex<HashMap<(NodeId, Uuid), (u8, u64)>>,
+    /// Reaction send times in the last minute (step R5 sender limit, 30 a minute in total).
+    reaction_out_times: Mutex<std::collections::VecDeque<u64>>,
+    /// Reaction arrival times per sender (step R5 receiver limit, 60 an hour per person).
+    reaction_in_times: Mutex<HashMap<NodeId, std::collections::VecDeque<u64>>>,
+    /// The reaction debounce in milliseconds (2 s; tests lower it).
+    reaction_debounce_ms: AtomicU64,
     apps: Option<Arc<Mutex<Registry>>>,
     // Desktop queue holds this from authentication through save, revoke through cancellation.
     app_queue_lock: tokio::sync::Mutex<()>,
@@ -1450,6 +1503,29 @@ impl State {
             .set_telemetry(Arc::clone(&check.telemetry));
         // iroh trial (D-97): own sealed store; off unless its own switch says on.
         let direct = direct_check::DirectState::open(&config.control_socket, owner, &identity);
+        // What peers can do, remembered on disk (T3): seed the probe state from it. A damaged
+        // or newer file starts empty inside `open`; it never stops the node.
+        let groupmsg = groupmsg::Runtime::new(Arc::clone(&groups.message_outboxes));
+        groupmsg.seed_peer_features(crate::peer_features::PeerFeatures::open(
+            &config.control_socket,
+            owner,
+        ));
+        let chat_extras = crate::chat_extras::ChatExtras::open(
+            crate::chat_extras::ChatExtras::directory_for(&config.control_socket)?,
+            owner,
+        )?;
+        // Files of groups this node no longer knows (forgotten while it was stopped) are
+        // removed now, not left for ever. Personal chats are not reconciled: the saved
+        // chat-deletion record covers them, and a contact missing from a desktop config
+        // keeps their messages and extras.
+        chat_extras.reconcile(&groups.held_groups().into_iter().collect());
+        // What peers can do, remembered on disk (T3): seed the probe state from it. A damaged
+        // or newer file starts empty inside `open`; it never stops the node.
+        let groupmsg = groupmsg::Runtime::new(Arc::clone(&groups.message_outboxes));
+        groupmsg.seed_peer_features(crate::peer_features::PeerFeatures::open(
+            &config.control_socket,
+            owner,
+        ));
         Ok(Self {
             name: config.name.clone(),
             group_network: groupnet::Network::open(
@@ -1457,7 +1533,7 @@ impl State {
                 identity.id(),
                 config.public_relay,
             )?,
-            groupmsg: groupmsg::Runtime::new(Arc::clone(&groups.message_outboxes)),
+            groupmsg,
             scoped_routes,
             scoped_live: scoped::ScopedLive::default(),
             scoped_sent: AtomicU64::new(0),
@@ -1505,6 +1581,14 @@ impl State {
             // iroh trial (D-97)
             direct,
             chat_deletion: Mutex::new(()),
+            chat_extras,
+            features: features::FeaturesThrottle::open(&config.control_socket, owner),
+            features_wake: Notify::new(),
+            features_pass: tokio::sync::Mutex::new(()),
+            reaction_intents: Mutex::new(HashMap::new()),
+            reaction_out_times: Mutex::new(std::collections::VecDeque::new()),
+            reaction_in_times: Mutex::new(HashMap::new()),
+            reaction_debounce_ms: AtomicU64::new(reactions::DEBOUNCE_MS),
             apps: None,
             app_queue_lock: tokio::sync::Mutex::new(()),
             outbox_wake: Notify::new(),
@@ -1674,6 +1758,10 @@ impl State {
     async fn contact_block(&self, contact: NodeId) -> Result<Value> {
         // Blocks before outbox, as for queue saves. The worker and a repeated block must
         // not see this block until the command that added it has counted its sweep (E-47).
+        if let Some(features) = self.groupmsg.peer_features() {
+            features.forget_contact(contact);
+        }
+        self.groupmsg.forget_contact_support(contact);
         let (added, cancel) = {
             let mut blocks = self.blocks.lock().unwrap();
             let mut outbox = self.outbox.lock().unwrap();
@@ -1877,6 +1965,10 @@ impl State {
             contact != self.identity.id(),
             "cannot delete your own identity"
         );
+        if let Some(features) = self.groupmsg.peer_features() {
+            features.forget_contact(contact);
+        }
+        self.groupmsg.forget_contact_support(contact);
         self.internet_revoke(contact, Some(false)).await?;
         let now = outbox::now_ms().unwrap_or(0);
         let cancelled = self
@@ -2755,6 +2847,22 @@ impl State {
             if due.is_ok_and(|due| due > 0) {
                 self.outbox_wake.notify_one();
             }
+        }
+    }
+
+    /// E-115: a route set by hand to `contact` just changed. What waits for them goes out
+    /// on the new route now, not after the rest of its pause on the old one.
+    fn route_changed(&self, contact: NodeId) {
+        let Ok(now) = outbox::now_ms() else {
+            return;
+        };
+        let due = self
+            .outbox
+            .lock()
+            .unwrap()
+            .contact_route_changed(contact, now);
+        if due.is_ok_and(|due| due > 0) {
+            self.outbox_wake.notify_one();
         }
     }
 
@@ -3706,6 +3814,8 @@ impl State {
                 .context("sender has no pinned contact key")?;
             let payload = self.identity.open_authenticated(key, &packet)?;
             self.contact_reconnected(packet.source, link, false);
+            // Its session may speak now: a question that could not go may go at the next pass.
+            self.features.heard_from(packet.source);
             if self.contact(&packet.source).is_some()
                 && let Ok(now) = outbox::now_ms()
             {
@@ -4060,6 +4170,11 @@ impl State {
                         applied,
                         ResetApplied::ActiveLost { .. } | ResetApplied::RetiredDropped
                     ) {
+                        // Review H1b: the session this proof was gathered on is gone, so the
+                        // saved version 3 is no longer proof the peer takes the new forms.
+                        // Clearing it closes the reply/reaction gate until a fresh probe or
+                        // Features message proves the version again.
+                        self.features.forget_session(contact);
                         // The session is saved before any entry is rewritten. A failure here
                         // leaves the orphans for the next driver pass (every 60 seconds).
                         if self
@@ -4456,7 +4571,7 @@ impl State {
                 );
                 break;
             }
-            if self.reencrypt_entry(sessions, guard, contact, key, &entry)? {
+            if self.reencrypt_entry(sessions, guard, contact, key, &entry, false)? {
                 done += 1;
             }
             #[cfg(test)]
@@ -4475,6 +4590,7 @@ impl State {
         contact: NodeId,
         key: PublicKey,
         entry: &outbox::SecureEntry,
+        keep_attempts: bool,
     ) -> Result<bool> {
         let now_ms = outbox::now_ms()?;
         let session_now_ms = self.session_now_ms()?;
@@ -4491,8 +4607,18 @@ impl State {
         {
             return Ok(false);
         }
-        let inner = Inner::from_payload(entry.message_id, &payload)
+        let mut inner = Inner::from_payload(entry.message_id, &payload)
             .context("only text can be re-encrypted")?;
+        // Review H1/H1b safety net: stored payloads are plain since the outbox fix, but an
+        // entry saved by an older build of this branch could still carry a link. Never seal
+        // it onto a session whose gate is closed now (for example after the proof was cleared
+        // by a session reset): the receiver dedups by inner id if it already saw the text.
+        if let Inner::Text { reply, .. } = &mut inner
+            && reply.is_some()
+            && !self.peer_takes_new_forms(contact)
+        {
+            *reply = None;
+        }
         let plaintext = inner.to_bytes()?;
         if self
             .ensure_session_locked(sessions, guard, contact, key, session_now_ms)?
@@ -4554,6 +4680,7 @@ impl State {
             packet,
             deposit,
             now_ms,
+            keep_attempts,
         )?;
         if replaced {
             self.counters
@@ -4566,6 +4693,34 @@ impl State {
             self.outbox_wake.notify_one();
         }
         Ok(replaced)
+    }
+
+    /// Review H1b: reseal one waiting entry in its stored plain form on the current session,
+    /// keeping the same inner message id. Used when the first receipt query went unanswered:
+    /// the receiver may have dropped the first flight as malformed (a reply-carrying form an
+    /// older phone cannot read), so the text goes out again without the link; a receiver that
+    /// did take the first flight dedups by inner id and keeps its quote. The stored payload
+    /// is plain since review H1, so this is the re-encryption seal with the plain payload.
+    /// Returns true when the entry's envelope was replaced.
+    async fn reseal_entry_plain(&self, contact: NodeId, message_id: Uuid) -> Result<bool> {
+        let Some(sessions) = &self.sessions else {
+            return Ok(false);
+        };
+        let Some(key) = self.contact(&contact) else {
+            return Ok(false);
+        };
+        let entry = self
+            .outbox
+            .lock()
+            .unwrap()
+            .secure_entries(contact, outbox::now_ms()?)
+            .into_iter()
+            .find(|entry| entry.message_id == message_id);
+        let Some(entry) = entry else {
+            return Ok(false);
+        };
+        let guard = sessions.lock(contact).await?;
+        self.reencrypt_entry(sessions, &guard, contact, key, &entry, true)
     }
 
     /// Test hook: when a test armed `queue_pause`, the queued send stops here (after the
@@ -4652,9 +4807,13 @@ impl State {
             }
         }
         check_group()?;
+        // Step R4 gate, plain side: a plain envelope is the 0.3.22 form byte for byte, so a
+        // reply candidate is always left out here. The secure side decides under the lock.
+        let payload = strip_reply_candidate(payload);
         Ok(PreparedText {
             packet: self.identity.seal(key, payload)?,
             inner: None,
+            linked: false,
             started: None,
             unsent: None,
             guard: None,
@@ -4674,6 +4833,24 @@ impl State {
             Payload::ContactMailbox(update) => update.id()?,
             _ => Uuid::new_v4(),
         };
+        // Step R4 gate, secure side: THE decision whether a reply candidate is sealed, taken
+        // here under the contact's session lock and before sealing. Only a contact with saved
+        // version 3 or higher (fresh proof) takes the link; anyone else gets the ordinary
+        // text with no field, byte-identical to 0.3.22.
+        // Review H1: what is kept at rest (outbox, then history) is ALWAYS the plain form
+        // (`reply: None`), which 0.3.22 can read too (0.3.24 already reads the field); the link lives only in the chat-extras file
+        // and is added here, when sealing the first time. A resend retransmits this envelope;
+        // a re-encryption seals the stored plain payload (and step H1b reseals plain after an
+        // unanswered receipt query), so no path can put the field in front of a phone that
+        // cannot read it merely because it was saved.
+        let payload = match payload {
+            Payload::Text {
+                text,
+                reply: Some(_),
+            } if !self.peer_takes_new_forms(to) => Payload::Text { text, reply: None },
+            other => other,
+        };
+        let linked = reply_candidate_of(&payload).is_some();
         let inner =
             Inner::from_payload(id, &payload).context("payload has no secure message form")?;
         let plaintext = inner.to_bytes()?;
@@ -4709,7 +4886,10 @@ impl State {
         let unsent = sealed.unsent;
         Ok(PreparedText {
             packet,
-            inner: Some(payload),
+            // At rest always plain (review H1); the sealed envelope above carries the gate's
+            // decision for this first flight.
+            inner: Some(strip_reply_candidate(payload)),
+            linked,
             started,
             unsent: Some(unsent),
             guard: (!matches!(destination, Destination::Direct)).then_some(guard),
@@ -4775,6 +4955,34 @@ impl State {
         inner_len: usize,
         destination: &Destination,
     ) -> Result<()> {
+        let (ttl_ms, app) = match destination {
+            Destination::Direct => return Ok(()),
+            Destination::Outbox { ttl_ms, .. } => (*ttl_ms, None),
+            Destination::AppOutbox { ttl_ms, channel } => (*ttl_ms, Some(channel)),
+        };
+        let entry_bytes = self.worst_entry_bytes(key, id, inner_len, destination)?;
+        self.outbox
+            .lock()
+            .unwrap()
+            .check_room(ttl_ms, Some(entry_bytes + 1_000), app)
+    }
+
+    /// The widest one outbox entry for a `Secure` inner message of `inner_len` bytes (the first
+    /// flight, every ciphertext byte three digits wide), plus its mailbox copy when one is
+    /// wanted. Sealing the copy here is also the check that it fits at all. Zero for a direct
+    /// send, which has no entry.
+    fn worst_entry_bytes(
+        &self,
+        key: PublicKey,
+        id: Uuid,
+        inner_len: usize,
+        destination: &Destination,
+    ) -> Result<usize> {
+        let target = match destination {
+            Destination::Direct => return Ok(0),
+            Destination::Outbox { target, .. } => target.as_ref(),
+            Destination::AppOutbox { .. } => None,
+        };
         let header = Header {
             ratchet_pub: [1; 32],
             pn: u32::MAX,
@@ -4790,20 +4998,12 @@ impl State {
             id,
         )?;
         worst.ciphertext.fill(255);
-        let (ttl_ms, target, app) = match destination {
-            Destination::Direct => return Ok(()),
-            Destination::Outbox { ttl_ms, target } => (*ttl_ms, target.as_ref(), None),
-            Destination::AppOutbox { ttl_ms, channel } => (*ttl_ms, None, Some(channel)),
-        };
         let mut entry_bytes = serde_json::to_vec(&worst)?.len() + 6_000;
         if let Some((relay, label)) = target {
             let deposit = Deposit::new(*relay, *label, key, &worst)?;
             entry_bytes += serde_json::to_vec(&deposit)?.len();
         }
-        self.outbox
-            .lock()
-            .unwrap()
-            .check_room(ttl_ms, Some(entry_bytes + 1_000), app)
+        Ok(entry_bytes)
     }
 
     /// A `Secure` message from a pinned contact (`packet` is the original envelope, which for a
@@ -5226,6 +5426,42 @@ impl State {
                             ack_due: ack_due_session,
                         })
                     }
+                    Body::Ignored => Ok(SecureOutcome::Done {
+                        answer: None,
+                        group: None,
+                        group_receipt: false,
+                        check_receipt: false,
+                        via,
+                        ack_due: ack_due_session,
+                    }),
+                    Body::Reaction { receipt, changed } => {
+                        // Step R5: the save already landed under the lock. The event never
+                        // rings and never counts as unread (it is not a message arrival);
+                        // the confirmation goes out only now.
+                        if changed {
+                            self.emit("chat_extras_changed", json!({"contact": contact}));
+                        }
+                        if let Some(receipt_id) = receipt {
+                            self.send_reaction_receipt(key, contact, via, receipt_id)
+                                .await;
+                        }
+                        Ok(SecureOutcome::Done {
+                            answer: None,
+                            group: None,
+                            group_receipt: false,
+                            check_receipt: false,
+                            via,
+                            ack_due: ack_due_session,
+                        })
+                    }
+                    Body::Features => Ok(SecureOutcome::Done {
+                        answer: None,
+                        group: None,
+                        group_receipt: false,
+                        check_receipt: false,
+                        via,
+                        ack_due: ack_due_session,
+                    }),
                     Body::SessionAck => {
                         // Payload-free confirmation: never stored, never receipted.
                         self.counters
@@ -5510,6 +5746,8 @@ impl State {
                         Ok(Inner::Text { .. }
                             | Inner::Receipt { .. }
                             | Inner::ReceiptRequest { .. }
+                            | Inner::Reaction { .. }
+                            | Inner::Features { .. }
                             | Inner::SessionAck {})
                     ) && !(self.check.hook2_allows()
                         && self.receive_contact(&packet.source).is_some()
@@ -5533,6 +5771,11 @@ impl State {
             // An internet offer is a direct, established-session exchange
             // only: on mailbox pickup it is ignored and never answered.
             Ok(Inner::InternetOffer { .. }) => endpoint.is_none(),
+            // Reactions and features are direct-session exchanges only (step R1 ignores them;
+            // a mailbox copy is never consumed for one).
+            Ok(Inner::Reaction { .. } | Inner::GroupReaction { .. } | Inner::Features { .. }) => {
+                endpoint.is_none()
+            }
             Ok(Inner::GroupEvents { group_id, .. } | Inner::GroupHave { group_id, .. }) => {
                 if self
                     .group_exchange_contact(group_id, packet.source)
@@ -5749,7 +5992,20 @@ impl State {
                 // A log row confirmed here was allowed by the filter's answer,
                 // carried out in `receipt_log`; the personal-row half below is
                 // unchanged (and short-circuited away for a log row).
-                if !internet_origin()
+                // Step R5: a receipt naming a pending reaction of this chat confirms that send
+                // (checked before the outbox; reaction ids are never outbox rows). The change
+                // is in memory here and saved behind the debounce on a blocking thread.
+                let reaction_chat = crate::chat_extras::ChatId::personal(packet.source);
+                let reaction_receipt = self
+                    .chat_extras
+                    .pending(reaction_chat)
+                    .iter()
+                    .any(|row| row.id == message_id && row.awaiting.contains(&packet.source));
+                if reaction_receipt {
+                    self.chat_extras
+                        .confirm_pending(reaction_chat, message_id, packet.source);
+                    let _ = self.chat_extras.save(reaction_chat).await;
+                } else if !internet_origin()
                     || receipt_log.load(Ordering::Relaxed)
                     || self.internet_receipt_target(packet.source, message_id)
                 {
@@ -5769,6 +6025,44 @@ impl State {
                 },
             },
             Inner::SessionAck {} => Body::SessionAck,
+            // Step R1: reactions are not handled yet (step R5); a `GroupReaction` waits for
+            // groups. Committed with the session and ignored: no receipt, no event, nothing
+            // saved. A `Text` with a `reply` needs no arm: its payload below drops the link, so
+            // it is handled as an ordinary text for now (step R4 saves the link).
+            Inner::GroupReaction { .. } => Body::Ignored,
+            Inner::Reaction {
+                id: reaction_id,
+                to,
+                mine,
+                emoji,
+                n,
+            } => {
+                // Step R5: only from exactly the pinned, unblocked contact on its authenticated
+                // session (a blocked contact's non-group kinds are already filtered above).
+                // Receiving a reaction proves version 3. Over the hourly limit the change is
+                // dropped whole: no receipt, no store change.
+                if self.is_blocked(&packet.source) || self.contact(&packet.source) != Some(key) {
+                    return Ok(SecureStep::Blocked);
+                }
+                self.features_raise(packet.source, features::FEATURES_VERSION);
+                if !self.reaction_admit_in(packet.source) {
+                    Body::Ignored
+                } else {
+                    let (receipt, changed) = self
+                        .receive_reaction(packet.source, reaction_id, to, mine, emoji, n)
+                        .await;
+                    Body::Reaction { receipt, changed }
+                }
+            }
+            Inner::Features { version } => {
+                // Step R2: only from exactly the pinned, unblocked contact on its authenticated
+                // session. Raises the saved version (never lowers) and owes an answer.
+                if self.is_blocked(&packet.source) || self.contact(&packet.source) != Some(key) {
+                    return Ok(SecureStep::Blocked);
+                }
+                self.features_receive(packet.source, version);
+                Body::Features
+            }
             Inner::InternetOffer { record, answer, .. } => {
                 // D-95: only from exactly the pinned, unblocked contact on
                 // its authenticated session (the key the session accepted).
@@ -5861,6 +6155,12 @@ impl State {
                 }
             }
             text_inner => {
+                // Step R4: take the reply link out before `into_payload` drops it, so the
+                // stored text stays the ordinary form.
+                let received_reply = match &text_inner {
+                    Inner::Text { reply, .. } => *reply,
+                    _ => None,
+                };
                 let (id, inner_payload) = text_inner
                     .into_payload()
                     .context("a text inner message has a payload")?;
@@ -5885,6 +6185,12 @@ impl State {
                         unconfirmed,
                     );
                     let accepted = result.inspect_err(|error| self.note_inbox_refusal(error))?;
+                    // Step R4: the link is saved only for a text the inbox took as new, so a
+                    // contact cannot add a quote to a message already held.
+                    if let (Acceptance::New { .. }, Some(reply)) = (&accepted, received_reply) {
+                        self.save_received_reply_link(packet.source, id, reply)
+                            .await;
+                    }
                     match accepted {
                         Acceptance::New { .. } => Seen::No,
                         Acceptance::Forgotten => Seen::Forgotten,
@@ -6322,6 +6628,76 @@ impl State {
             (100..=10_000).contains(&timeout_ms),
             "timeout_ms must be 100..10000"
         );
+        // The owner's own text over one ordinary message goes as several ordinary messages,
+        // each sent and confirmed in order (0.3.23). An app text never splits.
+        if let Payload::Text { text, reply } = &payload
+            && text.len() > pathweft_core::MAX_TEXT_BYTES
+        {
+            let parts = crate::text_split::split_text(text)?;
+            let count = parts.len();
+            // A split reply carries its link on the first part only (merge with 0.3.23).
+            let first_reply = *reply;
+            let mut summaries = Vec::with_capacity(count);
+            for (index, part) in parts.into_iter().enumerate() {
+                let part_reply = if index == 0 { first_reply } else { None };
+                match Box::pin(self.send_text(
+                    to,
+                    Payload::Text {
+                        text: part,
+                        reply: part_reply,
+                    },
+                    timeout_ms,
+                ))
+                .await
+                {
+                    Ok(summary) => summaries.push(summary),
+                    Err(error) if summaries.is_empty() => return Err(error),
+                    Err(error) => {
+                        // The first part was confirmed, so its link is saved too (split reply).
+                        if let (Some(first), Some(reply)) = (summaries.first(), &first_reply)
+                            && let Some(first_id) = first["message_id"]
+                                .as_str()
+                                .and_then(|id| Uuid::parse_str(id).ok())
+                        {
+                            self.save_own_reply_link(to, first_id, *reply, false).await;
+                        }
+                        let delivered: Vec<String> = summaries
+                            .iter()
+                            .map(|summary| {
+                                summary["message_id"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .to_owned()
+                            })
+                            .collect();
+                        return Err(anyhow!(
+                            "sent {} of {count} parts ({}); part {} failed: {error}",
+                            delivered.len(),
+                            delivered.join(", "),
+                            delivered.len() + 1
+                        ));
+                    }
+                }
+            }
+            // The sender's own link is keyed by the first part, which carries it (split reply).
+            if let (Some(first), Some(reply)) = (summaries.first(), &first_reply)
+                && let Some(first_id) = first["message_id"]
+                    .as_str()
+                    .and_then(|id| Uuid::parse_str(id).ok())
+            {
+                self.save_own_reply_link(to, first_id, *reply, false).await;
+            }
+            let mut returned = summaries.pop().unwrap_or(Value::Null);
+            returned["parts"] = json!(count);
+            returned["part_ids"] = json!(
+                summaries
+                    .iter()
+                    .chain(std::iter::once(&returned))
+                    .map(|summary| summary["message_id"].clone())
+                    .collect::<Vec<_>>()
+            );
+            return Ok(returned);
+        }
         self.refuse_blocked(&to)?;
         let key = self
             .contact(&to)
@@ -6333,6 +6709,12 @@ impl State {
             "pending-send limit reached"
         );
         let own_text = matches!(payload, Payload::Text { .. });
+        let candidate = reply_candidate_of(&payload);
+        if candidate.is_some() {
+            // A stale version-3 proof is asked about by the `features.rs` job, after this text
+            // has left; this send still goes by today's gate and waits for nothing.
+            self.features_wake.notify_one();
+        }
         let PreparedText {
             packet,
             started,
@@ -6341,12 +6723,20 @@ impl State {
         } = self
             .prepare_text(to, key, payload, &Destination::Direct)
             .await?;
+        let message_id = packet.id;
         let written = AtomicBool::new(false);
         let result = self
             .send_prepared(to, packet, started, timeout_ms, &written, own_text)
             .await;
         if result.is_err() && !written.load(Ordering::SeqCst) {
             self.rollback_unsent(to, unsent).await;
+        }
+        // Review nit: save the sender's own link also when the send timed out after writing
+        // (the text may already be with the peer; a resend is deduped there by inner id).
+        if (result.is_ok() || written.load(Ordering::SeqCst))
+            && let Some(reply) = candidate
+        {
+            self.save_own_reply_link(to, message_id, reply, false).await;
         }
         result
     }
@@ -6977,6 +7367,15 @@ impl State {
             .await?;
         self.groupmsg.reconciled_remove(group);
         drop(commit);
+        // The group's extras go only now that the forget itself succeeded: deleting them
+        // first would lose reactions and links for a group that stays when the forget is
+        // refused (an operation running, an invitation held). A crash between the group
+        // forget and this line leaves the extras file behind, which startup `reconcile`
+        // removes because the group is then unknown.
+        let _ = self
+            .chat_extras
+            .forget(crate::chat_extras::ChatId::group(group))
+            .await;
         for (group, peer) in cleared {
             self.scoped_scope_ended(peer, group).await;
         }
@@ -7255,18 +7654,26 @@ impl State {
                 message,
                 timeout_ms,
                 channel,
+                reply,
             } => {
-                self.send_text(to, Payload::text(message, channel), timeout_ms)
-                    .await
+                async {
+                    let payload = self.owner_text_payload(to, message, channel, reply)?;
+                    self.send_text(to, payload, timeout_ms).await
+                }
+                .await
             }
             Request::Queue {
                 to,
                 message,
                 ttl_ms,
                 channel,
+                reply,
             } => {
-                self.queue_text(to, Payload::text(message, channel), ttl_ms, None)
-                    .await
+                async {
+                    let payload = self.owner_text_payload(to, message, channel, reply)?;
+                    self.queue_text(to, payload, ttl_ms, None).await
+                }
+                .await
             }
             Request::QueueMailbox {
                 to,
@@ -7275,13 +7682,13 @@ impl State {
                 label,
                 ttl_ms,
                 channel,
+                reply,
             } => {
-                self.queue_text(
-                    to,
-                    Payload::text(message, channel),
-                    ttl_ms,
-                    Some((relay, label)),
-                )
+                async {
+                    let payload = self.owner_text_payload(to, message, channel, reply)?;
+                    self.queue_text(to, payload, ttl_ms, Some((relay, label)))
+                        .await
+                }
                 .await
             }
             Request::RegisterMailbox { label, public_key } => (|| -> Result<Value> {
@@ -7664,6 +8071,9 @@ impl State {
                     // Switching to a relay also matters: release any outstanding
                     // direct request, then wake recovery when a direct route returns.
                     self.catchup_link_changed(to);
+                    // E-115: waiting messages leave on the new route now instead of
+                    // waiting out their pause (or receipt wait) on the old one.
+                    self.route_changed(to);
                 }
                 result
                     .map(|_| json!({"destination":to,"via":via,"expected_peer":expected_peer}))
@@ -8156,6 +8566,19 @@ impl State {
         target: Option<(MailboxRelay, Uuid)>,
         app_channel: Option<AppChannel>,
     ) -> Result<(Value, Option<Value>)> {
+        // The owner's own text over one ordinary message goes as several ordinary messages
+        // (0.3.23); an app's text never splits and keeps the 512-byte limit.
+        if app_channel.is_none()
+            && let Payload::Text { text, reply } = &payload
+            && text.len() > pathweft_core::MAX_TEXT_BYTES
+        {
+            let text = text.clone();
+            let reply = *reply;
+            let (summary, _) = self
+                .queue_long_text(to, text, ttl_ms, hops, target, reply)
+                .await?;
+            return Ok((summary, None));
+        }
         self.refuse_blocked(&to)?;
         let key = self
             .contact(&to)
@@ -8190,13 +8613,21 @@ impl State {
         // a reset or promotion for this contact re-encrypts only entries already in the outbox, so
         // it must not run between the encryption and the save (E-26). Nothing below awaits (but the
         // test-only pause).
+        let candidate = reply_candidate_of(&payload);
+        if candidate.is_some() && app_channel.is_none() {
+            // A stale version-3 proof is asked about by the `features.rs` job, after this text
+            // has left; this send still goes by today's gate and waits for nothing.
+            self.features_wake.notify_one();
+        }
         let PreparedText {
             mut packet,
             inner,
+            linked,
             started,
             guard,
             ..
         } = self.prepare_text(to, key, payload, &destination).await?;
+        let message_id = packet.id;
         packet.remaining_hops = hops;
         let now = outbox::now_ms()?;
         // The pre-check made a refusal here unlikely, and one is a clean error plus a harmless gap
@@ -8250,6 +8681,11 @@ impl State {
             }
         };
         drop(guard);
+        // Step R4: this phone always keeps its own reply link, whatever the gate sealed.
+        if let Some(reply) = candidate {
+            self.save_own_reply_link(to, message_id, reply, linked)
+                .await;
+        }
         if let Some(first_flight) = started {
             owner_summary["first_flight"] = json!(first_flight);
         }
@@ -8668,6 +9104,7 @@ impl State {
                 PreparedText {
                     packet,
                     inner: None,
+                    linked: false,
                     started: None,
                     unsent: None,
                     guard: Some(guard),
@@ -8681,6 +9118,7 @@ impl State {
             PreparedText {
                 packet,
                 inner: None,
+                linked: false,
                 started: None,
                 unsent: None,
                 guard: None,
@@ -9873,6 +10311,31 @@ impl State {
                     )
                     .await;
             }
+            // Review H1b: the first receipt query went unanswered (we would not be redelivering
+            // otherwise). An older phone that dropped the first flight as malformed never
+            // answers it either. Reseal this entry once in its plain stored form, same inner
+            // id, before redelivering: the text then reaches that phone (deduped by inner id
+            // where the first flight did arrive). Only a text whose first seal carried a link is
+            // touched; every other one is redelivered as it was. The first flight is recognizable because a
+            // secure envelope's id is the inner id; a resealed entry's envelope id is new.
+            // Personal entries only; group copies never carried a link.
+            if group.is_none()
+                && entry.receipt_query_count() >= 1
+                && entry.has_secure_inner()
+                && entry.packet.id == entry.message_id()
+                && self.chat_extras.own_link_sealed(
+                    crate::chat_extras::ChatId::personal(entry.packet.destination),
+                    crate::chat_extras::TargetId::personal(entry.message_id()),
+                )
+                && self
+                    .reseal_entry_plain(entry.packet.destination, entry.message_id())
+                    .await
+                    .unwrap_or(false)
+            {
+                // The replacement turned the entry into a fresh queued transmission (and woke
+                // the worker); the next pass sends the plain reseal. Done for this pass.
+                return Ok(());
+            }
             let message_id = entry.message_id();
             return self
                 .redeliver(
@@ -10637,6 +11100,29 @@ impl Node {
         request: AppOperation,
     ) -> Response {
         self.request_for_host(channel, contacts, groups, false, request)
+            .await
+    }
+
+    /// One page of the owner's own group chat, up to 512 rows: the owner's own search reads a
+    /// whole group in one or two calls instead of one call per screen page (0.3.23). Owner only:
+    /// the caller is the built-in chat itself, never another app, whose pages stay at four rows.
+    pub async fn own_group_page(&self, group: NodeId, start: usize, limit: usize) -> Result<Value> {
+        let caller = GroupCaller::Host {
+            // The built-in chat's channel, as AppAccessProtocol.CHAT_CHANNEL in Kotlin.
+            channel: "com.pathweft.app".parse()?,
+            contacts: Vec::new(),
+            own_chat: true,
+        };
+        self.state
+            .app_group_read(
+                caller,
+                group,
+                groupmsg::ChatRead::Page {
+                    start,
+                    limit: limit.clamp(1, groupmsg::TEXTS_PAGE),
+                    since: None,
+                },
+            )
             .await
     }
 
@@ -11734,6 +12220,9 @@ async fn serve(
                     node.emit("sessions_error", json!({}));
                 }
                 reported_error = result.is_err();
+                // Step R5: resend due reactions. Best effort: a failure here is retried on the
+                // next tick and never stops the hello pass.
+                let _ = node.reactions_tick().await;
                 tokio::select! {
                     _ = async {
                         match node.next_scoped_hello() {
@@ -11743,6 +12232,20 @@ async fn serve(
                     } => {},
                     _ = sleep(HELLO_TICK) => {},
                     _ = node.hello_wake.notified() => {},
+                }
+            }
+        });
+    }
+    {
+        // Step R2: ask what a contact's app can do and answer when asked (`features.rs`). Its
+        // own short tick: two phones that have just met should know within seconds.
+        let node = state.clone();
+        background_jobs.spawn(async move {
+            loop {
+                let _ = node.features_tick().await;
+                tokio::select! {
+                    _ = sleep(features::FEATURES_TICK) => {},
+                    _ = node.features_wake.notified() => {},
                 }
             }
         });
@@ -12231,6 +12734,7 @@ mod tests {
     async fn queue_text(node: &Node, to: NodeId) -> Uuid {
         let response = node
             .request(Request::Queue {
+                reply: None,
                 channel: None,
                 to,
                 message: "durable private 🌍".into(),
@@ -12304,6 +12808,7 @@ mod tests {
         let (_directory, node) =
             test_node(peer.public_key(), reservation.local_addr().unwrap()).await;
         let queue = |to| Request::Queue {
+            reply: None,
             channel: None,
             to,
             message: "hello".into(),
@@ -12408,6 +12913,7 @@ mod tests {
         let m0 = a
             .node()
             .request(Request::Send {
+                reply: None,
                 to: b.id,
                 message: "plain before block".into(),
                 timeout_ms: 3000,
@@ -12424,6 +12930,7 @@ mod tests {
         let m1 = a
             .node()
             .request(Request::Send {
+                reply: None,
                 to: b.id,
                 message: "app before block".into(),
                 timeout_ms: 3000,
@@ -12482,6 +12989,7 @@ mod tests {
         let dropped_plain = a
             .node()
             .request(Request::Send {
+                reply: None,
                 to: b.id,
                 message: "plain while blocked".into(),
                 timeout_ms: 400,
@@ -12493,6 +13001,7 @@ mod tests {
         let dropped_app = a
             .node()
             .request(Request::Send {
+                reply: None,
                 to: b.id,
                 message: "app while blocked".into(),
                 timeout_ms: 400,
@@ -12506,6 +13015,7 @@ mod tests {
             .seal(
                 b.key,
                 Payload::Text {
+                    reply: None,
                     text: "redelivery while blocked".into(),
                 },
             )
@@ -12529,6 +13039,7 @@ mod tests {
             .seal(
                 b.key,
                 Payload::Text {
+                    reply: None,
                     text: "forged".into(),
                 },
             )
@@ -12571,6 +13082,7 @@ mod tests {
         let while_restarted = a
             .node()
             .request(Request::Send {
+                reply: None,
                 to: b.id,
                 message: "still blocked after restart".into(),
                 timeout_ms: 400,
@@ -12626,6 +13138,7 @@ mod tests {
         let after_plain = a
             .node()
             .request(Request::Send {
+                reply: None,
                 to: b.id,
                 message: "after unblock".into(),
                 timeout_ms: 3000,
@@ -12636,6 +13149,7 @@ mod tests {
         let after_app = a
             .node()
             .request(Request::Send {
+                reply: None,
                 to: b.id,
                 message: "app after unblock".into(),
                 timeout_ms: 3000,
@@ -12723,6 +13237,7 @@ mod tests {
         let first = a
             .node()
             .request(Request::Send {
+                reply: None,
                 to: b.id,
                 message: "secure before block".into(),
                 timeout_ms: 3000,
@@ -12743,6 +13258,7 @@ mod tests {
         let blocked_send = a
             .node()
             .request(Request::Send {
+                reply: None,
                 to: b.id,
                 message: "secure while blocked".into(),
                 timeout_ms: 400,
@@ -12773,6 +13289,7 @@ mod tests {
         let (_directory, node) =
             test_node(peer.public_key(), reservation.local_addr().unwrap()).await;
         let queue = |ttl_ms| Request::Queue {
+            reply: None,
             to: peer.id(),
             message: "long".into(),
             ttl_ms,
@@ -12858,6 +13375,7 @@ mod tests {
         let first = a
             .node()
             .request(Request::Send {
+                reply: None,
                 to: b.id,
                 message: "before the block".into(),
                 timeout_ms: 3000,
@@ -12902,6 +13420,7 @@ mod tests {
         let replies = vec![
             a.node()
                 .request(Request::Send {
+                    reply: None,
                     to: b.id,
                     message: "blocked send".into(),
                     timeout_ms: 3000,
@@ -12910,6 +13429,7 @@ mod tests {
                 .await,
             a.node()
                 .request(Request::Queue {
+                    reply: None,
                     to: b.id,
                     message: "blocked queue".into(),
                     ttl_ms: 60_000,
@@ -12918,6 +13438,7 @@ mod tests {
                 .await,
             a.node()
                 .request(Request::QueueMailbox {
+                    reply: None,
                     to: b.id,
                     message: "blocked mailbox".into(),
                     relay,
@@ -12998,6 +13519,7 @@ mod tests {
         let after = a
             .node()
             .request(Request::Send {
+                reply: None,
                 to: b.id,
                 message: "after the block".into(),
                 timeout_ms: 3000,
@@ -13008,6 +13530,7 @@ mod tests {
         assert!(
             a.node()
                 .request(Request::Queue {
+                    reply: None,
                     to: b.id,
                     message: "queued after".into(),
                     ttl_ms: 60_000,
@@ -13040,6 +13563,7 @@ mod tests {
         let sent = a
             .node()
             .request(Request::Send {
+                reply: None,
                 to: b.id,
                 message: "app hello".into(),
                 timeout_ms: 3000,
@@ -13685,6 +14209,7 @@ mod tests {
         let m_plain = a
             .node()
             .request(Request::QueueMailbox {
+                reply: None,
                 to: b.id,
                 message: "mailbox plain while blocked".into(),
                 relay: relay_ref,
@@ -13697,6 +14222,7 @@ mod tests {
         let m_app = a
             .node()
             .request(Request::QueueMailbox {
+                reply: None,
                 to: b.id,
                 message: "mailbox app while blocked".into(),
                 relay: relay_ref,
@@ -14219,6 +14745,7 @@ mod tests {
         let queued = a
             .node()
             .request(Request::QueueMailbox {
+                reply: None,
                 to: b.id,
                 message: "cancelled in the window".into(),
                 relay: relay_ref,
@@ -14887,7 +15414,13 @@ mod tests {
                 .await
                 .ok
         );
-        wait_for_outbox(&restarted, id, "delivered").await;
+        // 30 s, as in `wait_for_outbox_30`: this test measures restart and
+        // persistence, not scheduling, and must not end while a recovery is
+        // still under way on a loaded machine (E-115). The state waited for
+        // is the same. (If a stranger has taken the freed old port, the
+        // changed route above wakes the message instead of letting it wait
+        // out the receipt pause on the old route.)
+        wait_for_outbox_30(&restarted, id, "delivered").await;
         assert_eq!(receiving.status()["delivered_texts"], 1);
         wait_counter(&restarted, "receipts", 1).await;
         assert_eq!(restarted.status()["receipts"], 1);
@@ -14903,6 +15436,121 @@ mod tests {
         assert_eq!(receiving.status()["delivered_texts"], 1);
         again.shutdown().await.unwrap();
         receiving.shutdown().await.unwrap();
+    }
+
+    // E-115: hold the old route's port with a stranger after the first node's
+    // refused try, restart (the try now reaches the stranger and stays
+    // `in_flight`), then change the route. The changed route must wake the
+    // message at once: a receipt query on the new route, then a redelivery
+    // after the usual 1 s recovery pause — not the full 10 s receipt wait
+    // for a route that has just been abandoned.
+    async fn stranger_holding_old_route(rubbish: bool) {
+        let peer = Identity::generate().unwrap();
+        let reservation = TcpListener::bind(default_listen()).await.unwrap();
+        let via = reservation.local_addr().unwrap();
+        let (directory, node) = test_node(peer.public_key(), via).await;
+        drop(reservation);
+        let id = queue_text(&node, peer.id()).await;
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let list = node.state.outbox.lock().unwrap().list();
+                let entry = &list["entries"][0];
+                if entry["attempts"].as_u64().unwrap_or(0) >= 1 && entry["state"] == "queued" {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        node.shutdown().await.unwrap();
+        let listener = TcpListener::bind(via).await.unwrap();
+        let stranger = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                if rubbish {
+                    let _ = stream.try_write(b"rubbish-not-a-frame-rubbish-not-a-frame");
+                }
+                held.push(stream);
+            }
+        });
+        let restarted = Node::start(
+            Config::read(&directory.0.join("config.json")).unwrap(),
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+        wait_for_outbox(&restarted, id, "in_flight").await;
+        let owner_key = restarted.state.identity.public_key();
+        let recipient = TestDirectory(PathBuf::from(format!(
+            "/tmp/pw-recipient-{}",
+            Uuid::new_v4()
+        )));
+        storage::private_directory(&recipient.0).unwrap();
+        storage::save_identity(&recipient.0.join("identity.json"), &peer).unwrap();
+        let receiving = Node::start(
+            Config {
+                name: "recipient".into(),
+                identity: recipient.0.join("identity.json"),
+                control_socket: recipient.0.join("control.sock"),
+                listen: default_listen(),
+                relay: false,
+                contacts: vec![owner_key],
+                routes: vec![Route {
+                    destination: owner_key.node_id(),
+                    via: restarted.state.listen,
+                    expected_peer: None,
+                }],
+                links: Vec::new(),
+                discovery: false,
+                powered: true,
+                mailbox: None,
+                pickup: None,
+                mailbox_route: None,
+                mailbox_route_contacts: Vec::new(),
+                feeds: None,
+                forward_secrecy: false,
+                strict_contacts: Vec::new(),
+                protected_links: false,
+                public_relay: false,
+                adapter_socket: None,
+            },
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            restarted.state.outbox.lock().unwrap().list()["entries"][0]["state"],
+            "in_flight",
+            "the try to the stranger must still be waiting for its receipt"
+        );
+        assert!(
+            restarted
+                .request(Request::Route {
+                    to: peer.id(),
+                    via: receiving.state.listen,
+                    expected_peer: None,
+                })
+                .await
+                .ok
+        );
+        // Without the wake this takes ~11 s (the 10 s receipt wait from the
+        // try, then the 1 s recovery pause), past the bound below.
+        wait_for_outbox_within(&restarted, id, "delivered", Duration::from_secs(5)).await;
+        assert_eq!(receiving.status()["delivered_texts"], 1);
+        restarted.shutdown().await.unwrap();
+        receiving.shutdown().await.unwrap();
+        stranger.abort();
+    }
+
+    #[tokio::test]
+    async fn a_silent_stranger_on_the_old_route_does_not_delay_a_changed_route() {
+        stranger_holding_old_route(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_rubbish_answering_stranger_on_the_old_route_does_not_delay_a_changed_route() {
+        stranger_holding_old_route(true).await;
     }
 
     #[tokio::test]
@@ -15072,6 +15720,7 @@ mod tests {
             .seal(
                 other.public_key(),
                 Payload::Text {
+                    reply: None,
                     text: "must not enter the inbox".into(),
                 },
             )
@@ -15155,7 +15804,14 @@ mod tests {
         let expected = message.clone();
         let sending = tokio::spawn(async move {
             state
-                .send_text(to, Payload::Text { text: message }, 2000)
+                .send_text(
+                    to,
+                    Payload::Text {
+                        reply: None,
+                        text: message,
+                    },
+                    2000,
+                )
                 .await
         });
         wait_for_connect_retry(&node).await;
@@ -15171,7 +15827,10 @@ mod tests {
         assert_eq!(
             peer.open(node.state.identity.public_key(), &packet)
                 .unwrap(),
-            Payload::Text { text: expected }
+            Payload::Text {
+                reply: None,
+                text: expected
+            }
         );
         assert!(!sending.is_finished(), "a successful write is not delivery");
         let receipt = peer
@@ -15212,6 +15871,7 @@ mod tests {
                 .send_text(
                     peer.id(),
                     Payload::Text {
+                        reply: None,
                         text: "expire".into()
                     },
                     350
@@ -15247,6 +15907,7 @@ mod tests {
                 .send_text(
                     peer.id(),
                     Payload::Text {
+                        reply: None,
                         text: "cancel".into(),
                     },
                     2000,
@@ -15279,6 +15940,7 @@ mod tests {
                 .send_text(
                     peer.id(),
                     Payload::Text {
+                        reply: None,
                         text: "once".into(),
                     },
                     350,
@@ -15316,6 +15978,7 @@ mod tests {
                 .send_text(
                     peer.id(),
                     Payload::Text {
+                        reply: None,
                         text: "cancel me".into(),
                     },
                     10_000,
@@ -15348,6 +16011,7 @@ mod tests {
                 wire::write(
                     &mut stream,
                     &Request::Send {
+                        reply: None,
                         channel: None,
                         to,
                         message: "concurrent delivery".into(),
@@ -15407,6 +16071,7 @@ mod tests {
         wire::write(
             &mut control,
             &Request::Send {
+                reply: None,
                 channel: None,
                 to: peer.id(),
                 message: "stop while pending".into(),
@@ -15480,7 +16145,10 @@ mod tests {
             mailbox::routed::Network::new().0,
         )
         .unwrap();
-        let text = |text: &str| Payload::Text { text: text.into() };
+        let text = |text: &str| Payload::Text {
+            reply: None,
+            text: text.into(),
+        };
         let genuine = a.seal(victim_key, text("from A")).unwrap();
         let decoy = b
             .seal_with_id(victim_key, text("from B"), genuine.id)
@@ -15756,6 +16424,7 @@ mod tests {
         async fn send(&self, to: &Peer, text: &str, timeout_ms: u64) -> Response {
             self.node()
                 .request(Request::Send {
+                    reply: None,
                     channel: None,
                     to: to.id,
                     message: text.into(),
@@ -17813,6 +18482,7 @@ mod tests {
     // ----- forward secrecy slice 2: hello keys and sessions -----
 
     // E-19: public relays are dedicated devices only (`src/node/tests/public_relay.rs`).
+    mod features;
     mod group_catchup;
     mod group_chat_order;
     mod group_invite_receipt;
@@ -17826,12 +18496,16 @@ mod tests {
     mod group_state;
     mod group_status;
     mod lan_neighbours;
+    mod long_text;
     mod moves;
     mod network_view;
     mod own_messages;
+    mod peer_features;
     mod personal_chat;
     mod public_relay;
     mod quick_return;
+    mod reactions;
+    mod replies;
     mod scoped_group;
     mod text_order;
 

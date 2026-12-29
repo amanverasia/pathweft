@@ -963,6 +963,7 @@ async fn a_switch_on_node_still_exchanges_plain_texts_and_receipts_with_a_switch
 async fn send_direct(from: &Peer, to: &Peer, text: &str, timeout_ms: u64) -> Response {
     from.node()
         .request(Request::Send {
+            reply: None,
             channel: None,
             to: to.id,
             message: text.into(),
@@ -1516,6 +1517,7 @@ async fn an_inner_message_with_another_id_than_its_envelope_is_accepted_and_stor
     let plaintext = Inner::Text {
         id: inner_id,
         text: "a re-sent message".into(),
+        reply: None,
     }
     .to_bytes()
     .unwrap();
@@ -1599,6 +1601,7 @@ async fn two_deliveries_of_one_inner_id_under_different_envelopes_give_one_recor
     let plaintext = Inner::Text {
         id: inner_id,
         text: "once only".into(),
+        reply: None,
     }
     .to_bytes()
     .unwrap();
@@ -1683,6 +1686,7 @@ async fn an_outbox_entry_with_a_message_id_is_queried_and_confirmed_by_the_inner
     let plaintext = Inner::Text {
         id: inner_id,
         text: "queued under another envelope id".into(),
+        reply: None,
     }
     .to_bytes()
     .unwrap();

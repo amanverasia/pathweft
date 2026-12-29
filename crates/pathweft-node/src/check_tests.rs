@@ -611,12 +611,14 @@ async fn reserved_channel_is_refused_on_owner_paths() {
     let node = a.node();
     for request in [
         Request::Send {
+            reply: None,
             to: b.id,
             message: "x".into(),
             timeout_ms: 100,
             channel: Some(check.clone()),
         },
         Request::Queue {
+            reply: None,
             to: b.id,
             message: "x".into(),
             ttl_ms: 60_000,
@@ -669,6 +671,7 @@ async fn reserved_channel_is_refused_on_owner_paths() {
     let ordinary: AppChannel = "org.example.chat".parse().unwrap();
     let reply = node
         .request(Request::Queue {
+            reply: None,
             to: b.id,
             message: "hello".into(),
             ttl_ms: 60_000,
@@ -696,6 +699,7 @@ async fn damaged_state_file_switches_the_feature_off_and_the_node_still_works() 
     let sent = a
         .node()
         .request(Request::Send {
+            reply: None,
             to: b.id,
             message: "still here".into(),
             timeout_ms: 3000,
@@ -782,6 +786,7 @@ async fn probes_never_count_toward_the_sixteen_waiting_texts() {
         let reply = a
             .node()
             .request(Request::Queue {
+                reply: None,
                 to: b.id,
                 message: "waiting".into(),
                 ttl_ms: 600_000,
@@ -793,6 +798,7 @@ async fn probes_never_count_toward_the_sixteen_waiting_texts() {
     let refused = a
         .node()
         .request(Request::Queue {
+            reply: None,
             to: b.id,
             message: "one too many".into(),
             ttl_ms: 600_000,
@@ -840,6 +846,7 @@ async fn check_rows_are_never_dropped_off_at_a_mailbox() {
     let own = a
         .node()
         .request(Request::Queue {
+            reply: None,
             to: b.id,
             message: "own".into(),
             ttl_ms: 600_000,
@@ -3229,7 +3236,8 @@ async fn expired_first_note_shows_waiting_retry_not_waiting_delivery() {
     b.set_now_today(3600);
     let release = pause_outbox_worker(&a).await;
     a.set_on(true).await;
-    a.set_now_days(1, 3600);
+    // Two days on: after 23:00 UTC the note's two real hours reach past 01:00 of the next.
+    a.set_now_days(2, 3600);
     expire_outbox_at(&a).await;
     a.pass().await;
     assert_eq!(
@@ -3237,7 +3245,7 @@ async fn expired_first_note_shows_waiting_retry_not_waiting_delivery() {
         Some("waiting_retry"),
         "retry wait must show waiting_retry"
     );
-    a.set_now_days(1, 3600 + 2 * 3600 + 120);
+    a.set_now_days(2, 3600 + 2 * 3600 + 120);
     a.pass().await;
     assert_eq!(
         people_state(&a, b.id).as_deref(),
@@ -3347,8 +3355,9 @@ async fn way_appearing_clears_retry_wait_and_far_next_try_is_ignored() {
     })
     .await;
     let release = pause_outbox_worker(&a).await;
-    // Expire the first note: retry wait until fake day2 03:00.
-    a.set_now_days(1, 3600);
+    // Expire the first note: retry wait until 03:00 of the fake day two days on. (The next
+    // day is too early: after 23:00 UTC the note's two real hours reach past its 01:00.)
+    a.set_now_days(2, 3600);
     expire_outbox_at(&a).await;
     a.pass().await;
     let queued_before = a.sent_count_to(b.id);

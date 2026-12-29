@@ -27,9 +27,29 @@ class BleCooldownsTest {
         assertNull(cooldowns.remaining("b", start + 10_000 + BleCooldowns.COOLDOWN_MS))
     }
 
+    /** E-106: repeated timeouts pause ever longer; a lasting link clears the count. */
+    @Test fun aDeviceThatKeepsTimingOutIsPausedEverLonger() {
+        val cooldowns = BleCooldowns<String>()
+        var now = start
+        for (pause in listOf(60_000L, 120_000L, 240_000L, 480_000L, 480_000L)) {
+            assertTrue(cooldowns.linkEnded("a", null, now, timedOut = true))
+            assertEquals(pause, cooldowns.remaining("a", now))
+            now += pause
+        }
+        // A refusal (not a timeout) pauses for the plain minute.
+        assertTrue(cooldowns.linkEnded("b", null, start))
+        assertEquals(BleCooldowns.COOLDOWN_MS, cooldowns.remaining("b", start))
+        // A link that lasts clears the timeout count: the next timeout pauses one minute again.
+        assertFalse(cooldowns.linkEnded("a", now, now + BleCooldowns.FAILED_LINK_WINDOW_MS))
+        val after = now + BleCooldowns.FAILED_LINK_WINDOW_MS
+        assertTrue(cooldowns.linkEnded("a", null, after, timedOut = true))
+        assertEquals(BleCooldowns.COOLDOWN_MS, cooldowns.remaining("a", after))
+    }
+
     @Test fun constantsMatchTheRustCentral() {
         assertEquals(15_000L, BleCooldowns.FAILED_LINK_WINDOW_MS)
         assertEquals(60_000L, BleCooldowns.COOLDOWN_MS)
+        assertEquals(480_000L, BleCooldowns.MAX_TIMEOUT_COOLDOWN_MS)
         assertEquals(32, BleCooldowns.MAX_COOLDOWNS)
         assertEquals(8, BleCandidates.MAX_CANDIDATES)
     }

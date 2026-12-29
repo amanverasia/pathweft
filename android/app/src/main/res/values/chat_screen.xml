@@ -148,12 +148,21 @@
     <string name="chat_screen_options">Show message options</string>
     <!-- E-63: below the newest message until the owner first holds a message. -->
     <string name="chat_screen_hold_hint">Hold a message to copy it or to report it.</string>
+    <!-- Holding also replies and reacts where the other phone takes it (0.3.23); the old line above stays
+         for chats where those are not offered. -->
+    <string name="chat_screen_hold_hint_reply">Hold a message to reply, react, copy or report.</string>
+    <string name="chat_screen_hold_hint_no_react">Hold a message to reply, copy or report.</string>
     <string name="chat_screen_copy">Copy</string>
     <!-- The label of the copied text on the clipboard; Android shows it only to apps that read the clipboard. -->
     <string name="chat_screen_copy_label">Message</string>
     <!-- Shown up to Android 12L only: from Android 13 on, Android itself says that something was copied. -->
     <string name="chat_screen_copied">Message copied</string>
     <string name="chat_screen_bytes" tools:ignore="PluralsCandidate">%1$d / %2$d bytes</string>
+    <string name="chat_screen_parts" tools:ignore="PluralsCandidate">Goes as %1$d messages</string>
+    <string name="chat_screen_near_limit" tools:ignore="PluralsCandidate">Goes as %1$d messages — near the limit</string>
+    <string name="chat_screen_too_long" tools:ignore="PluralsCandidate">Too long: %1$d / %2$d bytes</string>
+    <string name="chat_screen_saved_will_send" tools:ignore="PluralsCandidate">%1$d messages were saved and will send.</string>
+    <string name="chat_screen_sent_some_rest" tools:ignore="PluralsCandidate">%1$d of %2$d messages were sent. Send again for the rest.</string>
     <string name="chat_screen_busy">Pathweft is busy. Try again.</string>
     <string name="chat_screen_link_internet">Internet relay</string>
     <string name="chat_screen_desc_internet">%1$s, no nearby path, messages go through internet relays</string>
@@ -162,4 +171,34 @@
     <string name="chat_screen_internet_none">No internet relay available</string>
     <string name="chat_screen_internet_size">Too large for the internet relays</string>
     <string name="chat_screen_internet_invite">Internet invite needed</string>
+
+    <!-- Replies and reactions (0.3.23, one-to-one chats). Holding a message opens the emoji row, then Reply,
+         Copy, Open link, Report. -->
+    <string name="chat_screen_reply">Reply</string>
+    <string name="chat_screen_replying_to">Replying to %1$s</string>
+    <string name="chat_screen_cancel_reply">Cancel reply</string>
+    <string name="chat_screen_reply_old_app">%1$s sees your answer without the quote. %1$s’s app is older or not checked yet.</string>
+    <string name="chat_screen_reactions_old_app">%1$s can’t get reactions yet. %1$s’s app is older or not checked yet.</string>
+    <string name="chat_screen_original_missing">Original message not available</string>
+    <string name="chat_screen_go_to_original">Go to original message</string>
+    <string name="chat_screen_reply_desc">Reply to %1$s: %2$s</string>
+    <string name="chat_screen_reply_desc_own">Reply to your message: %1$s</string>
+    <string name="chat_screen_reaction_failed">Your reaction was not sent. Try again.</string>
+    <string name="chat_screen_reactions">Reactions</string>
+    <string name="chat_screen_remove_mine">Remove mine</string>
+    <string name="chat_screen_reactions_desc">Reactions: %1$s</string>
+    <string name="chat_screen_reaction_yours">yours %1$s</string>
+    <string name="chat_screen_chip_yours">, yours</string>
+    <string name="chat_screen_waiting_append">, waiting</string>
+    <string name="chat_screen_waiting_word">waiting</string>
+    <string name="chat_screen_emoji_1">Thumbs up</string>
+    <string name="chat_screen_emoji_2">Heart</string>
+    <string name="chat_screen_emoji_3">Laughing</string>
+    <string name="chat_screen_emoji_4">Surprised</string>
+    <string name="chat_screen_emoji_5">Sad</string>
+    <string name="chat_screen_emoji_6">Thank you</string>
+    <string name="chat_screen_emoji_selected">%1$s, selected</string>
+    <string name="chat_screen_reaction_not_delivered">That message has not been delivered yet.</string>
+    <string name="chat_screen_message_gone">That message is not available any more.</string>
+    <string name="chat_screen_reply_not_here">That message is not in this chat.</string>
 </resources>

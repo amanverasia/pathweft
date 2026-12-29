@@ -35,6 +35,7 @@ impl Fixture {
     fn text_to(&mut self, to: PublicKey, id: u128, now: u64) -> Uuid {
         let id = Uuid::from_u128(id);
         let text = Payload::Text {
+            reply: None,
             text: "in order".into(),
         };
         let packet = self.owner.seal_with_id(to, text, id).unwrap();
@@ -50,6 +51,7 @@ impl Fixture {
     fn long_text(&mut self, id: u128, now: u64) -> Uuid {
         let id = Uuid::from_u128(id);
         let text = Payload::Text {
+            reply: None,
             text: "waits long".into(),
         };
         let packet = self
@@ -223,7 +225,8 @@ fn own_texts_go_to_the_relays_before_test_messages() {
 fn texts_written_in_the_same_millisecond_leave_in_the_order_they_were_written() {
     let mut f = Fixture::new();
     let written = [f.text(3, 1000), f.text(2, 1000), f.text(1, 1000)];
-    assert_eq!(f.send_all(1000), written);
+    // Stamped 1000, 1001, 1002 (never backwards, item 1): all due by 1002.
+    assert_eq!(f.send_all(1002), written);
 
     // The same after a pause that a found path ends (E-56): all three are due at the same moment.
     let mut f = Fixture::new();
@@ -235,6 +238,48 @@ fn texts_written_in_the_same_millisecond_leave_in_the_order_they_were_written() 
     assert_eq!(f.next(2000), None);
     assert_eq!(f.outbox.contact_reached(f.peer.id(), 2000).unwrap(), 3);
     assert_eq!(f.send_all(2000), written);
+}
+
+/// E-115: a route to a contact set by hand to a different hop wakes what waits for them at
+/// once: a waiting text becomes due, and a text still in flight on the old route becomes
+/// unconfirmed and due, so its receipt is asked for on the new route before any redelivery.
+/// Another contact's text is untouched.
+#[test]
+fn a_changed_route_wakes_waiting_and_in_flight_texts_at_once() {
+    let mut f = Fixture::new();
+    let waiting = f.text(1, 1000);
+    f.outbox
+        .attempt(waiting, 1000, Some(Failure::NoRoute))
+        .unwrap();
+    f.outbox.set_next_attempt_ms(waiting, 1000 + HOUR);
+    let other_key = Identity::generate().unwrap().public_key();
+    let other = f.text_to(other_key, 2, 1000);
+    f.outbox.set_next_attempt_ms(other, 1000 + HOUR);
+    assert_eq!(f.next(2000), None);
+    assert_eq!(
+        f.outbox.contact_route_changed(f.peer.id(), 2000).unwrap(),
+        1
+    );
+    assert_eq!(f.entry(waiting).next_attempt_ms, 2000);
+    assert_eq!(f.entry(other).next_attempt_ms, 1000 + HOUR, "untouched");
+    assert_eq!(f.next(2000), Some(waiting));
+
+    let mut f = Fixture::new();
+    let sent = f.text(1, 1000);
+    f.send(sent, 1000);
+    assert_eq!(f.entry(sent).state, DeliveryState::InFlight);
+    assert_eq!(
+        f.outbox.contact_route_changed(f.peer.id(), 2000).unwrap(),
+        1
+    );
+    let entry = f.entry(sent);
+    assert_eq!(entry.state, DeliveryState::Unconfirmed);
+    assert_eq!(entry.next_attempt_ms, 2000);
+    assert_eq!(f.next(2000), Some(sent), "due for its receipt query now");
+    assert_eq!(
+        f.outbox.contact_route_changed(f.peer.id(), 3000).unwrap(),
+        0
+    );
 }
 
 /// A text whose try found no path stays first: the next one does not overtake it when the path is
@@ -297,16 +342,17 @@ fn a_failed_connection_holds_the_texts_behind_it() {
     let mut f = Fixture::new();
     let first = f.text(1, 1000);
     let second = f.text(2, 1000);
-    assert_eq!(f.next(1000), Some(first));
-    f.outbox.attempt(first, 1000, None).unwrap();
+    // Stamped 1000 and 1001 (never backwards, item 1): both due by 1001.
+    assert_eq!(f.next(1001), Some(first));
+    f.outbox.attempt(first, 1001, None).unwrap();
     f.outbox
         .note_failure(first, Failure::ConnectFailed)
         .unwrap();
-    assert_eq!(f.next(1000), None);
+    assert_eq!(f.next(1001), None);
     let entry = f.entry(second);
-    assert_eq!((entry.attempts, entry.next_attempt_ms), (1, 2000));
+    assert_eq!((entry.attempts, entry.next_attempt_ms), (1, 2001));
     assert!(matches!(entry.last_error, Some(Failure::ConnectFailed)));
-    assert_eq!(f.send_all(2000), [first, second]);
+    assert_eq!(f.send_all(2001), [first, second]);
 }
 
 /// A text whose write failed may not have arrived. The texts written after it wait until it has
@@ -375,6 +421,7 @@ fn the_order_is_kept_per_contact_and_channel() {
         .seal(
             f.peer.public_key(),
             Payload::Text {
+                reply: None,
                 text: "by mailbox".into(),
             },
         )
@@ -627,4 +674,127 @@ fn a_taken_along_try_that_cannot_connect_keeps_the_first_ones_count() {
         .attempt(first, T0 + 7000, Some(Failure::NoRoute))
         .unwrap();
     assert_eq!(f.entry(first).attempts, 4);
+}
+
+/// Second review N2: parts written by `enqueue_parts` carry no new field. The file an older
+/// (0.3.22) build reads has exactly the old document and entry keys, and the parts sit one
+/// millisecond apart so their order needs no saved counter.
+#[test]
+fn enqueue_parts_writes_no_new_fields_and_times_parts_apart() {
+    let mut fixture = Fixture::new();
+    let items = (0..3)
+        .map(|index| {
+            let packet = fixture
+                .owner
+                .seal_with_id(
+                    fixture.peer.public_key(),
+                    Payload::Text {
+                        text: "part".into(),
+                        reply: None,
+                    },
+                    Uuid::from_u128(900 + index),
+                )
+                .unwrap();
+            (packet, None)
+        })
+        .collect();
+    fixture
+        .outbox
+        .enqueue_parts(&fixture.owner, items, HOUR, 5_000, vec![None, None, None])
+        .unwrap();
+    let raw = fs::read_to_string(fixture.root.join("outbox.json")).unwrap();
+    assert!(!raw.contains("\"seq\""), "no seq field in the outbox file");
+    assert!(
+        !raw.contains("next_seq"),
+        "no next_seq field in the outbox file"
+    );
+    let document: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let keys: Vec<&str> = document
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        ["entries", "owner", "version"],
+        "the 0.3.22 document keys"
+    );
+    const ENTRY_KEYS: [&str; 28] = [
+        "packet",
+        "state",
+        "created_at_ms",
+        "expires_at_ms",
+        "attempts",
+        "last_attempt_ms",
+        "next_attempt_ms",
+        "last_error",
+        "receipt_id",
+        "receipt_queries",
+        "last_query_error",
+        "redeliveries",
+        "last_redelivery_error",
+        "mailbox",
+        "inner",
+        "kind",
+        "query",
+        "message_id",
+        "channel",
+        "finished_at_ms",
+        "drop_off_ms",
+        "group_scope",
+        "removal_notice",
+        "removal_answer",
+        "scoped_rounds",
+        "control_resend_started_ms",
+        "left",
+        "confirmed_ms",
+    ];
+    let entries = document["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 3);
+    for entry in entries {
+        for key in entry.as_object().unwrap().keys() {
+            assert!(
+                ENTRY_KEYS.contains(&key.as_str()),
+                "unknown entry key {key}"
+            );
+        }
+    }
+    let times: Vec<u64> = entries
+        .iter()
+        .map(|entry| entry["created_at_ms"].as_u64().unwrap())
+        .collect();
+    assert_eq!(times, [5_000, 5_001, 5_002]);
+}
+
+/// Third review item 1: two texts written a few milliseconds apart (or with the clock
+/// stepped back) are stamped in written order, so the sender's screen never mixes them.
+/// A stamp far ahead of the clock is ignored rather than pushing new times away.
+#[test]
+fn a_text_written_moments_later_is_stamped_after_the_previous_one() {
+    let mut f = Fixture::new();
+    let first = f.text(11, 5_000);
+    let second = f.text(12, 5_002);
+    let third = f.text(13, 5_001);
+    assert_eq!(f.entry(first).created_at_ms, 5_000);
+    assert_eq!(f.entry(second).created_at_ms, 5_002);
+    assert_eq!(
+        f.entry(third).created_at_ms,
+        5_003,
+        "the clock stepped back; still after"
+    );
+    let order: Vec<Uuid> = f
+        .outbox
+        .personal_index()
+        .unwrap()
+        .filter(|row| row.id == second)
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(order, [second]);
+    // A stamp far ahead of the clock (it once ran an hour fast) does not push the next
+    // text's time (or expiry) away: once the clock is back, new texts stamp at `now`.
+    let far = f.text(14, 3_605_000);
+    assert_eq!(f.entry(far).created_at_ms, 3_605_000);
+    let after = f.text(15, 5_004);
+    assert_eq!(f.entry(after).created_at_ms, 5_004);
 }

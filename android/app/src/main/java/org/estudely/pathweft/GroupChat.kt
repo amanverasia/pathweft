@@ -1,10 +1,31 @@
 package org.estudely.pathweft
 
+import android.content.Context
 import org.json.JSONObject
 
 /** Display models for the scoped group page and the owner's separate personal chat page. */
 internal object GroupChat {
-    const val MAX_BYTES = 512
+    /** The longest text the composer takes: the node sends it as several ordinary messages. */
+    const val MAX_BYTES = 4000
+    /** One ordinary message: every part the node sends, and every message shown, is at most this. */
+    const val PART_BYTES = 512
+    /** The byte counter appears from this many bytes. */
+    const val COUNTER_FROM_BYTES = 400
+    /** From this many bytes the counter warns that the limit is near. */
+    const val NEAR_LIMIT_BYTES = 3500
+
+    /** What the composer counter shows for a text of [size] UTF-8 bytes. */
+    enum class CounterMode { HIDDEN, BYTES, PARTS, NEAR_LIMIT, TOO_LONG }
+
+    fun counterMode(size: Int): CounterMode = when {
+        size > MAX_BYTES -> CounterMode.TOO_LONG
+        size < COUNTER_FROM_BYTES -> CounterMode.HIDDEN
+        size >= NEAR_LIMIT_BYTES -> CounterMode.NEAR_LIMIT
+        size <= PART_BYTES -> CounterMode.BYTES
+        else -> CounterMode.PARTS
+    }
+    /** A line-end or space cut is only taken at or after this byte of the node's window. */
+    const val MIN_CUT_BYTES = 384
     /** D-54: as long as the node allows. The chat's personal sends and a notice reply queue with the same lifetime. */
     const val PERSONAL_TTL_MS = 7 * 24 * 60 * 60 * 1_000
 
@@ -21,6 +42,136 @@ internal object GroupChat {
         FeedText.clean(text, MAX_BYTES).isBlank() -> "Enter a message."
         else -> null
     }
+
+    fun utf8Bytes(text: String): Int = text.toByteArray(Charsets.UTF_8).size
+
+    /** How many ordinary messages [text] goes as: the node's split, counted here for the composer note. */
+    fun partCount(text: String): Int = splitParts(text).size
+
+    /**
+     * The node's split of a longer text into parts of at most [PART_BYTES] UTF-8 bytes (mirrors
+     * `text_split.rs` in the node; keep the two together). Each part but the last is cut at the
+     * last line end at or after [MIN_CUT_BYTES] of the window (that line end dropped, a CRLF pair
+     * whole), else the last space there (that one space dropped), else a character boundary moved
+     * back out of a combined character or emoji sequence when that fits. A part of only whitespace
+     * is dropped, as the node drops it; a text of only whitespace keeps its parts here only so the
+     * counter has a number to show — the node refuses it and [textProblem] refuses it in the
+     * composer, as before.
+     */
+    fun splitParts(text: String): List<String> {
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        if (bytes.size <= PART_BYTES) return listOf(text)
+        val parts = ArrayList<String>()
+        var start = 0
+        while (bytes.size - start > PART_BYTES) {
+            var windowEnd = start + PART_BYTES
+            while (windowEnd < bytes.size && bytes[windowEnd].toInt() and 0xC0 == 0x80) windowEnd--
+            var partEnd = -1
+            var next = -1
+            var lineEnd = -1
+            for (index in windowEnd - 1 downTo start) {
+                if (bytes[index] == '\n'.code.toByte()) { lineEnd = index; break }
+            }
+            if (lineEnd - start >= MIN_CUT_BYTES) {
+                var end = lineEnd
+                if (bytes[end - 1] == '\r'.code.toByte()) end--
+                if (end > start) { partEnd = end; next = lineEnd + 1 }
+            }
+            if (partEnd < 0) {
+                var space = -1
+                for (index in windowEnd - 1 downTo start) {
+                    if (bytes[index] == ' '.code.toByte()) { space = index; break }
+                }
+                if (space - start >= MIN_CUT_BYTES) { partEnd = space; next = space + 1 }
+            }
+            if (partEnd < 0) {
+                val cut = boundaryCut(bytes, start, windowEnd)
+                partEnd = cut.first
+                next = cut.second
+            }
+            parts.add(String(bytes, start, partEnd - start, Charsets.UTF_8))
+            start = next
+        }
+        if (start < bytes.size) {
+            parts.add(String(bytes, start, bytes.size - start, Charsets.UTF_8))
+        }
+        // Never send a part of only whitespace (see the note above for the all-whitespace case).
+        val kept = parts.filter { it.isNotBlank() }
+        return if (kept.isEmpty()) parts else kept
+    }
+
+    /** Move a character-boundary cut back out of a combined character or emoji sequence. */
+    private fun boundaryCut(bytes: ByteArray, start: Int, cut: Int): Pair<Int, Int> {
+        var at = cut
+        while (true) {
+            if (at <= start) return cut to cut
+            val (previous, previousStart) = previousChar(bytes, at)
+            val first = if (at < bytes.size) decodeAt(bytes, at) else -1
+            // A CRLF pair straddling the window: the part ends before the pair and the pair is
+            // dropped whole, as a line-end cut drops it.
+            if (previous == 0x0D && first == 0x0A) return previousStart to at + 1
+            val back = (first >= 0 && isContinuation(first)) || previous == 0x200D ||
+                isVirama(previous) ||
+                (isRegionalIndicator(previous) && trailingRegionals(bytes, start, at) % 2 == 1)
+            if (!back) break
+            at = previousStart
+        }
+        return if (at <= start) cut to cut else at to at
+    }
+
+    private fun decodeAt(bytes: ByteArray, at: Int): Int {
+        val first = bytes[at].toInt() and 0xFF
+        val extra = when {
+            first < 0x80 -> 0
+            first < 0xE0 -> 1
+            first < 0xF0 -> 2
+            else -> 3
+        }
+        var code = first and (0x7F shr extra)
+        for (index in 1..extra) code = code shl 6 or (bytes[at + index].toInt() and 0x3F)
+        return code
+    }
+
+    private fun previousChar(bytes: ByteArray, at: Int): Pair<Int, Int> {
+        var start = at - 1
+        while (start > 0 && bytes[start].toInt() and 0xC0 == 0x80) start--
+        return decodeAt(bytes, start) to start
+    }
+
+    private fun trailingRegionals(bytes: ByteArray, from: Int, to: Int): Int {
+        var count = 0
+        var at = to
+        while (at > from) {
+            val (code, start) = previousChar(bytes, at)
+            if (!isRegionalIndicator(code)) break
+            count++
+            at = start
+        }
+        return count
+    }
+
+    private fun isRegionalIndicator(code: Int): Boolean = code in 0x1F1E6..0x1F1FF
+
+    /** The same continuation table as the node's `text_split.rs`. */
+    private fun isContinuation(code: Int): Boolean =
+        code in 0x0300..0x036F || code in 0x0483..0x0489 || code in 0x0591..0x05BD ||
+            code == 0x05BF || code in 0x05C1..0x05C2 || code in 0x05C4..0x05C7 ||
+            code in 0x0610..0x061A || code in 0x064B..0x065F || code == 0x0670 ||
+            code in 0x06D6..0x06DC || code in 0x06DF..0x06E4 || code in 0x06E7..0x06E8 ||
+            code in 0x06EA..0x06ED || code == 0x0711 || code in 0x0730..0x074A ||
+            code in 0x07A6..0x07B0 || code in 0x07EB..0x07F3 || code in 0x0816..0x0819 ||
+            code in 0x081B..0x0823 || code in 0x0825..0x0827 || code in 0x0829..0x082D ||
+            code in 0x0859..0x085B || code in 0x1AB0..0x1AFF || code in 0x1DC0..0x1DFF ||
+            code in 0x20D0..0x20FF || code in 0xFE00..0xFE0F || code in 0xFE20..0xFE2F ||
+            code == 0x0E31 || code in 0x0E34..0x0E3A || code in 0x0E47..0x0E4E ||
+            code == 0x0EB1 || code in 0x0EB4..0x0EBC || code in 0x0EC8..0x0ECE ||
+            code in 0x1F3FB..0x1F3FF || code in 0xE0100..0xE01EF || code in 0xE0020..0xE007F ||
+            code == 0x200C || code == 0x200D ||
+            (code in 0x0900..0x0DFF && code and 0x7F in 0x3A..0x4F)
+
+    private fun isVirama(code: Int): Boolean =
+        (code in 0x0900..0x0DFF && code and 0x7F == 0x4D) || code == 0x0DCA ||
+            code == 0x17D1 || code == 0x17D3
 
     fun contact(id: String, names: Map<String, String>): String {
         val name = names[id]?.let { FeedText.clean(it, GroupsUse.NAME_CAP) }.orEmpty()
@@ -70,6 +221,17 @@ internal object GroupChat {
         return if (skipped > 0) "$summary · $skipped skipped" else summary
     }
 
+    /**
+     * The original a reply points at, as the node sends it on a personal message (contract in
+     * `docs/replies-node-contract.md`): [to] with [mine] names it in this chat; [state] is "present" or
+     * "missing" (then [text] is null); [authorOwn] says the original was the owner's own text.
+     */
+    data class Quote(val to: String, val mine: Boolean, val state: String, val authorOwn: Boolean, val text: String? = null)
+
+    /** The two reactions of a personal message: the owner's ([own]) and the other person's ([peer]), 0 for none. */
+    data class Reactions(val own: Int = 0, val peer: Int = 0, /** The owner's change is not confirmed yet. */
+        val ownWaiting: Boolean = false)
+
     data class Message(
         val id: String, val author: String, val timeMs: Long, val text: String?, val canRetract: Boolean,
         val deliveries: List<Copy>? = null, val state: String? = null, val warnings: List<String> = emptyList(),
@@ -79,6 +241,10 @@ internal object GroupChat {
         val gaveUp: Boolean = false,
         /** In a group: one of the [Page.earlier] messages (E-72). */
         val earlier: Boolean = false,
+        /** Personal only (0.3.23): the original this message replies to; null for an ordinary message. */
+        val reply: Quote? = null,
+        /** Personal only (0.3.23): the reactions on this message; null when there are none. */
+        val reactions: Reactions? = null,
     )
 
     /**
@@ -93,6 +259,9 @@ internal object GroupChat {
         val earlierIds: Set<String>? = null,
         /** Before this message index, or at the end. Consecutive returns can share an index. */
         val returnGaps: List<Int> = emptyList(),
+        /** Personal only (0.3.23): "yes", "no" or "unknown" — whether the other phone takes replies and
+         * reactions; null when the node does not say (an older node: the chat stays as it was). */
+        val peerTakesReplies: String? = null,
     )
 
     fun page(result: JSONObject, start: Int): Page {
@@ -100,7 +269,7 @@ internal object GroupChat {
         val messages = (0 until rows.length()).mapNotNull { index ->
             val row = rows.getJSONObject(index)
             val text = when (row.optString("kind")) {
-                "message" -> FeedText.clean(row.getString("text"), MAX_BYTES, keepLines = true)
+                "message" -> FeedText.clean(row.getString("text"), PART_BYTES, keepLines = true)
                 "retracted" -> null
                 else -> return@mapNotNull null
             }
@@ -114,7 +283,8 @@ internal object GroupChat {
                 text, text != null && row.optBoolean("can_retract"), copies, row.opt("state") as? String,
                 SavedMessages.markers(row.optBoolean("plain_after_secure"), row.optBoolean("unconfirmed")),
                 if (text == null) null else left(row), if (text == null) null else long(row, "confirmed_ms"),
-                text != null && row.optBoolean("gave_up"), text != null && row.optBoolean("earlier"))
+                text != null && row.optBoolean("gave_up"), text != null && row.optBoolean("earlier"),
+                quote(row), reactions(row))
         }
         val older = result.optInt("next_start", -1).takeIf { it > start }
         val lastArrived = result.optString("last_arrived").takeIf { result.has("last_arrived") && it.isNotEmpty() }
@@ -125,7 +295,32 @@ internal object GroupChat {
         val gaps = result.optJSONArray("return_gaps")?.let { positions ->
             List(positions.length()) { positions.optInt(it, -1) }.filter { it in 0..messages.size }
         }.orEmpty()
-        return Page(messages, older, lastArrived, earlier, earlierIds, gaps)
+        val peerTakes = result.optString("peer_takes_replies")
+            .takeIf { result.has("peer_takes_replies") && it in setOf("yes", "no", "unknown") }
+        return Page(messages, older, lastArrived, earlier, earlierIds, gaps, peerTakes)
+    }
+
+    /**
+     * The reply link of one row (0.3.23), behind the node's words. The quoted text comes from another
+     * person: it is cleaned like every other text and only ever shown as plain text, never with links.
+     * Anything the node does not say plainly is a missing original, whose tap does nothing.
+     */
+    private fun quote(row: JSONObject): Quote? {
+        val found = row.optJSONObject("reply") ?: return null
+        val to = found.optString("to").takeIf { it.isNotEmpty() } ?: return null
+        val state = found.optString("state").takeIf { it == "present" } ?: "missing"
+        val text = if (state == "present")
+            FeedText.clean(found.optString("text"), 200, keepLines = true).takeIf { it.isNotEmpty() } else null
+        return Quote(to, found.optBoolean("mine"), state, found.optBoolean("author_own"), text)
+    }
+
+    /** The reactions of one row (0.3.23): numbers outside 0–6 count as no reaction. */
+    private fun reactions(row: JSONObject): Reactions? {
+        val found = row.optJSONObject("reactions") ?: return null
+        fun emoji(key: String) = if (found.has(key) && !found.isNull(key))
+            found.optInt(key, 0).takeIf { it in 0..6 } ?: 0 else 0
+        val reactions = Reactions(emoji("own"), emoji("peer"), found.optBoolean("own_waiting"))
+        return reactions.takeIf { it.own != 0 || it.peer != 0 || it.ownWaiting }
     }
 
     /**
@@ -180,7 +375,28 @@ internal object GroupChat {
         }
     }
 
-    data class Outcome(val queued: Boolean, val note: String)
+    data class Outcome(
+        val queued: Boolean,
+        val note: String,
+        val rest: String? = null,
+        /** Resource form of [note] when the wording lives in the text resources. */
+        val noteRes: Int = 0,
+        val noteArgs: List<Any> = emptyList(),
+    ) {
+        fun resolvedNote(context: Context): String =
+            if (noteRes != 0) context.getString(noteRes, *noteArgs.toTypedArray()) else note
+    }
+
+    /**
+     * The owner's text request to a contact (0.3.23): with [reply], the link to the original rides along;
+     * the node sends it only to a phone known to take it, and keeps it here either way. A long text goes
+     * as several ordinary messages from the same request, the link on the first part only (the node's).
+     */
+    fun personalRequest(contact: String, text: String, reply: ReplyTarget?): JSONObject {
+        val request = JSONObject().put("to", contact).put("message", text).put("ttl_ms", PERSONAL_TTL_MS)
+        if (reply != null) request.put("reply", JSONObject().put("to", reply.to).put("mine", reply.mine))
+        return request
+    }
 
     fun personalOutcome(reply: JSONObject): Outcome {
         val saved = reply.optBoolean("ok") && !reply.optJSONObject("result")?.optString("message_id").isNullOrBlank()
@@ -232,6 +448,25 @@ internal object GroupChat {
                 "no_history", "no_view", "incomplete_evidence" -> "Waiting for group history. Try again later."
                 else -> "Not queued: ${reason.replace('_', ' ').ifBlank { "try again later" }}."
             })
+        }
+        // Some parts of a long text were saved and keep sending; the rest stays as the draft.
+        // When every part is saved there is no rest: they are saved and will send.
+        val partial = result.optInt("partial")
+        if (partial > 0) {
+            val parts = result.optInt("parts", partial)
+            return if (partial >= parts) {
+                Outcome(
+                    true, "",
+                    result.optString("rest").ifEmpty { null },
+                    R.string.chat_screen_saved_will_send, listOf(parts),
+                )
+            } else {
+                Outcome(
+                    true, "",
+                    result.optString("rest").ifEmpty { null },
+                    R.string.chat_screen_sent_some_rest, listOf(partial, parts),
+                )
+            }
         }
         val item = if (retract) "Retraction" else "Message"
         val count = result.getInt("fanout_copies")

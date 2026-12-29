@@ -49,7 +49,7 @@ impl Fixture {
     fn packet(&self) -> Envelope {
         let text = "a text of the person".to_owned();
         self.owner
-            .seal(self.peer.public_key(), Payload::Text { text })
+            .seal(self.peer.public_key(), Payload::Text { reply: None, text })
             .unwrap()
     }
 

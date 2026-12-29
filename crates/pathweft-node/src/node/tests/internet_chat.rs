@@ -322,6 +322,7 @@ async fn a_message_arrives_through_a_relay_that_hides_events_until_login() {
     let response = a
         .node()
         .request(Request::Queue {
+            reply: None,
             channel: None,
             to: b.id,
             message: "hidden".into(),
@@ -552,6 +553,7 @@ async fn endpoint_rejects_transit_blocked_and_unknown_requests() {
     let state = &b.node().state;
     let send = |key, body| a.node().state.identity.seal(key, body).unwrap();
     let text = || Payload::Text {
+        reply: None,
         text: "trap".into(),
     };
     assert!(
@@ -634,6 +636,7 @@ async fn lost_receipt_query_recovers_after_thirty_minutes() {
     let response = a
         .node()
         .request(Request::Queue {
+            reply: None,
             channel: None,
             to: b.id,
             message: "query".into(),
@@ -809,6 +812,7 @@ async fn unanswered_probe_redelivers_original_once_after_offline_pause() {
     let response = a
         .node()
         .request(Request::Queue {
+            reply: None,
             channel: None,
             to: b.id,
             message: "offline".into(),
@@ -1581,6 +1585,7 @@ async fn group_internet_rate_limit_pauses_other_items_without_failure() {
         let enqueue = async || -> Uuid {
             a.node()
                 .request(Request::Queue {
+                    reply: None,
                     channel: None,
                     to: b.id,
                     message: "budget".into(),
@@ -2235,6 +2240,7 @@ async fn handshake_retry_after_is_honoured_capped_and_garbage_ignored() {
         let response = a
             .node()
             .request(Request::Queue {
+                reply: None,
                 channel: None,
                 to: b.id,
                 message: "pause".into(),
@@ -2554,6 +2560,7 @@ async fn a_relay_refusing_for_an_hour_is_dialled_at_most_fourteen_times() {
     let response = a
         .node()
         .request(Request::Queue {
+            reply: None,
             channel: None,
             to: b.id,
             message: "refused".into(),
@@ -3847,6 +3854,7 @@ async fn a_session_start_on_an_unknown_answer_takes_the_paced_lane() {
             b.id,
             b.key,
             Payload::Text {
+                reply: None,
                 text: "lane".into(),
             },
             &Destination::Direct,
@@ -4229,6 +4237,7 @@ async fn queue_test(node: &Node, to: NodeId) {
 async fn queue_long_text(node: &Node, to: NodeId) {
     let response = node
         .request(Request::Queue {
+            reply: None,
             channel: None,
             to,
             message: "x".repeat(500),
@@ -4295,4 +4304,56 @@ async fn an_own_message_written_during_a_pass_holds_the_test_messages_back() {
     assert!(relays[0].events.lock().unwrap().len() >= 4);
     assert_eq!(long_events(&relays[0]), [1]);
     sender.stop().await;
+}
+
+/// 0.3.23: a long personal text goes over the internet relays as ordinary parts, in order.
+#[tokio::test]
+async fn a_long_text_goes_over_mock_relays_as_parts_in_order() {
+    let (mut a, mut b) = peers().await;
+    let relays = [Mock::new().await];
+    let (mut sender, mut receiver) = services(&a, &b, &relays, now);
+    let mut text = String::new();
+    while text.len() < 1500 {
+        text.push_str("alpha beta gamma ");
+    }
+    let text = text.trim_end().to_owned();
+    let parts = crate::text_split::split_text(&text).unwrap();
+    assert!(parts.len() >= 3);
+    let queued = a
+        .node()
+        .request(Request::Queue {
+            channel: None,
+            to: b.id,
+            reply: None,
+            message: text,
+            ttl_ms: 600_000,
+        })
+        .await;
+    assert!(queued.ok, "{:?}", queued.error);
+    assert_eq!(queued.result.unwrap()["parts"], parts.len());
+    sender
+        .enable(settings(&relays, Default::default()))
+        .await
+        .unwrap();
+    receiver
+        .enable(settings(&relays, Default::default()))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(30), async {
+        loop {
+            sender.sync().await.unwrap();
+            receiver.sync().await.unwrap();
+            if bubbles(&b) == parts.len() {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the parts did not all arrive over the mock relay"));
+    assert_eq!(super::long_text::received_texts(&b, a.id), parts);
+    receiver.stop().await;
+    sender.stop().await;
+    a.stop().await;
+    b.stop().await;
 }

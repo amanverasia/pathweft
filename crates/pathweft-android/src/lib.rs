@@ -586,6 +586,69 @@ impl Bridge {
                     host.node.personal_messages(page.contact, page.start)?,
                 ))
             }
+            "personal_message_page" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct MessagePage {
+                    contact: NodeId,
+                    message_id: Uuid,
+                    #[serde(default)]
+                    mine: bool,
+                }
+                let host = self.host.as_ref().context("node is stopped")?;
+                let page: MessagePage = serde_json::from_str(payload)?;
+                Ok(Response::success(host.node.personal_message_page(
+                    page.contact,
+                    page.message_id,
+                    page.mine,
+                )?))
+            }
+            "reaction_set" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct ReactionSet {
+                    contact: NodeId,
+                    message_id: Uuid,
+                    #[serde(default)]
+                    mine: bool,
+                    emoji: u8,
+                }
+                let host = self.host.as_ref().context("node is stopped")?;
+                let set: ReactionSet = serde_json::from_str(payload)?;
+                Ok(Response::success(
+                    host.runtime.block_on(host.node.reaction_set(
+                        set.contact,
+                        set.message_id,
+                        set.mine,
+                        set.emoji,
+                    ))?,
+                ))
+            }
+            // The owner's own search reads a whole chat in one or two calls (0.3.23). Host only, like
+            // personal_messages above: no app operation reaches this, and another app asking for it
+            // through app_request is refused as an unknown command.
+            "chat_texts" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct ChatTexts {
+                    contact: Option<NodeId>,
+                    group: Option<NodeId>,
+                    #[serde(default)]
+                    start: usize,
+                }
+                let host = self.host.as_ref().context("node is stopped")?;
+                let page: ChatTexts = serde_json::from_str(payload)?;
+                let result = match (page.contact, page.group) {
+                    (Some(contact), None) => {
+                        host.node.personal_messages_page(contact, page.start, 512)?
+                    }
+                    (None, Some(group)) => host
+                        .runtime
+                        .block_on(host.node.own_group_page(group, page.start, 512))?,
+                    _ => anyhow::bail!("chat_texts takes exactly one of contact or group"),
+                };
+                Ok(Response::success(result))
+            }
             "personal_forget" => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -1187,6 +1250,52 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(25));
         }
+    }
+
+    /// 0.3.23 search (E-107) is a screen over the owner's own reads in Kotlin. The node grows no search
+    /// operation and the owner's big chat read (`chat_texts`, host only) is no app operation either: an app
+    /// asking for either is refused at the bridge, and there is no owner search command.
+    #[test]
+    fn other_apps_cannot_search_the_owners_messages() {
+        let directory = TestDirectory::new();
+        let mut bridge = Bridge::default();
+        let started = bridge
+            .dispatch(
+                &directory.0,
+                "start",
+                &json!({"listen": "127.0.0.1:0"}).to_string(),
+            )
+            .unwrap();
+        assert!(started.ok, "start failed: {:?}", started.error);
+        for (operation, payload) in [
+            (
+                "app_request",
+                json!({"channel": "org.other.app", "contacts": [], "request": {"command": "message_search", "query": "torch"}}),
+            ),
+            (
+                "app_request",
+                json!({"channel": "org.other.app", "contacts": [], "request": {"command": "personal_messages"}}),
+            ),
+            (
+                "app_request",
+                json!({"channel": "org.other.app", "contacts": [], "request": {"command": "chat_texts", "group": "a".repeat(64)}}),
+            ),
+            ("chat_texts", json!({})),
+            (
+                "chat_texts",
+                json!({"contact": "a".repeat(64), "group": "b".repeat(64)}),
+            ),
+            ("message_search", json!({"query": "torch"})),
+            (
+                "request",
+                json!({"command": "message_search", "query": "torch"}),
+            ),
+        ] {
+            let refused = bridge.dispatch(&directory.0, operation, &payload.to_string());
+            assert!(refused.is_err(), "{operation} {payload} must be refused");
+        }
+        let stopped = bridge.dispatch(&directory.0, "stop", "{}").unwrap();
+        assert!(stopped.ok, "stop failed: {:?}", stopped.error);
     }
 
     #[test]

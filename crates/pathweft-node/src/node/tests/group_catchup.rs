@@ -859,6 +859,7 @@ async fn warm_credit_session(a: &Peer, b: &Peer) {
     .await
     .expect("both peers exchanged Hello keys");
     let sent = a.node().request(Request::Send {
+        reply: None,
         channel: None,
         to: b.id,
         message: "warm the session".into(),
@@ -953,6 +954,7 @@ async fn catchup_cold_restart_keeps_persisted_credit_and_loads_old_files() {
     let reset = a
         .node()
         .request(Request::Send {
+            reply: None,
             channel: None,
             to: b.id,
             message: "reset the credit".into(),

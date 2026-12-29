@@ -199,7 +199,7 @@ class NoticeReplyTest {
     @Test fun everyUnsentTextFailsTheChatsOwnRuleAndNonBlankOnesAreKeptWhole() {
         // Empty and too long (for sending) fail GroupChat.textProblem in the chat and in a reply alike. Blank
         // text is never stored; everything else is stored whole — never cut — up to 8 KB of UTF-8.
-        for (text in listOf("", "   ", "a".repeat(700), "a\u0000b")) {
+        for (text in listOf("", "   ", "a".repeat(4001), "a\u0000b")) {
             if (text.isNotBlank()) assertNotNull("textProblem for <${text.take(8)}…>",
                 GroupChat.textProblem(text.takeIf { it.toByteArray().size > GroupChat.MAX_BYTES } ?: text))
             val (kept, result) = NoticeReply.Drafts().put(owner, personal, text, "id1")
@@ -216,7 +216,7 @@ class NoticeReplyTest {
 
     @Test fun a700ByteTextAndAHindiTextAreKeptWholeAndANineKilobyteOneIsNotKept() {
         val sevenHundred = "a".repeat(700)
-        val hindi = "नमस्ते दुनिया, यह एक लंबा संदेश है। ".repeat(20)
+        val hindi = "नमस्ते दुनिया, यह एक लंबा संदेश है। ".repeat(80)
         assertTrue(hindi.toByteArray(Charsets.UTF_8).size > GroupChat.MAX_BYTES)
         assertTrue(hindi.toByteArray(Charsets.UTF_8).size <= NoticeReply.MAX_ENTRY_BYTES)
         for (text in listOf(sevenHundred, hindi)) {

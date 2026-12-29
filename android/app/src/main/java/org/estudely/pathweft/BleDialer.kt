@@ -46,7 +46,8 @@ internal class AndroidBleRadioSocket(private val socket: BluetoothSocket) : BleR
 
 internal sealed class BleDialResult {
     class Connected(val socket: BleRadioSocket) : BleDialResult()
-    data class Failed(val reason: String) : BleDialResult()
+    /** `timedOut` is true only when the dialler's own timer fired (review F1); never guess it from `reason`. */
+    data class Failed(val reason: String, val timedOut: Boolean = false) : BleDialResult()
 }
 
 /** The central's one-dial-at-a-time interface; [BleL2capDialer] is the production implementation. */
@@ -178,7 +179,7 @@ internal class BleL2capDialer(
         if (socket != null) runCatching { socket.close() }
         if (!deliver) return
         try {
-            attempt.callback(BleDialResult.Failed("Timed out after $timeoutMs ms"))
+            attempt.callback(BleDialResult.Failed("Timed out after $timeoutMs ms", timedOut = true))
         } catch (_: Exception) {
         }
     }

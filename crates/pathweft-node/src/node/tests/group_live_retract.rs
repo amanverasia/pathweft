@@ -267,6 +267,47 @@ async fn group_forget_must_remove_the_outbox_before_erasing_history() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_group_forget_leaves_the_group_extras_intact() {
+    let (mut a, mut b) = (Peer::new("a"), Peer::new("b"));
+    start(&mut a, &[&b]).await;
+    start(&mut b, &[&a]).await;
+    let group = group_of(&a, &[&b]).await;
+    // One delivered message, so the group outbox file the refusal below relies on exists.
+    let sent = send(&a, group, "awaiting forget").await;
+    wait_delivered(&a, group, &sent, 1).await;
+    let state = &a.node().state;
+    let chat = crate::chat_extras::ChatId::group(group);
+    let target = crate::chat_extras::TargetId::group([9; 32]);
+    state
+        .chat_extras
+        .apply_reaction(chat, target, b.id, 1, 1)
+        .unwrap();
+    state.chat_extras.save_blocking(chat).unwrap();
+    let extras_path = crate::chat_extras::ChatExtras::directory_for(&state.control_socket)
+        .unwrap()
+        .join(format!("group-{group}.json"));
+    assert!(extras_path.exists());
+    // Refuse the forget the way the test above does: the group outbox cannot be removed.
+    let path = a.node().state.with_boxes(|boxes| boxes.path(group));
+    let backup = path.with_extension("backup");
+    fs::rename(&path, &backup).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(!a.node().request(Request::GroupForget { group }).await.ok);
+    assert!(
+        extras_path.exists(),
+        "a refused forget must not delete the group's extras"
+    );
+    assert_eq!(state.chat_extras.reactions_for(chat, target).len(), 1);
+    fs::remove_dir(&path).unwrap();
+    fs::rename(backup, &path).unwrap();
+    request(&a, Request::GroupForget { group }).await;
+    assert!(!extras_path.exists());
+    assert!(state.chat_extras.reactions_for(chat, target).is_empty());
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn received_admin_retract_cancels_a_written_unconfirmed_copy() {
     let (mut a, mut b) = (Peer::new("a"), Peer::new("b"));
     start(&mut a, &[&b]).await;

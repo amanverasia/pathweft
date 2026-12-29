@@ -51,7 +51,7 @@ impl Fixture {
     fn queue(&mut self, to: &Identity, text: &str) -> Uuid {
         self.make_room(1);
         let text = text.to_owned();
-        let payload = Payload::Text { text };
+        let payload = Payload::Text { reply: None, text };
         let packet = self.owner.seal(to.public_key(), payload).unwrap();
         let id = packet.id;
         self.outbox.enqueue(packet, HOUR, 1).unwrap();

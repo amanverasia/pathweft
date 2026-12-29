@@ -10,7 +10,9 @@ import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.text.format.DateFormat
+import android.view.Gravity
 import android.view.View
+import android.widget.ImageView
 import android.widget.LinearLayout
 import org.json.JSONObject
 import java.time.ZoneId
@@ -29,6 +31,8 @@ class InboxActivity : Activity() {
     private lateinit var look: Look
     private lateinit var nav: NavBar
     private lateinit var rows: ChatRowList
+    private lateinit var rowsBox: LinearLayout
+    private lateinit var searchPanel: ChatSearchPanel
     private lateinit var newChat: HeaderButton
     private var shown: ChatsScreen? = null
 
@@ -79,8 +83,40 @@ class InboxActivity : Activity() {
             id = R.id.inbox_new_chat
             setOnClickListener { chooseContact() }
         }
-        nav = placeScreen(look, NavBar.Place.CHATS, texts.text(ChatsMsg.TITLE), list, newChat)
-        rows = ChatRowList(list, look, actions)
+        val searchButton = ImageView(this).apply {
+            id = R.id.inbox_search
+            setImageResource(R.drawable.ic_search)
+            imageTintList = android.content.res.ColorStateList.valueOf(look.ink)
+            scaleType = ImageView.ScaleType.CENTER
+            background = look.chatRipple(null)
+            contentDescription = getString(R.string.chat_search_open)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { openSearch() }
+        }
+        val barActions = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(searchButton, LinearLayout.LayoutParams(look.px(48f), look.px(48f)))
+            addView(newChat)
+        }
+        rowsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        searchPanel = ChatSearchPanel(this, look,
+            scanChats = { scanChats() },
+            nameChats = { nameChats() },
+            names = { names },
+            ownId = { NodeController.publicIdentity.optString("id") },
+            onChat = { chat -> open(chat.key, chat.name) },
+            onMessage = { hit -> open(hit.message.chat, hit.message.chatName, hit) },
+            onClosed = { rowsBox.visibility = View.VISIBLE; shown = null; show() },
+            scrolls = false)
+        list.addView(searchPanel)
+        list.addView(rowsBox)
+        nav = placeScreen(look, NavBar.Place.CHATS, texts.text(ChatsMsg.TITLE), list, barActions)
+        rows = ChatRowList(rowsBox, look, actions)
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT) { if (!closeSearchIfOpen()) finish() }
+        }
         fitHeader()
         show()
     }
@@ -90,7 +126,7 @@ class InboxActivity : Activity() {
         val title = look.label(25f, look.ink, look.bold).paint.measureText(texts.text(ChatsMsg.TITLE))
         newChat.iconOnly(false)
         newChat.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
-        val room = resources.displayMetrics.widthPixels - look.px(20f + 12f + 12f) - title
+        val room = resources.displayMetrics.widthPixels - look.px(20f + 12f + 12f) - look.px(48f) - title
         newChat.iconOnly(newChat.measuredWidth > room)
     }
 
@@ -101,6 +137,7 @@ class InboxActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (::searchPanel.isInitialized) searchPanel.onHostResume()
         NodeController.internetSync()
         generation++
         contactsKey = null
@@ -111,6 +148,8 @@ class InboxActivity : Activity() {
 
     override fun onPause() {
         generation++
+        // The search results are dropped while this screen is away; the typed query stays for the return.
+        if (::searchPanel.isInitialized) searchPanel.onHostPause()
         choosing = false
         loadingInbox = false
         askingNetwork = false
@@ -261,9 +300,49 @@ class InboxActivity : Activity() {
             }.setNegativeButton(android.R.string.cancel, null).show()
     }
 
-    private fun open(key: ChatKey, name: String?) {
+    private fun open(key: ChatKey, name: String?, hit: MessageHit? = null) {
         val extra = if (key.group) GroupDetailActivity.EXTRA_GROUP else GroupChatActivity.EXTRA_CONTACT
-        startActivity(Intent(this, GroupChatActivity::class.java).putExtra(extra, key.id).putExtra("name", name))
+        val intent = Intent(this, GroupChatActivity::class.java).putExtra(extra, key.id).putExtra("name", name)
+        if (hit != null) {
+            intent.putExtra(GroupChatActivity.EXTRA_HIGHLIGHT_ID, hit.message.id)
+            intent.putExtra(GroupChatActivity.EXTRA_HIGHLIGHT_AUTHOR, hit.message.author)
+            intent.putExtra(GroupChatActivity.EXTRA_HIGHLIGHT_START, hit.message.pageStart)
+        }
+        startActivity(intent)
+    }
+
+    // Search (0.3.23): the panel takes the place of the list; its texts live only while it is open.
+
+    private fun scanChats(): List<SearchChat> =
+        snapshot?.rows?.map { SearchChat(it.key, ChatsModel.name(it, names)) }.orEmpty()
+
+    /** Chats with a row, plus the people without one, so a name finds them too. */
+    private fun nameChats(): List<SearchChat> {
+        val chats = scanChats()
+        val known = chats.map { it.key }.toSet()
+        val people = (snapshot?.contacts ?: contacts.orEmpty())
+            .filter { ChatKey(it, false) !in known }
+            .map { id -> SearchChat(ChatKey(id, false), ChatModel.name(id, names[id])) }
+        return chats + people
+    }
+
+    private fun openSearch() {
+        rowsBox.visibility = View.GONE
+        searchPanel.open()
+    }
+
+    private fun closeSearchIfOpen(): Boolean =
+        if (::searchPanel.isInitialized && searchPanel.isOpen()) { searchPanel.close(); true } else false
+
+    @android.annotation.SuppressLint("GestureBackNavigation") // API 33+ uses the platform callback registered in onCreate.
+    @Deprecated("Back before Android 13")
+    override fun onBackPressed() {
+        if (!closeSearchIfOpen()) finish()
+    }
+
+    override fun onDestroy() {
+        if (::searchPanel.isInitialized) searchPanel.dispose()
+        super.onDestroy()
     }
 
     private val actions = object : ChatsActions {

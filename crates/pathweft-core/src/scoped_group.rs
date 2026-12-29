@@ -575,6 +575,7 @@ mod tests {
             Inner::Text {
                 id,
                 text: "personal".into(),
+                reply: None,
             },
             Inner::AppText {
                 id,

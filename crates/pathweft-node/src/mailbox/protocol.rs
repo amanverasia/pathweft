@@ -477,7 +477,13 @@ mod tests {
         let label = Uuid::new_v4();
         let text = "\u{1}".repeat(MAX_TEXT_BYTES);
         let message = sender
-            .seal(recipient.public_key(), Payload::Text { text: text.clone() })
+            .seal(
+                recipient.public_key(),
+                Payload::Text {
+                    reply: None,
+                    text: text.clone(),
+                },
+            )
             .unwrap();
         let deposit = Deposit::new(target, label, recipient.public_key(), &message).unwrap();
         let opened = deposit.copy.open(&recipient, label, 1, 1).unwrap();
@@ -485,7 +491,7 @@ mod tests {
         assert_eq!(opened.remaining_hops, DEFAULT_HOPS - 2);
         assert_eq!(
             recipient.open(sender.public_key(), &opened).unwrap(),
-            Payload::Text { text }
+            Payload::Text { reply: None, text }
         );
         assert!(deposit.copy.open(&recipient, Uuid::new_v4(), 1, 1).is_err());
 
@@ -741,6 +747,7 @@ mod tests {
             .seal(
                 owner.public_key(),
                 Payload::Text {
+                    reply: None,
                     text: "hello".into(),
                 },
             )

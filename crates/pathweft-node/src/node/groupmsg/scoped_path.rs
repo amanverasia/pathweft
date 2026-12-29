@@ -290,7 +290,7 @@ impl State {
             return;
         };
         let payload = Payload::GroupMsgCapability(GroupMessageCapability {
-            version: GroupMessageCapability::VERSION,
+            version: self.groupmsg.announced(),
             challenge,
             response: false,
         });
@@ -844,10 +844,13 @@ impl State {
         capability: GroupMessageCapability,
     ) -> Result<()> {
         if capability.response {
-            if self
+            if let Some(version) = self
                 .groupmsg
                 .accept_scoped_response(group, peer, &capability)
             {
+                if let Some(features) = self.groupmsg.peer_features() {
+                    features.raise_scoped(group, peer, version);
+                }
                 self.poke_group_message_rows(group, peer);
                 self.groupmsg.catchup_wake.notify_one();
             }
@@ -870,7 +873,7 @@ impl State {
         }
         self.groupmsg.probe_answered(peer, envelope);
         let payload = Payload::GroupMsgCapability(GroupMessageCapability {
-            version: GroupMessageCapability::VERSION.min(capability.version),
+            version: self.groupmsg.announced().min(capability.version),
             challenge: capability.challenge,
             response: true,
         });

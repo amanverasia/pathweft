@@ -149,7 +149,7 @@ class SettingsActivity : Activity() {
         button("Connection settings") { showConnectionSettings() }.id = R.id.connection_settings
         text("Send a test message", 20f)
         val destination = EditText(this).apply { id = R.id.recipient_id; hint = "Recipient node ID (64 hex characters)"; isSingleLine = true; column.addView(this) }
-        val message = EditText(this).apply { id = R.id.message_text; hint = "Message (up to 512 UTF-8 bytes)"; minLines = 2;
+        val message = EditText(this).apply { id = R.id.message_text; hint = "Message (up to 4000 UTF-8 bytes)"; minLines = 2;
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE; column.addView(this) }
         button("Send and confirm delivery") {
             if (!NodeController.running) Toast.makeText(this, "Start the network first", Toast.LENGTH_SHORT).show()

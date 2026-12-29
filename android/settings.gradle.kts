@@ -10,4 +10,9 @@ if (providers.gradleProperty("pathweftApprovalProbe").isPresent) {
 }
 if (providers.gradleProperty("pathweftPocChat").isPresent) {
     include(":poc-chat")
+    // poc-chat is built on the library, so the library comes with it.
+    include(":app-library")
+}
+if (providers.gradleProperty("pathweftAppLibrary").isPresent) {
+    include(":app-library")
 }

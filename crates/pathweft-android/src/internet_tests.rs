@@ -36,11 +36,12 @@ fn wait(mut f: impl FnMut() -> bool) {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
-/// One overall limit for a live run: a total deadline and a cap on attempted
-/// publications. The mock run passes `none()`, so its behaviour is unchanged.
+/// One overall limit for a live run: a total deadline and caps on attempted
+/// publications (non-direct, direct). The mock run passes `none()`, so its
+/// behaviour is unchanged.
 struct RunLimit {
     deadline: Option<Instant>,
-    publications: Option<usize>,
+    publications: Option<(usize, usize)>,
 }
 
 impl RunLimit {
@@ -50,16 +51,19 @@ impl RunLimit {
             publications: None,
         }
     }
-    /// Ten minutes for the whole live run, and at most 120 attempted
-    /// publications. Run 4 finished with 22 accepted sends in total (pairing
-    /// included), so 120 leaves room for roughly five times that many attempts,
-    /// retries and acknowledgements, while still stopping a runaway early.
-    /// The cap covers the publisher's book only: the relay approval check
-    /// writes one synthetic event per unchecked relay outside it (qualify.rs).
+    /// Ten minutes for the whole live run, at most 120 non-direct attempted
+    /// publications, and `direct_publication_cap(3, 3)` for one-to-one
+    /// `Features` sends. Run 4 finished with 22 accepted sends in total
+    /// (pairing included, before `Features` used the internet), so 120 leaves
+    /// room for roughly five times that many attempts, retries and
+    /// acknowledgements, while the separate direct cap bounds `Features`
+    /// traffic without loosening the 120 cap. The cap covers the publisher's
+    /// book only: the relay approval check writes one synthetic event per
+    /// unchecked relay outside it (qualify.rs).
     fn live() -> Self {
         Self {
             deadline: Some(Instant::now() + Duration::from_secs(600)),
-            publications: Some(120),
+            publications: Some((120, direct_publication_cap(3, 3))),
         }
     }
     /// The seconds a step may wait: its own limit or what is left of the total.
@@ -82,26 +86,28 @@ impl RunLimit {
             assert!(Instant::now() < deadline, "timed out waiting for {step}");
         }
     }
-    /// Panics, naming only the step, when the publication cap is exceeded.
+    /// Panics, naming only the step, when either publication cap is exceeded.
     #[track_caller]
-    fn check_publications(&self, step: &str, publications: usize) {
-        if let Some(cap) = self.publications
-            && let Err(over) = check_publication_cap(publications, cap)
+    fn check_publications(&self, step: &str, counts: AttemptCounts) {
+        if let Some((cap, direct_cap)) = self.publications
+            && let Err(over) = check_publication_caps(counts, cap, direct_cap)
         {
             panic!("{over} waiting for {step}");
         }
     }
     #[track_caller]
-    fn check(&self, step: &str, publications: usize) {
+    fn check(&self, step: &str, counts: AttemptCounts) {
         self.check_time(step);
-        self.check_publications(step, publications);
+        self.check_publications(step, counts);
     }
 }
 
 /// A bounded wait that names the step it is waiting for.
 #[track_caller]
 fn wait_step(step: &str, secs: u64, mut f: impl FnMut() -> bool) {
-    wait_step_limited(&RunLimit::none(), step, secs, || (f(), 0));
+    wait_step_limited(&RunLimit::none(), step, secs, || {
+        (f(), AttemptCounts::default())
+    });
 }
 
 /// As `wait_step`, but the predicate also returns the publications so far, and
@@ -111,7 +117,7 @@ fn wait_step_limited(
     limit: &RunLimit,
     step: &str,
     secs: u64,
-    mut f: impl FnMut() -> (bool, usize),
+    mut f: impl FnMut() -> (bool, AttemptCounts),
 ) {
     let start = Instant::now();
     let allowed = limit.secs(secs);
@@ -497,7 +503,7 @@ fn pair_phones(a: Phone, b: Phone) -> (Phone, Phone) {
 }
 /// Start pairing two bridges: the invite exchange is done, not yet the active confirmation.
 fn pair_begin(a: Phone, b: Phone, secs: u64) -> (Phone, Phone) {
-    pair_begin_limited(a, b, secs, &RunLimit::none(), 0)
+    pair_begin_limited(a, b, secs, &RunLimit::none(), AttemptCounts::default())
 }
 
 /// As `pair_begin`, with a run limit and the publications of any idle phones as
@@ -507,7 +513,7 @@ fn pair_begin_limited(
     mut b: Phone,
     secs: u64,
     limit: &RunLimit,
-    base: usize,
+    base: AttemptCounts,
 ) -> (Phone, Phone) {
     let invite = a.create();
     let preview = b.call("internet_invite_inspect", json!({"text":invite["text"]}));
@@ -523,9 +529,9 @@ fn pair_begin_limited(
         || {
             let done = a.status()["requests"] == 1;
             let count = if limit.counts() {
-                base + publication_count(&mut [&mut a, &mut b])
+                base.add(publication_count(&mut [&mut a, &mut b]))
             } else {
-                0
+                AttemptCounts::default()
             };
             (done, count)
         },
@@ -1715,28 +1721,58 @@ fn number(value: &Value) -> String {
     value.as_u64().map_or_else(|| "-".into(), |n| n.to_string())
 }
 
-/// Attempted publications in book transitions, and refused handshakes counted
-/// separately: a deferred handshake sent no event, so it is not a publication.
-fn attempt_counts(rows: &[Value]) -> (usize, usize) {
-    let mut publications = 0;
-    let mut refused = 0;
+/// Attempted publications in book transitions, split between non-direct rows
+/// (group copies, receipts, hellos, control, ...), one-to-one `"direct"` rows
+/// (`Features` / reactions), and refused handshakes (deferred handshakes send
+/// no event, so they are not publications).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct AttemptCounts {
+    publications: usize,
+    direct: usize,
+    refused: usize,
+}
+
+impl AttemptCounts {
+    fn add(self, other: Self) -> Self {
+        Self {
+            publications: self.publications + other.publications,
+            direct: self.direct + other.direct,
+            refused: self.refused + other.refused,
+        }
+    }
+}
+
+fn attempt_counts(rows: &[Value]) -> AttemptCounts {
+    let mut counts = AttemptCounts::default();
     for row in rows {
         let outcome = row["outcome"].as_str().unwrap_or("");
         let detail = row["detail"].as_str().unwrap_or("");
         if outcome == "deferred" && detail.contains("handshake") {
-            refused += 1;
+            counts.refused += 1;
+        } else if row["kind"].as_str() == Some("direct") {
+            counts.direct += 1;
         } else {
-            publications += 1;
+            counts.publications += 1;
         }
     }
-    (publications, refused)
+    counts
 }
 
-/// The publication check, pure so it can be shown to fail in a unit test.
-fn check_publication_cap(publications: usize, cap: usize) -> Result<(), String> {
-    if publications > cap {
+/// The publication check, pure so both bounds can be shown to fail in a unit test.
+fn check_publication_caps(
+    counts: AttemptCounts,
+    cap: usize,
+    direct_cap: usize,
+) -> Result<(), String> {
+    if counts.publications > cap {
         Err(format!(
-            "{publications} publications, over the cap of {cap}"
+            "{} publications, over the cap of {cap}",
+            counts.publications
+        ))
+    } else if counts.direct > direct_cap {
+        Err(format!(
+            "{} direct publications, over the cap of {direct_cap}",
+            counts.direct
         ))
     } else {
         Ok(())
@@ -1766,11 +1802,11 @@ fn transitions_since(phones: &mut [&mut Phone], baseline: &[usize]) -> Vec<Vec<V
 }
 
 /// Attempted publications across all phones, from the start of their books.
-fn publication_count(phones: &mut [&mut Phone]) -> usize {
+fn publication_count(phones: &mut [&mut Phone]) -> AttemptCounts {
     transitions_of(phones)
         .iter()
-        .map(|rows| attempt_counts(rows).0)
-        .sum()
+        .map(|rows| attempt_counts(rows))
+        .fold(AttemptCounts::default(), AttemptCounts::add)
 }
 
 /// Relay traffic for the group sends, from the book transitions: a row the
@@ -1930,17 +1966,76 @@ fn group_publication_cap(copies: usize, relays: usize) -> usize {
     packets * relays.clamp(1, 3) + packets + 16
 }
 
+/// The publication cap for one-to-one `"direct"` rows (`Features` frames) in
+/// the three-phone relay checks.
+///
+/// The three phones form `pairs` (3) contact pairs in both directions (6
+/// directed links), and no reactions are sent. In `node/features.rs`, each
+/// direction asks with `ASK_PAUSES_MS = [15 s, 60 s, 10 min]` (1st at 0 s,
+/// 2nd after 15 s, 3rd after +60 s = 75 s; a 4th waits +10 min = 675 s, past
+/// both the mock run and the 600 s live deadline), so at most 3 asks per
+/// direction can fire within the test. Answers are suppressed for
+/// `ANSWER_QUIET_MS = 12 h`, except for the one-time rise of a peer's version
+/// to 3, so at most 1 answer per direction can fire within the test. That is
+/// at most `2 * pairs * (3 + 1)` = 24 packets. Each packet's schedule keeps at
+/// most three relays plus one retry: `packets * relays.clamp(1, 3) + packets`,
+/// so 72 on two mock relays and 96 on three live relays.
+fn direct_publication_cap(pairs: usize, relays: usize) -> usize {
+    let packets = 2 * pairs * (3 + 1);
+    packets * relays.clamp(1, 3) + packets
+}
+
 #[test]
 fn the_group_publication_cap_can_fail() {
     let rows = vec![
         json!({"kind":"group copy","outcome":"accepted","detail":""}),
         json!({"kind":"group copy","outcome":"deferred","detail":"connect handshake http 403"}),
         json!({"kind":"group receipt","outcome":"transient","detail":"publish rate-limited"}),
+        json!({"kind":"direct","outcome":"accepted","detail":""}),
+        json!({"kind":"direct","outcome":"deferred","detail":"connect handshake http 403"}),
     ];
-    assert_eq!(attempt_counts(&rows), (2, 1));
+    assert_eq!(
+        attempt_counts(&rows),
+        AttemptCounts {
+            publications: 2,
+            direct: 1,
+            refused: 2,
+        }
+    );
+    assert_eq!(group_publication_cap(4, 2), 40);
+    assert_eq!(group_publication_cap(4, 3), 48);
+    assert_eq!(direct_publication_cap(3, 2), 72);
+    assert_eq!(direct_publication_cap(3, 3), 96);
     let cap = group_publication_cap(1, 1);
-    assert!(check_publication_cap(cap, cap).is_ok());
-    assert!(check_publication_cap(cap + 1, cap).is_err());
+    let direct_cap = direct_publication_cap(1, 1);
+    let at_cap = AttemptCounts {
+        publications: cap,
+        direct: direct_cap,
+        refused: 0,
+    };
+    assert!(check_publication_caps(at_cap, cap, direct_cap).is_ok());
+    assert!(
+        check_publication_caps(
+            AttemptCounts {
+                publications: cap + 1,
+                ..at_cap
+            },
+            cap,
+            direct_cap
+        )
+        .is_err()
+    );
+    assert!(
+        check_publication_caps(
+            AttemptCounts {
+                direct: direct_cap + 1,
+                ..at_cap
+            },
+            cap,
+            direct_cap
+        )
+        .is_err()
+    );
 }
 
 /// Everything a phone can say about one moment: relays and bindings, the publisher book, the
@@ -2349,8 +2444,10 @@ struct RelayCheck {
     wraps: Vec<usize>,
     copies: usize,
     publications: usize,
+    direct: usize,
     refused: usize,
     cap: usize,
+    direct_cap: usize,
     accepted_copies: usize,
     deadline_copies: usize,
     accepted_receipts: usize,
@@ -2391,7 +2488,7 @@ fn group_relay_check(
         let count = if limit.counts() {
             publication_count(&mut [&mut a, &mut b, &mut c])
         } else {
-            0
+            AttemptCounts::default()
         };
         (done, count)
     });
@@ -2437,7 +2534,7 @@ fn group_relay_check(
             let count = if limit.counts() {
                 publication_count(&mut [&mut a, &mut b, &mut c])
             } else {
-                0
+                AttemptCounts::default()
             };
             (done, count)
         },
@@ -2479,7 +2576,7 @@ fn group_relay_check(
         let count = if limit.counts() {
             publication_count(&mut [&mut a, &mut b, &mut c])
         } else {
-            0
+            AttemptCounts::default()
         };
         (done, count)
     });
@@ -2590,12 +2687,15 @@ fn group_relay_check(
     };
     // The publication count is read after that wait, from its final rows.
     let rows: Vec<Value> = rows_by_phone.into_iter().flatten().collect();
-    let (publications, refused) = attempt_counts(&rows);
+    let counts = attempt_counts(&rows);
     let cap = group_publication_cap(copies, relays.len());
-    assert!(
-        check_publication_cap(publications, cap).is_ok(),
-        "the group send made {publications} publications, over the cap of {cap} (refused handshakes {refused})"
-    );
+    let direct_cap = direct_publication_cap(3, relays.len());
+    if let Err(over) = check_publication_caps(counts, cap, direct_cap) {
+        panic!(
+            "the group send made {over} (publications {}/{cap}, direct {}/{direct_cap}, refused handshakes {})",
+            counts.publications, counts.direct, counts.refused
+        );
+    }
 
     // No group summary may be left: the A7 hold suppresses every start.
     let mut summaries = vec![];
@@ -2642,9 +2742,11 @@ fn group_relay_check(
         copy_times,
         wraps,
         copies,
-        publications,
-        refused,
+        publications: counts.publications,
+        direct: counts.direct,
+        refused: counts.refused,
         cap,
+        direct_cap,
         accepted_copies: traffic.accepted_copies,
         deadline_copies: traffic.deadline_copies,
         accepted_receipts: traffic.accepted_receipts,
@@ -2670,8 +2772,8 @@ fn report(check: &RelayCheck) {
         check.copies
     );
     eprintln!(
-        "group publications: {} (cap {}), refused handshakes {}",
-        check.publications, check.cap, check.refused
+        "group publications: {} (cap {}), direct {} (cap {}), refused handshakes {}",
+        check.publications, check.cap, check.direct, check.direct_cap, check.refused
     );
     eprintln!(
         "group traffic rows: copies accepted {} deadline {}; receipts accepted {} deadline {} (a deadline row counts only because every copy is delivered)",
@@ -2734,7 +2836,7 @@ fn live_group_through_default_relays() {
             let mut refs: Vec<&mut Phone> = phones.iter_mut().collect();
             publication_count(&mut refs)
         } else {
-            0
+            AttemptCounts::default()
         };
         (done, count)
     });

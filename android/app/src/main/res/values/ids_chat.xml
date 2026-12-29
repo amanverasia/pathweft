@@ -5,12 +5,30 @@
     <item name="chat_header" type="id" />
     <item name="chat_group_details" type="id" />
     <item name="chat_mute" type="id" />
+    <item name="chat_search" type="id" />
     <item name="chat_trace" type="id" />
     <item name="chat_count" type="id" />
     <item name="chat_write" type="id" />
     <item name="chat_copy" type="id" />
     <item name="chat_report" type="id" />
     <item name="chat_open_link" type="id" />
+    <item name="chat_reply" type="id" />
+    <item name="chat_reply_bar" type="id" />
+    <item name="chat_reply_title" type="id" />
+    <item name="chat_reply_preview" type="id" />
+    <item name="chat_reply_note" type="id" />
+    <item name="chat_reply_close" type="id" />
+    <item name="chat_quote" type="id" />
+    <item name="chat_quote_author" type="id" />
+    <item name="chat_quote_text" type="id" />
+    <item name="chat_chips" type="id" />
+    <item name="chat_reaction" type="id" />
+    <item name="chat_reaction_1" type="id" />
+    <item name="chat_reaction_2" type="id" />
+    <item name="chat_reaction_3" type="id" />
+    <item name="chat_reaction_4" type="id" />
+    <item name="chat_reaction_5" type="id" />
+    <item name="chat_reaction_6" type="id" />
     <item name="link_host" type="id" />
     <item name="link_warning" type="id" />
     <item name="link_address" type="id" />

@@ -1,0 +1,5 @@
+Answer a message with a quote, or react with 👍 ❤️ 😂 😮 😢 🙏 in chats with one person. Both phones need this version for reactions.
+Write longer messages, up to about 4,000 letters (fewer in Hindi and other scripts).
+Search all your chats from the Chats screen. The search stays on your phone.
+Pathweft can now hold up to 6 Bluetooth connections at once, if your phone allows it.
+All settings now show, and can be changed, while Pathweft is off.

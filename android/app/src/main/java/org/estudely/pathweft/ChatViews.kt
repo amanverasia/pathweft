@@ -52,6 +52,14 @@ internal interface ChatActions {
     fun earlier()
     /** The owner opened and closed the menu of a message: the hint about holding has done its work (E-63). */
     fun held()
+    /** Answer this message (0.3.23, one-to-one chats): the composer shows what is being answered. */
+    fun reply(id: String, mine: Boolean)
+    /** Set the owner's reaction on a message (0.3.23); 0 removes it (tapping the chosen emoji again). */
+    fun react(id: String, mine: Boolean, emoji: Int)
+    /** Show who reacted to a message (0.3.23), with Remove mine when the owner reacted. */
+    fun reactions(id: String, mine: Boolean)
+    /** Jump to the original a quote points at (0.3.23): its page is loaded and it is marked briefly. */
+    fun goOriginal(to: String, mine: Boolean)
 }
 
 /** What a click on a message bubble does (design B); pure, so the JVM tests cover every case. */
@@ -244,6 +252,74 @@ internal interface ChatRowView {
 /** How much of the width a message may take: more with large text, so that a few words still fit on a line. */
 private fun View.share(): Float = if (resources.configuration.fontScale >= 1.3f) 0.9f else 0.8f
 
+/** How many emoji buttons stand in one row of the held-message menu (0.3.23): as many 48 dp buttons as fit
+ *  the menu's width, at most 6; at 200 % text they stand two rows of 3, as the design says. Pure. */
+internal fun chatEmojiPerRow(fontScale: Float, menuWidthDp: Int): Int {
+    if (fontScale >= 2f) return 3
+    return (menuWidthDp / 48).coerceIn(1, 6)
+}
+
+/** Where the chips row starts in its row (review nit): at the bubble's start edge normally; at the
+ *  end edge it ends at the row's end, so a chip row wider than an own short bubble never runs off
+ *  the right side. Never below 0. Pure. */
+internal fun chatChipsX(atEnd: Boolean, rowWidth: Int, bubbleX: Int, chipsWidth: Int): Int =
+    if (atEnd) (rowWidth - chipsWidth).coerceAtLeast(0) else bubbleX
+
+/** How chips stand in their rows under a bubble (0.3.23), given each chip's measured width: greedy, in
+ *  order, a new row when the next chip would pass [available]. Pure. */
+internal fun chatChipRows(widths: List<Int>, available: Int, gap: Int): List<List<Int>> {
+    val rows = mutableListOf<MutableList<Int>>()
+    var used = 0
+    for ((index, chipWidth) in widths.withIndex()) {
+        if (rows.isEmpty() || (used > 0 && used + gap + chipWidth > available)) {
+            rows.add(mutableListOf(index))
+            used = chipWidth
+        } else {
+            rows.last().add(index)
+            used += gap + chipWidth
+        }
+    }
+    return rows
+}
+
+/** The reaction chips under a bubble (0.3.23): they wrap onto the next line instead of being squeezed
+ *  beside a very short message (an "ok" with two reactions), at 200 % text and on a 320 dp screen. */
+private class ChatChipsRow(context: Context) : ViewGroup(context) {
+    private var rows: List<List<View>> = emptyList()
+    private val gap: Int get() = (resources.displayMetrics.density * 6f).toInt()
+    private val rowGap: Int get() = (resources.displayMetrics.density * 4f).toInt()
+
+    override fun onMeasure(widthSpec: Int, heightSpec: Int) {
+        val available = MeasureSpec.getSize(widthSpec)
+        val free = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+        val widths = (0 until childCount).map { index ->
+            getChildAt(index).measure(free, free)
+            getChildAt(index).measuredWidth
+        }
+        rows = chatChipRows(widths, available, gap).map { row -> row.map { getChildAt(it) } }
+        val contentWidth = rows.maxOfOrNull { row ->
+            row.sumOf { it.measuredWidth } + gap * (row.size - 1).coerceAtLeast(0)
+        } ?: 0
+        val contentHeight = rows.sumOf { row -> row.maxOf { it.measuredHeight } } +
+            rowGap * (rows.size - 1).coerceAtLeast(0)
+        setMeasuredDimension(resolveSize(contentWidth, widthSpec), resolveSize(contentHeight, heightSpec))
+    }
+
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        val rtl = layoutDirection == LAYOUT_DIRECTION_RTL
+        var y = 0
+        for (row in rows) {
+            var x = if (rtl) measuredWidth else 0
+            for (chip in row) {
+                val at = if (rtl) x - chip.measuredWidth else x
+                chip.layout(at, y, at + chip.measuredWidth, y + chip.measuredHeight)
+                x += chip.measuredWidth + gap
+            }
+            y += row.maxOf { it.measuredHeight } + rowGap
+        }
+    }
+}
+
 /** One message: own ones at the end in their colour, the others at the start. */
 internal class ChatSayRow(
     context: Context, private val look: Look, private val colors: ChatColors, private val actions: ChatActions,
@@ -251,6 +327,12 @@ internal class ChatSayRow(
     private val bubble = LinearLayout(context)
     private val author = look.label(13.5f, look.soft, look.semibold)
     private val warnings = look.label(13.5f, look.wait, look.semibold)
+    // The quote (0.3.23): a bar in the path colour at the start edge, the author and at most 2 lines.
+    private val quoteBox = LinearLayout(context)
+    private val quoteBar = View(context)
+    private val quoteAuthor = look.label(13.5f, look.ink, look.semibold)
+    private val quoteText = look.label(14.5f, look.soft)
+    private val chipsRow = ChatChipsRow(context)
     val body: TextView = look.label(16.5f, look.ink)
     private val small = look.label(13f, look.soft)
     var item: ChatItem.Say? = null
@@ -274,9 +356,36 @@ internal class ChatSayRow(
         // bubble would take the width of the narrowest line and cut the text below its first line.
         bubble.addView(author, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
         bubble.addView(warnings, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        // The quote stands above the text and is tapped on its own (0.3.23): plain text only, never links,
+        // with the author and text direction-isolated because both come from other people.
+        quoteBox.id = R.id.chat_quote
+        quoteBox.orientation = LinearLayout.HORIZONTAL
+        quoteBar.setBackgroundColor(look.live)
+        quoteAuthor.id = R.id.chat_quote_author
+        quoteText.id = R.id.chat_quote_text
+        quoteText.maxLines = 2
+        quoteText.ellipsize = android.text.TextUtils.TruncateAt.END
+        val quoteColumn = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        quoteColumn.addView(quoteAuthor, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        quoteColumn.addView(quoteText, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        quoteBox.addView(quoteBar, LinearLayout.LayoutParams(look.px(3f), MATCH_PARENT).apply { marginEnd = look.px(8f) })
+        quoteBox.addView(quoteColumn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        quoteBox.setPaddingRelative(0, 0, look.px(6f), look.px(6f))
+        quoteBox.background = look.press(null)
+        quoteBox.setOnClickListener {
+            val shown = item ?: return@setOnClickListener
+            val quote = shown.quote ?: return@setOnClickListener
+            if (quote.tapName != null) actions.goOriginal(quote.to, quote.mine)
+        }
+        quoteBox.setOnLongClickListener { options() }
+        bubble.addView(quoteBox, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
         bubble.addView(body, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
         bubble.addView(small, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = look.px(1f) })
         addView(bubble)
+        // The reaction chips stand under the bubble (0.3.23); a tap opens who reacted.
+        chipsRow.id = R.id.chat_chips
+        chipsRow.visibility = View.GONE
+        addView(chipsRow)
         bubble.isFocusable = true
         // The text view stays passive (no LinkMovementMethod): the bubble remembers where the
         // finger was lifted, and a click within 500 ms on a link opens that link instead of what
@@ -312,7 +421,7 @@ internal class ChatSayRow(
                 val shown = item ?: return
                 shown.tapName?.let { info.addAction(AccessibilityNodeInfo.AccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, it)) }
                 // TalkBack reads it after "Double-tap and hold to": it names the menu, not one of its rows.
-                if (shown.options.isNotEmpty()) info.addAction(AccessibilityNodeInfo.AccessibilityAction(
+                if (shown.options.isNotEmpty() || shown.reacts || shown.reactionNote != null) info.addAction(AccessibilityNodeInfo.AccessibilityAction(
                     AccessibilityNodeInfo.ACTION_LONG_CLICK, context.getString(R.string.chat_screen_options)))
             }
         }
@@ -349,14 +458,44 @@ internal class ChatSayRow(
         }
     }
 
-    /** Holding a message opens its menu (E-75): Copy for a message with text, Report for someone else's message. */
+    /** Holding a message opens its menu (E-75): the emoji row and Reply in a one-to-one chat (0.3.23),
+     *  then Copy, Open link and Report for someone else's message. */
     private fun options(): Boolean {
-        val shown = item?.takeIf { it.options.isNotEmpty() } ?: return false
-        menu = showChatMenu(bubble, look, chatSayMenu(shown.options, actions::copy, actions::openLinks, actions::report) { item },
-            if (shown.mine) Gravity.END else Gravity.START)
+        val shown = item?.takeIf { it.options.isNotEmpty() || it.reacts || it.reactionNote != null } ?: return false
+        menu = showSayMenu(bubble, look, shown,
+            chatSayMenu(shown.options, actions::copy, actions::openLinks, actions::report, actions::reply) { item },
+            if (shown.mine) Gravity.END else Gravity.START) { id, emoji -> actions.react(id, shown.mine, emoji) }
         // The hint goes once the menu closes, so the held message does not move under it (E-63).
         menu?.setOnDismissListener { actions.held() }
         return true
+    }
+
+    /** Rebuilds the chips under the bubble when they changed (0.3.23). The owner's own chip has an outline
+     *  and a bold count, so it is not colour alone. */
+    private fun bindChips(shown: ChatItem.Say) {
+        chipsRow.removeAllViews()
+        for (chip in shown.chips) {
+            val view = look.label(14.5f, look.ink, if (chip.mine) look.bold else look.medium).apply {
+                id = R.id.chat_reaction
+                text = chip.label
+                gravity = Gravity.CENTER
+                minWidth = look.px(52f)
+                minHeight = look.px(48f)
+                setPadding(look.px(10f), look.px(4f), look.px(10f), look.px(4f))
+                background = look.press(GradientDrawable().apply {
+                    cornerRadius = look.dp(12f)
+                    setColor(look.bar)
+                    if (chip.mine) setStroke(look.px(1.5f).coerceAtLeast(1), look.live)
+                })
+                contentDescription = chip.description
+                isClickable = true
+                isFocusable = true
+                speaksAsButton()
+                setOnClickListener { actions.reactions(shown.id, shown.mine) }
+            }
+            chipsRow.addView(view, LayoutParams(WRAP_CONTENT, look.px(48f)))
+        }
+        chipsRow.visibility = if (shown.chips.isEmpty()) View.GONE else View.VISIBLE
     }
 
     override fun bind(item: ChatItem) {
@@ -366,10 +505,40 @@ internal class ChatSayRow(
         // A reused row starts clean: no remembered finger position from the last message.
         hasLift = false
         // A message retracted while its menu is open has nothing left to copy or report: the menu goes.
-        if (before != null && before.options != item.options) menu?.dismiss()
+        if (before != null && (before.options != item.options || before.ownReaction != item.ownReaction ||
+                before.reacts != item.reacts || before.reactionNote != item.reactionNote)) menu?.dismiss()
+        // The quote (0.3.23): shown as plain text, at most 2 lines, in both states of the contract.
+        val quote = item.quote
+        quoteBox.visibility = if (quote == null) View.GONE else View.VISIBLE
+        if (quote != null) {
+            // A missing original shows only that it is not available, with no author.
+            quoteAuthor.show(if (quote.text == null) null else FeedText.bidiWrap(quote.author))
+            quoteAuthor.setTextColor(if (item.highlighted) look.onLive else look.ink)
+            quoteText.text = FeedText.bidiWrap(quote.text ?: context.getString(R.string.chat_screen_original_missing))
+            quoteText.setTextColor(if (item.highlighted) look.onLive else look.soft)
+            val available = quote.tapName != null
+            quoteBox.isClickable = available
+            quoteBox.isFocusable = available
+            quoteBox.background = if (available) look.press(null) else null
+            // The bubble's description already spoke the quote, before the message's own text; the box
+            // carries no second copy for TalkBack, only its tap action's name (below).
+            quoteBox.contentDescription = null
+            quoteAuthor.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            quoteText.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            quoteBox.accessibilityDelegate = if (available) object : View.AccessibilityDelegate() {
+                override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
+                    super.onInitializeAccessibilityNodeInfo(host, info)
+                    info.addAction(AccessibilityNodeInfo.AccessibilityAction(
+                        AccessibilityNodeInfo.ACTION_CLICK, quote.tapName))
+                }
+            } else null
+        }
+        if (before?.chips != item.chips) bindChips(item)
         if (before == null || before.mine != item.mine || before.opens != item.opens ||
-            before.links.isEmpty() != item.links.isEmpty()) {
-            val fill = look.rounded(if (item.mine) colors.mine else colors.theirs, 14f)
+            before.links.isEmpty() != item.links.isEmpty() || before.highlighted != item.highlighted) {
+            // A message a search led here (0.3.23) is marked for a few seconds in the path colour with its
+            // on-colour text, in both themes: the tint was too close to the bubbles in the dark theme to see.
+            val fill = look.rounded(if (item.highlighted) look.live else if (item.mine) colors.mine else colors.theirs, 14f)
             bubble.background = if (item.opens || item.links.isNotEmpty()) look.press(fill) else fill
             small.id = if (item.mine) R.id.chat_delivery else NO_ID
         }
@@ -384,9 +553,21 @@ internal class ChatSayRow(
             }
         }
         body.visibility = if (item.text.isEmpty()) View.GONE else View.VISIBLE
-        body.setTextColor(if (item.retracted) look.soft else look.ink)
+        body.setTextColor(when {
+            item.highlighted -> look.onLive
+            item.retracted -> look.soft
+            else -> look.ink
+        })
+        if (item.highlighted) {
+            author.setTextColor(look.onLive)
+            warnings.setTextColor(look.onLive)
+        } else {
+            author.setTextColor(look.soft)
+            warnings.setTextColor(look.wait)
+        }
         small.show(item.small)
         small.setTextColor(when {
+            item.highlighted -> look.onLive
             !item.mine -> look.soft
             item.tone == ChatTone.LIVE -> look.live
             item.tone == ChatTone.ATTENTION -> look.wait
@@ -394,7 +575,7 @@ internal class ChatSayRow(
         })
         small.typeface = if (item.mine && item.tone != ChatTone.SOFT) look.semibold else look.text
         bubble.isClickable = item.opens || item.links.isNotEmpty()
-        bubble.isLongClickable = item.options.isNotEmpty()
+        bubble.isLongClickable = item.options.isNotEmpty() || item.reacts || item.reactionNote != null
         bubble.contentDescription = item.description
         if (before?.mine != item.mine) requestLayout()
     }
@@ -403,13 +584,25 @@ internal class ChatSayRow(
         val width = MeasureSpec.getSize(widthSpec)
         bubble.measure(MeasureSpec.makeMeasureSpec((width * share()).toInt(), MeasureSpec.AT_MOST),
             MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
-        setMeasuredDimension(width, bubble.measuredHeight)
+        // The chips stand under the bubble and may use the bubble's whole share of the row, wrapping
+        // onto the next line rather than clipping beside a very short message (0.3.23).
+        val chipsHeight = if (chipsRow.visibility == View.GONE) 0 else {
+            chipsRow.measure(MeasureSpec.makeMeasureSpec((width * share()).toInt(), MeasureSpec.AT_MOST),
+                MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
+            chipsRow.measuredHeight + look.px(4f)
+        }
+        setMeasuredDimension(width, bubble.measuredHeight + chipsHeight)
     }
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         val atEnd = (item?.mine == true) != (layoutDirection == LAYOUT_DIRECTION_RTL)
         val x = if (atEnd) right - left - bubble.measuredWidth else 0
         bubble.layout(x, 0, x + bubble.measuredWidth, bubble.measuredHeight)
+        if (chipsRow.visibility != View.GONE) {
+            val y = bubble.measuredHeight + look.px(4f)
+            val chipsX = chatChipsX(atEnd, right - left, x, chipsRow.measuredWidth)
+            chipsRow.layout(chipsX, y, chipsX + chipsRow.measuredWidth, y + chipsRow.measuredHeight)
+        }
     }
 }
 
@@ -712,6 +905,13 @@ internal class ChatWriteBar(context: Context, private val look: Look) : LinearLa
     val input = EditText(context)
     val send = Button(context)
     private val notes = LinearLayout(context)
+    // While replying (0.3.23): "Replying to NAME", the first line of the original, the older-phone note
+    // below it, and a 48 dp close button. The texts arrive already direction-isolated from the model.
+    private val replyBar = LinearLayout(context)
+    private val replyTitle = look.label(14.5f, look.ink, look.semibold)
+    private val replyPreview = look.label(13.5f, look.soft)
+    private val replyNote = look.label(13.5f, look.wait, look.semibold)
+    val replyClose = Button(context)
 
     init {
         id = R.id.chat_write
@@ -727,6 +927,35 @@ internal class ChatWriteBar(context: Context, private val look: Look) : LinearLa
         notes.addView(status, LayoutParams(0, WRAP_CONTENT, 1f))
         notes.addView(count, LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = look.px(10f) })
         addView(notes, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = look.px(8f) })
+        replyBar.id = R.id.chat_reply_bar
+        replyBar.orientation = LinearLayout.VERTICAL
+        replyTitle.id = R.id.chat_reply_title
+        replyPreview.id = R.id.chat_reply_preview
+        replyPreview.maxLines = 1
+        replyPreview.ellipsize = android.text.TextUtils.TruncateAt.END
+        replyNote.id = R.id.chat_reply_note
+        replyNote.setLineSpacing(0f, 1.05f)
+        replyClose.id = R.id.chat_reply_close
+        replyClose.text = "×"
+        replyClose.contentDescription = context.getString(R.string.chat_screen_cancel_reply)
+        replyClose.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+        replyClose.setTextColor(look.ink)
+        replyClose.background = look.press(null)
+        replyClose.stateListAnimator = null
+        replyClose.isAllCaps = false
+        replyClose.speaksAsButton()
+        val replyHead = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
+        val replyWords = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        replyWords.addView(replyTitle, LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        replyWords.addView(replyPreview, LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        replyHead.addView(replyWords, LayoutParams(0, WRAP_CONTENT, 1f))
+        replyHead.addView(replyClose, LayoutParams(look.px(48f), look.px(48f)))
+        replyBar.addView(replyHead, LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        replyBar.addView(replyNote, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+            topMargin = look.px(2f); bottomMargin = look.px(6f)
+        })
+        replyBar.visibility = View.GONE
+        addView(replyBar, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = look.px(8f) })
         input.id = R.id.group_chat_input
         input.background = look.rounded(look.ground, 12f)
         input.setPadding(look.px(15f), look.px(12f), look.px(15f), look.px(12f))
@@ -774,6 +1003,18 @@ internal class ChatWriteBar(context: Context, private val look: Look) : LinearLa
         showNotes()
     }
 
+    /** The reply bar above the write box (0.3.23), or nothing when not replying. */
+    fun reply(bar: ReplyBar?) {
+        if (bar == null) {
+            replyBar.visibility = View.GONE
+            return
+        }
+        replyTitle.text = bar.title
+        replyPreview.show(bar.preview)
+        replyNote.show(bar.note)
+        replyBar.visibility = View.VISIBLE
+    }
+
     fun enable(on: Boolean) {
         send.isEnabled = on
         send.alpha = if (on) 1f else 0.5f
@@ -794,10 +1035,13 @@ internal class ChatWriteBar(context: Context, private val look: Look) : LinearLa
 internal fun chatSayMenu(
     options: List<ChatOption>, copy: (text: String) -> Unit,
     openLinks: (id: String, links: List<LinkText.Link>) -> Unit,
-    report: (about: String, id: String) -> Unit, now: () -> ChatItem.Say?,
+    report: (about: String, id: String) -> Unit, reply: (id: String, mine: Boolean) -> Unit = { _, _ -> }, now: () -> ChatItem.Say?,
 ): List<Triple<Int, Int, () -> Unit>> =
     options.map { option ->
         when (option) {
+            ChatOption.REPLY -> Triple(R.id.chat_reply, R.string.chat_screen_reply) {
+                now()?.takeIf { it.canReply }?.let { reply(it.id, it.mine) }; Unit
+            }
             ChatOption.COPY -> Triple(R.id.chat_copy, R.string.chat_screen_copy) { now()?.copyText?.let(copy); Unit }
             ChatOption.OPEN_LINK -> Triple(R.id.chat_open_link, R.string.link_menu) {
                 now()?.takeIf { it.links.isNotEmpty() }?.let { openLinks(it.id, it.links) }; Unit
@@ -808,11 +1052,91 @@ internal fun chatSayMenu(
         }
     }
 
+private val REACTION_IDS = listOf(
+    R.id.chat_reaction_1, R.id.chat_reaction_2, R.id.chat_reaction_3,
+    R.id.chat_reaction_4, R.id.chat_reaction_5, R.id.chat_reaction_6,
+)
+
+/**
+ * The menu of a held message (0.3.23): at the top the row of the 6 emoji — or, when the other phone does
+ * not take reactions, the line that says so — then the rows of [entries] (Reply, Copy, Open link, Report).
+ * Tapping the owner's chosen emoji again removes the reaction (emoji 0). Groups have neither header.
+ */
+internal fun showSayMenu(
+    anchor: View, look: Look, say: ChatItem.Say,
+    entries: List<Triple<Int, Int, () -> Unit>>, side: Int = Gravity.END,
+    react: (id: String, emoji: Int) -> Unit,
+): PopupWindow {
+    val context = anchor.context
+    var popup: PopupWindow? = null
+    var header: View? = null
+    var minWidthPx = 0
+    if (say.reacts) {
+        val availableDp = ((context.resources.displayMetrics.widthPixels - look.px(32f)) /
+            context.resources.displayMetrics.density).toInt()
+        val perRow = chatEmojiPerRow(context.resources.configuration.fontScale, availableDp)
+        minWidthPx = look.px(48f * perRow)
+        val grid = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(look.px(8f), look.px(4f), look.px(8f), look.px(2f))
+        }
+        for (rowStart in 1..6 step perRow) {
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_HORIZONTAL
+            }
+            for (emoji in rowStart..minOf(rowStart + perRow - 1, 6)) {
+                val selected = say.ownReaction == emoji
+                val name = context.getString(when (emoji) {
+                    1 -> R.string.chat_screen_emoji_1
+                    2 -> R.string.chat_screen_emoji_2
+                    3 -> R.string.chat_screen_emoji_3
+                    4 -> R.string.chat_screen_emoji_4
+                    5 -> R.string.chat_screen_emoji_5
+                    else -> R.string.chat_screen_emoji_6
+                })
+                val button = look.label(20f, look.ink, if (selected) look.bold else look.medium).apply {
+                    id = REACTION_IDS[emoji - 1]
+                    text = REACTION_EMOJI[emoji - 1]
+                    gravity = Gravity.CENTER
+                    contentDescription = if (selected) context.getString(R.string.chat_screen_emoji_selected, name) else name
+                    background = look.press(if (selected) GradientDrawable().apply {
+                        cornerRadius = look.dp(12f)
+                        setColor(look.ground)
+                        setStroke(look.px(1.5f).coerceAtLeast(1), look.live)
+                    } else null)
+                    isClickable = true
+                    isFocusable = true
+                    speaksAsButton()
+                    setOnClickListener {
+                        popup?.dismiss()
+                        react(say.id, if (selected) 0 else emoji)
+                    }
+                }
+                row.addView(button, LinearLayout.LayoutParams(look.px(48f), look.px(48f)))
+            }
+            grid.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        }
+        header = grid
+    } else if (say.reactionNote != null) {
+        header = look.label(14.5f, look.wait, look.semibold).apply {
+            text = say.reactionNote
+            setLineSpacing(0f, 1.05f)
+            setPadding(look.px(20f), look.px(10f), look.px(20f), look.px(8f))
+        }
+    }
+    return showChatMenu(anchor, look, entries, side, header, minWidthPx).also { popup = it }
+}
+
 /**
  * The menu at the top, and that of a held message: a few rows of at least 48 dp, in the colours of the screen, below
  * the [side] (Gravity.END or Gravity.START) of its anchor.
  */
-internal fun showChatMenu(anchor: View, look: Look, entries: List<Triple<Int, Int, () -> Unit>>, side: Int = Gravity.END): PopupWindow {
+internal fun showChatMenu(
+    anchor: View, look: Look, entries: List<Triple<Int, Int, () -> Unit>>, side: Int = Gravity.END,
+    header: View? = null, minWidthPx: Int = 0,
+): PopupWindow {
     val context = anchor.context
     val list = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
@@ -821,9 +1145,13 @@ internal fun showChatMenu(anchor: View, look: Look, entries: List<Triple<Int, In
     // As wide as the longest label, at least 200 dp, at most the screen: a fixed width lets a label that has to wrap with
     // large text take the height it needs.
     val probe = look.label(16f, look.ink, look.medium)
-    val widest = entries.maxOf { probe.paint.measureText(context.getString(it.second)) }
-    val width = minOf(context.resources.displayMetrics.widthPixels - look.px(32f), maxOf(look.px(200f), ceil(widest).toInt() + look.px(44f)))
-    val popup = PopupWindow(list, width, WRAP_CONTENT, true)
+    val widest = entries.maxOfOrNull { probe.paint.measureText(context.getString(it.second)) } ?: 0f
+    val width = minOf(context.resources.displayMetrics.widthPixels - look.px(32f),
+        maxOf(look.px(200f), ceil(widest).toInt() + look.px(44f), minWidthPx))
+    // In a scroll view: a menu with the emoji row can be taller than a small screen with large text.
+    val scroller = android.widget.ScrollView(context).apply { addView(list) }
+    val popup = PopupWindow(scroller, width, WRAP_CONTENT, true)
+    if (header != null) list.addView(header, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
     for ((viewId, label, run) in entries) {
         list.addView(look.label(16f, look.ink, look.medium).apply {
             id = viewId
@@ -840,6 +1168,12 @@ internal fun showChatMenu(anchor: View, look: Look, entries: List<Triple<Int, In
     }
     popup.setBackgroundDrawable(look.rounded(look.bar, 12f))
     popup.elevation = look.dp(8f)
+    // The height must be known to Android: with WRAP_CONTENT it does not see that the menu has no room below a
+    // message near the bottom, and cuts it off there instead of opening it above.
+    list.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+        View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+    val shown = android.graphics.Rect().also { anchor.getWindowVisibleDisplayFrame(it) }
+    popup.height = minOf(list.measuredHeight, shown.height() - look.px(16f))
     popup.showAsDropDown(anchor, if (side == Gravity.END) -look.px(8f) else 0, -look.px(8f), side)
     return popup
 }

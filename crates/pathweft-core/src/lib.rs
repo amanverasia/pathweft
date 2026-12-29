@@ -12,6 +12,7 @@ pub mod internet;
 pub mod link;
 pub mod mailbox_invite;
 pub mod nearby;
+pub mod nearby_ask;
 pub mod ratchet;
 mod router;
 mod secret_json;
@@ -47,7 +48,7 @@ mod scoped_group;
 pub use scoped_group::{ScopedGroup, ScopedGroupKind};
 pub use secure::{
     Inner, MAX_GROUP_EVENTS, MAX_INNER_BYTES, MAX_SECURE_CIPHERTEXT_BYTES,
-    MIN_SECURE_CIPHERTEXT_BYTES, ResetReason, check_inner_id,
+    MIN_SECURE_CIPHERTEXT_BYTES, ReplyRef, ResetReason, check_inner_id,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use sha2::{Digest, Sha256};
@@ -338,6 +339,12 @@ pub enum Payload {
     ContactMailbox(ContactMailbox),
     Text {
         text: String,
+        /// Left out of the JSON when absent, so a plain text is byte-for-byte the 0.3.22 form.
+        /// Only ever present in a payload this node sealed for a version-3 peer (step R4 gate)
+        /// and in that payload's at-rest copy beside it; receiving drops it (see
+        /// `Inner::into_payload`), so a received text's stored form never carries it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply: Option<ReplyRef>,
     },
     AppText {
         channel: AppChannel,
@@ -438,13 +445,13 @@ impl Payload {
     pub fn text(text: String, channel: Option<AppChannel>) -> Self {
         match channel {
             Some(channel) => Self::AppText { channel, text },
-            None => Self::Text { text },
+            None => Self::Text { text, reply: None },
         }
     }
 
     pub fn into_text(self) -> Option<(String, Option<AppChannel>)> {
         match self {
-            Self::Text { text } => Some((text, None)),
+            Self::Text { text, .. } => Some((text, None)),
             Self::AppText { channel, text } => Some((text, Some(channel))),
             _ => None,
         }
@@ -456,7 +463,10 @@ impl Payload {
 
     pub fn validate(&self) -> Result<(), Error> {
         match self {
-            Self::Text { text } | Self::AppText { text, .. }
+            Self::Text {
+                reply: Some(reply), ..
+            } if reply.to.is_nil() => Err(Error::InvalidEnvelope("nil reply id")),
+            Self::Text { text, .. } | Self::AppText { text, .. }
                 if text.is_empty() || text.len() > MAX_TEXT_BYTES =>
             {
                 Err(Error::InvalidText)

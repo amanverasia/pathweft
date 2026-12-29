@@ -359,7 +359,10 @@ impl Net {
             .ident
             .seal(
                 self.nodes[to].ident.public_key(),
-                Payload::Text { text: "hi".into() },
+                Payload::Text {
+                    reply: None,
+                    text: "hi".into(),
+                },
             )
             .unwrap();
         let destination = self.nodes[to].id;
@@ -1699,7 +1702,13 @@ fn legacy_and_discovery_frames_are_classified_and_bounded() {
     let a = Identity::generate().unwrap();
     let b = Identity::generate().unwrap();
     let env = a
-        .seal(b.public_key(), Payload::Text { text: "x".into() })
+        .seal(
+            b.public_key(),
+            Payload::Text {
+                reply: None,
+                text: "x".into(),
+            },
+        )
         .unwrap();
     let legacy = serde_json::to_vec(&env).unwrap();
     assert_eq!(
@@ -1986,6 +1995,7 @@ fn endpoint_accepts_only_hops_sealed_to_it_with_the_right_purpose_and_destinatio
         .seal(
             key3,
             Payload::Text {
+                reply: None,
                 text: "again".into(),
             },
         )
@@ -1995,6 +2005,7 @@ fn endpoint_accepts_only_hops_sealed_to_it_with_the_right_purpose_and_destinatio
         .seal(
             net.nodes[1].ident.public_key(),
             Payload::Text {
+                reply: None,
                 text: "misdirected".into(),
             },
         )
@@ -2076,6 +2087,7 @@ fn largest_realistic_envelopes_fit_in_a_sealed_hop_frame() {
         .seal(
             b.public_key(),
             Payload::Text {
+                reply: None,
                 text: "🌍".repeat(crate::MAX_TEXT_BYTES / 4),
             },
         )
@@ -2428,6 +2440,7 @@ fn burst(net: &mut Net, from: usize, to: usize, count: usize) {
             .seal(
                 net.nodes[to].ident.public_key(),
                 Payload::Text {
+                    reply: None,
                     text: format!("burst {i}"),
                 },
             )

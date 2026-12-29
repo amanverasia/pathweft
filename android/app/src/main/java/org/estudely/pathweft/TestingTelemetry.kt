@@ -134,7 +134,9 @@ internal object TestingTelemetry {
         return when {
             text.isBlank() -> "dial_failed"
             "attach_refused" in text -> "attach_refused"
-            "timed out" in text || "timeout" in text -> "timeout"
+            // Only our own dial timer (review F1): Android's quick failures also say "timeout".
+            "timed out after" in text -> "timeout"
+            "read failed" in text -> "read_failed"
             "133" in text -> "gatt_133"
             "refused" in text -> "conn_refused"
             "closed" in text -> "closed"
@@ -279,6 +281,9 @@ internal object TestingTelemetry {
         var bleDialFail = 0
         var bleShortDrop = 0
         var blePeakLinks = 0
+        /** Links open at the last observation; a report's peak resets to this (review F5). */
+        private var bleOpenNow = 0
+        private var lanNow = 0
         val bleErrors = LinkedHashMap<String, Int>()
         var lanPeers = 0
         var awareOk = 0
@@ -306,11 +311,13 @@ internal object TestingTelemetry {
 
         fun recordBleAccepted(openLinks: Int = 0) = synchronized(lock) {
             bleAccepted++
+            bleOpenNow = openLinks
             if (openLinks > blePeakLinks) blePeakLinks = openLinks
         }
 
         fun recordBleDialled(openLinks: Int = 0) = synchronized(lock) {
             bleDialled++
+            bleOpenNow = openLinks
             if (openLinks > blePeakLinks) blePeakLinks = openLinks
         }
 
@@ -328,10 +335,17 @@ internal object TestingTelemetry {
         }
 
         fun recordBlePeakLinks(openLinks: Int) = synchronized(lock) {
+            bleOpenNow = openLinks
             if (openLinks > blePeakLinks) blePeakLinks = openLinks
         }
 
+        /** Links open now fell (a seat was released): the next report's peak starts here (review N2). */
+        fun recordBleOpenNow(openLinks: Int) = synchronized(lock) {
+            bleOpenNow = openLinks
+        }
+
         fun recordLanPeers(count: Int) = synchronized(lock) {
+            lanNow = count
             if (count > lanPeers) lanPeers = count
         }
 
@@ -434,12 +448,18 @@ internal object TestingTelemetry {
             }
         }
 
-        /** Subtract only what was confirmed accepted by `check_telemetry`. Peak fields keep max. */
+        /**
+         * Subtract only what was confirmed accepted by `check_telemetry`. The peak fields are
+         * per-report highs: once their report is accepted they fall back to what is open now
+         * (review F5), unless a higher peak arrived after the snapshot, which is not lost.
+         */
         fun commit(sent: Snapshot) = synchronized(lock) {
             bleAccepted = (bleAccepted - sent.bleAccepted).coerceAtLeast(0)
             bleDialled = (bleDialled - sent.bleDialled).coerceAtLeast(0)
             bleDialFail = (bleDialFail - sent.bleDialFail).coerceAtLeast(0)
             bleShortDrop = (bleShortDrop - sent.bleShortDrop).coerceAtLeast(0)
+            if (blePeakLinks <= sent.blePeakLinks) blePeakLinks = bleOpenNow
+            if (lanPeers <= sent.lanPeers) lanPeers = lanNow
             subMap(bleErrors, sent.bleErrors)
             awareOk = (awareOk - sent.awareOk).coerceAtLeast(0)
             awareFail = (awareFail - sent.awareFail).coerceAtLeast(0)
@@ -459,6 +479,8 @@ internal object TestingTelemetry {
             bleDialFail = 0
             bleShortDrop = 0
             blePeakLinks = 0
+            bleOpenNow = 0
+            lanNow = 0
             bleErrors.clear()
             lanPeers = 0
             awareOk = 0
@@ -563,6 +585,7 @@ internal object TestingTelemetry {
     fun recordBleShortDrop() = radios.recordBleShortDrop()
     fun recordBleError(code: String) = radios.recordBleError(code)
     fun recordBlePeakLinks(openLinks: Int) = radios.recordBlePeakLinks(openLinks)
+    fun recordBleOpenNow(openLinks: Int) = radios.recordBleOpenNow(openLinks)
     fun recordLanPeers(count: Int) = radios.recordLanPeers(count)
     fun recordAwareOk() = radios.recordAwareOk()
     fun recordAwareFail(code: String? = null) = radios.recordAwareFail(code)

@@ -208,9 +208,9 @@ internal class BleCentral(
         }
     }
 
-    private fun stackFailed(key: BleAdvertiserKey, held: Int = budgets.total()) {
+    private fun stackFailed(key: BleAdvertiserKey, held: Int = budgets.total(), timedOut: Boolean = false) {
         val before = stack.links
-        stack.failed(key, held)
+        stack.failed(key, held, timedOut)
         applyStack()
         val now = stack.links
         if (now != null && now != before) runCatching { trace.add("stack_ceiling") { put("links", now) } }
@@ -301,6 +301,9 @@ internal class BleCentral(
                         TestingTelemetry.recordBleDialled(budgets.total()) // testing telemetry (D-118)
                         policy.dialSucceeded(attempt.key)
                         dialledSince[attempt.key] = clock()
+                        // A dial that connected breaks any run of failures (review N1).
+                        stack.worked(budgets.total())
+                        applyStack()
                     } else {
                         TestingTelemetry.recordBleDialFail("attach_refused") // testing telemetry (D-118)
                         runCatching { socket.close() }
@@ -308,15 +311,19 @@ internal class BleCentral(
                     }
                 }
                 is BleDialResult.Failed -> {
-                    TestingTelemetry.recordBleDialFail(TestingTelemetry.classifyBleDialError(result.reason)) // testing telemetry (D-118)
+                    // Typed, never from the message text (review F1): Android's quick failures say "timeout" too.
+                    val dialCode = if (result.timedOut) "timeout"
+                        else TestingTelemetry.classifyBleDialError(result.reason) // testing telemetry (D-118)
+                    TestingTelemetry.recordBleDialFail(dialCode)
                     // A note must never keep the failed dial from being counted.
                     runCatching {
                         trace.add("dial_failed") {
                             put("held", budgets.total()).put("reason", BleTrace.clean(result.reason))
                         }
                     }
-                    policy.dialFailed(attempt.key)
-                    stackFailed(attempt.key)
+                    // A dial that timed out pauses its advertiser ever longer (E-106).
+                    policy.dialFailed(attempt.key, timedOut = result.timedOut)
+                    stackFailed(attempt.key, timedOut = result.timedOut)
                 }
             }
             refreshScan(false)
@@ -335,7 +342,10 @@ internal class BleCentral(
                 if (clock() - opened >= BleDialPolicy.GOOD_LINK_MS) stack.worked(budgets.total() - 1)
                 else {
                     TestingTelemetry.recordBleShortDrop() // testing telemetry (D-118)
-                    stackFailed(key, budgets.total() - 1)
+                    // F3: a link that opened and was then closed at once was refused by the
+                    // neighbour (its places were full), not by this phone's stack, whose
+                    // refusal shows as a dial that never connects. So it never counts
+                    // toward the stack ceiling.
                 }
             }
             refreshScan(false)

@@ -54,7 +54,7 @@ internal class BleScanStartHistory {
  *
  *  - Hunting (the first 2 minutes after [begin] or after any link is lost) scans in BALANCED mode;
  *    after that in LOW_POWER mode.
- *  - The scan is stopped while both dial seats are taken, and started when one is free again.
+ *  - The scan is stopped while every dial seat is taken, and started when one is free again.
  *  - At most 1 mode change per minute, and at most 3 scan starts in any 30 s. A mode change and
  *    the planned restart each count as a start, since Android needs stop then start.
  *  - A planned restart every 20 minutes, in case Android demotes a long-running scan.
@@ -121,7 +121,7 @@ internal class BleScanPlan(
         if (links < linksSeen) huntStartedMs = now // A link was lost: hunt again.
         linksSeen = links
         if (budgets.free(BleLinkBudgets.Origin.DIALLED) <= 0) {
-            stopScan() // Nothing to dial while both dial seats are taken.
+            stopScan() // Nothing to dial while every dial seat is taken.
             return null
         }
         val hunting = now - huntStartedMs < HUNT_MS

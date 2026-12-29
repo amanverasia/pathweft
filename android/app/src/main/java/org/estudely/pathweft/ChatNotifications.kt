@@ -15,6 +15,32 @@ import android.os.Build
 internal data class SavedNotice(val token: String, val plan: NoticeReply.Plan)
 
 /**
+ * One long text must ring once: parts of one text from the same chat arrive together, so a chat that
+ * rang less than [WINDOW_MS] ago updates silently. A message from another chat still rings. The clock
+ * is passed in, so tests control it.
+ */
+internal class RingGate(private val windowMs: Long = WINDOW_MS) {
+    private val lastRingAt = mutableMapOf<ChatKey, Long>()
+
+    /** Whether a notice posted now for [key] would ring. Peeking records nothing: a ring is
+     * recorded only when a notice really posts ([record]), so a suppressed or lost post
+     * never silences the next message. */
+    fun wouldRing(key: ChatKey, nowMs: Long): Boolean {
+        lastRingAt.entries.removeAll { nowMs - it.value >= windowMs }
+        val last = lastRingAt[key] ?: return true
+        return nowMs - last >= windowMs
+    }
+
+    fun record(key: ChatKey, nowMs: Long) {
+        lastRingAt[key] = nowMs
+    }
+
+    companion object {
+        const val WINDOW_MS = 5_000L
+    }
+}
+
+/**
  * No message text, group IDs or contact IDs in the notification or launch intent. Names appear only while the
  * owner turned "Show names in notifications" on (D-96), and then only the one covered chat's saved name.
  */
@@ -26,6 +52,15 @@ internal object ChatNotifications {
 
     /** Guards [id3Posts] and [removalGeneration], and serialises posting on id 3 with removing it. */
     private val postLock = Any()
+    private val ringGate = RingGate()
+
+    /** Whether a message notice for [key] may ring now: not within [RingGate.WINDOW_MS] of its last posted ring. */
+    fun wouldRing(key: ChatKey): Boolean =
+        synchronized(postLock) { ringGate.wouldRing(key, android.os.SystemClock.elapsedRealtime()) }
+
+    private fun recordRing(key: ChatKey) {
+        synchronized(postLock) { ringGate.record(key, android.os.SystemClock.elapsedRealtime()) }
+    }
     private var id3Posts = 0
     private var removalGeneration = 0
     private val mainHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
@@ -141,7 +176,7 @@ internal object ChatNotifications {
             context.getSystemService(NotificationManager::class.java).areNotificationsEnabled()
 
     fun post(context: Context, invitation: Boolean, request: Boolean = false, silent: Boolean = false,
-             save: (() -> SavedNotice?)? = null) {
+             ringKey: ChatKey? = null, save: (() -> SavedNotice?)? = null) {
         if (!allowed(context)) return
         val manager = context.getSystemService(NotificationManager::class.java)
         val id = if (request) 5 else if (invitation) INVITES else MESSAGES
@@ -161,6 +196,7 @@ internal object ChatNotifications {
             .setContentIntent(open)
             .setAutoCancel(true)
             .setOnlyAlertOnce(silent)
+        if (silent) builder.setSound(null as android.net.Uri?)
         fun notify(saved: SavedNotice?) {
             val plan = saved?.plan
             val drawn = NoticeReply.rendered(plan)
@@ -197,6 +233,8 @@ internal object ChatNotifications {
             try {
                 if (id == MESSAGES) synchronized(postLock) { id3Posts++; manager.notify(id, built) }
                 else manager.notify(id, built)
+                // Only a notice that really posted (and rang) starts this chat's quiet window.
+                if (id == MESSAGES && !silent && ringKey != null) recordRing(ringKey)
             } catch (_: SecurityException) { /* Permission changed. */ }
             if (id == MESSAGES) ReplyDrafts.setFailedToken(context, null)
             // The switch may have gone off while the snapshot was being saved: a named notice must not stay up.

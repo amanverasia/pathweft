@@ -996,18 +996,34 @@ async fn scoped_support_is_per_group_apart_from_the_contact_path_and_bounded() {
     let (first, second, peer) = (sender(1), sender(2), sender(3));
     let challenge = runtime.probe_scoped(first, peer).unwrap();
     // An answer in another group does not satisfy it.
-    assert!(!runtime.accept_scoped_response(second, peer, &response(challenge)));
+    assert!(
+        runtime
+            .accept_scoped_response(second, peer, &response(challenge))
+            .is_none()
+    );
     // A contact-path challenge and answer are another table.
     let contact = runtime.probe(peer).unwrap();
-    assert!(!runtime.accept_scoped_response(first, peer, &response(contact)));
+    assert!(
+        runtime
+            .accept_scoped_response(first, peer, &response(contact))
+            .is_none()
+    );
     // Support learned as a pinned contact does not carry over.
     runtime.assume_supported(peer);
     assert!(!runtime.supports_scoped(first, peer));
     // The right group, the right challenge: accepted once, for that group only.
-    assert!(runtime.accept_scoped_response(first, peer, &response(challenge)));
+    assert!(
+        runtime
+            .accept_scoped_response(first, peer, &response(challenge))
+            .is_some()
+    );
     assert!(runtime.supports_scoped(first, peer));
     assert!(!runtime.supports_scoped(second, peer));
-    assert!(!runtime.accept_scoped_response(first, peer, &response(challenge)));
+    assert!(
+        runtime
+            .accept_scoped_response(first, peer, &response(challenge))
+            .is_none()
+    );
     // The scope ends: what was learned goes.
     runtime.forget_scoped_support(first, peer);
     assert!(!runtime.supports_scoped(first, peer));
@@ -1494,6 +1510,7 @@ async fn a_failed_outbox_cancel_save_still_queues_the_mailbox_label_removal() {
     let queued = b
         .node()
         .request(Request::Queue {
+            reply: None,
             channel: None,
             to: a.id,
             message: "waiting".into(),

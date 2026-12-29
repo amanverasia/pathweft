@@ -38,7 +38,7 @@ impl Chat {
 
     fn receive(&self, node: &Node, text: &str) {
         let text = text.to_owned();
-        let payload = Payload::Text { text };
+        let payload = Payload::Text { reply: None, text };
         let packet = self.friend.seal(self.owner.public_key(), payload).unwrap();
         let mut inbox = node.state.inbox.lock().unwrap();
         let saved = inbox.accept(&self.owner, self.friend.public_key(), &packet, 1);
@@ -99,6 +99,26 @@ async fn a_deletion_that_was_interrupted_is_finished_at_the_next_start() {
     assert_eq!(node.forget_personal_messages(friend).unwrap()["deleted"], 2);
     assert!(chat.texts(&node).is_empty());
     assert!(!chat.file(".chat-deletion.json").exists());
+    node.shutdown().await.unwrap();
+}
+
+/// The owner's own search takes a whole conversation in one read (0.3.23): the screen page
+/// stays at 32 rows with a next page, the big page returns everything.
+#[tokio::test]
+async fn a_big_personal_page_reads_the_whole_conversation() {
+    let chat = Chat::new();
+    let node = chat.start().await;
+    for n in 0..40 {
+        chat.receive(&node, &n.to_string());
+    }
+    let plain = node.personal_messages(Some(chat.friend.id()), 0).unwrap();
+    assert_eq!(plain["messages"].as_array().unwrap().len(), 32);
+    assert!(plain["next_start"].is_number());
+    let big = node
+        .personal_messages_page(chat.friend.id(), 0, 512)
+        .unwrap();
+    assert_eq!(big["messages"].as_array().unwrap().len(), 40);
+    assert!(big["next_start"].is_null());
     node.shutdown().await.unwrap();
 }
 

@@ -931,9 +931,13 @@ impl GroupOutboxes {
         self.suppress(group, &targets)
     }
 
-    /// Which limit stops one more record in `group`, and whether only a record of that group
-    /// (`false`) or any record on the node (`true`) can make room.
+    /// Which limit stops `records` more records in `group`, and whether only a record of that
+    /// group (`false`) or any record on the node (`true`) can make room.
     fn blocking(&self, group: NodeId) -> Option<(bool, &'static str)> {
+        self.blocking_for(group, 1)
+    }
+
+    fn blocking_for(&self, group: NodeId, records: usize) -> Option<(bool, &'static str)> {
         let limit = {
             #[cfg(test)]
             {
@@ -944,22 +948,22 @@ impl GroupOutboxes {
                 MAX_RECORDS_PER_GROUP
             }
         };
-        let (records, bytes) = self.groups.get(&group).map_or((0, 0), |outbox| {
+        let (current, bytes) = self.groups.get(&group).map_or((0, 0), |outbox| {
             (outbox.records.len(), outbox.serialized().len())
         });
-        if records >= limit {
+        if current + records > limit {
             return Some((
                 false,
                 "the group outbox is full (16 records); remove a finished one with `pathweft group outbox-forget`",
             ));
         }
-        if self.total_records() >= MAX_RECORDS {
+        if self.total_records() + records > MAX_RECORDS {
             return Some((
                 true,
                 "the node's group outboxes are full (64 records); remove a finished one with `pathweft group outbox-forget`",
             ));
         }
-        if bytes + RECORD_RESERVE + WINDOW * PACKET_RESERVE > MAX_FILE_BYTES {
+        if bytes + records * RECORD_RESERVE + WINDOW * PACKET_RESERVE > MAX_FILE_BYTES {
             return Some((
                 false,
                 "the group outbox file is full (1 MiB); remove a finished record with `pathweft group outbox-forget`",
@@ -977,7 +981,43 @@ impl GroupOutboxes {
         }
     }
 
-    /// Make room for one more record in `group` (D-44): while a limit stops it, remove the OLDEST
+    /// Is there room for `records` more records in `group` (the parts of one split text)?
+    /// Checked before the first part is signed, so a refusal saves no part at all.
+    pub(crate) fn room_for(&self, group: NodeId, records: usize) -> Result<()> {
+        let limit = {
+            #[cfg(test)]
+            {
+                self.limit_records.unwrap_or(MAX_RECORDS_PER_GROUP)
+            }
+            #[cfg(not(test))]
+            {
+                MAX_RECORDS_PER_GROUP
+            }
+        };
+        let (current, bytes) = self.groups.get(&group).map_or((0, 0), |outbox| {
+            (outbox.records.len(), outbox.serialized().len())
+        });
+        ensure!(
+            current + records <= limit,
+            "the group outbox is full ({limit} records); this message goes as {records} parts \
+             and only {} places are free in the group; remove a finished one with \
+             `pathweft group outbox-forget`",
+            limit - current
+        );
+        ensure!(
+            self.total_records() + records <= MAX_RECORDS,
+            "the node's group outboxes are full ({MAX_RECORDS} records); this message goes as \
+             {records} parts; remove a finished one with `pathweft group outbox-forget`"
+        );
+        ensure!(
+            bytes + records * RECORD_RESERVE + WINDOW * PACKET_RESERVE <= MAX_FILE_BYTES,
+            "the group outbox file is full (1 MiB); this message goes as {records} parts; \
+             remove a finished record with `pathweft group outbox-forget`"
+        );
+        Ok(())
+    }
+
+    /// Make room for `records` more records in `group` (D-44): while a limit stops them, remove the OLDEST
     /// record whose member rows are all delivered (a record with no recipients counts), within the
     /// group for the group and file limits, anywhere on the node for the node limit. A record with
     /// any row that is expired, cancelled, cancelled-removed, unconfirmed or still live is never
@@ -985,9 +1025,13 @@ impl GroupOutboxes {
     /// nothing can be removed the error names `outbox-forget`; what was removed before the failure is
     /// returned either way. Called under the node's
     /// send lock, before the message is signed.
-    pub(crate) fn make_room(&mut self, group: NodeId) -> (Vec<(NodeId, [u8; 32])>, Result<()>) {
+    pub(crate) fn make_room(
+        &mut self,
+        group: NodeId,
+        records: usize,
+    ) -> (Vec<(NodeId, [u8; 32])>, Result<()>) {
         let mut pruned = Vec::new();
-        while let Some((node_wide, reason)) = self.blocking(group) {
+        while let Some((node_wide, reason)) = self.blocking_for(group, records) {
             let oldest = self
                 .groups
                 .iter()
@@ -3234,23 +3278,23 @@ mod tests {
         deliver(&mut boxes, &me, &to, group, [3; 32]);
         boxes.cancel(group, &[2; 32]).unwrap();
         assert!(boxes.room(group).is_err());
-        let (pruned, outcome) = boxes.make_room(group);
+        let (pruned, outcome) = boxes.make_room(group, 1);
         outcome.unwrap();
         assert_eq!(pruned, vec![(group, [1; 32])], "the oldest delivered one");
         assert!(boxes.get(group).unwrap().record(&[1; 32]).is_none());
         assert!(boxes.get(group).unwrap().record(&[2; 32]).is_some());
         // Room is room: nothing more is removed while it lasts.
-        let (more, outcome) = boxes.make_room(group);
+        let (more, outcome) = boxes.make_room(group, 1);
         outcome.unwrap();
         assert!(more.is_empty());
         queue(&mut boxes, &me, group, 17, &[to.id()]);
         // The next send removes record 3, never the cancelled record 2.
-        let (pruned, outcome) = boxes.make_room(group);
+        let (pruned, outcome) = boxes.make_room(group, 1);
         outcome.unwrap();
         assert_eq!(pruned, vec![(group, [3; 32])]);
         queue(&mut boxes, &me, group, 18, &[to.id()]);
         // Nothing left that is fully delivered: refused, and the error names the escape hatch.
-        let (pruned, outcome) = boxes.make_room(group);
+        let (pruned, outcome) = boxes.make_room(group, 1);
         assert!(pruned.is_empty());
         let error = outcome.unwrap_err().to_string();
         assert!(error.contains("pathweft group outbox-forget"), "{error}");
@@ -3292,7 +3336,7 @@ mod tests {
         boxes.cancel(group, &[2; 32]).unwrap();
         deliver(&mut boxes, &me, &one, group, [3; 32]);
         deliver(&mut boxes, &me, &two, group, [3; 32]);
-        let (pruned, outcome) = boxes.make_room(group);
+        let (pruned, outcome) = boxes.make_room(group, 1);
         outcome.unwrap();
         assert_eq!(pruned, vec![(group, [3; 32])]);
         // An expired record stays too.
@@ -3306,7 +3350,7 @@ mod tests {
                 .finished()
         );
         queue(&mut boxes, &me, group, 17, &[one.id()]);
-        let (pruned, outcome) = boxes.make_room(group);
+        let (pruned, outcome) = boxes.make_room(group, 1);
         assert!(pruned.is_empty());
         assert!(outcome.is_err());
     }
@@ -3320,7 +3364,7 @@ mod tests {
         for seed in 1..=16 {
             queue(&mut boxes, &me, group, seed, &[]);
         }
-        let (pruned, outcome) = boxes.make_room(group);
+        let (pruned, outcome) = boxes.make_room(group, 1);
         outcome.unwrap();
         assert_eq!(pruned, vec![(group, [1; 32])]);
     }
@@ -3343,7 +3387,7 @@ mod tests {
         assert_eq!(boxes.total_records(), 64);
         deliver(&mut boxes, &me, &to, groups[2], [2 + 40; 32]);
         // A new group hits the node limit: the record in group 2 goes.
-        let (pruned, outcome) = boxes.make_room(groups[4]);
+        let (pruned, outcome) = boxes.make_room(groups[4], 1);
         outcome.unwrap();
         assert_eq!(pruned, vec![(groups[2], [42; 32])]);
         assert_eq!(boxes.total_records(), 63);
@@ -3352,13 +3396,13 @@ mod tests {
         // Another delivered record in group 2, then group 0 (full by its own limit) asks: only its
         // own records may go, and it has none that are delivered.
         deliver(&mut boxes, &me, &to, groups[2], [3 + 40; 32]);
-        let (pruned, outcome) = boxes.make_room(groups[0]);
+        let (pruned, outcome) = boxes.make_room(groups[0], 1);
         assert!(pruned.is_empty());
         let error = outcome.unwrap_err().to_string();
         assert!(error.contains("16 records"), "{error}");
         assert!(boxes.get(groups[2]).unwrap().record(&[43; 32]).is_some());
         // A fifth group has no room by the node limit alone, and group 2's record goes.
-        let (pruned, outcome) = boxes.make_room(groups[4]);
+        let (pruned, outcome) = boxes.make_room(groups[4], 1);
         outcome.unwrap();
         assert_eq!(pruned, vec![(groups[2], [43; 32])]);
     }

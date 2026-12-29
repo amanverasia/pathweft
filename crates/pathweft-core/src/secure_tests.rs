@@ -59,6 +59,7 @@ fn inner(text: &str) -> Inner {
     Inner::Text {
         id: Uuid::new_v4(),
         text: text.into(),
+        reply: None,
     }
 }
 
@@ -380,7 +381,14 @@ fn secure_header_must_parse_and_the_ciphertext_must_hold_a_tag() {
 
 #[test]
 fn decode_secure_refuses_other_payloads_and_round_trips_a_header() {
-    assert!(Payload::Text { text: "x".into() }.decode_secure().is_err());
+    assert!(
+        Payload::Text {
+            reply: None,
+            text: "x".into()
+        }
+        .decode_secure()
+        .is_err()
+    );
     let header = Header {
         ratchet_pub: [9; 32],
         pn: 4,
@@ -449,6 +457,7 @@ fn inner_is_strict_json_with_text_rules() {
     let text = Inner::Text {
         id,
         text: "hello".into(),
+        reply: None,
     };
     let bytes = text.to_bytes().unwrap();
     assert_eq!(Inner::from_bytes(&bytes).unwrap(), text);
@@ -483,7 +492,8 @@ fn inner_is_strict_json_with_text_rules() {
     assert!(
         Inner::Text {
             id: Uuid::nil(),
-            text: "x".into()
+            text: "x".into(),
+            reply: None,
         }
         .to_bytes()
         .is_err()
@@ -491,7 +501,8 @@ fn inner_is_strict_json_with_text_rules() {
     assert!(
         Inner::Text {
             id,
-            text: String::new()
+            text: String::new(),
+            reply: None,
         }
         .to_bytes()
         .is_err()
@@ -499,7 +510,8 @@ fn inner_is_strict_json_with_text_rules() {
     assert!(
         Inner::Text {
             id,
-            text: "x".repeat(MAX_TEXT_BYTES + 1)
+            text: "x".repeat(MAX_TEXT_BYTES + 1),
+            reply: None,
         }
         .to_bytes()
         .is_err()
@@ -509,7 +521,10 @@ fn inner_is_strict_json_with_text_rules() {
 #[test]
 fn inner_converts_to_and_from_text_payloads_only() {
     let id = Uuid::new_v4();
-    let text = Payload::Text { text: "a".into() };
+    let text = Payload::Text {
+        reply: None,
+        text: "a".into(),
+    };
     let app = Payload::AppText {
         channel: "org.example.chat".parse().unwrap(),
         text: "b".into(),
@@ -549,6 +564,7 @@ fn check_inner_id_no_longer_ties_the_inner_id_to_the_envelope_but_refuses_nil() 
         Inner::Text {
             id: Uuid::nil(),
             text: "x".into(),
+            reply: None,
         },
         Inner::Receipt {
             message_id: Uuid::nil(),
@@ -741,6 +757,213 @@ fn internet_offer_is_secure_only_bounded_and_unknown_to_older_versions() {
     assert!(serde_json::from_slice::<OldInner>(&bytes).is_err());
 }
 
+// ---- replies and reactions (0.3.23, step R1) ---------------------------------------------------
+
+#[test]
+fn a_full_size_text_with_a_reply_grows_by_exactly_the_reply_link() {
+    let (id, to) = (Uuid::new_v4(), Uuid::new_v4());
+    let text = "a".repeat(MAX_TEXT_BYTES);
+    let plain = Inner::Text {
+        id,
+        text: text.clone(),
+        reply: None,
+    };
+    let replied = Inner::Text {
+        id,
+        text,
+        reply: Some(ReplyRef { to, mine: true }),
+    };
+    let (plain_bytes, replied_bytes) = (plain.to_bytes().unwrap(), replied.to_bytes().unwrap());
+    // The reply adds exactly `,"reply":{"to":"<uuid>","mine":true}` and nothing else, and a
+    // full-size text still fits the inner bound the ratchet checks before sealing.
+    let fragment = format!(",\"reply\":{{\"to\":\"{to}\",\"mine\":true}}");
+    assert_eq!(
+        replied_bytes.len() - plain_bytes.len(),
+        fragment.len(),
+        "the reply link costs its exact JSON"
+    );
+    assert!(replied_bytes.len() <= MAX_INNER_BYTES);
+    assert_eq!(Inner::from_bytes(&replied_bytes).unwrap(), replied);
+}
+
+#[test]
+fn replies_reactions_and_features_round_trip_and_0_3_22_refuses_each_new_form() {
+    let (id, to) = (Uuid::new_v4(), Uuid::new_v4());
+
+    // A text without a reply is byte-for-byte the 0.3.22 form (no `reply` key at all).
+    let plain = Inner::Text {
+        id,
+        text: "hello".into(),
+        reply: None,
+    };
+    assert_eq!(
+        std::str::from_utf8(&plain.to_bytes().unwrap()).unwrap(),
+        format!("{{\"kind\":\"text\",\"id\":\"{id}\",\"text\":\"hello\"}}")
+    );
+
+    // A reply names only the original's id and whose it was.
+    let reply = Inner::Text {
+        id,
+        text: "answer".into(),
+        reply: Some(ReplyRef { to, mine: true }),
+    };
+    let bytes = reply.to_bytes().unwrap();
+    assert_eq!(Inner::from_bytes(&bytes).unwrap(), reply);
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["reply"], json!({"to": to, "mine": true}));
+    assert_eq!(reply.id(), Some(id));
+    // A reply to the nil id, or with an extra field, is refused.
+    assert!(
+        Inner::Text {
+            id,
+            text: "x".into(),
+            reply: Some(ReplyRef {
+                to: Uuid::nil(),
+                mine: false
+            }),
+        }
+        .to_bytes()
+        .is_err()
+    );
+    let mut bad = value.clone();
+    bad["reply"]["extra"] = json!(1);
+    assert!(Inner::from_bytes(bad.to_string().as_bytes()).is_err());
+
+    // Reactions: emoji is a number 0..=6 (0 removes), `n` counts the reactor's changes.
+    for emoji in 0..=6u8 {
+        let reaction = Inner::Reaction {
+            id,
+            to,
+            mine: false,
+            emoji,
+            n: 3,
+        };
+        assert_eq!(
+            Inner::from_bytes(&reaction.to_bytes().unwrap()).unwrap(),
+            reaction
+        );
+        assert_eq!(reaction.id(), Some(id));
+        assert_eq!(reaction.target(), None);
+        assert_eq!(reaction.clone().into_payload(), None);
+    }
+    for bad in [
+        Inner::Reaction {
+            id: Uuid::nil(),
+            to,
+            mine: false,
+            emoji: 1,
+            n: 1,
+        },
+        Inner::Reaction {
+            id,
+            to: Uuid::nil(),
+            mine: false,
+            emoji: 1,
+            n: 1,
+        },
+        Inner::Reaction {
+            id,
+            to,
+            mine: false,
+            emoji: 7,
+            n: 1,
+        },
+    ] {
+        assert!(bad.to_bytes().is_err());
+    }
+
+    // A group reaction names the signed message by its 32-byte id (hex, never zero).
+    let target = [7u8; 32];
+    let group_reaction = Inner::GroupReaction {
+        id,
+        group_id: identity(3).id(),
+        to: target,
+        emoji: 6,
+        n: 1,
+    };
+    let bytes = group_reaction.to_bytes().unwrap();
+    assert_eq!(Inner::from_bytes(&bytes).unwrap(), group_reaction);
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["kind"], "group_reaction");
+    assert_eq!(value["group_id"], identity(3).id().to_string());
+    assert_eq!(value["to"], hex::encode(target));
+    for bad in [
+        Inner::GroupReaction {
+            id,
+            group_id: identity(3).id(),
+            to: [0; 32],
+            emoji: 1,
+            n: 1,
+        },
+        Inner::GroupReaction {
+            id,
+            group_id: identity(3).id(),
+            to: target,
+            emoji: 7,
+            n: 1,
+        },
+        Inner::GroupReaction {
+            id: Uuid::nil(),
+            group_id: identity(3).id(),
+            to: target,
+            emoji: 1,
+            n: 1,
+        },
+    ] {
+        assert!(bad.to_bytes().is_err());
+    }
+
+    // Features announces the sender's version; it has no id of its own.
+    let features = Inner::Features { version: 3 };
+    assert_eq!(
+        Inner::from_bytes(&features.to_bytes().unwrap()).unwrap(),
+        features
+    );
+    assert_eq!(features.id(), None);
+    assert_eq!(features.clone().into_payload(), None);
+    assert!(Inner::Features { version: 0 }.to_bytes().is_err());
+    let mut bad = serde_json::to_value(&features).unwrap();
+    bad["extra"] = json!(1);
+    assert!(Inner::from_bytes(bad.to_string().as_bytes()).is_err());
+
+    // A copy of the 0.3.22 `Inner` (same deny-unknown-fields rules, no new forms) refuses
+    // every new form whole, and still reads a plain text.
+    #[derive(Deserialize)]
+    #[allow(dead_code)]
+    #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+    enum OldInner {
+        Text { id: Uuid, text: String },
+        Receipt { message_id: Uuid },
+        ReceiptRequest { message_id: Uuid },
+        SessionAck {},
+    }
+    for new in [
+        reply.to_bytes().unwrap(),
+        Inner::Reaction {
+            id,
+            to,
+            mine: true,
+            emoji: 1,
+            n: 1,
+        }
+        .to_bytes()
+        .unwrap(),
+        Inner::GroupReaction {
+            id,
+            group_id: identity(3).id(),
+            to: target,
+            emoji: 1,
+            n: 1,
+        }
+        .to_bytes()
+        .unwrap(),
+        features.to_bytes().unwrap(),
+    ] {
+        assert!(serde_json::from_slice::<OldInner>(&new).is_err());
+    }
+    assert!(serde_json::from_slice::<OldInner>(&plain.to_bytes().unwrap()).is_ok());
+}
+
 // ---- seal_with_id ----------------------------------------------------------------------------
 
 #[test]
@@ -748,6 +971,7 @@ fn seal_with_id_uses_the_given_id_and_refuses_nil() {
     let (a, b) = (identity(1), identity(2));
     let id = Uuid::new_v4();
     let payload = Payload::Text {
+        reply: None,
         text: "named".into(),
     };
     let envelope = a.seal_with_id(b.public_key(), payload.clone(), id).unwrap();

@@ -112,7 +112,8 @@ const MAX_RETRY_PAUSE_MS: u64 = 120_000;
 /// A reply to a timed-out `want` is still taken for this long.
 const LATE_ACCEPT_MS: u64 = 300_000;
 const MAX_LATE_WANTS: usize = 64;
-/// IDs a neighbour left unanswered that are remembered while it is linked.
+/// IDs a neighbour left unanswered that are remembered (also across a reconnect, for
+/// [`REMEMBER_NEIGHBOUR_MS`] after its last link ends).
 const MAX_UNANSWERED: usize = MAX_OFFERS_PER_NEIGHBOUR;
 const MAX_REFUSED_FOR_CLOCK: usize = 1_024;
 /// How long mute and budgets of a neighbour that left are kept (longer than any of them lasts).
@@ -442,8 +443,8 @@ pub struct Clock {
     pub wall_secs: Option<u64>,
 }
 
-/// The caller's name for the device at the other end, the same after a reconnect (for example a
-/// hash of its link address). Link codes are new on every link, so they cannot serve.
+/// The caller's name for the device at the other end, the same after a reconnect. Link
+/// codes are new on every link, so they cannot serve.
 ///
 /// Nobody else may be able to use it. Budgets, turns and the mute go by this key: whoever can
 /// take another's key can use up its allowance and have it muted. A link address that can be
@@ -709,7 +710,9 @@ struct HeldMessage {
     hops: u8,
     age_base_ms: u64,
     arrived_mono_ms: u64,
-    origin: Option<LinkId>,
+    /// The neighbour key it came from, kept across that neighbour's reconnects so its
+    /// messages stay one eviction group. `None` for own and restored messages.
+    origin: Option<NeighbourKey>,
     own: bool,
     passed_on: bool,
     shown_wall_secs: Option<u64>,
@@ -803,6 +806,10 @@ struct InFlightWant {
     /// What was asked for, kept for an answer that outlives the offer.
     offer: OfferEntry,
     is_live: bool,
+    /// Whether this ask still holds a promised place in its bucket. A want made by
+    /// `schedule_wants` does; a late answer that spent its own neighbour's promised place
+    /// gives one up (see `handle_item`), and an expired want in `late` has none.
+    reserved: bool,
     /// When the answer is overdue; for a late entry, when it became so.
     expires_ms: u64,
 }
@@ -1027,7 +1034,6 @@ impl NeighbourState {
         self.holding(kind, now_ms).count()
     }
 
-    /// Whether a held message belongs in the slow repeat for this neighbour.
     /// Back to the short pause between repeats.
     fn hurry_repeats(&mut self, now_ms: u64) {
         self.repeat_pause_ms = HAVE_REPEAT_MS;
@@ -1600,23 +1606,42 @@ impl Spread {
         let Some(nb) = self.neighbours.remove(&link) else {
             return;
         };
-        self.release_key(clock.mono_ms, nb.neighbour);
-        // Its messages stay the neighbour's while another link of it is up. Else they belong
-        // to nobody, and count together when the store is full.
-        let other = self
-            .neighbours
-            .iter()
-            .find(|(_, other)| other.neighbour == nb.neighbour)
-            .map(|(&other, _)| other);
-        for held in self.held.values_mut() {
-            if held.origin == Some(link) {
-                held.origin = other;
+        // Asks outstanding on this link brought nothing: they count against the neighbour's
+        // key, like a timeout or a `gone`. Dropping them silently would let two keys
+        // alternate disconnect/reconnect and keep an ID from every honest neighbour
+        // (review4 section 2.2). Late asks already counted when they timed out. A first
+        // disconnect is recorded without a pause — an ordinary dropped link loses frames
+        // honestly — and only later ones pause, as silence does; the rotation attack
+        // needs the second disconnect of each key to be paused, and honest churn mostly
+        // never reaches it. The record itself is what must survive the reconnect.
+        let key = nb.neighbour;
+        let mut given_up = Vec::new();
+        if let Some(state) = self.keys.get_mut(&key) {
+            for &id in nb.in_flight.keys() {
+                if state.unanswered.get(&id).is_none() {
+                    state.unanswered.insert(
+                        id,
+                        Unanswered {
+                            attempts: 1,
+                            not_before_ms: clock.mono_ms,
+                        },
+                    );
+                } else if state.record_unanswered(id, clock.mono_ms) {
+                    given_up.push((key, id));
+                }
             }
         }
+        self.release_key(clock.mono_ms, key);
+        // Held messages carry the neighbour's key directly, so they stay its group across
+        // reconnects with no reassignment here.
         self.turn_order.retain_mut(|(_, links)| {
             links.retain(|&id| id != link);
             !links.is_empty()
         });
+        // A fifth unanswered ask drops this key's offers of the ID on every link.
+        for (key, id) in given_up {
+            self.drop_offers_of_key(key, id);
+        }
         self.schedule_wants(clock, outs);
     }
 
@@ -1625,8 +1650,10 @@ impl Spread {
             state.links = state.links.saturating_sub(1);
             if state.links == 0 {
                 state.left_at_ms = now_ms;
-                // A new link starts over: frames of the old one may simply have been lost.
-                state.unanswered = BoundedMap::new(MAX_UNANSWERED);
+                // The key's state, its unanswered asks included, is kept for
+                // REMEMBER_NEIGHBOUR_MS (see the retain below and `neighbour_up`): a
+                // reconnect inside that span must not wipe the record. The map is still
+                // bounded (MAX_UNANSWERED per key, MAX_REMEMBERED_NEIGHBOURS keys).
             }
         }
         self.keys.retain(|_, state| {
@@ -1655,12 +1682,19 @@ impl Spread {
 
     /// Free the place; `resume_sends` then fills it.
     fn handle_private_activity(&mut self, clock: Clock, link: LinkId, outs: &mut Vec<Output>) {
-        let Some(nb) = self.neighbours.get(&link) else {
+        let Some((lapsed, has_offers)) = self.neighbours.get(&link).map(|nb| {
+            (
+                clock.mono_ms >= nb.want_paused_until_ms,
+                !nb.offers.is_empty(),
+            )
+        }) else {
             return;
         };
-        let lapsed = clock.mono_ms >= nb.want_paused_until_ms;
+        // Timers may lag behind all these frames: overdue asks expire here too, not only
+        // on the next tick, or their places stay taken while new offers wait.
+        self.expire_wants(clock);
         // A pause that is over is used before a new one starts: the timer for it may be late.
-        if lapsed && !nb.offers.is_empty() {
+        if lapsed && has_offers {
             self.schedule_wants(clock, outs);
         }
         let Some(nb) = self.neighbours.get_mut(&link) else {
@@ -2111,15 +2145,17 @@ impl Spread {
             return;
         };
         // Every body costs one place, whatever becomes of it (section A6). One asked for in
-        // time has its place reserved. A late one lost that and may only use a place that is
-        // promised to no other neighbour; otherwise the offer stays and is asked again.
-        let promised = if late {
-            let own_key = self.neighbours.get(&link).map(|nb| nb.neighbour);
+        // time and still reserved has its place promised, so it always pays. A late one, or
+        // one whose promise was given up (below), may only use a place that is promised to
+        // no other neighbour; otherwise the offer stays and is asked again.
+        let own_key = self.neighbours.get(&link).map(|nb| nb.neighbour);
+        let unreserved = late || !want.reserved;
+        let promised = if unreserved {
             self.neighbours
                 .values()
                 .filter(|nb| Some(nb.neighbour) != own_key)
                 .flat_map(|nb| &nb.in_flight)
-                .filter(|&(_, w)| w.is_live == want.is_live)
+                .filter(|&(_, w)| w.reserved && w.is_live == want.is_live)
                 .count() as u64
         } else {
             0
@@ -2137,11 +2173,50 @@ impl Spread {
                 DEVICE_HISTORY_BURST,
             )
         };
-        let paid = bucket.available_tokens(clock.mono_ms, per_min, burst) > promised
-            && bucket.take(clock.mono_ms, per_min, burst);
+        let tokens_before = bucket.available_tokens(clock.mono_ms, per_min, burst);
+        let paid = tokens_before > promised && bucket.take(clock.mono_ms, per_min, burst);
         if !paid {
             self.schedule_wants(clock, outs);
             return;
+        }
+        if unreserved {
+            // This answer spent a token that may have been covering one of this neighbour's
+            // own reserved asks. Keep the invariant that the tokens left cover every
+            // reserved ask: give up one of its own promises, or its owner could spend the
+            // token promised to another neighbour next (review4 section 2.1).
+            let available_after = tokens_before.saturating_sub(1);
+            loop {
+                let total_reserved = self
+                    .neighbours
+                    .values()
+                    .flat_map(|nb| nb.in_flight.values())
+                    .filter(|w| w.reserved && w.is_live == want.is_live)
+                    .count() as u64;
+                if available_after >= total_reserved {
+                    break;
+                }
+                let mut given_up = false;
+                if let Some(own_key) = own_key {
+                    for nb in self
+                        .neighbours
+                        .values_mut()
+                        .filter(|nb| nb.neighbour == own_key)
+                    {
+                        if let Some(w) = nb
+                            .in_flight
+                            .values_mut()
+                            .find(|w| w.reserved && w.is_live == want.is_live)
+                        {
+                            w.reserved = false;
+                            given_up = true;
+                            break;
+                        }
+                    }
+                }
+                if !given_up {
+                    break;
+                }
+            }
         }
         let own_offer = self
             .neighbours
@@ -2219,6 +2294,7 @@ impl Spread {
                 .values()
                 .filter_map(|nb| nb.offers.get(&id))
                 .chain(own_offer.as_ref())
+                .chain(std::iter::once(&want.offer))
                 .filter(|offer| offer.author_tag == message.author_tag())
                 .map(|offer| offer.effective_age_secs(clock.mono_ms))
                 .fold(u64::from(age_secs), u64::min) as u16
@@ -2232,12 +2308,15 @@ impl Spread {
             Self::received_hops(self.eight_secret, nb.neighbour, clock.mono_ms, hops_left)
         };
         // The sender may have offered more hops since it was asked, or another neighbour may.
+        // The offer snapshot taken at ask time counts too, in case it has since been dropped.
         let asked = self.neighbours.get(&link).zip(own_offer.as_ref());
+        let asked_for = self.neighbours.get(&link).map(|nb| (nb, &want.offer));
         let stored_hops = self
             .neighbours
             .values()
             .filter_map(|nb| Some((nb, nb.offers.get(&id)?)))
             .chain(asked)
+            .chain(asked_for)
             .filter(|(_, offer)| offer.author_tag == message.author_tag())
             .map(|(nb, offer)| {
                 Self::received_hops(
@@ -2331,7 +2410,7 @@ impl Spread {
                 hops: stored_hops,
                 age_base_ms: u64::from(age_secs).saturating_mul(1000),
                 arrived_mono_ms: clock.mono_ms,
-                origin: Some(link),
+                origin: own_key,
                 own: false,
                 passed_on: false,
                 shown_wall_secs,
@@ -2503,8 +2582,10 @@ impl Spread {
                 .filter(|(_, w)| clock.mono_ms >= w.expires_ms)
                 .map(|(&id, &w)| (id, w))
                 .collect();
-            for (id, want) in expired {
+            for (id, mut want) in expired {
                 nb.in_flight.remove(&id);
+                // The promise lapses with the timeout; a late answer holds no place.
+                want.reserved = false;
                 if nb.late.len() >= MAX_LATE_WANTS
                     && !nb.late.contains_key(&id)
                     && let Some(oldest) = nb
@@ -2593,9 +2674,10 @@ impl Spread {
             for (&id, w) in &nb.in_flight {
                 in_flight_all.insert(id);
                 *in_flight_by_tag.entry(w.offer.author_tag).or_insert(0) += 1;
-                if w.is_live {
+                // Only a reserved ask holds a promised token (see `handle_item`).
+                if w.reserved && w.is_live {
                     in_flight_live += 1;
-                } else {
+                } else if w.reserved {
                     in_flight_history += 1;
                 }
             }
@@ -2712,6 +2794,7 @@ impl Spread {
                             InFlightWant {
                                 offer,
                                 is_live,
+                                reserved: true,
                                 expires_ms: clock.mono_ms.saturating_add(WANT_TIMEOUT_MS),
                             },
                         );
@@ -2735,7 +2818,7 @@ impl Spread {
                 .neighbours
                 .values()
                 .flat_map(|nb| nb.in_flight.values());
-            wants.filter(|w| w.is_live == live).count() as u64
+            wants.filter(|w| w.reserved && w.is_live == live).count() as u64
         };
         let live_needed = any_waiting_live.then(|| reserved(true) + 1);
         let history_needed = any_waiting_history.then(|| reserved(false) + 1);
@@ -2865,15 +2948,27 @@ impl Spread {
     }
 
     /// Delete down to 200 (section A6). Own messages stay. The rest is counted per neighbour it
-    /// came from. Messages of no linked neighbour (restored after a restart, or of a link that is
-    /// gone) form one group together. The 40 floor protects linked neighbours only.
+    /// came from (by key, so a reconnect keeps one group). Messages of no neighbour (own
+    /// excluded, restored after a restart) form one group together. The 40 floor protects
+    /// linked neighbours only. The group to delete from is chosen by that plain rule first
+    /// (the most held, above the floor; the gone-key group has no floor). Decision D-116
+    /// then chooses the message inside the chosen group: the oldest whose name is not yet
+    /// known (first seen at least [`KNOWN_AUTHOR_AGE_MS`] ago counts as known, the same
+    /// rule as the turns), and only if the group has none, its oldest overall. Sparing
+    /// known names must never move the deletion onto another neighbour: a flooder whose
+    /// fake names have aged into "known" still loses its own share first. Fresh names
+    /// gain nothing by the rule: a name is not known the moment it first appears, and the
+    /// remembered names are bounded by [`MAX_TRACKED_AUTHORS`].
     fn enforce_global_cap(&mut self, outs: &mut Vec<Output>) {
         while self.held.len() > MAX_HELD_MESSAGES {
+            // A key with a live link is its own group (a reconnect rejoins it). Keys with
+            // no link up count together, unprotected by the floor, as before.
+            let live: HashSet<NeighbourKey> =
+                self.neighbours.values().map(|nb| nb.neighbour).collect();
             let mut groups: BTreeMap<Option<NeighbourKey>, Vec<AgeKey>> = BTreeMap::new();
             for h in self.held.values().filter(|h| !h.own) {
-                let origin = h.origin.and_then(|link| self.neighbours.get(&link));
-                let key = origin.map(|nb| nb.neighbour);
-                groups.entry(key).or_default().push(h.age_order_key());
+                let group = h.origin.filter(|key| live.contains(key));
+                groups.entry(group).or_default().push(h.age_order_key());
             }
             let rank = |(origin, msgs): &(&Option<NeighbourKey>, &Vec<AgeKey>)| {
                 (
@@ -2882,14 +2977,33 @@ impl Spread {
                     Reverse(msgs.iter().copied().min()),
                 )
             };
+            let now = self.now_ms;
+            let from_known_name = |id: &MessageId| {
+                self.held
+                    .get(id)
+                    .is_some_and(|h| self.is_known_author(&h.message.author_tag(), now))
+            };
+            let eligible = |origin: &Option<NeighbourKey>, msgs: &Vec<AgeKey>| {
+                origin.is_none() || msgs.len() > NEIGHBOUR_KEEP_FLOOR
+            };
+            // The victim inside the chosen group: its oldest not-yet-known name's message
+            // if it has one, else its oldest overall (D-116 spares known names only here).
+            let victim_in = |msgs: &Vec<AgeKey>| {
+                msgs.iter()
+                    .filter(|key| !from_known_name(&key.2))
+                    .min()
+                    .map(|oldest| oldest.2)
+                    .unwrap_or_else(|| msgs.iter().min().expect("a group is never empty").2)
+            };
+            // The plain rule chooses the group: most held, above the floor (the gone-key
+            // group, `None`, counts with no floor). Only when every live neighbour is at
+            // or below the floor does the largest group overall lose one.
             let victim = groups
                 .iter()
-                .filter(|(origin, msgs)| origin.is_none() || msgs.len() > NEIGHBOUR_KEEP_FLOOR)
+                .filter(|(origin, msgs)| eligible(origin, msgs))
                 .max_by_key(rank)
-                // Every neighbour is at or below the floor: take from the largest.
                 .or_else(|| groups.iter().max_by_key(rank))
-                .and_then(|(_, msgs)| msgs.iter().min())
-                .map(|&(_, _, id)| id)
+                .map(|(_, msgs)| victim_in(msgs))
                 // Only own messages are left.
                 .or_else(|| {
                     self.held

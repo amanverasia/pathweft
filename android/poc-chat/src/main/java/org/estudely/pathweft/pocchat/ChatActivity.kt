@@ -18,6 +18,11 @@ import java.text.DateFormat
 import java.util.Date
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import org.estudely.pathweft.client.AccessStatus
+import org.estudely.pathweft.client.AccessStatusInfo
+import org.estudely.pathweft.client.PathweftClient
+import org.estudely.pathweft.client.PathweftClientOptions
+import org.estudely.pathweft.client.PathweftResult
 
 class ChatActivity : Activity() {
     private val executor: ExecutorService = Executors.newSingleThreadExecutor()
@@ -35,13 +40,21 @@ class ChatActivity : Activity() {
     private lateinit var messageInput: EditText
     private lateinit var sendButton: Button
 
-    private var currentStatus: AccessStatus? = null
+    private var currentStatus: AccessStatusInfo? = null
     private var approvedContacts: List<String> = emptyList()
     private var selectedPeer: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        client = PathweftClient(AndroidPathweftTransport(this))
+        // A debug poc-chat talks to a debug Pathweft; a release poc-chat only to the signed release app.
+        // With the isolated-approval build flag it names the approval-test Pathweft as the only package.
+        client = PathweftClient.create(
+            this,
+            PathweftClientOptions(
+                allowDebugBuild = BuildConfig.DEBUG,
+                allowedPackage = if (BuildConfig.ISOLATED_APPROVAL) "com.pathweft.app.approvaltest" else null,
+            ),
+        )
         model = ChatModel(SharedPrefsChatStore(this))
 
         val root = LinearLayout(this).apply {
@@ -214,12 +227,12 @@ class ChatActivity : Activity() {
     private fun refreshAll() {
         runBg {
             val statusResult = client.accessStatus()
-            val contactsResult = if (statusResult is PathweftResult.Ok && statusResult.value == AccessStatus.APPROVED) {
-                client.approvedContacts()
+            val contactsResult = if (statusResult is PathweftResult.Ok && statusResult.value.status == AccessStatus.APPROVED) {
+                client.contacts()
             } else {
                 null
             }
-            val syncResult = if (statusResult is PathweftResult.Ok && statusResult.value == AccessStatus.APPROVED) {
+            val syncResult = if (statusResult is PathweftResult.Ok && statusResult.value.status == AccessStatus.APPROVED) {
                 model.syncInbox(client)
             } else {
                 null
@@ -229,11 +242,11 @@ class ChatActivity : Activity() {
                     is PathweftResult.Err -> {
                         currentStatus = null
                         approvedContacts = emptyList()
-                        setNotice(statusResult.message)
+                        setNotice(statusResult.error.message)
                     }
                     is PathweftResult.Ok -> {
                         currentStatus = statusResult.value
-                        if (statusResult.value != AccessStatus.APPROVED) {
+                        if (statusResult.value.status != AccessStatus.APPROVED) {
                             approvedContacts = emptyList()
                             setNotice(null)
                         } else {
@@ -241,10 +254,10 @@ class ChatActivity : Activity() {
                                 approvedContacts = contactsResult.value
                             } else if (contactsResult is PathweftResult.Err) {
                                 approvedContacts = emptyList()
-                                setNotice(contactsResult.message)
+                                setNotice(contactsResult.error.message)
                             }
                             when (syncResult) {
-                                is PathweftResult.Err -> setNotice(syncResult.message)
+                                is PathweftResult.Err -> setNotice(syncResult.error.message)
                                 is PathweftResult.Ok -> {
                                     val report = syncResult.value
                                     if (report.skippedErrors.isNotEmpty()) {
@@ -286,11 +299,11 @@ class ChatActivity : Activity() {
             val res = client.requestAccess()
             runOnUiThread {
                 when (res) {
-                    is PathweftResult.Err -> setNotice(res.message)
+                    is PathweftResult.Err -> setNotice(res.error.message)
                     is PathweftResult.Ok -> {
                         currentStatus = res.value
                         setNotice(null)
-                        if (res.value == AccessStatus.APPROVED) refreshAll() else render()
+                        if (res.value.status == AccessStatus.APPROVED) refreshAll() else render()
                     }
                 }
             }
@@ -298,7 +311,7 @@ class ChatActivity : Activity() {
     }
 
     private fun openPathweft() {
-        val intent = packageManager.getLaunchIntentForPackage(BuildConfig.OWNER_PACKAGE)
+        val intent = client.openPathweftIntent()
         if (intent == null) {
             Toast.makeText(this, R.string.poc_chat_open_pathweft_missing, Toast.LENGTH_SHORT).show()
             return
@@ -314,7 +327,7 @@ class ChatActivity : Activity() {
             val res = model.sendMessage(client, approvedContacts, peer, text)
             runOnUiThread {
                 when (res) {
-                    is PathweftResult.Err -> setNotice(res.message)
+                    is PathweftResult.Err -> setNotice(res.error.message)
                     is PathweftResult.Ok -> {
                         messageInput.setText("")
                         setNotice(getString(R.string.poc_chat_sent_ok, res.value.id.take(8)))
@@ -334,7 +347,7 @@ class ChatActivity : Activity() {
                 runBg {
                     val res = model.forgetIncoming(client, messageId, peerId)
                     runOnUiThread {
-                        if (res is PathweftResult.Err) setNotice(res.message)
+                        if (res is PathweftResult.Err) setNotice(res.error.message)
                         render()
                     }
                 }
@@ -375,7 +388,7 @@ class ChatActivity : Activity() {
     }
 
     private fun render() {
-        val status = currentStatus
+        val status = currentStatus?.status
         accessStatusView.text = when (status) {
             null -> getString(R.string.poc_chat_status_unavailable)
             AccessStatus.NONE -> getString(R.string.poc_chat_status_none)
@@ -480,4 +493,14 @@ class ChatActivity : Activity() {
             messagesContainer.addView(row)
         }
     }
+}
+
+/** The poc-chat history store, as before: private preferences, written synchronously. */
+private class SharedPrefsChatStore(context: android.content.Context) : ChatStore {
+    private val prefs = context.applicationContext.getSharedPreferences("poc_chat", android.content.Context.MODE_PRIVATE)
+
+    override fun getString(key: String): String? = prefs.getString(key, null)
+
+    override fun putString(key: String, value: String): Boolean =
+        prefs.edit().putString(key, value).commit()
 }

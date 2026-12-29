@@ -1,5 +1,8 @@
 package org.estudely.pathweft.pocchat
 
+import org.estudely.pathweft.client.PathweftClient
+import org.estudely.pathweft.client.PathweftError
+import org.estudely.pathweft.client.PathweftResult
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -62,7 +65,7 @@ class ChatModel(
     fun syncInbox(client: PathweftClient): PathweftResult<SyncReport> {
         val entries = when (val list = client.inbox()) {
             is PathweftResult.Err -> return list
-            is PathweftResult.Ok -> list.value
+            is PathweftResult.Ok -> list.value.entries
         }
         // A message is (sender, id): two senders may use one id (S-21).
         val knownIncoming = messages.filter { it.direction == Direction.INCOMING }
@@ -73,8 +76,8 @@ class ChatModel(
         for (item in entries) {
             if (item.messageId to item.source in knownIncoming) continue
             val source = item.source.takeIf { item.messageId in shared }
-            when (val read = client.readMessage(item.messageId, source)) {
-                is PathweftResult.Err -> skippedErrors.add("${item.messageId.take(8)}: ${read.message}")
+            when (val read = client.inboxRead(item.messageId, source)) {
+                is PathweftResult.Err -> skippedErrors.add("${item.messageId.take(8)}: ${read.error.message}")
                 is PathweftResult.Ok -> {
                     val msg = read.value
                     messages.add(
@@ -106,7 +109,7 @@ class ChatModel(
         rawText: String,
     ): PathweftResult<ChatMessage> {
         if (peerId !in approvedContacts) {
-            return PathweftResult.Err("Contact is not approved for this app")
+            return PathweftResult.Err(PathweftError(PathweftError.Kind.REFUSED, "Contact is not approved for this app"))
         }
         val receipt = when (val res = client.send(peerId, rawText)) {
             is PathweftResult.Err -> return res
@@ -127,7 +130,7 @@ class ChatModel(
     fun forgetIncoming(client: PathweftClient, messageId: String, peerId: String): PathweftResult<Unit> {
         // Name the sender only when this app holds the id from two senders (S-21).
         val shared = messages.count { it.direction == Direction.INCOMING && it.id == messageId } > 1
-        when (val res = client.forgetMessage(messageId, peerId.takeIf { shared })) {
+        when (val res = client.inboxForget(messageId, peerId.takeIf { shared })) {
             is PathweftResult.Err -> return res
             is PathweftResult.Ok -> {}
         }

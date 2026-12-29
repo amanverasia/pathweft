@@ -64,6 +64,9 @@ object NodeController {
             })
     }
     internal val chatRevision get() = chats.revision
+    /** Set by the open one-to-one chat (0.3.23): told on the worker when that chat's reply links or
+     *  reactions changed, so it can re-read itself — silently, as the event never notifies. */
+    @Volatile internal var chatExtrasListener: ((ChatKey, Boolean) -> Unit)? = null
     @Volatile var running = false
         private set
     @Volatile var snapshot = JSONObject().put("running", false)
@@ -106,6 +109,7 @@ object NodeController {
             resumeAware = { wifiAware.resumeFromWifiDirect() },
         )
         GroupActionsNames.load(app)
+        CheckPrefs.init(app)
         worker.submit {
             val prefs = securePrefs()
             // Until E-1 the app kept the ids of unconfirmed messages itself; the node's inbox row has the flag now.
@@ -448,7 +452,10 @@ object NodeController {
             }
             // Notification work is best-effort. Never turn a successful network call into an error.
             if (running && events != null && events.length() > 0) {
-                runCatching { chats.onEvents(publicIdentity.getString("id"), events) }
+                val extras = runCatching { chats.onEvents(publicIdentity.getString("id"), events) }
+                    .getOrDefault(emptyMap())
+                // Reply links and reactions (0.3.23) refresh the open chat only; nothing else follows.
+                extras.forEach { (key, dropped) -> runCatching { chatExtrasListener?.invoke(key, dropped) } }
             }
         }
         return events()
@@ -917,6 +924,28 @@ object NodeController {
                         chatRequest(page.put("command", "group_messages").put("group", key.id))
                     }
                     else native("personal_messages", page.put("contact", key.id))
+                } catch (error: Exception) {
+                    JSONObject().put("ok", false).put("error", error.message ?: "Conversation unavailable")
+                }
+                done(reply)
+            }
+        } catch (_: RejectedExecutionException) {
+            done(JSONObject().put("ok", false).put("error", "Network busy. Trying again…"))
+        }
+    }
+
+    /**
+     * The page that holds one message of a personal chat (0.3.23, `personal_message_page`): like
+     * `personal_messages` with `contact`, holding the message, plus `start`, the page's place. A tap on a
+     * quote jumps through this. An older node refuses the command and the caller says the original is gone.
+     */
+    internal fun readMessagePage(key: ChatKey, messageId: String, mine: Boolean, done: (JSONObject) -> Unit) {
+        try {
+            worker().execute {
+                val reply = try {
+                    check(running) { "Start the network first" }
+                    native("personal_message_page", JSONObject()
+                        .put("contact", key.id).put("message_id", messageId).put("mine", mine))
                 } catch (error: Exception) {
                     JSONObject().put("ok", false).put("error", error.message ?: "Conversation unavailable")
                 }
@@ -1595,6 +1624,16 @@ object NodeController {
                     check(running) { "Start the network first" }
                     native("request", JSONObject(payload.toString()).put("command", operation))
                 }
+                // 0.3.23 search: one big page of one chat (up to 512 rows), the owner's own read only.
+                "chat_texts" -> {
+                    check(running) { "Start the network first" }
+                    native("chat_texts", payload)
+                }
+                // Replies and reactions (0.3.23): the owner's own reaction, from the chat screen only.
+                "reaction_set" -> {
+                    check(running) { "Start the network first" }
+                    native("reaction_set", payload)
+                }
                 // E-49: one whole personal chat, with its history and what still waits to be sent.
                 "personal_forget" -> {
                     check(running) { "Start the network first" }
@@ -1635,7 +1674,7 @@ object NodeController {
                     "mailbox_drop_automatic", "mailbox_drop_retry", "mailbox_drop_manual_only",
                     "feed_list", "feed_read", "contact_ids", "contact_blocks", "sessions",
                     "dismiss_restart_notices", "apply_removed_apps", "groups_overview", "group_detail", "ble_trace",
-                    "save_internet_contact")) {
+                    "save_internet_contact", "reaction_set")) {
                 lastMessage = if (response.optBoolean("ok")) {
                     when (operation) {
                         "send" -> "Delivered: recipient authenticated the message."

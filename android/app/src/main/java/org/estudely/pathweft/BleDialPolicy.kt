@@ -42,9 +42,11 @@ internal data class BleSighting(val address: String, val psm: Int, val computer:
  *  - **Cooldown** per advertiser ([BleCooldowns]) and the newest-unpaused choice ([BleCandidates]);
  *    after a failed dial the next dial waits 1 s (the desktop retry pace).
  *  - **Only paused advertisers in range:** the one whose pause ends first is still tried, so that a
- *    restarted neighbour is found soon, but the waits double from 1 s to 30 s. A phone with both
- *    incoming seats taken refuses every dial, and dialling it each second would drain both phones.
- *    An advertiser that is not paused never waits for this. A link that lasts 15 s resets it.
+ *    restarted neighbour is found soon, but the waits double from 1 s to 120 s (E-106). A phone with
+ *    every incoming seat taken refuses every dial, and dialling it each second would drain both
+ *    phones. An advertiser that is not paused never waits for this: it is dialled next. A device
+ *    whose dials keep timing out is also paused ever longer at the source ([BleCooldowns]), so it
+ *    never holds this one-at-a-time dialler up for long. A link that lasts 15 s resets it.
  *  - **Global back-off.** 4 different advertisers failing within 60 s pause all dialling for 30 s,
  *    doubling on each repeat up to 5 minutes; a dialled link that lasts 15 s resets it. A lone
  *    advertiser failing again and again never triggers it.
@@ -70,8 +72,8 @@ internal class BleDialPolicy(
         const val INBOUND_HINT_MS = 15_000L
         /** After a failed dial the next one waits this long (`bluez.rs` retry pace). */
         const val RETRY_GAP_MS = 1_000L
-        /** The longest wait between two tries while every advertiser in range is paused. */
-        const val PAUSED_RETRY_MAX_MS = 30_000L
+        /** The longest wait between two tries while every advertiser in range is paused (E-106). */
+        const val PAUSED_RETRY_MAX_MS = 120_000L
         const val BACKOFF_ADVERTISERS = 4
         const val BACKOFF_WINDOW_MS = 60_000L
         const val BACKOFF_FIRST_MS = 30_000L
@@ -175,11 +177,11 @@ internal class BleDialPolicy(
         pruneAccepted(now)
     }
 
-    /** The connect to `key` failed or timed out. */
-    @Synchronized fun dialFailed(key: BleAdvertiserKey) {
+    /** The connect to `key` failed; `timedOut` says it ran into the dial limit (E-106). */
+    @Synchronized fun dialFailed(key: BleAdvertiserKey, timedOut: Boolean = false) {
         val now = clock()
         if (dialling == key) dialling = null
-        noteFailure(key, null, now)
+        noteFailure(key, null, now, timedOut)
         retryNotBeforeMs = now + RETRY_GAP_MS
     }
 
@@ -200,6 +202,7 @@ internal class BleDialPolicy(
         if (sameAs != null) {
             known[key] = Known(sameAs, now)
         } else if (now - opened >= GOOD_LINK_MS) {
+            cooldowns.clear(key) // The link lasted: this advertiser answers again (review F2).
             resetBackoff()
         } else {
             noteFailure(key, opened, now)
@@ -361,8 +364,8 @@ internal class BleDialPolicy(
         )
     }
 
-    private fun noteFailure(key: BleAdvertiserKey, openedMs: Long?, now: Long) {
-        if (!cooldowns.linkEnded(key, openedMs, now)) return
+    private fun noteFailure(key: BleAdvertiserKey, openedMs: Long?, now: Long, timedOut: Boolean = false) {
+        if (!cooldowns.linkEnded(key, openedMs, now, timedOut)) return
         pausedNotBeforeMs = now + pausedGapMs
         pausedGapMs = minOf(pausedGapMs * 2, PAUSED_RETRY_MAX_MS)
         failures.remove(key)

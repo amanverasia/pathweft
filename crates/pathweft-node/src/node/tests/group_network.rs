@@ -641,6 +641,7 @@ async fn group_network_full_outbox_and_offline_log_repaired_after_restart() {
                 .seal(
                     filler.public_key(),
                     Payload::Text {
+                        reply: None,
                         text: "filler".into(),
                     },
                 )
@@ -968,6 +969,7 @@ async fn group_network_large_publish_leaves_the_reserve_free_for_the_owner() {
             .seal(
                 filler.public_key(),
                 Payload::Text {
+                    reply: None,
                     text: "mine".into(),
                 },
             )

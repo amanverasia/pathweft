@@ -877,6 +877,7 @@ async fn n8_and_n10_accept_budget_defers_fifth_restart_keeps_mailbox_copy_and_ad
                 &Inner::Text {
                     id,
                     text: format!("restart-{i}"),
+                    reply: None,
                 }
                 .to_bytes()
                 .unwrap(),
@@ -1038,6 +1039,7 @@ async fn n14_crossed_promotions_deliver_every_message_once_and_keep_active_count
             &Inner::Text {
                 id: id_a0,
                 text: "cross-a0".into(),
+                reply: None,
             }
             .to_bytes()
             .unwrap(),
@@ -1048,6 +1050,7 @@ async fn n14_crossed_promotions_deliver_every_message_once_and_keep_active_count
             &Inner::Text {
                 id: id_b0,
                 text: "cross-b0".into(),
+                reply: None,
             }
             .to_bytes()
             .unwrap(),
@@ -1099,6 +1102,7 @@ async fn n14_crossed_promotions_deliver_every_message_once_and_keep_active_count
             &Inner::Text {
                 id: Uuid::new_v4(),
                 text: "cross-a1-confirm".into(),
+                reply: None,
             }
             .to_bytes()
             .unwrap(),
@@ -1109,6 +1113,7 @@ async fn n14_crossed_promotions_deliver_every_message_once_and_keep_active_count
             &Inner::Text {
                 id: Uuid::new_v4(),
                 text: "cross-b1-confirm".into(),
+                reply: None,
             }
             .to_bytes()
             .unwrap(),

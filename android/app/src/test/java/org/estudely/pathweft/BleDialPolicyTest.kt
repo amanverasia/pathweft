@@ -22,6 +22,9 @@ class BleDialPolicyTest {
             return policy.poll()
         }
 
+        /** When set, this advertiser is sighted again at every wake, as a running scan would. */
+        var keepSeen: BleSighting? = null
+
         /** Moves the clock to the next dial and returns who to dial. */
         fun nextDial(limitMs: Long = 10 * 60_000L): BleSighting {
             val end = now + limitMs
@@ -31,15 +34,16 @@ class BleDialPolicyTest {
                     is BleDialPolicy.Decision.WaitUntil -> {
                         check(decision.atMs <= end) { "next dial is later than $end: ${decision.atMs}" }
                         now = maxOf(now, decision.atMs)
+                        keepSeen?.let { policy.sighted(it) }
                     }
                     is BleDialPolicy.Decision.Idle -> throw AssertionError("idle: ${decision.reason}")
                 }
             }
         }
 
-        fun failNextDial(): BleSighting {
+        fun failNextDial(timedOut: Boolean = false): BleSighting {
             val sighting = nextDial()
-            policy.dialFailed(sighting.key)
+            policy.dialFailed(sighting.key, timedOut)
             return sighting
         }
     }
@@ -287,9 +291,9 @@ class BleDialPolicyTest {
     }
 
     @Test fun aPhoneWithNoFreeDialSeatLeavesTheOtherPhoneToDial() {
-        // The lower phone has both dial seats taken. The higher phone sees no accepted link.
+        // The lower phone has every dial seat taken. The higher phone sees no accepted link.
         val lower = Rig(own = 0x90, delayMs = 500)
-        lower.budgets.claim(dialled); lower.budgets.claim(dialled)
+        repeat(lower.budgets.dialledLimit) { lower.budgets.claim(dialled) }
         lower.policy.sighted(phone("HIGHER", 0xa0))
         assertEquals(BleDialPolicy.Decision.Idle(BleDialPolicy.Reason.NO_FREE_DIAL_SEAT), lower.at(5_000))
 
@@ -302,7 +306,7 @@ class BleDialPolicyTest {
     @Test fun aFreedDialSeatLetsDiallingResume() {
         val rig = Rig(own = 0x90, delayMs = 500)
         val first = rig.budgets.claim(dialled)!!
-        rig.budgets.claim(dialled)
+        repeat(rig.budgets.dialledLimit - 1) { rig.budgets.claim(dialled) }
         rig.policy.sighted(phone("AA", 0xa0))
         assertEquals(BleDialPolicy.Decision.Idle(BleDialPolicy.Reason.NO_FREE_DIAL_SEAT), rig.at(1_000))
         rig.budgets.release(first)
@@ -311,7 +315,7 @@ class BleDialPolicyTest {
 
     @Test fun fullAcceptedSeatsDoNotStopDialling() {
         val rig = Rig(own = 0x90, delayMs = 500)
-        rig.budgets.claim(accepted); rig.budgets.claim(accepted)
+        repeat(rig.budgets.acceptedLimit) { rig.budgets.claim(accepted) }
         rig.policy.sighted(phone("AA", 0xa0))
         assertEquals(dial(phone("AA", 0xa0)), rig.at(500))
     }
@@ -422,18 +426,22 @@ class BleDialPolicyTest {
     @Test fun aLoneFailingAdvertiserIsRetriedWithGrowingWaits() {
         val rig = Rig(own = 0x90, delayMs = 300)
         val peer = phone("AA", 0xa0)
+        rig.keepSeen = peer // The scan keeps seeing it while the waits grow past a minute.
         val times = List(9) { failWhileSeen(rig, peer) }
         assertEquals(300L, times[0])
-        assertEquals(listOf(1L, 2L, 4L, 8L, 16L, 30L, 30L, 30L), times.zipWithNext { a, b -> (b - a) / 1_000 })
+        // The waits double until they reach the 60 s pause itself: an ended pause is never held back.
+        assertEquals(listOf(1L, 2L, 4L, 8L, 16L, 32L, 60L, 60L), times.zipWithNext { a, b -> (b - a) / 1_000 })
     }
 
     @Test fun aLoneAdvertiserFailingManyTimesNeverTriggersTheBackoff() {
         val rig = Rig(own = 0x90, delayMs = 300)
+        rig.keepSeen = phone("AA", 0xa0)
         repeat(12) { failWhileSeen(rig, phone("AA", 0xa0)) }
         assertEquals(0L, rig.policy.status().backoffRemainingMs)
         val failedAt = rig.now
         assertEquals(wait(failedAt + 1_000), rig.poll()) // Any dial waits 1 s after a failure.
-        assertEquals(wait(failedAt + BleDialPolicy.PAUSED_RETRY_MAX_MS), rig.at(failedAt + 1_000))
+        // Then the wait ends with the 60 s pause, well before the 120 s longest paused wait.
+        assertEquals(wait(failedAt + BleCooldowns.COOLDOWN_MS), rig.at(failedAt + 1_000))
     }
 
     /** The long waits are for advertisers that failed. A new one is dialled after its own delay. */
@@ -442,11 +450,61 @@ class BleDialPolicyTest {
         val failing = phone("FULL", 0xa0)
         repeat(6) { failWhileSeen(rig, failing) }
         val failedAt = rig.now
-        assertEquals(wait(failedAt + 30_000), rig.at(failedAt + 5_000))
+        assertEquals(wait(failedAt + 32_000), rig.at(failedAt + 5_000))
         val fresh = phone("NEW", 0xa1)
         rig.policy.sighted(fresh)
         assertEquals(wait(failedAt + 5_300), rig.poll())
         assertEquals(dial(fresh), rig.at(failedAt + 5_300))
+    }
+
+    /** E-106: a device that keeps timing out is paused ever longer, so a healthy one goes next. */
+    @Test fun aDeviceThatKeepsTimingOutNeverDelaysAHealthyOne() {
+        val rig = Rig(own = 0x90, delayMs = 300)
+        val dead = phone("DEAD", 0xa0)
+        repeat(3) {
+            rig.policy.sighted(dead)
+            assertEquals(dead, rig.failNextDial(timedOut = true))
+        }
+        val failedAt = rig.now
+        val healthy = phone("OK", 0xa1)
+        rig.policy.sighted(healthy)
+        assertEquals(healthy, rig.nextDial())
+        assertTrue("only the 1 s retry gap waits: ${rig.now - failedAt}", rig.now - failedAt <= 1_000)
+    }
+
+    /** E-106: a lone device that keeps timing out is retried at most every 120 s, never faster. */
+    @Test fun aDeviceThatKeepsTimingOutAloneIsRetriedAtMostEveryTwoMinutes() {
+        val rig = Rig(own = 0x90, delayMs = 300)
+        val dead = phone("DEAD", 0xa0)
+        rig.keepSeen = dead
+        val times = List(10) {
+            rig.policy.sighted(dead)
+            assertEquals(dead, rig.nextDial())
+            val at = rig.now
+            rig.policy.dialFailed(dead.key, timedOut = true)
+            at
+        }
+        val gaps = times.zipWithNext { a, b -> (b - a) / 1_000 }
+        assertTrue("gaps=$gaps", gaps.takeLast(2).all { it == 120L } && gaps.all { it <= 120L })
+        assertEquals(120_000L, BleDialPolicy.PAUSED_RETRY_MAX_MS)
+    }
+
+    /** Review F2: a link that lasted clears the advertiser's escalating timeout pause. */
+    @Test fun aLinkThatLastsClearsTheAdvertisersTimeoutPause() {
+        val rig = Rig(own = 0x90, delayMs = 300)
+        val peer = phone("AA", 0xa0)
+        rig.keepSeen = peer
+        repeat(2) {
+            rig.policy.sighted(peer)
+            assertEquals(peer, rig.failNextDial(timedOut = true))
+        }
+        assertEquals("paused 120 s after two timeouts", 1, rig.policy.status().pausedAdvertisers)
+        rig.policy.sighted(peer)
+        assertEquals(peer, rig.nextDial())
+        rig.policy.dialSucceeded(peer.key)
+        rig.now += BleDialPolicy.GOOD_LINK_MS
+        rig.policy.linkClosed(peer.key) // Lasted 15 s: a good link.
+        assertEquals("the good link cleared its pause", 0, rig.policy.status().pausedAdvertisers)
     }
 
     /** An advertiser whose pause ends earlier than the long wait is dialled when it ends. */
@@ -631,26 +689,22 @@ class BleDialPolicyTest {
 
     @Test fun aCandidateNotSeenForSixtySecondsIsForgotten() {
         val rig = Rig(own = 0x90, delayMs = 300)
-        val first = rig.budgets.claim(dialled)!!
-        val second = rig.budgets.claim(dialled)!!
+        val held = List(rig.budgets.dialledLimit) { rig.budgets.claim(dialled)!! }
         rig.policy.sighted(phone("AA", 0xa0)) // Seen at t = 0 only.
         val full = BleDialPolicy.Decision.Idle(BleDialPolicy.Reason.NO_FREE_DIAL_SEAT)
         assertEquals(full, rig.at(59_999))
         assertEquals(full, rig.at(60_000))
-        rig.budgets.release(first)
-        rig.budgets.release(second)
+        held.forEach { rig.budgets.release(it) }
         assertEquals("it went after 60 s without a sighting", nothing, rig.poll())
     }
 
     @Test fun aRepeatSightingKeepsACandidateFromExpiring() {
         val rig = Rig(own = 0x90, delayMs = 300)
-        val first = rig.budgets.claim(dialled)!!
-        val second = rig.budgets.claim(dialled)!!
+        val held = List(rig.budgets.dialledLimit) { rig.budgets.claim(dialled)!! }
         rig.policy.sighted(phone("AA", 0xa0))
         rig.now = 50_000
         rig.policy.sighted(phone("AA", 0xa0))
-        rig.budgets.release(first)
-        rig.budgets.release(second)
+        held.forEach { rig.budgets.release(it) }
         assertEquals(dial(phone("AA", 0xa0)), rig.at(100_000))
     }
 

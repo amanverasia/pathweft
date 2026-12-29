@@ -1078,6 +1078,7 @@ async fn an_entry_whose_new_mailbox_copy_no_longer_fits_fails_cleanly_and_visibl
         &Inner::Text {
             id: Uuid::new_v4(),
             text: "x".into(),
+            reply: None,
         }
         .to_bytes()
         .unwrap(),
@@ -1380,6 +1381,7 @@ async fn an_app_over_an_outbox_cap_is_refused_before_the_ratchet_advances() {
     let owner = a
         .node()
         .request(Request::Queue {
+            reply: None,
             to: b.id,
             message: "owner text".into(),
             ttl_ms: 60_000,

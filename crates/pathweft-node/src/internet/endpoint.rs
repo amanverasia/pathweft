@@ -260,7 +260,13 @@ mod tests {
         let mut q = Returns::default();
         let push = |q: &mut Returns, to: &Identity, until: u64| {
             let p = me
-                .seal(to.public_key(), Payload::Text { text: "r".into() })
+                .seal(
+                    to.public_key(),
+                    Payload::Text {
+                        reply: None,
+                        text: "r".into(),
+                    },
+                )
                 .unwrap();
             q.packets.insert(p.id, (p, until));
             bound(q, to.public_key().node_id());

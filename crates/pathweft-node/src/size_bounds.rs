@@ -109,7 +109,7 @@ fn control_for(index: usize) -> Payload {
             text,
         }
     } else {
-        Payload::Text { text }
+        Payload::Text { reply: None, text }
     }
 }
 
@@ -223,6 +223,7 @@ fn maximum_text_survives_outbox_mailbox_redelivery_and_inbox() {
     let owner = Identity::generate().unwrap();
     let peer = Identity::generate().unwrap();
     let plain_text = Payload::Text {
+        reply: None,
         text: "a".repeat(MAX_TEXT_BYTES),
     };
     for (name, payload) in [("ascii app text", ascii_text()), ("ascii text", plain_text)] {

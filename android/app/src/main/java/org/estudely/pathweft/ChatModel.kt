@@ -106,6 +106,23 @@ internal data class ChatInput(
     val internet: InternetModel,
     /** E-63: the owner never held a message, so the chat says below the newest one how to copy or report one. */
     val holdHint: Boolean = false,
+    /** The message a search led here to (0.3.23): marked briefly; null in an ordinary chat. */
+    val highlightedId: String? = null,
+    /** Personal (0.3.23): the message being answered above the write box; null when not replying. */
+    val replyTarget: ReplyTarget? = null,
+)
+
+/** The message the owner is answering (0.3.23): it names the original in this chat. */
+internal data class ReplyTarget(val to: String, val mine: Boolean, val author: String, val preview: String)
+
+/** What stands above the write box while replying (0.3.23); [note] is the older-phone line, or null. */
+internal data class ReplyBar(val title: String, val preview: String, val note: String?)
+
+/** The six reactions (0.3.23), by their numbers 1–6; 0 is no reaction, or removing the owner's. */
+internal val REACTION_EMOJI = listOf("👍", "❤️", "😂", "😮", "😢", "🙏")
+
+internal val REACTION_NAMES = listOf(
+    ChatMsg.EMOJI_1, ChatMsg.EMOJI_2, ChatMsg.EMOJI_3, ChatMsg.EMOJI_4, ChatMsg.EMOJI_5, ChatMsg.EMOJI_6,
 )
 
 /** Colour means state: the path colour for a message on its way, the attention colour for one that waits. */
@@ -135,8 +152,23 @@ internal data class ChatStep(
     val joinAbove: Boolean = false, val joinBelow: Boolean = false,
 )
 
-/** What the menu of a held message offers (E-75); OPEN_LINK stands between Copy and Report (design B). */
-internal enum class ChatOption { COPY, OPEN_LINK, REPORT }
+/** What the menu of a held message offers (E-75); OPEN_LINK stands between Copy and Report (design B).
+ *  In a one-to-one chat (0.3.23) REPLY stands first, below the row of emoji. */
+internal enum class ChatOption { REPLY, COPY, OPEN_LINK, REPORT }
+
+/** The quote above a message's text (0.3.23): [text] is null when the original is not available. [mine]
+ *  says the original is this phone's owner's own, which is what a jump asks the node with. */
+internal data class ChatQuote(
+    val to: String, val mine: Boolean, val author: String, val text: String?,
+    /** Shown to TalkBack as the quote's action; null when a tap does nothing (original missing). */
+    val tapName: String?,
+)
+
+/** One reaction chip under a message (0.3.23): the emoji, how many of the two people chose it, and whose it is. */
+internal data class ChatChip(
+    val emoji: Int, val count: Int, val mine: Boolean, val waiting: Boolean,
+    val label: String, val description: String,
+)
 
 internal sealed interface ChatItem {
     val key: String
@@ -174,10 +206,27 @@ internal sealed interface ChatItem {
         val copyText: String? = null,
         /** The whole addresses in the text (design B): empty for a retracted message. */
         val links: List<LinkText.Link> = emptyList(),
+        /** The message a search opened this chat at (0.3.23): marked briefly, then unmarked. */
+        val highlighted: Boolean = false,
+        /** Personal (0.3.23): the original this message answers; null in groups and for ordinary messages. */
+        val quote: ChatQuote? = null,
+        /** Personal (0.3.23): the reaction chips under the bubble, in emoji order. */
+        val chips: List<ChatChip> = emptyList(),
+        /** Personal (0.3.23): the owner's own reaction on this message, 0 for none. */
+        val ownReaction: Int = 0,
+        /** Personal (0.3.23): holding offers the row of emoji (the other phone takes reactions, and this is
+         *  not the owner's own message still on its way). */
+        val reacts: Boolean = false,
+        /** Personal (0.3.23): holding shows this line instead of the emoji row (the other phone is older
+         *  or not checked yet); null when it takes reactions, or the node does not say. */
+        val reactionNote: String? = null,
+        /** Personal (0.3.23): holding offers Reply (never on a retracted message, or in a group). */
+        val canReply: Boolean = false,
     ) : ChatItem {
         /** What holding the message offers, in the order of its menu; nothing to hold when it is empty. */
         val options: List<ChatOption>
             get() = listOfNotNull(
+                ChatOption.REPLY.takeIf { canReply },
                 ChatOption.COPY.takeIf { copyText != null },
                 ChatOption.OPEN_LINK.takeIf { links.isNotEmpty() },
                 ChatOption.REPORT.takeIf { report != null },
@@ -190,7 +239,11 @@ internal sealed interface ChatItem {
     ) : ChatItem
 }
 
-internal data class ChatScreen(val header: ChatHeader, val items: List<ChatItem>, val hint: String)
+internal data class ChatScreen(
+    val header: ChatHeader, val items: List<ChatItem>, val hint: String,
+    /** Personal (0.3.23): the bar above the write box while replying; null when not replying. */
+    val replyBar: ReplyBar? = null,
+)
 
 /** Every text of the chat. The Android side reads them from `res/values/chat_screen.xml` (see ChatText.kt). */
 internal enum class ChatMsg {
@@ -216,8 +269,12 @@ internal enum class ChatMsg {
     DETAIL_SENT, DETAIL_SENT_AT, DETAIL_MAILBOX, DETAIL_MAILBOX_AT, DETAIL_THROUGH, DETAIL_CONFIRMED,
     OVER_BLUETOOTH, OVER_WIFI, OVER_OTHER, OVER_FIXED,
     SEALED, SEALED_UNKNOWN, CONFIRMED_AFTER, GOES_OUT_BY_ITSELF, RECEIVED, HISTORY_UNAVAILABLE, SAVED_HERE_ONLY,
-    RECEIPTS, RETRACTED, YOU, EMPTY, NO_PEERS, RETURN_GAP, OLDER, NEWER, HINT, HOLD_HINT,
+    RECEIPTS, RETRACTED, YOU, EMPTY, NO_PEERS, RETURN_GAP, OLDER, NEWER, HINT, HOLD_HINT, HOLD_HINT_REPLY, HOLD_HINT_NO_REACT,
     DESC_SAY, TAP_OPEN, TAP_CLOSE, TAP_OPEN_RECEIVED, TAP_CLOSE_RECEIVED, TAP_OPEN_LINK,
+    REPLY, REPLYING_TO, CANCEL_REPLY, REPLY_OLD_APP, REACTIONS_OLD_APP, ORIGINAL_MISSING, GO_TO_ORIGINAL,
+    REPLY_DESC, REPLY_DESC_OWN, REACTION_FAILED, REACTIONS, REMOVE_MINE, REACTIONS_DESC, REACTION_YOURS, CHIP_YOURS, WAITING_APPEND,
+    WAITING_WORD, EMOJI_1, EMOJI_2, EMOJI_3, EMOJI_4, EMOJI_5, EMOJI_6, EMOJI_SELECTED,
+    REACTION_NOT_DELIVERED, MESSAGE_GONE, REPLY_NOT_HERE,
 }
 
 /** Texts the chat shares with other screens keep the names they had; every other one is "chat_screen_" + its name. */
@@ -253,7 +310,45 @@ internal object ChatModel {
     fun build(input: ChatInput, texts: ChatTexts): ChatScreen {
         val clock = Clock(input.times, input.nowMs, texts)
         val title = title(input)
-        return ChatScreen(header(input, title, clock, texts), items(input, title, clock, texts), texts.text(ChatMsg.HINT, title))
+        return ChatScreen(header(input, title, clock, texts), items(input, title, clock, texts),
+            texts.text(ChatMsg.HINT, title), replyBar(input, texts))
+    }
+
+    /**
+     * The bar above the write box while replying (0.3.23, personal chats only). The author and the first
+     * line of the original come from other people: both are direction-isolated where they are put into the
+     * words. The older-phone note stands only when the node says so; an older node (no word on the other
+     * phone) leaves the chat exactly as it was.
+     */
+    private fun replyBar(input: ChatInput, texts: ChatTexts): ReplyBar? {
+        val target = input.replyTarget ?: return null
+        if (input.group) return null
+        val author = FeedText.bidiWrap(FeedText.clean(target.author, GroupsUse.NAME_CAP))
+        val firstLine = FeedText.bidiWrap(target.preview.lineSequence().firstOrNull().orEmpty())
+        val peerTakes = input.page?.peerTakesReplies
+        // The note is about the other phone (whose app drops the quote), whoever wrote the original.
+        val peer = FeedText.bidiWrap(title(input))
+        val note = if (peerTakes != null && peerTakes != "yes") texts.text(ChatMsg.REPLY_OLD_APP, peer) else null
+        return ReplyBar(texts.text(ChatMsg.REPLYING_TO, author), firstLine, note)
+    }
+
+    /** The parts of the reaction details of a personal message (0.3.23): "👍 You, ❤️ Ali", the owner's first
+     *  within one emoji, in emoji order; a change still on its way says so. Names are direction-isolated. */
+    fun reactionDetails(reactions: GroupChat.Reactions?, peerName: String, texts: ChatTexts): String {
+        if (reactions == null) return ""
+        val you = texts.text(ChatMsg.YOU)
+        val peer = FeedText.bidiWrap(FeedText.clean(peerName, GroupsUse.NAME_CAP))
+        val parts = (1..6).mapNotNull { emoji ->
+            val who = when {
+                reactions.own == emoji && reactions.peer == emoji ->
+                    "$you, $peer"
+                reactions.own == emoji -> you + if (reactions.ownWaiting) " (${texts.text(ChatMsg.WAITING_WORD)})" else ""
+                reactions.peer == emoji -> peer
+                else -> null
+            }
+            who?.let { "${REACTION_EMOJI[emoji - 1]} $it" }
+        }
+        return parts.joinToString(", ")
     }
 
     /** The name, or the start of the ID when there is none. */
@@ -386,7 +481,15 @@ internal object ChatModel {
         // E-63: until the owner first holds a message, the way to report one is said where they read, once there is a
         // message to report on the newest page.
         if (input.holdHint && !input.newer && items.any { it is ChatItem.Say && ChatOption.REPORT in it.options }) {
-            items += ChatItem.Note("hold", texts.text(ChatMsg.HOLD_HINT))
+            // The hint names what holding offers (0.3.23): Reply and the emoji row, Reply alone (the other
+            // phone takes no reactions, or is not known to), or neither (an older node, a group).
+            val said = items.filterIsInstance<ChatItem.Say>()
+            val hint = when {
+                said.any { it.reacts } -> ChatMsg.HOLD_HINT_REPLY
+                said.any { it.canReply } -> ChatMsg.HOLD_HINT_NO_REACT
+                else -> ChatMsg.HOLD_HINT
+            }
+            items += ChatItem.Note("hold", texts.text(hint))
         }
         if (input.newer) items += ChatItem.Page("newer", texts.text(ChatMsg.NEWER), older = false, enabled = !input.paging)
         return items
@@ -421,7 +524,30 @@ internal object ChatModel {
         val name = if (mine) texts.text(ChatMsg.YOU) else if (input.group) member(message.author, input) else title
         val opens = opens(input, message)
         val open = opens && message.id in input.opened
-        val spoken = listOf(texts.text(ChatMsg.DESC_SAY, name, text), small).filter { it.isNotEmpty() } + message.warnings
+        // Replies and reactions (0.3.23) are personal only. An older node says nothing about the other
+        // phone (peerTakesReplies null): then no Reply, no emoji row and no note — the chat as it was.
+        val peerTakes = if (input.group) null else input.page?.peerTakesReplies
+        val nodeSays = peerTakes != null
+        val undeliveredOwn = mine && message.state != "delivered"
+        val canReply = !input.group && nodeSays && !retracted
+        val reacts = !input.group && peerTakes == "yes" && !retracted && !undeliveredOwn
+        val reactionNote = if (!input.group && nodeSays && peerTakes != "yes" && !retracted)
+            texts.text(ChatMsg.REACTIONS_OLD_APP, FeedText.bidiWrap(title)) else null
+        val quote = if (input.group) null else message.reply?.let { found ->
+            val author = if (found.authorOwn) texts.text(ChatMsg.YOU) else title
+            ChatQuote(found.to, found.authorOwn, author, found.text,
+                if (found.state == "present" && found.text != null) texts.text(ChatMsg.GO_TO_ORIGINAL) else null)
+        }
+        val reactions = if (input.group) null else message.reactions
+        val chips = reactions?.let { chipsOf(it, texts) }.orEmpty()
+        // The quote is spoken before the message's own text, and only here: the quote box itself carries
+        // no second copy of it for TalkBack (its tap action is named instead).
+        val spoken = listOfNotNull(
+            quote?.let { quoteSpoken(it, texts) },
+            texts.text(ChatMsg.DESC_SAY, name, text),
+            reactionsSpoken(reactions, chips, texts),
+            small.takeIf { it.isNotEmpty() },
+        ) + message.warnings
         val foundLinks = if (retracted) emptyList() else LinkText.find(message.text.orEmpty())
         return ChatItem.Say(
             key = key, id = message.id, mine = mine,
@@ -433,6 +559,13 @@ internal object ChatModel {
             report = if (mine || retracted) null else "person ${message.author}" + if (input.group) " in group ${input.id}" else "",
             copyText = message.text?.takeIf { it.isNotBlank() },
             links = foundLinks,
+            highlighted = !retracted && message.id == input.highlightedId,
+            quote = quote,
+            chips = chips,
+            ownReaction = reactions?.own ?: 0,
+            reacts = reacts,
+            reactionNote = reactionNote,
+            canReply = canReply,
             description = sentences(spoken),
             tapName = when {
                 // A bubble that opens nothing else: its double tap is named Open link (design B).
@@ -443,6 +576,73 @@ internal object ChatModel {
             },
         )
     }
+
+    /** What TalkBack says for a quote (0.3.23): who wrote the original and its start, or that it is gone. */
+    private fun quoteSpoken(quote: ChatQuote, texts: ChatTexts): String {
+        val text = quote.text ?: return texts.text(ChatMsg.ORIGINAL_MISSING)
+        val start = FeedText.bidiWrap(text.lineSequence().firstOrNull().orEmpty())
+        return if (quote.mine) texts.text(ChatMsg.REPLY_DESC_OWN, start)
+            else texts.text(ChatMsg.REPLY_DESC, FeedText.bidiWrap(quote.author), start)
+    }
+
+    /** The chips under a bubble (0.3.23), in emoji order: one per emoji either person chose. */
+    private fun chipsOf(reactions: GroupChat.Reactions, texts: ChatTexts): List<ChatChip> =
+        (1..6).mapNotNull { emoji ->
+            val own = reactions.own == emoji
+            val count = (if (own) 1 else 0) + (if (reactions.peer == emoji) 1 else 0)
+            if (count == 0) null else {
+                val name = texts.text(REACTION_NAMES[emoji - 1])
+                val description = buildString {
+                    append(name)
+                    append(", ")
+                    append(count)
+                    if (own) append(texts.text(ChatMsg.CHIP_YOURS))
+                    if (own && reactions.ownWaiting) append(texts.text(ChatMsg.WAITING_APPEND))
+                }
+                ChatChip(emoji, count, own, own && reactions.ownWaiting,
+                    "${REACTION_EMOJI[emoji - 1]} $count", description)
+            }
+        }
+
+    /** "Reactions: thumbs up 2, heart 1, yours thumbs up" (0.3.23); null when there are no reactions. */
+    private fun reactionsSpoken(reactions: GroupChat.Reactions?, chips: List<ChatChip>, texts: ChatTexts): String? {
+        if (reactions == null || chips.isEmpty()) return null
+        val parts = chips.joinToString(", ") { chip ->
+            "${texts.text(REACTION_NAMES[chip.emoji - 1]).lowercase()} ${chip.count}"
+        }
+        val yours = reactions.own.takeIf { it in 1..6 }?.let { own ->
+            buildString {
+                append(texts.text(ChatMsg.REACTION_YOURS, texts.text(REACTION_NAMES[own - 1]).lowercase()))
+                if (reactions.ownWaiting) append(texts.text(ChatMsg.WAITING_APPEND))
+            }
+        }
+        return texts.text(ChatMsg.REACTIONS_DESC, listOfNotNull(parts, yours).joinToString(", "))
+    }
+
+    /** The plain words for a refused reaction change (0.3.23), by the error's first name; null shows the node's own words. */
+    fun reactionError(error: String): ChatMsg? = when {
+        error.startsWith("reaction_old_app") -> ChatMsg.REACTIONS_OLD_APP
+        error.startsWith("reaction_not_delivered") -> ChatMsg.REACTION_NOT_DELIVERED
+        error.startsWith("message_gone") -> ChatMsg.MESSAGE_GONE
+        error.startsWith("reply_bad_target") -> ChatMsg.REPLY_NOT_HERE
+        else -> null
+    }
+
+    /** [reactionError] in words, with the other person's name where the words need it; the node's own
+     *  words when there is no plain version. Used for reaction refusals and for a reply the node refuses. */
+    fun reactionErrorText(error: String, peerName: String, texts: ChatTexts): String? {
+        val kind = reactionError(error) ?: return null
+        return if (kind == ChatMsg.REACTIONS_OLD_APP) texts.text(kind, FeedText.bidiWrap(peerName))
+        else texts.text(kind)
+    }
+
+    /** The message a row's own buttons act on. */
+    fun rowMessage(page: GroupChat.Page?, id: String, mine: Boolean, me: String): GroupChat.Message? =
+        page?.messages?.firstOrNull { it.id == id && (it.author == me) == mine }
+
+    /** What is said when a reaction change is refused. */
+    fun reactionRefused(error: String, peerName: String, texts: ChatTexts): String =
+        reactionErrorText(error, peerName, texts) ?: texts.text(ChatMsg.REACTION_FAILED)
 
     /** The person is known to have no path now: the node said so. Not known (no answer yet) is not "no path". */
     private fun noPath(input: ChatInput) = !input.group && input.person != null && input.person.path == null

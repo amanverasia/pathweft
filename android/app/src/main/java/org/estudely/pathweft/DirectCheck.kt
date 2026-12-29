@@ -242,6 +242,7 @@ internal object DirectModel {
             when (status.reason) {
                 "internet_chat" -> R.string.direct_check_wait_internet
                 "vpn" -> R.string.direct_check_wait_vpn
+                "network_off" -> R.string.direct_check_wait_network_off
                 else -> R.string.direct_check_wait_connection
             },
         )
@@ -507,12 +508,18 @@ internal object DirectCheck {
 
     fun bridge(): DirectBridge = bridgeForTest ?: NodeDirectBridge
 
-    /** Blocking; call off the main thread. Asks nothing while the trial is hidden. */
+    /** Blocking; call off the main thread. Asks nothing while the trial is hidden or Pathweft is off. */
     fun statusNow(): DirectStatus {
         if (!DirectTrial.shown) return DirectStatus.UNAVAILABLE
         val bridge = bridge()
+        if (!bridge.isRunning()) return CheckPrefs.directOfflineStatus(deliveryOn = true)
+        if (CheckPrefs.isDirectPending()) {
+            CheckPrefs.applyPending(DeliveryCheck.activeBridge(), bridge)
+        }
         return runCatching {
-            if (bridge.isRunning()) DirectStatus.parse(bridge.status()) else DirectStatus.UNAVAILABLE
+            val parsed = DirectStatus.parse(bridge.status())
+            CheckPrefs.recordDirect(parsed)
+            parsed
         }.getOrDefault(DirectStatus.UNAVAILABLE)
     }
 
@@ -534,13 +541,28 @@ internal object DirectCheck {
         }
     }
 
-    /** The new status, or what it still is when the core refused. */
+    /** The new status, or what it still is when the core refused. Saved locally when Pathweft is off. */
     fun set(on: Boolean, onDone: (DirectStatus) -> Unit) = DeliveryCheck.runOnIo {
         if (!DirectTrial.shown) {
             onDone(DirectStatus.UNAVAILABLE)
         } else {
-            val reply = runCatching { bridge().set(on) }.getOrNull()
-            onDone(if (reply?.optBoolean("ok") == true) DirectStatus.parse(reply) else statusNow())
+            val bridge = bridge()
+            if (!bridge.isRunning()) {
+                CheckPrefs.saveDirectChoice(on)
+                onDone(CheckPrefs.directOfflineStatus(deliveryOn = true))
+            } else {
+                val reply = runCatching { bridge.set(on) }.getOrNull()
+                if (reply?.optBoolean("ok") == true) {
+                    val parsed = DirectStatus.parse(reply)
+                    CheckPrefs.clearDirectPending(parsed.on)
+                    onDone(parsed)
+                } else if (!bridge.isRunning()) {
+                    CheckPrefs.saveDirectChoice(on)
+                    onDone(CheckPrefs.directOfflineStatus(deliveryOn = true))
+                } else {
+                    onDone(statusNow())
+                }
+            }
         }
     }
 
@@ -552,9 +574,14 @@ internal object DirectCheck {
 
     /** D-122: on by itself, once. The core keeps an off that the person chose. Blocking; call off the main thread. */
     fun defaultOn() {
-        if (!DirectTrial.shown) return
+        if (!DirectTrial.shown || CheckPrefs.isDirectPending()) return
         val bridge = bridge()
-        if (bridge.isRunning()) bridge.defaultOn()
+        if (bridge.isRunning()) {
+            val reply = runCatching { bridge.defaultOn() }.getOrNull()
+            if (reply?.optBoolean("ok") == true) {
+                CheckPrefs.recordDirect(DirectStatus.parse(reply))
+            }
+        }
     }
 
     /** A build that hides the trial turns off what an earlier one left on. */

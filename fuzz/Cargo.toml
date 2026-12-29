@@ -85,3 +85,10 @@ path = "fuzz_targets/nearby.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "nearby_ask"
+path = "fuzz_targets/nearby_ask.rs"
+test = false
+doc = false
+bench = false

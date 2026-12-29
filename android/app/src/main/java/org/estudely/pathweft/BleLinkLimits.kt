@@ -28,8 +28,8 @@ internal data class BleLinkLimits(
         /** Each link is one adapter link of the node, which holds 16 (`MAX_ADAPTER_LINKS`, shared with Direct Wi-Fi). */
         const val MAX_TOTAL = 16
 
-        /** What the app ships with: 2 accepted and 2 dialled (design E-40 section 2). */
-        val SHIPPED = BleLinkLimits(total = 4, keptAccepted = 2, keptDialled = 2)
+        /** What the app ships with: 6 links, 3 of them kept for each direction (E-100, 0.3.23). */
+        val SHIPPED = BleLinkLimits(total = 6, keptAccepted = 3, keptDialled = 3)
 
         /**
          * The numbers to use. Only a debug build takes the saved test numbers; a release build, a build without saved

@@ -209,6 +209,9 @@ pub fn message_id_from_wire(wire: &[u8]) -> Option<MessageId> {
 
 /// The character rule for message text: what can reorder displayed text or appear invisible.
 /// Names have their own, stricter rule, so this one can change without loosening theirs.
+/// Decision D-116: the joining characters U+200C and U+200D and the emoji presentation
+/// selectors U+FE0E and U+FE0F are allowed in text, because emoji sequences and Indic
+/// conjuncts need them; every other invisible or direction-changing character is refused.
 pub fn is_forbidden_invisible_or_bidi(c: char) -> bool {
     matches!(
         c as u32,
@@ -220,12 +223,12 @@ pub fn is_forbidden_invisible_or_bidi(c: char) -> bool {
             | 0x17B4
             | 0x17B5
             | 0x180E
-            | 0x200B..=0x200F
+            | 0x200B | 0x200E | 0x200F
             | 0x2028..=0x202E
             | 0x2060..=0x206F
             | 0x2800
             | 0x3164
-            | 0xFE00..=0xFE0F
+            | 0xFE00..=0xFE0D
             | 0xFEFF
             | 0xFFA0
             | 0xFFF9..=0xFFFB
@@ -337,8 +340,14 @@ pub fn validate_text(text: &str) -> Result<(), NearbyError> {
     if text.split('\n').count() > MAX_TEXT_LINES {
         return Err(NearbyError::InvalidText("exceeds 8 lines"));
     }
-    if !text.chars().any(|c| !c.is_whitespace()) {
-        return Err(NearbyError::InvalidText("must not be whitespace only"));
+    // The four D-116 characters show nothing by themselves and are not whitespace, so a
+    // text of only them (and blanks) would pass the old check while showing nothing.
+    let invisible_but_allowed = |c: char| matches!(c as u32, 0x200C | 0x200D | 0xFE0E | 0xFE0F);
+    if !text
+        .chars()
+        .any(|c| !c.is_whitespace() && !invisible_but_allowed(c))
+    {
+        return Err(NearbyError::InvalidText("must contain a visible character"));
     }
     Ok(())
 }
@@ -633,6 +642,12 @@ impl DayKey {
         now_secs >= self.created_at && now_secs < self.expires_at
     }
 
+    /// Record a signed message (channel text or an Ask-to-chat step) made with this key at
+    /// `now_secs`, so the retention deadline in [`Self::retention_deadline`] counts from it.
+    pub fn mark_used(&mut self, now_secs: u64) {
+        self.last_used_at = Some(now_secs);
+    }
+
     /// When a retired key's secret may be deleted: 6 hours after its last signed message
     /// (or after creation if it was never used).
     pub fn retention_deadline(&self) -> u64 {
@@ -651,6 +666,10 @@ pub struct DayIdentityManager {
     rules_accepted_version: u32,
     /// A key has been made before, even if it is deleted by now: the next one is a new day.
     had_key: bool,
+    /// Day keys that open Ask-to-chat records still need (design D3). A key listed here is
+    /// kept past its retention deadline until the caller stops listing it. Not saved in
+    /// the export: the caller sets it again from its ask state after a restart.
+    needed_day_keys: Vec<PublicKey>,
 }
 
 impl Default for DayIdentityManager {
@@ -667,6 +686,7 @@ impl DayIdentityManager {
             suggested_name: None,
             rules_accepted_version: 0,
             had_key: false,
+            needed_day_keys: Vec::new(),
         }
     }
 
@@ -716,6 +736,50 @@ impl DayIdentityManager {
         self.retired.len()
     }
 
+    /// The current key and every still-retained retired key, as `(public key, identity)`
+    /// pairs. Ask to chat tries each of these to open a sealed step (design D1/D3) and the
+    /// caller must also [`Self::mark_used`] each key that signs a step.
+    pub fn retained_identities(&self) -> Vec<(PublicKey, &Identity)> {
+        self.current
+            .iter()
+            .chain(self.retired.iter())
+            .map(|key| (key.public_key(), &*key.identity))
+            .collect()
+    }
+
+    /// Say which day keys open Ask-to-chat records still need (design D3), so
+    /// [`Self::prune`] keeps them past their retention deadline. The caller refreshes
+    /// this from its ask state (its `needed_day_keys`) as requests open and end.
+    pub fn set_needed_day_keys(&mut self, keys: &[PublicKey]) {
+        self.needed_day_keys = keys.to_vec();
+    }
+
+    fn is_needed(&self, author: &PublicKey) -> bool {
+        self.needed_day_keys.contains(author)
+    }
+
+    /// Record a message signed with `author`'s day key at `now_secs` (for example an Ask
+    /// step, which the channel's own signing path does not stamp). Returns false if this
+    /// device holds no such key.
+    pub fn mark_used(&mut self, author: &PublicKey, now_secs: u64) -> bool {
+        let key = self
+            .current
+            .as_mut()
+            .filter(|key| &key.public_key() == author)
+            .or_else(|| {
+                self.retired
+                    .iter_mut()
+                    .find(|key| &key.public_key() == author)
+            });
+        match key {
+            Some(key) => {
+                key.mark_used(now_secs);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Return the active day key, creating a fresh random one if none exists or the old one
     /// expired (or the clock moved before `created_at`). Returns `(key, rotated)`.
     pub fn ensure_key(
@@ -742,7 +806,7 @@ impl DayIdentityManager {
             return Ok((self.current.as_ref().unwrap(), false));
         }
         if let Some(old) = self.current.take()
-            && old.last_used_at.is_some()
+            && (old.last_used_at.is_some() || self.is_needed(&old.public_key()))
         {
             self.retired.push(old);
             self.prune(now_secs);
@@ -796,7 +860,29 @@ impl DayIdentityManager {
     /// keys: the caller stores it sealed (`seal_at_rest`) and nowhere else.
     pub fn export(&self) -> Zeroizing<Vec<u8>> {
         let name = self.suggested_name.as_deref().unwrap_or("").as_bytes();
-        let keys = self.retired.len() + usize::from(self.current.is_some());
+        // The reader accepts at most MAX_RETIRED_KEYS + 1 keys, so the writer never
+        // writes more: excess retired keys go oldest first, ones no record in the
+        // caller's needed list needs first (open rows inside their 6 hours, and
+        // agreed-but-unsaved rows inside theirs; after that the stored card and
+        // step bytes carry the exchange, not the day key). (Needed keys can
+        // outnumber the cap only in crafted states; then the oldest needed go,
+        // as the cap is hard.)
+        let total = self.retired.len() + usize::from(self.current.is_some());
+        let mut excess = total.saturating_sub(MAX_RETIRED_KEYS + 1);
+        let mut keep_retired = vec![true; self.retired.len()];
+        for needed_pass in [false, true] {
+            for (i, key) in self.retired.iter().enumerate() {
+                if excess == 0 {
+                    break;
+                }
+                if self.is_needed(&key.public_key()) == needed_pass {
+                    keep_retired[i] = false;
+                    excess -= 1;
+                }
+            }
+        }
+        let keys =
+            keep_retired.iter().filter(|&&keep| keep).count() + usize::from(self.current.is_some());
         // Sized up front: growing would leave copies of the seeds behind.
         let mut out = Zeroizing::new(Vec::with_capacity(8 + name.len() + keys * STATE_KEY_BYTES));
         out.push(STATE_VERSION);
@@ -805,7 +891,12 @@ impl DayIdentityManager {
         out.push(name.len() as u8);
         out.extend_from_slice(name);
         out.push(keys as u8);
-        let retired = self.retired.iter().map(|key| (false, key));
+        let retired = self
+            .retired
+            .iter()
+            .zip(&keep_retired)
+            .filter(|(_, keep)| **keep)
+            .map(|(key, _)| (false, key));
         for (current, key) in retired.chain(self.current.iter().map(|key| (true, key))) {
             out.push(u8::from(current));
             out.extend_from_slice(key.identity.seed_bytes());
@@ -820,7 +911,16 @@ impl DayIdentityManager {
     /// Read back what [`Self::export`] wrote and delete the keys whose time has passed.
     /// `now_secs` is the time of a trusted clock. Without one this refuses, and the caller
     /// keeps the saved state until it has one.
-    pub fn restore(saved: &[u8], now_secs: Option<u64>) -> Result<Self, NearbyError> {
+    /// Restore saved keys, pruning at `now_secs` only with `needed_day_keys` already in
+    /// place: a key an open Ask-to-chat record still needs survives the pruning a restart
+    /// would otherwise do. Restore the ask state first and pass its `needed_day_keys`;
+    /// there is deliberately no restore without them, so the wrong order (prune first,
+    /// needed keys later) cannot happen.
+    pub fn restore(
+        saved: &[u8],
+        now_secs: Option<u64>,
+        needed_day_keys: &[PublicKey],
+    ) -> Result<Self, NearbyError> {
         let now_secs = now_secs.ok_or(NearbyError::NoTrustedClock)?;
         fn take<'a>(rest: &mut &'a [u8], n: usize) -> Result<&'a [u8], NearbyError> {
             let (head, tail) = rest.split_at_checked(n).ok_or(NearbyError::InvalidState)?;
@@ -878,6 +978,7 @@ impl DayIdentityManager {
         if !rest.is_empty() {
             return Err(NearbyError::InvalidState);
         }
+        mgr.needed_day_keys = needed_day_keys.to_vec();
         mgr.prune(now_secs);
         Ok(mgr)
     }
@@ -886,17 +987,26 @@ impl DayIdentityManager {
     /// keys whose 6-hour retention elapsed. Times ahead of the clock delete nothing: a clock
     /// that is far behind must not lose keys.
     pub fn prune(&mut self, now_secs: u64) {
+        let needed = &self.needed_day_keys;
+        let keep = |key: &DayKey| {
+            now_secs < key.retention_deadline() || needed.contains(&key.public_key())
+        };
         if let Some(old) = self.current.take_if(|key| !key.is_active_at(now_secs))
-            && old.last_used_at.is_some()
-            && now_secs < old.retention_deadline()
+            && (old.last_used_at.is_some() && keep(&old) || needed.contains(&old.public_key()))
         {
             self.retired.push(old);
         }
-        self.retired
-            .retain(|key| now_secs < key.retention_deadline());
-        if self.retired.len() > MAX_RETIRED_KEYS {
-            let drop_count = self.retired.len() - MAX_RETIRED_KEYS;
-            self.retired.drain(0..drop_count);
+        self.retired.retain(|key| keep(key));
+        // The cap drops the oldest keys that are not needed; needed keys stay past it.
+        let mut excess = self.retired.len().saturating_sub(MAX_RETIRED_KEYS);
+        let mut i = 0;
+        while excess > 0 && i < self.retired.len() {
+            if !needed.contains(&self.retired[i].public_key()) {
+                self.retired.remove(i);
+                excess -= 1;
+            } else {
+                i += 1;
+            }
         }
     }
 }
@@ -1233,6 +1343,44 @@ mod tests {
         }
         assert!(validate_text(eight_lines).is_ok());
         assert!(validate_text(&max_text).is_ok());
+        // D-116: joining characters and emoji presentation selectors are allowed in
+        // message text (emoji sequences, Indic conjuncts), never in names.
+        for fine in [
+            "a\u{200c}b",
+            "a\u{200d}b",
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+            "क्\u{200d}ष",
+            "क्\u{200c}ष",
+            "\u{2764}\u{fe0f}",
+            "\u{2764}\u{fe0e}",
+        ] {
+            assert!(validate_text(fine).is_ok(), "refused: {fine:?}");
+        }
+        for bad_name in ["a\u{200c}b", "a\u{200d}b", "a\u{fe0f}b", "a\u{fe0e}b"] {
+            assert!(
+                validate_name(bad_name).is_err(),
+                "accepted name: {bad_name:?}"
+            );
+        }
+        // Other invisible characters stay refused in text.
+        for bad in ["a\u{200b}b", "a\u{200e}b", "a\u{fe00}b"] {
+            assert!(validate_text(bad).is_err(), "bad text accepted: {bad:?}");
+        }
+        // Text of only invisible characters (the four D-116 ones included) shows nothing.
+        for bad in [
+            "\u{200d}",
+            "\u{200c}\u{200d}",
+            "\u{fe0f}",
+            "\u{fe0e}",
+            " \u{200d} ",
+            "\n\u{fe0f}\n",
+        ] {
+            assert!(validate_text(bad).is_err(), "bad text accepted: {bad:?}");
+        }
+        // Joined emoji and words spelled with a joiner still pass.
+        for fine in ["می\u{200c}خواهم", "हिन्दी\u{200d}"] {
+            assert!(validate_text(fine).is_ok(), "refused: {fine:?}");
+        }
     }
 
     #[test]
@@ -1372,7 +1520,7 @@ mod tests {
             .compose_message(start + 2 * 3600, |_| 0, None, "two")
             .unwrap();
         let behind = start - 30 * 24 * 3600;
-        let mut back = DayIdentityManager::restore(&mgr.export(), Some(behind)).unwrap();
+        let mut back = DayIdentityManager::restore(&mgr.export(), Some(behind), &[]).unwrap();
         assert!(back.is_own_author(&old.author()) && back.is_own_author(&new.author()));
         // A new key for what is written under that clock; the others stay.
         let (wrong, rotated) = back.compose_message(behind, |_| 0, None, "three").unwrap();
@@ -1391,7 +1539,7 @@ mod tests {
         mgr.accept_rules(RULES_VERSION);
         mgr.compose_message(1_766_620_800, |_| 0, Some("Kite"), "one")
             .unwrap();
-        let refused = DayIdentityManager::restore(&mgr.export(), None);
+        let refused = DayIdentityManager::restore(&mgr.export(), None, &[]);
         assert_eq!(refused.err(), Some(NearbyError::NoTrustedClock));
     }
 
@@ -1409,7 +1557,7 @@ mod tests {
         let saved = mgr.export();
 
         let now = midnight + 6 * 3600;
-        let mut back = DayIdentityManager::restore(&saved, Some(now)).unwrap();
+        let mut back = DayIdentityManager::restore(&saved, Some(now), &[]).unwrap();
         assert!(back.rules_accepted());
         assert_eq!(back.suggested_name(), Some("Kite"));
         assert!(back.is_own_author(&old.author()) && back.is_own_author(&new.author()));
@@ -1422,23 +1570,23 @@ mod tests {
 
         // After the keys are gone, the next one still counts as a new day.
         let later = midnight + 40 * 3600;
-        let mut back = DayIdentityManager::restore(&saved, Some(later)).unwrap();
+        let mut back = DayIdentityManager::restore(&saved, Some(later), &[]).unwrap();
         assert_eq!(back.retired_count(), 0);
         assert!(!back.is_own_author(&new.author()));
         assert!(back.compose_message(later, |_| 0, None, "next").unwrap().1);
 
         for cut in 0..saved.len() {
-            assert!(DayIdentityManager::restore(&saved[..cut], Some(now)).is_err());
+            assert!(DayIdentityManager::restore(&saved[..cut], Some(now), &[]).is_err());
         }
         let mut long = saved.to_vec();
         long.push(0);
-        assert!(DayIdentityManager::restore(&long, Some(now)).is_err());
+        assert!(DayIdentityManager::restore(&long, Some(now), &[]).is_err());
         let mut other_version = saved.to_vec();
         other_version[0] = 9;
-        assert!(DayIdentityManager::restore(&other_version, Some(now)).is_err());
+        assert!(DayIdentityManager::restore(&other_version, Some(now), &[]).is_err());
         let empty = DayIdentityManager::new().export();
         assert!(
-            !DayIdentityManager::restore(&empty, Some(now))
+            !DayIdentityManager::restore(&empty, Some(now), &[])
                 .unwrap()
                 .rules_accepted()
         );

@@ -518,6 +518,14 @@ pub(crate) enum Sent {
     Refused(Refusal),
 }
 
+/// The result of signing several texts in one job and one write (the parts of one long
+/// text): either every text is saved, or none is.
+pub(crate) enum Many {
+    Saved(Vec<Saved>),
+    Deferred(Deferral),
+    Refused(Refusal),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EntryKind {
     Message,
@@ -2230,6 +2238,88 @@ impl MessageStore {
         let mut salt = [0_u8; SALT_BYTES];
         salt.copy_from_slice(&pathweft_core::random_secret()[..SALT_BYTES]);
         self.send_with_salt(path, env, salt, text, delivery)
+    }
+
+    /// Sign and save every text in one write (second review N3): a crash before the write
+    /// saves none and sends none, so no sequence number is spent on the wire for a part that
+    /// was never saved; a crash after it saves them all, and the repair queues any the caller
+    /// did not reach. Each part after the first cites the ones before it, as separate sends
+    /// in order would.
+    pub(crate) fn send_texts(
+        &mut self,
+        path: &Path,
+        env: &mut Env,
+        texts: &[String],
+        delivery: DeliveryBudget,
+    ) -> Result<Many> {
+        for text in texts {
+            if let Err(error) = check_text(text) {
+                return Ok(Many::Refused(Refusal::Malformed(error)));
+            }
+        }
+        let mut work = self.clone();
+        let mut saveds = Vec::with_capacity(texts.len());
+        // After the newest of our own records, so a text written a few milliseconds after
+        // the previous one can never be stamped before it (third review, item 1). The
+        // 60-second trust cap is the outbox's (`created_base` there): a stamp further
+        // ahead of the wall clock is ignored, so times and expiry never run away.
+        let newest_own = work
+            .records
+            .values()
+            .filter(|record| record.author() == work.owner)
+            .map(|record| record.received_at_ms)
+            .max();
+        let base = env.clock.wall.map(|now| match newest_own {
+            Some(prev) if prev <= now.saturating_add(60_000) => now.max(prev.saturating_add(1)),
+            _ => now,
+        });
+        for (index, text) in texts.iter().enumerate() {
+            let (tips, _view) = match work.send_view(env) {
+                Ok(view) => view,
+                Err(deferral) => return Ok(Many::Deferred(deferral)),
+            };
+            let seen = work.seen_for_send();
+            let seq = work.next_seq;
+            work.next_seq = seq
+                .checked_add(1)
+                .context("group message sequence numbers are used up")?;
+            let mut salt = [0_u8; SALT_BYTES];
+            salt.copy_from_slice(&pathweft_core::random_secret()[..SALT_BYTES]);
+            let message = GroupMessage::sign(
+                env.identity,
+                *work.group.as_bytes(),
+                seq,
+                &seen,
+                &tips,
+                salt,
+                text,
+            )?;
+            let sealed = seal(env.identity, work.group, &message)?;
+            // One millisecond apart per part from that base, as saved: separate jobs used
+            // to differ by the wall clock alone, and a listing orders by that time.
+            let mut clock = env.clock;
+            clock.wall = base.map(|base| base.saturating_add(index as u64));
+            work.insert(
+                message.signed().clone(),
+                Kind::Message,
+                Some(sealed),
+                false,
+                None,
+                clock,
+            )?
+            .delivery = delivery;
+            saveds.push(Saved {
+                id: message.id(),
+                fingerprint: message.signed().fingerprint(),
+                seq,
+                wire: message.wire().to_vec(),
+                received_at_ms: clock.wall.unwrap_or(0),
+                delivery,
+            });
+        }
+        work.prune(env.clock);
+        self.commit(work, path, "item", Durability::Released)?;
+        Ok(Many::Saved(saveds))
     }
 
     #[cfg(test)]

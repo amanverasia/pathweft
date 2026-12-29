@@ -211,6 +211,34 @@ internal object SettingsModel {
     fun settled(switch: SettingsSwitch, wanted: Boolean, input: SettingsInput): Boolean =
         isOn(switch, input.copy(pending = emptyMap())) == wanted
 
+    /**
+     * E-116: pick the delivery-check and direct-test statuses to show in Settings. While Pathweft
+     * is off or still starting (no live status yet), show the saved app preferences instead of
+     * dropping the rows.
+     */
+    fun resolveCheckStatuses(
+        running: Boolean,
+        liveDelivery: DeliveryCheckStatus,
+        liveDirect: DirectStatus,
+        hasDeliveryTestBridge: Boolean = false,
+        hasDirectTestBridge: Boolean = false,
+        appKey: String = DeliveryCheckKey.current(),
+    ): Pair<DeliveryCheckStatus, DirectStatus> {
+        val delivery = when {
+            hasDeliveryTestBridge -> liveDelivery
+            !running -> CheckPrefs.deliveryOfflineStatus(appKey)
+            liveDelivery.available || liveDelivery.damaged -> liveDelivery
+            else -> CheckPrefs.deliveryOfflineStatus(appKey)
+        }
+        val direct = when {
+            hasDirectTestBridge -> liveDirect
+            !running -> CheckPrefs.directOfflineStatus(delivery.on)
+            liveDirect.available || liveDirect.on || liveDirect.stopped -> liveDirect
+            else -> CheckPrefs.directOfflineStatus(delivery.on)
+        }
+        return delivery to direct
+    }
+
     private fun toggles(input: SettingsInput, texts: SettingsTexts): List<SettingsItem.Toggle> = listOf(
         Triple(SettingsSwitch.START_BY_ITSELF, SettingsMsg.START_BY_ITSELF, SettingsMsg.START_BY_ITSELF_TEXT),
         Triple(SettingsSwitch.FIND_PATHS, SettingsMsg.FIND_PATHS, SettingsMsg.FIND_PATHS_TEXT),

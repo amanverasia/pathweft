@@ -81,6 +81,13 @@ class SettingsPlaceActivity : Activity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         NodeController.initialize(this)
+        CheckPrefs.init(this)
+        if (DeliveryCheck.bridgeForTest == null) {
+            deliveryCheckStatus = CheckPrefs.deliveryOfflineStatus(DeliveryCheckKey.current())
+        }
+        if (DirectCheck.bridgeForTest == null) {
+            directCheckStatus = CheckPrefs.directOfflineStatus(deliveryCheckStatus.on)
+        }
         look = Look(this)
         val list = LinearLayout(this).apply {
             id = R.id.settings_list
@@ -218,6 +225,16 @@ class SettingsPlaceActivity : Activity() {
         val live = NodeController.snapshot.takeIf { NodeController.running && it.optBoolean("running") }
         lastStatus = if (running) live ?: lastStatus else null
         val now = SystemClock.elapsedRealtime()
+        // E-116: always show the test-messages and direct-connection rows whether Pathweft is
+        // off, starting, or on. While off or waiting for the first live reply, read only the
+        // saved app preferences (never start the network, open sockets or keys).
+        val (effectiveDelivery, effectiveDirect) = SettingsModel.resolveCheckStatuses(
+            running = running,
+            liveDelivery = deliveryCheckStatus,
+            liveDirect = directCheckStatus,
+            hasDeliveryTestBridge = DeliveryCheck.bridgeForTest != null,
+            hasDirectTestBridge = DirectCheck.bridgeForTest != null,
+        )
         val base = SettingsInput(
             running = running,
             settings = settings,
@@ -232,9 +249,9 @@ class SettingsPlaceActivity : Activity() {
             internetAttention = NodeController.internet.attention,
             internetOff = !NodeController.internet.enabled && NodeController.internet.state == "off",
             // delivery check (D-94)
-            deliveryCheck = if (running || DeliveryCheck.bridgeForTest != null) deliveryCheckStatus else DeliveryCheckStatus.UNAVAILABLE,
+            deliveryCheck = effectiveDelivery,
             deliveryCheckTexts = deliveryCheckTexts,
-            directCheck = if (running || DirectCheck.bridgeForTest != null) directCheckStatus else DirectStatus.UNAVAILABLE,
+            directCheck = effectiveDirect,
             directCheckTexts = directCheckTexts,
             directCheckFailed = directCheckFailed,
             keepRunning = keepRunningState,
@@ -303,10 +320,13 @@ class SettingsPlaceActivity : Activity() {
         override fun directCheckToggle(on: Boolean) {
             if (on) {
                 // Stopped after errors: the row says why, and asking again could not help.
-                if (!directCheckStatus.stopped) setDirectCheck(true)
+                if (!directCheckStatus.stopped) {
+                    directCheckFailed = false
+                    setDirectCheck(true)
+                }
             } else {
                 ownerChanges.changed()
-                directCheckStatus = directCheckStatus.copy(on = false)
+                directCheckStatus = directCheckStatus.copy(on = false, state = "off", reason = null)
                 show()
                 setDirectCheck(false)
             }
@@ -386,6 +406,9 @@ class SettingsPlaceActivity : Activity() {
                         ownerChanges.changed()
                         if (status.available) {
                             deliveryCheckStatus = status
+                            if (!NodeController.running) {
+                                directCheckStatus = CheckPrefs.directOfflineStatus(status.on)
+                            }
                         } else {
                             Toast.makeText(this, R.string.delivery_check_failed, Toast.LENGTH_LONG).show()
                         }
@@ -414,6 +437,9 @@ class SettingsPlaceActivity : Activity() {
                         ownerChanges.changed()
                         if (status.available) {
                             deliveryCheckStatus = status
+                            if (!NodeController.running) {
+                                directCheckStatus = CheckPrefs.directOfflineStatus(status.on)
+                            }
                         } else {
                             Toast.makeText(this, R.string.delivery_check_failed, Toast.LENGTH_LONG).show()
                         }

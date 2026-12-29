@@ -581,9 +581,9 @@ class NoticeReplyFlowTest {
     }
 
     @Test fun blankAndTooLongTextsAreNotSent() {
-        // A 700-byte text is too long to send but is kept whole (never cut).
-        val sevenHundred = "a".repeat(700)
-        for ((text, kept) in listOf("" to null, sevenHundred to sevenHundred)) {
+        // A text over the composer's 4,000 bytes is too long to send but is kept whole (never cut).
+        val tooLong = "a".repeat(4001)
+        for ((text, kept) in listOf("" to null, tooLong to tooLong)) {
             val notice = noticeFor(personal, "m1")
             val store = storeFor(notice)
             val sender = FakeSender(store.events)

@@ -946,9 +946,18 @@ internal class DeliveryCheckWorker(
     fun switchOn(payload: JSONObject, onDone: (DeliveryCheckStatus) -> Unit) {
         try {
             executor.execute {
+                val appKey = appKeyProvider()
+                val bridge = bridgeProvider()
                 val status = try {
-                    val reply = bridgeProvider().checkSet(payload)
-                    DeliveryCheckStatus.parse(reply, appKeyProvider())
+                    if (!bridge.isRunning()) {
+                        CheckPrefs.saveDeliveryChoice(on = true, deleteResults = false)
+                        CheckPrefs.deliveryOfflineStatus(appKey)
+                    } else {
+                        val reply = bridge.checkSet(payload)
+                        val parsed = DeliveryCheckStatus.parse(reply, appKey)
+                        if (reply.optBoolean("ok", false)) CheckPrefs.clearDeliveryPending(parsed)
+                        parsed
+                    }
                 } catch (_: Throwable) {
                     DeliveryCheckStatus.UNAVAILABLE
                 }
@@ -964,6 +973,7 @@ internal class DeliveryCheckWorker(
      * Cancels any running upload immediately, waits on the single worker thread until it has
      * completely ended, then calls `check_set(on=false, delete_results=...)`. When
      * [deleteResults] is true, resets failure pauses and runs the fresh DELETE immediately.
+     * When Pathweft is off, saves the choice locally so it takes effect at the next start.
      */
     fun switchOff(
         payload: JSONObject,
@@ -979,16 +989,27 @@ internal class DeliveryCheckWorker(
             .start()
         try {
             executor.execute {
+                val appKey = appKeyProvider()
+                val bridge = bridgeProvider()
+                var ranOffline = false
                 val status = try {
-                    val reply = bridgeProvider().checkSet(payload)
-                    DeliveryCheckStatus.parse(reply, appKeyProvider())
+                    if (!bridge.isRunning()) {
+                        ranOffline = true
+                        CheckPrefs.saveDeliveryChoice(on = false, deleteResults = deleteResults)
+                        CheckPrefs.deliveryOfflineStatus(appKey)
+                    } else {
+                        val reply = bridge.checkSet(payload)
+                        val parsed = DeliveryCheckStatus.parse(reply, appKey)
+                        if (reply.optBoolean("ok", false)) CheckPrefs.clearDeliveryPending(parsed)
+                        parsed
+                    }
                 } catch (_: Throwable) {
                     DeliveryCheckStatus.UNAVAILABLE
                 } finally {
                     pendingSwitchOff.decrementAndGet()
                 }
                 if (!afterDelete) runCatching { onDone(status) }
-                if (deleteResults && generation.get() == targetGen) {
+                if (!ranOffline && deleteResults && generation.get() == targetGen) {
                     backoff.reset()
                     runRoundLocked(targetGen, forceFreshDelete = true)
                 }
@@ -1284,25 +1305,43 @@ internal object DeliveryCheck {
         // testing telemetry (D-118): auto-enable once Terms v2 consent is given.
         if (context == null || !Terms.agreed(context)) return
         val app = context.applicationContext
+        CheckPrefs.init(app)
         runOnIo {
+            val bridge = activeBridge()
+            val directBridge = DirectCheck.bridge()
+            // E-116: apply any offline DeliveryCheck change first (including a pending delete).
+            if (CheckPrefs.isDeliveryPending()) {
+                runCatching {
+                    CheckPrefs.applyPending(bridge, directBridge) { triggerUrgentUpload() }
+                }
+            }
             if (TestingTelemetry.required) {
                 runCatching {
                     // Re-check consent on the IO thread in case Terms.revoke() ran meanwhile.
                     if (!TestingTelemetry.required || !Terms.agreed(app)) return@runOnIo
                     val appKey = DeliveryCheckKey.current()
-                    val bridge = activeBridge()
                     if (bridge.isRunning() && DeliveryCheckKey.isValid(appKey)) {
                         val status = DeliveryCheckStatus.parse(bridge.checkStatus(), appKey)
                         if (status.available && !status.on) {
-                            bridge.checkSet(buildSetPayload(on = true, deleteResults = false))
+                            val reply = bridge.checkSet(buildSetPayload(on = true, deleteResults = false))
+                            CheckPrefs.recordDelivery(DeliveryCheckStatus.parse(reply, appKey))
+                        } else {
+                            CheckPrefs.recordDelivery(status)
                         }
                     }
                     TestingTelemetry.collectExitInfo(app)
                     TestingTelemetry.flushAsync(app, urgent = false)
                 }
             }
+            // E-116: apply any offline direct-test toggle BEFORE defaultOn() so an offline
+            // turn-off is never overwritten by D-122.
+            runCatching {
+                CheckPrefs.applyPending(bridge, directBridge) { triggerUrgentUpload() }
+            }
             // D-122: after the testing data above, which the direct tests need to be on.
-            if (Terms.agreed(app)) runCatching { DirectCheck.defaultOn() }
+            if (Terms.agreed(app) && !CheckPrefs.isDirectPending()) {
+                runCatching { DirectCheck.defaultOn() }
+            }
         }
     }
 
@@ -1372,27 +1411,48 @@ internal object DeliveryCheck {
 
     fun readStatus(onDone: (DeliveryCheckStatus) -> Unit) {
         val appKey = DeliveryCheckKey.current()
-        if (!DeliveryCheckKey.isValid(appKey)) {
-            onDone(DeliveryCheckStatus.UNAVAILABLE)
-            return
-        }
         val testBridge = bridgeForTest
         if (testBridge != null) {
             val status = if (testBridge.isRunning()) {
-                runCatching { DeliveryCheckStatus.parse(testBridge.checkStatus(), appKey) }
-                    .getOrDefault(DeliveryCheckStatus.UNAVAILABLE)
+                if (CheckPrefs.hasPending()) {
+                    CheckPrefs.applyPending(testBridge, DirectCheck.bridge()) { triggerUrgentUpload() }
+                }
+                runCatching {
+                    val parsed = DeliveryCheckStatus.parse(testBridge.checkStatus(), appKey)
+                    CheckPrefs.recordDelivery(parsed)
+                    parsed
+                }.getOrDefault(DeliveryCheckStatus.UNAVAILABLE)
             } else {
-                DeliveryCheckStatus.UNAVAILABLE
+                CheckPrefs.deliveryOfflineStatus(appKey)
             }
             onDone(status)
             return
         }
         if (!NodeController.running) {
-            onDone(DeliveryCheckStatus.UNAVAILABLE)
+            onDone(CheckPrefs.deliveryOfflineStatus(appKey))
             return
         }
-        NodeController.checkAsk("check_status") { reply ->
-            onDone(DeliveryCheckStatus.parse(reply, appKey))
+        if (!DeliveryCheckKey.isValid(appKey)) {
+            val offline = CheckPrefs.deliveryOfflineStatus(appKey)
+            if (!offline.available) {
+                onDone(DeliveryCheckStatus.UNAVAILABLE)
+                return
+            }
+        }
+        fun askLive() {
+            NodeController.checkAsk("check_status") { reply ->
+                val parsed = DeliveryCheckStatus.parse(reply, appKey)
+                CheckPrefs.recordDelivery(parsed)
+                onDone(parsed)
+            }
+        }
+        if (CheckPrefs.hasPending()) {
+            runOnIo {
+                CheckPrefs.applyPending(activeBridge(), DirectCheck.bridge()) { triggerUrgentUpload() }
+                askLive()
+            }
+        } else {
+            askLive()
         }
     }
 
@@ -2428,7 +2488,12 @@ internal class DeliveryCheckSentActivity : InternetPage() {
             }
             if (seq != generation) return@runOnIo
             if (!running) {
-                deliverMissed(seq, TestNowPoll.NODE_STOPPED)
+                val offline = CheckPrefs.deliveryOfflineStatus(appKey)
+                if (offline.available && offline.on) {
+                    deliverNetworkOff(seq, offline)
+                } else {
+                    deliverMissed(seq, TestNowPoll.NODE_STOPPED)
+                }
                 return@runOnIo
             }
 
@@ -2488,6 +2553,70 @@ internal class DeliveryCheckSentActivity : InternetPage() {
             } catch (_: Exception) {
                 deliver(null)
             }
+        }
+    }
+
+    /** Pathweft is off while delivery check is saved on: keep the page and explain why actions wait. */
+    private fun deliverNetworkOff(seq: Int, offline: DeliveryCheckStatus) {
+        runOnUiThread {
+            if (seq != generation || isFinishing || isDestroyed) return@runOnUiThread
+            lastStatus = null
+            lastReportView = null
+            rowHolders.clear()
+            lastSummaryText = null
+            lastFeedbackText = null
+            lastPollIntervalMs = DeliveryCheckTestNowModel.SLOW_POLL_MS
+            lastLoadShouldStopPolling = false
+            unavailableView.visibility = View.GONE
+            contentContainer.visibility = View.VISIBLE
+
+            val notOn = texts.text(DeliveryCheckMsg.SEND_NOT_ON)
+            testSection.visibility = View.VISIBLE
+            resultsDivider.visibility = View.VISIBLE
+            resultsHeading.visibility = View.VISIBLE
+            legacyParticipantsDivider.visibility = View.GONE
+            participantsView.visibility = View.GONE
+
+            testNowButton.text = testNowTexts.text(TestNowMsg.TEST_NOW)
+            setTestNowButtonEnabled(true)
+            testFeedback = notOn
+            lastFeedbackText = notOn
+            testFeedbackView.visibility = View.VISIBLE
+            testFeedbackView.text = notOn
+            testSummaryView.text = ""
+            testSummaryView.visibility = View.GONE
+            testEmptyView.visibility = View.GONE
+            peopleList.removeAllViews()
+
+            val reportView = DeliveryCheckFormat.formatReport(
+                status = offline,
+                contactNamesById = emptyMap(),
+                appVersion = BuildConfig.VERSION_NAME,
+                phoneModel = DeliveryCheck.devicePhoneModel(),
+                androidVersion = Build.VERSION.RELEASE.orEmpty(),
+                nowMs = currentNowMs(),
+                timeZone = TimeZone.getDefault(),
+                texts = texts,
+            )
+            if (reportView.header.isEmpty()) {
+                reportHeaderView.visibility = View.GONE
+            } else {
+                reportHeaderView.text = reportView.header
+                reportHeaderView.visibility = View.VISIBLE
+            }
+            lastSentView.visibility = View.GONE
+            reportBodyView.text = notOn
+            sendButton.text = getString(if (sending) R.string.delivery_check_sending else R.string.delivery_check_send_now)
+            sendButton.isEnabled = !sending
+            val line = sendStatusText
+            if (line.isNullOrEmpty()) {
+                if (sendStatusView.text.isNotEmpty()) sendStatusView.text = ""
+                sendStatusView.setPadding(0, 0, 0, 0)
+            } else {
+                if (sendStatusView.text.toString() != line) sendStatusView.text = line
+                sendStatusView.setPadding(look.px(20f), look.px(12f), look.px(20f), look.px(16f))
+            }
+            finishLoad(seq)
         }
     }
 

@@ -27,6 +27,13 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <!-- E-54: Pathweft starts again by itself after the phone restarted. Android grants this without asking. -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- D-15 (E-17): apps that use Pathweft declare this intent in the client library, so Android lets
+         Pathweft see them and reports their uninstall even if they never called the provider. -->
+    <queries>
+        <intent>
+            <action android:name="org.estudely.pathweft.client.action.PATHWEFT_CLIENT_APP" />
+        </intent>
+    </queries>
     <application android:label="${pathweftLabel}" android:icon="@mipmap/ic_launcher" android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules" android:fullBackupContent="@xml/backup_rules"
         android:usesCleartextTraffic="false" android:theme="@style/PathweftTheme">

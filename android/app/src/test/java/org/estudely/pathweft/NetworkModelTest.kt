@@ -165,7 +165,7 @@ class NetworkModelTest {
     @Test fun bluetoothShowsTheLinksInUse() {
         val row = screen(input(reply(), bluetooth = BluetoothInput(listening = true, links = 3))).bluetooth()
         assertEquals("Bluetooth", row.title)
-        assertEquals("3 of 4 links in use", row.text)
+        assertEquals("3 of 6 links in use", row.text)
         assertEquals(Item.Connection.State.LIVE, row.state)
         assertNull(row.button)
     }
@@ -177,7 +177,7 @@ class NetworkModelTest {
     @Test fun bluetoothOnAndroid10And11CanOnlyBeFound() {
         val row = screen(input(reply(), bluetooth = BluetoothInput(listening = true, canLookForOthers = false))).bluetooth()
         assertEquals("Can be found, can’t look for others", row.text)
-        assertEquals("2 of 4 links in use", screen(input(reply(),
+        assertEquals("2 of 6 links in use", screen(input(reply(),
             bluetooth = BluetoothInput(listening = true, canLookForOthers = false, links = 2))).bluetooth().text)
     }
 
@@ -198,7 +198,7 @@ class NetworkModelTest {
 
     @Test fun bluetoothThatListensButMayNotLookAsksForThePermissionToo() {
         val row = screen(input(reply(), bluetooth = BluetoothInput(listening = true, links = 1, lookingNeedsPermission = true))).bluetooth()
-        assertEquals("1 of 4 links in use\nCan’t look for others without permission for Nearby devices.", row.text)
+        assertEquals("1 of 6 links in use\nCan’t look for others without permission for Nearby devices.", row.text)
         assertEquals(Action.ALLOW_BLUETOOTH, row.button?.action)
     }
 

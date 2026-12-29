@@ -799,8 +799,10 @@ class ChatModelTest {
         // Nothing in the file is left without a use, except what the activity writes itself.
         val used = ChatMsg.values().map(::chatTextName) + ChatPlural.values().map(::chatPluralName)
         assertEquals(setOf("chat_screen_back", "chat_screen_menu", "chat_screen_group_details", "chat_screen_report", "chat_screen_bytes",
-            "chat_screen_busy", "chat_screen_options", "chat_screen_copy", "chat_screen_copy_label", "chat_screen_copied",
-            "chat_screen_mute", "chat_screen_unmute", "chat_screen_muted_done", "chat_screen_unmuted_done"),
+            "chat_screen_busy", "chat_screen_options", "chat_screen_copy", "chat_screen_copy_label", "chat_screen_copied", "chat_screen_parts",
+            "chat_screen_mute", "chat_screen_unmute", "chat_screen_muted_done", "chat_screen_unmuted_done",
+            "chat_screen_near_limit", "chat_screen_too_long",
+            "chat_screen_saved_will_send", "chat_screen_sent_some_rest"),
             ChatXmlTexts.ownStrings - used.toSet())
     }
 

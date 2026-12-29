@@ -192,6 +192,32 @@ async fn group_messages_reach_a_pinned_contact_and_confirm_by_receipt() {
     wait_message(&a, group, "hello back").await;
 }
 
+/// The owner's own search takes a whole group in one read (0.3.23): the screen page stays
+/// at 32 rows, the owner's page returns everything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn own_group_page_reads_more_than_a_screen_page() {
+    let mut a = Peer::new("a");
+    start(&mut a, &[]).await;
+    // On the built-in chat's channel, the only channel the owner's page reads.
+    let value = request(
+        &a,
+        Request::GroupCreate {
+            name: "Own page".into(),
+            channel: "com.pathweft.app".parse().unwrap(),
+        },
+    )
+    .await;
+    let group: NodeId = serde_json::from_value(value["group"].clone()).unwrap();
+    // The owner's own copies are in the store as soon as they queue; no delivery wait is needed.
+    for n in 0..34 {
+        send(&a, group, &n.to_string()).await;
+    }
+    assert_eq!(messages(&a, group).await.len(), 32);
+    let page = a.node().own_group_page(group, 0, 512).await.unwrap();
+    assert_eq!(page["messages"].as_array().unwrap().len(), 34);
+    assert!(page["next_start"].is_null());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn group_messages_travel_over_a_forward_secret_session() {
     let (mut a, mut b) = (Peer::new("a"), Peer::new("b"));

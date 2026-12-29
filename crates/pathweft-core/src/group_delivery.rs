@@ -9,6 +9,37 @@ use crate::{
     secure::{decode_strict, group_id},
 };
 
+/// An optional 32-byte id as exactly 64 lowercase hex characters (as `hex32`), omitted when absent.
+mod hex32_opt {
+    use serde::{Deserialize, Deserializer, Serializer, de};
+
+    pub fn serialize<S: Serializer>(
+        value: &Option<[u8; 32]>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(bytes) => serializer.serialize_str(&hex::encode(bytes)),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<[u8; 32]>, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        if text.len() != 64
+            || !text
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(de::Error::custom("expected 64 lowercase hex characters"));
+        }
+        let mut out = [0_u8; 32];
+        hex::decode_to_slice(&text, &mut out).map_err(de::Error::custom)?;
+        Ok(Some(out))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GroupMessageCopy {
@@ -16,6 +47,11 @@ pub struct GroupMessageCopy {
     #[serde(with = "group_id")]
     pub group_id: NodeId,
     wire: String,
+    /// The signed message this copy answers, beside (never inside) the signed item, so a
+    /// catch-up item carries no link a relaying member could forge. Left out of the JSON when
+    /// absent, so a plain copy is byte-for-byte the 0.3.22 form; only v3 members get one.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "hex32_opt")]
+    pub reply: Option<[u8; 32]>,
 }
 
 impl GroupMessageCopy {
@@ -27,14 +63,25 @@ impl GroupMessageCopy {
             id,
             group_id,
             wire: URL_SAFE_NO_PAD.encode(wire),
+            reply: None,
         };
         copy.decode()?;
         Ok(copy)
     }
 
+    /// This copy with a reply link to the signed message `reply`. A zero link is refused.
+    pub fn with_reply(mut self, reply: [u8; 32]) -> Result<Self, Error> {
+        self.reply = Some(reply);
+        self.decode()?;
+        Ok(self)
+    }
+
     pub fn decode(&self) -> Result<Vec<u8>, Error> {
         if self.id.is_nil() {
             return Err(Error::InvalidEnvelope("nil group delivery id"));
+        }
+        if self.reply == Some([0; 32]) {
+            return Err(Error::InvalidEnvelope("nil reply id"));
         }
         let wire = decode_strict(
             &self.wire,
@@ -77,7 +124,10 @@ pub struct GroupMessageCapability {
 
 impl GroupMessageCapability {
     /// Version 2 negotiates catch-up (Have/Want/Sync); version 1 peers keep live delivery.
-    pub const VERSION: u8 = 2;
+    /// Version 3 means replies and reactions (0.3.23 step R2): a peer that answers 3 can read
+    /// the new forms, and `min(own, asked)` keeps a 0.3.22 peer at 2, which must never be sent
+    /// them.
+    pub const VERSION: u8 = 3;
 
     pub(crate) fn validate(&self) -> Result<(), Error> {
         if self.version == 0 || self.challenge.is_nil() {
@@ -126,6 +176,63 @@ mod tests {
         );
         value["unexpected"] = true.into();
         assert!(serde_json::from_value::<Payload>(value).is_err());
+    }
+
+    #[test]
+    fn group_copy_reply_is_omitted_when_absent_and_refused_by_the_0_3_22_copy() {
+        let sender = Identity::generate().unwrap();
+        let group = sender.id();
+        let item = GroupMessage::sign(
+            &sender,
+            *group.as_bytes(),
+            1,
+            &[],
+            &[[1; 8]],
+            [1; 16],
+            "message",
+        )
+        .unwrap();
+        let plain = GroupMessageCopy::new(Uuid::new_v4(), group, item.wire()).unwrap();
+        let mut value = serde_json::to_value(&plain).unwrap();
+        assert!(
+            value.get("reply").is_none(),
+            "a plain copy has no reply key"
+        );
+
+        let answered = plain.clone().with_reply([9; 32]).unwrap();
+        value = serde_json::to_value(&answered).unwrap();
+        assert_eq!(value["reply"], hex::encode([9u8; 32]));
+        assert_eq!(
+            serde_json::from_value::<GroupMessageCopy>(value.clone()).unwrap(),
+            answered
+        );
+        assert_eq!(answered.decode().unwrap(), item.wire());
+        assert!(plain.clone().with_reply([0; 32]).is_err());
+
+        // A zero or malformed reply refuses at decode, like every other bad copy field.
+        let mut bad = value.clone();
+        bad["reply"] = hex::encode([0u8; 32]).into();
+        let copy: GroupMessageCopy = serde_json::from_value(bad).unwrap();
+        assert!(copy.decode().is_err(), "a zero reply id");
+        for reply in ["zz".repeat(32), "ab".repeat(31)] {
+            let mut bad = value.clone();
+            bad["reply"] = reply.into();
+            assert!(serde_json::from_value::<GroupMessageCopy>(bad).is_err());
+        }
+
+        // A copy of the 0.3.22 `GroupMessageCopy` (no reply field, deny unknown fields)
+        // refuses a copy that carries one, and reads a plain copy.
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        #[serde(deny_unknown_fields)]
+        struct OldCopy {
+            id: Uuid,
+            #[serde(with = "crate::secure::group_id")]
+            group_id: NodeId,
+            wire: String,
+        }
+        assert!(serde_json::from_value::<OldCopy>(value).is_err());
+        assert!(serde_json::from_value::<OldCopy>(serde_json::to_value(&plain).unwrap()).is_ok());
     }
 
     #[test]

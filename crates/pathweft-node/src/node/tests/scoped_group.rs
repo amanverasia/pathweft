@@ -834,6 +834,7 @@ async fn group_only_peers_get_no_personal_text_app_text_or_contact_rights() {
     // After a proven group packet, personal text and app text are refused.
     for payload in [
         Payload::Text {
+            reply: None,
             text: "hello".into(),
         },
         Payload::Receipt {

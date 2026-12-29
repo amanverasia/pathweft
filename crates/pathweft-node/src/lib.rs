@@ -2,6 +2,7 @@
 #![recursion_limit = "256"]
 mod apps;
 mod blocks;
+mod chat_extras;
 mod feednet;
 pub mod feeds;
 #[cfg(fuzzing)]
@@ -13,6 +14,7 @@ pub mod internet;
 mod mailbox;
 mod node;
 mod outbox;
+pub(crate) mod peer_features;
 mod protected;
 mod sessions;
 #[cfg(test)]
@@ -20,6 +22,7 @@ mod size_bounds;
 pub mod storage;
 #[cfg(test)]
 mod test_ports;
+mod text_split;
 pub mod wire;
 pub use apps::{
     APP_FEATURES, APP_PROTOCOL_STATUS, APP_PROTOCOL_VERSION, AppOperation, AppPass, AppRequest,
@@ -60,6 +63,16 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 use uuid::Uuid;
 
 pub type EventSink = Arc<dyn Fn(Value) + Send + Sync>;
+
+/// The original a reply answers, as the owner's screens name it (contract in
+/// `docs/replies-node-contract.md`): the inner message id and whether this phone's owner
+/// wrote the original. Owner requests only; no app can send or see it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplyTarget {
+    pub to: Uuid,
+    pub mine: bool,
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
@@ -259,6 +272,11 @@ pub enum Request {
         timeout_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         channel: Option<AppChannel>,
+        /// Step R4: the original this text answers (owner only; with a channel an app text
+        /// never carries it). The link goes out only to a version-3 contact; this phone
+        /// always keeps it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply: Option<ReplyTarget>,
     },
     Queue {
         to: NodeId,
@@ -266,6 +284,9 @@ pub enum Request {
         ttl_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         channel: Option<AppChannel>,
+        /// Step R4: see `Send`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply: Option<ReplyTarget>,
     },
     QueueMailbox {
         to: NodeId,
@@ -276,6 +297,9 @@ pub enum Request {
         ttl_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         channel: Option<AppChannel>,
+        /// Step R4: see `Send`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply: Option<ReplyTarget>,
     },
     RegisterMailbox {
         label: Uuid,

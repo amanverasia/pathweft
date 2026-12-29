@@ -101,6 +101,7 @@ internal class BleLinkTable(
             budgets.release(link.seat)
             val freed = slots.release(link.lease)
             if (freed && link.mode is BleLinkMode.Legacy) slotEvents?.slotDown(link.lease.port)
+            TestingTelemetry.recordBleOpenNow(budgets.total()) // testing telemetry (D-118, review N2)
         }
         runCatching { onSeatReleased() }
     }

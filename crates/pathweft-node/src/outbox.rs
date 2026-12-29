@@ -536,6 +536,25 @@ impl Entry {
             && self.group_scope.is_none()
     }
 
+    /// E-115: a row a changed manual route wakes for `contact`: see
+    /// [`Outbox::contact_route_changed`].
+    fn route_changed_wakes(&self, contact: NodeId, now: u64) -> bool {
+        if self.packet.destination != contact
+            || self.group_scope.is_some()
+            || self.is_contact_group_control()
+            || now >= self.expires_at_ms
+        {
+            return false;
+        }
+        match self.state {
+            DeliveryState::Queued | DeliveryState::Unconfirmed => self.next_attempt_ms > now,
+            // A row whose mailbox deposit is still being made keeps its state, so the
+            // deposit result that finishes it is not lost.
+            DeliveryState::InFlight => self.mailbox.is_none(),
+            _ => false,
+        }
+    }
+
     /// E-71: a text (the person's or an app's) that goes to its contact directly, not by a
     /// mailbox. These leave in the order in which they were written, per contact and app channel
     /// (see [`Outbox::turns`]).
@@ -718,6 +737,12 @@ impl Entry {
         self.receipt_queries == 0
     }
 
+    /// How many receipt queries went out for this entry (review H1b: the first one going
+    /// unanswered is the trigger to reseal the text in its plain form).
+    pub(crate) fn receipt_query_count(&self) -> u32 {
+        self.receipt_queries
+    }
+
     /// True before any receipt query or redelivery was tried for this entry.
     pub(crate) fn first_recovery(&self) -> bool {
         self.receipt_queries == 0 && self.redeliveries == 0
@@ -895,6 +920,72 @@ impl OwnText {
     pub fn gave_up(&self, now: u64) -> bool {
         self.state == DeliveryState::Unconfirmed && self.expires_at_ms.is_none_or(|end| now >= end)
     }
+}
+
+/// How far ahead of the wall clock a created time may lie and still be trusted to order
+/// against. A stamp further ahead than this (the clock once ran far ahead) is ignored for
+/// ordering, so new entries are stamped at `now` again: times and expiry (created + ttl)
+/// are pushed at most this far, never without limit (third review, item 1).
+const CREATED_SKEW_CAP_MS: u64 = 60_000;
+
+/// The created time for a new entry: `now`, or one past the newest stamp for the same
+/// contact when that stamp is at most [`CREATED_SKEW_CAP_MS`] ahead of `now`.
+fn created_base(now: u64, newest: Option<u64>) -> u64 {
+    match newest {
+        Some(prev) if prev <= now.saturating_add(CREATED_SKEW_CAP_MS) => {
+            now.max(prev.saturating_add(1))
+        }
+        _ => now,
+    }
+}
+
+/// A fresh queued entry, as every `enqueue_*` builds it.
+#[allow(clippy::too_many_arguments)]
+fn new_entry(
+    packet: Envelope,
+    ttl_ms: u64,
+    now: u64,
+    mailbox: Option<Deposit>,
+    inner: Option<Vec<u8>>,
+    kind: EntryKind,
+    message_id: Option<Uuid>,
+    channel: Option<AppChannel>,
+    group_scope: Option<NodeId>,
+    removal_notice: bool,
+    removal_answer: bool,
+) -> Result<Entry> {
+    Ok(Entry {
+        packet,
+        state: DeliveryState::Queued,
+        created_at_ms: now,
+        expires_at_ms: now.checked_add(ttl_ms).context("outbox expiry overflow")?,
+        attempts: 0,
+        last_attempt_ms: None,
+        next_attempt_ms: now,
+        last_error: None,
+        receipt_id: None,
+        receipt_queries: 0,
+        last_query_error: None,
+        redeliveries: 0,
+        last_redelivery_error: None,
+        mailbox,
+        inner,
+        kind,
+        query: None,
+        message_id,
+        channel,
+        finished_at_ms: None,
+        drop_off_ms: None,
+        group_scope,
+        removal_notice,
+        removal_answer,
+        scoped_rounds: 0,
+        control_resend_started_ms: None,
+        left: None,
+        confirmed_ms: None,
+        check_left: None,
+        check_confirmed_ms: None,
+    })
 }
 
 /// Only opened after the node has exclusively bound its private control socket.
@@ -1724,10 +1815,34 @@ impl Outbox {
             (None, Some(older)) => storage::open_inner(owner, STORE_KIND, id, &older.inner)?,
             (None, None) => bail!("unknown personal message"),
         };
-        let Payload::Text { text } = payload else {
+        let Payload::Text { text, .. } = payload else {
             bail!("not a personal message");
         };
         Ok(text)
+    }
+
+    /// Test only: the payload saved in history for one message, so a test can check the exact
+    /// stored bytes an older build would have to read after a downgrade (review H1).
+    #[cfg(test)]
+    pub(crate) fn history_inner_payload(
+        &self,
+        owner: &Identity,
+        contact: NodeId,
+        id: Uuid,
+    ) -> Result<Option<Payload>> {
+        let Some(sent) = self
+            .history
+            .as_ref()
+            .and_then(|history| history.find(contact, id))
+        else {
+            return Ok(None);
+        };
+        Ok(Some(storage::open_inner(
+            owner,
+            STORE_KIND,
+            id,
+            &sent.inner,
+        )?))
     }
 
     // delivery check (D-94): read accessors for the check module, and the channel of an entry.
@@ -1840,7 +1955,21 @@ impl Outbox {
     }
 
     pub fn enqueue(&mut self, packet: Envelope, ttl_ms: u64, now: u64) -> Result<Value> {
-        self.enqueue_entry(packet, ttl_ms, now, None, None, EntryKind::Message, None)
+        // Two texts written in the same few milliseconds must not show mixed up on the
+        // sender's screen: this entry is stamped after the newest one for the same
+        // contact (third review, item 1).
+        let base = created_base(now, self.newest_created(packet.destination));
+        self.enqueue_entry(packet, ttl_ms, base, None, None, EntryKind::Message, None)
+    }
+
+    /// The newest `created_at_ms` among the entries for `destination`, if any.
+    fn newest_created(&self, destination: NodeId) -> Option<u64> {
+        self.document
+            .entries
+            .iter()
+            .filter(|entry| entry.packet.destination == destination)
+            .map(|entry| entry.created_at_ms)
+            .max()
     }
 
     /// How many more group copies may be queued for `recipient` now: the per-peer live limit, and
@@ -2127,6 +2256,105 @@ impl Outbox {
         )
     }
 
+    /// Queue every part of one split text in a single save of the outbox file: either all parts
+    /// are in the file or none is, so a crash cannot leave a lone part saved. Each item is a
+    /// prepared envelope and, for a `Secure` envelope, the payload it carries kept sealed at
+    /// rest (as `enqueue_inner` does; a plain envelope carries `None`, as `enqueue` does).
+    /// `deposits` holds the mailbox copy per part, `None` where there is none. Entries keep
+    /// the order of `items`, so the parts leave in the order they were written.
+    pub fn enqueue_parts(
+        &mut self,
+        owner: &Identity,
+        items: Vec<(Envelope, Option<Payload>)>,
+        ttl_ms: u64,
+        now: u64,
+        deposits: Vec<Option<Deposit>>,
+    ) -> Result<Vec<Value>> {
+        ensure!(owner.id() == self.document.owner, "outbox owner mismatch");
+        ensure!(
+            (MIN_TTL_MS..=MAX_WAIT_MS).contains(&ttl_ms),
+            "ttl_ms must be {MIN_TTL_MS}..{MAX_WAIT_MS}"
+        );
+        ensure!(
+            !items.is_empty() && items.len() == deposits.len(),
+            "the parts and their mailbox copies do not match"
+        );
+        ensure!(
+            self.document.entries.len() + items.len() <= CAPACITY,
+            "outbox full; forget terminal entries first"
+        );
+        let mut entries = Vec::with_capacity(items.len());
+        let mut summaries = Vec::with_capacity(items.len());
+        // After the newest entry for this contact, so a text written a few milliseconds
+        // after the previous one can never be stamped before it (third review, item 1);
+        // then one millisecond apart per part, in order: the parts keep their written
+        // order on the sender's screen by time alone, with no new field in the file
+        // (second review N2).
+        let base = created_base(now, self.newest_created(items[0].0.destination));
+        for (index, ((packet, payload), deposit)) in items.into_iter().zip(deposits).enumerate() {
+            let inner = payload
+                .map(|payload| storage::seal_inner(owner, STORE_KIND, packet.id, &payload))
+                .transpose()?;
+            let entry = new_entry(
+                packet,
+                ttl_ms,
+                base.saturating_add(index as u64),
+                deposit,
+                inner,
+                EntryKind::Message,
+                None,
+                None,
+                None,
+                false,
+                false,
+            )?;
+            summaries.push(entry.summary());
+            entries.push(entry);
+        }
+        let mut next = self.document.clone();
+        next.entries.extend(entries);
+        self.commit(next)?;
+        Ok(summaries)
+    }
+
+    /// The room check for every part of a split text at once, before anything is encrypted:
+    /// a free place per part, room in the file for all of them together (`extra_bytes` is their
+    /// worst-case total), and the per-contact waiting limit counting every part. One refusal
+    /// means no part is saved.
+    pub fn check_room_parts(
+        &self,
+        ttl_ms: u64,
+        extra_bytes: usize,
+        contact: NodeId,
+        now: u64,
+        parts: usize,
+    ) -> Result<()> {
+        ensure!(
+            !self.failed,
+            "outbox storage failed; restart before further changes"
+        );
+        ensure!(
+            (MIN_TTL_MS..=MAX_WAIT_MS).contains(&ttl_ms),
+            "ttl_ms must be {MIN_TTL_MS}..{MAX_WAIT_MS}"
+        );
+        let free = CAPACITY.saturating_sub(self.document.entries.len());
+        ensure!(
+            free >= parts,
+            "outbox full; this message goes as {parts} parts and only {free} places are free"
+        );
+        ensure!(
+            serde_json::to_vec(&self.document)?.len() + extra_bytes <= MAX_FILE_BYTES,
+            "outbox exceeds size limit; this message goes as {parts} parts"
+        );
+        let waiting = self.waiting_texts(now).get(&contact).copied().unwrap_or(0);
+        ensure!(
+            waiting + parts <= WAITING_PER_CONTACT,
+            "{waiting} messages already wait for this contact and this one goes as {parts} parts; \
+             at most {WAITING_PER_CONTACT} may wait. Send more when some of them have arrived."
+        );
+        Ok(())
+    }
+
     /// The saved payload of an entry that carries one; `None` for an ordinary entry, which keeps
     /// only the sealed original. Fails on an unknown ID, a modified blob or another identity.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -2214,6 +2442,16 @@ impl Outbox {
     }
 
     /// How many messages of the person wait for each contact.
+    /// A text to this contact that has not been tried yet, or is being written now.
+    pub(crate) fn text_leaving(&self, contact: NodeId) -> bool {
+        self.document.entries.iter().any(|entry| {
+            entry.packet.destination == contact
+                && entry.is_own_text()
+                && (entry.state == DeliveryState::InFlight
+                    || (entry.attempts == 0 && entry.is_waiting()))
+        })
+    }
+
     pub fn waiting_texts(&self, now: u64) -> HashMap<NodeId, usize> {
         let mut waiting = HashMap::new();
         for entry in &self.document.entries {
@@ -2301,38 +2539,19 @@ impl Outbox {
         if let Some(channel) = &channel {
             self.check_app_caps(channel)?;
         }
-        let entry = Entry {
+        let entry = new_entry(
             packet,
-            state: DeliveryState::Queued,
-            created_at_ms: now,
-            expires_at_ms: now.checked_add(ttl_ms).context("outbox expiry overflow")?,
-            attempts: 0,
-            last_attempt_ms: None,
-            next_attempt_ms: now,
-            last_error: None,
-            receipt_id: None,
-            receipt_queries: 0,
-            last_query_error: None,
-            redeliveries: 0,
-            last_redelivery_error: None,
+            ttl_ms,
+            now,
             mailbox,
             inner,
             kind,
-            query: None,
             message_id,
             channel,
-            finished_at_ms: None,
-            drop_off_ms: None,
             group_scope,
             removal_notice,
             removal_answer,
-            scoped_rounds: 0,
-            control_resend_started_ms: None,
-            left: None,
-            confirmed_ms: None,
-            check_left: None,
-            check_confirmed_ms: None,
-        };
+        )?;
         let summary = entry.summary();
         let app_summary = entry.app_summary();
         let mut next = self.document.clone();
@@ -2457,7 +2676,8 @@ impl Outbox {
     /// Replace the sealed packet of a re-encrypted entry (found by its current envelope id) with a
     /// new envelope of the same message: the entry keeps its identity (its message id, creation and
     /// expiry), turns into a fresh transmission (`queued`, no attempts, no recovery counters, the
-    /// stored `Secure` receipt query dropped because it was minted on the dead session) and, if it
+    /// stored `Secure` receipt query dropped because it was minted on the dead session; with
+    /// `keep_attempts` the attempt count stays) and, if it
     /// had a mailbox deposit, gets `deposit` (a new copy of the new envelope, not yet deposited).
     /// An entry whose automatic drop-off the relay accepted gets no copy (`deposit` must be `None`):
     /// it loses its deposit record, keeps `drop_off_ms` and is sent directly only. Returns false when the entry is gone, finished or already carries another envelope.
@@ -2467,6 +2687,7 @@ impl Outbox {
         packet: Envelope,
         deposit: Option<Deposit>,
         now: u64,
+        keep_attempts: bool,
     ) -> Result<bool> {
         let mut next = self.document.clone();
         let Some(entry) = next.entries.iter_mut().find(|e| {
@@ -2504,8 +2725,12 @@ impl Outbox {
         entry.packet = packet;
         entry.mailbox = deposit;
         entry.state = DeliveryState::Queued;
-        entry.attempts = 0;
-        entry.last_attempt_ms = None;
+        // `keep_attempts`: the session is the same and the text is only sealed again, so the
+        // direct tries made so far still count towards the mailbox drop-off.
+        if !keep_attempts {
+            entry.attempts = 0;
+            entry.last_attempt_ms = None;
+        }
         entry.next_attempt_ms = now;
         entry.last_error = None;
         entry.receipt_queries = 0;
@@ -3534,6 +3759,40 @@ impl Outbox {
         Ok(changed)
     }
 
+    /// E-115: a route to `contact` was just set by hand to a different hop, so what waits for
+    /// them must not keep waiting on the old route. Waiting rows become due at once. A row
+    /// still `in_flight` on the old route becomes `unconfirmed` and due at once, so the worker
+    /// asks for its receipt on the new route before any redelivery, exactly as it would after
+    /// the receipt wait — only sooner, and without another copy being sent blind. Group-scoped
+    /// rows and pinned-contact group control copies keep their own schedules (see
+    /// [`Entry::route_changed_wakes`]). Returns how many rows changed.
+    pub(crate) fn contact_route_changed(&mut self, contact: NodeId, now: u64) -> Result<usize> {
+        if !self
+            .document
+            .entries
+            .iter()
+            .any(|entry| entry.route_changed_wakes(contact, now))
+        {
+            return Ok(0);
+        }
+        let mut next = self.document.clone();
+        let mut changed = 0;
+        for entry in &mut next.entries {
+            if entry.route_changed_wakes(contact, now) {
+                if entry.state == DeliveryState::InFlight {
+                    entry.state = DeliveryState::Unconfirmed;
+                    entry.last_error = Some(Failure::Interrupted);
+                }
+                entry.next_attempt_ms = now;
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.note(next)?;
+        }
+        Ok(changed)
+    }
+
     /// The contacts that something waits for, longest wait first.
     pub(crate) fn waiting_contacts(&self, now: u64) -> Vec<NodeId> {
         let mut waiting: Vec<_> = self
@@ -3779,6 +4038,7 @@ mod tests {
             .seal(
                 peer.public_key(),
                 Payload::Text {
+                    reply: None,
                     text: "private durable marker".into(),
                 },
             )
@@ -4690,6 +4950,21 @@ mod tests {
         assert!(other.list()["entries"].as_array().unwrap().is_empty());
     }
 
+    /// A new text holds a question back until it has been tried once (`features.rs`).
+    #[test]
+    fn a_text_is_leaving_until_it_was_tried() {
+        let (_directory, owner, peer, mut outbox) = fixture();
+        let p = packet(&owner, &peer);
+        let (id, to) = (p.id, p.destination);
+        assert!(!outbox.text_leaving(to));
+        outbox
+            .enqueue_inner(&owner, p, &inner_payload("first"), 60_000, 1000, None)
+            .unwrap();
+        assert!(outbox.text_leaving(to));
+        outbox.document.entries[0].attempts = 1;
+        assert!(!outbox.text_leaving(to), "tried: entry {id} now only waits");
+    }
+
     #[test]
     fn entries_without_a_message_id_behave_and_serialise_as_before() {
         let (_directory, owner, peer, mut outbox) = fixture();
@@ -5004,7 +5279,7 @@ mod tests {
     #[test]
     fn contact_mailbox_target_change_preserves_accepted_copy_and_drop_stamp() {
         let (_directory, owner, peer, mut outbox) = fixture();
-        for accepted in [false, true] {
+        for (round, accepted) in [false, true].into_iter().enumerate() {
             let original = packet(&owner, &peer);
             let id = original.id;
             outbox.enqueue(original.clone(), 60_000, 1000).unwrap();
@@ -5021,7 +5296,10 @@ mod tests {
             let entry = entry_of(&outbox, id).unwrap();
             assert_eq!(entry.mailbox.is_some(), accepted);
             assert_eq!(entry.drop_off_ms, Some(2000));
-            assert_eq!(entry.lifetime(), (61_000, 60_000));
+            // Round 2 is stamped 1001, one past round 1's 1000: a text written in the
+            // same millisecond as the previous one for this contact never stamps before
+            // it (third review item 1), so its expiry is one millisecond later too.
+            assert_eq!(entry.lifetime(), (61_000 + round as u64, 60_000));
             assert!(!outbox.direct_gave_up(id, 3000));
         }
     }
@@ -5352,7 +5630,11 @@ mod tests {
                 .unwrap()
         );
         let before = fs::read(&outbox.path).unwrap();
-        assert!(!outbox.replace_envelope(id, stale, None, 2000).unwrap());
+        assert!(
+            !outbox
+                .replace_envelope(id, stale, None, 2000, false)
+                .unwrap()
+        );
         assert_eq!(fs::read(&outbox.path).unwrap(), before, "nothing changed");
         // The next pass sees the deposit and replaces the envelope and its copy together.
         let fresh = packet(&owner, &peer);
@@ -5360,7 +5642,7 @@ mod tests {
         let deposit = drop_off_deposit(&fresh, &peer);
         assert!(
             outbox
-                .replace_envelope(id, fresh, Some(deposit), 2000)
+                .replace_envelope(id, fresh, Some(deposit), 2000, false)
                 .unwrap()
         );
         assert!(outbox.read_inner(fresh_id, &owner).unwrap().is_some());
@@ -5407,12 +5689,17 @@ mod tests {
                     id,
                     fresh.clone(),
                     Some(drop_off_deposit(&fresh, &peer)),
-                    3000
+                    3000,
+                    false
                 )
                 .unwrap()
         );
         // The pass that knows about the acceptance replaces the envelope and makes no copy.
-        assert!(outbox.replace_envelope(id, fresh, None, 3000).unwrap());
+        assert!(
+            outbox
+                .replace_envelope(id, fresh, None, 3000, false)
+                .unwrap()
+        );
         let ready = outbox.ready(3000).unwrap().unwrap();
         assert_eq!(ready.packet.id, fresh_id);
         assert!(ready.mailbox.is_none(), "no second deposit");
@@ -5478,11 +5765,19 @@ mod tests {
         // Re-encryption keeps channel and hop count, and refuses hop mismatches.
         let mut loaded = Outbox::open(outbox.path.clone(), owner.id(), 2000).unwrap();
         let wrong_hops = packet(&owner, &peer); // remaining_hops == DEFAULT_HOPS (8 != 2)
-        assert!(loaded.replace_envelope(id, wrong_hops, None, 2000).is_err());
+        assert!(
+            loaded
+                .replace_envelope(id, wrong_hops, None, 2000, false)
+                .is_err()
+        );
         let mut same_hops = packet(&owner, &peer);
         same_hops.remaining_hops = 2;
         let new_env_id = same_hops.id;
-        assert!(loaded.replace_envelope(id, same_hops, None, 2000).unwrap());
+        assert!(
+            loaded
+                .replace_envelope(id, same_hops, None, 2000, false)
+                .unwrap()
+        );
         let listed = loaded.app_list(&chat, &[peer.id()]);
         assert_eq!(listed["entries"][0]["message_id"], json!(id));
         assert_eq!(listed["entries"][0]["hops"], 2);
@@ -6379,7 +6674,11 @@ mod tests {
         assert!(outbox.begin_transmission(id, 1000).unwrap());
         let again = packet(&owner, &peer);
         let envelope = again.id;
-        assert!(outbox.replace_envelope(id, again, None, 1500).unwrap());
+        assert!(
+            outbox
+                .replace_envelope(id, again, None, 1500, false)
+                .unwrap()
+        );
         assert_eq!(outbox.list()["entries"][0]["state"], "queued");
         // The worker has read the entry, and then the receipt arrives.
         let held = outbox.ready(1500).unwrap().unwrap();

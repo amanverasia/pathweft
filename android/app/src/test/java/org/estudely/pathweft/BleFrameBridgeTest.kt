@@ -2,46 +2,68 @@ package org.estudely.pathweft
 
 import org.junit.Assert.*
 import org.junit.Test
+import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 class BleFrameBridgeTest {
     @Test fun closingOneChannelLeavesTheOtherFramePathWorking() {
+        // Waits are 10 s, not 2 s: on a busy computer a bridge thread may not run at once
+        // (E-114). The events waited for are the same.
         ServerSocket(0).use { node ->
-            node.soTimeout = 2000
+            node.soTimeout = 10_000
             val resources = mutableListOf<java.io.Closeable>()
             val peers = mutableListOf<Socket>()
+            val radios = mutableListOf<Socket>()
             val bridges = mutableListOf<BleFrameBridge>()
             val closed = List(2) { CountDownLatch(1) }
             try {
                 repeat(2) { index ->
                     ServerSocket(0).use { server ->
-                        val peer = Socket("127.0.0.1", server.localPort).apply { soTimeout = 2000 }
+                        val peer = Socket("127.0.0.1", server.localPort).apply { soTimeout = 10_000 }
                         resources.add(peer); peers.add(peer)
-                        val radio = server.accept(); resources.add(radio)
+                        val radio = server.accept(); resources.add(radio); radios.add(radio)
                         val bridge = BleFrameBridge(radio.getInputStream(), radio.getOutputStream(), radio,
                             InetSocketAddress("127.0.0.1", node.localPort), {}, { closed[index].countDown() })
                         resources.add(bridge); bridges.add(bridge); bridge.start()
                     }
                 }
                 assertNotEquals(bridges[0].localPort, bridges[1].localPort)
-                bridges[0].close()
-                assertTrue(closed[0].await(2, TimeUnit.SECONDS))
-                assertThrows(java.io.IOException::class.java) { Socket("127.0.0.1", bridges[0].localPort).close() }
+                // Closing must cut off a caller already connected to the bridge. Checked on
+                // that held caller and on the bridge's radio socket, never by connecting to
+                // the bridge's old port again: the port is free the moment the bridge closes
+                // and another program may take it, so a successful connect there would prove
+                // nothing about this bridge (E-114).
+                val held = Socket("127.0.0.1", bridges[0].localPort).apply { soTimeout = 10_000 }
+                try {
+                    bridges[0].close()
+                    assertTrue(closed[0].await(10, TimeUnit.SECONDS))
+                    assertTrue("closing a bridge closes its radio", radios[0].isClosed)
+                    val cutOff = try {
+                        held.getInputStream().read() == -1
+                    } catch (failure: SocketTimeoutException) {
+                        false
+                    } catch (failure: IOException) {
+                        true // Reset when the listener closes over a caller not yet accepted.
+                    }
+                    assertTrue("closing a bridge cuts off its loopback caller", cutOff)
+                } finally { held.close() }
                 val body = ByteArray(BleFrames.MAX_BYTES) { (it % 251).toByte() }
                 Socket("127.0.0.1", bridges[1].localPort).use { BleFrames.write(it.getOutputStream(), body) }
                 assertArrayEquals(body, BleFrames.read(peers[1].getInputStream()))
                 BleFrames.write(peers[1].getOutputStream(), "second channel survives".toByteArray())
                 node.accept().use { delivered ->
-                    delivered.soTimeout = 2000
+                    delivered.soTimeout = 10_000
                     assertEquals("second channel survives", String(BleFrames.read(delivered.getInputStream())!!))
                 }
                 assertEquals(1L, closed[1].count)
                 bridges[1].close()
-                assertTrue(closed[1].await(2, TimeUnit.SECONDS))
+                assertTrue(closed[1].await(10, TimeUnit.SECONDS))
+                assertTrue("closing the second bridge closes its radio", radios[1].isClosed)
             } finally { resources.asReversed().forEach { runCatching { it.close() } } }
         }
     }
@@ -66,10 +88,11 @@ class BleFrameBridgeTest {
                                 delivered.soTimeout = 2000
                                 assertEquals("from radio", String(BleFrames.read(delivered.getInputStream())!!))
                             }
-                            val local = bridge.localPort
                             peer.close()
                             assertTrue("radio EOF closes bridge", closed.await(2, TimeUnit.SECONDS))
-                            assertThrows(java.io.IOException::class.java) { Socket("127.0.0.1", local).close() }
+                            // On the bridge's own radio socket, not the bridge's freed port:
+                            // another program may take that port at once (E-114).
+                            assertTrue("radio loss closes the bridge radio", radio.isClosed)
                         } finally { bridge.close() }
                     }
                 }

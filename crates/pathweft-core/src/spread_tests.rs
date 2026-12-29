@@ -1309,7 +1309,8 @@ fn limits_global_live_busy_and_eviction_floor() {
     }
     assert_eq!(s.held_count(), MAX_HELD_MESSAGES);
     assert!(s.get(&own_msg.id()).is_some(), "own message must stay");
-    let l2_held = s.held.values().filter(|h| h.origin == Some(l2)).count();
+    let l2_key = NeighbourKey(p2.0);
+    let l2_held = s.held.values().filter(|h| h.origin == Some(l2_key)).count();
     assert_eq!(l2_held, 35, "peer below 40 floor must not be evicted");
 
     // Exhaust live bucket (60 burst) and verify BusyChanged(true) when another live offer waits.
@@ -3804,7 +3805,8 @@ fn what_is_kept_per_link_for_reports_and_silent_asks_is_bounded() {
     }
     assert_eq!(s.neighbours[&LinkId(1)].on_way.len(), MAX_UNREPORTED_SENDS);
 
-    // What went unanswered is forgotten when the last link of the neighbour ends.
+    // What went unanswered survives the last link ending and a quick reconnect (review4
+    // 2.2): the ask is paused, then it is asked again once the pause is over.
     let mut s = sp(1);
     up(&mut s, 0, 1, LinkMedium::Wifi);
     let m = numbered(1, W);
@@ -3812,10 +3814,12 @@ fn what_is_kept_per_link_for_reports_and_silent_asks_is_bounded() {
     s.handle(base_clock(5_010), Input::Tick);
     down(&mut s, 5_020, 1);
     up(&mut s, 5_030, 1, LinkMedium::Wifi);
-    assert_eq!(
-        wanted(&have(&mut s, base_clock(5_040), 1, &m, 8, 0), 1),
-        vec![m.id()]
+    assert!(
+        wanted(&have(&mut s, base_clock(5_040), 1, &m, 8, 0), 1).is_empty(),
+        "the pause was wiped by the reconnect"
     );
+    let outs = s.handle(base_clock(5_010 + RETRY_PAUSE_MS), Input::Tick);
+    assert_eq!(wanted(&outs, 1), vec![m.id()]);
 }
 
 #[test]
@@ -4380,7 +4384,13 @@ fn filled(gone: u32, links: &[(u32, u32)]) -> Spread {
 }
 
 fn held_from(s: &Spread, origin: Option<u32>) -> usize {
-    let origin = origin.map(LinkId);
+    // A link stands for its neighbour key (the one `up` gives it, or the live link's).
+    let origin = origin.map(|l| {
+        s.neighbours
+            .get(&LinkId(l))
+            .map(|nb| nb.neighbour)
+            .unwrap_or_else(|| NeighbourKey(test_code(u64::from(l) + 5000).0))
+    });
     s.held.values().filter(|h| h.origin == origin).count()
 }
 
@@ -5760,8 +5770,13 @@ fn a_late_answer_leaves_every_other_neighbours_places_covered() {
                     let late = !nb.in_flight.contains_key(&id);
                     let others = s.neighbours.iter().filter(|(link, _)| link.0 != l);
                     let wants: Vec<_> = others.flat_map(|(_, nb)| nb.in_flight.values()).collect();
-                    let promised = [true, false]
-                        .map(|live| wants.iter().filter(|w| w.is_live == live).count() as u64);
+                    // Only reserved asks hold a promised place (review4 2.1).
+                    let promised = [true, false].map(|live| {
+                        wants
+                            .iter()
+                            .filter(|w| w.reserved && w.is_live == live)
+                            .count() as u64
+                    });
                     let before = [s.live_in_bucket.units, s.history_in_bucket.units];
                     item(&mut s, base_clock(t), l, m, 8, 21_599);
                     let after = [s.live_in_bucket.units, s.history_in_bucket.units];
@@ -5831,5 +5846,265 @@ fn messages_stay_the_neighbours_while_another_of_its_links_is_up() {
     s.handle(base_clock(12), Input::NeighbourDown { link: LinkId(1) });
     assert_eq!(held_from(&s, Some(2)), 1);
     s.handle(base_clock(13), Input::NeighbourDown { link: LinkId(2) });
-    assert_eq!(held_from(&s, None), 1);
+    // The key is stored on the message, so it stays that neighbour's group even with no
+    // link up (and a reconnect on a new link joins the same group: see the test below).
+    assert_eq!(held_from(&s, None), 0);
+    let key = NeighbourKey(test_code(7).0);
+    assert_eq!(s.held.values().filter(|h| h.origin == Some(key)).count(), 1);
+}
+
+/// Review4 2.1: a late answer spending its own neighbour's promised place must give that
+/// promise up, or the neighbour's own in-time answer steals an honest neighbour's place.
+#[test]
+fn a_late_answer_gives_up_its_own_place_so_its_next_answer_cannot_steal_an_honest_one() {
+    let mut s = sp(1);
+    up_as(&mut s, 0, 2, 7);
+    up_as(&mut s, 0, 1, 99);
+    let late = numbered(1, W);
+    have(&mut s, base_clock(10), 2, &late, 8, 0);
+    s.handle(base_clock(5_010), Input::Tick);
+    assert!(s.neighbours[&LinkId(2)].late.contains_key(&late.id()));
+    // Two tokens: one promised to the honest neighbour, one to the attacker.
+    s.live_in_bucket.units = 2 * MS_PER_MIN;
+    s.live_in_bucket.at_ms = 5_010;
+    let honest = numbered(2, W);
+    let outs = have(&mut s, base_clock(5_010), 1, &honest, 8, 0);
+    assert_eq!(wanted(&outs, 1), vec![honest.id()]);
+    let own = numbered(3, W);
+    let outs = have(&mut s, base_clock(5_010), 2, &own, 8, 0);
+    assert_eq!(wanted(&outs, 2), vec![own.id()]);
+    item(&mut s, base_clock(5_011), 2, &late, 8, 0);
+    assert!(
+        s.get(&late.id()).is_some(),
+        "the late answer itself is kept"
+    );
+    item(&mut s, base_clock(5_012), 2, &own, 8, 0);
+    assert!(
+        s.get(&own.id()).is_none(),
+        "the attacker's own in-time answer took the honest neighbour's place"
+    );
+    item(&mut s, base_clock(5_013), 1, &honest, 8, 0);
+    assert!(
+        s.get(&honest.id()).is_some(),
+        "the honest neighbour's promised place was stolen"
+    );
+}
+
+/// Review4 2.2: disconnecting with an ask outstanding counts as no answer, and the record
+/// survives the reconnect for the remembering span (bounded, then forgotten).
+#[test]
+fn disconnecting_with_an_unanswered_ask_counts_and_survives_a_reconnect() {
+    let mut s = sp(1);
+    up_as(&mut s, 0, 1, 101);
+    let x = numbered(1, W);
+    let outs = have(&mut s, base_clock(10), 1, &x, 8, 0);
+    assert_eq!(wanted(&outs, 1), vec![x.id()]);
+    down(&mut s, 20, 1);
+    let key = NeighbourKey(test_code(101).0);
+    let mark = s.keys[&key].unanswered.get(&x.id()).expect("unanswered");
+    assert_eq!(mark.attempts, 1);
+    // A first disconnect is recorded without a pause (ordinary churn); the next one pauses.
+    assert_eq!(mark.not_before_ms, 20);
+    up_as(&mut s, 30, 2, 101);
+    assert!(
+        s.keys[&key].unanswered.get(&x.id()).is_some(),
+        "a reconnect wiped the record"
+    );
+    down(&mut s, 40, 2);
+    up_as(&mut s, 40 + REMEMBER_NEIGHBOUR_MS, 3, 101);
+    assert!(
+        s.keys[&key].unanswered.get(&x.id()).is_none(),
+        "the record is kept past the remembering span"
+    );
+}
+
+/// Review4 2.2 end to end: two keys alternating disconnect/reconnect cannot keep a chosen
+/// ID from the honest neighbour for ever.
+#[test]
+fn disconnecting_in_turns_cannot_keep_an_id_from_an_honest_neighbour() {
+    let mut s = sp(1);
+    up_as(&mut s, 0, 1, 99);
+    up_as(&mut s, 0, 2, 103);
+    up_as(&mut s, 0, 3, 101);
+    up_as(&mut s, 0, 4, 102);
+    let x = numbered(1, W);
+    let mut outs = Vec::new();
+    for l in [3, 4, 1] {
+        outs.extend(have(&mut s, base_clock(100), l, &x, 8, 0));
+    }
+    let (mut t, mut n) = (100_u64, 1_000);
+    while t < 1_800_000 && !wanted(&outs, 1).contains(&x.id()) {
+        let end = t + 4_500;
+        while let Some(due) = s.next_timer_ms().filter(|&due| due < end) {
+            outs.extend(s.handle(base_clock(due), Input::Tick));
+        }
+        t = end;
+        // A throwaway offer and its `gone` move the turn past the honest neighbour, as in
+        // the review probe; then whichever attacker was asked disconnects instead of
+        // answering, reconnects with the same key and offers the ID again.
+        for _ in 0..2 {
+            n += 1;
+            let throwaway = numbered(n, W + (t / 1000) as u32);
+            outs.extend(have(&mut s, base_clock(t), 2, &throwaway, 8, 0));
+            let gone = SpreadFrame::Gone {
+                sender: test_code(5002),
+                ids: vec![throwaway.id()],
+            };
+            outs.extend(frame(&mut s, base_clock(t), 2, gone));
+        }
+        let holder = [3, 4]
+            .into_iter()
+            .find(|&l| s.neighbours[&LinkId(l)].in_flight.contains_key(&x.id()));
+        if let Some(holder) = holder {
+            let key = if holder == 3 { 101 } else { 102 };
+            down(&mut s, t, holder);
+            up_as(&mut s, t, holder, key);
+            outs.extend(have(&mut s, base_clock(t), holder, &x, 8, 0));
+        }
+    }
+    assert!(
+        wanted(&outs, 1).contains(&x.id()),
+        "the honest neighbour was not asked within 30 minutes of disconnect rotation"
+    );
+}
+
+/// Nit: without a clock, a late body whose offer was dropped is judged by the offer it was
+/// asked for: false age and hops from the wire alone must not win.
+#[test]
+fn a_clockless_late_body_uses_the_offer_it_was_asked_for_for_age_and_hops() {
+    let no_clock = |mono_ms: u64| Clock {
+        mono_ms,
+        wall_secs: None,
+    };
+    let mut s = sp(1);
+    s.handle(
+        no_clock(0),
+        Input::NeighbourUp {
+            link: LinkId(1),
+            neighbour: NeighbourKey(test_code(5001).0),
+            medium: LinkMedium::Wifi,
+            own_code: test_code(2),
+            peer_code: test_code(5001),
+        },
+    );
+    let m = numbered(1, W);
+    have(&mut s, no_clock(10), 1, &m, 8, 0);
+    let mut t = 10;
+    while s.neighbours[&LinkId(1)].offers.contains_key(&m.id()) {
+        t = s.next_timer_ms().expect("a timer");
+        s.handle(no_clock(t), Input::Tick);
+    }
+    item(&mut s, no_clock(t + 1), 1, &m, 1, 21_595);
+    assert!(s.get(&m.id()).is_some(), "kept at {t} ms");
+    let rec = s
+        .export(t + 1)
+        .into_iter()
+        .find(|r| r.wire == m.wire_bytes())
+        .expect("exported");
+    assert!(
+        rec.age_secs < 10_000,
+        "false age 21595 was believed, stored age {}",
+        rec.age_secs
+    );
+    assert_eq!(
+        s.stored_hops(&m.id()),
+        Some(7),
+        "the asked-for offer had 8 hops"
+    );
+}
+
+/// Nit: overdue wants are expired by private activity too, not only by the next tick.
+#[test]
+fn private_activity_expires_overdue_wants_without_a_tick() {
+    let mut s = sp(1);
+    up(&mut s, 0, 1, LinkMedium::Ble);
+    let (m1, m2, m3) = (numbered(1, W), numbered(2, W), numbered(3, W));
+    have(&mut s, base_clock(10), 1, &m1, 8, 0);
+    have(&mut s, base_clock(10), 1, &m2, 8, 0);
+    let outs = have(&mut s, base_clock(10), 1, &m3, 8, 0);
+    assert!(
+        wanted(&outs, 1).is_empty(),
+        "both Bluetooth places are taken"
+    );
+    // No Tick past the 5 s timeout: the private frame itself must free the places.
+    let outs = s.handle(
+        base_clock(6_010),
+        Input::PrivateActivity { link: LinkId(1) },
+    );
+    assert_eq!(wanted(&outs, 1), vec![m3.id()]);
+}
+
+/// Nit: a neighbour that reconnects on a new link keeps one eviction group.
+#[test]
+fn reconnecting_stays_one_eviction_group() {
+    let mut s = sp(1);
+    up_as(&mut s, 0, 1, 77);
+    give(&mut s, 10, 1, &numbered(1, W));
+    down(&mut s, 12, 1);
+    up_as(&mut s, 13, 2, 77);
+    give(&mut s, 14, 2, &numbered(2, W));
+    assert_eq!(held_from(&s, Some(2)), 2);
+    assert_eq!(held_from(&s, None), 0);
+}
+
+/// D-116: when the store fills, messages of names already known (first seen at least
+/// 10 minutes ago) are deleted last; fresh fake names gain nothing.
+#[test]
+fn known_names_messages_are_deleted_last_when_the_store_fills() {
+    let mut s = sp(1);
+    up(&mut s, 0, 1, LinkMedium::Wifi);
+    let known = make_msg(&unique_ident(900), W, "Known", "first");
+    give(&mut s, 10, 1, &known);
+    let start = 10 + KNOWN_AUTHOR_AGE_MS + 1_000;
+    let mut first_unknown = None;
+    for i in 0..210_u32 {
+        let t = start + u64::from(i) * 1_100;
+        let m = numbered(5_000 + i, W + (t / 1000) as u32);
+        if i == 0 {
+            first_unknown = Some(m.id());
+        }
+        give(&mut s, t, 1, &m);
+    }
+    assert_eq!(s.held_count(), MAX_HELD_MESSAGES);
+    assert!(
+        s.get(&known.id()).is_some(),
+        "a known name's message was deleted while fresh names were kept"
+    );
+    assert!(
+        s.get(&first_unknown.unwrap()).is_none(),
+        "a fresh fake name was kept over a known name's message"
+    );
+}
+
+/// D-116 must not invert the fairness rule: the group to delete from is chosen by the
+/// plain largest-share rule first, and known names are only spared inside that group.
+/// A flooder whose fake names have aged into "known" must not be able to push the
+/// deletion onto an honest neighbour's new names.
+#[test]
+fn known_names_are_spared_only_inside_the_group_chosen_for_deletion() {
+    let mut s = sp(1);
+    up_as(&mut s, 0, 1, 201);
+    up_as(&mut s, 0, 2, 202);
+    let mut t = 10_u64;
+    for i in 0..160_u32 {
+        give(&mut s, t, 1, &numbered(10_000 + i, W + (t / 1000) as u32));
+        t += 1_100;
+    }
+    // Ten minutes after the flooder's last name was first seen: all his names are known.
+    t += KNOWN_AUTHOR_AGE_MS;
+    for i in 0..45_u32 {
+        give(&mut s, t, 2, &numbered(20_000 + i, W + (t / 1000) as u32));
+        t += 1_100;
+    }
+    assert_eq!(s.held_count(), MAX_HELD_MESSAGES);
+    assert_eq!(
+        held_from(&s, Some(1)),
+        155,
+        "the largest share (the flooder) did not lose the overflow"
+    );
+    assert_eq!(
+        held_from(&s, Some(2)),
+        45,
+        "the honest neighbour's new-name messages took the flooder's deletions"
+    );
 }

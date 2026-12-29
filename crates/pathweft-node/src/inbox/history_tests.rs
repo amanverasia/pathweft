@@ -40,7 +40,7 @@ impl Fixture {
 
     fn packet(&self, from: &Identity, text: &str) -> Envelope {
         let text = text.to_owned();
-        from.seal(self.owner.public_key(), Payload::Text { text })
+        from.seal(self.owner.public_key(), Payload::Text { reply: None, text })
             .unwrap()
     }
 
@@ -57,7 +57,7 @@ impl Fixture {
             from.public_key(),
             &packet,
             id,
-            Payload::Text { text },
+            Payload::Text { reply: None, text },
             1,
             Some(label(n)),
         )
@@ -202,7 +202,7 @@ fn another_message_with_an_older_id_is_refused() {
         ann.public_key(),
         &forged,
         plain.id,
-        Payload::Text { text },
+        Payload::Text { reply: None, text },
         1,
         Some(label(1)),
     );

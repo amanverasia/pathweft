@@ -2901,3 +2901,44 @@ fn eight_needed_shields_defer_a_send_with_a_distinct_reason() {
             .all(|id| w.log.resolution.accepted.contains(id))
     );
 }
+
+/// Third review item 1 (group side): a second text whose wall clock is only a millisecond
+/// later is stamped after every part of the first, never interleaved with them.
+#[test]
+fn a_second_group_text_a_millisecond_later_is_stamped_after_the_first() {
+    let w = world_with_members();
+    let mut store = w.store();
+    let at = |wall| Clock {
+        wall: Some(wall),
+        grace_over: false,
+    };
+    let send_at = |store: &mut MessageStore, wall: u64, texts: &[&str]| {
+        let owned: Vec<String> = texts.iter().map(|text| (*text).to_owned()).collect();
+        w.run(at(wall), false, |env| {
+            match store
+                .send_texts(&w.path, env, &owned, DeliveryBudget::default())
+                .unwrap()
+            {
+                Many::Saved(saveds) => saveds,
+                _ => panic!("the send must save"),
+            }
+        })
+    };
+    let first = send_at(&mut store, T0, &["one part one", "one part two"]);
+    let second = send_at(&mut store, T0 + 1, &["two part one", "two part two"]);
+    let times: Vec<u64> = w
+        .entries(&store)
+        .iter()
+        .filter(|entry| entry.author == w.me.id())
+        .map(|entry| entry.received_at_ms)
+        .collect();
+    let first_times: Vec<u64> = first.iter().map(|saved| saved.received_at_ms).collect();
+    let second_times: Vec<u64> = second.iter().map(|saved| saved.received_at_ms).collect();
+    assert!(
+        second_times
+            .iter()
+            .all(|time| time > first_times.iter().max().unwrap()),
+        "the second text stamps after the first: {first_times:?} then {second_times:?}"
+    );
+    assert_eq!(times.len(), 4);
+}
