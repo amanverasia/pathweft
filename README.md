@@ -4,9 +4,13 @@
 
 **Every path. One network.** An Estudely project. · [pathweft.com](https://pathweft.com/)
 
-Pathweft is an open-source peer-to-peer networking platform and shared local network service. It lets devices communicate directly over Bluetooth LE, Wi-Fi LAN, Direct Wi-Fi (Wi-Fi Aware and Wi-Fi Direct), and optional internet relays (Nostr), passing sealed messages through each other without requiring a central server or Google Play Services.
+Pathweft is an open-source network that brings every path between devices together: Bluetooth LE, Wi-Fi, Direct Wi-Fi (Wi-Fi Aware and Wi-Fi Direct), the devices in between, and the internet through public relays (Nostr). It looks for a path, and when one is gone, it tries another. It needs no account, no central server of ours and no Google Play Services.
 
-Relaying is always on in the Android app and on by default on computers and relay devices. Pathweft is built as a shared platform that independent apps can build on, with a built-in private chat app for everyday use and testing.
+**One network for many apps.** Pathweft runs as one shared service on a device, so that independent apps can use the same paths instead of each building their own. The person decides which apps may use it and whom each one can reach. This interface is a preview.
+
+**Chat is the first thing that runs on it.** The Android app has a built-in private chat for everyday use and testing. What travels today is mostly text messages; larger things are planned.
+
+Devices pass sealed messages on for each other and cannot read them. This is always on in the Android app and on by default on computers and relay devices.
 
 ## Status (0.3.25)
 

@@ -1,6 +1,6 @@
 # Getting started with Pathweft on Android
 
-Pathweft sends text straight from phone to phone over Bluetooth. There is no account, no server, and you need no internet connection. This page takes you and a friend from the download to your first message in about ten minutes. Sit next to each other for it.
+Pathweft is a network made of the devices around you. It connects them over Bluetooth, Wi-Fi, the phones in between and the internet, without an account or a central server of ours. The built-in chat is the first thing that runs on it. Nearby, you need no internet connection. This page takes you and a friend from the download to your first message in about ten minutes. Sit next to each other for it.
 
 > **Early version.** Messages are encrypted from your phone to the other person's phone, but no outside expert has reviewed Pathweft yet. Do not use it for anything that would hurt you if someone read it or if it got lost.
 
