@@ -2,7 +2,7 @@
 
 **What this is.** The encrypted outbox: text queued with `queue` survives a restart of the service while it waits for a usable next-hop connection and recovers from lost receipts. The plain `send` command still waits for delivery within its short timeout; it does not silently become a background queue. The same page covers send-time connection recovery.
 
-**Status, 22 Nov 2026.** Built in the shared Rust node, used by desktop and Android. Tested on desktop processes (Mac and Linux), and saved outboxes survive restarts on the phones. Open items: [PENDING](../PENDING.md). The file format history is in the [appendix](#appendix-file-format-versions).
+**Status, 22 Nov 2026.** Built in the shared Rust node, used by desktop and Android. Tested on desktop processes (Mac and Linux), and saved outboxes survive restarts on the phones. Open items: the internal task list. The file format history is in the [appendix](#appendix-file-format-versions).
 
 ## Commands
 
@@ -73,7 +73,7 @@ If a send's configured next-hop listener is temporarily unavailable, Pathweft wa
 
 This synchronous `send` is an in-memory wait during one request. It does not survive a restart or recover downstream or receipt loss; the saved outbox above does that for explicit `queue` requests.
 
-**Evidence.** Written and tested on 17 Nov with local TCP sockets ([software report](../work/send-connect-recovery.json): 31 M1 and 34 Linux workspace tests, fmt, Clippy, the three-process demo on each machine). Four real-socket regressions: an absent next hop that returns (same 512-byte message sent, success waits for the authenticated receipt); an unavailable next hop expires within the window and does not send later; cancelling while connecting releases state; a successful write with no receipt expires without another connection or resend. Since then, sends over the Bluetooth bridges and both phone relays (22 Nov) ran through this code, but no run isolated or measured connect recovery on a radio link.
+**Evidence.** Written and tested on 17 Nov with local TCP sockets (software report: 31 M1 and 34 Linux workspace tests, fmt, Clippy, the three-process demo on each machine). Four real-socket regressions: an absent next hop that returns (same 512-byte message sent, success waits for the authenticated receipt); an unavailable next hop expires within the window and does not send later; cancelling while connecting releases state; a successful write with no receipt expires without another connection or resend. Since then, sends over the Bluetooth bridges and both phone relays (22 Nov) ran through this code, but no run isolated or measured connect recovery on a radio link.
 
 ## Automatic mailbox drop-off (E-16 follow-up, 4 December 2026)
 
@@ -105,12 +105,12 @@ Incoming text is saved before receipts are sent, and both lost receipts and lost
 
 ## Tests and evidence
 
-Software and process reports (17-18 Nov): [saved outbox](../work/outbox-software.json) and the seven-check [Mac](../work/outbox-process-mac.json) and [Linux](../work/outbox-process-linux.json) reports (initial milestone); [redelivery software report](../work/redelivery-software.json) (52 M1 workspace tests, fmt and Clippy clean); the nine-check redelivery process proof on the [Mac](../work/redelivery-process-mac.json) and, for commit 5e58673, natively on [office-linux](../work/redelivery-process-linux-office.json) (55 Linux workspace tests). It keeps the crash/restart cases and covers both recovery outcomes:
+Software and process reports (17-18 Nov): saved outbox and the seven-check Mac and Linux reports (initial milestone); redelivery software report (52 M1 workspace tests, fmt and Clippy clean); the nine-check redelivery process proof on the Mac and, for commit 5e58673, natively on office-linux (55 Linux workspace tests). It keeps the crash/restart cases and covers both recovery outcomes:
 
 - **Text never arrived:** after a crash following a write, the sender attempts a receipt query and then redelivers through the relay. The recipient saves and shows the text once, and its authenticated receipt marks the original entry delivered.
 - **Text arrived but receipts were lost:** the recipient is force-killed and kept down through the first query, then restarted. A later redelivery crosses the relay, matches the durable inbox entry and produces a receipt without a second text event.
 
-A separate real-socket regression confirms that a late authenticated receipt after the first query can prevent redelivery entirely. Other tests cover maximum-size text, unchanged inner encryption/identity, endpoint mismatch and non-text rejection, scheduling, expiry and old-record upgrade. Saved outboxes on phones survive restarts (see [CONTEXT](../CONTEXT.md)). Run locally with:
+A separate real-socket regression confirms that a late authenticated receipt after the first query can prevent redelivery entirely. Other tests cover maximum-size text, unchanged inner encryption/identity, endpoint mismatch and non-text rejection, scheduling, expiry and old-record upgrade. Saved outboxes on phones survive restarts (see the internal notes). Run locally with:
 
 ```sh
 cargo build --locked -p pathweft

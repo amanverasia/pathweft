@@ -23,7 +23,7 @@ Every rule in this specification traces back to recorded Pathweft decisions:
 | Signed retract | [groups.md](groups.md) Decision 11 (1 Dec 2026, PENDING D-6 M1–M2) | No "delete for everyone." The author (for their own message) or any admin (for any message) can send a signed retract. Members stop handing retracted text out in catch-up and keep only a marker/stub so nobody sees a gap. No mute or moderator role in v1. |
 | Personal blocking | [groups.md](groups.md) Decision 12 (1 Dec 2026, PENDING D-6 B1–B3) | One personal block list in Pathweft, checked before apps see anything. Inside a group, blocked members' messages are **hidden, not dropped** on the blocker's phone only (kept as markers/stubs so they are not re-fetched). The blocker's own messages still go to them. |
 | Apps & groups | [groups.md](groups.md) Decision 13 & [app-interface.md](app-interface.md) Decision 7 (1 Dec 2026, PENDING D-6 A1–A3) | A group belongs to its creating app (`channel`); only that app sees its messages; Pathweft lists all groups. Invitations and key changes are confirmed only in Pathweft. A separate `groups` permission is required; apps add only granted contacts; non-contact members are group-only; per-grant contact limit rises from 16 to 32 when E-7 is built. |
-| Group outbox record | [PROJECT_PLAN.md](../PROJECT_PLAN.md) D-11 K7 (1 Dec 2026); [PENDING.md](../PENDING.md) E-7 | A group message gets one outgoing record of its own that spawns per-member deliveries, so sending to 24 members does not consume 24 of the 64 1-to-1 outbox places. |
+| Group outbox record | the internal project plan D-11 K7 (1 Dec 2026); the internal task list E-7 | A group message gets one outgoing record of its own that spawns per-member deliveries, so sending to 24 members does not consume 24 of the 64 1-to-1 outbox places. |
 | Lifetime, hops & mailbox | [relays-and-storage.md](relays-and-storage.md) Decision 3 & D-9 (1 Dec 2026); [relay-mailbox-spec.md](relay-mailbox-spec.md) (E-20); [mailbox-invites-spec.md](mailbox-invites-spec.md) | Lifetimes 1 s–7 days (default 24 h); hops 1–8 (default 8). Relay caps: 16 labels/mailbox, 8 waiting/label, 32 waiting/mailbox, 128 waiting & 128 labels/relay; delivered markers do not count against deposit limits. |
 | App shares, expiry & wake | [app-interface.md](app-interface.md) Decision 8 (1 Dec 2026, PENDING D-7; E-15 built 4 Dec 2026) | 1-to-1 app inbox shares (16 msgs / 512 KiB per app, 48 / 768 KiB total, 7-day expiry with 24 h start grace) remain separate from group storage. Background wake is content-free, ≤1/app/min, never for a blocked sender, none on desktop v1. SDK protocol changes are additive within a major version. |
 
@@ -55,7 +55,7 @@ Technical terms are explained the first time they appear in the text and summari
 Pathweft sends group messages by pairing a single **author-signed message** with **per-member encrypted deliveries**:
 
 1. **Sign once.** When a member sends text to a group, their node builds one compact binary group message (`M || signature || salt || text`) and signs it once using their Ed25519 signing key ([groups.md](groups.md) Decision 7; [identity-v2-spec.md](identity-v2-spec.md)). Because the signature covers only the group message itself, any member who receives it can verify who wrote it even if they later receive a copy forwarded by a third member during catch-up.
-2. **Save one group outbox record.** Instead of inserting 24 separate entries into the 64-slot 1-to-1 outbox, the node stores **one group message record** in a dedicated group outbox ([PROJECT_PLAN.md](../PROJECT_PLAN.md) D-11 K7). That single record spawns one per-member delivery row for each other currently accepted member in the resolved membership state (up to 24 deliveries for a 25-member group).
+2. **Save one group outbox record.** Instead of inserting 24 separate entries into the 64-slot 1-to-1 outbox, the node stores **one group message record** in a dedicated group outbox (the internal project plan D-11 K7). That single record spawns one per-member delivery row for each other currently accepted member in the resolved membership state (up to 24 deliveries for a 25-member group).
 3. **Wrap each delivery in a pairwise encrypted box.** For each target member, Pathweft wraps the signed message bytes inside that pair's normal 1-to-1 encrypted envelope (`Secure` Double Ratchet if `forward_secrecy` is enabled and that member has shown they speak it, or standard `crypto_box` otherwise, per [groups.md](groups.md) Decisions 1, 6, 8, 10 and [forward-secrecy-spec.md](forward-secrecy-spec.md#groups)).
 4. **Verify, save, and receipt.** Each recipient opens their pairwise box, checks the sender's membership authority at the message's cited membership view, checks the author's Ed25519 signature, saves the message durably to the group's message store, and returns a normal pairwise delivery receipt.
 5. **Catch up from other members.** A member who was offline—even longer than the 7-day relay mailbox ceiling—spots missing fingerprints (`seen`) or sequence gaps when they next hear from any group member and pulls the missing signed messages directly from an online member ([groups.md](groups.md) Decision 5).
@@ -64,7 +64,7 @@ Pathweft sends group messages by pairing a single **author-signed message** with
 
 Each pair of group members keeps an independent Double Ratchet session ([forward-secrecy-spec.md](forward-secrecy-spec.md#groups)):
 - When a newcomer accepts an invite, existing members and the newcomer queue pairwise `Hello` key offers to each other.
-- Today's 1-to-1 outbox caps live `Hello` entries at 8 at a time and does not deposit `Hello`s into relay mailboxes ([forward-secrecy-spec.md](forward-secrecy-spec.md#node-integration-plan) Slice 2; [PENDING.md](../PENDING.md) E-2). For a 25-member group, `Hello`s therefore pace out in batches of 8, and any member who has not yet exchanged a `Hello` or reply receives a **fallback first flight** protected by their long-term X25519 key until their first delivery receipt (carrying their fresh ratchet key) returns ([groups.md](groups.md) Decision 8).
+- Today's 1-to-1 outbox caps live `Hello` entries at 8 at a time and does not deposit `Hello`s into relay mailboxes ([forward-secrecy-spec.md](forward-secrecy-spec.md#node-integration-plan) Slice 2; the internal task list E-2). For a 25-member group, `Hello`s therefore pace out in batches of 8, and any member who has not yet exchanged a `Hello` or reply receives a **fallback first flight** protected by their long-term X25519 key until their first delivery receipt (carrying their fresh ratchet key) returns ([groups.md](groups.md) Decision 8).
 - Pathweft reports each member's session state (`secure`, `first_flight`, `plain`, or `strict_blocked`) to the owning app so the app can show the honest weak-window warning required by [groups.md](groups.md) Decisions 6, 8, and 9.
 
 ---
@@ -164,7 +164,7 @@ Group text must be 1 to 512 bytes in UTF-8, a standard way to encode text. A mes
 
 Pathweft's existing 1-to-1 outbox ([outbox.md](outbox.md)) holds **at most 64 entries** (`CAPACITY = 64`). If sending one message to a 25-member group created 24 ordinary outbox entries, just two group messages would take 48 of 64 places and crowd out personal texts, forward-secrecy `Hello`s, and `SessionReset`s.
 
-Under [PROJECT_PLAN.md](../PROJECT_PLAN.md) decision D-11 K7 (1 Dec 2026), **every outgoing group message or retract gets one record in a separate group outbox (`outbox.json`), which spawns up to 24 per-member delivery rows inside that single record**. The 64-slot 1-to-1 outbox is untouched.
+Under the internal project plan decision D-11 K7 (1 Dec 2026), **every outgoing group message or retract gets one record in a separate group outbox (`outbox.json`), which spawns up to 24 per-member delivery rows inside that single record**. The 64-slot 1-to-1 outbox is untouched.
 
 ### Structure of one group outbox record
 
@@ -242,7 +242,7 @@ When a `group_msg` payload arrives from pairwise sender `S` (under `S`'s per-con
 
 #### What the chat shows (E-72)
 
-**Built 17 December 2026 (owner decision D-66; `crates/pathweft-node/src/groups/chat_order.rs`); the review's fixes the same day ([review](../work/review-e72-2026-12-17.md)). Node and JVM tests pass; not run on real phones.** Until then the chat pages of `group_messages` were in local arrival order, so a message fetched by catch-up after being away appeared at the bottom, below newer ones. Now Pathweft orders the pages itself, from what every item already carries, with no protocol change and no clock:
+**Built 17 December 2026 (owner decision D-66; `crates/pathweft-node/src/groups/chat_order.rs`); the review's fixes the same day (internal review). Node and JVM tests pass; not run on real phones.** Until then the chat pages of `group_messages` were in local arrival order, so a message fetched by catch-up after being away appeared at the bottom, below newer ones. Now Pathweft orders the pages itself, from what every item already carries, with no protocol change and no clock:
 
 - **Seen.** An item that names another item's fingerprint in `seen` stands below it. This is a fact: the fingerprint is part of a hash of the named item, so that item existed first.
 - **Number.** One author's items stand in the order of their `seq`. This is the author's word, so it is kept to the author's own items:
@@ -254,7 +254,7 @@ When a `group_msg` payload arrives from pairwise sender `S` (under `S`'s per-con
 - **Through everything held.** Both relations are followed through every item the store holds, also those the chat does not show: retracts, retracts still waiting for their target, hidden stubs and messages of blocked authors. A retracted message keeps its place as a placeholder. Two items of one `(author, seq)` (a fork) are not ordered by the number; they stand between the author's lower and higher numbers. An item the store does not hold (not yet fetched, pruned) links nothing.
 - **The rest, as they arrived.** Of the items that may go next, the one that arrived first goes first, where an item counts as arriving when the first item that had seen it (directly or through others) arrived. So when everything arrives in the order it was written the chat is in arrival order, as before; a message fetched later stands just above the first message that had seen it, and a row that was shown already can move up with it when the late message had seen that row (directly or through others); a new item that nothing held had seen goes to the bottom and nothing moves. Two members who wrote without knowing of each other can see their messages in different orders on different phones (decision 5 leaves that to the app).
 - **Pages.** The order is computed over the whole store on every read, and a page is a slice of it, so for one state of the store no row is on two pages or on none. The page sizes and the offsets from the newest row are unchanged. `received_at_ms` stays the time this device received the row. The owner's listing (`pathweft group messages`) stays in arrival order: it lists the store, not the chat.
-- **What the person is told.** A message that arrives above rows that were there already can land out of sight. The person's own chat passes the ID of the row that had arrived last (`since`) and learns which texts of others arrived above older rows since (`earlier` and `earlier_ids`, [app interface](app-interface.md#built-in-android-chat-15-december-2026)). Only texts that arrived since are counted, not rows that were there already and moved up. The Android chat then says "2 earlier messages arrived above" below the newest message until they were on screen ([android](android.md#one-chat-d-56-step-2-16-december-2026)). Read marks and unread counts go by message ID and are not changed by the order.
+- **What the person is told.** A message that arrives above rows that were there already can land out of sight. The person's own chat passes the ID of the row that had arrived last (`since`) and learns which texts of others arrived above older rows since (`earlier` and `earlier_ids`, [app interface](app-interface.md#built-in-android-chat-15-december-2026)). Only texts that arrived since are counted, not rows that were there already and moved up. The Android chat then says "2 earlier messages arrived above" below the newest message until they were on screen (internal Android notes). Read marks and unread counts go by message ID and are not changed by the order.
 
 ### Catch-up from other members (`groups.md` Decision 5)
 
@@ -345,7 +345,7 @@ A retract `R` targeting message `T` is valid only when **all** hold:
 
 ## 6. Personal blocking inside groups — hidden, not dropped
 
-Under [groups.md](groups.md) Decision 12 (PENDING D-6 B1–B3), personal blocking lives in **one shared block list inside Pathweft**, checked before any app sees anything ([PENDING.md](../PENDING.md) E-14).
+Under [groups.md](groups.md) Decision 12 (PENDING D-6 B1–B3), personal blocking lives in **one shared block list inside Pathweft**, checked before any app sees anything (the internal task list E-14).
 
 ### How group blocking differs from 1-to-1 blocking
 
@@ -436,7 +436,7 @@ For an approved app, both `group_send` and `group_retract` must queue a record i
 
 Each recipient must use one shared deposit label per group for offline copies. Share it privately with current members using encrypted `group_mailbox` messages. Replace the label only when a member is removed. Each group label can hold at most 8 waiting copies within the mailbox's limit of 32. When a relay refuses more copies, members can recover messages through catch-up if a peer still holds them. Group and personal labels share the same limits of 16 per mailbox and 128 per relay. A group without an available label uses online delivery and member catch-up. [OQ-1](#oq-1). Decided by the owner on 4 December 2026 (D-17).
 
-**Honest current routing limit.** Under [relay-mailbox-spec.md](relay-mailbox-spec.md#use-discovered-paths), depositing to a mailbox over a *discovered* route today requires the relay to pin each sender's route key (`mailbox_route_contacts`). Group-introduced non-contacts do not have that manual relay provisioning. Until public-relay discovery ([PENDING.md](../PENDING.md) E-18) removes that manual step, offline mailbox deposits from non-contact group members work only when the sender can reach the relay directly (address shared in `group_mailbox`) or already has a configured route; otherwise delivery relies on direct/discovered online paths and member-to-member catch-up.
+**Honest current routing limit.** Under [relay-mailbox-spec.md](relay-mailbox-spec.md#use-discovered-paths), depositing to a mailbox over a *discovered* route today requires the relay to pin each sender's route key (`mailbox_route_contacts`). Group-introduced non-contacts do not have that manual relay provisioning. Until public-relay discovery (the internal task list E-18) removes that manual step, offline mailbox deposits from non-contact group members work only when the sender can reach the relay directly (address shared in `group_mailbox`) or already has a configured route; otherwise delivery relies on direct/discovered online paths and member-to-member catch-up.
 
 ### Group storage limits
 
@@ -482,7 +482,7 @@ The AEAD associated data binds `(store_kind, group_id, msg_id)`—for example `"
 
 ### Expiry and clock rules
 
-Time-based pruning of retained messages and tombstones mirrors [E-15](app-interface.md#app-shares-and-expiry-e-15) and [D-13](../PENDING.md): the device clock is used only when set on or after `1 January 2025`, and nothing expires by wall time during the first **24 hours of monotonic running time after each node start**, giving apps and offline catch-up time after long power-offs. Count/byte bounds (evicting the oldest messages first) remain active at all times so files never overflow on clockless devices.
+Time-based pruning of retained messages and tombstones mirrors [E-15](app-interface.md#app-shares-and-expiry-e-15) and D-13: the device clock is used only when set on or after `1 January 2025`, and nothing expires by wall time during the first **24 hours of monotonic running time after each node start**, giving apps and offline catch-up time after long power-offs. Count/byte bounds (evicting the oldest messages first) remain active at all times so files never overflow on clockless devices.
 
 ---
 
@@ -941,7 +941,7 @@ A revocation (a block, a route clear, a removal, a key refusal) changes its dura
 
 ### Step 4 design (14 December 2026)
 
-This addendum specifies the MVP catch-up path. A returning member pulls eligible, retained items from whichever eligible member it can reach, even when the author is away or live delivery has stopped. A supplier needs to hold the item or its retract proof. Missing evidence is reported as a gap. D-47 question 3 sets the mailbox boundary, D-45 ends the live message chase after about 21 hours, and D-48 ends the scoped **membership** chase on the same schedule. Missed membership events still use the existing membership exchange. See [MVP done-check 5](mvp.md#how-we-know-it-is-done) and [D-41 through D-49](../PROJECT_PLAN.md#accepted-decisions).
+This addendum specifies the MVP catch-up path. A returning member pulls eligible, retained items from whichever eligible member it can reach, even when the author is away or live delivery has stopped. A supplier needs to hold the item or its retract proof. Missing evidence is reported as a gap. D-47 question 3 sets the mailbox boundary, D-45 ends the live message chase after about 21 hours, and D-48 ends the scoped **membership** chase on the same schedule. Missed membership events still use the existing membership exchange. See MVP done-check 5 and D-41 through D-49.
 
 #### 4.1. Endpoint authorization and encoding
 

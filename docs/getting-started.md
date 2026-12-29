@@ -11,9 +11,9 @@ Pathweft is a network made of the devices around you. It connects them over Blue
 
 ## 1. Install
 
-**From Google Play:** open the invitation link that you got, accept the invitation, and install Pathweft from Google Play.
+Pathweft is being tested by invited people. Open the invitation link that you got, accept the invitation, and install Pathweft from Google Play. Everyone you test with needs an invitation too.
 
-**As a file:** download `pathweft-….apk` from the release page on your phone and open it. Android asks whether your browser or file app may install apps. Allow it, then tap **Install**.
+The app files on the project's GitHub release page are old test versions (up to 0.3.8). Please do not use them; they get no updates.
 
 ## 2. Turn it on
 
@@ -24,6 +24,8 @@ Pathweft is a network made of the devices around you. It connects them over Blue
 Pathweft now also works while you use other apps. Android shows a notification as long as it runs. It starts again by itself after the phone restarts, after an update and after Android closed it to free memory, until you turn the switch off (or tap **Stop** in the notification). If it should not come back after the phone restarts, turn off **Start by itself** in **Settings**. After a restart this happens once you have unlocked the phone. If Android does not let it start, a quiet notification says that Pathweft is off. Tap it to open Pathweft, which starts again. If you stopped Pathweft with Android's **Force stop**, open the app once.
 
 ## 3. Add each other
+
+*Is the other person far away? See [Far apart](#far-apart-internet-chat) instead.*
 
 **Both of you must add the other.** Otherwise messages go in one direction only.
 
@@ -46,14 +48,25 @@ A moment later, each of you sees the other below **Bluetooth**, with the word **
    - **delivered:** it is on the other phone. That does not mean the person has read it.
    - **not confirmed** or **not delivered:** its 7 days ended without a confirmation. Pathweft no longer sends it.
 4. Tap your message to see when it was first sent, over what, and when the other phone confirmed it.
+5. Hold a message to reply to it, react to it, copy it or report it. Replies with a quote and reactions work in chats with one person; for reactions both phones need version 0.3.25 or later.
+
+To find an old message, tap **Search** in **Chats**. The search stays on your phone.
 
 In **Chats** a dot before each name shows who is in reach: filled, or an empty ring without a path. Is your friend out of reach? Leave Pathweft running. The message waits for up to 7 days and is sent when your phones meet again. Up to 16 messages can wait for one person. **Delete chat** is behind the three dots at the top right of a chat.
+
+## Far apart: internet chat
+
+Internet chat is on once you have agreed to the terms. When there is no path nearby, it carries your sealed messages through free public relays. The relays cannot read them, but they see your IP address and when you send or check for messages. You can turn it off in **Settings → Internet chat**.
+
+- **People you added in person:** there is nothing to do. If you both have internet chat on, your phones set it up by themselves when they meet.
+- **Someone far away:** tap **Add a person**, then **We’re far apart**, and send the invite link to that one person. It works once and for 24 hours. They open the link on their phone, or tap **Add a person**, then **I got an invite**, and paste it. Compare the safety code with each other in a call before you connect.
 
 ## 5. Make a group
 
 1. First, everyone adds everyone else as a contact (step 3).
 2. Tap **Chats**, then **New group** below your chats, and give it a name.
-3. Tap **Invite a person**. You can invite up to four people while their invitations wait, and invite more as they answer. Keep your phone close to each of theirs: an invitation goes only straight from one phone to the other, not through other devices.
+3. Tap **Invite a person**. You can invite up to four people while their invitations wait, and invite more as they answer. Keep your phone close to each of theirs: nearby, an invitation goes only straight from one phone to the other, not through other devices. If you are connected over the internet, it can also go through the relays, which takes longer.
+   A group can have up to 25 people nearby. Over the internet, groups of up to 8 work.
 4. The other person sees **1 group invitation waits for you** in **Chats** and on the Network screen, taps **Review**, then **Accept**.
 5. Wait on the group's page until each person is listed as a member. It updates by itself, and lists the invitations that still wait.
 6. Tap **Open chat**. In a group, tap your message to see who has it.
@@ -62,6 +75,7 @@ A member who was away gets the missed messages from any other member they meet, 
 
 ## Good to know
 
+- **What this test version sends us.** Test versions send the team sealed technical diagnostics, never your messages, names, contacts, keys or location. See the [privacy policy](https://pathweft.com/privacy).
 - **Phones pass messages on.** A phone between two others can carry their messages, but it cannot read them. That is how you reach someone who is too far away. Every phone with Pathweft does this; the Network page shows how many packets yours has passed on.
 - **Flight mode and Bluetooth.** If you switch Bluetooth off, Pathweft waits. It goes on by itself when you switch it on again.
 - **There is no backup.** Your identity, contacts and messages exist only on your phone. If you uninstall Pathweft or lose the phone, they are gone, and your friends have to add you again.

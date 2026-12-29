@@ -1,6 +1,6 @@
 # Group-only members and invitations
 
-E-7 part 2c design, 5 December 2026. Part 2a stores and resolves signed membership events. Part 2b adds network delivery between pinned contacts and is in review. This design uses D-23 as the integration baseline. Group messages, their shared mailbox labels, and E-13 snapshots are later work. [Project decisions](../PROJECT_PLAN.md) · [Node membership](groups-node.md) · [Group messages](group-messages-spec.md)
+E-7 part 2c design, 5 December 2026. Part 2a stores and resolves signed membership events. Part 2b adds network delivery between pinned contacts and is in review. This design uses D-23 as the integration baseline. Group messages, their shared mailbox labels, and E-13 snapshots are later work. Project decisions · [Node membership](groups-node.md) · [Group messages](group-messages-spec.md)
 
 ## Member identity and authority
 
@@ -44,7 +44,7 @@ Apply the existing local block list by exact node ID, even for group-only peers.
 
 The future group-message rules are explicit. D-6 keeps the blocker's own group text visible to fellow members, including the blocked member. D-17 provides a transport receipt for valid group-message copies and keeps a text-free signed stub on the blocker's device, with no app delivery or wake. Personal receipts and session acknowledgements remain suppressed under D-21 and E-35. A shared group label stays in place. A person who wants to stop sharing future group content can leave or ask an admin to remove the member. Extending a no-send rule to future group text or its receipts requires an owner decision that changes D-6 or D-17. Question 4 records the boundary. [Contacts](contacts.md) · [Group messages §6](group-messages-spec.md)
 
-On startup, `public_relay` must refuse personal group state, including pending invitations and unreadable group files. Report counts only. While running, refuse create, join, import, invite and key-confirmation paths before they write or do group work. Never run group intake, session setup or history workers there. Ordinary relaying of opaque packets continues. Mailbox pickup, feeds and strict-contact settings retain their D-21 treatment. A personal node can hold groups and can still relay under its usual settings. It cannot offer public relay mode while group state is present. [E-19](../PENDING.md) · [D-17 and D-21](../PROJECT_PLAN.md)
+On startup, `public_relay` must refuse personal group state, including pending invitations and unreadable group files. Report counts only. While running, refuse create, join, import, invite and key-confirmation paths before they write or do group work. Never run group intake, session setup or history workers there. Ordinary relaying of opaque packets continues. Mailbox pickup, feeds and strict-contact settings retain their D-21 treatment. A personal node can hold groups and can still relay under its usual settings. It cannot offer public relay mode while group state is present. E-19 · D-17 and D-21
 
 ## Group files and abuse bounds
 
@@ -52,7 +52,7 @@ Recommend applying D-17's 16 active-and-pending group limit to admission of dist
 
 Reuse the membership bounds. A group has at most 25 members. Each event cites a history capped at 1024 events and 255 per author, with the last 32 positions reserved for restrictive events. Hold at most 4096 events per group including the waiting buffer. The waiting limits are 64 events and 64 KiB per group, 16 per supplying peer and seven days. At the store bound evict the oldest rejected event first and report any gap. A copy claims an event ID only after its signature checks. E-13 keeps the version hint and addresses later compaction and removed-author flooding. It cannot restore missing evidence.
 
-Use D-23's separate allowances of 64 event batches and 64 summaries per sender and group per hour. Keep 20 malformed copies per hour and the one-hour pause for that sender in that group. Keep the summary page cursor, the eight-tip bound, replies of up to 12 events in batches of up to three, and one reply per peer and group per 10 seconds. Near-full history catch-up can take about five to six hours with the accepted pacing. The 64-place owner outbox keeps 32 places free of membership copies, with four live group batches per peer across groups and a 24-hour lifetime. Finished copies are cleared automatically. Reuse direct retry of the original sealed packet when its wrapper is too large. Apply cheap size, identity, authorization and rate checks before disk work, and never create rate entries for arbitrary unknown groups or peers. Questions 2, 5 and 6 cover bounds for the new paths. [Membership spec §§1, 7, 10](groups-membership-spec.md) · [D-19 through D-23](../PROJECT_PLAN.md)
+Use D-23's separate allowances of 64 event batches and 64 summaries per sender and group per hour. Keep 20 malformed copies per hour and the one-hour pause for that sender in that group. Keep the summary page cursor, the eight-tip bound, replies of up to 12 events in batches of up to three, and one reply per peer and group per 10 seconds. Near-full history catch-up can take about five to six hours with the accepted pacing. The 64-place owner outbox keeps 32 places free of membership copies, with four live group batches per peer across groups and a 24-hour lifetime. Finished copies are cleared automatically. Reuse direct retry of the original sealed packet when its wrapper is too large. Apply cheap size, identity, authorization and rate checks before disk work, and never create rate entries for arbitrary unknown groups or peers. Questions 2, 5 and 6 cover bounds for the new paths. [Membership spec §§1, 7, 10](groups-membership-spec.md) · D-19 through D-23
 
 ## Mutual admin removal after the queued copies are gone
 
@@ -60,7 +60,7 @@ If both admins remove each other while offline, each can believe the other is no
 
 Recommend owner-directed recovery for v1. First check an eligible member who can still exchange history, or an owner-held export. If each admin still has their own removal in their log, export the signed events with their available ancestors and exchange them through the owner. Provide a narrowly scoped owner repair import for an existing group if ordinary ingest cannot use the counterpart as a sender. Run the same size, signature, authority, ancestry and RESOLVE checks. It must accept signed evidence regardless of the former peer's current network eligibility and must create neither a new group file nor network access for that peer. Inspect the conflict and winner in `group show`. Apply normal resolution and then allow network repair only as the resulting membership permits.
 
-An automatic exchange limited to the two signed removal notices could be considered later. It needs a precise proof of the former peer's authority and a way to supply missing parents without opening history to removed members. Keep normal summaries current-member only. If no device or export holds an event or its required ancestry, an ID or digest cannot recover it. Report the missing evidence and the possibility of divergent local views. Where members cannot recover the history, owners can start a new group with a new signed create and agreed roster. Carry neither old message history nor admin rank into it automatically. Do not recreate a lost removal with a new signature or timestamp and call it the same event. Question 7 asks which repair path to ship. [D-19 and D-23](../PROJECT_PLAN.md) · [Membership spec §4](groups-membership-spec.md)
+An automatic exchange limited to the two signed removal notices could be considered later. It needs a precise proof of the former peer's authority and a way to supply missing parents without opening history to removed members. Keep normal summaries current-member only. If no device or export holds an event or its required ancestry, an ID or digest cannot recover it. Report the missing evidence and the possibility of divergent local views. Where members cannot recover the history, owners can start a new group with a new signed create and agreed roster. Carry neither old message history nor admin rank into it automatically. Do not recreate a lost removal with a new signature or timestamp and call it the same event. Question 7 asks which repair path to ship. D-19 and D-23 · [Membership spec §4](groups-membership-spec.md)
 
 ## Storage, interfaces and build order
 
@@ -1113,7 +1113,7 @@ so on a phone R is still not told.
    So a node that was removed, added again and then left still has its summaries answered, with
    the history up to its old removal. It held all of that already, and its summaries count
    against the usual allowance, so this is allowed (E-70 review L2).
-6. [D-81](groups-removal-return-design.md) covers a re-add or a removal that loses a conflict.
+6. D-81 covers a re-add or a removal that loses a conflict.
    Only a network batch that restores R triggers an immediate announcement to pinned R.
    A return through `Ingest` or a member’s own write that wins a conflict waits for the next link confirmation.
    After a restart the next link confirmation also works. R answers only a pinned, unblocked
@@ -1124,7 +1124,7 @@ so on a phone R is still not told.
 7. A removed member, or one who left, who still keeps the group cannot be invited again: the
    incoming offer is refused before acceptance (`invitation group admission changed`), and a join
    would refuse the existing file. Forgetting the group first works. E-83:
-   [design approved (D-82), to build after D-81](groups-reinvite-design.md).
+   design approved (D-82), to build after D-81.
 
 Tests include `queued_removal_is_cancelled_after_readmission`,
 `queued_removal_is_cancelled_after_rejection` and

@@ -16,7 +16,7 @@ Devices pass sealed messages on for each other and cannot read them. This is alw
 
 Pathweft is an active early-stage release for testing. Verified current capabilities are listed separately from future direction below.
 
-- **Android `0.3.25` (internal testing, no Google Play Services required):**
+- **Android `0.3.25` (tested by invited people through Google Play; the app itself needs no Google Play Services):**
   - 1:1 and private group chat (up to 25 members locally, up to 8 over internet chat), offline unread counts, mute, tappable links, private notifications (with optional names and Reply), message retraction, and search in all chats on the phone.
   - In chats with one person: replies with a quote, six reactions, and longer messages (up to 4,000 bytes, sent in parts).
   - Protected Links v1 (scrambled radio and LAN links) and experimental Double Ratchet forward secrecy on by default.
@@ -25,7 +25,7 @@ Pathweft is an active early-stage release for testing. Verified current capabili
   - Node Map, offline relay mailboxes and invites, and the app-access approval interface (up to 32 contacts per grant, plus Groups permission).
   - Internet chat over Nostr relays (on by default in the Android app once the terms are agreed, and can be turned off; automatically pairs nearby contacts who both have it on, and supports custom/self-hosted relays).
   - Direct-connection (iroh) tests (on by default in the Android app, and can be turned off; they carry test data only, and real chats keep the existing route while mobile-to-mobile connection rates are measured).
-  - Internal-testing diagnostic telemetry (required behind a launch pop-up in internal test builds; encrypted to the project, zero message text/names/keys/location, removed before public beta).
+  - Diagnostics for the test (required in test versions, after agreeing on the first screen; encrypted to the project; never message text, names, keys or location; removed before the public beta).
 - **Desktop and multi-machine:** `A ↔ B ↔ C` LAN relay works on macOS and Linux; Bluetooth LE relay works across Mac, Linux, and Android.
 - **Security and limits:** Pathweft uses established cryptographic primitives (`X25519`, `Ed25519`, `XSalsa20-Poly1305`, HKDF/HMAC-SHA256 via libsodium, plus NIP-44 v2 for the optional internet carrier). It has had informal reviews and parser fuzzing, **not** a formal independent cryptographic audit yet. Do not rely on Pathweft for sensitive or emergency messages. No iOS, LoRa, or full battery/range campaign yet.
 
@@ -33,9 +33,9 @@ Pathweft is an active early-stage release for testing. Verified current capabili
 
 *Planned direction — not yet built in `0.3.25`.*
 
-- **Wedge-first peer-to-peer networking:** grow from bounded crowds (campuses, meetups, and communities) toward everyday peer-to-peer apps where the internet is one path rather than the sole landlord.
-- **Nearby public channel and discovery:** an upcoming nearby-only public text channel using a temporary daily identity, followed by local-first discovery.
-- **Shared local helper for independent apps:** keep Pathweft as the shared local network service so independent community apps (starting with Estudely) can build on top with their own UI, bots, larger payloads, and community rooms.
+- **Nearby:** a public channel for short notes to the people around you, over Bluetooth and local Wi-Fi only. It is planned for the next version. Finding things and people nearby follows later.
+- **More apps on one network:** Pathweft stays the shared network service on the device, so that independent community apps (starting with Estudely) can build on it with their own look, larger messages and community rooms.
+- **From small crowds to everyday use:** start where people are in one place (campuses, meetups, communities) and grow toward everyday peer-to-peer apps, with the internet as one path among several.
 
 ## Run the local demos
 
@@ -58,6 +58,7 @@ cargo fmt --all -- --check
 Good starting points in this repository:
 
 - [Getting started on Android](docs/getting-started.md)
+- [Using Pathweft from your Android app](docs/app-library.md) (preview)
 - [Desktop commands and configuration](docs/desktop.md)
 - [Protocol, encryption, and limits](docs/protocol.md)
 - [Protected Links v1 specification](docs/protected-links-spec.md)
@@ -68,6 +69,8 @@ Good starting points in this repository:
 - [Relay mailbox guide](docs/relay-mailbox.md)
 - [App interface](docs/app-interface.md) and [app protocol (version 1, preview)](docs/app-protocol.md)
 - [Peer-to-peer reading list](docs/reading-list.md)
+
+The specifications are working documents. They name internal reports and numbered decisions (such as `E-82` or `D-74`) that are not part of this repository.
 
 ## Repository layout
 
@@ -85,8 +88,9 @@ Good starting points in this repository:
 | `crates/pathweft-cli` | The `pathweft` desktop node and command-line tool. |
 | `crates/pathweft-android` | JNI host that runs the Rust node inside the Android app. |
 | `crates/pathweft-ble` | Bluetooth LE link adapter (Linux BlueZ and macOS CoreBluetooth). |
-| `crates/pathweft-iroh-trial` | Opt-in direct-connection (iroh) trial crate. |
+| `crates/pathweft-iroh-trial` | Direct-connection (iroh) test crate. |
 | `android/app` | The Pathweft Android app (Kotlin: service, UI, radios). |
+| `android/app-library` | Kotlin library for apps that want to use Pathweft (preview, not published). |
 | `android/poc-chat` | Small chat app that uses Pathweft through app access. |
 | `android/approval-probe` | Test app for the owner-approval flow. |
 | `docs/` | Public specifications, guides, and the reading list. |
