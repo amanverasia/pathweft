@@ -11,7 +11,12 @@ Pathweft is a network made of the devices around you. It connects them over Blue
 
 ## 1. Install
 
-Pathweft is being tested by invited people. Open the invitation link that you got, accept the invitation, and install Pathweft from Google Play. Everyone you test with needs an invitation too.
+There are two ways to get the same app:
+
+- **From Google Play**, if you got an invitation: open the link, accept the invitation, and install Pathweft. Updates come by themselves.
+- **From GitHub**, without Google Play: download the `.apk` file from the [releases](https://github.com/amanverasia/pathweft/releases), open it, and allow the installation when Android asks. It does not update itself: come back for the next version and install it over the old one.
+
+Never uninstall Pathweft to update it. That deletes your identity, contacts and messages, and there is no backup.
 
 ## 2. Turn it on
 

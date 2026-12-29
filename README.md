@@ -16,7 +16,7 @@ Devices pass sealed messages on for each other and cannot read them. This is alw
 
 Pathweft is an active early-stage release for testing. Verified current capabilities are listed separately from future direction below.
 
-- **Android `0.3.26` (tested by invited people through Google Play; the app itself needs no Google Play Services):**
+- **Android `0.3.26` (test version: by invitation on Google Play, or as an [app file on GitHub](https://github.com/amanverasia/pathweft/releases); needs no Google Play Services; [getting started](docs/getting-started.md)):**
   - 1:1 and private group chat (up to 25 members locally, up to 8 over internet chat), offline unread counts, mute, tappable links, private notifications (with optional names and Reply), message retraction, and search in all chats on the phone.
   - In chats with one person: replies with a quote, six reactions, and longer messages (up to 4,000 bytes, sent in parts).
   - Nearby: a public channel for short notes to the people around you, over Bluetooth and local Wi-Fi only, never over the internet. Anyone nearby can read the notes; phones drop them after 6 hours. On by default, and can be turned off.
