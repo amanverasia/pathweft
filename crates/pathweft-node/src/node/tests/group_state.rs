@@ -37,6 +37,7 @@ fn config(directory: &TestDirectory) -> Config {
         protected_links: false,
         public_relay: false,
         adapter_socket: None,
+        nearby: false,
     }
 }
 

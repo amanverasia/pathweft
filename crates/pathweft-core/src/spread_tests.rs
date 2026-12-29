@@ -6108,3 +6108,106 @@ fn known_names_are_spared_only_inside_the_group_chosen_for_deletion() {
         "the honest neighbour's new-name messages took the flooder's deletions"
     );
 }
+
+/// What a screen shows, oldest first, by text.
+fn shown_texts(s: &Spread) -> Vec<String> {
+    s.visible_messages()
+        .iter()
+        .map(|m| m.text().to_owned())
+        .collect()
+}
+
+/// `item` for a message written at `W + sent`, which comes in at `W + at` with this age.
+fn come(s: &mut Spread, at: u64, m: &NearbyMessage, age: u16) {
+    let c = Clock {
+        mono_ms: at * 1000,
+        wall_secs: Some(u64::from(W) + at),
+    };
+    have(s, c, 1, m, 8, age);
+    item(s, c, 1, m, 8, age);
+    assert!(s.get(&m.id()).is_some(), "{} was not taken", m.text());
+}
+
+#[test]
+fn late_messages_stand_where_they_were_written() {
+    let (kite, moss) = (unique_ident(1), unique_ident(2));
+    let note = |who: &Identity, at: u32, text: &str| make_msg(who, W + at, "Kite", text);
+    let notes = [
+        note(&kite, 10, "one"),
+        note(&moss, 40, "two"),
+        note(&kite, 70, "three"),
+        note(&kite, 72, "four"),
+    ];
+    let mut s = sp(1);
+    up(&mut s, 0, 1, LinkMedium::Ble);
+    // Newest first, as a newcomer is offered them.
+    for m in notes.iter().rev() {
+        come(&mut s, 300, m, (300 - (m.sent_secs() - W)) as u16);
+    }
+    let written = ["one", "two", "three", "four"];
+    assert_eq!(shown_texts(&s), written);
+    // One that comes live goes to the end, and an old one that comes last does not.
+    come(&mut s, 310, &note(&moss, 310, "five"), 0);
+    come(&mut s, 320, &note(&moss, 20, "one and a half"), 300);
+    let written = ["one", "one and a half", "two", "three", "four", "five"];
+    assert_eq!(shown_texts(&s), written);
+
+    // The same after a restart ten minutes later.
+    let clock = Clock {
+        mono_ms: 0,
+        wall_secs: Some(u64::from(W) + 920),
+    };
+    let s = Spread::restore(s.export(320_000), 600, clock, Box::new(TestRng(2)));
+    assert_eq!(shown_texts(&s), written);
+}
+
+#[test]
+fn a_slow_link_does_not_turn_round_the_messages_of_one_author() {
+    let (kite, moss) = (unique_ident(1), unique_ident(2));
+    let note = |who: &Identity, at: u32, text: &str| make_msg(who, W + at, "Kite", text);
+    let mut s = sp(1);
+    up(&mut s, 0, 1, LinkMedium::Ble);
+    // The time on the way is in nobody's age: the first body needed 9 seconds longer.
+    come(&mut s, 300, &note(&kite, 104, "second"), 196);
+    come(&mut s, 309, &note(&kite, 100, "first"), 200);
+    assert_eq!(shown_texts(&s), ["first", "second"]);
+    // Somebody else's clock is not compared with it: Moss's is 30 seconds slow.
+    come(&mut s, 310, &note(&moss, 280, "answer"), 0);
+    assert_eq!(shown_texts(&s), ["first", "second", "answer"]);
+}
+
+#[test]
+fn a_false_time_does_not_hold_a_message_at_the_end_or_move_others() {
+    let (kite, moss, liar) = (unique_ident(1), unique_ident(2), unique_ident(3));
+    let note = |who: &Identity, at: u32, text: &str| make_msg(who, W + at, "Kite", text);
+    let mut s = sp(1);
+    up(&mut s, 0, 1, LinkMedium::Ble);
+    come(&mut s, 1_000, &note(&kite, 1_000, "one"), 0);
+    // Signed as far ahead as this clock takes, and one signed hours back: both arrive live.
+    let ahead = FUTURE_TOLERANCE_SECS as u32 - 5;
+    come(&mut s, 1_010, &note(&liar, 1_010 + ahead, "ahead"), 0);
+    come(&mut s, 1_020, &note(&moss, 1_020, "two"), 0);
+    // An old message with a false age of 0 stands where it came in, no later.
+    come(&mut s, 1_030, &note(&kite, 5, "old"), 0);
+    come(&mut s, 1_040, &note(&moss, 1_040, "three"), 0);
+    // The clock of this author was put back in between: the signed order would be wrong.
+    come(&mut s, 1_050, &note(&liar, 100, "put back"), 0);
+    come(&mut s, 1_060, &note(&kite, 1_060, "four"), 0);
+    let written = ["one", "ahead", "two", "old", "three", "put back", "four"];
+    assert_eq!(shown_texts(&s), written);
+}
+
+#[test]
+fn own_messages_keep_their_order_when_this_clock_is_put_back() {
+    let own = unique_ident(1);
+    let mut s = sp(1);
+    for (mono_s, wall, text) in [(10, 1_000, "one"), (40, 970, "two"), (70, 1_000, "three")] {
+        let clock = Clock {
+            mono_ms: mono_s * 1000,
+            wall_secs: Some(u64::from(W) + wall),
+        };
+        let message = make_msg(&own, W + wall as u32, "Kite", text);
+        s.handle(clock, Input::LocalMessage { message });
+    }
+    assert_eq!(shown_texts(&s), ["one", "two", "three"]);
+}

@@ -1646,6 +1646,38 @@ fn hello_binds_to_its_arrival_link_when_another_link_is_echoed() {
 }
 
 #[test]
+fn nearby_sign_is_first_in_heard_only_when_switched_on_and_clears_when_it_stops() {
+    let mut net = Net::simple(2);
+    let (la, lb) = net.connect(0, 1, LinkKind::Lan);
+    net.advance(2_000);
+    assert!(!net.nodes[0].d.nearby_capable(la), "off by default");
+    assert!(!net.nodes[1].d.nearby_capable(lb), "off by default");
+
+    net.nodes[0].d.set_nearby_enabled(true);
+    net.nodes[1].d.set_nearby_enabled(true);
+    net.advance(35_000);
+    assert!(net.nodes[0].d.nearby_capable(la));
+    assert!(net.nodes[1].d.nearby_capable(lb));
+    // The sign for this link is the first heard value of a greeting from the neighbour.
+    let b_code = net.nodes[1].d.link_code(lb).unwrap();
+    let a_code = net.nodes[0].d.link_code(la).unwrap();
+    assert!(net.nodes[0].sent.iter().any(|(link, frame)| {
+        *link == la
+            && matches!(frame, Frame::Hello { heard, .. }
+            if heard.first() == Some(&capability_echo(a_code, b_code))
+                && heard.len() <= MAX_HEARD)
+    }));
+    assert_eq!(net.nodes[0].d.peer_code(la), Some(b_code));
+    assert_eq!(net.nodes[1].d.peer_code(lb), Some(a_code));
+
+    // One side switching off stops its sign; the other's next greeting without it clears
+    // the capability there, so nothing new is sent to it any more.
+    net.nodes[1].d.set_nearby_enabled(false);
+    net.advance(35_000);
+    assert!(!net.nodes[0].d.nearby_capable(la));
+}
+
+#[test]
 fn bindings_expire_without_hellos() {
     let mut net = Net::simple(2);
     net.connect(0, 1, LinkKind::Lan);
@@ -3361,4 +3393,270 @@ fn full_rooms_stay_linked_while_phones_sleep_and_wake() {
             assert_eq!(net.neighbours(n), size - 1, "{size} phones, phone {n}");
         }
     }
+}
+
+/// A7 (review fix): the greet-back that teaches a neighbour our code after an
+/// unattributed greeting is limited per link. A neighbour cycling fresh codes every
+/// 100 ms must not be able to force a greeting flood (the ordinary new-neighbour
+/// reply is separately limited to one per second, so a handful is allowed).
+#[test]
+fn greet_back_per_link_is_limited_when_codes_cycle() {
+    let mut net = Net::simple(2);
+    let (la, _lb) = net.connect(0, 1, LinkKind::Lan);
+    net.advance(2_000);
+    let own = net.nodes[0].d.link_code(la).unwrap();
+    let mut hellos = 0;
+    for i in 0..20u8 {
+        let code = Code([i + 40; 16]);
+        let now = net.now + u64::from(i) * 100;
+        let outs = net.nodes[0].d.handle(
+            now,
+            Input::Frame {
+                link: None,
+                frame: Frame::Hello {
+                    link: code,
+                    heard: vec![echo(&own, &code)],
+                    powered: true,
+                },
+            },
+        );
+        hellos += outs
+            .iter()
+            .filter(|o| {
+                matches!(
+                    o,
+                    Output::Send {
+                        frame: Frame::Hello { .. },
+                        ..
+                    }
+                )
+            })
+            .count();
+    }
+    assert!(
+        hellos <= 4,
+        "greet-backs flooded by cycling codes: {hellos} in 2 s"
+    );
+}
+
+/// Item 3b (third review): the greet-back that records `theirs` for an
+/// unattributed greeting runs only with Nearby enabled. With it off, no
+/// `theirs` is recorded there and no extra greeting goes out (the pre-Nearby
+/// behaviour); with it on, the reply names the neighbour at once.
+#[test]
+fn greet_back_only_when_nearby_enabled() {
+    let mut net = Net::simple(3);
+    let (la, _lb) = net.connect(0, 1, LinkKind::Lan);
+    let (lc, _ld) = net.connect(0, 2, LinkKind::Lan);
+    net.advance(2_000);
+    let d = &mut net.nodes[0].d;
+    let own_a = d.link_code(la).unwrap();
+    let own_c = d.link_code(lc).unwrap();
+    let code = Code([77; 16]);
+    let hello = |heard: Vec<Code>| Input::Frame {
+        link: None,
+        frame: Frame::Hello {
+            link: code,
+            heard,
+            powered: true,
+        },
+    };
+    // An unattributed greeting echoing link C binds the code there; a second
+    // one (no longer new) is where the greet-back would fire.
+    let now = net.now;
+    let _ = own_a;
+    d.handle(now, hello(vec![echo(&own_c, &code)]));
+    let outs = d.handle(now + 100, hello(vec![echo(&own_c, &code)]));
+    let greeted_c = outs
+        .iter()
+        .any(|o| matches!(o, Output::Send { link, frame: Frame::Hello { .. }, .. } if *link == lc));
+    assert_ne!(
+        d.peer_code(lc),
+        Some(code),
+        "with Nearby off, unattributed greet-back must not set theirs"
+    );
+    assert!(
+        !greeted_c,
+        "with Nearby off, no greet-back greeting may be sent"
+    );
+
+    // With Nearby enabled, the same greeting records theirs and greets at once.
+    d.set_nearby_enabled(true);
+    let outs = d.handle(now + 200, hello(vec![echo(&own_c, &code)]));
+    assert_eq!(d.peer_code(lc), Some(code));
+    assert!(
+        outs.iter().any(|o| {
+            matches!(o, Output::Send { link, frame: Frame::Hello { .. }, .. } if *link == lc)
+        }),
+        "with Nearby enabled, the greet-back greeting must go out at once"
+    );
+}
+
+/// What an engine with Nearby off puts out for a fixed script: a second engine as a
+/// neighbour, a neighbour that signs its greetings for Nearby, greetings with no known
+/// arrival link, and a link that comes again.
+/// No route search: its sealed part takes libsodium's own randomness. Everything random comes from `TestRng`.
+fn nearby_off_transcript() -> String {
+    use std::fmt::Write as _;
+    let identity = |seed| Identity::from_seed([seed; 32]).unwrap();
+    let (me, other) = (identity(1), identity(2));
+    let engine = |own: &Identity, contact: &Identity, seed| {
+        Discovery::new(
+            own,
+            [contact.public_key()],
+            true,
+            true,
+            Default::default(),
+            Box::new(TestRng(seed)),
+        )
+        .unwrap()
+    };
+    let mut a = engine(&me, &other, 11);
+    let mut b = engine(&other, &me, 22);
+    let (l0, l1, l2) = (LinkId(0), LinkId(1), LinkId(2));
+    let mut log = String::new();
+    let mut to_a: Vec<Input> = vec![
+        Input::LinkUp {
+            link: l0,
+            kind: LinkKind::Lan,
+            handshake: None,
+        },
+        Input::LinkUp {
+            link: l1,
+            kind: LinkKind::Ble,
+            handshake: Some(Handshake {
+                binding: LinkBinding::for_test(5),
+                dialled: true,
+            }),
+        },
+        Input::LinkUp {
+            link: l2,
+            kind: LinkKind::Lan,
+            handshake: None,
+        },
+    ];
+    let mut to_b: Vec<Input> = vec![Input::LinkUp {
+        link: l0,
+        kind: LinkKind::Lan,
+        handshake: None,
+    }];
+    let (signing, unattributed) = (Code([31; 16]), Code([32; 16]));
+    for step in 0..1_200u64 {
+        let now = 1_000 + step * 100;
+        // The neighbour that signs for Nearby, on the radio link.
+        if step % 50 == 3
+            && let Some(own) = a.link_code(l1)
+        {
+            to_a.push(Input::Frame {
+                link: Some(l1),
+                frame: Frame::Hello {
+                    link: signing,
+                    heard: vec![
+                        crate::nearby::capability_echo(signing, own),
+                        echo(&own, &signing),
+                    ],
+                    powered: true,
+                },
+            });
+        }
+        // Greetings whose arrival link the node does not know.
+        if step % 70 == 7 {
+            let own = a.link_code(l2).unwrap();
+            to_a.push(Input::Frame {
+                link: None,
+                frame: Frame::Hello {
+                    link: unattributed,
+                    heard: vec![
+                        crate::nearby::capability_echo(unattributed, own),
+                        echo(&own, &unattributed),
+                    ],
+                    powered: true,
+                },
+            });
+        }
+        // The radio link goes and comes again.
+        if step == 800 {
+            to_a.push(Input::LinkDown { link: l1 });
+        }
+        if step == 850 {
+            to_a.push(Input::LinkUp {
+                link: l1,
+                kind: LinkKind::Ble,
+                handshake: Some(Handshake {
+                    binding: LinkBinding::for_test(6),
+                    dialled: true,
+                }),
+            });
+        }
+        to_a.push(Input::Tick);
+        to_b.push(Input::Tick);
+        let (mut next_a, mut next_b) = (Vec::new(), Vec::new());
+        for input in to_a.drain(..) {
+            for output in a.handle(now, input) {
+                match output {
+                    Output::Send { link, frame } => {
+                        let bytes = frame.to_bytes().unwrap();
+                        writeln!(log, "{now} send {} {}", link.0, hex(&bytes)).unwrap();
+                        if link == l0 {
+                            next_b.push(Input::Frame {
+                                link: Some(l0),
+                                frame,
+                            });
+                        }
+                    }
+                    output => writeln!(log, "{now} {output:?}").unwrap(),
+                }
+            }
+        }
+        for input in to_b.drain(..) {
+            for output in b.handle(now, input) {
+                if let Output::Send { link, frame } = output
+                    && link == l0
+                {
+                    next_a.push(Input::Frame {
+                        link: Some(l0),
+                        frame,
+                    });
+                }
+            }
+        }
+        to_a = next_a;
+        to_b = next_b;
+    }
+    log
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// With Nearby off the engine puts out, byte for byte, what it did before Nearby.
+/// The recording was made on main at 3221e4e0: `nearby_off_transcript` and its
+/// helper were added unchanged to this file there, and a throwaway test wrote the
+/// returned text to the file (three runs, identical).
+#[test]
+fn with_nearby_off_the_engine_behaves_as_recorded_on_main() {
+    let recorded = include_str!("../testdata/discovery_nearby_off.txt");
+    assert_eq!(nearby_off_transcript(), recorded);
+}
+
+#[test]
+fn with_nearby_off_a_signed_greeting_is_not_looked_at() {
+    let mut net = Net::simple(2);
+    let (la, _lb) = net.connect(0, 1, LinkKind::Lan);
+    net.advance(2_000);
+    let own = net.nodes[0].d.link_code(la).unwrap();
+    let code = net.nodes[0].d.peer_code(la).unwrap();
+    net.nodes[0].d.handle(
+        net.now,
+        Input::Frame {
+            link: Some(la),
+            frame: Frame::Hello {
+                link: code,
+                heard: vec![capability_echo(code, own), echo(&own, &code)],
+                powered: true,
+            },
+        },
+    );
+    assert!(!net.nodes[0].d.nearby_capable(la));
 }

@@ -3,12 +3,6 @@
     <string name="settings_title">Settings</string>
     <string name="settings_start_by_itself">Start by itself</string>
     <string name="settings_start_by_itself_text">Also after the phone restarts</string>
-    <string name="settings_find_paths">Find paths by itself</string>
-    <string name="settings_find_paths_text">Asks devices nearby for a way to your people</string>
-    <string name="settings_protect_links">Protect every link</string>
-    <string name="settings_protect_links_text">Encrypts each hop. Devices without it are refused</string>
-    <string name="settings_change_keys">Change keys as you write</string>
-    <string name="settings_change_keys_text">Experimental, not yet checked by outside experts</string>
     <string name="settings_show_names">Show names in notifications</string>
     <string name="settings_show_names_text">Says who wrote, never what. You can then reply from the notification. Apps that may read your notifications, or a watch, see the names too.</string>
     <string name="settings_keep_running">Keep Pathweft running</string>
@@ -24,6 +18,7 @@
     <string name="settings_keep_running_failed">Could not open Android settings. Try again.</string>
 
     <string name="settings_blocked">Blocked people</string>
+    <string name="settings_nearby">Nearby</string>
     <string name="settings_none">None</string>
     <plurals name="settings_blocked_people">
         <item quantity="one">%1$d person</item>
@@ -67,9 +62,6 @@
     <string name="settings_busy">Pathweft is busy. Try again.</string>
     <string name="settings_not_saved">Pathweft could not save this choice. Try again.</string>
     <string name="settings_back">Back</string>
-    <string name="settings_keys_off_title">Stop changing keys as you write?</string>
-    <string name="settings_keys_turn_off">Turn off</string>
-    <string name="settings_keys_keep_on">Keep on</string>
     <string name="settings_internet">Internet chat</string>
     <string name="settings_internet_off">Off. For people far away</string>
     <string name="settings_internet_open_spoken">%1$s, %2$s. Opens internet settings.</string>

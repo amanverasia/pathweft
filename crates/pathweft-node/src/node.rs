@@ -13,8 +13,9 @@ use crate::mailbox::{
 use crate::outbox::{self, DeliveryState, Failure, Outbox};
 use crate::protected::{
     AdapterEnded, AdapterHello, AdapterNeighbour, AdapterRole, AdapterTransport,
-    BLE_HANDSHAKE_TIMEOUT, DuplexOutcome, LINK_SEND_QUEUE, LinkClass, LinkContext, LinkPool,
-    OutboundHandle, PoolKey, ProtectedStream, TCP_HANDSHAKE_TIMEOUT, run_duplex_link,
+    BLE_HANDSHAKE_TIMEOUT, DuplexOutcome, LINK_LOW_SEND_QUEUE, LINK_SEND_QUEUE, LinkClass,
+    LinkContext, LinkPool, OutboundHandle, PoolKey, ProtectedStream, TCP_HANDSHAKE_TIMEOUT,
+    run_duplex_link,
 };
 use crate::sessions::{
     ContactGuard, FirstFlight, Label, MAX_SESSIONS, PEER_SILENT_AFTER, PendingCreated,
@@ -63,6 +64,7 @@ mod groupnet;
 mod invitations;
 mod lan;
 mod long_text;
+mod nearby;
 mod network_view;
 mod personal_chat;
 mod reactions;
@@ -89,6 +91,8 @@ pub(crate) const MAX_CONTACTS: usize = 256;
 const DROPS_PAGE: usize = 64;
 const MAX_DISCOVERY_LINKS: usize = 16;
 const DISCOVERY_TICK: Duration = Duration::from_millis(250);
+/// How often Nearby cleans up when discovery, which otherwise ticks it, is off.
+const NEARBY_ALONE_TICK: Duration = Duration::from_secs(60);
 const DISCOVERY_STATE_LIMIT: usize = 256 * 1024;
 const MAX_DISCOVERY_STEPS: usize = 16;
 /// E-43: a new protected link or a changed usable route bypasses the activity cooldown for a
@@ -230,6 +234,11 @@ pub struct Config {
     /// Private 0600 Unix socket where local raw-pipe BLE adapters attach when `protected_links` is true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter_socket: Option<PathBuf>,
+    /// The Nearby public channel (docs/nearby-design.md). One switch for the whole feature:
+    /// off by default, so with it off no greeting carries the Nearby sign and no Nearby
+    /// frame is ever sent. The main agent turns it on for a release.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nearby: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -665,6 +674,8 @@ struct Stepped {
     outputs: Vec<Output>,
     sending: Vec<Sending>,
     new_neighbour: bool,
+    /// Discovery links a frame was queued on in this step (for Nearby PrivateActivity).
+    sent_links: Vec<LinkId>,
 }
 
 type SentFuture = std::pin::Pin<Box<dyn Future<Output = bool> + Send>>;
@@ -734,6 +745,7 @@ impl DiscoveryRuntime {
             counters,
             Box::new(SodiumRandom),
         )?;
+        engine.set_nearby_enabled(config.nearby);
         for &key in &config.mailbox_route_contacts {
             engine.add_contact(key);
         }
@@ -1230,6 +1242,11 @@ pub(crate) struct State {
     mailbox_route_key: Option<PublicKey>,
     mailbox_route_contacts: RwLock<HashSet<NodeId>>,
     feeds: Option<Arc<FeedRuntime>>,
+    /// Nearby public channel state; `None` unless the `nearby` switch is on.
+    nearby: Option<Arc<nearby::NearbyRuntime>>,
+    /// Host UTC offset override for Nearby day keys (B9); `i32::MIN` = unset, fall
+    /// back to the delivery check's reported offset.
+    utc_offset: std::sync::atomic::AtomicI32,
     /// Present only when the `forward_secrecy` switch is on.
     sessions: Option<SessionStore>,
     disabled_session_store: Option<SessionStore>,
@@ -1241,6 +1258,8 @@ pub(crate) struct State {
     peer_silent_notified: Mutex<HashSet<(NodeId, u32)>>,
     /// Minimum age of a live Hello before another contact may preempt it (tests lower it).
     hello_preempt_min_age_ms: AtomicU64,
+    /// Contacts who had an offer of a hello key since this start, or for whom one was still waiting.
+    hello_offered: Mutex<HashSet<NodeId>>,
     /// Resets sent in the last 10 minutes, keyed by peer, scope and failed ratchet key.
     reset_sent: Mutex<HashMap<ResetKey, SentReset>>,
     /// Accepted restart first flights per contact in the last rolling hour (max 4, memory only).
@@ -1442,6 +1461,13 @@ impl State {
             .as_ref()
             .map(|settings| FeedRuntime::open(settings, &config.name, events.clone()))
             .transpose()?;
+        let nearby_rt = if config.nearby {
+            Some(Arc::new(nearby::NearbyRuntime::open(config, &identity)?))
+        } else {
+            // Item 10: with Nearby off, yesterday's saved day keys go too.
+            nearby::NearbyRuntime::discard_saved(config);
+            None
+        };
         let identity = Arc::new(identity);
         if let Some(feeds) = &feeds
             && config.protected_links
@@ -1611,12 +1637,15 @@ impl State {
             mailbox_route_key: config.mailbox_route.as_ref().map(|route| route.relay_key),
             mailbox_route_contacts: RwLock::new(mailbox_route_contacts),
             feeds,
+            nearby: nearby_rt,
+            utc_offset: std::sync::atomic::AtomicI32::new(i32::MIN),
             sessions,
             disabled_session_store,
             hello_wake: Notify::new(),
             plain_notified: Mutex::new(HashSet::new()),
             peer_silent_notified: Mutex::new(HashSet::new()),
             hello_preempt_min_age_ms: AtomicU64::new(HELLO_PREEMPT_MIN_AGE_MS),
+            hello_offered: Mutex::new(HashSet::new()),
             reset_sent: Mutex::new(HashMap::new()),
             restart_accepted: Mutex::new(HashMap::new()),
             share_full_reported: Mutex::new(HashSet::new()),
@@ -2099,8 +2128,63 @@ impl State {
         tcp: Option<DiscoveryTcpArrival>,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
         Box::pin(async move {
+            // Nearby frames (`PWNK` proof, `PWN1` spread) are told apart before JSON is
+            // parsed, like the group probe. They only ever travel on a bound discovery
+            // link; anything else carrying the magic is dropped here.
+            // With Nearby off they are any other unreadable frame.
+            if self.nearby.is_some()
+                && (bytes.starts_with(b"PWNK")
+                    || bytes.starts_with(pathweft_core::spread::PWN1_MAGIC))
+            {
+                // Nearby travels only on protected links (A2/A4): a frame with no link
+                // context (plain TCP) is dropped before it can count as arrival or be
+                // credited to any discovery link.
+                let Some(ctx) = link else {
+                    return Ok(());
+                };
+                let sender_code = if bytes.starts_with(b"PWNK") {
+                    bytes.get(5..21)
+                } else {
+                    bytes.get(4..20)
+                }
+                .and_then(|raw| <[u8; 16]>::try_from(raw).ok())
+                .map(pathweft_core::discovery::Code);
+                let arrived = ctx
+                    .discovery_link()
+                    .or_else(|| tcp.and_then(|t| self.discovery.as_ref()?.tcp_arrival(t)))
+                    .or_else(|| {
+                        // Sender-code resolution only inside a protected TCP
+                        // arrival, and only for a link at the arrival IP (4).
+                        match tcp {
+                            Some(DiscoveryTcpArrival::Accepted(ip)) => {
+                                sender_code.and_then(|c| self.nearby_resolve_sender(c, ip))
+                            }
+                            _ => None,
+                        }
+                    });
+                if let Some(link) = arrived
+                    && self.nearby_frame(link, bytes, Some(ctx))
+                {
+                    self.discovery_arrived(link);
+                }
+                return Ok(());
+            }
             match parse_network_frame(bytes)? {
                 NetworkFrame::Legacy(packet) => {
+                    if let Some(link) = link.and_then(LinkContext::discovery_link) {
+                        // Recorded without the Nearby lock: a private frame
+                        // never waits for a status, a read or a save.
+                        self.nearby_note_activity(link);
+                        // A link carrying private messages must not look silent to
+                        // discovery (3c). Only with Nearby enabled: with it off
+                        // the wire behaviour is exactly as before.
+                        if self.nearby.is_some()
+                            && let Some(rt) = &self.discovery
+                        {
+                            let mut engine = rt.engine.lock().unwrap();
+                            engine.note_activity(link, rt.now());
+                        }
+                    }
                     let arrival = self.legacy_arrival_over(&packet, link);
                     self.received_on_over(packet, link, arrival).await
                 }
@@ -2119,6 +2203,9 @@ impl State {
                             .is_some_and(|rt| rt.local_demo(from))
                     {
                         return Ok(());
+                    }
+                    if let Some(link) = arrived {
+                        self.nearby_note_activity(link);
                     }
                     self.discovery_frame(arrived, frame).await
                 }
@@ -2215,6 +2302,17 @@ impl State {
         }
         status["invitations"] = self.invitations.status();
         status
+    }
+
+    /// The host UTC offset for Nearby day keys: the recorded override if the host set
+    /// one (B9, also when the delivery check is off), else the check device's offset.
+    fn utc_offset_secs(&self) -> i32 {
+        let stored = self.utc_offset.load(Ordering::Relaxed);
+        if stored == i32::MIN {
+            self.check.utc_offset_secs()
+        } else {
+            stored
+        }
     }
 
     fn status(&self) -> Value {
@@ -2489,6 +2587,7 @@ impl State {
     async fn transmit(&self, packet: &Envelope, hop: RouteHop, relay: bool) -> Result<()> {
         if self.protected_links {
             let bytes = serde_json::to_vec(packet)?;
+            self.nearby_private_addr(hop.via);
             self.links
                 .send_hop(hop.via, hop.expected_peer, bytes)
                 .await?;
@@ -2502,7 +2601,7 @@ impl State {
             );
             return Ok(());
         }
-        timeout(IO_TIMEOUT, async {
+        let sent = timeout(IO_TIMEOUT, async {
             let stream = TcpStream::connect(hop.via)
                 .await
                 .context("connect to next hop")?;
@@ -2510,7 +2609,11 @@ impl State {
                 .await
         })
         .await
-        .context("next-hop connection/write timed out")?
+        .context("next-hop connection/write timed out")?;
+        if sent.is_ok() {
+            self.nearby_private_addr(hop.via);
+        }
+        sent
     }
 
     async fn transmit_protected_handle(
@@ -2538,6 +2641,7 @@ impl State {
         if !relay && !block_exempt {
             self.refuse_blocked(&packet.destination)?;
         }
+        self.nearby_private_addr(via);
         handle.send_frame(bytes).await?;
         if relay {
             self.counters.forwarded.fetch_add(1, Ordering::Relaxed);
@@ -2797,6 +2901,12 @@ impl State {
             }
             let relaying = matches!(input, Input::Frame { .. });
             let stepped = self.step(input);
+            let sent_links = stepped.sent_links.clone();
+            // Activity first (B5): the neighbour can react to the frame itself
+            // before our own send path finishes carrying it out.
+            for link in sent_links {
+                self.nearby_note_activity(link);
+            }
             self.carry_out(stepped, relaying, queue, summary).await;
         }
     }
@@ -2910,11 +3020,42 @@ impl State {
     /// `outputs`: its caller checks the link first. A question that is due in the same step is
     /// sent like any other frame.
     fn step(&self, input: Input) -> Stepped {
+        self.step_if(input, false)
+    }
+
+    /// Bring up a link at start, unless the engine already has it up. An adapter
+    /// whose slot equals a configured address shares that entry, and its attach has
+    /// then brought the link up with the handshake; a second bring-up would lose it.
+    async fn bring_up_at_start(&self, link: LinkId, kind: LinkKind) {
+        let handshake = None;
+        let stepped = self.step_if(
+            Input::LinkUp {
+                link,
+                kind,
+                handshake,
+            },
+            true,
+        );
+        let (mut queue, mut summary) = (VecDeque::new(), Summary::default());
+        self.carry_out(stepped, false, &mut queue, &mut summary)
+            .await;
+        self.discover_queue(&mut queue, &mut summary).await;
+    }
+
+    /// [`State::step`]; with `only_new`, a `LinkUp` for a link that is already up
+    /// does nothing (checked under the engine lock).
+    fn step_if(&self, input: Input, only_new: bool) -> Stepped {
         let Some(rt) = &self.discovery else {
             return Stepped::default();
         };
         let keep_hop = matches!(input, Input::SendEnvelope { .. });
         let mut engine = rt.engine.lock().unwrap();
+        if only_new
+            && let Input::LinkUp { link, .. } = &input
+            && engine.link_kind(*link).is_some()
+        {
+            return Stepped::default();
+        }
         let now = rt.now();
         let (bound, before) = (engine.bound_links(now), engine.routes(now));
         let link_changed = match &input {
@@ -2952,6 +3093,12 @@ impl State {
             ..Stepped::default()
         };
         for output in outputs {
+            if let Output::Send { link, frame } = &output
+                && matches!(frame, Frame::Hop { .. })
+                && !frame.is_question()
+            {
+                stepped.sent_links.push(*link);
+            }
             match output {
                 Output::Send { link, frame }
                     if !(keep_hop
@@ -7634,6 +7781,19 @@ impl State {
                 }
                 Err(error) => Err(error),
             },
+            Request::NearbyStatus => self.nearby_status(),
+            Request::NearbyRead { after, limit } => self.nearby_read(after, limit),
+            Request::NearbyMarkRead { seq } => self.nearby_mark_read(seq),
+            Request::NearbySetName { name } => self.nearby_set_name(&name),
+            Request::NearbySetUtcOffset { utc_offset_secs } => {
+                self.nearby_set_utc_offset(utc_offset_secs)
+            }
+            Request::NearbySeenNewDay => self.nearby_seen_new_day(),
+            Request::NearbySend { text } => self.nearby_send(&text),
+            Request::NearbyBlock { author } => self.nearby_block_saved(&author, true).await,
+            Request::NearbyUnblock { author } => self.nearby_block_saved(&author, false).await,
+            Request::NearbyBlocked => self.nearby_blocked(),
+            Request::NearbyReportText { id } => self.nearby_report_text(&id),
             Request::Status => Ok(self.status()),
             Request::Network {
                 after,
@@ -8372,6 +8532,8 @@ impl State {
     }
 
     /// Decide for one contact: issue its first key, or queue its newest unacknowledged key again.
+    /// A contact who never answered with the protocol is offered the newest key once per start,
+    /// also if they confirmed it.
     /// Returns `Some(preempted)` when a Hello was queued. When the caps block it (`blocked`), a
     /// contact that was never offered a Hello may preempt the oldest live Hello of another
     /// contact (never one queued earlier in this pass, never one to a never-offered contact,
@@ -8437,7 +8599,14 @@ impl State {
                 crate::sessions::KeyInfo::new_unqueued(issue, now_ms)
             }
         };
-        if newest.acked {
+        // A contact with the switch off confirms an offer and throws it away, and this node drops
+        // its own waiting offers when it starts with the switch off. So a contact who has never
+        // shown that they know the protocol gets the newest key once more after each start: the
+        // same key, which changes nothing for a contact who has it (E-119).
+        let again = newest.last_queued_ms.is_some()
+            && !sessions.view(contact).peer_speaks_protocol
+            && !self.hello_offered.lock().unwrap().contains(&contact);
+        if newest.acked && !again {
             return Ok(None);
         }
         if victim.is_some() && newest.last_queued_ms.is_some() {
@@ -8454,11 +8623,14 @@ impl State {
         // Any live Hello to this contact counts, even one whose envelope id was not recorded
         // (a crash between queueing and noting it): never two at once.
         if live_to_contact || newest.envelopes.iter().any(|id| live.contains(id)) {
+            // The one that waits is the offer of this start.
+            self.hello_offered.lock().unwrap().insert(contact);
             return Ok(None);
         }
-        if newest
-            .last_queued_ms
-            .is_some_and(|last| now_ms.saturating_sub(last) < HELLO_REQUEUE_MS)
+        if !again
+            && newest
+                .last_queued_ms
+                .is_some_and(|last| now_ms.saturating_sub(last) < HELLO_REQUEUE_MS)
         {
             return Ok(None);
         }
@@ -8493,6 +8665,7 @@ impl State {
         sessions
             .note_hello_queued(contact, newest.id, envelope_id, now_ms)
             .await?;
+        self.hello_offered.lock().unwrap().insert(contact);
         self.emit("queued", summary);
         self.outbox_wake.notify_one();
         Ok(Some(victim.is_some()))
@@ -11001,6 +11174,9 @@ impl Node {
         #[cfg(not(test))]
         let _ = quiet_catchup;
         let state = Arc::new(state);
+        if let Some(runtime) = state.nearby.as_ref() {
+            runtime.bind_state(Arc::downgrade(&state));
+        }
         // delivery check (D-94): install any injected owner key, then clean up check messages
         // a crash left in the inbox before the first packet is served.
         if let Some(key) = check_key {
@@ -11067,6 +11243,14 @@ impl Node {
     #[cfg(test)]
     pub(crate) fn tick_discovery_clock(&self, ms: u64) -> bool {
         self.state.tick_discovery_clock(ms)
+    }
+
+    /// Record the host's UTC offset (seconds) for Nearby day keys, independent of the
+    /// delivery check (B9).
+    pub fn set_utc_offset_secs(&self, offset: i32) {
+        self.state
+            .utc_offset
+            .store(offset.clamp(-86_400, 86_400), Ordering::Relaxed);
     }
 
     pub fn status(&self) -> Value {
@@ -11311,6 +11495,7 @@ impl Node {
         // running past shutdown (Low).
         self.state.direct_stop_all();
         self.state.save_reached();
+        self.state.nearby_save_at_stop().await;
         Ok(())
     }
 }
@@ -11748,18 +11933,50 @@ async fn handle_protected_tcp(
         }
     };
     let (stream, session) = link.into_parts();
-    let (tx, rx) = mpsc::channel(1);
+    // With Nearby on, an accepted protected link also gets a real handle with a low
+    // queue (B4), so a neighbour that only ever dials in can be sent Nearby frames on
+    // the connection it opened, overtaken by private frames as usual. With Nearby off
+    // nothing is ever sent on it: the queue of 1 is only kept open.
+    let places = if state.nearby.is_some() {
+        LINK_SEND_QUEUE
+    } else {
+        1
+    };
+    let (tx, rx) = mpsc::channel(places);
+    let (mut inbound_handle, mut low_rx, mut tx_keepalive) = (None, None, None);
+    if state.nearby.is_some() {
+        let (low_tx, receiver) = mpsc::channel(LINK_LOW_SEND_QUEUE);
+        low_rx = Some(receiver);
+        let handle = OutboundHandle::new_with_low(
+            state.links.next_link_id(),
+            None,
+            tx,
+            low_tx,
+            TCP_HANDSHAKE_TIMEOUT,
+            context.clone(),
+        );
+        if let Some(ip) = peer_ip {
+            state.links.register_inbound(ip, handle.clone());
+        }
+        inbound_handle = Some(handle);
+    } else {
+        tx_keepalive = Some(tx);
+    }
     let state_for_task = state.clone();
     let task = tokio::spawn(async move {
         let _permit = est_permit;
         let _ip_slot = ip_slot;
-        let _tx_keepalive = tx;
+        let _tx_keepalive = tx_keepalive;
+        let inbound_id = inbound_handle.as_ref().map(OutboundHandle::id);
+        // Holds the queue open for as long as the link lasts.
+        let _inbound_handle = inbound_handle;
         let state_reader = state_for_task.clone();
         let lan_only = lifetime.is_some();
         let session_task = run_duplex_link(
             stream,
             session,
             rx,
+            low_rx,
             TCP_HANDSHAKE_TIMEOUT,
             state_for_task.links.shutdown_receiver(),
             move |frame| {
@@ -11786,9 +12003,17 @@ async fn handle_protected_tcp(
         );
         let outcome = tokio::select! {
             biased;
-            _ = lan::ended(lifetime) => return,
+            _ = lan::ended(lifetime) => {
+                if let Some(id) = inbound_id {
+                    state_for_task.links.unregister_inbound(id);
+                }
+                return;
+            }
             result = session_task => result,
         };
+        if let Some(id) = inbound_id {
+            state_for_task.links.unregister_inbound(id);
+        }
         if let DuplexOutcome::Aborted(err) = outcome
             && !state_for_task.links.is_shutting_down()
         {
@@ -11878,11 +12103,13 @@ async fn handle_adapter_conn(
     state.register_link(&context);
     let (stream, session) = protected.into_parts();
     let (tx, rx) = mpsc::channel(LINK_SEND_QUEUE);
+    let (low_tx, low_rx) = mpsc::channel(LINK_LOW_SEND_QUEUE);
     let id = state.links.next_link_id();
-    let handle = OutboundHandle::new(
+    let handle = OutboundHandle::new_with_low(
         id,
         peer_identity,
         tx,
+        low_tx,
         BLE_HANDSHAKE_TIMEOUT,
         context.clone(),
     );
@@ -11936,6 +12163,7 @@ async fn handle_adapter_conn(
         stream,
         session,
         rx,
+        Some(low_rx),
         BLE_HANDSHAKE_TIMEOUT,
         state.links.shutdown_receiver(),
         move |frame| {
@@ -11979,6 +12207,18 @@ async fn handle_adapter_conn(
         state.links.record_aborted(&attach.slot, &err);
     }
     state.emit("adapter_link_down", json!({"slot": attach.slot}));
+}
+
+/// The links the background discovery job brings up itself: the TCP ones. This runs
+/// some time after the node started, so an adapter link may be attached by then. That
+/// attach brings its link up with the handshake; doing it again here, without one,
+/// would give the link a new code and lose the handshake.
+fn links_to_bring_up_at_start(links: &[DiscoveryLinkEntry]) -> Vec<(LinkId, LinkKind)> {
+    links
+        .iter()
+        .filter(|entry| matches!(entry.target, DiscoveryTarget::Tcp { .. }))
+        .map(|entry| (entry.id, LinkKind::from(entry.kind)))
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -12053,28 +12293,17 @@ async fn serve(
     });
     if let Some(rt) = &state.discovery {
         let node = state.clone();
-        let links: Vec<_> = rt
-            .links
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|entry| (entry.id, LinkKind::from(entry.kind)))
-            .collect();
+        let links = links_to_bring_up_at_start(&rt.links.lock().unwrap());
         background_jobs.spawn(async move {
             for (link, kind) in links {
-                let handshake = None;
-                node.discover(Input::LinkUp {
-                    link,
-                    kind,
-                    handshake,
-                })
-                .await;
+                node.bring_up_at_start(link, kind).await;
             }
             let mut ticks = interval(DISCOVERY_TICK);
             ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
             loop {
                 ticks.tick().await;
                 node.discover(Input::Tick).await;
+                node.nearby_tick().await;
                 if let Some(destination) = node.next_to_look_for() {
                     node.discover(Input::Look { destination }).await;
                 }
@@ -12085,6 +12314,17 @@ async fn serve(
         if state.protected_links {
             background_jobs.spawn(state.clone().run_lan(lan_tx));
         }
+    } else if state.nearby.is_some() {
+        // Without discovery Nearby has no neighbours and sends nothing, but what is too old
+        // still has to go, from memory and from its file: once now, then slowly.
+        state.nearby_tick().await;
+        let node = state.clone();
+        background_jobs.spawn(async move {
+            loop {
+                sleep(NEARBY_ALONE_TICK).await;
+                node.nearby_tick().await;
+            }
+        });
     }
     if state.mailbox.is_some() {
         let node = state.clone();
@@ -12667,6 +12907,7 @@ mod tests {
             protected_links: false,
             public_relay: false,
             adapter_socket: None,
+            nearby: false,
         };
         fs::write(
             directory.0.join("config.json"),
@@ -12875,6 +13116,7 @@ mod tests {
             protected_links: false,
             public_relay: false,
             adapter_socket: None,
+            nearby: false,
         };
         configure(&mut config);
         let events = peer.events.clone();
@@ -15238,6 +15480,7 @@ mod tests {
             protected_links: false,
             public_relay: false,
             adapter_socket: None,
+            nearby: false,
         };
         let idle = Identity::generate().unwrap().public_key();
         let kept = Identity::generate().unwrap().public_key();
@@ -15399,6 +15642,7 @@ mod tests {
                 protected_links: false,
                 public_relay: false,
                 adapter_socket: None,
+                nearby: false,
             },
             Arc::new(|_| {}),
         )
@@ -15509,6 +15753,7 @@ mod tests {
                 mailbox_route: None,
                 mailbox_route_contacts: Vec::new(),
                 feeds: None,
+                nearby: false,
                 forward_secrecy: false,
                 strict_contacts: Vec::new(),
                 protected_links: false,
@@ -16124,6 +16369,7 @@ mod tests {
             protected_links: false,
             public_relay: false,
             adapter_socket: None,
+            nearby: false,
         };
         let outbox = Outbox::open(
             directory.0.join("outbox.json"),
@@ -16249,6 +16495,7 @@ mod tests {
             protected_links: false,
             public_relay: false,
             adapter_socket: None,
+            nearby: false,
         };
         let outbox = Outbox::open(
             directory.0.join("outbox.json"),
@@ -16378,6 +16625,7 @@ mod tests {
                 protected_links: false,
                 public_relay: false,
                 adapter_socket: None,
+                nearby: false,
             };
             let events = self.events.clone();
             self.node = Some(
@@ -17329,6 +17577,7 @@ mod tests {
             protected_links: false,
             public_relay: false,
             adapter_socket: None,
+            nearby: false,
         };
         let events = peer.events.clone();
         peer.node = Some(
@@ -18498,6 +18747,7 @@ mod tests {
     mod lan_neighbours;
     mod long_text;
     mod moves;
+    mod nearby;
     mod network_view;
     mod own_messages;
     mod peer_features;
@@ -18542,6 +18792,7 @@ mod tests {
                 protected_links: protected,
                 public_relay: relay,
                 adapter_socket: None,
+                nearby: false,
             }
         }
 
@@ -18667,6 +18918,7 @@ mod tests {
                     protected_links,
                     public_relay: false,
                     adapter_socket: None,
+                    nearby: false,
                 };
                 let events = self.events.clone();
                 self.node = Some(
@@ -18922,6 +19174,218 @@ mod tests {
             assert!(!a.sessions_dir().exists());
         }
 
+        fn view_of(me: &Peer, other: &Peer) -> crate::sessions::ContactView {
+            me.state().sessions.as_ref().unwrap().view(other.id)
+        }
+
+        async fn say(from: &Peer, to: &Peer, message: &str) {
+            let request = Request::Send {
+                to: to.id,
+                message: message.into(),
+                timeout_ms: 5000,
+                channel: None,
+                reply: None,
+            };
+            let sent = from.node().request(request).await;
+            assert!(sent.ok, "{:?}", sent.error);
+        }
+
+        /// The offered keys in the session file, without when and in which envelopes they went.
+        fn offered_keys(me: &Peer, other: &Peer) -> Vec<Value> {
+            let file: Value = serde_json::from_str(&me.session_file_text(other.id)).unwrap();
+            let mut keys = file["issued"].as_array().unwrap().clone();
+            for key in &mut keys {
+                let key = key.as_object_mut().unwrap();
+                key.remove("envelopes");
+                key.remove("last_queued_ms");
+                key.remove("acked");
+            }
+            keys
+        }
+
+        /// Both have the switch on now and start; the clock is not moved.
+        async fn session_starts(a: &mut Peer, b: &mut Peer) {
+            a.start_direct(&[&*b], true).await;
+            b.start_direct(&[&*a], true).await;
+            let (a, b) = (&*a, &*b);
+            wait_until("one offer to arrive", || {
+                view_of(a, b).peer_speaks_protocol || view_of(b, a).peer_speaks_protocol
+            })
+            .await;
+            for (from, to) in [(a, b), (b, a), (a, b), (b, a)] {
+                say(from, to, "hello").await;
+            }
+            for (me, other) in [(a, b), (b, a)] {
+                let row = Peer::session_of(&me.sessions().await, other.id).unwrap();
+                assert_eq!(row["session"], "established", "{row}");
+            }
+        }
+
+        /// E-119: B's offer was confirmed and thrown away by A, which had the switch off; A's own
+        /// offer waited and was dropped by a start with the switch off.
+        #[tokio::test]
+        async fn a_session_starts_after_one_offer_was_ignored_and_one_was_dropped() {
+            let (mut a, mut b) = pair(false, true).await;
+            wait_until("b's offer to be confirmed", || view_of(&b, &a).newest_acked).await;
+            assert_eq!(a.node().status()["hello_ignored"], 1);
+            b.stop().await;
+            a.stop().await;
+            a.start_direct(&[&b], true).await;
+            wait_until("a's offer to wait", || a.queued_hellos().len() == 1).await;
+            a.stop().await;
+            a.start_direct(&[&b], false).await;
+            assert!(a.outbox_entries().is_empty(), "dropped");
+            a.stop().await;
+            let keys = (offered_keys(&a, &b), offered_keys(&b, &a));
+            assert_eq!((keys.0.len(), keys.1.len()), (1, 1));
+
+            session_starts(&mut a, &mut b).await;
+        }
+
+        /// E-119: both offers were confirmed and thrown away, at different times.
+        #[tokio::test]
+        async fn a_session_starts_after_both_offers_were_confirmed_and_ignored() {
+            let (mut a, mut b) = pair(false, true).await;
+            wait_until("b's offer to be confirmed", || view_of(&b, &a).newest_acked).await;
+            b.stop().await;
+            a.stop().await;
+            b.start_direct(&[&a], false).await;
+            a.start_direct(&[&b], true).await;
+            wait_until("a's offer to be confirmed", || view_of(&a, &b).newest_acked).await;
+            assert_eq!(b.node().status()["hello_ignored"], 1);
+            a.stop().await;
+            b.stop().await;
+
+            session_starts(&mut a, &mut b).await;
+        }
+
+        /// E-119: with the contact away, every start finds the offer that waits and adds none.
+        #[tokio::test]
+        async fn ten_starts_with_the_contact_away_leave_one_offer() {
+            let (mut a, c) = (Peer::new("A"), Peer::new("C"));
+            let mut first = None;
+            for _ in 0..10 {
+                a.start_direct(&[&c], true).await;
+                wait_until("the offer of this start", || {
+                    a.state().hello_offered.lock().unwrap().contains(&c.id)
+                })
+                .await;
+                let now = outbox::now_ms().unwrap();
+                a.state()
+                    .hello_pass(now, std::time::Instant::now())
+                    .await
+                    .unwrap();
+                let entries = a.outbox_entries();
+                assert_eq!(entries.len(), 1, "{entries:?}");
+                let this = (entries[0]["message_id"].clone(), offered_keys(&a, &c));
+                assert_eq!(
+                    *first.get_or_insert(this.clone()),
+                    this,
+                    "the same offer and key"
+                );
+                a.stop().await;
+            }
+            assert_eq!(a.queued_hellos().len(), 1);
+        }
+
+        /// E-119: a contact who keeps the switch off gets one offer per start, of the same key
+        /// with the same age, and messages arrive all the same.
+        #[tokio::test]
+        async fn a_contact_who_ignores_the_offer_gets_one_per_start() {
+            let (mut a, b) = pair(true, false).await;
+            let mut first = None;
+            for start in 1..=3 {
+                wait_until("the offer of this start to be ignored", || {
+                    b.node().status()["hello_ignored"] == start
+                })
+                .await;
+                wait_until("the confirmed offer to be cleared", || {
+                    view_of(&a, &b).newest_acked && a.outbox_entries().is_empty()
+                })
+                .await;
+                // Also hours later, while it runs.
+                for hours in [0, 2, 30] {
+                    let now = outbox::now_ms().unwrap() + hours * 60 * 60 * 1000;
+                    a.state()
+                        .hello_pass(now, std::time::Instant::now())
+                        .await
+                        .unwrap();
+                }
+                assert!(a.outbox_entries().is_empty());
+                assert_eq!(a.queued_hellos().len() as u64, start);
+                say(&a, &b, "still arrives").await;
+                assert_eq!(b.node().status()["inbox"]["stored"], start);
+                let keys = offered_keys(&a, &b);
+                assert_eq!(
+                    *first.get_or_insert(keys.clone()),
+                    keys,
+                    "no new key, no new age"
+                );
+                a.stop().await;
+                a.start_direct(&[&b], true).await;
+            }
+        }
+
+        /// E-119: with a session running, a start offers nothing again and changes nothing.
+        #[tokio::test]
+        async fn a_restart_leaves_a_running_session_untouched() {
+            let (mut a, b) = pair(true, true).await;
+            wait_until("both offers to arrive", || {
+                view_of(&a, &b).peer_speaks_protocol && view_of(&b, &a).peer_speaks_protocol
+            })
+            .await;
+            for (from, to) in [(&a, &b), (&b, &a), (&a, &b)] {
+                say(from, to, "hello").await;
+            }
+            wait_until("everything to be confirmed", || {
+                view_of(&a, &b).newest_acked && a.outbox_entries().is_empty()
+            })
+            .await;
+            let (file, offers) = (a.session_file_text(b.id), a.queued_hellos().len());
+            a.stop().await;
+            a.start_direct(&[&b], true).await;
+            sleep(Duration::from_millis(800)).await;
+            let now = outbox::now_ms().unwrap();
+            a.state()
+                .hello_pass(now, std::time::Instant::now())
+                .await
+                .unwrap();
+            assert_eq!(a.session_file_text(b.id), file);
+            assert_eq!(a.queued_hellos().len(), offers);
+            say(&b, &a, "on the same session").await;
+            let row = Peer::session_of(&a.sessions().await, b.id).unwrap();
+            assert_eq!(row["session"], "established");
+        }
+
+        /// An offer never goes before a message that is due, also one written after it.
+        #[tokio::test]
+        async fn a_waiting_offer_goes_behind_waiting_messages() {
+            let (mut a, c) = (Peer::new("A"), Peer::new("C"));
+            a.start_direct(&[&c], true).await;
+            wait_until("the offer", || a.outbox_entries().len() == 1).await;
+            let queued = a
+                .node()
+                .request(Request::Queue {
+                    to: c.id,
+                    message: "first".into(),
+                    ttl_ms: 60 * 60 * 1000,
+                    channel: None,
+                    reply: None,
+                })
+                .await;
+            assert!(queued.ok, "{:?}", queued.error);
+            a.stop().await;
+            // Read as the next start does; nothing sends from it here.
+            let path = a.dir.0.join("control.sock.outbox.json");
+            let mut outbox = outbox::Outbox::open(path, a.id, outbox::now_ms().unwrap()).unwrap();
+            let later = outbox::now_ms().unwrap() + 30 * 60 * 1000;
+            let next = outbox.ready(later).unwrap().unwrap();
+            assert!(
+                next.kind == outbox::EntryKind::Message,
+                "the offer went first"
+            );
+        }
+
         /// A Hello forged by `from` for `to` (nothing is sent: tests deliver it themselves).
         fn forged_hello(from: &Peer, to: &Peer, id: u64, fill: u8) -> Envelope {
             from.state()
@@ -19119,6 +19583,7 @@ mod tests {
                 protected_links: false,
                 public_relay: false,
                 adapter_socket: None,
+                nearby: false,
             };
             Node::start(config, Arc::new(|_| {})).await.unwrap()
         }

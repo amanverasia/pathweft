@@ -12,14 +12,15 @@ Pathweft is an open-source network that brings every path between devices togeth
 
 Devices pass sealed messages on for each other and cannot read them. This is always on in the Android app and on by default on computers and relay devices.
 
-## Status (0.3.25)
+## Status (0.3.26)
 
 Pathweft is an active early-stage release for testing. Verified current capabilities are listed separately from future direction below.
 
-- **Android `0.3.25` (tested by invited people through Google Play; the app itself needs no Google Play Services):**
+- **Android `0.3.26` (tested by invited people through Google Play; the app itself needs no Google Play Services):**
   - 1:1 and private group chat (up to 25 members locally, up to 8 over internet chat), offline unread counts, mute, tappable links, private notifications (with optional names and Reply), message retraction, and search in all chats on the phone.
   - In chats with one person: replies with a quote, six reactions, and longer messages (up to 4,000 bytes, sent in parts).
-  - Protected Links v1 (scrambled radio and LAN links) and experimental Double Ratchet forward secrecy on by default.
+  - Nearby: a public channel for short notes to the people around you, over Bluetooth and local Wi-Fi only, never over the internet. Anyone nearby can read the notes; phones drop them after 6 hours. On by default, and can be turned off.
+  - Protected Links v1 (scrambled radio and LAN links), automatic path finding and experimental Double Ratchet forward secrecy, always on in the Android app.
   - Phone-to-phone Bluetooth LE with automatic scanning, dialling, and silent-link recovery.
   - Automatic Wi-Fi LAN discovery and router-free Direct Wi-Fi (Wi-Fi Aware and Wi-Fi Direct on Android 13+, without Location permission).
   - Node Map, offline relay mailboxes and invites, and the app-access approval interface (up to 32 contacts per grant, plus Groups permission).
@@ -31,9 +32,9 @@ Pathweft is an active early-stage release for testing. Verified current capabili
 
 ## Where Pathweft is heading
 
-*Planned direction — not yet built in `0.3.25`.*
+*Planned direction — not yet built in `0.3.26`.*
 
-- **Nearby:** a public channel for short notes to the people around you, over Bluetooth and local Wi-Fi only. It is planned for the next version. Finding things and people nearby follows later.
+- **Discover:** finding things and people nearby, building on Nearby.
 - **More apps on one network:** Pathweft stays the shared network service on the device, so that independent community apps (starting with Estudely) can build on it with their own look, larger messages and community rooms.
 - **From small crowds to everyday use:** start where people are in one place (campuses, meetups, communities) and grow toward everyday peer-to-peer apps, with the internet as one path among several.
 

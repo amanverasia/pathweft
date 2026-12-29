@@ -30,6 +30,11 @@
     <!-- D-15 (E-17): apps that use Pathweft declare this intent in the client library, so Android lets
          Pathweft see them and reports their uninstall even if they never called the provider. -->
     <queries>
+        <!-- So that Pathweft sees whether a mail app can take a report (Android 11 and later). -->
+        <intent>
+            <action android:name="android.intent.action.SENDTO" />
+            <data android:scheme="mailto" />
+        </intent>
         <intent>
             <action android:name="org.estudely.pathweft.client.action.PATHWEFT_CLIENT_APP" />
         </intent>
@@ -100,6 +105,11 @@
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
         <activity android:name=".GroupChatActivity" android:exported="false" android:windowSoftInputMode="adjustResize"
             android:theme="@style/PathweftNetworkTheme"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
+        <activity android:name=".NearbyActivity" android:exported="false" android:windowSoftInputMode="adjustResize"
+            android:theme="@style/PathweftNetworkTheme"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
+        <activity android:name=".NearbySettingsActivity" android:exported="false" android:theme="@style/PathweftNetworkTheme"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
         <provider android:name=".AppAccessProvider" android:authorities="${applicationId}.apps"
             android:exported="true" android:grantUriPermissions="false" />

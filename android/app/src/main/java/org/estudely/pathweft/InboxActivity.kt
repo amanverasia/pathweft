@@ -27,6 +27,7 @@ import java.util.Locale
 class InboxActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private val texts by lazy { ResourceChatsTexts(resources) }
+    private val nearbyTexts by lazy { ResourceNearbyTexts(resources) }
     private val networkTexts by lazy { ResourceTexts(resources) }
     private lateinit var look: Look
     private lateinit var nav: NavBar
@@ -57,6 +58,10 @@ class InboxActivity : Activity() {
     private var networkAt = 0L
     private var slowAt = 0L
     private var loadingInbox = false
+    /** The Nearby row's last answer; null hides the row (an older node, or Nearby off there). */
+    private var nearbyRow: NearbyRow? = null
+    private var nearbyAt = 0L
+    private var askingNearby = false
     private var askingNetwork = false
     private var askingReach = false
     /** Grows whenever the screen comes to the front or leaves it; an answer that belongs to an earlier one is dropped. */
@@ -141,7 +146,7 @@ class InboxActivity : Activity() {
         NodeController.internetSync()
         generation++
         contactsKey = null
-        inboxAt = 0; networkAt = 0; slowAt = 0
+        inboxAt = 0; networkAt = 0; slowAt = 0; nearbyAt = 0
         reachDue.clear()
         handler.post(tick)
     }
@@ -152,6 +157,7 @@ class InboxActivity : Activity() {
         if (::searchPanel.isInitialized) searchPanel.onHostPause()
         choosing = false
         loadingInbox = false
+        askingNearby = false
         askingNetwork = false
         askingReach = false
         handler.removeCallbacks(tick)
@@ -202,6 +208,38 @@ class InboxActivity : Activity() {
             }
         }
         if (running && !askingReach) askReach(seq, now)
+        // The Nearby row, asked at the inbox's rhythm while Chats is in front (never while it is away).
+        // An older node or Nearby off there hides the row; nothing crashes.
+        if (!NearbyPrefs.nearbyOn(this)) {
+            // Switched off: the row goes at once, with no wait for the next ask.
+            nearbyRow = null
+        } else if (!running) {
+            // The off row shows only once this node has answered nearby_status successfully (N1).
+            nearbyRow = NearbyModel.row(
+                NearbyRowInput(false, null, nodeAnswered = NearbyPrefs.nodeAnswered(this)), nearbyTexts)
+        } else if (!askingNearby && now - nearbyAt >= INBOX_MS) {
+            askingNearby = true
+            nearbyAt = now
+            NearbyNodes.get().status { answer ->
+                runOnUiThread {
+                    if (seq != generation) return@runOnUiThread
+                    askingNearby = false
+                    // Only a definitive failure hides the row; a busy worker keeps the last answer.
+                    if (answer is NearbyAnswer.Ok) NearbyPrefs.setNodeAnswered(this, true)
+                    if (answer is NearbyAnswer.Failed && answer.definitive) NearbyPrefs.setNodeAnswered(this, false)
+                    nearbyRow = when (answer) {
+                        is NearbyAnswer.Ok -> NearbyModel.row(NearbyRowInput(true, answer.value,
+                            switchedOn = NearbyPrefs.nearbyOn(this)), nearbyTexts)
+                        is NearbyAnswer.Failed -> if (answer.definitive)
+                            NearbyModel.row(NearbyRowInput(true, null, answer.error,
+                                switchedOn = NearbyPrefs.nearbyOn(this)), nearbyTexts) else nearbyRow
+                    }
+                    if (answer is NearbyAnswer.Ok && answer.value.unread > 0)
+                        NearbyNotify.maybePost(this, answer.value.unread)
+                    show()
+                }
+            }
+        }
         if (now - slowAt >= SLOW_MS) {
             slowAt = now
             appsAsking = try { AppAccessRegistry.summarize(AppAccess.list(this)).pending } catch (_: Exception) { 0 }
@@ -273,6 +311,9 @@ class InboxActivity : Activity() {
                 resources.getQuantityString(R.plurals.internet_waiting, internet.requests, internet.requests),
                 getString(R.string.network_internet_review)),
             notMember = getString(R.string.group_actions_chats_not_member),
+            nearby = nearbyRow,
+            // Search takes the place of the list, so the fixed Nearby row goes with it.
+            nearbyHidden = ::searchPanel.isInitialized && searchPanel.isOpen(),
             nowMs = System.currentTimeMillis(),
             times = NetworkTimes(ZoneId.systemDefault(), Locale.getDefault(), DateFormat.is24HourFormat(this)),
         ), texts)
@@ -367,6 +408,8 @@ class InboxActivity : Activity() {
         }
 
         override fun joinGroup() = startActivity(Intent(this@InboxActivity, GroupsActivity::class.java))
+
+        override fun openNearby() = startActivity(Intent(this@InboxActivity, NearbyActivity::class.java))
     }
 
     private companion object {

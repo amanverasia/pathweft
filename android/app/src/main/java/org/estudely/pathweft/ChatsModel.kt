@@ -103,6 +103,10 @@ internal data class ChatsInput(
     /** What a group the person left says on its row (E-66); the Groups page's longer words without it. */
     val notMember: String? = null,
     val internet: ChatsInternet? = null,
+    /** The fixed first row of Nearby (0.3.24); null when the row must not show. Its count never joins [ChatsScreen.unread]. */
+    val nearby: NearbyRow? = null,
+    /** Hide the Nearby row while the search panel is open. */
+    val nearbyHidden: Boolean = false,
 )
 
 /** The status and the review button supplied by the Chats page. */
@@ -158,6 +162,16 @@ internal sealed interface ChatsItem {
 
     /** "New group" and "Join a group" below the list. */
     data class Actions(override val key: String) : ChatsItem
+
+    /** The fixed first row: Nearby. It never sorts among the chats and its count is grey, outside the badge. */
+    data class Nearby(
+        override val key: String,
+        val preview: String,
+        val time: String,
+        /** "4 new" / "99+ new" in grey, or null. */
+        val count: String?,
+        val description: String,
+    ) : ChatsItem
 }
 
 internal data class ChatsScreen(val items: List<ChatsItem>, val unread: Int, val contacts: List<String>)
@@ -166,7 +180,7 @@ internal data class ChatsScreen(val items: List<ChatsItem>, val unread: Int, val
 internal enum class ChatsMsg {
     TITLE, NEW_CHAT, NEW_GROUP, JOIN_GROUP, REVIEW, OFF, OPEN_NETWORK, READING, PARTIAL, NOBODY, ADD_PERSON, EMPTY,
     ALERTS_OFF, OPEN_SETTINGS, ON_ITS_WAY, WAITING, NOT_DELIVERED, NOT_CONFIRMED, CANCELLED, DELIVERED, YESTERDAY, IN_REACH, NO_PATH,
-    MEMBERS_COUNT, GROUP, MUTED, ONLY_YOU, NO_MESSAGES, WRITE_TO,
+    MEMBERS_COUNT, GROUP, MUTED, ONLY_YOU, NO_MESSAGES, WRITE_TO, NEARBY_TITLE, NEARBY_NEW_MANY,
     // The group pages (GroupPagesModel).
     GROUP_CALLED, INVITATION_FROM, INVITATION_TO, GROUP_NO_NAME, GROUP_MEMBER, GROUP_NOT_MEMBER, GROUP_ONLY_YOU, GROUP_NOBODY_IN_REACH,
     MEMBER_YOU, MEMBER_ADMIN, MEMBER_THIS_PHONE, MEMBER_BLOCKED, MEMBER_IN_REACH, MEMBER_NO_PATH, MEMBER_INTRODUCED,
@@ -204,6 +218,7 @@ internal object ChatsModel {
                 items += ChatsItem.Need("internet-requests", it.requestText, it.review, ChatAction.REVIEW_INTERNET_REQUESTS)
         }
         if (!input.running) {
+            input.nearby?.takeIf { it.visible && !input.nearbyHidden }?.let { items.add(0, nearbyItem(it, null, texts)) }
             items += ChatsItem.Note("off", texts.text(ChatsMsg.OFF), texts.text(ChatsMsg.OPEN_NETWORK), ChatAction.OPEN_NETWORK)
             return ChatsScreen(items, 0, contacts)
         }
@@ -213,6 +228,8 @@ internal object ChatsModel {
             snapshot == null -> items += ChatsItem.Note("reading", texts.text(ChatsMsg.READING))
         }
         val clock = ListClock(input.times, input.nowMs, texts)
+        // The fixed first row (section F): above every chat, and its unread count stays out of the badge.
+        input.nearby?.takeIf { it.visible && !input.nearbyHidden }?.let { items.add(0, nearbyItem(it, clock, texts)) }
         snapshot?.rows?.forEach { items += chat(it, input, clock, texts) }
         if (snapshot != null && snapshot.rows.isEmpty() && !snapshot.incomplete) {
             items += if (contacts.isEmpty()) ChatsItem.Note("nobody", texts.text(ChatsMsg.NOBODY), texts.text(ChatsMsg.ADD_PERSON),
@@ -225,6 +242,14 @@ internal object ChatsModel {
                 ChatAction.NOTIFICATION_SETTINGS)
         }
         return ChatsScreen(items, snapshot?.unread ?: 0, contacts)
+    }
+
+    private fun nearbyItem(row: NearbyRow, clock: ListClock?, texts: ChatsTexts): ChatsItem.Nearby {
+        val title = texts.text(ChatsMsg.NEARBY_TITLE)
+        val time = if (row.timeMs > 0) clock?.time(row.timeMs).orEmpty() else ""
+        val count = row.countText(texts.text(ChatsMsg.NEARBY_NEW_MANY))
+        return ChatsItem.Nearby("nearby", row.preview, time, count,
+            sentences(title, row.preview, listOfNotNull(time.takeIf { it.isNotEmpty() }, count).joinToString(", ")))
     }
 
     /** The name of a person or group as the list shows it: the owner's name for a person, else the short ID. */

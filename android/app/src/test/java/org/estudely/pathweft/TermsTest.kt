@@ -13,9 +13,9 @@ class TermsTest {
     }
 
     @Test fun everybodyWhoAgreedBeforeIsAskedOnceMore() {
-        assertEquals(3, Terms.VERSION)
-        for (old in 0..2) assertFalse("agreed $old", Terms.covers(old))
-        assertTrue(Terms.covers(3))
+        assertEquals(4, Terms.VERSION)
+        for (old in 0..3) assertFalse("agreed $old", Terms.covers(old))
+        assertTrue(Terms.covers(4))
     }
 
     /** Saved 0 (never agreed, or withdrawn) is not an older agreement; the current one is not older. */
@@ -23,8 +23,9 @@ class TermsTest {
         assertFalse("never agreed or withdrawn", Terms.agreedToOlder(0))
         assertTrue(Terms.agreedToOlder(1))
         assertTrue(Terms.agreedToOlder(2))
-        assertFalse("current version", Terms.agreedToOlder(3))
-        assertFalse("newer version", Terms.agreedToOlder(4))
+        assertTrue("0.3.24 and 0.3.25 (D-128)", Terms.agreedToOlder(3))
+        assertFalse("current version", Terms.agreedToOlder(4))
+        assertFalse("newer version", Terms.agreedToOlder(5))
     }
 
     /**
@@ -65,6 +66,8 @@ class TermsTest {
             "test messages to your contacts’ phones",
             "Direct connection tests are on too: your contacts’ phones and a relay server of the company number 0 see your phone’s IP addresses.",
             "You can turn internet chat and these tests off in Settings.",
+            "Nearby is on too: your phone receives, keeps for up to 6 hours and passes on public notes over Bluetooth and local Wi-Fi.",
+            "Anyone nearby with Pathweft can read what you post there, and notes cannot be deleted from other phones.",
         )) assertTrue(words, words in text)
     }
 
@@ -72,8 +75,8 @@ class TermsTest {
     @Test fun bothTextsAreInTheAppAndNameTheAddressForReports() {
         // testing telemetry (D-118)
         for ((name, sentence) in mapOf(
-            "terms" to "Internal test versions require sealed technical diagnostics",
-            "privacy" to "In internal test versions, testing data is required and turns on after you agree",
+            "terms" to "Test versions (internal and closed testing) require sealed technical diagnostics",
+            "privacy" to "In test versions (internal and closed testing), testing data is required and turns on after you agree",
         )) {
             val text = File("src/main/assets/$name.html").readText()
             assertTrue(name, sentence in text && "mailto:${Terms.CONTACT}" in text)
@@ -81,13 +84,59 @@ class TermsTest {
                 "contacts you already added" in text && "by themselves inside your encrypted chat" in text &&
                     "ends internet chat for one person" in text &&
                     "Test direct connections" in text &&
-                    "Delete my sent results" in text)
+                    "Delete my sent results" in text &&
+                    "Nearby (public channel)" in text &&
+                    "cannot be deleted from other people’s phones" in text)
             if (name == "terms") assertTrue("children clause",
-                "Anything that sexualises, exploits or endangers children." in text)
+                "Anything that sexualises, exploits or endangers children." in text &&
+                    "Notes in Nearby are different: they are public" in text &&
+                    "keeps up to the latest 200 for up to 6 hours" in text)
             assertFalse("a gap is left in $name", "{{" in text)
         }
         val privacy = File("src/main/assets/privacy.html").readText()
-        assertTrue("children exception", "internal test builds send only the technical testing data described above" in privacy)
+        assertTrue("children exception", "test versions send only the technical testing data described above" in privacy)
         assertTrue("rights exception", "Delete my sent results" in privacy)
+    }
+
+    /** What a mail app reads: the query of the address, every value percent-decoded as UTF-8. */
+    private fun read(address: String): Map<String, String> {
+        assertTrue(address, address.startsWith("mailto:${Terms.CONTACT}?"))
+        // Only characters that need no reading rules of any app's own: no space, "+", quote or letter beyond ASCII.
+        assertTrue(address, Regex("[A-Za-z0-9%=&?:@._-]*").matches(address))
+        return address.substringAfter('?').split('&').associate { part ->
+            val (name, value) = part.split('=')
+            val bytes = java.io.ByteArrayOutputStream()
+            var at = 0
+            while (at < value.length) {
+                if (value[at] == '%') { bytes.write(value.substring(at + 1, at + 3).toInt(16)); at += 3 }
+                else { bytes.write(value[at].code); at++ }
+            }
+            name to bytes.toString("UTF-8")
+        }
+    }
+
+    @Test fun reportStandsWholeInTheMailAddress() {
+        val texts = listOf(
+            "Grüße aus Köln, ä ö ü ß Ä Ö Ü", "नमस्ते, यह एक परीक्षा है", "Free 🎟️ here 👩‍👩‍👧 😀",
+            "100 % off & more = #1? a+b *c* ~d \"e\" 'f' <g> [h] /i\\ %20 %zz &body=x", "one\ntwo\n\nfour", "")
+        for (text in texts + texts.joinToString("\n")) {
+            val parts = read(Terms.mailAddress("Pathweft: report", text))
+            assertEquals(setOf("subject", "body"), parts.keys)
+            assertEquals("Pathweft: report", parts["subject"])
+            assertEquals(text, parts["body"]!!.replace("\r\n", "\n"))
+        }
+        // Line breaks are CR LF in a mail address (RFC 6068), however they came.
+        assertTrue(Terms.mailAddress("s", "a\nb\r\nc\rd").endsWith("&body=a%0D%0Ab%0D%0Ac%0D%0Ad"))
+    }
+
+    @Test fun aLongReportIsNeverCutInTheMailAddress() {
+        // The longest Nearby note and all that fits in the field beside it, in letters that take the most room.
+        val long = "क".repeat(170) + "\n" + "क".repeat(4_000)
+        assertEquals(long, read(Terms.mailAddress("s", long))["body"]!!.replace("\r\n", "\n"))
+        // Beyond that the address holds no text at all rather than a part; the extras still hold all of it.
+        val address = Terms.mailAddress("s", "क".repeat(50_000))
+        assertEquals(mapOf("subject" to "s"), read(address))
+        // Half of an emoji must not stop the report.
+        assertEquals("a?", read(Terms.mailAddress("s", "a\uD83D"))["body"])
     }
 }

@@ -34,6 +34,8 @@ internal interface ChatsActions {
     fun run(action: ChatAction)
     fun newGroup()
     fun joinGroup()
+    /** Open the Nearby channel (0.3.24); the default does nothing, for tests that draw rows only. */
+    fun openNearby() {}
 }
 
 internal fun Look.chatShape(color: Int, radius: Float = 12f) = GradientDrawable().apply { cornerRadius = dp(radius); setColor(color) }
@@ -313,6 +315,67 @@ internal class ChatRow(context: Context, private val look: Look, private val act
     }
 }
 
+/**
+ * The fixed first row: Nearby (0.3.24, section F). A square sign, never a contact's round dot; the count
+ * is grey on the line colour and never joins the badge. It does not sort among the chats.
+ */
+internal class NearbyChatRow(context: Context, private val look: Look, private val actions: ChatsActions) : LinearLayout(context), ChatsRowView {
+    private val sign = look.label(17f, look.ink, look.bold).apply {
+        gravity = Gravity.CENTER
+        background = look.chatShape(look.tint, 8f)
+        text = "N"
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
+    private val name = look.label(17.5f, look.ink, look.semibold).apply { maxLines = 1 }
+    private val preview = look.label(15.5f, look.soft).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
+    private val time = look.label(TIME_SP, look.soft).apply { gravity = Gravity.END }
+    private val count = look.label(13f, look.soft, look.bold).apply {
+        gravity = Gravity.CENTER
+        minWidth = look.px(22f)
+        minHeight = look.px(22f)
+        setPadding(look.px(6f), 0, look.px(6f), 0)
+        background = look.chatShape(look.line, 11f)
+    }
+    private var item: ChatsItem.Nearby? = null
+
+    init {
+        id = R.id.inbox_row
+        gravity = Gravity.CENTER_VERTICAL
+        minimumHeight = look.px(74f)
+        setPadding(look.px(20f), look.px(8f), look.px(20f), look.px(8f))
+        background = look.chatRipple(null)
+        isClickable = true
+        isFocusable = true
+        setOnClickListener { actions.openNearby() }
+        addView(sign, LayoutParams(look.px(38f), look.px(38f)).apply { marginEnd = look.px(12f) })
+        val column = LinearLayout(context).apply {
+            orientation = VERTICAL
+            addView(name, LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+            addView(preview, LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = look.px(1f) })
+        }
+        addView(column, LayoutParams(0, WRAP_CONTENT, 1f))
+        val side = LinearLayout(context).apply {
+            orientation = VERTICAL
+            gravity = Gravity.END
+            addView(time, LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+            addView(count, LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = look.px(3f) })
+        }
+        addView(side, LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = look.px(12f) })
+    }
+
+    override fun accepts(item: ChatsItem) = item is ChatsItem.Nearby
+
+    override fun bind(item: ChatsItem) {
+        item as ChatsItem.Nearby
+        this.item = item
+        name.showText(context.getString(R.string.chats_nearby_title))
+        preview.showText(item.preview)
+        time.showText(item.time)
+        count.showText(item.count)
+        contentDescription = item.description
+    }
+}
+
 /** Something that waits for the owner: one sentence and one button, as on the Network screen. */
 internal class ChatNeedRow(context: Context, private val look: Look, private val actions: ChatsActions) : LinearLayout(context), ChatsRowView {
     private val text = look.label(15.5f, look.ink)
@@ -434,6 +497,7 @@ internal class ChatRowList(private val container: ViewGroup, private val look: L
     private val rows = LinkedHashMap<String, Pair<View, ChatsItem>>()
 
     private fun create(item: ChatsItem): View = when (item) {
+        is ChatsItem.Nearby -> NearbyChatRow(container.context, look, actions)
         is ChatsItem.Chat -> ChatRow(container.context, look, actions)
         is ChatsItem.Need -> ChatNeedRow(container.context, look, actions)
         is ChatsItem.Note -> ChatsNoteRow(container.context, look, actions)

@@ -39,6 +39,7 @@ fn config(directory: &TestDirectory, contacts: Vec<PublicKey>, public_relay: boo
         protected_links: false,
         public_relay,
         adapter_socket: None,
+        nearby: false,
     }
 }
 

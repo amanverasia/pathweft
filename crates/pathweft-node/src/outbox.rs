@@ -1075,7 +1075,7 @@ impl Outbox {
     /// E-95: what goes to the internet relays, the person's own messages before test messages.
     /// The order stays as it was otherwise.
     pub(crate) fn own_first(rows: &mut [Entry]) {
-        rows.sort_by_key(Entry::is_test_message);
+        rows.sort_by_key(|entry| (entry.is_test_message(), entry.kind == EntryKind::Hello));
     }
 
     /// E-95: whether `next` is a test message while `rows` hold one that is not and that the
@@ -3265,7 +3265,8 @@ impl Outbox {
                         && !e.scoped_retries_exhausted());
                 (waiting && due_ms <= now).then_some((due_ms, index, e))
             })
-            .min_by_key(|(due_ms, index, _)| (*due_ms, *index))
+            // An offer of a hello key can wait: whatever else is due goes first.
+            .min_by_key(|(due_ms, index, e)| (e.kind == EntryKind::Hello, *due_ms, *index))
             .map(|(_, _, e)| e.clone()))
     }
 

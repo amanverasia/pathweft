@@ -59,14 +59,14 @@ class PersonModelTest {
     private fun row(path: PersonReply.Path? = null, looking: Boolean = false, reached: Long? = ms("2026-12-16T12:31:00Z"), waiting: Int = 0) =
         PersonReply.Row(path, looking, reached, waiting)
 
-    private fun reply(row: PersonReply.Row? = row(path()), findsPaths: Boolean = true) = PersonReply(now, findsPaths, row)
+    private fun reply(row: PersonReply.Row? = row(path())) = PersonReply(now, row)
 
     private fun input(reply: PersonReply? = reply(), known: PersonInput.Known? = annaKnown, running: Boolean = true,
                       starting: Boolean = false, code: PersonSafetyCode = PersonSafetyCode.Shown("66537 40946 69018 36066 19702 37685"),
-                      keysChange: Boolean = true, sessions: SessionsView = SessionsView.DISABLED, apps: List<String>? = listOf("Weather Notes"),
+                      sessions: SessionsView = SessionsView.DISABLED, apps: List<String>? = listOf("Weather Notes"),
                       times: NetworkTimes = this.times,
                       internet: PersonInput.InternetCardInput? = null) =
-        PersonInput(anna, known, running, starting, reply, code, keysChange, sessions, apps, now, times, internet = internet)
+        PersonInput(anna, known, running, starting, reply, code, sessions, apps, now, times, internet = internet)
 
     private fun screen(input: PersonInput) = PersonModel.build(input, PersonXmlTexts)
     private inline fun <reified T : PersonItem> PersonScreen.all() = items.filterIsInstance<T>()
@@ -85,7 +85,7 @@ class PersonModelTest {
     @Test fun parsingTheRowOfThePersonWithEveryField() {
         val answer = json(JSONObject().put("id", anna).put("reached_ms", 22).put("waiting", 2).put("looking", true)
             .put("path", JSONObject().put("over", "lan").put("hops", JSONArray().put(2).put(3)).put("since_ms", 11)))
-        assertEquals(PersonReply(now, true, PersonReply.Row(PersonReply.Path("lan", 2, 3, 11), true, 22, 2)), PersonReply.parse(answer, anna))
+        assertEquals(PersonReply(now, PersonReply.Row(PersonReply.Path("lan", 2, 3, 11), true, 22, 2)), PersonReply.parse(answer, anna))
     }
 
     @Test fun parsingPicksThePersonOutOfTodaysWholeAnswer() {
@@ -98,13 +98,12 @@ class PersonModelTest {
 
     @Test fun parsingAnAnswerWithoutTheRowOrWithFieldsMissing() {
         // With `contact`, a blocked person or somebody who is no contact has no row.
-        assertEquals(PersonReply(null, true, null), PersonReply.parse(JSONObject().put("people", JSONArray()), anna))
-        assertEquals(PersonReply(null, true, null), PersonReply.parse(JSONObject(), anna))
+        assertEquals(PersonReply(null, null), PersonReply.parse(JSONObject().put("people", JSONArray()), anna))
+        assertEquals(PersonReply(null, null), PersonReply.parse(JSONObject(), anna))
         val bare = PersonReply.parse(json(JSONObject().put("id", anna).put("path", JSONObject())), anna)
         assertEquals(PersonReply.Row(PersonReply.Path("other", null, null, null), false, null, 0), bare.row)
         val fixed = PersonReply.parse(json(JSONObject().put("id", anna).put("path", JSONObject().put("over", "fixed"))), anna)
         assertEquals("fixed", fixed.row?.path?.over)
-        assertFalse(PersonReply.parse(JSONObject().put("finds_paths", false), anna).findsPaths)
     }
 
     @Test fun parsingNullFields() {
@@ -178,7 +177,7 @@ class PersonModelTest {
 
     @Test fun theNodesClockCountsForToday() {
         // The node's `now_ms` is the time of the answer; a phone whose own clock is a day ahead does not say "yesterday".
-        val answer = PersonReply(ms("2026-12-16T12:32:00Z"), true, row(path(since = ms("2026-12-16T12:29:00Z"))))
+        val answer = PersonReply(ms("2026-12-16T12:32:00Z"), row(path(since = ms("2026-12-16T12:29:00Z"))))
         val shown = PersonModel.build(input(answer).copy(nowMs = ms("2026-12-17T12:32:00Z")), PersonXmlTexts)
         assertEquals("Found 12:29, last answer 12:31", shown.lines().single())
     }
@@ -193,13 +192,6 @@ class PersonModelTest {
         val never = screen(input(reply(row(null, reached = null, waiting = 1))))
         assertEquals(listOf("Not reached yet", "1 message waiting", "Waiting messages go out by themselves as soon as there is a path."), never.lines())
         assertEquals(listOf("Not reached yet"), screen(input(reply(row(null, reached = null)))).lines())
-    }
-
-    @Test fun findingPathsSwitchedOffIsSaidWithoutAPath() {
-        val off = screen(input(reply(row(null, reached = null), findsPaths = false)))
-        assertEquals(listOf("Not reached yet", "Finding paths is switched off, so Anna is not looked for out of direct reach."), off.lines())
-        // With a path the switch does not matter.
-        assertEquals(1, screen(input(reply(row(path()), findsPaths = false))).lines().size)
     }
 
     @Test fun aRowThatTheNodeLeavesOutIsNoPathWithoutTimes() {
@@ -431,7 +423,7 @@ class PersonModelTest {
                         restarts: List<RestartMark> = emptyList()) =
         SessionsView(true, listOf(SessionRow(anna, conversation, session, strict, request, pending, silent, restarts)))
 
-    @Test fun keysChangeOrStayAsTheSwitchAndTheSessionSay() {
+    @Test fun keysChangeAsTheSessionSays() {
         fun keys(input: PersonInput) = screen(input).fact("keys")
         assertEquals("Encryption", keys(input()).title)
         assertEquals("Keys change as you write (experimental)", keys(input(sessions = session())).text)
@@ -439,8 +431,7 @@ class PersonModelTest {
         assertEquals("Keys change as you write (experimental). New keys start with the next message.", keys(input(sessions = session("none"))).text)
         assertEquals("Keys start to change once messages have gone both ways (experimental).",
             keys(input(sessions = session("none", "plain"))).text)
-        assertEquals("Keys stay the same. Changing them as you write is off in Settings.", keys(input(keysChange = false, sessions = session())).text)
-        // Stopped, or the rows not read yet: the switch is all that is known.
+        // Stopped, or the rows not read yet: that keys change is all that is known.
         assertEquals("Keys change as you write (experimental)", keys(input(running = false, sessions = session("none", "plain"))).text)
         assertEquals("Keys change as you write (experimental)", keys(input()).text)
     }
@@ -453,7 +444,6 @@ class PersonModelTest {
         assertEquals("New keys from Anna’s phone are accepted by themselves.", screen(input(sessions = session())).one<PersonItem.Strict>().text)
         assertTrue(screen(input()).all<PersonItem.Strict>().isEmpty())
         assertTrue(screen(input(running = false, sessions = session())).all<PersonItem.Strict>().isEmpty())
-        assertTrue(screen(input(keysChange = false, sessions = session())).all<PersonItem.Strict>().isEmpty())
         // Another person's row says nothing about Anna.
         val other = SessionsView(true, listOf(SessionRow(ravi, "secure", "established", true, null, null, false, emptyList())))
         assertTrue(screen(input(sessions = other)).all<PersonItem.Strict>().isEmpty())

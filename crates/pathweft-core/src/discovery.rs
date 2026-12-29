@@ -3,6 +3,7 @@
 //! No sockets, threads or clocks: the node feeds [`Input`]s with an explicit
 //! millisecond timestamp and performs the [`Output`]s it gets back.
 use crate::link::LinkBinding;
+use crate::nearby::capability_echo;
 use crate::{Envelope, Error, Identity, NodeId, PublicKey, crypto};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use sha2::{Digest, Sha256};
@@ -479,6 +480,11 @@ struct LinkState {
     twins: BTreeSet<LinkId>,
     /// When to close this link, because one of its twins stays.
     close_at: Option<u64>,
+    /// The neighbour's last greeting carried the Nearby capability value for this link.
+    nearby_peer: bool,
+    /// When this link last got a greet-back for first learning the neighbour's code;
+    /// limited so the extra greeting cannot be forced often (A7 review).
+    greet_back_at: Option<u64>,
     /// When it was decided to close a twin of this link.
     closed_twins: VecDeque<u64>,
     /// When something last arrived on this link.
@@ -663,6 +669,9 @@ pub struct Discovery {
     next_sweep: u64,
     /// When the engine last ran.
     ran_at: Option<u64>,
+    /// Whether this engine signs its greetings for Nearby (design A9). Off by default, so
+    /// with it off the bytes on the wire are exactly as before.
+    nearby_enabled: bool,
     /// Tests only: behave like a neighbour from before the rules for silent links.
     #[cfg(test)]
     before_silence_rules: bool,
@@ -775,6 +784,7 @@ impl Discovery {
             heard: VecDeque::new(),
             next_sweep: 0,
             ran_at: None,
+            nearby_enabled: false,
             #[cfg(test)]
             before_silence_rules: false,
         };
@@ -892,6 +902,39 @@ impl Discovery {
     /// Follow a live relay on/off change; the state machine applies it to forwarding.
     pub fn set_relay(&mut self, enabled: bool) {
         self.relay = enabled;
+    }
+    /// Switch the Nearby greeting sign (design A9) on or off. Turning it off forgets every
+    /// neighbour's sign at once, so nothing new is sent to or expected from a neighbour.
+    pub fn set_nearby_enabled(&mut self, enabled: bool) {
+        self.nearby_enabled = enabled;
+        if !enabled {
+            for link in self.links.values_mut() {
+                link.nearby_peer = false;
+            }
+        }
+    }
+    /// Whether this engine currently signs its greetings for Nearby.
+    pub fn nearby_enabled(&self) -> bool {
+        self.nearby_enabled
+    }
+    /// Whether the neighbour on `link` signed its last greeting for Nearby. Only meaningful
+    /// together with the link being bound (`bound_links`): a sign is never trusted from an
+    /// unbound neighbour.
+    /// Record that private traffic moved on `link` just now, so the silent-link
+    /// rule does not close a link that is carrying private messages (3c). Only
+    /// called by the node with Nearby enabled.
+    pub fn note_activity(&mut self, link: LinkId, now: u64) {
+        if let Some(l) = self.links.get_mut(&link) {
+            l.heard_at = l.heard_at.max(now);
+        }
+    }
+
+    pub fn nearby_capable(&self, link: LinkId) -> bool {
+        self.links.get(&link).is_some_and(|l| l.nearby_peer)
+    }
+    /// The neighbour's own code on `link`, from its last greeting there.
+    pub fn peer_code(&self, link: LinkId) -> Option<Code> {
+        self.links.get(&link).and_then(|l| l.theirs)
     }
 
     pub fn handle(&mut self, now: u64, input: Input) -> Vec<Output> {
@@ -1369,6 +1412,8 @@ impl Discovery {
                 theirs: None,
                 twins: BTreeSet::new(),
                 close_at: None,
+                nearby_peer: false,
+                greet_back_at: None,
                 closed_twins: VecDeque::new(),
                 heard_at: now,
                 unechoed_since: None,
@@ -1494,7 +1539,17 @@ impl Discovery {
         // A greeting has room for 16 entries. What the codes leave free is for links that may lead
         // to the same neighbour, and a few are always for them.
         let room = MAX_HEARD.saturating_sub(codes.len()).max(MAX_SAME_END);
-        let mut heard: Vec<Code> = first.iter().map(|c| echo(c, &own)).collect();
+        let mut heard: Vec<Code> = Vec::new();
+        // Nearby sign (A9): one extra value before the ordinary echoes, so a version that
+        // does not know it simply counts it among the heard codes and is never sent a
+        // Nearby frame. It needs the neighbour's code on this link, which the first
+        // greeting (sent before any greeting arrived) cannot have yet; replies carry it.
+        if self.nearby_enabled
+            && let Some(theirs) = l.theirs
+        {
+            heard.push(capability_echo(own, theirs));
+        }
+        heard.extend(first.iter().map(|c| echo(c, &own)));
         heard.extend(self.same_ends(link, room));
         codes.retain(|c| first != Some(*c));
         heard.extend(codes.iter().map(|c| echo(c, &own)));
@@ -1644,6 +1699,29 @@ impl Discovery {
     ) {
         self.heard
             .retain(|(_, t)| now.saturating_sub(*t) < BINDING_TTL_MS);
+        // Nearby sign (A9): the value a greeting carries for the link it arrived on is
+        // `capability_echo(sender_code, our_code_on_that_link)`. On a known arrival link
+        // the greeting also proves the sign by its absence; unattributed, only a match
+        // counts (the same code may be echoed through several neighbours).
+        match arrived {
+            // With Nearby off nothing is looked for, so no greeting costs a hash.
+            _ if !self.nearby_enabled => {}
+            Some(link) => {
+                if let Some(l) = self.links.get_mut(&link) {
+                    l.nearby_peer = heard.contains(&capability_echo(code, l.code));
+                }
+            }
+            None => {
+                let ids: Vec<LinkId> = self.links.keys().copied().collect();
+                for id in ids {
+                    if heard.contains(&capability_echo(code, self.links[&id].code))
+                        && let Some(l) = self.links.get_mut(&id)
+                    {
+                        l.nearby_peer = true;
+                    }
+                }
+            }
+        }
         let is_new = if let Some(e) = self.heard.iter_mut().find(|(c, _)| *c == code) {
             e.1 = now;
             false
@@ -1688,6 +1766,28 @@ impl Discovery {
         if let Some(p) = chosen.map(|p| self.stays(p))
             && (self.bindings.contains_key(&code) || self.bindings.len() < MAX_BINDINGS)
         {
+            // An unattributed greeting never went through `on_twins`, so record the
+            // neighbour's code on the chosen link here: replies (and the Nearby sign)
+            // name the neighbour by it.
+            if arrived.is_none()
+                && self.nearby_enabled
+                && let Some(l) = self.links.get_mut(&p)
+                && l.theirs != Some(code)
+            {
+                l.theirs = Some(code);
+                // Greet back at once: the reply now names the neighbour (and can carry
+                // the Nearby sign), instead of waiting for the periodic greeting. At
+                // most one such extra greeting per link every few seconds, so a
+                // neighbour cycling codes cannot force a greeting flood. Only with
+                // Nearby enabled (3b): with it off, no `theirs` is recorded here
+                // and no extra greeting is sent, exactly as before Nearby.
+                if l.greet_back_at
+                    .is_none_or(|at| now.saturating_sub(at) >= 3_000)
+                {
+                    l.greet_back_at = Some(now);
+                    greet.insert(p);
+                }
+            }
             let known = |b: &Binding| b.link == p && b.expires > now;
             new_neighbour = !self.bindings.get(&code).is_some_and(known);
             self.bindings.insert(

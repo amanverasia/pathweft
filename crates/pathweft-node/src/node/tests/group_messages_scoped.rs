@@ -126,6 +126,7 @@ async fn start_routed(peer: &mut Peer, contacts: &[&Peer], routes_to: &[&Peer]) 
         protected_links: true,
         public_relay: false,
         adapter_socket: None,
+        nearby: false,
     };
     let events = peer.events.clone();
     peer.node = Some(

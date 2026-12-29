@@ -136,14 +136,19 @@ object NodeController {
         return response
     }
 
-    fun settings(): String = app.getSharedPreferences("node", 0).getString("settings",
-        """{"name":"Android","listen":"0.0.0.0:0","relay":true,"contacts":[],"routes":[]}""")!!
+    /** The saved settings as they count: what an older version saved for the always-on keys is left out ([NodeSwitches]). */
+    fun settings(): String = NodeSwitches.effective(app.getSharedPreferences("node", 0).getString("settings",
+        """{"name":"Android","listen":"0.0.0.0:0","relay":true,"contacts":[],"routes":[]}""")!!)
 
     private fun native(operation: String, payload: JSONObject = JSONObject()): JSONObject {
         nativeFailure?.let { return JSONObject().put("ok", false).put("error", it) }
         // delivery check (E-101): every start brings the phone as it is now, on a copy that is never saved.
-        val sent = if (operation == "start") JSONObject(payload.toString()).put("check_device", DeliveryCheck.deviceValues())
-            else payload
+        // Nearby too: the switch and the UTC offset ride along on every start, saved or not.
+        val sent = if (operation == "start") {
+            val start = JSONObject(payload.toString()).put("check_device", DeliveryCheck.deviceValues())
+            val nearby = NearbyStart.fields(app)
+            start.put("nearby", nearby.getBoolean("nearby")).put("utc_offset_secs", nearby.getInt("utc_offset_secs"))
+        } else payload
         val response = try { JSONObject(NativeBridge.call(directory, operation, sent.toString())) }
         catch (_: LinkageError) {
             nativeFailure = "The native library could not be loaded. Install a corrected build."
@@ -1530,12 +1535,14 @@ object NodeController {
                     }
                 }
                 "configure" -> {
-                    val validation = native("validate", payload)
+                    // The raw editor can still name the keys that are always on: they are dropped.
+                    val given = NodeSwitches.effective(payload)
+                    val validation = native("validate", given)
                     if (!validation.optBoolean("ok")) return@submit validation.also {
                         lastMessage = it.optString("error", "Invalid settings")
                         completion?.invoke(it)
                     }
-                    applySettings(payload)
+                    applySettings(given)
                 }
                 "delete_contact" -> deleteContactNow(payload.getString("contact"))
                 "contact_card", "contact_parse", "verification_code", "mailbox_identity", "mailbox_invite_parse" ->

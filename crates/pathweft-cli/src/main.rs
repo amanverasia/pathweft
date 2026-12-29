@@ -171,6 +171,11 @@ enum Command {
         #[arg(long)]
         socket: PathBuf,
     },
+    /// The Nearby public channel of a running node (needs `"nearby": true` in its config).
+    Nearby {
+        #[command(subcommand)]
+        command: NearbyCommand,
+    },
     /// Report a live discovery link up or down (the node needs discovery enabled).
     Link {
         #[command(subcommand)]
@@ -204,6 +209,34 @@ enum Command {
         #[arg(long)]
         key: PathBuf,
         files: Vec<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum NearbyCommand {
+    /// Show the Nearby status of the node.
+    Status {
+        #[arg(long)]
+        socket: PathBuf,
+    },
+    /// Read Nearby messages, oldest first.
+    Read {
+        #[arg(long)]
+        socket: PathBuf,
+        /// Only messages after this seq.
+        #[arg(long)]
+        after: Option<u64>,
+        /// At most this many messages (1 to 200).
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u64).range(1..=200))]
+        limit: u64,
+    },
+    /// Write one Nearby message. Your name here is set in the app; this command only sends.
+    Send {
+        #[arg(long)]
+        socket: PathBuf,
+        /// The text, or `-` to read it from standard input (keeps it out of the process list).
+        #[arg(long)]
+        text: String,
     },
 }
 
@@ -742,6 +775,30 @@ async fn main() -> Result<()> {
             println!(
                 "{}",
                 exchange(&socket, &Request::Status, Duration::from_secs(3)).await?
+            );
+        }
+        Command::Nearby { command } => {
+            let (socket, request) = match command {
+                NearbyCommand::Status { socket } => (socket, Request::NearbyStatus),
+                NearbyCommand::Read {
+                    socket,
+                    after,
+                    limit,
+                } => (
+                    socket,
+                    Request::NearbyRead {
+                        after,
+                        limit: Some(limit),
+                    },
+                ),
+                NearbyCommand::Send { socket, text } => {
+                    let text = value_or_stdin(text)?;
+                    (socket, Request::NearbySend { text })
+                }
+            };
+            println!(
+                "{}",
+                exchange(&socket, &request, Duration::from_secs(10)).await?
             );
         }
         Command::Link { command } => {

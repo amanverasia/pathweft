@@ -126,6 +126,9 @@ const MAX_UNREPORTED_SENDS: usize = 32;
 /// Places of the name table kept for names not yet known, so that new people can become known.
 const NEW_NAME_PLACES: usize = 1_024;
 const AUTHOR_FIRST_SEEN_TTL_MS: u64 = 86_400_000;
+/// How much signed times and ages may differ among one author's messages for the signed order to
+/// count ([`Spread::visible_messages`]).
+const AUTHOR_ORDER_TOLERANCE_MS: i64 = 60_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SpreadFrameError {
@@ -1227,10 +1230,42 @@ impl Spread {
         self.held.get(id).and_then(|h| h.shown_wall_secs)
     }
 
-    /// Held messages, oldest first.
+    /// Held messages in the order they were written, as far as this device can tell, whatever
+    /// order they came in.
+    ///
+    /// The place goes by the travelled age, never by the author's clock: an age is never below
+    /// zero, so no message can stand after one written once it was here. Ages are a little too
+    /// low after a slow link, so the messages of one author take the order the author signed,
+    /// within the places they have together. That is left out when signed times and ages differ
+    /// by more than [`AUTHOR_ORDER_TOLERANCE_MS`] from one message to another: then the author's
+    /// clock was changed, or an age is false.
     pub fn visible_messages(&self) -> Vec<&NearbyMessage> {
         let mut items: Vec<&HeldMessage> = self.held.values().collect();
         items.sort_by_key(|h| h.age_order_key());
+        let mut places: HashMap<PublicKey, Vec<usize>> = HashMap::new();
+        for (place, held) in items.iter().enumerate().filter(|(_, h)| !h.own) {
+            places.entry(held.message.author()).or_default().push(place);
+        }
+        for places in places.into_values() {
+            let mut signed: Vec<&HeldMessage> = places.iter().map(|&place| items[place]).collect();
+            signed.sort_by_key(|h| h.message.sent_secs()); // Stable: equal times stay by age.
+            // How far the author's clock is ahead of the ages; one honest clock keeps this steady.
+            let ahead = |h: &&HeldMessage| {
+                i64::from(h.message.sent_secs()) * 1000 - birth_ms(h.arrived_mono_ms, h.age_base_ms)
+            };
+            let (least, most) = (
+                signed.iter().map(ahead).min(),
+                signed.iter().map(ahead).max(),
+            );
+            if least
+                .zip(most)
+                .is_some_and(|(least, most)| most - least <= AUTHOR_ORDER_TOLERANCE_MS)
+            {
+                for (place, held) in places.into_iter().zip(signed) {
+                    items[place] = held;
+                }
+            }
+        }
         items.into_iter().map(|h| &h.message).collect()
     }
 

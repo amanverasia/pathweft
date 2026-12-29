@@ -18,6 +18,7 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -59,6 +60,7 @@ class SettingsUiTest {
         settings.edit().apply { savedSettings?.let { putString("settings", it) } ?: remove("settings") }.commit()
         byItself.edit().clear().commit()
         noticeNames.edit().clear().commit()
+        NearbyPrefs.setNearbyOn(context, true)
     }
 
     private fun stopEverything() {
@@ -85,7 +87,14 @@ class SettingsUiTest {
     /** Rows below the fold are scrolled to first: UiAutomator sees only what is on the screen. */
     private fun find(selector: BySelector, what: String): UiObject2 {
         device.wait(Until.findObject(selector), 3000)?.let { return it }
-        if (device.hasObject(By.scrollable(true))) UiScrollable(UiSelector().scrollable(true)).flingToEnd(5)
+        val scrollable = UiScrollable(UiSelector().scrollable(true))
+        if (device.hasObject(By.scrollable(true))) {
+            scrollable.flingToBeginning(10)
+            repeat(12) {
+                device.findObject(selector)?.let { return it }
+                scrollable.scrollForward()
+            }
+        }
         return device.wait(Until.findObject(selector), 5000) ?: error("Missing $what")
     }
 
@@ -96,16 +105,16 @@ class SettingsUiTest {
         assertTrue(find(res("nav_settings"), "the place").isSelected)
         for ((row, description) in listOf(
             "settings_start_by_itself" to "Start by itself. Also after the phone restarts",
-            "settings_find_paths" to "Find paths by itself. Asks devices nearby for a way to your people",
-            "settings_protect_links" to "Protect every link. Encrypts each hop. Devices without it are refused",
-            "settings_change_keys" to "Change keys as you write. Experimental, not yet checked by outside experts",
         )) {
             val view = find(res(row), row)
             assertEquals(description, view.contentDescription)
             assertTrue(row, view.isCheckable)
             assertTrue(row, view.isChecked)
         }
-        // D-96: after the four switches, off by default, saying what it lets through.
+        // D-129: these are always on and no longer here.
+        assertFalse(device.hasObject(By.textStartsWith("Find paths")) || device.hasObject(By.textStartsWith("Protect every")) ||
+            device.hasObject(By.textStartsWith("Change keys")))
+        // D-96: after it, off by default, saying what it lets through.
         val showNames = find(res("settings_show_names"), "show names")
         assertEquals("Show names in notifications. Says who wrote, never what. You can then reply from the " +
             "notification. Apps that may read your notifications, or a watch, see the names too.",
@@ -152,40 +161,6 @@ class SettingsUiTest {
         device.pressBack()
         find(res("settings_list"), "Settings after Back")
         assertTrue(Guide.seen(context))
-    }
-
-    @Test fun b_theNodeSwitchesSaveTheOwnersChoice() {
-        launch()
-        find(res("settings_find_paths"), "find paths").click()
-        await("discovery saved off") { saved().has("discovery") && !NodeSwitches.discovery(saved()) }
-        assertTrue(device.wait(Until.hasObject(res("settings_find_paths").checked(false)), 5000))
-        find(res("settings_find_paths"), "find paths").click()
-        await("discovery saved on") { NodeSwitches.discovery(saved()) }
-        find(res("settings_protect_links"), "protect links").click()
-        await("protected links saved off") { saved().has("protected_links") && !NodeSwitches.protectedLinks(saved()) }
-        find(res("settings_protect_links"), "protect links").click()
-        await("protected links saved on") { NodeSwitches.protectedLinks(saved()) }
-        assertTrue(device.wait(Until.hasObject(res("settings_protect_links").checked(true)), 5000))
-    }
-
-    @Test fun c_changingKeysIsTurnedOffOnlyAfterTheQuestion() {
-        launch()
-        val question = By.text(context.getString(R.string.settings_keys_off_title))
-        find(res("settings_change_keys"), "change keys").click()
-        assertNotNull(device.wait(Until.findObject(question), 5000))
-        // Today's explanation of what happens to messages from contacts with a secure session.
-        assertNotNull(device.findObject(By.text(NodeSwitches.FORWARD_SECRECY_OFF_BODY)))
-        find(By.res("android", "button2"), "Keep on").click()
-        assertTrue(device.wait(Until.gone(question), 5000))
-        assertTrue(NodeSwitches.forwardSecrecy(saved()))
-        assertTrue(find(res("settings_change_keys"), "change keys").isChecked)
-        find(res("settings_change_keys"), "change keys").click()
-        find(By.res("android", "button1"), "Turn off").click()
-        await("forward secrecy saved off") { saved().has("forward_secrecy") && !NodeSwitches.forwardSecrecy(saved()) }
-        assertTrue(device.wait(Until.hasObject(res("settings_change_keys").checked(false)), 5000))
-        // Back on without a question.
-        find(res("settings_change_keys"), "change keys").click()
-        await("forward secrecy saved on") { NodeSwitches.forwardSecrecy(saved()) }
     }
 
     /**
@@ -303,22 +278,16 @@ class SettingsUiTest {
         assertEquals(off, find(res("raw_log"), "the log").text)
         context.startForegroundService(Intent(context, PathweftService::class.java))
         await("the network runs") { NodeController.running }
-        // Alone on this phone the node has nothing to tell yet: no link, no path.
-        assertTrue(device.wait(Until.hasObject(res("raw_log").text(context.getString(R.string.settings_log_empty))), 10_000))
-    }
-
-    /** Network says when finding paths is off, and its button leads to the switch, in the place Settings. */
-    @Test fun h_networksNoteAboutFindingPathsLeadsToThePlace() {
-        val json = JSONObject(settings.getString("settings", "{}")!!).put("discovery", false).put("contacts", JSONArray().put(KEY))
-        assertTrue(settings.edit().putString("settings", json.toString()).commit())
-        context.startForegroundService(Intent(context, PathweftService::class.java))
-        await("the network runs") { NodeController.running }
-        context.startActivity(Intent(context, MainActivity::class.java)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
-        find(By.textStartsWith("Finding paths is switched off"), "the note")
-        find(By.text("Settings").clazz("android.widget.Button"), "its button").click()
-        assertFalse(find(res("settings_find_paths"), "the switch").isChecked)
-        assertTrue(find(res("nav_settings"), "the place").isSelected)
+        // Alone on this phone the node has nothing nearby to tell yet, or D-122 internet chat logs its state.
+        assertTrue("log did not leave off state", device.wait(Until.hasObject(res("raw_log").text(java.util.regex.Pattern.compile("^(?!\\Q$off\\E$).*", java.util.regex.Pattern.DOTALL))), 10_000))
+        val logText = find(res("raw_log"), "the log").text
+        val empty = context.getString(R.string.settings_log_empty)
+        // Every line is a time, two spaces and one of the texts that internet chat can log, nothing else.
+        val internet = INTERNET_STRINGS.values.map { context.getString(R.string.internet_log_wait, context.getString(it)) } +
+            context.getString(R.string.internet_log_wait, context.getString(R.string.internet_starting)) +
+            context.getString(R.string.internet_log_on) + context.getString(R.string.internet_log_off)
+        assertTrue("unexpected raw_log: $logText", logText == empty ||
+            logText.lines().all { "  " in it && it.substringAfter("  ") in internet })
     }
 
     @Test fun i_showNamesInNotificationsSavesTheChoice() {
@@ -331,8 +300,39 @@ class SettingsUiTest {
         assertTrue(device.wait(Until.hasObject(res("settings_show_names").checked(false)), 5000))
     }
 
-    private companion object {
-        /** A real two-key identity's public key (as in NetworkUiTest), never seen on the network. */
-        const val KEY = "b27ea1fffe635725ef4748e2e990c9ba3be8eb8087443c602a4fbdf43132065e3339ee5bc85e982fc3223a66d9e55b1276e41a94746402ae8531c76cead3eb69"
+    /** E-116: Nearby row shows and its switch works while Pathweft is off, and holds after starting. */
+    @Test fun j_nearbyRowShowsAndTogglesWhilePathweftIsOff() {
+        NearbyPrefs.setNearbyOn(context, true)
+        launch()
+        find(res("settings_nearby"), "Nearby row").click()
+        find(By.text(context.getString(R.string.nearby_settings_title)), "Nearby settings")
+        // On, but nobody can reach this phone while Pathweft is off, so the page does not say so.
+        find(By.text(context.getString(R.string.nearby_off)), "Pathweft is off")
+        assertNull(device.findObject(By.text(context.getString(R.string.nearby_off_hint))))
+        assertNull(device.findObject(By.text(context.getString(R.string.nearby_on_hint))))
+        find(By.text(context.getString(R.string.nearby_title)), "Nearby switch row").click()
+        find(By.text(context.getString(R.string.nearby_off_hint)), "Nearby off hint")
+        await("nearby saved off") { !NearbyPrefs.nearbyOn(context) && saved().has("nearby") && !saved().optBoolean("nearby", true) }
+        // Re-open via Settings so we never touch a dying NearbySettingsActivity instance during CLEAR_TASK.
+        launch()
+        find(res("settings_nearby"), "Nearby row after reopen").click()
+        find(By.text(context.getString(R.string.nearby_off_hint)), "Nearby still off after reopen")
+        context.startForegroundService(Intent(context, PathweftService::class.java))
+        await("the network runs") { NodeController.running }
+        val replyFuture = java.util.concurrent.CompletableFuture<JSONObject>()
+        NodeController.ask("nearby_status") { replyFuture.complete(it) }
+        val reply = replyFuture.get(10, java.util.concurrent.TimeUnit.SECONDS)
+        assertFalse("nearby_status must fail when off: $reply", reply.optBoolean("ok"))
+        assertEquals("nearby_off", reply.optString("error"))
+        assertFalse(NearbyPrefs.nearbyOn(context))
+        stopEverything()
+        launch()
+        find(res("settings_nearby"), "Nearby row while off again").click()
+        find(By.text(context.getString(R.string.nearby_off_hint)), "Nearby off again")
+        find(By.text(context.getString(R.string.nearby_title)), "Nearby switch row").click()
+        assertTrue("Nearby on again", device.wait(Until.gone(By.text(context.getString(R.string.nearby_off_hint))), 5000))
+        find(By.text(context.getString(R.string.nearby_off)), "Pathweft is off again")
+        assertNull(device.findObject(By.text(context.getString(R.string.nearby_on_hint))))
+        await("nearby saved on") { NearbyPrefs.nearbyOn(context) && saved().optBoolean("nearby", false) }
     }
 }

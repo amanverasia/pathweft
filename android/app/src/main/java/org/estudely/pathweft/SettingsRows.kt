@@ -34,14 +34,12 @@ internal interface SettingsActions {
 /** The view ids of the rows, for the tests and the phone scripts. */
 internal val SETTINGS_SWITCH_IDS = mapOf(
     SettingsSwitch.START_BY_ITSELF to R.id.settings_start_by_itself,
-    SettingsSwitch.FIND_PATHS to R.id.settings_find_paths,
-    SettingsSwitch.PROTECT_LINKS to R.id.settings_protect_links,
-    SettingsSwitch.CHANGE_KEYS to R.id.settings_change_keys,
     SettingsSwitch.SHOW_NAMES to R.id.settings_show_names,
 )
 
 internal val SETTINGS_TARGET_IDS = mapOf(
     SettingsTarget.BLOCKED_PEOPLE to R.id.settings_blocked_people,
+    SettingsTarget.NEARBY to R.id.settings_nearby,
     SettingsTarget.MAILBOX to R.id.settings_mailbox,
     SettingsTarget.INTERNET to R.id.settings_internet,
     SettingsTarget.FEEDS to R.id.settings_feeds,
@@ -97,7 +95,7 @@ private abstract class LineRow(context: Context, protected val look: Look) : Lin
     }
 }
 
-/** One of the four switches. The whole row is the switch: it is easier to hit, and TalkBack reads it as one. */
+/** One of the switches. The whole row is the switch: it is easier to hit, and TalkBack reads it as one. */
 private class ToggleRow(context: Context, look: Look, private val actions: SettingsActions) : LineRow(context, look), SettingsRow {
     private val pill = PillSwitch(context, look)
     private var item: SettingsItem.Toggle? = null

@@ -85,6 +85,7 @@ fn config(root: &Root, name: &str, listen: SocketAddr, feeds: Option<FeedsConfig
         protected_links: false,
         public_relay: false,
         adapter_socket: None,
+        nearby: false,
     }
 }
 

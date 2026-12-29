@@ -3,29 +3,20 @@ package org.estudely.pathweft
 import org.json.JSONObject
 
 /*
- * What the Settings place shows (D-56, mine/settings-*.png): four switches, the rows that lead on, and at the end what
+ * What the Settings place shows (D-56, mine/settings-*.png): the switches, the rows that lead on, and at the end what
  * Google Play asks for and the version. Worked out from the saved settings, the node's status and what was read. No
  * Android types: SettingsPlaceActivity only draws the result, and SettingsModelTest checks every state.
  */
 
-/**
- * The switches of the place. All but [START_BY_ITSELF] and [SHOW_NAMES] are node switches ([NodeSwitches]), saved
- * with the settings; those two are plain app preferences. [SHOW_NAMES] (D-96) is off by default.
- */
-internal enum class SettingsSwitch(val nodeKey: String?) {
-    START_BY_ITSELF(null),
-    FIND_PATHS(NodeSwitches.DISCOVERY),
-    PROTECT_LINKS(NodeSwitches.PROTECTED_LINKS),
-    CHANGE_KEYS(NodeSwitches.FORWARD_SECRECY),
-    SHOW_NAMES(null),
-}
+/** The switches of the place: plain app preferences. [SHOW_NAMES] (D-96) is off by default. */
+internal enum class SettingsSwitch { START_BY_ITSELF, SHOW_NAMES }
 
 /** What Android says about Pathweft in the background. Read by `KeepRunning`; UNKNOWN when it cannot be read. */
 internal enum class KeepRunningState { BACKGROUND_RESTRICTED, MAY_PAUSE, ALLOWED, UNKNOWN }
 
 /** Where a row leads. */
 // delivery check (D-94): DELIVERY_CHECK_SENT
-internal enum class SettingsTarget { BLOCKED_PEOPLE, MAILBOX, INTERNET, FEEDS, YOUR_ID, RAW, GUIDE, REPORT, TERMS, PRIVACY, LICENCES, DELIVERY_CHECK_SENT }
+internal enum class SettingsTarget { BLOCKED_PEOPLE, NEARBY, MAILBOX, INTERNET, FEEDS, YOUR_ID, RAW, GUIDE, REPORT, TERMS, PRIVACY, LICENCES, DELIVERY_CHECK_SENT }
 
 internal data class SettingsInput(
     /** The node runs. */
@@ -35,8 +26,6 @@ internal data class SettingsInput(
     /** The node's last `status` while it runs (`NodeController.snapshot`); null with the network off. */
     val status: JSONObject? = null,
     val startByItself: Boolean = true,
-    /** What the owner just switched, shown until the change is saved or failed. */
-    val pending: Map<SettingsSwitch, Boolean> = emptyMap(),
     /** This phone's node ID; empty while it is not known (not read yet, or an older identity waits). */
     val ownId: String = "",
     /** How many people are blocked; null until the list was read. */
@@ -100,12 +89,6 @@ internal enum class SettingsMsg(val resource: String) {
     TITLE("settings_title"),
     START_BY_ITSELF("settings_start_by_itself"),
     START_BY_ITSELF_TEXT("settings_start_by_itself_text"),
-    FIND_PATHS("settings_find_paths"),
-    FIND_PATHS_TEXT("settings_find_paths_text"),
-    PROTECT_LINKS("settings_protect_links"),
-    PROTECT_LINKS_TEXT("settings_protect_links_text"),
-    CHANGE_KEYS("settings_change_keys"),
-    CHANGE_KEYS_TEXT("settings_change_keys_text"),
     SHOW_NAMES("settings_show_names"),
     SHOW_NAMES_TEXT("settings_show_names_text"),
     KEEP_RUNNING("settings_keep_running"),
@@ -120,6 +103,7 @@ internal enum class SettingsMsg(val resource: String) {
     KEEP_RUNNING_NOT_NOW("settings_keep_running_not_now"),
     KEEP_RUNNING_FAILED("settings_keep_running_failed"),
     BLOCKED("settings_blocked"),
+    NEARBY("settings_nearby"),
     NONE("settings_none"),
     MAILBOX("settings_mailbox"),
     INTERNET("settings_internet"),
@@ -172,7 +156,7 @@ internal object SettingsModel {
     fun build(input: SettingsInput, texts: SettingsTexts): SettingsScreen {
         val items = mutableListOf<SettingsItem>()
         items += toggles(input, texts)
-        // Directly after the four switches, before the delivery check row: what Android says about the background.
+        // Directly after the switches, before the delivery check row: what Android says about the background.
         items += keepRunning(input, texts)
         // delivery check (D-94)
         val delivery = DeliveryCheck.settingsItems(input.deliveryCheck, input.deliveryCheckTexts, input.deliveryCheckNowMs, input.deliveryCheckTimeZone)
@@ -181,9 +165,11 @@ internal object SettingsModel {
         items += DirectCheck.settingsItems(input.deliveryCheck, input.directCheck, input.directCheckTexts,
             input.deliveryCheckTexts, input.deliveryCheckNowMs, input.deliveryCheckTimeZone, input.directCheckFailed)
         items += delivery.drop(1)
-        // Directly after the four switches, as in picture 01: internet chat is a switch first, a page second.
+        // Below them: internet chat is a switch first, a page second.
         items += internetToggle(input, texts)
         items += link(SettingsTarget.BLOCKED_PEOPLE, texts.text(SettingsMsg.BLOCKED), blocked(input.blocked, texts), texts)
+        // Always here, also with Nearby off, so it can be turned on again from here.
+        items += link(SettingsTarget.NEARBY, texts.text(SettingsMsg.NEARBY), null, texts)
         items += link(SettingsTarget.MAILBOX, texts.text(SettingsMsg.MAILBOX), mailbox(input, texts), texts)
         items += link(SettingsTarget.FEEDS, texts.text(SettingsMsg.FEEDS), feeds(input, texts), texts)
         items += yourId(input.ownId, texts)
@@ -198,18 +184,10 @@ internal object SettingsModel {
         return SettingsScreen(texts.text(SettingsMsg.TITLE), items)
     }
 
-    /** What a switch shows: the owner's latest choice while it is being saved, otherwise what is saved. */
-    fun isOn(switch: SettingsSwitch, input: SettingsInput): Boolean = input.pending[switch] ?: when (switch) {
+    fun isOn(switch: SettingsSwitch, input: SettingsInput): Boolean = when (switch) {
         SettingsSwitch.START_BY_ITSELF -> input.startByItself
-        SettingsSwitch.FIND_PATHS -> NodeSwitches.discovery(input.settings)
-        SettingsSwitch.PROTECT_LINKS -> NodeSwitches.protectedLinks(input.settings)
-        SettingsSwitch.CHANGE_KEYS -> NodeSwitches.forwardSecrecy(input.settings)
         SettingsSwitch.SHOW_NAMES -> input.showNames
     }
-
-    /** Whether a change the owner made is saved now, so the switch can show the saved value again. */
-    fun settled(switch: SettingsSwitch, wanted: Boolean, input: SettingsInput): Boolean =
-        isOn(switch, input.copy(pending = emptyMap())) == wanted
 
     /**
      * E-116: pick the delivery-check and direct-test statuses to show in Settings. While Pathweft
@@ -241,9 +219,6 @@ internal object SettingsModel {
 
     private fun toggles(input: SettingsInput, texts: SettingsTexts): List<SettingsItem.Toggle> = listOf(
         Triple(SettingsSwitch.START_BY_ITSELF, SettingsMsg.START_BY_ITSELF, SettingsMsg.START_BY_ITSELF_TEXT),
-        Triple(SettingsSwitch.FIND_PATHS, SettingsMsg.FIND_PATHS, SettingsMsg.FIND_PATHS_TEXT),
-        Triple(SettingsSwitch.PROTECT_LINKS, SettingsMsg.PROTECT_LINKS, SettingsMsg.PROTECT_LINKS_TEXT),
-        Triple(SettingsSwitch.CHANGE_KEYS, SettingsMsg.CHANGE_KEYS, SettingsMsg.CHANGE_KEYS_TEXT),
         Triple(SettingsSwitch.SHOW_NAMES, SettingsMsg.SHOW_NAMES, SettingsMsg.SHOW_NAMES_TEXT),
     ).map { (switch, title, text) ->
         SettingsItem.Toggle("switch:" + switch.name.lowercase(), switch, texts.text(title), texts.text(text), isOn(switch, input))

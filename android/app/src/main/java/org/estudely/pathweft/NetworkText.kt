@@ -63,8 +63,6 @@ internal val NETWORK_STRINGS: Map<Msg, Int> = mapOf(
     Msg.YESTERDAY to R.string.network_yesterday,
     Msg.LOOKING to R.string.network_looking,
     Msg.WAITING_GO_OUT to R.string.network_waiting_go_out,
-    Msg.FINDING_OFF to R.string.network_finding_off,
-    Msg.SETTINGS to R.string.network_settings,
     Msg.NOBODY_ADDED to R.string.network_nobody_added,
     Msg.ADD_PERSON to R.string.network_add_person,
     Msg.MY_CARD to R.string.network_my_card,

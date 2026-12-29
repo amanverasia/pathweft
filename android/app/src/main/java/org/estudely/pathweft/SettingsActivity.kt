@@ -33,9 +33,6 @@ class SettingsActivity : Activity() {
     private lateinit var identity: TextView
     private lateinit var result: TextView
     private lateinit var received: TextView
-    private lateinit var discovery: Switch
-    private lateinit var protectedLinks: Switch
-    private lateinit var forwardSecrecy: Switch
     private lateinit var bluetooth: TextView
     private lateinit var centralStatus: TextView
     private lateinit var oldIdentityStatus: TextView
@@ -59,7 +56,6 @@ class SettingsActivity : Activity() {
     private val secureSessionDialogs by lazy { SecureSessionDialogs(this) }
     private val cards = CardScan(this)
     private val terms = TermsDialogs(this)
-    private var updating = false
     private val poll = object : Runnable {
         override fun run() { render(); handler.postDelayed(this, 500) }
     }
@@ -104,44 +100,6 @@ class SettingsActivity : Activity() {
         }
         button("Start network") { start.startNetwork() }.id = R.id.start_network
         button("Stop network") { start.stopNetwork() }.id = R.id.stop_network
-        discovery = Switch(this).apply { id = R.id.discovery_enabled; text = "Find routes automatically"; isChecked = true; column.addView(this) }
-        discovery.setOnCheckedChangeListener { _, checked ->
-            // Rare setting: applying it restarts a running node, like any other configuration change.
-            if (!updating) NodeController.setSwitch(NodeSwitches.DISCOVERY, checked)
-        }
-        text(NodeSwitches.DISCOVERY_HELP, 14f)
-        protectedLinks = Switch(this).apply {
-            id = R.id.protected_links_enabled
-            text = "Protect radio and LAN links"
-            isChecked = true // the real saved value is applied by render()
-            column.addView(this)
-        }
-        protectedLinks.setOnCheckedChangeListener { _, checked ->
-            if (!updating) NodeController.setSwitch(NodeSwitches.PROTECTED_LINKS, checked)
-        }
-        text(NodeSwitches.PROTECTED_LINKS_HELP, 14f)
-        forwardSecrecy = Switch(this).apply {
-            id = R.id.forward_secrecy_enabled
-            text = NodeSwitches.FORWARD_SECRECY_LABEL
-            isChecked = true // the real saved value is applied by render()
-            column.addView(this)
-        }
-        forwardSecrecy.setOnCheckedChangeListener { _, checked ->
-            if (updating) return@setOnCheckedChangeListener
-            if (checked) {
-                // Same path as the other settings: validates, saves and restarts a running node.
-                NodeController.setSwitch(NodeSwitches.FORWARD_SECRECY, true)
-            } else {
-                // Turning it off strands secure messages from contacts that already have a session, so ask first.
-                AlertDialog.Builder(this).setTitle(NodeSwitches.FORWARD_SECRECY_OFF_TITLE)
-                    .setMessage(NodeSwitches.FORWARD_SECRECY_OFF_BODY)
-                    .setPositiveButton("Turn off") { _, _ -> NodeController.setSwitch(NodeSwitches.FORWARD_SECRECY, false) }
-                    .setNegativeButton("Keep on") { _, _ -> revertForwardSecrecySwitch() }
-                    .setOnCancelListener { revertForwardSecrecySwitch() }
-                    .show()
-            }
-        }
-        text(NodeSwitches.FORWARD_SECRECY_HELP, 14f)
         bluetooth = text("Bluetooth stopped").apply { id = R.id.bluetooth_status }
         centralStatus = text("", 14f).apply { id = R.id.central_status; visibility = View.GONE }
         button("Listen over Bluetooth") { start.startBluetooth() }.id = R.id.start_bluetooth
@@ -182,7 +140,6 @@ class SettingsActivity : Activity() {
         appAccessButton = button(getString(R.string.app_access_title)) {
             startActivity(Intent(this, AppApprovalsActivity::class.java))
         }.apply { id = R.id.app_access }
-        // Forward-secrecy restarts: nothing to show while forward secrecy is off.
         secureSessionsButton = button("Secure sessions") { secureSessionDialogs.show() }.apply { id = R.id.secure_sessions }
         restartNotice = text("").apply { id = R.id.restart_notice; visibility = View.GONE; setTextColor(look.wait) }
         text(getString(R.string.app_version, BuildConfig.VERSION_NAME), 14f)
@@ -312,11 +269,6 @@ class SettingsActivity : Activity() {
         NetworkInterface.getNetworkInterfaces().toList().filter { it.name == "wlan0" }
             .flatMap { it.inetAddresses.toList() }.filterIsInstance<Inet4Address>().firstOrNull()?.hostAddress ?: "not connected"
     } catch (_: Exception) { "unavailable" }
-    private fun revertForwardSecrecySwitch() {
-        updating = true
-        forwardSecrecy.isChecked = NodeSwitches.forwardSecrecy(JSONObject(NodeController.settings()))
-        updating = false
-    }
     private fun render() {
         NodeController.poll()
         val snapshot = NodeController.snapshot
@@ -326,12 +278,6 @@ class SettingsActivity : Activity() {
         val modeTag = if (snapshot.optBoolean("protected_links", false)) "Protected · " else ""
         status.show(if (NodeController.running) "Running · ${modeTag}Wi-Fi ${wifiAddress()}\nTCP $listener\nForwarded packets: ${snapshot.optInt("forwarded")} · Received: ${snapshot.optInt("delivered_texts")}$found" else "Network stopped · Wi-Fi ${wifiAddress()}")
         identity.show("Node ID\n${NodeController.publicIdentity.optString("id")}\n\nPublic key\n${NodeController.publicIdentity.optString("public_key")}")
-        updating = true
-        val currentSettings = JSONObject(NodeController.settings())
-        discovery.isChecked = NodeSwitches.discovery(currentSettings)
-        protectedLinks.isChecked = NodeSwitches.protectedLinks(currentSettings)
-        forwardSecrecy.isChecked = NodeSwitches.forwardSecrecy(currentSettings)
-        updating = false
         result.show(start.notice ?: NodeController.lastMessage)
         val older = NodeController.oldIdentity
         oldIdentityStatus.visibility = if (older) View.VISIBLE else View.GONE
@@ -347,8 +293,6 @@ class SettingsActivity : Activity() {
         val centralOff = when {
             !BlePermissions.centralSupported(Build.VERSION.SDK_INT) ->
                 "Dialling other devices is off: it needs Android 12 or later."
-            !NodeSwitches.protectedLinks(currentSettings) ->
-                "Dialling other devices is off: turn on Protect radio and LAN links first."
             !NodeController.centralEnabled() ->
                 "Dialling other devices is off in this build."
             checkSelfPermission(BlePermissions.SCAN) != PackageManager.PERMISSION_GRANTED ->

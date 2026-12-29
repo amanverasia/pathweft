@@ -324,14 +324,9 @@ class DeliveryCheckTest {
                 else -> null
             }
         }
-        val changeKeysIdx = titles.indexOf("Change keys as you write")
-        // Order after the four switches: "Show names in notifications" (D-96), "Keep Pathweft running", then the
-        // delivery check, still below Change keys as you write and before Internet chat.
-        assertEquals("Show names in notifications", titles[changeKeysIdx + 1])
-        assertEquals("Keep Pathweft running", titles[changeKeysIdx + 2])
-        assertEquals("Help test delivery", titles[changeKeysIdx + 3])
-        assertEquals("Tests and results", titles[changeKeysIdx + 4])
-        assertEquals("Internet chat", titles[changeKeysIdx + 5])
+        // The two switches (D-96, D-129), "Keep Pathweft running", then the delivery check, before Internet chat.
+        assertEquals(listOf("Start by itself", "Show names in notifications", "Keep Pathweft running",
+            "Help test delivery", "Tests and results", "Internet chat"), titles.take(6))
     }
 
     // --- Network rule (reusing bridge decision) -----------------------------------------------

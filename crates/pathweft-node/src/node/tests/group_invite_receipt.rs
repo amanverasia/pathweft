@@ -42,6 +42,7 @@ async fn start(peer: &mut Peer, contacts: &[&Peer]) {
         protected_links: false,
         public_relay: false,
         adapter_socket: None,
+        nearby: false,
     };
     let events = peer.events.clone();
     peer.node = Some(

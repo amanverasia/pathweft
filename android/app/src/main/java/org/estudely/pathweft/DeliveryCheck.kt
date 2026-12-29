@@ -2651,13 +2651,10 @@ internal class DeliveryCheckSentActivity : InternetPage() {
             if (seq != generation || isFinishing || isDestroyed) return@runOnUiThread
             lastStatus = status
             names = newNames
-            if (keptForNotOn) {
-                // Pathweft is on again: what asked to turn it on has been done.
-                keptForNotOn = false
-                val notOn = texts.text(DeliveryCheckMsg.SEND_NOT_ON)
-                if (testFeedback == notOn) testFeedback = null
-                if (sendStatusText == notOn) sendStatusText = null
-            }
+            keptForNotOn = false
+            val notOn = texts.text(DeliveryCheckMsg.SEND_NOT_ON)
+            if (testFeedback == notOn) testFeedback = null
+            if (sendStatusText == notOn) sendStatusText = null
             lastLoadShouldStopPolling = stopPolling
             // "Still on its way" goes when nothing waits any more.
             if (testFeedback == testNowTexts.text(TestNowMsg.TEST_STILL_WAITING) &&

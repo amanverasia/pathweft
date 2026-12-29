@@ -159,9 +159,10 @@ class FeedCatchupHardwareTest {
         val original = NodeController.settings()
         check(CatchupRelays.relaysIn(JSONObject(original)).isEmpty()) { "Clean the phone's catch-up relays before this test" }
         try {
-            // The catch-up relay of this test speaks plain links, so the phone names the three switches off
-            // (the defaults are on since E-41, E-42 and D-49). The `finally` below restores `original`.
-            for (key in NodeSwitches.KEYS) {
+            // The catch-up relay of this test speaks plain links, so the phone turns the three off, which only a
+            // debug build can (D-129). The `finally` below restores `original`.
+            NodeSwitches.setChoicesForTest(true)
+            for (key in NodeSwitches.ALWAYS_ON) {
                 assertTrue(NodeController.setSwitch(key, false).get(10, TimeUnit.SECONDS).optBoolean("ok"))
             }
             launch()
@@ -262,6 +263,7 @@ class FeedCatchupHardwareTest {
             try {
                 NodeController.submit("configure", JSONObject(original)).get(10, TimeUnit.SECONDS)
             } finally {
+                NodeSwitches.setChoicesForTest(false)
                 device.pressHome()
             }
         }

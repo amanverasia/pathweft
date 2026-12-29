@@ -4,10 +4,15 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.app.Dialog
 import android.content.ActivityNotFoundException
+import android.widget.Toast
+import android.content.ClipboardManager
+import android.content.ClipData
+import android.content.ClipDescription
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.PersistableBundle
 import android.text.Html
 import android.text.method.LinkMovementMethod
 import android.widget.Button
@@ -17,7 +22,7 @@ import android.widget.TextView
 /** Whether the person has agreed to the terms of use, and what a report to the project says. */
 internal object Terms {
     /** Raise this when the terms change in a way that matters. Then everybody is asked again. */
-    const val VERSION = 3
+    const val VERSION = 4
     const val CONTACT = "support@pathweft.com"
 
     private fun preferences(context: Context) = context.getSharedPreferences("terms", 0)
@@ -46,6 +51,19 @@ internal object Terms {
     /** Who or what it is about, in public IDs, and the versions. The person sees and can change all of it in the mail app. */
     fun reportDetails(about: String?, app: String, android: String): String =
         listOfNotNull(about?.let { "About: $it" }, "Pathweft $app, Android $android").joinToString("\n")
+
+    /** A longer address could be too much for one hand-over between apps; the extras then carry the text alone. */
+    const val LONGEST_MAIL_ADDRESS = 100_000
+
+    /** The mailto: address with subject and text inside, encoded as RFC 6068 says: some mail apps read only this. */
+    fun mailAddress(subject: String, body: String): String {
+        // URLEncoder writes for web forms: there a space is "+", which mail apps would show as it is.
+        fun encoded(text: String) = java.net.URLEncoder.encode(text, "UTF-8").replace("+", "%20").replace("*", "%2A")
+        val short = "mailto:$CONTACT?subject=" + encoded(subject)
+        val lines = body.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+        val whole = short + "&body=" + encoded(lines)
+        return if (whole.length <= LONGEST_MAIL_ADDRESS) whole else short
+    }
 }
 
 /**
@@ -105,31 +123,62 @@ internal class TermsDialogs(private val activity: Activity) {
             listOf(SafeButton(Dialog.BUTTON_POSITIVE, activity.getString(R.string.terms_close)))).show()
     }
 
-    /** [about]: the public ID of a person or a group, or null. [message]: its text, if one was chosen. */
-    fun report(about: String? = null, message: String? = null) {
-        val words = activity.safeText(activity.getString(R.string.report_text, Terms.CONTACT))
+    /**
+     * [about]: the public ID of a person or a group, or null. [message]: its text, if one was chosen.
+     * [nearby]: a message in Nearby has its own words, here and in the mail, where it is filled in already.
+     */
+    fun report(about: String? = null, message: String? = null, nearby: Boolean = false, started: () -> Unit = {}) {
+        val words = activity.safeText(activity.getString(
+            if (nearby) R.string.report_text_nearby else R.string.report_text, Terms.CONTACT))
         activity.safeDialog(activity.getString(R.string.report_title), listOf(words), listOf(
             SafeButton(Dialog.BUTTON_NEGATIVE, activity.getString(android.R.string.cancel)),
-            SafeButton(Dialog.BUTTON_POSITIVE, activity.getString(R.string.report_write)) { write(about, message) },
+            SafeButton(Dialog.BUTTON_POSITIVE, activity.getString(R.string.report_write)) { write(about, message, nearby, started) },
         )).show()
     }
 
-    private fun write(about: String?, message: String?) {
+    /**
+     * Every report by mail. Subject and text stand in the address and in the extras: Fastmail reads only the
+     * address, others only the extras. Apps that read both take one of the two, they do not add them up.
+     */
+    private fun mail(about: String?, message: String?, nearby: Boolean): Intent {
         val details = Terms.reportDetails(about, BuildConfig.VERSION_NAME, Build.VERSION.RELEASE)
-        val mail = Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:" + Terms.CONTACT))
+        val subject = activity.getString(R.string.report_subject)
+        val body = activity.getString(
+            if (nearby) R.string.report_body_nearby else R.string.report_body, message.orEmpty(), details)
+        return Intent(Intent.ACTION_SENDTO, Uri.parse(Terms.mailAddress(subject, body)))
             .putExtra(Intent.EXTRA_EMAIL, arrayOf(Terms.CONTACT))
-            .putExtra(Intent.EXTRA_SUBJECT, activity.getString(R.string.report_subject))
-            .putExtra(Intent.EXTRA_TEXT, activity.getString(R.string.report_body, message.orEmpty(), details))
-        try { activity.startActivity(mail) } catch (_: ActivityNotFoundException) {
-            AlertDialog.Builder(activity).setTitle(R.string.report_title).setMessage(R.string.report_no_mail)
-                .setView(TextView(activity).apply {
-                    text = Terms.CONTACT
-                    textSize = 18f
-                    setTextIsSelectable(true)
-                    val padding = (24 * resources.displayMetrics.density).toInt()
-                    setPadding(padding, 0, padding, 0)
-                }).setPositiveButton(R.string.terms_close, null).show()
+            .putExtra(Intent.EXTRA_SUBJECT, subject)
+            .putExtra(Intent.EXTRA_TEXT, body)
+    }
+
+    private fun write(about: String?, message: String?, nearby: Boolean, started: () -> Unit) {
+        try { activity.startActivity(mail(about, message, nearby)); started() } catch (_: ActivityNotFoundException) {
+            noMail(about, message, nearby)
         }
+    }
+
+    /** Without a mail app nothing is sent: the address, and a button that takes the report along. */
+    fun noMail(about: String?, message: String?, nearby: Boolean = false) {
+        val report = listOf(Terms.CONTACT, activity.getString(R.string.report_subject),
+            mail(about, message, nearby).getStringExtra(Intent.EXTRA_TEXT).orEmpty()).joinToString("\n\n")
+        AlertDialog.Builder(activity).setTitle(R.string.report_title).setMessage(R.string.report_no_mail)
+            .setView(TextView(activity).apply {
+                text = Terms.CONTACT
+                textSize = 18f
+                setTextIsSelectable(true)
+                val padding = (24 * resources.displayMetrics.density).toInt()
+                setPadding(padding, 0, padding, 0)
+            }).setPositiveButton(R.string.terms_close, null)
+            .setNeutralButton(R.string.report_copy) { _, _ ->
+                val clip = ClipData.newPlainText(activity.getString(R.string.report_title), report)
+                // It holds another person's message: keyboards and previews must not show it.
+                if (Build.VERSION.SDK_INT >= 33) clip.description.extras = PersistableBundle().apply {
+                    putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                }
+                activity.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(clip)
+                // From Android 13 on, Android itself says that something was copied.
+                if (Build.VERSION.SDK_INT < 33) Toast.makeText(activity, R.string.report_copied, Toast.LENGTH_SHORT).show()
+            }.show()
     }
 
     private companion object {

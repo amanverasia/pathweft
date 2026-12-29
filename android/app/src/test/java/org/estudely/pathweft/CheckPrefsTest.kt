@@ -104,15 +104,13 @@ class CheckPrefsTest {
 
         val expectedTitles = listOf(
             "Start by itself",
-            "Find paths by itself",
-            "Protect every link",
-            "Change keys as you write",
             "Show names in notifications",
             "Keep Pathweft running",
             "Testing data (required)",
             "Test direct connections",
             "Internet chat",
             "Blocked people",
+            "Nearby",
             "Mailbox",
             "Feeds",
             "Your ID",

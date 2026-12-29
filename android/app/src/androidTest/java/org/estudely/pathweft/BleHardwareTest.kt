@@ -70,6 +70,7 @@ class BleHardwareTest {
         val original = JSONObject(NodeController.settings())
         val publicIdentity = request("identity").toString()
         try {
+            NodeSwitches.setChoicesForTest(true) // plain links, for the desktop side of this proof
             request("configure", JSONObject().put("name", "BLEPhone").put("listen", "127.0.0.1:0")
                 .put("relay", true).put("contacts", JSONArray().put(key))
                 .put("protected_links", false).put("forward_secrecy", false).put("discovery", false))
@@ -105,6 +106,7 @@ class BleHardwareTest {
             await("service cleanup") { !PathweftService.active }
             request("stop")
             request("configure", original)
+            NodeSwitches.setChoicesForTest(false)
             device.pressHome()
         }
     }

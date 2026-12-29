@@ -83,4 +83,7 @@
     <string name="chats_link_internet">Internet relay</string>
     <string name="chats_group_internet_limit">Internet delivery works in groups of up to 8 people. This group uses nearby connections only.</string>
     <string name="chats_members_in_reach_internet" tools:ignore="PluralsCandidate">%1$d of %2$d members in reach · %3$d by internet</string>
+    <!-- The fixed first row of Nearby (0.3.24, section F): its own grey count, never in the badge. -->
+    <string name="chats_nearby_title">Nearby</string>
+    <string name="chats_nearby_new_many">99+ new</string>
 </resources>

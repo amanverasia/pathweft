@@ -124,6 +124,7 @@ impl TestNode {
             protected_links: false,
             public_relay: false,
             adapter_socket: None,
+            nearby: false,
         };
         let events = self.events.clone();
         self.node = Some(

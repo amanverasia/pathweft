@@ -41,7 +41,6 @@ internal fun JSONObject.optNonEmptyString(name: String): String? =
 internal data class NetworkReply(
     val sinceMs: Long?,
     val nowMs: Long?,
-    val findsPaths: Boolean,
     val passedOn: Long?,
     val people: List<Person>,
     val lately: List<Event>,
@@ -71,7 +70,7 @@ internal data class NetworkReply(
             val people = json.optJSONArray("people")
             val lately = json.optJSONArray("lately")
             return NetworkReply(
-                long(json, "since_ms"), long(json, "now_ms"), json.optBoolean("finds_paths", true),
+                long(json, "since_ms"), long(json, "now_ms"),
                 long(json, "passed_on"),
                 List(people?.length() ?: 0) { people?.optJSONObject(it) }.mapNotNull { row ->
                     val id = row?.optString("id").orEmpty()
@@ -249,7 +248,7 @@ internal data class NetworkInput(
 
 internal enum class Action {
     REVIEW_INTERNET_REQUESTS, REVIEW_INTERNET_RELAYS, INTERNET_SETTINGS,
-    TURN_ON_BLUETOOTH, ALLOW_BLUETOOTH, START_BLUETOOTH, OPEN_SETTINGS,
+    TURN_ON_BLUETOOTH, ALLOW_BLUETOOTH, START_BLUETOOTH,
     OLDER_IDENTITY, ANSWER_RESTART, REVIEW_INVITATIONS, ALLOW_LOCAL_NETWORK, ALLOW_NEARBY_WIFI,
 }
 
@@ -315,7 +314,7 @@ internal enum class Msg {
     LINK_BLUETOOTH, LINK_SAME_WIFI, LINK_WIFI_AWARE, LINK_WIFI_DIRECT, LINK_DIRECT_WIFI, LINK_OTHER, PATH_WITH_LINK,
     OTHER_TITLE, OTHER_TEXT,
     PATH_DIRECT, PATH_HOPS_ONE_DEVICE, PATH_HOPS_OTHER_DEVICES, PATH_THROUGH_OTHERS, PATH_IN_REACH,
-    NO_PATH_TITLE, LAST_REACHED, NOT_REACHED_YET, YESTERDAY, LOOKING, WAITING_GO_OUT, FINDING_OFF, SETTINGS,
+    NO_PATH_TITLE, LAST_REACHED, NOT_REACHED_YET, YESTERDAY, LOOKING, WAITING_GO_OUT,
     NOBODY_ADDED, ADD_PERSON, MY_CARD,
     RELAY_TITLE, RELAY_WAITING,
     LATELY_TITLE, LATELY_CONFIRMED, LATELY_FOUND, LATELY_FOUND_HOPS, LATELY_FOUND_DIRECT, LATELY_LOST,
@@ -387,11 +386,9 @@ internal object NetworkModel {
                 else -> Item.Connection.State.IDLE
             }, null, false)
         items += Item.MapLink("map", texts.text(Msg.SEE_MAP))
-        val findingOff = reply != null && !reply.findsPaths
         if (away.isNotEmpty()) {
             items += Item.Heading("no-path", texts.text(Msg.NO_PATH_TITLE))
             items += awayRows(away, ::name, reply != null, clock, texts, internet)
-            if (findingOff) items += Item.Note("finding-off", texts.text(Msg.FINDING_OFF), Offer(texts.text(Msg.SETTINGS), Action.OPEN_SETTINGS))
             if (away.any { it.waiting > 0 }) items += Item.Note("waiting-go-out", texts.text(Msg.WAITING_GO_OUT))
         }
         // Until the contacts are read, nobody can be said to be missing.

@@ -125,6 +125,7 @@ class ControlUiTest {
     @After fun stopTestService() {
         PathweftService.stopForGood(context)
         await("test service stopped") { !PathweftService.active && !NodeController.running }
+        NodeSwitches.setChoicesForTest(false)
     }
 
     /** Android 17+, fresh install only. Runs first: the other tests grant access. Refuses twice, then checks the Settings path. */
@@ -225,99 +226,42 @@ class ControlUiTest {
         assertEquals(stopped, view("start_network").visibleBounds)
     }
 
-    @Test fun c1_findRoutesSwitchIsOnByDefaultAndSavesItsSetting() {
+    /** E-119, D-129: no switch here, and neither an older version's saved `false` nor the raw editor turns them off. */
+    @Test fun c1_pathsProtectedLinksAndChangingKeysAreAlwaysOn() {
         grantStartPermissions()
-        launch()
-        assertRunning(false)
-        // D-49: a setting the saved settings never named means on.
-        fun saved() = NodeSwitches.discovery(JSONObject(NodeController.settings()))
-        assertTrue(view("discovery_enabled").isChecked)
-        assertTrue(saved())
-        try {
-            view("discovery_enabled").click()
-            await("discovery saved off") { !saved() }
-            assertFalse(view("discovery_enabled").isChecked)
-            // A running node restarts to apply it and then reports discovery in its status.
-            view("start_network").click()
-            assertRunning(true)
-            await("discovery disabled in node status") {
-                NodeController.snapshot.optJSONObject("discovery")?.optBoolean("enabled") == false }
-            view("discovery_enabled").click()
-            await("discovery saved on") { saved() }
-            assertRunning(true)
-            await("discovery enabled in node status") {
-                NodeController.snapshot.optJSONObject("discovery")?.optBoolean("enabled") == true }
-            assertTrue(view("discovery_enabled").isChecked)
-        } finally {
-            // Leave the saved setting on (the default) so later tests, and a real install, are unaffected.
-            if (!saved()) NodeController.setSwitch(NodeSwitches.DISCOVERY, true).get(10, TimeUnit.SECONDS)
-        }
-    }
-
-    @Test fun c2_protectedLinksSwitchIsOnByDefaultAndSavesItsSetting() {
-        grantStartPermissions()
-        launch()
-        assertRunning(false)
-        fun saved() = NodeSwitches.protectedLinks(JSONObject(NodeController.settings()))
+        val prefs = context.getSharedPreferences("node", 0)
+        val original = prefs.getString("settings", null)
         val adapterSocket = File(context.filesDir, "pathweft/adapter.sock")
-        assertTrue(view("protected_links_enabled").isChecked)
-        assertTrue(saved())
-        try {
-            view("start_network").click()
-            assertRunning(true)
-            await("protected_links enabled in node status") {
-                NodeController.snapshot.optBoolean("protected_links") &&
-                    !NodeController.snapshot.optBoolean("public_relay") &&
-                    adapterSocket.exists()
-            }
-            view("protected_links_enabled").click()
-            await("protected_links saved off") { !saved() }
-            assertRunning(true)
-            await("protected_links disabled in node status") {
-                !NodeController.snapshot.optBoolean("protected_links") &&
-                    !adapterSocket.exists()
-            }
-            assertFalse(view("protected_links_enabled").isChecked)
-            view("protected_links_enabled").click()
-            await("protected_links saved on") { saved() }
-            assertTrue(view("protected_links_enabled").isChecked)
-        } finally {
-            if (!saved()) NodeController.setSwitch(NodeSwitches.PROTECTED_LINKS, true).get(10, TimeUnit.SECONDS)
+        fun allOn(what: String) = await(what) {
+            val status = NodeController.snapshot
+            status.optJSONObject("discovery")?.optBoolean("enabled") == true && status.optBoolean("protected_links") &&
+                !status.optBoolean("public_relay") && status.optBoolean("forward_secrecy") && adapterSocket.exists()
         }
-    }
-
-    @Test fun c3_forwardSecrecySwitchIsOnByDefaultCarriesTheExperimentalNoteAndSavesItsSetting() {
-        grantStartPermissions()
-        launch()
-        assertRunning(false)
-        fun saved() = NodeSwitches.forwardSecrecy(JSONObject(NodeController.settings()))
-        // E-42: on by default, and the owner sees that it is experimental (S-5).
-        assertTrue(view("forward_secrecy_enabled").isChecked)
-        assertTrue(view("forward_secrecy_enabled").text.contains("experimental", ignoreCase = true))
-        assertTrue(saved())
         try {
+            val old = JSONObject(NodeController.settings())
+                .put("discovery", false).put("protected_links", false).put("forward_secrecy", false)
+            assertTrue(prefs.edit().putString("settings", old.toString()).commit())
+            launch()
+            assertRunning(false)
             view("start_network").click()
             assertRunning(true)
-            await("forward secrecy on in node status") { NodeController.snapshot.optBoolean("forward_secrecy") }
-            // Turning it off first asks: "Keep on" leaves it on, "Turn off" saves it.
-            view("forward_secrecy_enabled").click()
-            assertTrue(device.wait(Until.hasObject(By.text(NodeSwitches.FORWARD_SECRECY_OFF_TITLE)), 5000))
-            settled(By.res("android", "button2"), "Keep on").click()
-            assertTrue(device.wait(Until.gone(By.text(NodeSwitches.FORWARD_SECRECY_OFF_TITLE)), 5000))
-            await("switch back on after Keep on") { view("forward_secrecy_enabled").isChecked }
-            assertTrue(saved())
-            view("forward_secrecy_enabled").click()
-            assertTrue(device.wait(Until.hasObject(By.text(NodeSwitches.FORWARD_SECRECY_OFF_TITLE)), 5000))
-            settled(By.res("android", "button1"), "Turn off").click()
-            await("forward_secrecy saved off") { !saved() }
+            allOn("all three on after an older version saved them off")
+            view("connection_settings").click()
+            val shown = JSONObject(view("settings_json").text)
+            for (key in NodeSwitches.ALWAYS_ON) assertFalse(key, shown.has(key))
+            val changed = shown.put("name", "Android-raw").put("discovery", false).put("protected_links", false).put("forward_secrecy", false)
+            view("settings_json").text = changed.toString()
+            settled(By.res("android", "button1"), "dialog Apply button").click()
+            await("the raw settings saved") { JSONObject(NodeController.settings()).optString("name") == "Android-raw" }
+            // The rest is saved, and these keys are not even kept.
+            val saved = JSONObject(prefs.getString("settings", "{}")!!)
+            for (key in NodeSwitches.ALWAYS_ON) assertFalse(key, saved.has(key))
             assertRunning(true)
-            await("forward secrecy off in node status") { !NodeController.snapshot.optBoolean("forward_secrecy") }
-            assertFalse(view("forward_secrecy_enabled").isChecked)
-            view("forward_secrecy_enabled").click()
-            await("forward_secrecy saved on") { saved() }
-            await("forward secrecy on again in node status") { NodeController.snapshot.optBoolean("forward_secrecy") }
+            allOn("all three on after the raw editor")
         } finally {
-            if (!saved()) NodeController.setSwitch(NodeSwitches.FORWARD_SECRECY, true).get(10, TimeUnit.SECONDS)
+            PathweftService.stopForGood(context)
+            await("service stopped") { !PathweftService.active && !NodeController.running }
+            prefs.edit().apply { original?.let { putString("settings", it) } ?: remove("settings") }.commit()
         }
     }
 
@@ -346,8 +290,9 @@ class ControlUiTest {
 
     @Test fun d_savedMessageControlsRequireNetworkAndOpenEmptyDialogs() {
         grantStartPermissions()
-        // This test is about the forward-secrecy-off screen, so it names the switch off itself and
-        // puts the saved settings back afterwards (c3 and a real install keep the default on).
+        // This test is about the forward-secrecy-off screen, so it turns it off itself and
+        // puts the saved settings back afterwards. The app itself always keeps it on (D-129).
+        NodeSwitches.setChoicesForTest(true)
         val original = NodeController.settings()
         assertTrue(NodeController.setSwitch(NodeSwitches.FORWARD_SECRECY, false).get(10, TimeUnit.SECONDS).optBoolean("ok"))
         try {
@@ -360,7 +305,7 @@ class ControlUiTest {
     }
 
     private fun savedMessageControlsBody() {
-        // Earlier tests in the same install (c3 now starts the node with forward secrecy on) may
+        // Earlier tests in the same install (they start the node with forward secrecy on) may
         // leave an outbox file behind; remove it so the check below is about this tap only.
         File(context.filesDir, "pathweft/control.sock.outbox.json").delete()
         launch()
@@ -529,6 +474,7 @@ class ControlUiTest {
     /** Exercise the visible mailbox queue and app-owned settings on a disposable emulator. */
     @Test fun h_mailboxQueueSurvivesNetworkServiceRestart() {
         Assume.assumeTrue(InstrumentationRegistry.getArguments().getString("mailbox_smoke") == "true")
+        NodeSwitches.setChoicesForTest(true)
         grantStartPermissions()
         launch()
         assertRunning(false)
@@ -748,6 +694,7 @@ class ControlUiTest {
      */
     @Test fun k_olderIdentityDialogNotNowThenStartFresh() {
         Assume.assumeTrue(InstrumentationRegistry.getArguments().getString("old_identity") == "true")
+        NodeSwitches.setChoicesForTest(true)
         wakeAndVerifyUnlocked()
         grantStartPermissions()
         NodeController.initialize(context)
@@ -884,6 +831,7 @@ class ControlUiTest {
     @Test fun m_mailboxDialogRedeemsLiveInviteAndManagesLabels() {
         val inviteCard = InstrumentationRegistry.getArguments().getString("mailbox_invite_card")
         Assume.assumeTrue(!inviteCard.isNullOrEmpty())
+        NodeSwitches.setChoicesForTest(true)
         val useProtectedLinks = InstrumentationRegistry.getArguments().getString("mailbox_protected_links") == "true"
         wakeAndVerifyUnlocked()
         grantStartPermissions()
@@ -1056,6 +1004,7 @@ class ControlUiTest {
     }
 
     private fun withMailboxDropContact(test: () -> Unit) {
+        NodeSwitches.setChoicesForTest(true)
         grantStartPermissions()
         launch()
         assertRunning(false)

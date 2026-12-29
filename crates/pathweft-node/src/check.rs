@@ -898,6 +898,12 @@ impl fmt::Debug for CheckState {
 }
 
 impl CheckState {
+    /// The host's current UTC offset in seconds (0 until a host reports one). Nearby uses
+    /// it only to place its 4 a.m. day-key change.
+    pub(crate) fn utc_offset_secs(&self) -> i32 {
+        self.inner.lock().unwrap().stored.device.utc_offset_secs
+    }
+
     fn path_for(control: &Path) -> Result<PathBuf> {
         storage::state_path(control, ".check/state.json")
     }

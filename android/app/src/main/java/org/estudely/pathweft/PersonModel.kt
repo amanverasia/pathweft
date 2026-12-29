@@ -17,7 +17,7 @@ import java.time.format.TextStyle
  * holds only that row (none when the person is blocked or no contact). A node that does not know `contact` yet answers
  * with every person, and the row is picked out of them. Everything but the person can be missing.
  */
-internal data class PersonReply(val nowMs: Long?, val findsPaths: Boolean, val row: Row?) {
+internal data class PersonReply(val nowMs: Long?, val row: Row?) {
     /** [over] is "bluetooth", "lan", "direct_wifi", "other" or "fixed"; a fixed route has no hops. [sinceMs]: when the path was found. */
     data class Path(val over: String, val fewest: Int?, val most: Int?, val sinceMs: Long?, val transport: String? = null)
     data class Row(val path: Path?, val looking: Boolean, val reachedMs: Long?, val waiting: Int)
@@ -27,7 +27,7 @@ internal data class PersonReply(val nowMs: Long?, val findsPaths: Boolean, val r
             fun long(from: JSONObject, key: String) = if (from.has(key) && !from.isNull(key)) from.optLong(key) else null
             val people = json.optJSONArray("people")
             val found = List(people?.length() ?: 0) { people?.optJSONObject(it) }.firstOrNull { it?.optString("id") == contact }
-            return PersonReply(long(json, "now_ms"), json.optBoolean("finds_paths", true), found?.let { row ->
+            return PersonReply(long(json, "now_ms"), found?.let { row ->
                 val path = row.optJSONObject("path")?.let { open ->
                     val hops = open.optJSONArray("hops")
                     fun hop(index: Int) = if (hops != null && hops.length() > index && !hops.isNull(index)) hops.optInt(index) else null
@@ -67,9 +67,7 @@ internal data class PersonInput(
     /** The node's last answer about the person, while it runs. Null until the first one. */
     val reply: PersonReply? = null,
     val code: PersonSafetyCode = PersonSafetyCode.Unknown,
-    /** "Change keys as you write": the running node's word, else the saved switch. */
-    val keysChange: Boolean = true,
-    /** The node's `sessions` rows; DISABLED while it is stopped or forward secrecy is off. */
+    /** The node's `sessions` rows; DISABLED while it is stopped. */
     val sessions: SessionsView = SessionsView.DISABLED,
     /** The names of the other apps that may reach the person. Null until they were read. */
     val apps: List<String>? = null,
@@ -147,12 +145,12 @@ internal enum class PersonMsg {
     STATUS_PATH_OPEN, STATUS_PATH_DIRECT, STATUS_PATH_HOPS, STATUS_PATH_THROUGH_OTHERS, STATUS_FIXED, STATUS_FIXED_TEXT,
     STATUS_NO_PATH, STATUS_LOOKING, STATUS_OFF, STATUS_OFF_TEXT, STATUS_STARTING, STATUS_BLOCKED, STATUS_BLOCKED_TEXT,
     STATUS_NOT_CONTACT, STATUS_NOT_CONTACT_TEXT, BLOCKED_MEMBER,
-    FOUND_AND_ANSWER, FOUND, LAST_ANSWER, LAST_REACHED, NOT_REACHED_YET, LOOKING, WAITING_GO_OUT, FINDING_OFF, YESTERDAY,
+    FOUND_AND_ANSWER, FOUND, LAST_ANSWER, LAST_REACHED, NOT_REACHED_YET, LOOKING, WAITING_GO_OUT, YESTERDAY,
     THIS_PHONE, LINK_BLUETOOTH, LINK_WIFI, LINK_WIFI_AWARE, LINK_WIFI_DIRECT, LINK_DIRECT_WIFI, LINK_OTHER, LINK_FIXED, ANOTHER_DEVICE, SOME_DEVICES, DEVICE_NOTE, DEVICES_NOTE,
     MAYBE_DEVICES,
     WRITE_TO,
     CODE_TITLE, CODE_NOTE, CODE_LOOKING_UP, CODE_UNKNOWN, CODE_FAILED, CODE_DESCRIPTION,
-    ENCRYPTION_TITLE, KEYS_CHANGE, KEYS_STARTING, KEYS_NEXT, KEYS_NOT_YET, KEYS_STAY,
+    ENCRYPTION_TITLE, KEYS_CHANGE, KEYS_STARTING, KEYS_NEXT, KEYS_NOT_YET,
     STRICT_TITLE, STRICT_ON, STRICT_OFF, STRICT_STATE_ON, STRICT_STATE_OFF, NEED_RESTART, ANSWER, REQUEST_APPROVED, RESTART_PENDING, PEER_SILENT,
     RESTARTED, LOST, FALLBACK_NOTE, UNEXPECTED,
     APPS_TITLE, APPS_CHAT, APPS_BLOCKED, APPS_NONE, MAILBOX_ACTIVE, MAILBOX_REMOVING,
@@ -287,7 +285,6 @@ internal object PersonModel {
                 listOf(status(texts.text(PersonMsg.STATUS_NO_PATH), PersonTone.INK, soft(last),
                     soft(texts.text(PersonMsg.LOOKING).takeIf { row?.looking == true }),
                     waiting?.let { texts.plural(PersonPlural.MESSAGES_WAITING, it, it) to PersonTone.ATTENTION},
-                    soft(texts.text(PersonMsg.FINDING_OFF, name).takeIf { !reply.findsPaths }),
                     soft(texts.text(PersonMsg.WAITING_GO_OUT).takeIf { waiting != null })))
             }
             path.over == "fixed" -> listOf(
@@ -373,12 +370,11 @@ internal object PersonModel {
         }
     }
 
-    /** Whether keys change as you write, and what waits for the owner about them (forward secrecy, slice 4b). */
+    /** That keys change as you write, and what waits for the owner about them (forward secrecy, slice 4b). */
     private fun keys(input: PersonInput, name: String, clock: PersonClock, texts: PersonTexts): List<PersonItem> {
-        val row = input.sessions.row(input.id)?.takeIf { input.running && input.sessions.enabled && input.keysChange }
+        val row = input.sessions.row(input.id)?.takeIf { input.running && input.sessions.enabled }
         val text = when {
-            !input.keysChange -> texts.text(PersonMsg.KEYS_STAY)
-            // Stopped, or not read yet: the switch is on, and that is all that is known.
+            // Stopped, or not read yet: keys always change, and that is all that is known.
             row == null -> texts.text(PersonMsg.KEYS_CHANGE)
             row.session == "established" -> texts.text(PersonMsg.KEYS_CHANGE)
             row.session == "started" -> texts.text(PersonMsg.KEYS_STARTING, name)

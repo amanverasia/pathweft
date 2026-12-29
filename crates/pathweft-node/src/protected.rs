@@ -50,6 +50,10 @@ pub(crate) const MAX_ADAPTER_LINKS: usize = 16;
 /// peers are local processes (adapters, tests, demos sharing 127.0.0.1) and are exempt.
 pub(crate) const MAX_INBOUND_LINKS_PER_IP: usize = 4;
 pub(crate) const LINK_SEND_QUEUE: usize = 32;
+/// Places in the low-priority queue of a link (Nearby part 3, design A7). The writer takes
+/// from it only when the normal queue is empty, so a public frame never delays a private one
+/// beyond the frame already being written, and a full low queue never fails a private send.
+pub(crate) const LINK_LOW_SEND_QUEUE: usize = 2;
 pub(crate) const TCP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const BLE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const MAX_ATTACH_HEADER_BYTES: usize = 1024;
@@ -629,11 +633,15 @@ pub(crate) struct OutboundHandle {
     id: u64,
     peer_identity: Option<PublicKey>,
     tx: mpsc::Sender<Queued>,
+    /// The low-priority queue beside `tx`; `None` on handles built without one (tests),
+    /// where low frames fall back to the normal queue.
+    low_tx: Option<mpsc::Sender<Queued>>,
     io_timeout: Duration,
     context: LinkContext,
 }
 
 impl OutboundHandle {
+    #[allow(dead_code)] // kept for test handles without a low queue
     pub(crate) fn new(
         id: u64,
         peer_identity: Option<PublicKey>,
@@ -645,6 +653,25 @@ impl OutboundHandle {
             id,
             peer_identity,
             tx,
+            low_tx: None,
+            io_timeout,
+            context,
+        }
+    }
+
+    pub(crate) fn new_with_low(
+        id: u64,
+        peer_identity: Option<PublicKey>,
+        tx: mpsc::Sender<Queued>,
+        low_tx: mpsc::Sender<Queued>,
+        io_timeout: Duration,
+        context: LinkContext,
+    ) -> Self {
+        Self {
+            id,
+            peer_identity,
+            tx,
+            low_tx: Some(low_tx),
             io_timeout,
             context,
         }
@@ -693,6 +720,39 @@ impl OutboundHandle {
         }
     }
 
+    /// Queue a low-priority (public) frame. It has its place in the low queue when this is
+    /// called, and the future only tells how writing it went. A full low queue fails here
+    /// and never touches the normal queue, so public traffic cannot make a private frame
+    /// fail or retry.
+    pub(crate) fn queue_low_frame(
+        &self,
+        bytes: Vec<u8>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send>> {
+        let Some(sender) = self.low_tx.as_ref() else {
+            // B4: no low queue, no low frame. Falling back to the normal queue would
+            // let public traffic delay (or be reported as) private traffic.
+            return Box::pin(async move { bail!("protected link has no low-priority queue") });
+        };
+        let (ack_tx, ack_rx) = oneshot::channel();
+        let queued = sender.try_send(Queued::Frame { bytes, ack: ack_tx });
+        let io_timeout = self.io_timeout;
+        Box::pin(async move {
+            match queued {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    bail!("protected link low send queue is full");
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    bail!("protected link closed");
+                }
+            }
+            timeout(io_timeout, ack_rx)
+                .await
+                .context("protected link write timed out")?
+                .context("protected link writer task stopped")?
+        })
+    }
+
     /// End the link in good order. Returns when its writer knows, or when the link is over.
     pub(crate) async fn close(&self) {
         let _ = self.tx.send(Queued::Close).await;
@@ -709,6 +769,7 @@ pub(crate) async fn run_duplex_link<S, F>(
     stream: S,
     session: LinkSession,
     mut rx: mpsc::Receiver<Queued>,
+    mut low_rx: Option<mpsc::Receiver<Queued>>,
     write_timeout: Duration,
     mut shutdown: watch::Receiver<bool>,
     on_frame: F,
@@ -758,12 +819,21 @@ where
         loop {
             // A handshake can finish after the node began to stop. That link's receiver starts
             // with the final value and never sees a change.
+            // The normal queue first (biased): a low frame is taken only when no private
+            // frame is waiting, so queued public frames never delay a private one.
             let next = if *shutdown.borrow() {
                 None
             } else {
                 tokio::select! {
+                    biased;
                     _ = shutdown.changed() => None,
                     msg = rx.recv() => msg,
+                    msg = async {
+                        match low_rx.as_mut() {
+                            Some(low) => low.recv().await,
+                            None => std::future::pending::<Option<Queued>>().await,
+                        }
+                    } => msg,
                 }
             };
             let Some(Queued::Frame { bytes, ack }) = next else {
@@ -846,6 +916,11 @@ pub(crate) struct LinkPool {
     inbound_per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
     exempt_loopback: AtomicBool,
     pool: Mutex<HashMap<PoolKey, OutboundHandle>>,
+    /// Handles of accepted (inbound) protected TCP links, with the peer IP each
+    /// arrived from, so Nearby can queue low frames on the connection the
+    /// neighbour itself opened (B4). Several neighbours can share one IP (a
+    /// loopback demo), so this is a list, not one handle per IP (item 10).
+    inbound_handles: Mutex<Vec<(IpAddr, OutboundHandle)>>,
     dial_locks: Mutex<HashMap<PoolKey, Arc<tokio::sync::Mutex<()>>>>,
     adapters: Mutex<HashMap<String, OutboundHandle>>,
     next_id: AtomicU64,
@@ -877,6 +952,7 @@ impl LinkPool {
             pool: Mutex::new(HashMap::new()),
             dial_locks: Mutex::new(HashMap::new()),
             adapters: Mutex::new(HashMap::new()),
+            inbound_handles: Mutex::new(Vec::new()),
             next_id: AtomicU64::new(1),
             auth_failures: AtomicU64::new(0),
             aborted: AtomicU64::new(0),
@@ -1155,6 +1231,26 @@ impl LinkPool {
             .cloned()
     }
 
+    pub(crate) fn register_inbound(&self, ip: IpAddr, handle: OutboundHandle) {
+        self.inbound_handles.lock().unwrap().push((ip, handle));
+    }
+
+    pub(crate) fn inbound_tcp(&self, ip: IpAddr) -> Option<OutboundHandle> {
+        self.inbound_handles
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(held_ip, handle)| *held_ip == ip && !handle.is_closed())
+            .map(|(_, handle)| handle.clone())
+    }
+
+    pub(crate) fn unregister_inbound(&self, id: u64) {
+        self.inbound_handles
+            .lock()
+            .unwrap()
+            .retain(|(_, handle)| handle.id() != id);
+    }
+
     pub(crate) async fn ensure_hop(
         self: &Arc<Self>,
         addr: SocketAddr,
@@ -1335,11 +1431,13 @@ impl LinkPool {
         }
         let (stream, session) = protected.into_parts();
         let (tx, rx) = mpsc::channel(LINK_SEND_QUEUE);
+        let (low_tx, low_rx) = mpsc::channel(LINK_LOW_SEND_QUEUE);
         let id = self.next_link_id();
         let handle = OutboundHandle {
             id,
             peer_identity,
             tx,
+            low_tx: Some(low_tx),
             io_timeout: TCP_HANDSHAKE_TIMEOUT,
             context: context.clone(),
         };
@@ -1358,6 +1456,7 @@ impl LinkPool {
                 stream,
                 session,
                 rx,
+                Some(low_rx),
                 TCP_HANDSHAKE_TIMEOUT,
                 shutdown,
                 move |frame| {

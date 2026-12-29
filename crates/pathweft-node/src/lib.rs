@@ -597,6 +597,40 @@ pub enum Request {
     /// the relay where that succeeds within a short time. A mailbox set in the settings file
     /// (`pickup`) is refused: remove it there.
     MailboxLeave,
+    /// Nearby public channel (docs/nearby-node-contract.md). Owner commands only: the app
+    /// operations (`AppOperation`) have no Nearby variant, so another app can never use them.
+    NearbyStatus,
+    NearbyRead {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u64>,
+    },
+    NearbyMarkRead {
+        seq: u64,
+    },
+    NearbySetName {
+        name: String,
+    },
+    /// Take effect while running (9): the start-of-process value must not win
+    /// over a later host change (travel, DST) for ever.
+    NearbySetUtcOffset {
+        utc_offset_secs: i32,
+    },
+    NearbySeenNewDay,
+    NearbySend {
+        text: String,
+    },
+    NearbyBlock {
+        author: String,
+    },
+    NearbyUnblock {
+        author: String,
+    },
+    NearbyBlocked,
+    NearbyReportText {
+        id: String,
+    },
 }
 
 #[derive(Serialize, Deserialize)]

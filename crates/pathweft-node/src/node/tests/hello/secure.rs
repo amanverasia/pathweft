@@ -2053,6 +2053,7 @@ impl Peer {
             protected_links: false,
             public_relay: false,
             adapter_socket: None,
+            nearby: false,
         };
         change(&mut config);
         let events = self.events.clone();

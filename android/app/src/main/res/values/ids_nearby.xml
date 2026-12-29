@@ -1,0 +1,28 @@
+<resources>
+    <!-- View ids of the Nearby channel and its settings (0.3.24). -->
+    <item name="nearby_root" type="id" />
+    <item name="nearby_subtitle" type="id" />
+    <item name="nearby_menu" type="id" />
+    <item name="nearby_strip" type="id" />
+    <item name="nearby_strip_text" type="id" />
+    <item name="nearby_strip_button" type="id" />
+    <item name="nearby_state_title" type="id" />
+    <item name="nearby_state_text" type="id" />
+    <item name="nearby_state_button" type="id" />
+    <item name="nearby_history" type="id" />
+    <item name="nearby_scroll" type="id" />
+    <item name="nearby_new_button" type="id" />
+    <item name="nearby_composer" type="id" />
+    <item name="nearby_input" type="id" />
+    <item name="nearby_send" type="id" />
+    <item name="nearby_limit" type="id" />
+    <item name="nearby_row" type="id" />
+    <item name="nearby_copy" type="id" />
+    <item name="nearby_report" type="id" />
+    <item name="nearby_name_field" type="id" />
+    <item name="nearby_report_field" type="id" />
+    <item name="nearby_sheet_scroll" type="id" />
+    <item name="nearby_notifications_switch" type="id" />
+    <item name="nearby_switch" type="id" />
+    <item name="nearby_action_block" type="id" />
+</resources>

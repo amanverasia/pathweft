@@ -58,6 +58,7 @@ class PathweftService : Service() {
     private val poll = object : Runnable {
         override fun run() {
             NodeController.poll()
+            NearbyStart.sendNow() // daylight saving changes the offset with no broadcast
             TestingTelemetry.flushIfDue(this@PathweftService) // testing telemetry (D-118)
             handler.postDelayed(this, 500)
         }
@@ -70,6 +71,7 @@ class PathweftService : Service() {
                 return
             }
             NodeController.checkAsk("check_device", DeliveryCheck.deviceValues()) {}
+            NearbyStart.sendNow() // the new time zone reaches Nearby's day keys at once too
         }
     }
     override fun onCreate() {

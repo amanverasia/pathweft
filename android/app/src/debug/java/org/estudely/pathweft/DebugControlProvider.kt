@@ -41,6 +41,20 @@ class DebugControlProvider : ContentProvider() {
             if (method.startsWith("direct_") || method == "check_set") {
                 JSONObject(NativeBridge.call(
                     File(requireNotNull(context).filesDir, "pathweft").absolutePath, method, payload.toString()))
+            } else if (method == "node_choices") {
+                // Phone scripts with plain links or fixed routes: the always-on settings count as written, in this process.
+                NodeSwitches.setChoicesForTest(payload.getBoolean("on"))
+                JSONObject().put("ok", true).put("result", JSONObject())
+            } else if (method == "nearby_switch") {
+                val on = payload.getBoolean("on")
+                NearbyPrefs.setNearbyOn(requireNotNull(context), on)
+                NodeController.setSwitch(NodeSwitches.NEARBY, on).get(30, TimeUnit.SECONDS)
+            } else if (method in setOf("nearby_status", "nearby_read", "nearby_mark_read", "nearby_set_name",
+                    "nearby_set_utc_offset", "nearby_seen_new_day", "nearby_send", "nearby_block",
+                    "nearby_unblock", "nearby_blocked", "nearby_report_text")) {
+                val reply = java.util.concurrent.CompletableFuture<JSONObject>()
+                NodeController.ask(method, payload) { reply.complete(it) }
+                reply.get(30, TimeUnit.SECONDS)
             } else if (method == "chat" && payload.optString("command") in setOf("group_send", "group_retract")) {
             // "chat": what the built-in group chat asks the node for (group_create, group_add, group_send and so on).
                 // Use the composer's pending path, including its bounded number check.

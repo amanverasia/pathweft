@@ -1,15 +1,15 @@
 <!-- Written by scripts/app_texts.py from website/terms.html. -->
 <h2>Terms of use</h2>
-<p>For the Android app Pathweft (com.pathweft.app).<br>Last changed on 28 December 2026.</p>
+<p>For the Android app Pathweft (com.pathweft.app).<br>Last changed on 29 December 2026.</p>
 <h4>In short</h4>
 <ul>
 <li>Pathweft is an early version for testing. Do not rely on it in an emergency or for anything important.</li>
 <li>Do not use it to harm anyone. Whatever harms children is forbidden, without exception.</li>
 <li>You can block people in the app, and you can report abuse to <a href="mailto:support@pathweft.com">support@pathweft.com</a>.</li>
-<li>We cannot read, stop or delete messages. They are sealed for the other phone, nearby or over the internet through public relays.</li>
+<li>We cannot read, stop or delete messages. They are sealed for the other phone, nearby or over the internet through public relays. Notes in Nearby are different: they are public to anyone around you with Pathweft and cannot be deleted from other phones.</li>
 </ul>
 <h4>1. What Pathweft is</h4>
-<p>Pathweft is an app that sends text messages from phone to phone nearby or over the internet. It is a small open-source project by Estudely, run by one person. On this page, “we” means this project. There is no account, and no server of ours that messages pass through.</p>
+<p>Pathweft is a network that connects devices over Bluetooth, Wi-Fi, other phones along the way and the internet. Its Android app has a built-in chat for text messages, and other apps can ask to use the network. It is a small open-source project by Estudely, run by one person. On this page, “we” means this project. There is no account, and no server of ours that messages pass through. The Android app also includes Nearby, a public channel for short notes over Bluetooth and local Wi-Fi that disappear after 6 hours on honest phones and cannot be taken back.</p>
 <p>These terms apply between you and us as soon as you agree to them in the app. If you do not agree, please do not use Pathweft.</p>
 <h4>2. Who may use it</h4>
 <p>During the test, Pathweft is for people of 18 and over.</p>
@@ -33,16 +33,16 @@
 <h4>5. If someone breaks these rules</h4>
 <ul>
 <li><b>In danger?</b> If you or a child are in danger, call the police first.</li>
-<li><b>Block the person.</b> In Pathweft, tap the person and choose “Block”; in a group, tap the three dots next to them. Their messages no longer reach you, and Pathweft does not tell them. In a group you no longer see what they write.</li>
+<li><b>Block the person.</b> In Pathweft, tap the person and choose “Block”; in a group, tap the three dots next to them. Their messages no longer reach you, and Pathweft does not tell them. In a group you no longer see what they write. In Nearby, tap a note and choose “Block” to hide that daily name on your phone for the day; they are not told, other people still see their notes, your phone still passes them on, and the block ends when their daily key changes.</li>
 <li><b>Get out of a group.</b> Open the details of the group and tap “Forget this group”. It disappears from your phone. The others still see you in the list of members.</li>
-<li><b>Tell us.</b> Write to <a href="mailto:support@pathweft.com">support@pathweft.com</a>. Say what happened and when, and copy the text of the message if you can. Do not delete the chat before that, because only you have it.</li>
+<li><b>Tell us.</b> Write to <a href="mailto:support@pathweft.com">support@pathweft.com</a>. Say what happened and when, and copy the text of the message if you can. Do not delete the chat before that, because only you have it. For a Nearby note, tap or hold it and choose “Report” to open an e-mail with that note, its name, 4 signs and time.</li>
 <li><b>Never send us sexual material about children,</b> not even as proof. Report it directly to the police or to a child protection hotline in your country.</li>
 </ul>
 <h4>6. What we can do, and what we cannot</h4>
 <p>We read every report and answer it, normally within three days. We can tell you what helps. We can take a person out of the test, so that they get no more versions of Pathweft from us. We can change the app. And we pass a report on to the police when a child is in danger or when the law requires it.</p>
-<p>We cannot read, stop or delete messages, we cannot see who wrote them, and we cannot switch off Pathweft on someone’s phone. Messages go from phone to phone nearby, or over the internet through public relays that anyone can run. The relays cannot read them, and we have no key that opens them.</p>
+<p>We cannot read, stop or delete messages, we cannot see who wrote them, and we cannot switch off Pathweft on someone’s phone. Messages go from phone to phone nearby, or over the internet through public relays that anyone can run. The relays cannot read them, and we have no key that opens them. In Nearby, notes are public to anyone around you with Pathweft; we cannot remove anyone from Nearby, cannot delete notes from other phones, and do not receive or control them unless someone reports a note to us.</p>
 <h4>7. Your phone helps others</h4>
-<p>While Pathweft is on, your phone also passes on sealed messages between other people. It cannot read them and does not keep them. This uses some battery. It is part of how Pathweft works and is always on in the app.</p>
+<p>While Pathweft is on, your phone also passes on sealed messages between other people. It cannot read them and does not keep them. This uses some battery. It is part of how Pathweft works and is always on in the app. While Nearby is on (on by default, and you can turn it off in Settings → Nearby), your phone also passes on public Nearby notes over Bluetooth and local Wi-Fi — including notes you have not read or from someone you blocked — and keeps up to the latest 200 for up to 6 hours.</p>
 <h4>8. Your messages are yours</h4>
 <p>What you write belongs to you, and you are responsible for it. We claim no rights to it. The <a href="https://pathweft.com/privacy">privacy policy</a> says what happens to your data.</p>
 <h4>9. The source code</h4>
@@ -50,7 +50,7 @@
 <h4>10. No warranty</h4>
 <p>Pathweft costs nothing. You get it as it is. We do not promise that it works, that it is safe or that it stays available. As far as the law allows, we are not liable for damage that comes from using it. Rights that the law does not let us limit stay untouched.</p>
 <h4>11. Testing data</h4>
-<p>Internal test versions require sealed technical diagnostics (device info, app health, radio and relay counters, scrubbed crash and exit records without exception message text, problem marks you tap, and aggregate test and message delivery counts) as described in the <a href="https://pathweft.com/privacy">privacy policy</a>. They never include your messages, names, IDs, keys, invites, custom relay URLs, Wi-Fi names, Bluetooth addresses, or location, are kept for 90 days, and are removed before the public beta. You can delete your sent results, revoke your agreement, and close the app at any time from Settings → Testing data (required) → “Delete my sent results &amp; close”. Internet chat and “Test direct connections” (iroh) are on after you agree. You can turn both off in Settings.</p>
+<p>Test versions (internal and closed testing) require sealed technical diagnostics (device info, app health, radio and relay counters, scrubbed crash and exit records without exception message text, problem marks you tap, and aggregate test and message delivery counts) as described in the <a href="https://pathweft.com/privacy">privacy policy</a>. They never include your messages, names, IDs, keys, invites, custom relay URLs, Wi-Fi names, Bluetooth addresses, or location, are kept for 90 days, and are removed before the public beta. You can delete your sent results, revoke your agreement, and close the app at any time from Settings → Testing data (required) → “Delete my sent results &amp; close”. Internet chat and “Test direct connections” (iroh) are on after you agree. You can turn both off in Settings. Nearby is also on after you agree and can be turned off in Settings → Nearby; nothing is posted to Nearby until you write a note and agree to its rules.</p>
 <h4>12. Changes and the end</h4>
 <p>If we change these terms in a way that matters to you, the app will ask you to agree again. You can stop at any time by uninstalling Pathweft. We can end the test at any time.</p>
 <h4>Questions</h4>

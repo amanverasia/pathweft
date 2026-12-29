@@ -113,6 +113,7 @@ class DeliveryCheckUiTest {
         fakePeople = null
         fakeTestNowReply = null
         TestingTelemetry.requiredForTest = false
+        CheckPrefs.storeForTest = MemoryCheckPrefsStore()
         DeliveryCheckKey.appKeyForTest = "0123456789abcdef0123456789abcdef"
         DeliveryCheck.bridgeForTest = fakeBridge
         DeliveryCheck.contactNamesForTest = mapOf(
@@ -132,6 +133,7 @@ class DeliveryCheckUiTest {
         DeliveryCheck.bridgeForTest = null
         DeliveryCheck.contactNamesForTest = null
         DeliveryCheckKey.appKeyForTest = null
+        CheckPrefs.storeForTest = null
         TestingTelemetry.requiredForTest = null
         device.setOrientationNatural()
         device.unfreezeRotation()
@@ -393,10 +395,10 @@ class DeliveryCheckUiTest {
         assertTrue("polling goes on", statusCalls.get() > callsWhileOff)
 
         // Also check "Send the results now" when the node stops.
-        bridgeRunning = false
         val sendBtn = findAnywhere(res("delivery_check_send_now").enabled(true), "send results button")
+        bridgeRunning = false
         sendBtn.click()
-        assertTrue(device.wait(Until.hasObject(res("delivery_check_send_status").text("Turn Pathweft on first.")), 5000))
+        assertTrue(findAnywhere(res("delivery_check_send_status").text("Turn Pathweft on first."), "send NOT_ON").text.contains("Turn Pathweft on first."))
         SystemClock.sleep(6_000)
         assertTrue(findAnywhere(res("delivery_check_send_status"), "send NOT_ON stays visible").text.contains("Turn Pathweft on first."))
         val callsBeforeBack = statusCalls.get()

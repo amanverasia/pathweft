@@ -98,6 +98,7 @@ impl TestPeer {
             protected_links: true,
             public_relay: false,
             adapter_socket: None,
+            nearby: false,
         };
         configure(&mut cfg);
         cfg
@@ -2377,4 +2378,182 @@ async fn a_frame_the_engine_does_not_read_counts_on_arrival_and_after_its_handli
     assert!(!closes(80), "the time spent handling it is no silence");
     assert!(closes(40), "silence after that closes the link");
     a.stop().await;
+}
+
+/// Nearby part 3 (design A7): a private frame overtakes waiting public ones, and a full
+/// public queue never makes a private frame fail. The writer is held by a tiny duplex
+/// buffer, so the queue order at the moment the private frame arrives is known.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_private_frame_overtakes_waiting_low_frames_and_a_full_low_queue_never_fails_it() {
+    let (client_io, server_io) = tokio::io::duplex(64);
+    let client_fut = ProtectedStream::connect_initiator(client_io, LinkAuthConfig::anonymous(None));
+    let server_fut = ProtectedStream::accept_responder(server_io, LinkAuthConfig::anonymous(None));
+    let (client, mut server) = tokio::try_join!(client_fut, server_fut).unwrap();
+    let context = client.context();
+    let (stream, session) = client.into_parts();
+    let (tx, rx) = tokio::sync::mpsc::channel(LINK_SEND_QUEUE);
+    let (low_tx, low_rx) = tokio::sync::mpsc::channel(LINK_LOW_SEND_QUEUE);
+    let handle = OutboundHandle::new_with_low(1, None, tx, low_tx, Duration::from_secs(5), context);
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let writer = tokio::spawn(run_duplex_link(
+        stream,
+        session,
+        rx,
+        Some(low_rx),
+        Duration::from_secs(5),
+        shutdown_rx,
+        |_| Box::pin(async {}),
+    ));
+
+    let big = vec![b'x'; 600];
+    let first = handle.queue_low_frame(big.clone());
+    // Wait until the writer has taken the first frame (its low queue is empty again) and
+    // is blocked writing it into the small duplex buffer.
+    let low_tx = handle.low_tx.clone().unwrap();
+    for _ in 0..500 {
+        if low_tx.capacity() == LINK_LOW_SEND_QUEUE {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        low_tx.capacity(),
+        LINK_LOW_SEND_QUEUE,
+        "writer took the first frame"
+    );
+    let rest: Vec<_> = (0..LINK_LOW_SEND_QUEUE)
+        .map(|_| handle.queue_low_frame(b"low".to_vec()))
+        .collect();
+    // The low queue holds its 2 waiting frames once the writer took the first; a third
+    // waiting low frame is refused and must not fail a private frame queued afterwards.
+    let overflow = handle.queue_low_frame(b"overflow".to_vec());
+    let private = handle.queue_frame(b"private".to_vec());
+
+    let mut frames = Vec::new();
+    for _ in 0..4 {
+        let frame = timeout(Duration::from_secs(10), server.recv_data())
+            .await
+            .expect("frame in time")
+            .unwrap()
+            .unwrap();
+        frames.push(frame);
+    }
+    assert!(
+        timeout(Duration::from_secs(5), first)
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    for queued in rest {
+        assert!(
+            timeout(Duration::from_secs(5), queued)
+                .await
+                .unwrap()
+                .is_ok()
+        );
+    }
+    assert!(
+        timeout(Duration::from_secs(5), private)
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    assert!(
+        overflow.await.is_err(),
+        "a third waiting low frame has no place"
+    );
+    assert_eq!(
+        frames[0].len(),
+        600,
+        "the frame already being written goes first"
+    );
+    assert_eq!(
+        frames[1], b"private",
+        "the private frame overtakes waiting low frames"
+    );
+    assert_eq!(frames[2], b"low");
+    assert_eq!(frames[3], b"low");
+
+    // A full normal queue does not stop a low frame from taking its low place either:
+    // the writer is blocked on the duplex buffer until the server reads, so both queues
+    // stay as they are filled here.
+    // Big frames: the writer blocks inside the first one's record write, so the
+    // queue stays exactly as filled here (the flake was small frames draining
+    // through the duplex buffer at unpredictable speeds).
+    let _held: Vec<_> = (0..LINK_SEND_QUEUE)
+        .map(|_| handle.queue_frame(vec![b'h'; 600]))
+        .collect();
+    assert!(handle.tx.capacity() <= 1, "the normal queue is full");
+    let _low = handle.queue_low_frame(b"low-after".to_vec());
+    assert_eq!(
+        low_tx.capacity(),
+        LINK_LOW_SEND_QUEUE - 1,
+        "the low frame queued"
+    );
+    writer.abort();
+    drop(handle);
+}
+
+/// B4 (review fix): a handle with no low queue refuses low frames instead of falling
+/// back to the normal queue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_low_frame_is_refused_without_a_low_queue() {
+    let (client_io, server_io) = tokio::io::duplex(1024);
+    let client_fut = ProtectedStream::connect_initiator(client_io, LinkAuthConfig::anonymous(None));
+    let server_fut = ProtectedStream::accept_responder(server_io, LinkAuthConfig::anonymous(None));
+    let (client, _server) = tokio::try_join!(client_fut, server_fut).unwrap();
+    let context = client.context();
+    let (stream, session) = client.into_parts();
+    let (tx, rx) = tokio::sync::mpsc::channel(LINK_SEND_QUEUE);
+    let handle = OutboundHandle::new(7, None, tx, Duration::from_secs(2), context);
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let writer = tokio::spawn(run_duplex_link(
+        stream,
+        session,
+        rx,
+        None,
+        Duration::from_secs(2),
+        shutdown_rx,
+        |_| Box::pin(async {}),
+    ));
+    let refused = timeout(
+        Duration::from_secs(3),
+        handle.queue_low_frame(b"low".to_vec()),
+    )
+    .await;
+    let refused = refused.is_ok_and(|r| r.is_err());
+    assert!(refused, "a low frame without a low queue was not refused");
+    // The normal queue still works on the same handle.
+    assert!(
+        timeout(
+            Duration::from_secs(3),
+            handle.queue_frame(b"private".to_vec())
+        )
+        .await
+        .is_ok_and(|r| r.is_ok())
+    );
+    writer.abort();
+}
+
+/// Item 3a (third review): a `PWNK`/`PWN1` first frame gets no exception at
+/// the inbound gate. With Nearby off (and on) it is just an invalid first
+/// frame: the link closes at once and holds no slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nearby_magic_first_frame_closes_the_inbound_link() {
+    let mut b = TestPeer::new("GAP_PWN");
+    b.start(|cfg| {
+        cfg.protected_links = true;
+        cfg.nearby = false;
+    })
+    .await;
+    let mut link = sr_anonymous_tcp_link(b.addr).await;
+    let mut frame = b"PWNK".to_vec();
+    frame.extend_from_slice(&[7u8; 200]);
+    link.send_data(&frame).await.unwrap();
+    let closed = timeout(Duration::from_secs(2), link.recv_data()).await;
+    assert!(
+        matches!(closed, Ok(Ok(None)) | Ok(Err(_))),
+        "a PWNK first frame must close the link like any invalid first frame"
+    );
+    b.stop().await;
 }

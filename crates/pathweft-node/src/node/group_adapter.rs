@@ -144,8 +144,13 @@ impl State {
         {
             return Ok(());
         }
-        self.send_contact_probe(&handle, self.group_contact(peer)?, false)
-            .await
+        let sent = self
+            .send_contact_probe(&handle, self.group_contact(peer)?, false)
+            .await;
+        if sent.is_ok() {
+            self.nearby_input(pathweft_core::spread::Input::PrivateActivity { link });
+        }
+        sent
     }
 
     async fn send_contact_probe(

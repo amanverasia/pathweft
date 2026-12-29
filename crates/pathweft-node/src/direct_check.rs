@@ -3034,14 +3034,13 @@ impl State {
                 (true, recipients, waiting_ids)
             }
         };
-        if was_on {
-            // An explicit switch-off stays off: write its mark before anything
-            // changes in memory (run, rows, stored state), so a failed write
-            // leaves everything as it was and the error reaches the host. Any
-            // pending turn-on-again from a delete-and-close goes too.
-            self.remember_chosen()?;
-            self.forget_again();
-        }
+        // An explicit switch-off stays off, also when it was not on yet (chosen
+        // before the very first start): write its mark before anything changes
+        // in memory (run, rows, stored state), so a failed write leaves
+        // everything as it was and the error reaches the host. Any pending
+        // turn-on-again from a delete-and-close goes too.
+        self.remember_chosen()?;
+        self.forget_again();
         let ask_id = {
             let runtime = self.direct.runtime.lock().unwrap();
             runtime.active.as_ref().and_then(|a| a.ask_message_id)
@@ -3225,8 +3224,9 @@ impl State {
         self.direct_set_inner(on, false).await
     }
 
-    /// The empty file that says the switch was on once. With it, or with the
-    /// state file, the switch never turns on by itself again.
+    /// The empty file that says the switch was on once, or was switched off
+    /// before it ever was. With it, or with the state file, the switch never
+    /// turns on by itself again.
     fn chosen_path(&self) -> PathBuf {
         self.direct.path.with_file_name("direct-chosen")
     }

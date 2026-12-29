@@ -52,6 +52,14 @@ To find an old message, tap **Search** in **Chats**. The search stays on your ph
 
 In **Chats** a dot before each name shows who is in reach: filled, or an empty ring without a path. Is your friend out of reach? Leave Pathweft running. The message waits for up to 7 days and is sent when your phones meet again. Up to 16 messages can wait for one person. **Delete chat** is behind the three dots at the top right of a chat.
 
+## Around you: Nearby
+
+**Nearby** is the first row in **Chats**: a public channel for short notes to the people around you, over Bluetooth and local Wi-Fi, never over the internet. Before your first note you pick a name just for Nearby and agree to its rules.
+
+- **It is public.** Anyone around you with Pathweft can read and copy your notes, and you cannot take them back. Phones drop notes after 6 hours.
+- **Block or report:** tap or hold a note. A block holds until that person's daily key changes. A report opens an e-mail to us; nothing goes out until you send it.
+- **Turn it off** in **Settings → Nearby**. This also deletes the saved notes from your phone.
+
 ## Far apart: internet chat
 
 Internet chat is on once you have agreed to the terms. When there is no path nearby, it carries your sealed messages through free public relays. The relays cannot read them, but they see your IP address and when you send or check for messages. You can turn it off in **Settings → Internet chat**.

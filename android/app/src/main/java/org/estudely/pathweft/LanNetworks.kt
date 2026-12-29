@@ -48,8 +48,7 @@ internal object LanNetworks {
 
 /**
  * Tells the node the network to announce itself on: each change once, and again after every start of the node, which
- * begins without one. Nothing is sent while it is off (the node is stopped, or "Find routes automatically" or Protected
- * Links is off, which restarts the node).
+ * begins without one. Nothing is sent while it is off (the node is stopped).
  */
 internal class LanRequests(private val send: (JSONObject) -> Unit) {
     private var enabled = false

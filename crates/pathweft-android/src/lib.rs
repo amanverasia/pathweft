@@ -144,6 +144,14 @@ struct Settings {
     /// Experimental forward secrecy (E-42): on unless the saved settings say `false`.
     #[serde(default = "default_true")]
     forward_secrecy: bool,
+    /// Nearby public channel: off unless the saved settings say `true`. The one switch
+    /// for the feature; the app only starts passing `"nearby": true` when it is released.
+    #[serde(default)]
+    nearby: bool,
+    /// Host UTC offset in seconds for Nearby day keys (B9): recorded on the node even
+    /// when the delivery check (and with it `check_device`) is off.
+    #[serde(default)]
+    utc_offset_secs: Option<i32>,
     #[serde(default)]
     mailbox_client: Option<MailboxClient>,
     #[serde(default)]
@@ -229,6 +237,7 @@ impl Settings {
             adapter_socket: self
                 .protected_links
                 .then(|| directory.join(ADAPTER_SOCKET_FILE)),
+            nearby: self.nearby,
         }
     }
 }
@@ -466,6 +475,7 @@ impl Bridge {
                     relay.validate(identity.id())?;
                 }
                 let check_device = settings.check_device.clone().map(bounded_device);
+                let utc_offset_secs = settings.utc_offset_secs;
                 let config = settings.config(directory);
                 config.validate(identity.id())?;
                 if let Some(relay) = relay
@@ -502,6 +512,9 @@ impl Bridge {
                     check_key,
                     check_device,
                 ))?;
+                if let Some(offset) = utc_offset_secs {
+                    node.set_utc_offset_secs(offset);
+                }
                 let status = node.status();
                 let internet = Some(internet::InternetHost::start(
                     &runtime,
@@ -2281,6 +2294,7 @@ mod tests {
             protected_links: false,
             public_relay: false,
             adapter_socket: None,
+            nearby: false,
         };
         let node = runtime
             .block_on(Node::start(config, Arc::new(|_| {})))
@@ -2375,6 +2389,7 @@ mod tests {
             protected_links: false,
             public_relay: false,
             adapter_socket: None,
+            nearby: false,
         };
         let relay = relay_runtime
             .block_on(Node::start(relay_config, Arc::new(|_| {})))
@@ -3236,6 +3251,7 @@ mod tests {
                     protected_links: false,
                     public_relay: false,
                     adapter_socket: None,
+                    nearby: false,
                 },
                 Arc::new(|_| {}),
             ))
@@ -3371,6 +3387,7 @@ mod tests {
             protected_links: false,
             public_relay: false,
             adapter_socket: None,
+            nearby: false,
         };
         let relay = relay_runtime
             .block_on(Node::start(relay_config, Arc::new(|_| {})))

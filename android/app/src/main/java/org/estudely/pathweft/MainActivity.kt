@@ -317,7 +317,6 @@ class MainActivity : Activity() {
                 Action.TURN_ON_BLUETOOTH -> turnOnBluetooth()
                 Action.ALLOW_BLUETOOTH -> start.allowBluetooth()
                 Action.START_BLUETOOTH -> start.startBluetooth(wait = true)
-                Action.OPEN_SETTINGS -> Places.open(this@MainActivity, NavBar.Place.SETTINGS)
                 Action.OLDER_IDENTITY -> start.showOldIdentityDialog()
                 Action.ANSWER_RESTART -> secureSessionDialogs.show()
                 // With exactly one waiting, its review opens at once, as from Chats.

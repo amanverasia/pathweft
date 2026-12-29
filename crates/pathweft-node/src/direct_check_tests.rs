@@ -316,6 +316,7 @@ impl TestNode {
             protected_links: false,
             public_relay: false,
             adapter_socket: None,
+            nearby: false,
         };
         let events = self.events.clone();
         self.node = Some(
@@ -688,6 +689,28 @@ async fn turns_on_by_itself_once_and_an_off_survives_restart() {
         a.node().direct_default_on().await.unwrap()["on"],
         json!(false)
     );
+}
+
+/// Switched off before Pathweft's very first start: the app hands the choice over once the
+/// node runs, and only then asks for the turn-on that comes by itself.
+#[tokio::test]
+async fn an_off_chosen_before_it_was_ever_on_stays_off() {
+    let mut a = TestNode::new("A");
+    a.start(&[]).await;
+    a.set_runner(FakeRunner::new());
+    a.set_on(true).await;
+    a.node().direct_set(false).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            a.node().direct_default_on().await.unwrap()["on"],
+            json!(false)
+        );
+        a.stop().await;
+        a.start(&[]).await;
+        a.set_runner(FakeRunner::new());
+    }
+    // The person can still turn it on.
+    assert_eq!(a.node().direct_set(true).await.unwrap()["on"], json!(true));
 }
 
 #[tokio::test]

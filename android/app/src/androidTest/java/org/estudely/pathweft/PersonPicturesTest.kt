@@ -80,8 +80,8 @@ class PersonPicturesTest {
     /** The state of the picture in the design: a path over Bluetooth through another device, keys that change. */
     private fun path(read: PersonInput) = read.copy(
         known = anna, running = true, starting = false,
-        reply = PersonReply(today(12, 32), true, PersonReply.Row(PersonReply.Path("bluetooth", 2, 2, today(12, 29)), false, today(12, 31), 0)),
-        code = PersonSafetyCode.Shown("66537 40946 69018 36066 19702 37685"), keysChange = true,
+        reply = PersonReply(today(12, 32), PersonReply.Row(PersonReply.Path("bluetooth", 2, 2, today(12, 29)), false, today(12, 31), 0)),
+        code = PersonSafetyCode.Shown("66537 40946 69018 36066 19702 37685"),
         sessions = SessionsView(true, listOf(SessionRow(ANNA_ID, "secure", "established", false, null, null, false, emptyList()))),
         apps = listOf("Weather Notes"), nowMs = today(12, 32),
         times = NetworkTimes(ZoneId.systemDefault(), Locale.ENGLISH, true),
@@ -121,11 +121,11 @@ class PersonPicturesTest {
         every("person-path") { open(::path) }
         // A path of one link or more: other devices may be in between, without a ring.
         every("person-maybe") {
-            open { path(it).copy(reply = PersonReply(today(12, 32), true,
+            open { path(it).copy(reply = PersonReply(today(12, 32),
                 PersonReply.Row(PersonReply.Path("bluetooth", 1, 3, today(12, 29)), false, today(12, 31), 0))) }
         }
         every("person-away") {
-            open { path(it).copy(reply = PersonReply(today(12, 32), true,
+            open { path(it).copy(reply = PersonReply(today(12, 32),
                 PersonReply.Row(null, true, today(12, 32) - 26 * 3_600_000L, 1))) }
         }
         every("person-restart") {

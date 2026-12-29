@@ -270,9 +270,6 @@ class PersonActivity : Activity() {
 
     private fun show() {
         val running = NodeController.running
-        val settings = try { JSONObject(NodeController.settings()) } catch (_: Exception) { JSONObject() }
-        val saved = settings.optBoolean("forward_secrecy", true)
-        val node = NodeController.snapshot.optJSONObject("sessions")
         val read = PersonInput(
             id = person,
             known = known,
@@ -280,7 +277,6 @@ class PersonActivity : Activity() {
             starting = !running && PathweftService.active,
             reply = reply.takeIf { running },
             code = code,
-            keysChange = if (running && node != null && node.has("enabled")) node.optBoolean("enabled") else saved,
             sessions = NodeController.sessions,
             apps = apps,
             nowMs = System.currentTimeMillis(),

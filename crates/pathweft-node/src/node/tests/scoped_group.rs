@@ -37,6 +37,7 @@ pub(super) async fn start_with_sessions(
         protected_links: protected,
         public_relay: false,
         adapter_socket: None,
+        nearby: false,
     };
     let events = peer.events.clone();
     peer.node = Some(

@@ -38,11 +38,9 @@ class SettingsPlaceActivity : Activity() {
     private lateinit var nav: NavBar
     private var shown: SettingsScreen? = null
 
-    /** What the owner just switched and when, until the saved settings say the same or the change failed. */
-    private val pending = HashMap<SettingsSwitch, Pair<Boolean, Long>>()
     /** How many people are blocked; null until read. */
     private var blocked: Int? = null
-    /** The node's last status while the network runs: a change of a node switch restarts the node for a moment. */
+    /** The node's last status while the network runs: changed settings restart the node for a moment. */
     private var lastStatus: JSONObject? = null
     private var blockedAt = 0L
     private var readingBlocked = false
@@ -220,11 +218,10 @@ class SettingsPlaceActivity : Activity() {
 
     private fun input(): SettingsInput {
         val settings = try { JSONObject(NodeController.settings()) } catch (_: Exception) { JSONObject() }
-        // While a changed switch restarts the node, the service still runs and the rows keep what they said.
+        // While changed settings restart the node, the service still runs and the rows keep what they said.
         val running = NodeController.running || PathweftService.active
         val live = NodeController.snapshot.takeIf { NodeController.running && it.optBoolean("running") }
         lastStatus = if (running) live ?: lastStatus else null
-        val now = SystemClock.elapsedRealtime()
         // E-116: always show the test-messages and direct-connection rows whether Pathweft is
         // off, starting, or on. While off or waiting for the first live reply, read only the
         // saved app preferences (never start the network, open sockets or keys).
@@ -235,7 +232,7 @@ class SettingsPlaceActivity : Activity() {
             hasDeliveryTestBridge = DeliveryCheck.bridgeForTest != null,
             hasDirectTestBridge = DirectCheck.bridgeForTest != null,
         )
-        val base = SettingsInput(
+        return SettingsInput(
             running = running,
             settings = settings,
             status = lastStatus,
@@ -256,10 +253,6 @@ class SettingsPlaceActivity : Activity() {
             directCheckFailed = directCheckFailed,
             keepRunning = keepRunningState,
         )
-        // A change shows at once. It counts until what is saved says the same, or for a while: a refused change is
-        // also reported when it fails (see toggle).
-        pending.entries.removeAll { (switch, wanted) -> now - wanted.second > PENDING_MS || SettingsModel.settled(switch, wanted.first, base) }
-        return base.copy(pending = pending.mapValues { it.value.first })
     }
 
     private fun show() {
@@ -278,30 +271,21 @@ class SettingsPlaceActivity : Activity() {
         }
 
         override fun toggle(switch: SettingsSwitch, on: Boolean) {
-            when {
-                switch == SettingsSwitch.START_BY_ITSELF -> {
+            when (switch) {
+                SettingsSwitch.START_BY_ITSELF -> {
                     if (!StartByItself.set(this@SettingsPlaceActivity, on)) {
                         Toast.makeText(this@SettingsPlaceActivity, R.string.settings_not_saved, Toast.LENGTH_LONG).show()
                     }
                 }
                 // D-96: a plain app preference. Turning it off removes a message notice that is showing at once;
                 // the chats stay unread and no name was in today's notice.
-                switch == SettingsSwitch.SHOW_NAMES -> {
+                SettingsSwitch.SHOW_NAMES -> {
                     if (!NoticeNames.set(this@SettingsPlaceActivity, on)) {
                         Toast.makeText(this@SettingsPlaceActivity, R.string.settings_not_saved, Toast.LENGTH_LONG).show()
                     } else if (!on) {
                         ChatNotifications.clear(this@SettingsPlaceActivity, invitation = false)
                     }
                 }
-                // Turning it off strands secure messages from contacts that already have a session, so ask first.
-                switch == SettingsSwitch.CHANGE_KEYS && !on -> {
-                    AlertDialog.Builder(this@SettingsPlaceActivity).setTitle(R.string.settings_keys_off_title)
-                        .setMessage(NodeSwitches.FORWARD_SECRECY_OFF_BODY)
-                        .setPositiveButton(R.string.settings_keys_turn_off) { _, _ -> change(switch, false) }
-                        .setNegativeButton(R.string.settings_keys_keep_on, null)
-                        .show()
-                }
-                else -> change(switch, on)
             }
             show()
         }
@@ -340,6 +324,7 @@ class SettingsPlaceActivity : Activity() {
             try {
                 when (target) {
                     SettingsTarget.BLOCKED_PEOPLE -> startActivity(Intent(this@SettingsPlaceActivity, ContactsActivity::class.java))
+                    SettingsTarget.NEARBY -> startActivity(Intent(this@SettingsPlaceActivity, NearbySettingsActivity::class.java))
                     SettingsTarget.INTERNET -> startActivity(Intent(this@SettingsPlaceActivity, InternetSettingsActivity::class.java))
                     SettingsTarget.MAILBOX -> mailboxDialogs.show()
                     SettingsTarget.FEEDS -> feedDialogs.showFeeds()
@@ -453,25 +438,6 @@ class SettingsPlaceActivity : Activity() {
     }
 
     /** A node switch: merged onto the latest saved settings, checked and saved on the worker; a running node starts again with it. */
-    private fun change(switch: SettingsSwitch, on: Boolean) {
-        val key = switch.nodeKey ?: return
-        pending[switch] = on to SystemClock.elapsedRealtime()
-        try {
-            NodeController.setSwitch(key, on) { reply ->
-                runOnUiThread {
-                    if (pending[switch]?.first == on) pending.remove(switch)
-                    if (!reply.optBoolean("ok") && !isFinishing && !isDestroyed) {
-                        Toast.makeText(this, reply.optString("error", getString(R.string.settings_busy)), Toast.LENGTH_LONG).show()
-                    }
-                    show()
-                }
-            }
-        } catch (_: RejectedExecutionException) {
-            pending.remove(switch)
-            busy()
-        }
-    }
-
     private fun copyId() {
         val id = NodeController.publicIdentity.optString("id")
         if (id.isEmpty()) return
@@ -506,8 +472,6 @@ class SettingsPlaceActivity : Activity() {
         // delivery check (D-94)
         const val DELIVERY_CHECK_MS = 5_000L
         const val KEEP_RUNNING_MS = 5_000L
-        /** A node switch restarts a running node; after this long the saved value is shown again in any case. */
-        const val PENDING_MS = 20_000L
     }
 }
 

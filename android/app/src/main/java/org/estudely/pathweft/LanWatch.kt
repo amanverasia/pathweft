@@ -45,7 +45,7 @@ internal class LanWatch(context: Context, private val requests: LanRequests) {
     private val seen = HashMap<Network, LanNetworks.Seen>()
     private var callback: ConnectivityManager.NetworkCallback? = null
 
-    /** On while the node runs with "Find routes automatically" and Protected Links ([NodeSwitches.lanEnabled]). */
+    /** On while the node runs ([NodeSwitches.lanEnabled]). */
     @Synchronized fun setEnabled(on: Boolean) {
         requests.setEnabled(on)
         if (on && callback == null) watch()

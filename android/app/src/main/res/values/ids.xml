@@ -7,9 +7,6 @@
     <item name="public_identity" type="id" />
     <item name="start_network" type="id" />
     <item name="stop_network" type="id" />
-    <item name="discovery_enabled" type="id" />
-    <item name="protected_links_enabled" type="id" />
-    <item name="forward_secrecy_enabled" type="id" />
     <item name="connection_settings" type="id" />
     <item name="settings_json" type="id" />
     <item name="operation_result" type="id" />

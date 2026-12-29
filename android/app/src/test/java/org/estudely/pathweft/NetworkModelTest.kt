@@ -57,9 +57,9 @@ class NetworkModelTest {
     private fun person(id: String, over: String? = null, hops: Pair<Int, Int>? = null, reached: Long? = null, waiting: Int = 0, looking: Boolean = false, transport: String? = null) =
         NetworkReply.Person(id, over?.let { NetworkReply.Path(it, hops?.first, hops?.second, transport) }, looking, reached, waiting)
 
-    private fun reply(vararg people: NetworkReply.Person, lately: List<NetworkReply.Event> = emptyList(), findsPaths: Boolean = true,
+    private fun reply(vararg people: NetworkReply.Person, lately: List<NetworkReply.Event> = emptyList(),
                       passedOn: Long? = 24, sinceMs: Long? = since) =
-        NetworkReply(sinceMs, now, findsPaths, passedOn, people.toList(), lately)
+        NetworkReply(sinceMs, now, passedOn, people.toList(), lately)
 
     private fun input(reply: NetworkReply?, running: Boolean = true, contacts: List<Contact>? = this.contacts, bluetooth: BluetoothInput = BluetoothInput(listening = true),
                       needs: Needs = Needs(), starting: Boolean = false, wifi: Boolean = false, unread: Int = 0, asking: Int = 0) =
@@ -514,17 +514,6 @@ class NetworkModelTest {
         assertTrue(shown.all<Item.Heading>().none { it.key == "no-path" })
     }
 
-    @Test fun findingPathsSwitchedOffIsSaidUnderNoPathWithAWayToSettings() {
-        val shown = screen(input(reply(person(anna), findsPaths = false)))
-        val note = shown.all<Item.Note>().single { it.key == "finding-off" }
-        assertEquals(Offer("Settings", Action.OPEN_SETTINGS), note.button)
-        assertTrue(shown.items.indexOf(note) > shown.items.indexOfFirst { it.key == "no-path" })
-        assertTrue(screen(input(reply(person(anna)))).all<Item.Note>().none { it.key == "finding-off" })
-        // Everybody is in reach: nothing to say.
-        assertTrue(screen(input(reply(person(ravi, "bluetooth", 1 to 1), findsPaths = false), contacts = listOf(Contact(ravi, "Ravi"))))
-            .all<Item.Note>().none { it.key == "finding-off" })
-    }
-
     // With the network off.
 
     @Test fun withTheNetworkOffTheContactsAreShownWithoutPathOrTimes() {
@@ -697,7 +686,7 @@ class NetworkModelTest {
                 else -> person(contact.id, reached = now - index * 60_000L)
             }
         }
-        val shown = screen(input(NetworkReply(since, now, true, 5, people, emptyList()), contacts = many))
+        val shown = screen(input(NetworkReply(since, now, 5, people, emptyList()), contacts = many))
         assertEquals(300, shown.all<Item.Person>().size)
         assertEquals(shown.items.size, shown.items.map { it.key }.toSet().size)
         val bluetooth = shown.all<Item.Person>().filter { (it.line as? Line.Branch) != null }.take(100)
@@ -709,7 +698,6 @@ class NetworkModelTest {
         val parsed = NetworkReply.parse(JSONObject("""{"people":[{"id":"a1"},{"id":"a2","path":{"over":"fixed"}},{"id":"a3","path":{"over":"bluetooth","hops":[2]}}]}"""))
         assertNull(parsed.sinceMs)
         assertNull(parsed.passedOn)
-        assertTrue(parsed.findsPaths)
         assertEquals(listOf("a1", "a2", "a3"), parsed.people.map { it.id })
         assertNull(parsed.people[0].path)
         assertNull(parsed.people[1].path!!.fewest)
@@ -725,7 +713,6 @@ class NetworkModelTest {
             "lately":[{"at_ms":8,"what":"path_found","contact":"a","hops":2},{"at_ms":8},{"what":"passed_on"},{"at_ms":6,"what":"passed_on","count":3},"x"]}"""))
         assertEquals(5L, parsed.sinceMs)
         assertEquals(9L, parsed.nowMs)
-        assertFalse(parsed.findsPaths)
         assertEquals(24L, parsed.passedOn)
         val person = parsed.people.single()
         assertEquals(NetworkReply.Path("lan", 1, 3, sinceMs = 4), person.path)

@@ -983,6 +983,25 @@ impl DayIdentityManager {
         Ok(mgr)
     }
 
+    /// [`Self::prune`] while the app runs. Returns whether a key was erased. A clock set
+    /// back before today's key changes nothing here, so that a short wrong time does not
+    /// end the day key: it still ends when something is written under that clock. Only a
+    /// clock set back is held off like this. One that jumps forward past the key's time
+    /// ends it for good, also when the clock is put right afterwards (accepted).
+    pub fn drop_old(&mut self, now_secs: u64) -> bool {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|key| now_secs < key.created_at)
+        {
+            return false;
+        }
+        let keys = |mgr: &Self| mgr.retired.len() + usize::from(mgr.current.is_some());
+        let before = keys(self);
+        self.prune(now_secs);
+        keys(self) < before
+    }
+
     /// Move an expired active key to `retired` if used (otherwise drop it) and erase retired
     /// keys whose 6-hour retention elapsed. Times ahead of the clock delete nothing: a clock
     /// that is far behind must not lose keys.
@@ -1531,6 +1550,38 @@ mod tests {
         // With the clock right again their fixed ends count as before.
         back.prune(start + 2 * 3600 + MESSAGE_LIFETIME_SECS);
         assert!(!back.is_own_author(&new.author()));
+    }
+
+    #[test]
+    fn drop_old_erases_keys_at_their_time_and_only_then() {
+        let start = 1_766_620_800_u64 + 3 * 3600;
+        let mut mgr = DayIdentityManager::new();
+        mgr.accept_rules(RULES_VERSION);
+        let (note, _) = mgr
+            .compose_message(start, |_| 0, Some("Kite"), "one")
+            .unwrap();
+        let author = note.author();
+        // A clock set back leaves today's key as it is.
+        assert!(!mgr.drop_old(start - 1));
+        assert_eq!(mgr.current_public_key(start), Some(author));
+        // At 04:00 the key ends but stays the person's own for its last note.
+        assert!(!mgr.drop_old(start + 3600));
+        assert_eq!(mgr.current_public_key(start + 3600), None);
+        assert!(!mgr.drop_old(start + MESSAGE_LIFETIME_SECS - 1));
+        assert!(mgr.is_own_author(&author));
+        assert!(mgr.drop_old(start + MESSAGE_LIFETIME_SECS));
+        assert!(!mgr.is_own_author(&author));
+        assert!(!mgr.drop_old(start + MESSAGE_LIFETIME_SECS + 1));
+        // The next note has a new key, and says so.
+        let (_, rotated) = mgr
+            .compose_message(start + 8 * 3600, |_| 0, None, "two")
+            .unwrap();
+        assert!(rotated);
+        // A key that signed nothing goes at 04:00.
+        let mut unused = DayIdentityManager::new();
+        unused.ensure_key(start, |_| 0).unwrap();
+        assert!(!unused.drop_old(start + 3599));
+        assert!(unused.drop_old(start + 3600));
     }
 
     #[test]

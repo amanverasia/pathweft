@@ -1,0 +1,106 @@
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Nearby (public channel, 0.3.24). Texts are docs/nearby-design.md section F and C2, word for word.
+         The name of each entry is "nearby_" and its name in NearbyModel.kt, in lower case. -->
+    <string name="nearby_title">Nearby</string>
+    <string name="nearby_public">Public</string>
+    <plurals name="nearby_devices_connected">
+        <item quantity="one">Public · %1$d device connected</item>
+        <item quantity="other">Public · %1$d devices connected</item>
+    </plurals>
+    <string name="nearby_write_to_everyone">Write to everyone nearby</string>
+    <string name="nearby_off">Pathweft is off</string>
+    <string name="nearby_off_text">Turn it on to read and write here.</string>
+    <string name="nearby_open_network">Open Network</string>
+    <string name="nearby_unavailable">Nearby is not available here.</string>
+    <string name="nearby_nobody_title">Nobody nearby right now</string>
+    <string name="nearby_nobody_both">Your phone keeps looking over Bluetooth and Wi-Fi. What people near you write shows here by itself.</string>
+    <string name="nearby_nobody_bluetooth">Your phone keeps looking over Bluetooth. What people near you write shows here by itself.</string>
+    <string name="nearby_nobody_wifi">Your phone keeps looking over Wi-Fi. What people near you write shows here by itself.</string>
+    <string name="nearby_nobody_version">It only works between phones that are near each other, with this version or newer.</string>
+    <string name="nearby_nothing_title">Nothing written yet</string>
+    <plurals name="nearby_devices_first">
+        <item quantity="one">%1$d device is connected. Write the first message.</item>
+        <item quantity="other">%1$d devices are connected. Write the first message.</item>
+    </plurals>
+    <string name="nearby_only_older_title">Nobody here with this version yet</string>
+    <string name="nearby_only_older_text">Devices are near, but they need a newer Pathweft for this.</string>
+    <string name="nearby_before_you_write">Before you write</string>
+    <string name="nearby_everyone_can_read">Everyone nearby with Pathweft can read this, also people you don’t know. It is not encrypted for one person.</string>
+    <string name="nearby_your_name">Your name here</string>
+    <string name="nearby_name_hint">Kite</string>
+    <string name="nearby_name_help">Don’t use your real name if you don’t want to be recognised. It is not linked to your contact card. Your 4 signs change every day.</string>
+    <string name="nearby_rule_1">No threats, harassment or hate.</string>
+    <string name="nearby_rule_2">Nothing sexual. Nothing that harms children, ever.</string>
+    <string name="nearby_rule_3">No spam or scams, and no private details of others.</string>
+    <string name="nearby_rule_4">Only for people of 18 and over.</string>
+    <string name="nearby_disappear">Messages disappear after 6 hours. You can’t take one back.</string>
+    <string name="nearby_terms_of_use">Terms of use</string>
+    <string name="nearby_agree_and_write">Agree and write</string>
+    <string name="nearby_not_now">Not now</string>
+    <string name="nearby_bad_name_short">Use 2 to 20 characters.</string>
+    <string name="nearby_bad_name_reserved">This name can’t be used here.</string>
+    <string name="nearby_change_name">Change name</string>
+    <string name="nearby_save">Save</string>
+    <string name="nearby_passed_on">passed on</string>
+    <string name="nearby_waiting_nearby">waiting for someone nearby</string>
+    <string name="nearby_time_and_state" tools:ignore="PluralsCandidate">%1$s · %2$s</string>
+    <string name="nearby_clock_strip">Your phone’s clock looks wrong. Others may not get what you write here. Check the date and time.</string>
+    <string name="nearby_busy_strip">Very busy here. Your phone shows only part of the messages.</string>
+    <string name="nearby_new_day">A new day: you are now %1$s %2$s.</string>
+    <plurals name="nearby_send_again">
+        <item quantity="one">You can send again in %1$d second.</item>
+        <item quantity="other">You can send again in %1$d seconds.</item>
+    </plurals>
+    <string name="nearby_not_the_same">Not the %1$s from %2$s</string>
+    <string name="nearby_person_intro">Anybody can choose this name. The 4 characters after it tell people apart today.</string>
+    <string name="nearby_block">Block</string>
+    <string name="nearby_unblock">Unblock</string>
+    <string name="nearby_report">Report</string>
+    <string name="nearby_copy">Copy</string>
+    <string name="nearby_cancel">Cancel</string>
+    <string name="nearby_block_title" tools:ignore="PluralsCandidate">Block %1$s %2$s?</string>
+    <string name="nearby_block_text_1">You no longer see what they write here today. They are not told.</string>
+    <string name="nearby_block_text_2">Other people still see it, and your phone still passes it on. Names change every day, so a block ends when theirs changes.</string>
+    <string name="nearby_report_title">Report this message</string>
+    <string name="nearby_report_intro">We get this message, its name and time, and what you add. We don’t get your name or your other messages.</string>
+    <string name="nearby_report_intro_mail">We get this message, its name and time, what you add, your e-mail address, and the versions of Pathweft and Android.</string>
+    <string name="nearby_copied">Copied</string>
+    <string name="nearby_report_hint">What is wrong? (you can leave this empty)</string>
+    <string name="nearby_report_help">We can’t delete it from phones. It disappears after 6 hours. Is someone in danger? Call the police first.</string>
+    <string name="nearby_send_report">Send report</string>
+    <string name="nearby_report_and_block">Report and block</string>
+    <string name="nearby_report_sent">Report sent.</string>
+    <string name="nearby_report_saved">Saved. It is sent when there is internet.</string>
+    <string name="nearby_settings_title">Nearby settings</string>
+    <string name="nearby_name_today" tools:ignore="PluralsCandidate">%1$s · %2$s today</string>
+    <string name="nearby_name_not_set">Not set yet</string>
+    <string name="nearby_notifications">Notifications</string>
+    <string name="nearby_notifications_off">Off. New messages only show a number in Chats</string>
+    <string name="nearby_notifications_on">On. New messages also show one quiet notice</string>
+    <string name="nearby_blocked">Blocked</string>
+    <plurals name="nearby_blocked_names">
+        <item quantity="one">%1$d name</item>
+        <item quantity="other">%1$d names</item>
+    </plurals>
+    <string name="nearby_blocked_none">Nobody blocked</string>
+    <string name="nearby_rules">Rules</string>
+    <string name="nearby_rules_sub">What nobody may write here</string>
+    <string name="nearby_passing_on">Your phone passes on what people nearby write, also when you don’t read it and when you have blocked someone. That is how messages reach further than one phone.</string>
+    <string name="nearby_stay_6h">Messages stay on this phone for 6 hours, the latest 200 at most.</string>
+    <string name="nearby_composer_hint">Message everyone nearby</string>
+    <string name="nearby_send_button">Send</string>
+    <string name="nearby_someone">Someone</string>
+    <string name="nearby_try_again">Couldn’t do that. Try again.</string>
+    <string name="nearby_block_not_saved">Blocked, but this could not be saved yet.</string>
+    <string name="nearby_unblock_not_saved">Unblocked, but this could not be saved yet.</string>
+    <string name="nearby_bad_text">This message can’t be sent.</string>
+    <string name="nearby_message_description" tools:ignore="PluralsCandidate">%1$s, signs %2$s. %3$s %4$s</string>
+    <string name="nearby_open_person">Open person</string>
+    <string name="nearby_notification_title">New messages nearby</string>
+    <string name="nearby_notification_channel">Nearby messages</string>
+    <string name="nearby_new_many">99+ new</string>
+    <string name="nearby_may_not_contact" tools:ignore="PluralsCandidate">This may not be your contact %1$s. Names here are not checked.</string>
+    <string name="nearby_loading">Please wait…</string>
+    <string name="nearby_on_hint">On. People nearby can reach you here.</string>
+    <string name="nearby_off_hint">Off. Nobody nearby can reach you here.</string>
+</resources>

@@ -129,4 +129,85 @@ class TermsFirstScreenTest {
         assertTrue("I agree did nothing", Terms.agreed(context))
         assertTrue("the question stays", device.wait(Until.gone(By.res("android", "button1")), 10_000))
     }
+
+    private fun sizeIs(widthDp: Int, heightDp: Int) {
+        var now = context.resources.configuration
+        val until = System.currentTimeMillis() + 10_000
+        while ((now.screenWidthDp != widthDp || now.fontScale != 2f) && System.currentTimeMillis() < until) {
+            Thread.sleep(200)
+            now = context.resources.configuration
+        }
+        org.junit.Assert.assertEquals("window width", widthDp, now.screenWidthDp)
+        assertTrue("window height ${now.screenHeightDp}", now.screenHeightDp <= heightDp)
+        org.junit.Assert.assertEquals("text size", 2f, now.fontScale)
+    }
+
+    private fun wholeButton(words: String): UiObject2 {
+        val button = find(By.text(words), words)
+        val bounds = button.visibleBounds
+        val screen = android.graphics.Rect(0, 0, device.displayWidth, device.displayHeight)
+        assertTrue("$words is outside the screen: $bounds", screen.contains(bounds))
+        assertTrue("$words is cut off: $bounds", bounds.height() >= 96)
+        assertTrue("$words cannot be tapped", button.isClickable && button.isEnabled)
+        assertWholeButton(words)
+        return button
+    }
+
+    /** The last page has two buttons: in a low, wide window with large text they must leave room for the text. */
+    @Test fun guideLastPageCanBeReadInLandscape() {
+        Terms.agree(context)
+        assertTrue(context.getSharedPreferences("guide", 0).edit().clear().commit())
+        context.startActivity(Intent(context, GuideActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
+        for (title in listOf("Welcome to Pathweft", "Add people")) {
+            find(By.text(title), title)
+            find(By.text("Next"), "Next").click()
+        }
+        find(By.text("Step 3 of 4"), "the third page")
+        // Turned while the guide is open: it arranges itself again.
+        shell("wm size 960x640") // 480 x 320 dp
+        Thread.sleep(2000)
+        sizeIs(480, 320)
+        wholeButton("Next").click()
+        find(By.text("Step 4 of 4"), "the last page")
+        picture("guide-last-landscape")
+        val buttons = listOf("Skip", "Add your first person", "Later").map { wholeButton(it) }
+        val room = find(By.scrollable(true), "the text").visibleBounds
+        assertTrue("only $room is left for the text", room.height() >= 160) // two lines of the large text
+        for (button in buttons) assertTrue(!android.graphics.Rect.intersects(room, button.visibleBounds))
+        // The end of the text can be reached and stands whole above the buttons.
+        repeat(6) { device.findObject(By.scrollable(true))?.scroll(Direction.DOWN, 0.8f) }
+        picture("guide-last-landscape-end")
+        val text = find(By.textStartsWith("Once you’ve added someone"), "the text").visibleBounds
+        assertTrue("the text ends at $text, below $room", text.bottom <= room.bottom && text.height() > 0)
+        wholeButton("Later").click()
+        assertTrue("the guide stays", device.wait(Until.gone(By.text("Step 4 of 4")), 10_000))
+        assertTrue(Guide.seen(context))
+    }
+
+    @Test fun guideFirstPageFitsAndButtonsStayOnScreen() {
+        sizeIs(320, 480)
+        Terms.agree(context)
+        assertTrue(context.getSharedPreferences("guide", 0).edit().clear().commit())
+        context.startActivity(Intent(context, GuideActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
+        find(By.text("Welcome to Pathweft"), "the guide title")
+        find(By.text("Step 1 of 4"), "the step count")
+        val screen = android.graphics.Rect(0, 0, device.displayWidth, device.displayHeight)
+        for (words in listOf("Skip", "Next")) {
+            val button = find(By.text(words), words)
+            val bounds = button.visibleBounds
+            assertTrue("$words is outside the screen: $bounds", screen.contains(bounds))
+            assertTrue("$words is cut off: $bounds", bounds.height() >= 96)
+            assertTrue("$words cannot be tapped", button.isClickable && button.isEnabled)
+        }
+        repeat(12) {
+            if (!device.hasObject(By.textContains("Internet chat reaches people far away."))) {
+                device.findObject(By.scrollable(true))?.scroll(Direction.DOWN, 0.8f)
+            }
+        }
+        find(By.textContains("Internet chat reaches people far away."), "the second paragraph")
+        find(By.text("Next"), "Next").click()
+        find(By.text("Add people"), "the second page")
+    }
 }

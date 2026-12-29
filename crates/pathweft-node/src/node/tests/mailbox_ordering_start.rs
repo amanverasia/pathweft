@@ -174,6 +174,7 @@ async fn a_first_start_that_fails_part_way_leaves_mailbox_drop_off_automatic() {
         protected_links: false,
         public_relay: false,
         adapter_socket: None,
+        nearby: false,
     };
     configure(&mut config, contact.public_key(), true);
     assert!(Node::start(config, Arc::new(|_| {})).await.is_err());

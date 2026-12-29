@@ -33,6 +33,8 @@ internal val CHATS_STRINGS: Map<ChatsMsg, Int> = mapOf(
     ChatsMsg.ONLY_YOU to R.string.chats_only_you,
     ChatsMsg.NO_MESSAGES to R.string.chats_no_messages,
     ChatsMsg.WRITE_TO to R.string.chats_write_to,
+    ChatsMsg.NEARBY_TITLE to R.string.chats_nearby_title,
+    ChatsMsg.NEARBY_NEW_MANY to R.string.chats_nearby_new_many,
     ChatsMsg.GROUP_CALLED to R.string.chats_group_called,
     ChatsMsg.INVITATION_FROM to R.string.chats_invitation_from,
     ChatsMsg.INVITATION_TO to R.string.chats_invitation_to,

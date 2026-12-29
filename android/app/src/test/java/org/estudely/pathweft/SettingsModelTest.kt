@@ -20,7 +20,7 @@ internal object SettingsXmlTexts : SettingsTexts {
     val ownPlurals = HashSet<String>()
 
     init {
-        for (file in listOf("settings.xml", "terms.xml", "about.xml", "guide.xml")) {
+        for (file in listOf("settings.xml", "terms.xml", "about.xml", "guide.xml", "nearby.xml")) {
             val root = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(File("src/main/res/values/$file")).documentElement
             for (index in 0 until root.childNodes.length) {
                 val node = root.childNodes.item(index) as? Element ?: continue
@@ -56,9 +56,9 @@ class SettingsModelTest {
 
     private fun input(
         running: Boolean = true, settings: JSONObject = defaults, status: JSONObject? = status(), startByItself: Boolean = true,
-        pending: Map<SettingsSwitch, Boolean> = emptyMap(), ownId: String = id, blocked: Int? = 0,
+        ownId: String = id, blocked: Int? = 0,
         keepRunning: KeepRunningState = KeepRunningState.ALLOWED,
-    ) = SettingsInput(running, settings, status, startByItself, pending, ownId, blocked, "0.2.0", keepRunning = keepRunning)
+    ) = SettingsInput(running, settings, status, startByItself, ownId, blocked, "0.2.0", keepRunning = keepRunning)
 
     /** The node's status as it comes: every field is there, here only the ones the place reads. */
     private fun status(mailbox: JSONObject = JSONObject().put("configured", false), followed: Int? = 0): JSONObject =
@@ -80,13 +80,12 @@ class SettingsModelTest {
     @Test fun theRowsOfThePictureInTheirOrderAndThenWhatGooglePlayAsksFor() {
         val shown = screen(input())
         assertEquals("Settings", shown.title)
-        assertEquals(listOf("Start by itself", "Find paths by itself", "Protect every link", "Change keys as you write",
+        assertEquals(listOf("Start by itself",
             "Show names in notifications", "Keep Pathweft running",
-            "Internet chat", "Blocked people", "Mailbox", "Feeds", "Your ID", "Log, fixed routes and raw settings",
+            "Internet chat", "Blocked people", "Nearby", "Mailbox", "Feeds", "Your ID", "Log, fixed routes and raw settings",
             "Show the guide", "Report a person or a problem", "Terms of use", "Privacy policy", "Open-source licences"),
             shown.items.mapNotNull { (it as? SettingsItem.Toggle)?.title ?: (it as? SettingsItem.KeepRunning)?.title ?: (it as? SettingsItem.InternetToggle)?.title ?: (it as? SettingsItem.Link)?.title })
-        assertEquals(listOf("Also after the phone restarts", "Asks devices nearby for a way to your people",
-            "Encrypts each hop. Devices without it are refused", "Experimental, not yet checked by outside experts",
+        assertEquals(listOf("Also after the phone restarts",
             "Says who wrote, never what. You can then reply from the notification. Apps that may read your notifications, or a watch, see the names too."),
             shown.items.filterIsInstance<SettingsItem.Toggle>().map { it.text })
         assertEquals("None", shown.link(SettingsTarget.BLOCKED_PEOPLE).text)
@@ -157,10 +156,10 @@ class SettingsModelTest {
     @Test fun keepRunningIsDirectlyAfterTheSwitchesAndBeforeTheDeliveryCheck() {
         val shown = screen(input())
         val row = shown.items.indexOf(shown.keepRunning())
-        // Order after the four switches: Show names in notifications (D-96), then Keep Pathweft running.
-        assertEquals("after Show names in notifications", 5, row)
+        // Start by itself, Show names in notifications (D-96), then Keep Pathweft running.
+        assertEquals("after Show names in notifications", 2, row)
         assertEquals(SettingsSwitch.SHOW_NAMES, (shown.items[row - 1] as SettingsItem.Toggle).switch)
-        assertEquals(SettingsSwitch.CHANGE_KEYS, (shown.items[row - 2] as SettingsItem.Toggle).switch)
+        assertEquals(SettingsSwitch.START_BY_ITSELF, (shown.items[row - 2] as SettingsItem.Toggle).switch)
         // With the delivery check row there, "Keep Pathweft running" still comes before it.
         val deliveryTexts = object : DeliveryCheckTexts {
             override fun text(id: DeliveryCheckMsg, vararg args: Any): String = when (id) {
@@ -178,51 +177,22 @@ class SettingsModelTest {
             ))
             val keepAt = withDelivery.items.indexOf(withDelivery.keepRunning())
             val deliveryAt = withDelivery.items.indexOfFirst { it is SettingsItem.DeliveryCheckToggle }
-            assertEquals(5, keepAt)
+            assertEquals(2, keepAt)
             assertTrue("the delivery check row follows", deliveryAt == keepAt + 1)
         } finally {
             TestingTelemetry.requiredForTest = null
         }
     }
 
-    @Test fun theNodeSwitchesAreOnUnlessTheSavedSettingsSayFalse() {
-        val shown = screen(input())
-        for (switch in SettingsSwitch.values().filter { it != SettingsSwitch.SHOW_NAMES })
-            assertTrue(switch.name, shown.toggle(switch).on)
-        // "Show names in notifications" (D-96) is a plain app preference, off by default and after an update.
-        assertFalse(shown.toggle(SettingsSwitch.SHOW_NAMES).on)
+    @Test fun theSwitchesShowTheAppsChoices() {
+        assertTrue(screen(input()).toggle(SettingsSwitch.START_BY_ITSELF).on)
+        assertFalse(screen(input(startByItself = false)).toggle(SettingsSwitch.START_BY_ITSELF).on)
+        // "Show names in notifications" (D-96) is off by default and after an update.
+        assertFalse(screen(input()).toggle(SettingsSwitch.SHOW_NAMES).on)
         assertTrue(screen(input().copy(showNames = true)).toggle(SettingsSwitch.SHOW_NAMES).on)
-        val off = JSONObject(defaults.toString()).put("discovery", false).put("protected_links", false).put("forward_secrecy", false)
-        val saved = screen(input(settings = off, startByItself = false))
-        for (switch in SettingsSwitch.values().filter { it != SettingsSwitch.SHOW_NAMES })
-            assertFalse(switch.name, saved.toggle(switch).on)
-        // The same with the network off: the switches show what is saved, not what runs.
-        assertFalse(screen(input(running = false, status = null, settings = off)).toggle(SettingsSwitch.FIND_PATHS).on)
-    }
-
-    @Test fun aChangeShowsAtOnceAndUntilTheSavedSettingsSayTheSame() {
-        val wanted = input(pending = mapOf(SettingsSwitch.PROTECT_LINKS to false, SettingsSwitch.START_BY_ITSELF to false,
-            SettingsSwitch.SHOW_NAMES to true))
-        assertFalse(screen(wanted).toggle(SettingsSwitch.PROTECT_LINKS).on)
-        assertFalse(screen(wanted).toggle(SettingsSwitch.START_BY_ITSELF).on)
-        assertTrue(screen(wanted).toggle(SettingsSwitch.SHOW_NAMES).on)
-        assertTrue(screen(wanted).toggle(SettingsSwitch.FIND_PATHS).on)
-        assertFalse("not saved yet", SettingsModel.settled(SettingsSwitch.PROTECT_LINKS, false, wanted))
-        assertFalse(SettingsModel.settled(SettingsSwitch.SHOW_NAMES, true, wanted))
-        val saved = input(settings = JSONObject(defaults.toString()).put("protected_links", false))
-        assertTrue(SettingsModel.settled(SettingsSwitch.PROTECT_LINKS, false, saved))
-        assertTrue(SettingsModel.settled(SettingsSwitch.START_BY_ITSELF, false, input(startByItself = false)))
-        assertTrue(SettingsModel.settled(SettingsSwitch.SHOW_NAMES, true, input().copy(showNames = true)))
-        assertTrue(SettingsModel.settled(SettingsSwitch.SHOW_NAMES, false, input()))
-    }
-
-    @Test fun eachSwitchNamesTheNodeSettingItChanges() {
-        assertNull(SettingsSwitch.START_BY_ITSELF.nodeKey)
-        assertNull(SettingsSwitch.SHOW_NAMES.nodeKey)
-        assertEquals("discovery", SettingsSwitch.FIND_PATHS.nodeKey)
-        assertEquals("protected_links", SettingsSwitch.PROTECT_LINKS.nodeKey)
-        assertEquals("forward_secrecy", SettingsSwitch.CHANGE_KEYS.nodeKey)
-        for (switch in SettingsSwitch.values()) switch.nodeKey?.let { assertTrue(it, it in NodeSwitches.KEYS) }
+        // What an older version saved for the switches it had changes nothing here (D-129).
+        val old = JSONObject(defaults.toString()).put("discovery", false).put("protected_links", false).put("forward_secrecy", false)
+        assertEquals(screen(input()), screen(input(settings = old)))
     }
 
     // Blocked people.
@@ -306,7 +276,7 @@ class SettingsModelTest {
         for (id in SettingsPlural.values()) assertTrue(id.resource, SettingsXmlTexts.has(id.resource))
         // Every text of the place's own file is used: by the model, or by the screen itself.
         val screenOnly = setOf("settings_id_copied", "settings_id_clip", "settings_busy", "settings_not_saved", "settings_back",
-            "settings_keys_off_title", "settings_keys_turn_off", "settings_keys_keep_on", "settings_log_title", "settings_log_empty",
+            "settings_log_title", "settings_log_empty",
             "settings_log_off")
         val used = SettingsMsg.values().map { it.resource } + SettingsPlural.values().map { it.resource }
         assertEquals(emptySet<String>(), SettingsXmlTexts.ownStrings + SettingsXmlTexts.ownPlurals - used.toSet() - screenOnly)

@@ -184,6 +184,7 @@ class AppApprovalUiTest {
         val settings = JSONObject().put("listen", listen)
             .put("contacts", JSONArray(listOf(keyA, keyB))).put("routes", routes)
             .put("protected_links", false).put("forward_secrecy", false).put("discovery", false)
+        NodeSwitches.setChoicesForTest(true) // plain links and fixed routes, for the coordinator's two nodes
         val configured = NodeController.submit("configure", settings).get(10, TimeUnit.SECONDS)
         assertTrue(configured.toString(), configured.getBoolean("ok"))
         launchOwner()
@@ -256,6 +257,7 @@ class AppApprovalUiTest {
             assertDenied("not approved", probe(first, "inbox"))
         } finally {
             PathweftService.stopForGood(context)
+            NodeSwitches.setChoicesForTest(false)
         }
     }
 

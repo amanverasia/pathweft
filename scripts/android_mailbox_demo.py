@@ -131,6 +131,7 @@ def phone_outgoing(phone, message_id):
 def start_phone(phone, settings=None):
     # The foreground service may only be started while the app is in the foreground.
     phone.adb("shell", "am", "start", "-W", "-n", phone.PACKAGE + "/" + phone.SCREEN)
+    phone.control("node_choices", {"on": True})  # R and P speak plain links; the app itself never does (D-129)
     if settings is not None:
         phone.control("configure", settings)
     phone.control("start")
@@ -250,6 +251,7 @@ def demonstrate(proof, adb, serial, binary):
         if prepared:
             original = (phone.original_settings, phone.original_running)
             try:
+                phone.control("node_choices", {"on": False})
                 phone.cleanup()  # stops the service, restores the saved settings and the original running state
                 restored = phone.control("settings") == original[0]
                 running = bool(phone.control("status").get("running", False))

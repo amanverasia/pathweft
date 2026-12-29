@@ -106,11 +106,11 @@ private class SafeDialog(private val activity: Activity) : Dialog(activity, R.st
 }
 
 /**
- * The buttons of a [safeDialog]: side by side where their words fit, else in more rows. It takes at most a third of the
+ * The buttons of a [safeDialog] or a Nearby sheet: side by side where their words fit, else in more rows. It takes at most a third of the
  * height; where large text would need more (split screen, landscape), the words are made smaller, never below the
  * normal size.
  */
-private class ButtonBar(context: Context) : ViewGroup(context) {
+internal class ButtonBar(context: Context) : ViewGroup(context) {
     private val density = resources.displayMetrics.density
     private val gap = (8 * density).toInt()
     private var rows: List<List<TextView>> = emptyList()
