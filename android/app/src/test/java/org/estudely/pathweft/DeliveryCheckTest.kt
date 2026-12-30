@@ -6,7 +6,9 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.After
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import org.w3c.dom.Element
 import java.io.File
@@ -145,6 +147,20 @@ class DeliveryCheckTest {
     private val validUploadKey = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
     private val utc = TimeZone.getTimeZone("UTC")
 
+    @Before fun requireTestingDataForTests() {
+        // E-120: worker uploads and required-mode rows only run while testing telemetry is required.
+        DeliveryCheckKey.appKeyForTest = validAppKey
+        TestingTelemetry.requiredForTest = true
+    }
+
+    @After fun clearTestingOverrides() {
+        DeliveryCheckKey.appKeyForTest = null
+        TestingTelemetry.requiredForTest = null
+        CheckPrefs.storeForTest = null
+        DeliveryCheck.bridgeForTest = null
+        DirectCheck.bridgeForTest = null
+    }
+
     private fun utcMs(year: Int, month: Int, day: Int, hour: Int, minute: Int): Long =
         Calendar.getInstance(utc).apply {
             clear()
@@ -199,15 +215,6 @@ class DeliveryCheckTest {
 
     // --- Settings row texts for each state ----------------------------------------------------
 
-    @Test fun settingsRowsForUnavailableOffAndOnStates() {
-        TestingTelemetry.requiredForTest = false
-        try {
-            settingsRowsForUnavailableOffAndOnStatesLegacy()
-        } finally {
-            TestingTelemetry.requiredForTest = null
-        }
-    }
-
     @Test fun settingsRowsInRequiredModeShowNonToggleLink() {
         TestingTelemetry.requiredForTest = true
         DeliveryCheckKey.appKeyForTest = validAppKey
@@ -228,105 +235,199 @@ class DeliveryCheckTest {
         }
     }
 
-    private fun settingsRowsForUnavailableOffAndOnStatesLegacy() {
-        val now = utcMs(2026, 12, 30, 14, 0)
-
-        // Unavailable: no rows emitted.
-        assertEquals(emptyList<SettingsItem>(), DeliveryCheck.settingsItems(DeliveryCheckStatus.UNAVAILABLE, DeliveryCheckXmlTexts, now, utc))
-
-        // Available + off: only the toggle row, no "What is sent" link.
-        val offStatus = DeliveryCheckStatus.parse(ok(JSONObject().put("available", true).put("on", false)), validAppKey)
-        val offItems = DeliveryCheck.settingsItems(offStatus, DeliveryCheckXmlTexts, now, utc)
-        assertEquals(1, offItems.size)
-        val offRow = offItems[0] as SettingsItem.DeliveryCheckToggle
-        assertEquals("Help test delivery", offRow.title)
-        assertEquals(
-            "For testers. Sends test messages to other testers who turned this on, and sends the results to the Pathweft team.",
-            offRow.text,
-        )
-        assertFalse(offRow.on)
-
-        // Available + on, not sent yet: toggle row + "What is sent" link row.
-        val onNotSent = DeliveryCheckStatus.parse(
-            ok(JSONObject().put("available", true).put("on", true).put("tester", "7F3K92QD").put("tester_display", "7F3K-92QD")),
-            validAppKey,
-        )
-        val onNotSentItems = DeliveryCheck.settingsItems(onNotSent, DeliveryCheckXmlTexts, now, utc)
-        assertEquals(2, onNotSentItems.size)
-        val toggleNotSent = onNotSentItems[0] as SettingsItem.DeliveryCheckToggle
-        assertTrue(toggleNotSent.on)
-        assertEquals("On. Test number 7F3K-92QD. Results not sent yet.", toggleNotSent.text)
-        val sentLink = onNotSentItems[1] as SettingsItem.Link
-        assertEquals(SettingsTarget.DELIVERY_CHECK_SENT, sentLink.target)
-        assertEquals("Tests and results", sentLink.title)
-        assertNull(sentLink.text)
-
-        // Available + on, last sent today at 09:14.
-        val todayAt0914 = utcMs(2026, 12, 30, 9, 14)
-        val onToday = DeliveryCheckStatus.parse(
-            ok(JSONObject().put("available", true).put("on", true).put("tester", "7F3K92QD").put("last_upload_ms", todayAt0914)),
-            validAppKey,
-        )
-        val toggleToday = DeliveryCheck.settingsItems(onToday, DeliveryCheckXmlTexts, now, utc)[0] as SettingsItem.DeliveryCheckToggle
-        assertEquals("On. Test number 7F3K-92QD. Results last sent today at 09:14.", toggleToday.text)
-
-        // Available + on, last sent yesterday at 21:05.
-        val yesterdayAt2105 = utcMs(2026, 12, 29, 21, 5)
-        val onYesterday = DeliveryCheckStatus.parse(
-            ok(JSONObject().put("available", true).put("on", true).put("tester", "7F3K92QD").put("last_upload_ms", yesterdayAt2105)),
-            validAppKey,
-        )
-        val toggleYesterday = DeliveryCheck.settingsItems(onYesterday, DeliveryCheckXmlTexts, now, utc)[0] as SettingsItem.DeliveryCheckToggle
-        assertEquals("On. Test number 7F3K-92QD. Results last sent yesterday at 21:05.", toggleYesterday.text)
-
-        // Available + on, last sent earlier date.
-        val earlier = utcMs(2026, 12, 20, 7, 30)
-        val onEarlier = DeliveryCheckStatus.parse(
-            ok(JSONObject().put("available", true).put("on", true).put("tester", "7F3K92QD").put("last_upload_ms", earlier)),
-            validAppKey,
-        )
-        val toggleEarlier = DeliveryCheck.settingsItems(onEarlier, DeliveryCheckXmlTexts, now, utc)[0] as SettingsItem.DeliveryCheckToggle
-        assertEquals("On. Test number 7F3K-92QD. Results last sent 20 Dec at 07:30.", toggleEarlier.text)
-    }
-
-    @Test fun settingsModelPlacesDeliveryCheckBelowChangeKeysAndBeforeInternet() {
+    @Test fun settingsRowsEmitNothingWhenNotRequired() {
         TestingTelemetry.requiredForTest = false
+        DeliveryCheckKey.appKeyForTest = validAppKey
         try {
-            settingsModelPlacesDeliveryCheckBelowChangeKeysAndBeforeInternetLegacy()
+            assertEquals(emptyList<SettingsItem>(), DeliveryCheck.settingsItems(DeliveryCheckStatus.UNAVAILABLE, DeliveryCheckXmlTexts))
+            val offStatus = DeliveryCheckStatus.parse(ok(JSONObject().put("available", true).put("on", false)), validAppKey)
+            assertEquals(emptyList<SettingsItem>(), DeliveryCheck.settingsItems(offStatus, DeliveryCheckXmlTexts))
+            val onStatus = DeliveryCheckStatus.parse(ok(JSONObject().put("available", true).put("on", true).put("tester", "7F3K92QD")), validAppKey)
+            assertEquals(emptyList<SettingsItem>(), DeliveryCheck.settingsItems(onStatus, DeliveryCheckXmlTexts))
         } finally {
             TestingTelemetry.requiredForTest = null
+            DeliveryCheckKey.appKeyForTest = null
         }
     }
 
-    private fun settingsModelPlacesDeliveryCheckBelowChangeKeysAndBeforeInternetLegacy() {
-        val defaults = JSONObject("""{"name":"Android","listen":"0.0.0.0:0","relay":true,"contacts":[],"routes":[]}""")
-        val onStatus = DeliveryCheckStatus.parse(
-            ok(JSONObject().put("available", true).put("on", true).put("tester", "7F3K92QD")),
-            validAppKey,
-        )
-        val screen = SettingsModel.build(
-            SettingsInput(
-                running = true,
-                settings = defaults,
-                version = "0.3.15",
-                deliveryCheck = onStatus,
-                deliveryCheckTexts = DeliveryCheckXmlTexts,
-            ),
-            SettingsXmlTexts,
-        )
-        val titles = screen.items.mapNotNull {
-            when (it) {
-                is SettingsItem.Toggle -> it.title
-                is SettingsItem.KeepRunning -> it.title
-                is SettingsItem.DeliveryCheckToggle -> it.title
-                is SettingsItem.InternetToggle -> it.title
-                is SettingsItem.Link -> it.title
-                else -> null
+    @Test fun settingsModelPlacesRequiredDeliveryCheckBelowKeepRunningAndBeforeInternet() {
+        TestingTelemetry.requiredForTest = true
+        DeliveryCheckKey.appKeyForTest = validAppKey
+        try {
+            val onStatus = DeliveryCheckStatus.parse(
+                ok(JSONObject().put("available", true).put("on", true).put("tester", "7F3K92QD")),
+                validAppKey,
+            )
+            val screen = SettingsModel.build(
+                SettingsInput(
+                    running = true,
+                    version = "0.3.15",
+                    deliveryCheck = onStatus,
+                    deliveryCheckTexts = DeliveryCheckXmlTexts,
+                ),
+                SettingsXmlTexts,
+            )
+            val titles = screen.items.mapNotNull {
+                when (it) {
+                    is SettingsItem.Toggle -> it.title
+                    is SettingsItem.KeepRunning -> it.title
+                    is SettingsItem.InternetToggle -> it.title
+                    is SettingsItem.Link -> it.title
+                    else -> null
+                }
             }
+            // The two switches (D-96, D-129), "Keep Pathweft running", then Testing data (required), before Internet.
+            assertEquals(listOf("Start by itself", "Show names in notifications", "Keep Pathweft running",
+                "Testing data (required)", "Internet"), titles.take(5))
+        } finally {
+            TestingTelemetry.requiredForTest = null
+            DeliveryCheckKey.appKeyForTest = null
         }
-        // The two switches (D-96, D-129), "Keep Pathweft running", then the delivery check, before Internet chat.
-        assertEquals(listOf("Start by itself", "Show names in notifications", "Keep Pathweft running",
-            "Help test delivery", "Tests and results", "Internet chat"), titles.take(6))
+    }
+
+    // --- E-120 pre-public-beta safeguard when TestingTelemetry.required is false ---------------
+
+    @Test fun notRequiredTurnsOffNodeStateAndUploadsNothing() {
+        TestingTelemetry.requiredForTest = false
+        val store = MemoryCheckPrefsStore()
+        CheckPrefs.storeForTest = store
+        store.putBoolean("delivery_on", true)
+        store.putString("delivery_tester", "7F3K-92QD")
+        var nodeOn = true
+        val calls = mutableListOf<String>()
+        val bridge = object : DeliveryCheckBridge {
+            override fun isRunning() = true
+            override fun checkStatus() = ok(JSONObject().put("available", true).put("on", nodeOn).put("tester", "7F3K92QD"))
+            override fun checkSet(payload: JSONObject): JSONObject {
+                calls += "set:on=${payload.optBoolean("on", false)}:del=${payload.optBoolean("delete_results", false)}"
+                nodeOn = payload.optBoolean("on", false)
+                return checkStatus()
+            }
+            override fun checkNextUpload() = error("must not ask for an upload while not required")
+            override fun checkUploaded(id: String?, deletion: Boolean, ok: Boolean) = checkStatus()
+            override fun internetStatus() = JSONObject().put("ok", true)
+        }
+        assertTrue(DeliveryCheck.turnOffSavedDeliveryIfNotRequired(bridge, attempts = 3, waitMs = 0, sleeper = { true }))
+        assertFalse("node state is off", nodeOn)
+        assertEquals(listOf("set:on=false:del=false"), calls)
+        assertEquals(false, store.getBoolean("delivery_on"))
+        assertNull(store.getString("delivery_tester"))
+
+        // The worker uploads nothing while not required, even if a status still says on.
+        nodeOn = true
+        var transportCalls = 0
+        var nextUploadCalls = 0
+        val uploadBridge = object : DeliveryCheckBridge {
+            override fun isRunning() = true
+            override fun checkStatus() = ok(JSONObject().put("available", true).put("on", true).put("tester", "7F3K92QD"))
+            override fun checkSet(payload: JSONObject) = checkStatus()
+            override fun checkNextUpload(): JSONObject { nextUploadCalls++; return ok(JSONObject().put("action", "put")) }
+            override fun checkUploaded(id: String?, deletion: Boolean, ok: Boolean) = checkStatus()
+            override fun internetStatus() = ok(JSONObject().put("network", JSONObject().put("known", true).put("eligible", true).put("reason", "ok")))
+        }
+        val transport = object : DeliveryCheckTransport {
+            override fun execute(request: DeliveryCheckUploadRequest, appKey: String): Boolean {
+                transportCalls++
+                return true
+            }
+            override fun cancelActive() {}
+        }
+        val executor = Executors.newSingleThreadScheduledExecutor()
+        try {
+            val worker = DeliveryCheckWorker(
+                bridgeProvider = { uploadBridge },
+                transport = transport,
+                appKeyProvider = { validAppKey },
+                nowMs = { 10_000L },
+                sleeper = { true },
+                executor = executor,
+            )
+            worker.runRoundSafely()
+        } finally {
+            executor.shutdownNow()
+        }
+        assertEquals(0, transportCalls)
+        assertEquals(0, nextUploadCalls)
+    }
+
+    @Test fun notRequiredRetriesWhenFirstAttemptsFailAndAfterARestart() {
+        TestingTelemetry.requiredForTest = false
+        CheckPrefs.storeForTest = MemoryCheckPrefsStore()
+        var nodeOn = true
+        var refusals = 2
+        var setCalls = 0
+        val bridge = object : DeliveryCheckBridge {
+            override fun isRunning() = true
+            override fun checkStatus() = ok(JSONObject().put("available", true).put("on", nodeOn))
+            override fun checkSet(payload: JSONObject): JSONObject {
+                setCalls++
+                if (refusals > 0) {
+                    refusals--
+                    return JSONObject().put("ok", false).put("error", "check:busy")
+                }
+                nodeOn = payload.optBoolean("on", false)
+                return checkStatus()
+            }
+            override fun checkNextUpload() = ok(JSONObject().put("action", "none"))
+            override fun checkUploaded(id: String?, deletion: Boolean, ok: Boolean) = checkStatus()
+            override fun internetStatus() = JSONObject().put("ok", true)
+        }
+        val sleeps = mutableListOf<Long>()
+        assertTrue(DeliveryCheck.turnOffSavedDeliveryIfNotRequired(bridge, attempts = 5, waitMs = 7, sleeper = { sleeps += it; true }))
+        assertFalse(nodeOn)
+        assertEquals(3, setCalls)
+        assertEquals(listOf(7L, 7L), sleeps)
+
+        // A later start (restart) still sees node state saved on and turns it off.
+        nodeOn = true
+        refusals = 0
+        setCalls = 0
+        assertTrue(DeliveryCheck.turnOffSavedDeliveryIfNotRequired(bridge, attempts = 3, waitMs = 0, sleeper = { true }))
+        assertFalse(nodeOn)
+        assertEquals(1, setCalls)
+    }
+
+    @Test fun notRequiredReadStatusNeverStoresOnAgain() {
+        TestingTelemetry.requiredForTest = false
+        val store = MemoryCheckPrefsStore()
+        CheckPrefs.storeForTest = store
+        store.putBoolean("delivery_on", true)
+        store.putString("delivery_tester", "7F3K-92QD")
+        DeliveryCheck.bridgeForTest = object : DeliveryCheckBridge {
+            override fun isRunning() = true
+            override fun checkStatus() = ok(JSONObject().put("available", true).put("on", true).put("tester", "7F3K92QD").put("tester_display", "7F3K-92QD"))
+            override fun checkSet(payload: JSONObject) = checkStatus()
+            override fun checkNextUpload() = ok(JSONObject().put("action", "none"))
+            override fun checkUploaded(id: String?, deletion: Boolean, ok: Boolean) = checkStatus()
+            override fun internetStatus() = JSONObject().put("ok", true)
+        }
+        val latch = CountDownLatch(1)
+        var status: DeliveryCheckStatus? = null
+        DeliveryCheck.readStatus {
+            status = it
+            latch.countDown()
+        }
+        assertTrue(latch.await(5, TimeUnit.SECONDS))
+        assertFalse("not-required status is not shown as on", status!!.on)
+        assertEquals(false, store.getBoolean("delivery_on"))
+        assertNull(store.getString("delivery_tester"))
+    }
+
+    @Test fun requiredModeLeavesTheNodeOnAndDoesNotTurnItOff() {
+        val calls = mutableListOf<String>()
+        val bridge = object : DeliveryCheckBridge {
+            override fun isRunning() = true
+            override fun checkStatus() = ok(JSONObject().put("available", true).put("on", true))
+            override fun checkSet(payload: JSONObject): JSONObject {
+                calls += "set"
+                return checkStatus()
+            }
+            override fun checkNextUpload() = ok(JSONObject().put("action", "none"))
+            override fun checkUploaded(id: String?, deletion: Boolean, ok: Boolean) = checkStatus()
+            override fun internetStatus() = JSONObject().put("ok", true)
+        }
+        assertTrue(DeliveryCheck.turnOffSavedDeliveryIfNotRequired(bridge, attempts = 3, waitMs = 0, sleeper = { true }))
+        assertTrue("required mode leaves the node alone", calls.isEmpty())
     }
 
     // --- Network rule (reusing bridge decision) -----------------------------------------------

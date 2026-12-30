@@ -419,8 +419,8 @@ class GroupActionsModelTest {
         val nearby = "Your invitation to Anna waits until your phone and Anna’s phone meet nearby."
         val hint = "If Anna is far away, connect with them over the internet (Add a person → We’re far apart). " +
             "The invitation then goes through internet relays."
-        val needs = "$meets\n\nYou can’t invite Anna over the internet yet. They may need to update Pathweft or turn on internet chat."
-        val off = "$meets\n\nTurn on internet chat to reach members who are far away."
+        val needs = "$meets\n\nYou can’t invite Anna over the internet yet. They may need to update Pathweft or turn on Internet in Settings."
+        val off = "$meets\n\nTurn on Internet in Settings to reach members who are far away."
         assertEquals(needs, GroupActionsModel.invitationText("outbound", false, "Anna", texts, sent(needsUpdate = true), internetGroups = true))
         // "Turn on" only for somebody this phone has an internet connection with; without one it cannot help.
         assertEquals(off, GroupActionsModel.invitationText("outbound", false, "Anna", texts, sent(), internetGroups = true,

@@ -602,6 +602,13 @@ struct SessionFile {
     /// Envelope ids of the last 8 Hellos accepted from the contact.
     peer_hello_envelopes: Vec<Uuid>,
     peer_speaks_protocol: bool,
+    /// E-123: set in the same durable save that flips `peer_speaks_protocol` from false to true
+    /// when a contact's first hello arrives while we already hold a confirmed newest key. Cleared
+    /// once that key is queued again (or already live in the outbox); omitted on disk when false.
+    /// Note: older builds reject a session file while this is `true` due to `deny_unknown_fields`
+    /// (only relevant on downgrade while a re-offer is still pending).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    reoffer_hello: bool,
     /// True once a `Secure` message from this contact was accepted (not merely: a session
     /// exists).
     #[serde(default)]
@@ -666,6 +673,7 @@ impl SessionFile {
             peer_hello_floor: 0,
             peer_hello_envelopes: Vec::new(),
             peer_speaks_protocol: false,
+            reoffer_hello: false,
             peer_secure_seen: false,
             next_session_id: 1,
             sessions: Vec::new(),
@@ -1158,6 +1166,7 @@ impl SessionFile {
             last_queued_ms: newest.and_then(|key| key.last_queued_ms),
             peer_hello_id: self.peer_hello.as_ref().map(|peer| peer.id),
             peer_speaks_protocol: self.peer_speaks_protocol,
+            reoffer_hello: self.reoffer_hello,
             has_pending: self.sessions.iter().any(|record| record.pending),
         }
     }
@@ -1281,6 +1290,7 @@ pub(crate) struct ContactSnapshot {
     pub keys: Vec<KeyInfo>,
     pub peer_hello_id: Option<u64>,
     pub peer_speaks_protocol: bool,
+    pub reoffer_hello: bool,
 }
 
 /// What the app may be told about the active session. No secrets.
@@ -1306,6 +1316,7 @@ pub(crate) struct ContactView {
     pub last_queued_ms: Option<u64>,
     pub peer_hello_id: Option<u64>,
     pub peer_speaks_protocol: bool,
+    pub reoffer_hello: bool,
     pub has_pending: bool,
 }
 
@@ -2402,6 +2413,12 @@ impl SessionStore {
         }
         if !file.peer_speaks_protocol {
             file.peer_speaks_protocol = true;
+            // E-123: if the contact's first hello arrives while our newest issued key is already
+            // confirmed (possibly ignored while they had changing keys off), durably mark a
+            // one-time re-offer in the same atomic save so a restart before queueing never loses it.
+            if changed && guard.group.is_none() && file.issued.last().is_some_and(|key| key.acked) {
+                file.reoffer_hello = true;
+            }
             dirty = true;
         }
         if dirty {
@@ -2465,8 +2482,26 @@ impl SessionStore {
         };
         remember(&mut key.envelopes, envelope_id);
         key.last_queued_ms = Some(now_ms);
+        if guard.group.is_none() {
+            file.reoffer_hello = false;
+        }
         self.save_scope(guard, &file)?;
         Ok(true)
+    }
+
+    /// Clear a pending E-123 first-hello re-offer flag (called only when a live Hello to this
+    /// contact is already waiting in the outbox).
+    pub async fn clear_reoffer_hello(&self, contact: NodeId) -> Result<()> {
+        let guard = self.lock(contact).await?;
+        let Some(mut file) = self.load_scope(&guard, true)? else {
+            return Ok(());
+        };
+        if !file.reoffer_hello {
+            return Ok(());
+        }
+        file.reoffer_hello = false;
+        self.save_scope(&guard, &file)?;
+        Ok(())
     }
 
     pub async fn note_hello_queued(
@@ -2585,6 +2620,7 @@ impl SessionStore {
                 .collect(),
             peer_hello_id: file.peer_hello.as_ref().map(|peer| peer.id),
             peer_speaks_protocol: file.peer_speaks_protocol,
+            reoffer_hello: file.reoffer_hello,
         }))
     }
 

@@ -202,11 +202,11 @@ class TermsFirstScreenTest {
             assertTrue("$words cannot be tapped", button.isClickable && button.isEnabled)
         }
         repeat(12) {
-            if (!device.hasObject(By.textContains("Internet chat reaches people far away."))) {
+            if (!device.hasObject(By.textContains("With Internet on, you also reach people far away."))) {
                 device.findObject(By.scrollable(true))?.scroll(Direction.DOWN, 0.8f)
             }
         }
-        find(By.textContains("Internet chat reaches people far away."), "the second paragraph")
+        find(By.textContains("With Internet on, you also reach people far away."), "the second paragraph")
         find(By.text("Next"), "Next").click()
         find(By.text("Add people"), "the second page")
     }

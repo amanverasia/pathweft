@@ -28,7 +28,7 @@ Pathweft now also works while you use other apps. Android shows a notification a
 
 ## 3. Add each other
 
-*Is the other person far away? See [Far apart](#far-apart-internet-chat) instead.*
+*Is the other person far away? See [Far apart](#far-apart-over-the-internet) instead.*
 
 **Both of you must add the other.** Otherwise messages go in one direction only.
 
@@ -65,11 +65,11 @@ In **Chats** a dot before each name shows who is in reach: filled, or an empty r
 - **Block or report:** tap or hold a note. A block holds until that person's daily key changes. A report opens an e-mail to us; nothing goes out until you send it.
 - **Turn it off** in **Settings → Nearby**. This also deletes the saved notes from your phone.
 
-## Far apart: internet chat
+## Far apart: over the internet
 
-Internet chat is on once you have agreed to the terms. When there is no path nearby, it carries your sealed messages through free public relays. The relays cannot read them, but they see your IP address and when you send or check for messages. You can turn it off in **Settings → Internet chat**.
+Internet is on once you have agreed to the terms. When there is no path nearby, it carries your sealed messages through free public relays. The relays cannot read them, but they see your IP address and when you send or check for messages. You can turn it off in **Settings → Internet**.
 
-- **People you added in person:** there is nothing to do. If you both have internet chat on, your phones set it up by themselves when they meet.
+- **People you added in person:** there is nothing to do. If you both have Internet on, your phones set it up by themselves when they meet.
 - **Someone far away:** tap **Add a person**, then **We’re far apart**, and send the invite link to that one person. It works once and for 24 hours. They open the link on their phone, or tap **Add a person**, then **I got an invite**, and paste it. Compare the safety code with each other in a call before you connect.
 
 ## 5. Make a group

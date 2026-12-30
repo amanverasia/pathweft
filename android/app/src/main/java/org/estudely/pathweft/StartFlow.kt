@@ -24,15 +24,11 @@ internal class StartFlow(private val activity: Activity, private val changed: ()
     var localNetworkRefused = false
         private set
     private var oldIdentityDialog: AlertDialog? = null
-    /** The dialog opens by itself once per detection; afterwards only a button opens it again. */
-    private var oldIdentityPrompted = false
     /** Whether a question that is open now belongs to a start with Bluetooth. */
     private var withBluetooth = false
     private var waitForBluetooth = false
     // The questions were asked in this file before the Network screen existed; the answers stay valid.
     private fun preferences() = activity.getSharedPreferences("MainActivity", 0)
-
-    fun setNotice(value: String?) { notice = value }
 
     /** Android has the permission now, for instance after a visit to its settings: the refusal is out of date. */
     fun clearRefusal() { localNetworkRefused = false }
@@ -75,12 +71,6 @@ internal class StartFlow(private val activity: Activity, private val changed: ()
             .setMessage(R.string.old_identity_message)
             .setNegativeButton(R.string.old_identity_not_now, null)
             .setPositiveButton(R.string.old_identity_start_fresh) { _, _ -> startFresh() }.show()
-    }
-
-    /** Opens the dialog once when an older identity is found, and again only after it was set aside and came back. */
-    fun offerOldIdentity(older: Boolean) {
-        if (older && !oldIdentityPrompted) { oldIdentityPrompted = true; showOldIdentityDialog() }
-        if (!older) oldIdentityPrompted = false
     }
 
     private fun startFresh() {

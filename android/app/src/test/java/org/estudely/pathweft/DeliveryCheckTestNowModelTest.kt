@@ -174,9 +174,9 @@ class DeliveryCheckTestNowModelTest {
             TestNowXmlTexts.text(TestNowMsg.STATE_WAITING_RETRY_TEXT, "Bea"),
         )
         assertEquals("No way there now", TestNowXmlTexts.text(TestNowMsg.STATE_NO_WAY_TITLE))
-        assertEquals("Not nearby, and no internet chat with Bea.", TestNowXmlTexts.text(TestNowMsg.STATE_NO_WAY_TEXT, "Bea"))
+        assertEquals("Not nearby, and not connected with Bea over the internet.", TestNowXmlTexts.text(TestNowMsg.STATE_NO_WAY_TEXT, "Bea"))
         assertEquals(
-            "Not nearby, and internet chat is not working right now.",
+            "Not nearby, and Pathweft can’t use the internet right now.",
             TestNowXmlTexts.text(TestNowMsg.STATE_NO_WAY_INTERNET_TEXT),
         )
         assertEquals("Turned off there", TestNowXmlTexts.text(TestNowMsg.STATE_OFF_TITLE))
@@ -301,12 +301,12 @@ class DeliveryCheckTestNowModelTest {
 
         val r4 = screen.rows[5] as DeliveryCheckRowUi.State
         assertEquals("No way there now", r4.title)
-        assertEquals("Not nearby, and no internet chat with Fay.", r4.subtitle)
+        assertEquals("Not nearby, and not connected with Fay over the internet.", r4.subtitle)
         assertNull(r4.badge)
 
         val r5 = screen.rows[6] as DeliveryCheckRowUi.State
         assertEquals("No way there now", r5.title)
-        assertEquals("Not nearby, and internet chat is not working right now.", r5.subtitle)
+        assertEquals("Not nearby, and Pathweft can’t use the internet right now.", r5.subtitle)
         assertNull(r5.badge)
 
         val r6 = screen.rows[7] as DeliveryCheckRowUi.State

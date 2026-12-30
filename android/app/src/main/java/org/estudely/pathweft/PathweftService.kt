@@ -144,9 +144,13 @@ class PathweftService : Service() {
                         DeliveryCheck.serviceStarted(this) // testing telemetry (D-118)
                         // iroh trial (D-97)
                         DirectCheck.serviceStarted()
-                        // D-122: internet chat turns on by itself once. Only asked here, after the terms were agreed to.
+                        // D-122: internet chat turns on by itself once. Only asked here, after the terms were agreed to,
+                        // unless the owner already turned it off before the first start (E-125).
                         // It saves to disk and does not wait for a network; the next start asks again if it failed.
-                        NodeController.internetAsk("internet_default_on") {}
+                        CheckPrefs.init(this)
+                        if (!CheckPrefs.isInternetOffByChoice()) {
+                            NodeController.internetAsk("internet_default_on") {}
+                        }
                         if (bluetooth) {
                             // A refusal shows on the screen, as the state of Bluetooth.
                             try { NodeController.submit("ble_start", JSONObject().put("central", central).put("wait", true)) }

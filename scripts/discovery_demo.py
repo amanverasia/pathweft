@@ -18,6 +18,7 @@ ROOT = demo.ROOT
 
 
 def free_ports(count, host="127.0.0.1"):
+    """Legacy port helper kept for other demo scripts that import it; DiscoveryNetwork binds :0 directly."""
     sockets = [socket.socket() for _ in range(count)]
     try:
         for s in sockets:
@@ -35,26 +36,30 @@ class DiscoveryNetwork(demo.Network):
         self.root = Path(self.temp.name)
         self.processes, self.logs, self.identities, self.addresses = {}, {}, {}, {}
         try:
-            ports = dict(zip("ABC", free_ports(3)))
-            self.addresses = {n: f"127.0.0.1:{ports[n]}" for n in "ABC"}
             for name in "ABC":
                 self.identities[name] = self.cli("identity", "new", "--out", self.root / f"{name}.key")
             contacts = {"A": ["C"], "B": [], "C": ["A"]}
             links = {"A": ["B"], "B": ["A", "C"], "C": ["B"]}
-            # Started back to back: a rate-limited reply hello is sent as soon as the 1 s limit
-            # allows, so the last neighbour is not left waiting for the 30 s hello.
+            # Bind ephemeral ports directly in each node (127.0.0.1:0) instead of probing and
+            # freeing ports beforehand, then wire links via link_up once every listener is bound.
             for name in "ABC":
                 config = {"name": name, "identity": f"{name}.key", "control_socket": f"{name}.sock",
-                          "listen": self.addresses[name], "protected_links": False, "forward_secrecy": False,
-                          "contacts": [self.identities[n]["public_key"] for n in contacts[name]],
-                          "links": [{"address": self.addresses[n], "kind": "lan"} for n in links[name]]}
+                          "listen": "127.0.0.1:0", "discovery": True,
+                          "protected_links": False, "forward_secrecy": False,
+                          "contacts": [self.identities[n]["public_key"] for n in contacts[name]]}
                 path = self.root / f"{name}.json"
                 path.write_text(json.dumps(config))
                 log = open(self.root / f"{name}.log", "w")
                 self.logs[name] = log
                 self.processes[name] = subprocess.Popen([str(binary), "node", "--config", str(path)],
                                                        stdout=log, stderr=subprocess.STDOUT)
-                self.wait_for(name, lambda value: "listen" in value)
+                status = self.wait_for(name, lambda value: "listen" in value)
+                self.addresses[name] = status["listen"]
+            # Started back to back: a rate-limited reply hello is sent as soon as the 1 s limit
+            # allows, so the last neighbour is not left waiting for the 30 s hello.
+            for name in "ABC":
+                for peer in links[name]:
+                    self.request(name, {"command": "link_up", "address": self.addresses[peer], "kind": "lan"})
             for name, count in (("A", 1), ("B", 2), ("C", 1)):
                 self.wait_for(name, lambda v, c=count: v["discovery"]["neighbours"] >= c)
             time.sleep(.4)  # let the far side finish its half of the hello exchange

@@ -487,14 +487,16 @@ impl State {
         &self,
         before: &HashMap<NodeId, (Code, bool)>,
         after: &HashMap<NodeId, (Code, bool)>,
+        before_spares: &HashMap<NodeId, Code>,
         lengths: &HashMap<NodeId, FoundPath>,
     ) {
         let person = |id: &NodeId| self.contact(id).is_some() && !self.is_blocked(id);
         let label =
             |routes: &HashMap<NodeId, (Code, bool)>, id| routes.get(id).map(|route| route.0);
-        let renewed = after
-            .keys()
-            .filter(|id| label(before, id) != label(after, id));
+        let renewed = after.keys().filter(|id| {
+            label(before, id) != label(after, id)
+                && label(after, id) != before_spares.get(id).copied()
+        });
         let now = outbox::now_ms().unwrap_or(0);
         for id in renewed.filter(|id| person(id)) {
             self.view.reached(*id, now);
@@ -512,6 +514,16 @@ impl State {
             .collect();
         if !found.is_empty() || !ended.is_empty() {
             self.view.paths_changed(&found, &ended);
+        }
+        let flight_route_changed = {
+            let flights = self.ble_flights.lock().unwrap();
+            flights.flights.iter().any(|f| {
+                before.get(&f.destination).map(|route| route.0)
+                    != after.get(&f.destination).map(|route| route.0)
+            })
+        };
+        if flight_route_changed {
+            self.outbox_wake.notify_one();
         }
     }
 

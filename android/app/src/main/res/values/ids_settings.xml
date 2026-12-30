@@ -1,13 +1,11 @@
 <resources>
-    <!-- The Settings place (SettingsPlaceActivity) and the header of the page "Log, fixed routes and raw settings". -->
+    <!-- The Settings place (SettingsPlaceActivity) and the header of the page "Developer & advanced". -->
     <item name="settings_list" type="id" />
     <item name="settings_start_by_itself" type="id" />
     <item name="settings_show_names" type="id" />
     <item name="settings_keep_running" type="id" />
     <item name="settings_blocked_people" type="id" />
     <item name="settings_nearby" type="id" />
-    <item name="settings_mailbox" type="id" />
-    <item name="settings_feeds" type="id" />
     <item name="settings_your_id" type="id" />
     <item name="settings_raw" type="id" />
     <item name="settings_report" type="id" />

@@ -235,7 +235,7 @@ class NetworkMapModelTest {
             assertTrue(cloud.dashed)
             if (!enabled || state == "off") {
                 assertTrue(cloud.off)
-                assertEquals("Internet chat is off", cloud.title)
+                assertEquals("Internet is off", cloud.title)
             } else {
                 assertFalse(cloud.off)
                 assertEquals("Internet relays", cloud.title)
@@ -428,7 +428,7 @@ class NetworkMapModelTest {
             internet = internetModel(state = "off", enabled = false))
         assertEquals("Nobody added yet", empty.graph.emptyTitle)
         assertEquals("Meet in person and scan each other’s card, or send an internet invite.", empty.graph.emptyBody)
-        assertEquals("Internet chat is off", empty.graph.cloud!!.title)
+        assertEquals("Internet is off", empty.graph.cloud!!.title)
     }
 
     @Test fun listEqualsPicture() {

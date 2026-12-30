@@ -107,9 +107,9 @@ class AppApprovalUiTest {
     }
 
     private fun launchOwner() {
-        context.startActivity(Intent(context, SettingsActivity::class.java)
+        context.startActivity(Intent(context, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
-        assertTrue(device.wait(Until.hasObject(By.res(context.packageName, "start_network")), 5000))
+        assertTrue(device.wait(Until.hasObject(By.res(context.packageName, "network_switch")), 5000))
     }
 
     /** The Apps place: from the bar at the bottom of the Network screen, or as the notification of a request opens it. */
@@ -176,6 +176,8 @@ class AppApprovalUiTest {
             context.packageName, Manifest.permission.POST_NOTIFICATIONS)
         if (Build.VERSION.SDK_INT >= 37) instrumentation.uiAutomation.grantRuntimePermission(
             context.packageName, "android.permission.ACCESS_LOCAL_NETWORK")
+        if (Build.VERSION.SDK_INT >= 31) listOf(BlePermissions.CONNECT, BlePermissions.ADVERTISE, BlePermissions.SCAN)
+            .forEach { instrumentation.uiAutomation.grantRuntimePermission(context.packageName, it) }
         val routes = JSONArray()
         for ((id, arg) in listOf(alice to "peer_a_route", bob to "peer_b_route")) {
             routes.put(JSONObject().put("destination", id).put("via", requireNotNull(args.getString(arg))))
@@ -188,9 +190,9 @@ class AppApprovalUiTest {
         val configured = NodeController.submit("configure", settings).get(10, TimeUnit.SECONDS)
         assertTrue(configured.toString(), configured.getBoolean("ok"))
         launchOwner()
-        tap(By.res(context.packageName, "start_network"))
-        assertTrue(device.wait(Until.hasObject(By.res(context.packageName, "network_status")
-            .textStartsWith("Running")), 7000))
+        tap(By.res(context.packageName, "network_switch"))
+        assertTrue(device.wait(Until.hasObject(By.res(context.packageName, "network_line")
+            .textStartsWith("On")), 7000))
         try {
             instrumentation.sendStatus(0, Bundle().apply { putString("pathweft_test_listening", "true") })
             assertDenied("SecurityException", probe(first, "owner_screen"))

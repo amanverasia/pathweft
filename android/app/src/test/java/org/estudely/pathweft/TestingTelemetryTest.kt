@@ -102,6 +102,21 @@ class TestingTelemetryTest {
         counters.recordBleDialled(openLinks = 5)
         counters.commit(second)
         assertEquals("the after-snapshot peak survives", 6, counters.snapshot().blePeakLinks)
+
+        // E-106: a post-snapshot peak lower than the committed peak is still preserved for the next
+        // report even if open links fall further before commit, and falls back to open-now once committed.
+        counters.recordBleOpenNow(1)
+        val third = counters.snapshot()
+        assertEquals(6, third.blePeakLinks)
+        counters.recordBleAccepted(openLinks = 3)
+        counters.recordBleOpenNow(1)
+        counters.commit(third)
+        assertEquals("post-snapshot peak lower than sent peak is kept", 3, counters.snapshot().blePeakLinks)
+
+        val fourth = counters.snapshot()
+        counters.recordBleOpenNow(0)
+        counters.commit(fourth)
+        assertEquals("peak resets to 0 once all links close", 0, counters.snapshot().blePeakLinks)
     }
 
     @Test fun radioCountersCommitOnlyOnSuccessAndKeepPeaksAndCapMaps() {

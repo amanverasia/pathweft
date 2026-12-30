@@ -23,8 +23,6 @@ import android.widget.TextView
 internal interface SettingsActions {
     fun toggle(switch: SettingsSwitch, on: Boolean)
     fun internetToggle(on: Boolean)
-    // delivery check (D-94)
-    fun deliveryCheckToggle(on: Boolean)
     // iroh trial (D-97)
     fun directCheckToggle(on: Boolean)
     fun keepRunning()
@@ -40,10 +38,7 @@ internal val SETTINGS_SWITCH_IDS = mapOf(
 internal val SETTINGS_TARGET_IDS = mapOf(
     SettingsTarget.BLOCKED_PEOPLE to R.id.settings_blocked_people,
     SettingsTarget.NEARBY to R.id.settings_nearby,
-    SettingsTarget.MAILBOX to R.id.settings_mailbox,
     SettingsTarget.INTERNET to R.id.settings_internet,
-    SettingsTarget.FEEDS to R.id.settings_feeds,
-    SettingsTarget.YOUR_ID to R.id.settings_your_id,
     SettingsTarget.RAW to R.id.settings_raw,
     SettingsTarget.GUIDE to R.id.settings_guide,
     SettingsTarget.REPORT to R.id.settings_report,
@@ -133,41 +128,6 @@ private class ToggleRow(context: Context, look: Look, private val actions: Setti
     }
 }
 
-// delivery check (D-94): switch row for "Help test delivery", matching ToggleRow's Look and TalkBack role.
-private class DeliveryCheckToggleRow(context: Context, look: Look, private val actions: SettingsActions) : LineRow(context, look), SettingsRow {
-    private val pill = PillSwitch(context, look)
-    private var item: SettingsItem.DeliveryCheckToggle? = null
-
-    init {
-        pill.isClickable = false
-        pill.isFocusable = false
-        pill.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
-        addView(pill, LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = -look.px(8f); bottomMargin = -look.px(8f) })
-        setOnClickListener { item?.let { actions.deliveryCheckToggle(!it.on) } }
-    }
-
-    override fun accepts(item: SettingsItem) = item is SettingsItem.DeliveryCheckToggle
-
-    override fun bind(item: SettingsItem) {
-        item as SettingsItem.DeliveryCheckToggle
-        val changed = this.item?.on != item.on
-        this.item = item
-        id = R.id.settings_delivery_check
-        title.showText(item.title)
-        text.showText(item.text)
-        pill.checked = item.on
-        contentDescription = item.title + ". " + item.text
-        if (changed) sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
-    }
-
-    override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
-        super.onInitializeAccessibilityNodeInfo(info)
-        info.className = "android.widget.Switch"
-        info.isCheckable = true
-        info.isChecked = item?.on == true
-    }
-}
-
 // iroh trial (D-97): switch row for "Test direct connections".
 private class DirectToggleRow(context: Context, look: Look, private val actions: SettingsActions) : LineRow(context, look), SettingsRow {
     private val pill = PillSwitch(context, look)
@@ -204,7 +164,7 @@ private class DirectToggleRow(context: Context, look: Look, private val actions:
 }
 
 /**
- * The split Internet chat row (design 4.1): the words on the left open the internet page, a 1 dp divider, then the
+ * The split Internet row (design 4.1): the words on the left open the internet page, a 1 dp divider, then the
  * pill switch, which turns internet chat on or off. TalkBack reads the words as one button and the pill as a switch.
  */
 private class InternetSplitRow(context: Context, private val look: Look, private val actions: SettingsActions) : LinearLayout(context), SettingsRow {
@@ -373,8 +333,6 @@ internal class SettingsRowList(private val container: ViewGroup, private val loo
     private fun create(item: SettingsItem): View = when (item) {
         is SettingsItem.InternetToggle -> InternetSplitRow(container.context, look, actions)
         is SettingsItem.Toggle -> ToggleRow(container.context, look, actions)
-        // delivery check (D-94)
-        is SettingsItem.DeliveryCheckToggle -> DeliveryCheckToggleRow(container.context, look, actions)
         is SettingsItem.DirectToggle -> DirectToggleRow(container.context, look, actions)
         is SettingsItem.KeepRunning -> KeepRunningRow(container.context, look, actions)
         is SettingsItem.Link -> LinkRow(container.context, look, actions)

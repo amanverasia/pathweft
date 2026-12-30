@@ -1022,6 +1022,14 @@ impl LinkPool {
         self.adapters.lock().unwrap().len()
     }
 
+    pub(crate) fn adapter_live(&self, id: u64) -> bool {
+        self.adapters
+            .lock()
+            .unwrap()
+            .values()
+            .any(|handle| handle.id == id && !handle.is_closed())
+    }
+
     fn budget(&self, class: LinkClass) -> &Budget {
         match class {
             LinkClass::InboundTcp => &self.inbound,
@@ -1152,6 +1160,25 @@ impl LinkPool {
                 ))
             })
             .collect()
+    }
+
+    /// True when any live protected link (adapter, outbound pool, or inbound) has proven `peer`.
+    pub(crate) fn has_direct_contact(&self, peer: NodeId) -> bool {
+        let matches = |handle: &OutboundHandle| {
+            !handle.is_closed()
+                && handle
+                    .context()
+                    .direct_contact()
+                    .is_some_and(|key| key.node_id() == peer)
+        };
+        self.adapters.lock().unwrap().values().any(matches)
+            || self.pool.lock().unwrap().values().any(matches)
+            || self
+                .inbound_handles
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, handle)| matches(handle))
     }
 
     pub(crate) fn group_adapter(&self, peer: NodeId) -> Option<(SocketAddr, OutboundHandle)> {

@@ -286,10 +286,6 @@ object RestartWording {
             "restart: a match shows the key is still theirs, not that they restarted. If neither of those things " +
             "happened, ask them before you approve."
 
-    // Owner decision (21 Nov 2026): the prompt never opens by itself; this line on the main screen points to it.
-    fun waitingNotice(count: Int) = if (count == 1) "A contact asks to start a new secure session. Open Secure sessions to answer."
-        else "$count contacts ask to start a new secure session. Open Secure sessions to answer."
-
     fun requestWaiting(received: String) = "Restart request waiting for your answer (received $received)."
 
     fun requestApprovedWaiting(received: String) =

@@ -283,7 +283,10 @@ internal object TestingTelemetry {
         var blePeakLinks = 0
         /** Links open at the last observation; a report's peak resets to this (review F5). */
         private var bleOpenNow = 0
+        /** Highest open-link count seen since the last [snapshot], so mid-flush peaks below the sent peak survive [commit]. */
+        private var blePeakAfterSnapshot = 0
         private var lanNow = 0
+        private var lanPeakAfterSnapshot = 0
         val bleErrors = LinkedHashMap<String, Int>()
         var lanPeers = 0
         var awareOk = 0
@@ -313,12 +316,14 @@ internal object TestingTelemetry {
             bleAccepted++
             bleOpenNow = openLinks
             if (openLinks > blePeakLinks) blePeakLinks = openLinks
+            if (openLinks > blePeakAfterSnapshot) blePeakAfterSnapshot = openLinks
         }
 
         fun recordBleDialled(openLinks: Int = 0) = synchronized(lock) {
             bleDialled++
             bleOpenNow = openLinks
             if (openLinks > blePeakLinks) blePeakLinks = openLinks
+            if (openLinks > blePeakAfterSnapshot) blePeakAfterSnapshot = openLinks
         }
 
         fun recordBleDialFail(reason: String? = null) = synchronized(lock) {
@@ -337,6 +342,7 @@ internal object TestingTelemetry {
         fun recordBlePeakLinks(openLinks: Int) = synchronized(lock) {
             bleOpenNow = openLinks
             if (openLinks > blePeakLinks) blePeakLinks = openLinks
+            if (openLinks > blePeakAfterSnapshot) blePeakAfterSnapshot = openLinks
         }
 
         /** Links open now fell (a seat was released): the next report's peak starts here (review N2). */
@@ -347,6 +353,7 @@ internal object TestingTelemetry {
         fun recordLanPeers(count: Int) = synchronized(lock) {
             lanNow = count
             if (count > lanPeers) lanPeers = count
+            if (count > lanPeakAfterSnapshot) lanPeakAfterSnapshot = count
         }
 
         fun recordAwareOk() = synchronized(lock) { awareOk++ }
@@ -420,6 +427,8 @@ internal object TestingTelemetry {
         }
 
         fun snapshot(): Snapshot = synchronized(lock) {
+            blePeakAfterSnapshot = 0
+            lanPeakAfterSnapshot = 0
             Snapshot(
                 bleAccepted = bleAccepted,
                 bleDialled = bleDialled,
@@ -458,8 +467,12 @@ internal object TestingTelemetry {
             bleDialled = (bleDialled - sent.bleDialled).coerceAtLeast(0)
             bleDialFail = (bleDialFail - sent.bleDialFail).coerceAtLeast(0)
             bleShortDrop = (bleShortDrop - sent.bleShortDrop).coerceAtLeast(0)
-            if (blePeakLinks <= sent.blePeakLinks) blePeakLinks = bleOpenNow
-            if (lanPeers <= sent.lanPeers) lanPeers = lanNow
+            val carriedBlePeak = if (blePeakLinks > sent.blePeakLinks) blePeakLinks else blePeakAfterSnapshot
+            blePeakLinks = maxOf(carriedBlePeak, bleOpenNow)
+            blePeakAfterSnapshot = 0
+            val carriedLanPeak = if (lanPeers > sent.lanPeers) lanPeers else lanPeakAfterSnapshot
+            lanPeers = maxOf(carriedLanPeak, lanNow)
+            lanPeakAfterSnapshot = 0
             subMap(bleErrors, sent.bleErrors)
             awareOk = (awareOk - sent.awareOk).coerceAtLeast(0)
             awareFail = (awareFail - sent.awareFail).coerceAtLeast(0)
@@ -480,7 +493,9 @@ internal object TestingTelemetry {
             bleShortDrop = 0
             blePeakLinks = 0
             bleOpenNow = 0
+            blePeakAfterSnapshot = 0
             lanNow = 0
+            lanPeakAfterSnapshot = 0
             bleErrors.clear()
             lanPeers = 0
             awareOk = 0

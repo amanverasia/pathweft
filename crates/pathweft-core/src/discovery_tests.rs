@@ -523,6 +523,451 @@ fn repeated_searches_keep_one_spare_label_per_contact() {
     }
 }
 
+/// E-126: invalidating a route keeps its label open as the spare, so a frame the peer
+/// still sends on it arrives without a RouteError.
+#[test]
+fn invalidate_keeps_the_old_label_for_late_frames() {
+    let mut net = Net::simple(2);
+    net.pin(0, 1);
+    net.connect(0, 1, LinkKind::Ble);
+    let far = net.nodes[1].id;
+    net.discover(0, 1);
+    let label = net.nodes[0].d.routes[&far];
+    net.input(0, Input::Invalidate { destination: far });
+    assert!(!net.nodes[0].d.has_route(far));
+    assert!(net.nodes[0].d.labels.contains_key(&label));
+    assert_eq!(net.nodes[0].d.spares.get(&far), Some(&label));
+    let envelope = net.send(1, 0);
+    assert_eq!(net.nodes[0].delivered, [envelope]);
+    assert!(
+        !net.nodes[0]
+            .sent
+            .iter()
+            .any(|(_, f)| matches!(f, Frame::RouteError { .. })),
+        "the late frame did not trigger a RouteError"
+    );
+    assert!(net.nodes[1].d.has_route(net.nodes[0].id));
+}
+
+/// Deliver a RouteError frame from node `n` on `link`, as if its neighbour rejected `label`.
+fn route_error_from(net: &mut Net, n: usize, link: LinkId, label: Code) {
+    let code = net.nodes[n]
+        .d
+        .bindings
+        .iter()
+        .find_map(|(code, binding)| {
+            (binding.link == link && binding.expires > net.now).then_some(*code)
+        })
+        .expect("a binding on the link");
+    net.input(
+        n,
+        Input::Frame {
+            link: Some(link),
+            frame: Frame::RouteError { link: code, label },
+        },
+    );
+    net.drain();
+}
+
+/// E-126: a reply over a slower relay path never replaces a live direct route or holds up the
+/// cheaper answer to an explicit look, and traffic from the contact still arrives both ways.
+#[test]
+fn a_live_direct_route_is_not_downgraded_to_a_relay() {
+    let mut net = Net::simple(3);
+    net.pin(0, 1);
+    let (direct_a, _) = net.connect(0, 1, LinkKind::Ble);
+    net.discover(0, 1);
+    assert_eq!(net.path(0, 1).link, direct_a);
+    assert_eq!(net.path(0, 1).hops, (1, 1));
+    // The contact has just sent on the direct label, so it is alive.
+    let before = net.send(1, 0);
+    assert_eq!(net.nodes[0].delivered.last(), Some(&before));
+
+    net.connect(0, 2, LinkKind::Ble);
+    net.connect(2, 1, LinkKind::Ble);
+    net.advance(1_000);
+    // The direct request is lost, so only the more expensive reply through node 2 arrives.
+    net.mute.insert((0, direct_a));
+    net.look(0, 1);
+    net.advance(1_000);
+
+    let path = net.path(0, 1);
+    assert_eq!(path.link, direct_a, "the direct link stays in use");
+    assert_eq!(path.hops, (1, 1));
+    // The contact answered over the new label through C; its next envelope must arrive.
+    let after = net.send(1, 0);
+    assert_eq!(
+        net.nodes[0].delivered.last(),
+        Some(&after),
+        "the reply label the contact switched to is accepted"
+    );
+}
+
+/// E-126: a stale cheap LAN route (the contact left 8 minutes ago) is replaced by a BLE answer.
+#[test]
+fn a_stale_cheap_lan_route_gives_way_to_a_ble_answer() {
+    let mut net = Net::simple(2);
+    net.pin(0, 1);
+    let (lan, _) = net.connect(0, 1, LinkKind::Lan);
+    net.advance(1_000);
+    net.discover(0, 1);
+    assert_eq!(net.path(0, 1).link, lan);
+    assert_eq!(net.path(0, 1).hops, (1, 1));
+    let now = net.send(1, 0);
+    assert_eq!(net.nodes[0].delivered.last(), Some(&now));
+
+    let (ble, _) = net.connect(0, 1, LinkKind::Ble);
+    net.advance(1_000);
+    // Eight minutes without a sign of the contact on the LAN.
+    net.advance(8 * 60 * 1_000);
+    net.mute.insert((0, lan));
+    net.look(0, 1);
+    net.advance(1_000);
+
+    let path = net.path(0, 1);
+    assert_eq!(path.link, ble, "the stale cheap route gives way to BLE");
+    assert_eq!(path.hops, (1, 1));
+    let reply = net.send(1, 0);
+    assert_eq!(
+        net.nodes[0].delivered.last(),
+        Some(&reply),
+        "traffic works over the new BLE label"
+    );
+}
+
+/// Finding 3: with crossed labels, Invalidate keeps the label the contact actually sends on.
+#[test]
+fn invalidate_keeps_the_spare_the_contact_sends_on() {
+    let mut net = Net::simple(2);
+    net.pin(0, 1);
+    net.connect(0, 1, LinkKind::Ble);
+    let ids = [net.nodes[0].id, net.nodes[1].id];
+    for n in [0, 1] {
+        let destination = ids[1 - n];
+        net.input(n, Input::Want { destination });
+    }
+    net.drain();
+    net.advance(1_000);
+    let destination = ids[1];
+    let route = net.nodes[0].d.routes[&destination];
+    let spare = net.nodes[0].d.spares[&destination];
+    assert_eq!(net.nodes[1].d.routes[&ids[0]], spare);
+
+    let first = net.send(1, 0);
+    assert_eq!(net.nodes[0].delivered.last(), Some(&first));
+    net.input(0, Input::Invalidate { destination });
+    assert!(!net.nodes[0].d.has_route(destination));
+    assert!(
+        net.nodes[0].d.labels.contains_key(&spare),
+        "the label the contact sends on stays open"
+    );
+    assert!(
+        !net.nodes[0].d.labels.contains_key(&route),
+        "the retired route label is gone"
+    );
+    let late = net.send(1, 0);
+    assert_eq!(
+        net.nodes[0].delivered.last(),
+        Some(&late),
+        "a late frame on the kept spare arrives"
+    );
+}
+
+/// Finding 1/3: crossed labels plus a Look lose nothing in either direction.
+#[test]
+fn crossed_labels_and_a_look_lose_nothing() {
+    let mut net = Net::simple(2);
+    net.pin(0, 1);
+    net.connect(0, 1, LinkKind::Ble);
+    let ids = [net.nodes[0].id, net.nodes[1].id];
+    for n in [0, 1] {
+        let destination = ids[1 - n];
+        net.input(n, Input::Want { destination });
+    }
+    net.drain();
+    net.advance(1_000);
+    for (from, to) in [(0, 1), (1, 0)] {
+        let envelope = net.send(from, to);
+        assert_eq!(net.nodes[to].delivered.last(), Some(&envelope));
+    }
+    net.look(0, 1);
+    net.advance(1_000);
+    for (from, to) in [(0, 1), (1, 0)] {
+        let envelope = net.send(from, to);
+        assert_eq!(
+            net.nodes[to].delivered.last(),
+            Some(&envelope),
+            "from {from} to {to} after Look"
+        );
+    }
+}
+
+/// Finding 4: a discarded direct label is not brought back by RouteError after failing over.
+#[test]
+fn drop_label_does_not_bring_back_a_dead_invalidated_spare() {
+    let mut net = Net::simple(3);
+    net.pin(0, 1);
+    let (direct_a, _) = net.connect(0, 1, LinkKind::Ble);
+    net.discover(0, 1);
+    let destination = net.nodes[1].id;
+    let heard = net.send(1, 0);
+    assert_eq!(net.nodes[0].delivered.last(), Some(&heard));
+    let (via_a, _) = net.connect(0, 2, LinkKind::Ble);
+    net.connect(2, 1, LinkKind::Ble);
+    net.advance(1_000);
+    net.input(0, Input::Invalidate { destination });
+    net.mute.insert((0, direct_a));
+    net.look(0, 1);
+    net.advance(1_000);
+    let path = net.path(0, 1);
+    assert_eq!(path.link, via_a);
+    assert_eq!(path.hops, (2, 2));
+    let relay_label = net.nodes[0].d.routes[&destination];
+
+    route_error_from(&mut net, 0, via_a, relay_label);
+    assert!(
+        !net.nodes[0].d.has_route(destination),
+        "the dead direct spare is not restored"
+    );
+    for _ in 0..5 {
+        route_error_from(&mut net, 0, via_a, relay_label);
+        assert!(
+            !net.nodes[0].d.has_route(destination),
+            "repeated RouteErrors do not resurrect a route"
+        );
+    }
+}
+
+/// Finding 4: a spare the contact was actually heard on may still be restored on RouteError.
+#[test]
+fn drop_label_restores_a_spare_heard_from_the_contact() {
+    let mut net = Net::simple(2);
+    net.pin(0, 1);
+    let (direct_a, _) = net.connect(0, 1, LinkKind::Ble);
+    net.discover(0, 1);
+    let destination = net.nodes[1].id;
+    let old = net.nodes[0].d.routes[&destination];
+    let to_b = net.send(0, 1);
+    assert_eq!(net.nodes[1].delivered.last(), Some(&to_b));
+    let to_a = net.send(1, 0);
+    assert_eq!(net.nodes[0].delivered.last(), Some(&to_a));
+
+    net.look(0, 1);
+    net.advance(1_000);
+    let new = net.nodes[0].d.routes[&destination];
+    assert_ne!(new, old);
+    route_error_from(&mut net, 0, direct_a, new);
+    assert_eq!(
+        net.nodes[0].d.routes.get(&destination),
+        Some(&old),
+        "the heard spare becomes the route again"
+    );
+    let envelope = net.send(0, 1);
+    assert_eq!(net.nodes[1].delivered.last(), Some(&envelope));
+}
+
+/// E-126: a relay route is installed when there is no route yet, and replaced once the direct
+/// path answers more cheaply.
+#[test]
+fn a_relay_route_gives_way_to_a_faster_direct_one() {
+    let mut net = Net::simple(3);
+    net.pin(0, 1);
+    let (direct_a, _) = net.connect(0, 1, LinkKind::Ble);
+    let (via_a, _) = net.connect(0, 2, LinkKind::Ble);
+    net.connect(2, 1, LinkKind::Ble);
+    net.advance(1_000);
+    net.mute.insert((0, direct_a));
+    net.look(0, 1);
+    net.advance(1_000);
+    assert_eq!(net.path(0, 1).link, via_a);
+    assert_eq!(net.path(0, 1).hops, (2, 2));
+
+    net.mute.remove(&(0, direct_a));
+    net.look(0, 1);
+    net.advance(1_000);
+    assert_eq!(net.path(0, 1).link, direct_a);
+    assert_eq!(net.path(0, 1).hops, (1, 1));
+    let envelope = net.send(0, 1);
+    assert_eq!(net.nodes[1].delivered.last(), Some(&envelope));
+}
+
+/// N1: both sides Look at once with heard labels; both answers stay usable.
+#[test]
+fn simultaneous_looks_keep_both_answers_and_late_traffic() {
+    let mut net = Net::simple(2);
+    net.pin(0, 1);
+    net.connect(0, 1, LinkKind::Ble);
+    let ids = [net.nodes[0].id, net.nodes[1].id];
+    net.discover(0, 1);
+    for (from, to) in [(0, 1), (1, 0)] {
+        let envelope = net.send(from, to);
+        assert_eq!(net.nodes[to].delivered.last(), Some(&envelope));
+    }
+    net.input(
+        0,
+        Input::Look {
+            destination: ids[1],
+        },
+    );
+    net.input(
+        1,
+        Input::Look {
+            destination: ids[0],
+        },
+    );
+    net.drain();
+    net.advance(1_000);
+    for (from, to) in [(0, 1), (1, 0)] {
+        let envelope = net.send(from, to);
+        assert_eq!(
+            net.nodes[to].delivered.last(),
+            Some(&envelope),
+            "from {from} to {to} after both Look"
+        );
+    }
+}
+
+/// N1 variant: both sides Invalidate while late frames on X arrive, then both search at once.
+#[test]
+fn simultaneous_invalidates_with_late_frames_on_x_lose_nothing() {
+    let mut net = Net::simple(2);
+    net.pin(0, 1);
+    net.connect(0, 1, LinkKind::Ble);
+    let ids = [net.nodes[0].id, net.nodes[1].id];
+    net.discover(0, 1);
+    for (from, to) in [(0, 1), (1, 0)] {
+        let envelope = net.send(from, to);
+        assert_eq!(net.nodes[to].delivered.last(), Some(&envelope));
+    }
+    let late01 = net.nodes[0]
+        .ident
+        .seal(
+            net.nodes[1].ident.public_key(),
+            Payload::Text {
+                reply: None,
+                text: "late-01".into(),
+            },
+        )
+        .unwrap();
+    let late10 = net.nodes[1]
+        .ident
+        .seal(
+            net.nodes[0].ident.public_key(),
+            Payload::Text {
+                reply: None,
+                text: "late-10".into(),
+            },
+        )
+        .unwrap();
+    net.input(
+        0,
+        Input::SendEnvelope {
+            destination: ids[1],
+            envelope: late01.clone(),
+        },
+    );
+    net.input(
+        1,
+        Input::SendEnvelope {
+            destination: ids[0],
+            envelope: late10.clone(),
+        },
+    );
+    net.input(
+        0,
+        Input::Invalidate {
+            destination: ids[1],
+        },
+    );
+    net.input(
+        1,
+        Input::Invalidate {
+            destination: ids[0],
+        },
+    );
+    net.drain();
+    assert_eq!(net.nodes[1].delivered.last(), Some(&late01));
+    assert_eq!(net.nodes[0].delivered.last(), Some(&late10));
+
+    net.input(
+        0,
+        Input::Want {
+            destination: ids[1],
+        },
+    );
+    net.input(
+        1,
+        Input::Want {
+            destination: ids[0],
+        },
+    );
+    net.drain();
+    net.advance(1_000);
+    for (from, to) in [(0, 1), (1, 0)] {
+        let envelope = net.send(from, to);
+        assert_eq!(
+            net.nodes[to].delivered.last(),
+            Some(&envelope),
+            "from {from} to {to} after both Invalidate and search"
+        );
+    }
+}
+
+/// N2: Invalidate compares heard times before clearing the retired label, keeping the latest.
+#[test]
+fn invalidate_keeps_the_latest_heard_spare() {
+    let mut net = Net::simple(2);
+    net.pin(0, 1);
+    net.connect(0, 1, LinkKind::Ble);
+    let ids = [net.nodes[0].id, net.nodes[1].id];
+    net.discover(0, 1);
+    for (from, to) in [(0, 1), (1, 0)] {
+        let envelope = net.send(from, to);
+        assert_eq!(net.nodes[to].delivered.last(), Some(&envelope));
+    }
+    net.look(0, 1);
+    net.advance(1_000);
+    let destination = ids[1];
+    let older = net.nodes[0].d.spares[&destination];
+    let current = net.nodes[0].d.routes[&destination];
+    assert_ne!(current, older);
+    let fresh = net.send(1, 0);
+    assert_eq!(net.nodes[0].delivered.last(), Some(&fresh));
+
+    net.input(0, Input::Invalidate { destination });
+    assert!(
+        net.nodes[0].d.labels.contains_key(&current),
+        "the latest heard label stays open"
+    );
+    let late = net.send(1, 0);
+    assert_eq!(
+        net.nodes[0].delivered.last(),
+        Some(&late),
+        "a send from B on the latest label arrives"
+    );
+}
+
+/// N4: a spare heard minutes ago is not revived as the route after a RouteError.
+#[test]
+fn drop_label_does_not_revive_a_stale_heard_spare() {
+    let mut net = Net::simple(2);
+    net.pin(0, 1);
+    let (direct_a, _) = net.connect(0, 1, LinkKind::Ble);
+    net.discover(0, 1);
+    let destination = net.nodes[1].id;
+    let heard = net.send(1, 0);
+    assert_eq!(net.nodes[0].delivered.last(), Some(&heard));
+    net.look(0, 1);
+    net.advance(1_000);
+    let current = net.nodes[0].d.routes[&destination];
+    net.advance(11_000);
+    route_error_from(&mut net, 0, direct_a, current);
+    assert!(
+        !net.nodes[0].d.has_route(destination),
+        "a stale spare is not revived by RouteError"
+    );
+}
+
 fn behind_one_neighbour(contacts: std::ops::Range<usize>) -> Net {
     // Nodes 2 to 5 share the contacts out because a node greets at most 16 neighbours.
     let mut net = Net::simple(contacts.end);

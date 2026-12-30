@@ -125,6 +125,10 @@ const APP_EXPIRY_TICK: Duration = Duration::from_secs(60);
 /// A live Hello may be preempted only after it has been queued this long (the outbox's receipt
 /// wait), so a reachable contact's Hello that is about to complete is not dropped.
 const HELLO_PREEMPT_MIN_AGE_MS: u64 = 10_000;
+/// E-123: a live Hello that has gone this long without a receipt is treated as stale/evictable
+/// even if the contact appears to have a nearby path, so unresponsive contacts cannot hold offer
+/// slots for 24 hours.
+const HELLO_STALE_MS: u64 = 3 * 60 * 1000;
 /// A `SessionReset` lives as long as any outbox entry can (24 hours).
 const RESET_TTL_MS: u64 = outbox::MAX_TTL_MS;
 /// At most this many reset entries are live in the outbox at once.
@@ -1131,6 +1135,54 @@ fn decide_drop(
     }
 }
 
+/// At most two first-flight texts may be on one live BLE link at once (per link, so
+/// contacts behind the same third phone share its two places).
+const BLE_MAX_INFLIGHT_PER_LINK: usize = 2;
+
+struct BleFlight {
+    envelope_id: Uuid,
+    message_id: Uuid,
+    destination: NodeId,
+    link_id: u64,
+    seq: u64,
+    wait_start_ms: u64,
+}
+
+#[derive(Default)]
+struct BleFlightTracker {
+    next_seq: u64,
+    flights: Vec<BleFlight>,
+    queried_routes: HashMap<Uuid, (NodeId, pathweft_core::discovery::Code)>,
+}
+
+struct BleOutboxSchedule {
+    inflight_per_link: HashMap<u64, usize>,
+    wait_starts: HashMap<Uuid, u64>,
+    dest_ble_link: HashMap<NodeId, u64>,
+    broken_link_queues: HashSet<outbox::BleQueueKey>,
+}
+
+impl BleOutboxSchedule {
+    fn hold_queued(&self, entry: &outbox::Entry) -> bool {
+        entry.state == DeliveryState::Queued
+            && self
+                .dest_ble_link
+                .get(&entry.packet.destination)
+                .is_some_and(|link_id| {
+                    (self.inflight_per_link.get(link_id).copied().unwrap_or(0)
+                        >= BLE_MAX_INFLIGHT_PER_LINK)
+                        || self.broken_link_queues.contains(&entry.queue_key())
+                })
+    }
+
+    fn receipt_wait_start(&self, entry: &outbox::Entry) -> u64 {
+        entry
+            .last_attempt_ms()
+            .unwrap_or(0)
+            .max(self.wait_starts.get(&entry.packet.id).copied().unwrap_or(0))
+    }
+}
+
 pub(crate) struct State {
     name: String,
     identity: Arc<Identity>,
@@ -1221,6 +1273,7 @@ pub(crate) struct State {
     // Desktop queue holds this from authentication through save, revoke through cancellation.
     app_queue_lock: tokio::sync::Mutex<()>,
     outbox_wake: Notify,
+    ble_flights: Mutex<BleFlightTracker>,
     counters: Counters,
     events: EventSink,
     discovery: Option<DiscoveryRuntime>,
@@ -1258,8 +1311,16 @@ pub(crate) struct State {
     peer_silent_notified: Mutex<HashSet<(NodeId, u32)>>,
     /// Minimum age of a live Hello before another contact may preempt it (tests lower it).
     hello_preempt_min_age_ms: AtomicU64,
+    /// Age after which an unconfirmed live Hello is no longer protected as in reach (tests lower it).
+    hello_stale_ms: AtomicU64,
     /// Contacts who had an offer of a hello key since this start, or for whom one was still waiting.
     hello_offered: Mutex<HashSet<NodeId>>,
+    /// Contacts whose live Hello was preempted before going stale; only if discovery genuinely
+    /// reaches them (`contacts_reached`) do they move into `hello_reached_bypass` (E-123).
+    hello_preempted: Mutex<HashSet<NodeId>>,
+    /// Preempted contacts that were genuinely reached again by discovery and may bypass
+    /// `HELLO_REQUEUE_MS` once (E-123). Never populated for dead static routes or offline internet.
+    hello_reached_bypass: Mutex<HashSet<NodeId>>,
     /// Resets sent in the last 10 minutes, keyed by peer, scope and failed ratchet key.
     reset_sent: Mutex<HashMap<ResetKey, SentReset>>,
     /// Accepted restart first flights per contact in the last rolling hour (max 4, memory only).
@@ -1618,6 +1679,7 @@ impl State {
             apps: None,
             app_queue_lock: tokio::sync::Mutex::new(()),
             outbox_wake: Notify::new(),
+            ble_flights: Mutex::new(BleFlightTracker::default()),
             counters: Counters::default(),
             events,
             discovery,
@@ -1645,7 +1707,10 @@ impl State {
             plain_notified: Mutex::new(HashSet::new()),
             peer_silent_notified: Mutex::new(HashSet::new()),
             hello_preempt_min_age_ms: AtomicU64::new(HELLO_PREEMPT_MIN_AGE_MS),
+            hello_stale_ms: AtomicU64::new(HELLO_STALE_MS),
             hello_offered: Mutex::new(HashSet::new()),
+            hello_preempted: Mutex::new(HashSet::new()),
+            hello_reached_bypass: Mutex::new(HashSet::new()),
             reset_sent: Mutex::new(HashMap::new()),
             restart_accepted: Mutex::new(HashMap::new()),
             share_full_reported: Mutex::new(HashSet::new()),
@@ -2553,7 +2618,139 @@ impl State {
         }
     }
 
+    fn current_route_label(&self, destination: NodeId) -> Option<pathweft_core::discovery::Code> {
+        self.discovery
+            .as_ref()?
+            .engine
+            .lock()
+            .unwrap()
+            .route_label(destination)
+    }
+
+    fn is_live_ble_prepared(&self, prepared: &Prepared) -> Option<u64> {
+        match &prepared.stream {
+            PreparedStream::Protected(handle)
+                if self.discovery_link_kind(prepared.link)
+                    == Some(pathweft_core::discovery::LinkKind::Ble)
+                    && self.links.adapter_live(handle.id()) =>
+            {
+                Some(handle.id())
+            }
+            _ => None,
+        }
+    }
+
+    fn note_ble_flight_confirmed(&self, confirmed_id: Uuid, source: NodeId, now: u64) {
+        let route_label = self.current_route_label(source);
+        let removed_any = {
+            let mut tracker = self.ble_flights.lock().unwrap();
+            let mut removed = Vec::new();
+            tracker.flights.retain(|f| {
+                if f.envelope_id == confirmed_id || f.message_id == confirmed_id {
+                    removed.push((f.link_id, f.seq));
+                    false
+                } else {
+                    true
+                }
+            });
+            if !removed.is_empty() {
+                for (link_id, seq) in &removed {
+                    for flight in &mut tracker.flights {
+                        if flight.link_id == *link_id && flight.seq > *seq {
+                            flight.wait_start_ms = flight.wait_start_ms.max(now);
+                        }
+                    }
+                }
+                if let Some(label) = route_label {
+                    tracker
+                        .queried_routes
+                        .retain(|_, (dest, queried)| !(*dest == source && *queried == label));
+                }
+            }
+            !removed.is_empty()
+        };
+        if removed_any {
+            self.outbox_wake.notify_one();
+        }
+    }
+
+    fn note_ble_link_down(&self, link_id: u64) {
+        let lost: Vec<Uuid> = {
+            let mut tracker = self.ble_flights.lock().unwrap();
+            let mut lost = Vec::new();
+            tracker.flights.retain(|f| {
+                if f.link_id == link_id {
+                    lost.push(f.envelope_id);
+                    false
+                } else {
+                    true
+                }
+            });
+            lost
+        };
+        if !lost.is_empty() {
+            // Frames queued on the closed link will not be answered. Mark them unconfirmed
+            // at once so their receipt wait does not keep newer texts of the same contact
+            // waiting for a dead link; E-71 keeps the newer texts behind them in order.
+            let mut outbox = self.outbox.lock().unwrap();
+            for id in lost {
+                let _ = outbox.unconfirmed(id, Failure::WriteFailed);
+            }
+            drop(outbox);
+            self.outbox_wake.notify_one();
+        }
+    }
+
+    fn ble_outbox_schedule(&self, now: u64) -> BleOutboxSchedule {
+        let snapshot = self.outbox.lock().unwrap().ble_flight_snapshot(now);
+        let (inflight_per_link, wait_starts) = {
+            let mut tracker = self.ble_flights.lock().unwrap();
+            tracker
+                .flights
+                .retain(|f| snapshot.in_flight.contains(&f.envelope_id));
+            tracker
+                .queried_routes
+                .retain(|mid, _| snapshot.waiting_msgs.contains(mid));
+            let mut per_link: HashMap<u64, usize> = HashMap::new();
+            let mut wait_starts: HashMap<Uuid, u64> = HashMap::new();
+            for f in &tracker.flights {
+                *per_link.entry(f.link_id).or_default() += 1;
+                wait_starts.insert(f.envelope_id, f.wait_start_ms);
+            }
+            (per_link, wait_starts)
+        };
+        let mut dest_ble_link = HashMap::new();
+        if let Some(rt) = &self.discovery {
+            for dest in snapshot.queued_dests {
+                if self.router.lock().unwrap().next_hop(&dest).is_some() {
+                    continue;
+                }
+                let ble_link = {
+                    let engine = rt.engine.lock().unwrap();
+                    engine.first_link(dest).filter(|link| {
+                        engine.link_kind(*link) == Some(pathweft_core::discovery::LinkKind::Ble)
+                    })
+                };
+                let Some(link) = ble_link else {
+                    continue;
+                };
+                if let Some((DiscoveryTarget::Adapter { link_id, .. }, _)) = rt.target(link)
+                    && self.links.adapter_live(link_id)
+                {
+                    dest_ble_link.insert(dest, link_id);
+                }
+            }
+        }
+        BleOutboxSchedule {
+            inflight_per_link,
+            wait_starts,
+            dest_ble_link,
+            broken_link_queues: snapshot.broken_link_queues,
+        }
+    }
+
     async fn adapter_link_down(&self, link: LinkId, dynamic: bool, link_id: u64) {
+        self.note_ble_link_down(link_id);
         let Some(rt) = &self.discovery else {
             return;
         };
@@ -2944,6 +3141,7 @@ impl State {
         let Ok(now) = outbox::now_ms() else {
             return;
         };
+        let mut any_reached = false;
         for contact in contacts {
             {
                 let mut activity = self.contact_activity.lock().unwrap();
@@ -2953,10 +3151,17 @@ impl State {
                 }
                 *last = Some(now);
             }
+            any_reached = true;
+            if self.hello_preempted.lock().unwrap().remove(contact) {
+                self.hello_reached_bypass.lock().unwrap().insert(*contact);
+            }
             let due = self.outbox.lock().unwrap().contact_reached(*contact, now);
             if due.is_ok_and(|due| due > 0) {
                 self.outbox_wake.notify_one();
             }
+        }
+        if any_reached && self.sessions.is_some() {
+            self.hello_wake.notify_one();
         }
     }
 
@@ -3057,7 +3262,9 @@ impl State {
             return Stepped::default();
         }
         let now = rt.now();
-        let (bound, before) = (engine.bound_links(now), engine.routes(now));
+        let bound = engine.bound_links(now);
+        let before = engine.routes(now);
+        let before_spares = engine.spare_labels();
         let link_changed = match &input {
             Input::LinkUp { link, kind, .. } => {
                 Some((*link, *kind, true, engine.link_kind(*link).is_none()))
@@ -3131,7 +3338,7 @@ impl State {
             let transport = opened.then(|| rt.link_transport(link)).flatten();
             self.view.link_changed(link, kind, transport, opened, log);
         }
-        self.paths_changed(&before, &after, &found);
+        self.paths_changed(&before, &after, &before_spares, &found);
         stepped
     }
 
@@ -3658,6 +3865,7 @@ impl State {
             }
         };
         if immediate || durable {
+            self.note_ble_flight_confirmed(message_id, source, outbox::now_ms().unwrap_or(0));
             if durable {
                 // A confirmed group copy is finished: its slot goes back (owner confirmed,
                 // D-23; see `Outbox::sweep_group_entries`).
@@ -4227,8 +4435,9 @@ impl State {
             );
         }
         if let Some(sessions) = &self.sessions {
-            let (changed, floor) = {
+            let (changed, floor, reoffer) = {
                 let guard = sessions.lock(packet.source).await?;
+                let was_speaking = sessions.peer_speaks_locked(&guard)?;
                 let floor = sessions.peer_hello_floor_locked(&guard)?;
                 let changed = sessions.record_peer_hello_locked(
                     &guard,
@@ -4237,8 +4446,12 @@ impl State {
                     packet.id,
                     outbox::now_ms()?,
                 )?;
-                (changed, floor)
+                let reoffer = !was_speaking && sessions.view(packet.source).reoffer_hello;
+                (changed, floor, reoffer)
             };
+            if reoffer {
+                self.hello_wake.notify_one();
+            }
             self.counters.hello_received.fetch_add(1, Ordering::Relaxed);
             self.emit(
                 "hello_received",
@@ -8234,6 +8447,9 @@ impl State {
                     // E-115: waiting messages leave on the new route now instead of
                     // waiting out their pause (or receipt wait) on the old one.
                     self.route_changed(to);
+                    if self.sessions.is_some() {
+                        self.hello_wake.notify_one();
+                    }
                 }
                 result
                     .map(|_| json!({"destination":to,"via":via,"expected_peer":expected_peer}))
@@ -8369,11 +8585,31 @@ impl State {
                     first_error.get_or_insert(error);
                     continue;
                 }
+                self.hello_preempted
+                    .lock()
+                    .unwrap()
+                    .remove(&entry.recipient);
+                self.hello_reached_bypass
+                    .lock()
+                    .unwrap()
+                    .remove(&entry.recipient);
             } else if entry.live {
                 let packet = self.outbox.lock().unwrap().hello_packet(entry.id).cloned();
                 if let Some(packet) = packet {
                     match self.retire_stale_hello(sessions, &packet, now_ms).await {
-                        Ok(retired) => freed |= retired,
+                        Ok(retired) => {
+                            if retired {
+                                self.hello_preempted
+                                    .lock()
+                                    .unwrap()
+                                    .remove(&entry.recipient);
+                                self.hello_reached_bypass
+                                    .lock()
+                                    .unwrap()
+                                    .remove(&entry.recipient);
+                            }
+                            freed |= retired;
+                        }
                         Err(error) => {
                             first_error.get_or_insert(error);
                         }
@@ -8507,7 +8743,7 @@ impl State {
             // The next Hello must leave at least HELLO_RESERVE_SLOTS slots free and keep at most
             // HELLO_MAX_LIVE live.
             let blocked = live >= HELLO_MAX_LIVE || free <= HELLO_RESERVE_SLOTS;
-            if blocked && !sessions.view(contact).never_offered() {
+            if blocked && !self.hello_can_preempt(sessions, contact) {
                 continue;
             }
             match self
@@ -8531,13 +8767,44 @@ impl State {
         first_error.map_or(Ok(()), Err)
     }
 
+    /// Live nearby evidence that `contact` is actually reachable right now: an active discovered
+    /// path or an open direct authenticated link. Offline internet bindings and hand-set static
+    /// routes do not qualify on their own, so dead or offline entries never pin offer slots (E-123).
+    fn hello_live_nearby_reach(&self, contact: NodeId) -> bool {
+        self.discovery
+            .as_ref()
+            .is_some_and(|rt| rt.engine.lock().unwrap().has_route(contact))
+            || self.links.has_direct_contact(contact)
+    }
+
+    /// True when an existing live Hello slot is still protected from preemption by another contact:
+    /// the contact has live nearby reach AND the Hello has not sat unconfirmed past `hello_stale_ms`.
+    fn hello_slot_protected(&self, entry: &outbox::HelloEntry, now_ms: u64) -> bool {
+        now_ms.saturating_sub(entry.created_at_ms) < self.hello_stale_ms.load(Ordering::Relaxed)
+            && self.hello_live_nearby_reach(entry.recipient)
+    }
+
+    /// True when `contact` may preempt a non-protected Hello slot when offer slots are full:
+    /// never-offered contacts, contacts with a nearby route or live nearby link, or contacts who
+    /// just sent us their first hello (`reoffer_hello`). Offline internet bindings alone never
+    /// preempt (E-123).
+    fn hello_can_preempt(&self, sessions: &SessionStore, contact: NodeId) -> bool {
+        let view = sessions.view(contact);
+        view.never_offered()
+            || view.reoffer_hello
+            || self.nearby_route(&contact)
+            || self.hello_live_nearby_reach(contact)
+    }
+
     /// Decide for one contact: issue its first key, or queue its newest unacknowledged key again.
     /// A contact who never answered with the protocol is offered the newest key once per start,
-    /// also if they confirmed it.
-    /// Returns `Some(preempted)` when a Hello was queued. When the caps block it (`blocked`), a
-    /// contact that was never offered a Hello may preempt the oldest live Hello of another
-    /// contact (never one queued earlier in this pass, never one to a never-offered contact,
-    /// never a message): a reachable new contact must not wait a day behind unreachable ones.
+    /// also if they confirmed it, and once more when their first hello arrives (E-123).
+    /// Returns `Some(preempted)` when a Hello was queued. When the caps block it (`blocked`), an
+    /// eligible contact (`hello_can_preempt`) may preempt the oldest live Hello that is not
+    /// protected (never one queued earlier in this pass, never one to a never-offered contact,
+    /// never one younger than `hello_preempt_min_age_ms`, never one protected by live nearby reach
+    /// within `hello_stale_ms` unless the requester itself was never offered, never a message): a
+    /// reachable contact must not wait a day behind absent, offline, or stale ones (E-123).
     async fn drive_hello(
         &self,
         sessions: &SessionStore,
@@ -8549,8 +8816,10 @@ impl State {
         let Some(key) = self.receive_contact(&contact) else {
             return Ok(None);
         };
-        // Caps: at most HELLO_MAX_LIVE live Hellos and HELLO_RESERVE_SLOTS slots left free. A
-        // never-offered contact may preempt one other contact's oldest live Hello to get in.
+        let view = sessions.view(contact);
+        let never_offered = view.never_offered();
+        let can_preempt = self.hello_can_preempt(sessions, contact);
+        // Caps: at most HELLO_MAX_LIVE live Hellos and HELLO_RESERVE_SLOTS slots left free.
         // Decided before any key is issued, so a blocked contact costs nothing.
         let entries = self.outbox.lock().unwrap().hello_entries(now_ms);
         let free = self.outbox.lock().unwrap().free_slots();
@@ -8558,7 +8827,7 @@ impl State {
         let mut victim = None;
         if live_count >= HELLO_MAX_LIVE || free <= HELLO_RESERVE_SLOTS {
             // Removing one entry must make room (a full outbox of messages cannot be fixed).
-            if !sessions.view(contact).never_offered()
+            if !can_preempt
                 || live_count.saturating_sub(1) >= HELLO_MAX_LIVE
                 || free < HELLO_RESERVE_SLOTS
             {
@@ -8573,17 +8842,23 @@ impl State {
                         && now_ms.saturating_sub(entry.created_at_ms)
                             >= self.hello_preempt_min_age_ms.load(Ordering::Relaxed)
                         && !sessions.view(entry.recipient).never_offered()
+                        && (never_offered || !self.hello_slot_protected(entry, now_ms))
                 })
-                .min_by_key(|entry| (entry.created_at_ms, entry.id))
-                .map(|entry| (entry.id, entry.recipient));
+                .min_by_key(|entry| {
+                    (
+                        self.hello_slot_protected(entry, now_ms),
+                        entry.created_at_ms,
+                        entry.id,
+                    )
+                })
+                .map(|entry| (entry.id, entry.recipient, entry.created_at_ms));
             if victim.is_none() {
                 return Ok(None);
             }
         }
-        let newest = sessions
-            .list(contact)
-            .await?
-            .and_then(|snapshot| snapshot.keys.last().cloned());
+        let snapshot = sessions.list(contact).await?;
+        let reoffer = snapshot.as_ref().is_some_and(|s| s.reoffer_hello);
+        let newest = snapshot.and_then(|s| s.keys.last().cloned());
         let newest = match newest {
             Some(newest) => newest,
             None => {
@@ -8602,14 +8877,14 @@ impl State {
         // A contact with the switch off confirms an offer and throws it away, and this node drops
         // its own waiting offers when it starts with the switch off. So a contact who has never
         // shown that they know the protocol gets the newest key once more after each start: the
-        // same key, which changes nothing for a contact who has it (E-119).
+        // same key, which changes nothing for a contact who has it (E-119). And if their first
+        // hello arrives after we already got a receipt for our newest key, offer that same key
+        // once more so their texts can start changing keys immediately (E-123).
         let again = newest.last_queued_ms.is_some()
-            && !sessions.view(contact).peer_speaks_protocol
-            && !self.hello_offered.lock().unwrap().contains(&contact);
+            && ((!sessions.view(contact).peer_speaks_protocol
+                && !self.hello_offered.lock().unwrap().contains(&contact))
+                || reoffer);
         if newest.acked && !again {
-            return Ok(None);
-        }
-        if victim.is_some() && newest.last_queued_ms.is_some() {
             return Ok(None);
         }
         let live_to_contact = entries
@@ -8625,9 +8900,16 @@ impl State {
         if live_to_contact || newest.envelopes.iter().any(|id| live.contains(id)) {
             // The one that waits is the offer of this start.
             self.hello_offered.lock().unwrap().insert(contact);
+            self.hello_preempted.lock().unwrap().remove(&contact);
+            self.hello_reached_bypass.lock().unwrap().remove(&contact);
+            if reoffer {
+                sessions.clear_reoffer_hello(contact).await?;
+            }
             return Ok(None);
         }
+        let preempted_return = self.hello_reached_bypass.lock().unwrap().contains(&contact);
         if !again
+            && !preempted_return
             && newest
                 .last_queued_ms
                 .is_some_and(|last| now_ms.saturating_sub(last) < HELLO_REQUEUE_MS)
@@ -8645,16 +8927,22 @@ impl State {
         let summary = {
             let mut outbox = self.outbox.lock().unwrap();
             let mut preempted = false;
-            if let Some((id, _)) = victim {
+            if let Some((id, _, _)) = victim {
                 preempted = outbox.preempt_hello(id, now_ms)?;
             }
             let queued =
                 outbox.enqueue_hello(packet, HELLO_TTL_MS, outbox::now_ms()?, HELLO_RESERVE_SLOTS);
             if preempted {
                 drop(outbox);
+                if let Some((_, victim_contact, victim_created_ms)) = victim
+                    && now_ms.saturating_sub(victim_created_ms)
+                        < self.hello_stale_ms.load(Ordering::Relaxed)
+                {
+                    self.hello_preempted.lock().unwrap().insert(victim_contact);
+                }
                 self.emit(
                     "hello_preempted",
-                    json!({"contact":victim.map(|(_, contact)| contact),"message_id":victim.map(|(id, _)| id),
+                    json!({"contact":victim.map(|(_, contact, _)| contact),"message_id":victim.map(|(id, _, _)| id),
                         "for":contact}),
                 );
             }
@@ -8666,6 +8954,8 @@ impl State {
             .note_hello_queued(contact, newest.id, envelope_id, now_ms)
             .await?;
         self.hello_offered.lock().unwrap().insert(contact);
+        self.hello_preempted.lock().unwrap().remove(&contact);
+        self.hello_reached_bypass.lock().unwrap().remove(&contact);
         self.emit("queued", summary);
         self.outbox_wake.notify_one();
         Ok(Some(victim.is_some()))
@@ -10058,11 +10348,22 @@ impl State {
                 )?;
                 return Ok(());
             }
+            let (ble_pause, route_label) = match &opened {
+                Opened::Ready(prepared) => (
+                    if self.is_live_ble_prepared(prepared).is_some() {
+                        self.outbox.lock().unwrap().receipt_wait_ms() / 2
+                    } else {
+                        0
+                    },
+                    self.current_route_label(recipient),
+                ),
+                _ => (0, None),
+            };
             if !self
                 .outbox
                 .lock()
                 .unwrap()
-                .query_attempt(message_id, now, None)?
+                .query_attempt_with_min_pause(message_id, now, None, ble_pause)?
             {
                 return Ok(());
             }
@@ -10071,6 +10372,13 @@ impl State {
                 _ => false,
             };
             if sent {
+                if let Some(label) = route_label {
+                    self.ble_flights
+                        .lock()
+                        .unwrap()
+                        .queried_routes
+                        .insert(message_id, (recipient, label));
+                }
                 self.emit(
                     "receipt_request_sent",
                     json!({"message_id":message_id,"recipient":recipient}),
@@ -10242,7 +10550,13 @@ impl State {
 
     /// A queued message with no manual route: use a discovered path, or start discovery
     /// and let the outbox's normal retry schedule come back.
-    async fn process_discovered(&self, id: Uuid, now: u64, packet: &Envelope) -> Result<()> {
+    async fn process_discovered(
+        &self,
+        id: Uuid,
+        message_id: Uuid,
+        now: u64,
+        packet: &Envelope,
+    ) -> Result<()> {
         match self.open_discovered(packet).await? {
             Opened::NoRoute => {
                 // The pause starts first, because a path that is found ends it (E-56).
@@ -10268,6 +10582,7 @@ impl State {
                 let move_over = self
                     .discovery_link_kind(prepared.link)
                     .map(network_view::MoveOver::from_link_kind);
+                let ble_link_id = self.is_live_ble_prepared(&prepared);
                 let (started, left_move) = self
                     .outbox
                     .lock()
@@ -10276,12 +10591,39 @@ impl State {
                 if !started {
                     return Ok(());
                 }
+                if let Some(link_id) = ble_link_id {
+                    let mut tracker = self.ble_flights.lock().unwrap();
+                    let seq = tracker.next_seq;
+                    tracker.next_seq += 1;
+                    tracker.flights.push(BleFlight {
+                        envelope_id: id,
+                        message_id,
+                        destination: packet.destination,
+                        link_id,
+                        seq,
+                        wait_start_ms: at_ms,
+                    });
+                }
                 self.note_left_move(left_move, at_ms, move_over);
                 if self.finish_discovered(packet, prepared).await.is_err() {
+                    if ble_link_id.is_some() {
+                        self.ble_flights
+                            .lock()
+                            .unwrap()
+                            .flights
+                            .retain(|f| f.envelope_id != id);
+                        self.outbox_wake.notify_one();
+                    }
                     self.outbox
                         .lock()
                         .unwrap()
                         .unconfirmed(id, Failure::WriteFailed)?;
+                } else if ble_link_id.is_some() {
+                    let done_ms = outbox::now_ms().unwrap_or(at_ms);
+                    let mut tracker = self.ble_flights.lock().unwrap();
+                    if let Some(flight) = tracker.flights.iter_mut().find(|f| f.envelope_id == id) {
+                        flight.wait_start_ms = flight.wait_start_ms.max(done_ms);
+                    }
                 }
                 Ok(())
             }
@@ -10300,7 +10642,14 @@ impl State {
                 json!({"contact": contact, "message_id": message_id}),
             );
         }
-        let ready = self.outbox.lock().unwrap().ready(now)?;
+        let ble_sched = self.ble_outbox_schedule(now);
+        let ready =
+            self.outbox
+                .lock()
+                .unwrap()
+                .ready_with(now, &|e| ble_sched.hold_queued(e), &|e| {
+                    ble_sched.receipt_wait_start(e)
+                })?;
         let Some(mut entry) = ready else {
             return Ok(());
         };
@@ -10468,11 +10817,6 @@ impl State {
             return Ok(());
         }
         if entry.state == DeliveryState::Unconfirmed {
-            if group.is_none() && entry.first_recovery() && self.discovery.is_some() {
-                // The receipt never came: do not trust the discovered path for the retries.
-                let destination = entry.packet.destination;
-                self.discover(Input::Invalidate { destination }).await;
-            }
             if entry.needs_receipt_query() {
                 return self
                     .recover_receipt(
@@ -10510,6 +10854,20 @@ impl State {
                 return Ok(());
             }
             let message_id = entry.message_id();
+            if group.is_none() && self.discovery.is_some() && entry.redelivery_count() == 0 {
+                let queried = self
+                    .ble_flights
+                    .lock()
+                    .unwrap()
+                    .queried_routes
+                    .remove(&message_id);
+                if let Some((dest, label)) = queried
+                    && dest == entry.packet.destination
+                    && self.current_route_label(dest) == Some(label)
+                {
+                    self.discover(Input::Invalidate { destination: dest }).await;
+                }
+            }
             return self
                 .redeliver(
                     entry.packet.destination,
@@ -10537,7 +10895,9 @@ impl State {
                 .resume_local(&mut entry.packet)?
         };
         if group.is_none() && self.discovery_applies(&action, &entry.packet.destination) {
-            return self.process_discovered(id, now, &entry.packet).await;
+            return self
+                .process_discovered(id, entry.message_id(), now, &entry.packet)
+                .await;
         }
         let Action::Forward(hop) = action else {
             return self
@@ -12283,7 +12643,13 @@ async fn serve(
                 }
                 Err(_) => {}
             }
-            let wait_ms = worker.outbox.lock().unwrap().wait_ms(outbox::now_ms().unwrap_or(0));
+            let now = outbox::now_ms().unwrap_or(0);
+            let ble_sched = worker.ble_outbox_schedule(now);
+            let wait_ms = worker.outbox.lock().unwrap().wait_ms_with(
+                now,
+                &|e| ble_sched.hold_queued(e),
+                &|e| ble_sched.receipt_wait_start(e),
+            );
             if let Some(wait_ms) = wait_ms {
                 tokio::select! { _ = sleep(Duration::from_millis(wait_ms)) => {}, _ = wake => {} }
             } else {
@@ -12673,6 +13039,7 @@ mod tests {
     mod internet_group_membership;
     mod internet_group_pacing;
     mod mailbox_ordering_start;
+    mod slow_link_repro;
     use super::*;
     use tokio::net::UnixStream;
 
@@ -19010,14 +19377,11 @@ mod tests {
                 || {
                     [(&a, &b), (&b, &a)].iter().all(|(me, other)| {
                         let status = me.node().status();
-                        status["hello_received"] == 1
-                            && me
-                                .state()
-                                .sessions
-                                .as_ref()
-                                .unwrap()
-                                .view(other.id)
-                                .newest_acked
+                        let view = me.state().sessions.as_ref().unwrap().view(other.id);
+                        status["hello_received"].as_u64().unwrap_or(0) >= 1
+                            && me.outbox_entries().is_empty()
+                            && !view.reoffer_hello
+                            && view.newest_acked
                     })
                 },
             )
@@ -19029,9 +19393,10 @@ mod tests {
                 assert_eq!(row["peer_speaks_protocol"], true);
                 assert_eq!(row["hello_issued_unused"], 1);
                 assert_eq!(row["hello_acked"], true);
-                // Exactly one Hello was queued, and it is visible as kind hello.
+                // One initial Hello (plus at most one E-123 re-offer of the same confirmed key
+                // when the peer's first hello arrived after our receipt), visible as kind hello.
                 let queued = me.queued_hellos();
-                assert_eq!(queued.len(), 1, "{queued:?}");
+                assert!((1..=2).contains(&queued.len()), "{queued:?}");
                 assert_eq!(queued[0]["details"]["state"], "queued");
                 assert_eq!(queued[0]["details"]["recipient"], json!(other.id));
                 // The receipt completed it, then the driver cleared the finished entry.
@@ -19041,17 +19406,18 @@ mod tests {
                 .await;
                 let status = me.node().status();
                 assert_eq!(status["forward_secrecy"], true);
-                assert_eq!(status["receipts"], 1);
+                assert_eq!(status["receipts"], json!(queued.len() as u64));
                 assert_eq!(status["delivered_texts"], 0);
                 assert_eq!(status["inbox"]["stored"], 0);
                 assert_eq!(status["hello_ignored"], 0);
                 assert_eq!(status["sessions"]["live_hello_outbox_entries"], 0);
                 assert_eq!(status["sessions"]["keys_unused"], 1);
-                assert_eq!(me.events_named("hello_received").len(), 1);
-                assert_eq!(
-                    me.events_named("hello_received")[0]["details"]["changed"],
-                    true
-                );
+                let received = me.events_named("hello_received");
+                assert!((1..=2).contains(&received.len()), "{received:?}");
+                assert_eq!(received[0]["details"]["changed"], true);
+                if received.len() == 2 {
+                    assert_eq!(received[1]["details"]["changed"], false);
+                }
                 assert!(me.events_named("text_received").is_empty());
                 assert!(me.events_named("app_text_received").is_empty());
                 assert_eq!(
@@ -19066,13 +19432,14 @@ mod tests {
                 assert!(!me.sessions().await.to_string().contains(&secret));
             }
             // An acknowledged key is never queued again, however much time passes.
+            let queued_before = a.queued_hellos().len();
             let later = outbox::now_ms().unwrap() + 3 * 60 * 60 * 1000;
             a.state()
                 .hello_pass(later, std::time::Instant::now())
                 .await
                 .unwrap();
             assert!(a.outbox_entries().is_empty());
-            assert_eq!(a.queued_hellos().len(), 1);
+            assert_eq!(a.queued_hellos().len(), queued_before);
             let keys = a.state().sessions.as_ref().unwrap().list(b.id).await;
             assert_eq!(keys.unwrap().unwrap().keys.len(), 1);
         }
@@ -19080,16 +19447,28 @@ mod tests {
         #[tokio::test]
         async fn restarting_the_sender_does_not_create_a_second_hello() {
             let (mut a, b) = pair(true, true).await;
-            wait_until("a's hello to be acknowledged", || {
-                a.state().sessions.as_ref().unwrap().view(b.id).newest_acked
+            wait_until("startup hellos to settle", || {
+                [(&a, &b), (&b, &a)].iter().all(|(me, other)| {
+                    let view = me.state().sessions.as_ref().unwrap().view(other.id);
+                    me.node().status()["hello_received"].as_u64().unwrap_or(0) >= 1
+                        && me.outbox_entries().is_empty()
+                        && !view.reoffer_hello
+                        && view.newest_acked
+                })
             })
             .await;
             let before = a.session_file_text(b.id);
+            let queued_before = a.queued_hellos().len();
+            let received_before = b.events_named("hello_received").len();
             a.stop().await;
             a.start_direct(&[&b], true).await;
             sleep(Duration::from_millis(800)).await;
-            assert_eq!(a.queued_hellos().len(), 1, "no second hello was queued");
-            assert_eq!(b.events_named("hello_received").len(), 1);
+            assert_eq!(
+                a.queued_hellos().len(),
+                queued_before,
+                "no new hello was queued on restart"
+            );
+            assert_eq!(b.events_named("hello_received").len(), received_before);
             let row = Peer::session_of(&a.sessions().await, b.id).unwrap();
             assert_eq!(row["hello_issued_unused"], 1);
             assert_eq!(
@@ -19357,7 +19736,7 @@ mod tests {
             assert_eq!(row["session"], "established");
         }
 
-        /// An offer never goes before a message that is due, also one written after it.
+        /// An offer goes behind a waiting message before the 2-minute anti-starvation threshold.
         #[tokio::test]
         async fn a_waiting_offer_goes_behind_waiting_messages() {
             let (mut a, c) = (Peer::new("A"), Peer::new("C"));
@@ -19375,15 +19754,132 @@ mod tests {
                 .await;
             assert!(queued.ok, "{:?}", queued.error);
             a.stop().await;
-            // Read as the next start does; nothing sends from it here.
+            // Read as the next start does; nothing sends from it here. Past the 30 s retry pause,
+            // well under HELLO_DEFER_MAX_MS (2 minutes).
             let path = a.dir.0.join("control.sock.outbox.json");
             let mut outbox = outbox::Outbox::open(path, a.id, outbox::now_ms().unwrap()).unwrap();
-            let later = outbox::now_ms().unwrap() + 30 * 60 * 1000;
+            let later = outbox::now_ms().unwrap() + 40_000;
             let next = outbox.ready(later).unwrap().unwrap();
             assert!(
                 next.kind == outbox::EntryKind::Message,
                 "the offer went first"
             );
+        }
+
+        /// E-123 (2): if A had changing keys off when B's offer arrived and later turns changing
+        /// keys on while B keeps running, B re-offers its confirmed newest key once more when A's
+        /// first hello arrives. A's very first text then starts a changing-keys session without
+        /// waiting for B to write first, and no hello loop occurs.
+        #[tokio::test]
+        async fn first_hello_after_switch_off_triggers_one_reoffer_and_no_loop() {
+            let (mut a, b) = pair(false, true).await;
+            wait_until("b's offer to be confirmed and ignored by a", || {
+                a.node().status()["hello_ignored"] == 1
+                    && view_of(&b, &a).newest_acked
+                    && b.outbox_entries().is_empty()
+            })
+            .await;
+            assert_eq!(b.queued_hellos().len(), 1);
+            let b_keys_before = offered_keys(&b, &a);
+            // A turns changing keys on while B stays running (no restart on B).
+            a.stop().await;
+            a.start_direct(&[&b], true).await;
+            // B receives A's first hello and offers its confirmed newest key once more to A.
+            wait_until("both sides to hold the other's hello and settle", || {
+                view_of(&a, &b).peer_speaks_protocol
+                    && view_of(&b, &a).peer_speaks_protocol
+                    && view_of(&a, &b).peer_hello_id.is_some()
+                    && view_of(&b, &a).peer_hello_id.is_some()
+                    && a.outbox_entries().is_empty()
+                    && b.outbox_entries().is_empty()
+                    && !view_of(&a, &b).reoffer_hello
+                    && !view_of(&b, &a).reoffer_hello
+            })
+            .await;
+            // B re-offered the exact same key (no new key issued) and stopped: no loop.
+            assert_eq!(offered_keys(&b, &a), b_keys_before);
+            assert_eq!(
+                b.queued_hellos().len(),
+                2,
+                "initial offer plus one re-offer"
+            );
+            let a_queued = a.queued_hellos().len();
+            assert!(
+                (1..=2).contains(&a_queued),
+                "bounded offers on a: {a_queued}"
+            );
+            // Further passes and duplicate hellos trigger nothing more.
+            let later = outbox::now_ms().unwrap() + 2 * 60 * 60 * 1000;
+            for peer in [&a, &b] {
+                peer.state()
+                    .hello_pass(later, std::time::Instant::now())
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(b.queued_hellos().len(), 2);
+            assert_eq!(a.queued_hellos().len(), a_queued);
+            // A writes FIRST (before B writes anything): immediately uses changing keys.
+            say(&a, &b, "first text from a").await;
+            let row_a = Peer::session_of(&a.sessions().await, b.id).unwrap();
+            let row_b = Peer::session_of(&b.sessions().await, a.id).unwrap();
+            assert_eq!(row_a["conversation"], "secure", "{row_a}");
+            assert_eq!(row_b["conversation"], "secure", "{row_b}");
+            assert_eq!(row_b["session"], "established", "{row_b}");
+        }
+
+        /// E-123 (2): if the node restarts after recording a contact's first hello and before the
+        /// hello driver queues the one-time re-offer, the durable `reoffer_hello` flag survives the
+        /// restart, queues the confirmed key on startup, and clears itself from disk once queued.
+        #[tokio::test]
+        async fn pending_first_hello_reoffer_survives_restart_before_queueing() {
+            let (mut a, mut b) = pair(false, true).await;
+            wait_until("b's offer to be confirmed and ignored by a", || {
+                a.node().status()["hello_ignored"] == 1
+                    && view_of(&b, &a).newest_acked
+                    && b.outbox_entries().is_empty()
+            })
+            .await;
+            // Stop both before A turns changing keys on.
+            a.stop().await;
+            b.stop().await;
+            // Simulate B recording A's first hello and crashing before the hello driver runs:
+            // `peer_speaks_protocol` and `reoffer_hello` are saved atomically in the session file.
+            let store = SessionStore::open(b.sessions_dir(), b.id, MAX_CONTACTS).unwrap();
+            let a_hello_pub = [0x42; 32];
+            assert!(
+                store
+                    .record_peer_hello(
+                        a.id,
+                        1,
+                        a_hello_pub,
+                        Uuid::new_v4(),
+                        outbox::now_ms().unwrap()
+                    )
+                    .await
+                    .unwrap()
+            );
+            assert!(store.view(a.id).reoffer_hello);
+            assert!(b.session_file_text(a.id).contains("\"reoffer_hello\":true"));
+            drop(store);
+
+            // Start A with changing keys on and restart B: B's startup pass sees durable
+            // `reoffer_hello`, queues its confirmed key once more, clears the flag, and A gets it.
+            a.start_direct(&[&b], true).await;
+            b.start_direct(&[&a], true).await;
+            wait_until("b to deliver its survived re-offer to a", || {
+                view_of(&a, &b).peer_hello_id.is_some()
+                    && !view_of(&b, &a).reoffer_hello
+                    && b.outbox_entries().is_empty()
+            })
+            .await;
+            assert!(
+                !b.session_file_text(a.id).contains("reoffer_hello"),
+                "reoffer_hello is omitted from disk once cleared"
+            );
+            say(&a, &b, "after restart re-offer").await;
+            let row_b = Peer::session_of(&b.sessions().await, a.id).unwrap();
+            assert_eq!(row_b["conversation"], "secure", "{row_b}");
+            assert_eq!(row_b["session"], "established", "{row_b}");
         }
 
         /// A Hello forged by `from` for `to` (nothing is sent: tests deliver it themselves).
@@ -19415,6 +19911,14 @@ mod tests {
             let seal = |payload| a.state().identity.seal(b.key, payload).unwrap();
             let hello = forged_hello(&a, &b, 10, 0xaa);
             b.state().received(hello.clone()).await.unwrap();
+            // E-123: a's first hello triggers one re-offer of b's confirmed newest key; wait for
+            // it to be ignored and cleared before comparing duplicate-form bookkeeping.
+            wait_until("b's first-hello re-offer to settle", || {
+                a.node().status()["hello_ignored"] == 2
+                    && b.outbox_entries().is_empty()
+                    && !view_of(&b, &a).reoffer_hello
+            })
+            .await;
             let after_first = b.session_file_text(a.id);
             assert_eq!(
                 Peer::session_of(&b.sessions().await, a.id).unwrap()["peer_hello_id"],
@@ -19779,6 +20283,259 @@ mod tests {
                     .keys,
                 0
             );
+        }
+
+        /// E-123 (3): eight absent contacts hold all offer places; an already-offered contact
+        /// (`never_offered == false`) cannot preempt while absent, then comes in reach and takes
+        /// the oldest absent contact's slot. In-reach contacts are never evicted by other contacts.
+        #[tokio::test]
+        async fn in_reach_contact_preempts_oldest_absent_hello_and_never_evicts_in_reach() {
+            let (mut a, mut b, mut c) = (Peer::new("A"), Peer::new("B"), Peer::new("C"));
+            c.start_custom(
+                vec![a.key, b.key],
+                vec![
+                    Route {
+                        destination: a.id,
+                        via: a.addr,
+                        expected_peer: None,
+                    },
+                    Route {
+                        destination: b.id,
+                        via: b.addr,
+                        expected_peer: None,
+                    },
+                ],
+                false,
+            )
+            .await;
+            // First run: A offers its key to C (C has changing keys off, so it confirms and
+            // ignores it). Now C has `never_offered() == false` and `peer_speaks_protocol == false`.
+            a.start_direct(&[&c], true).await;
+            wait_until("c's initial offer to be confirmed", || {
+                c.node().status()["hello_ignored"] == 1
+                    && view_of(&a, &c).newest_acked
+                    && a.outbox_entries().is_empty()
+            })
+            .await;
+            a.stop().await;
+
+            // Restart A with 8 absent contacts + C, all without routes. The 8 absent contacts have
+            // never been offered so driver_order visits them first and fills all 8 live offer slots.
+            let stuck = contact_keys(HELLO_MAX_LIVE);
+            let mut all_contacts = stuck.clone();
+            all_contacts.push(c.key);
+            a.start_custom(all_contacts, Vec::new(), true).await;
+            a.state()
+                .hello_preempt_min_age_ms
+                .store(0, Ordering::Relaxed);
+            wait_until("eight absent hellos fill the offer slots", || {
+                live_hello_recipients(&a).len() == HELLO_MAX_LIVE
+            })
+            .await;
+            assert!(!live_hello_recipients(&a).contains(&c.id));
+            // While C is absent (`never_offered() == false`), another pass does NOT preempt.
+            a.state()
+                .hello_pass(outbox::now_ms().unwrap(), std::time::Instant::now())
+                .await
+                .unwrap();
+            assert!(a.events_named("hello_preempted").is_empty());
+
+            // Record which absent contact holds the oldest live Hello.
+            let oldest_absent = a
+                .state()
+                .outbox
+                .lock()
+                .unwrap()
+                .hello_entries(outbox::now_ms().unwrap())
+                .into_iter()
+                .filter(|entry| entry.live)
+                .min_by_key(|entry| (entry.created_at_ms, entry.id))
+                .unwrap()
+                .recipient;
+
+            // Now bring C in reach via a route: A immediately wakes and evicts the oldest absent
+            // contact's offer slot so C receives its startup re-offer without waiting 24 hours.
+            let routed = a
+                .node()
+                .request(Request::Route {
+                    to: c.id,
+                    via: c.addr,
+                    expected_peer: None,
+                })
+                .await;
+            assert!(routed.ok, "{:?}", routed.error);
+            wait_until("c to receive its offer after coming in reach", || {
+                c.node().status()["hello_ignored"] == 2
+            })
+            .await;
+            let preempted = a.events_named("hello_preempted");
+            assert_eq!(preempted.len(), 1, "{preempted:?}");
+            assert_eq!(preempted[0]["details"]["contact"], json!(oldest_absent));
+            assert_eq!(preempted[0]["details"]["for"], json!(c.id));
+            assert!(!live_hello_recipients(&a).contains(&oldest_absent));
+
+            // Dead static routes (`127.0.0.1:1`) are NOT protected as live nearby reach: when 8
+            // contacts with dead static routes hold all 8 slots, reachable C preempts the oldest
+            // one and the evicted dead route does NOT thrash back in on subsequent passes.
+            let dead_eight = contact_keys(HELLO_MAX_LIVE);
+            let dead_addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+            let routes: Vec<Route> = dead_eight
+                .iter()
+                .map(|key| Route {
+                    destination: key.node_id(),
+                    via: dead_addr,
+                    expected_peer: None,
+                })
+                .collect();
+            let mut nine = dead_eight.clone();
+            nine.push(c.key);
+            // First give C an offered key on B so C has `never_offered() == false`.
+            b.start_direct(&[&c], true).await;
+            wait_until("b's initial offer to c confirmed", || {
+                c.node().status()["hello_ignored"] == 3
+                    && view_of(&b, &c).newest_acked
+                    && b.outbox_entries().is_empty()
+            })
+            .await;
+            b.stop().await;
+            b.start_custom(nine, routes, true).await;
+            b.state()
+                .hello_preempt_min_age_ms
+                .store(0, Ordering::Relaxed);
+            wait_until("eight dead-route hellos fill the offer slots", || {
+                live_hello_recipients(&b).len() == HELLO_MAX_LIVE
+            })
+            .await;
+            let oldest_dead = b
+                .state()
+                .outbox
+                .lock()
+                .unwrap()
+                .hello_entries(outbox::now_ms().unwrap())
+                .into_iter()
+                .filter(|entry| entry.live)
+                .min_by_key(|entry| (entry.created_at_ms, entry.id))
+                .unwrap()
+                .recipient;
+            // Bring C in reach on B: C evicts the oldest dead static route and delivers its offer.
+            let routed = b
+                .node()
+                .request(Request::Route {
+                    to: c.id,
+                    via: c.addr,
+                    expected_peer: None,
+                })
+                .await;
+            assert!(routed.ok, "{:?}", routed.error);
+            wait_until(
+                "c to receive b's offer after preempting dead static route",
+                || {
+                    c.node().status()["hello_ignored"] == 4
+                        && !live_hello_recipients(&b).contains(&c.id)
+                        && !live_hello_recipients(&b).contains(&oldest_dead)
+                },
+            )
+            .await;
+            let preempted = b.events_named("hello_preempted");
+            assert_eq!(preempted.len(), 1, "{preempted:?}");
+            assert_eq!(preempted[0]["details"]["contact"], json!(oldest_dead));
+            assert_eq!(preempted[0]["details"]["for"], json!(c.id));
+            // Subsequent passes must NOT rotate the evicted dead static route back into the outbox.
+            let queued_before = b.queued_hellos().len();
+            for _ in 0..3 {
+                b.state()
+                    .hello_pass(outbox::now_ms().unwrap(), std::time::Instant::now())
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(b.queued_hellos().len(), queued_before);
+            assert!(!live_hello_recipients(&b).contains(&oldest_dead));
+
+            // A genuine live discovered link IS protected while fresh (< hello_stale_ms), and
+            // becomes evictable once stale (>= hello_stale_ms).
+            let (mut d, mut live_peer) = (Peer::new("D"), Peer::new("L"));
+            live_peer.start_with(&[&d], &[&d], true).await;
+            d.start_with(&[&live_peer], &[&live_peer], true).await;
+            let _ = d
+                .node()
+                .request(Request::Network {
+                    after: None,
+                    contact: Some(live_peer.id),
+                    watching: true,
+                    start: 0,
+                })
+                .await;
+            wait_until("d discovers live_peer over a live link", || {
+                d.state().hello_live_nearby_reach(live_peer.id)
+            })
+            .await;
+            let now_ms = outbox::now_ms().unwrap();
+            let live_entry = outbox::HelloEntry {
+                id: Uuid::new_v4(),
+                recipient: live_peer.id,
+                delivered: false,
+                live: true,
+                created_at_ms: now_ms,
+            };
+            assert!(
+                d.state().hello_slot_protected(&live_entry, now_ms),
+                "fresh live discovered peer is protected"
+            );
+            assert!(
+                !d.state()
+                    .hello_slot_protected(&live_entry, now_ms + HELLO_STALE_MS),
+                "stale unconfirmed hello is evictable"
+            );
+            let absent_entry = outbox::HelloEntry {
+                id: Uuid::new_v4(),
+                recipient: Identity::generate().unwrap().id(),
+                delivered: false,
+                live: true,
+                created_at_ms: now_ms,
+            };
+            assert!(
+                !d.state().hello_slot_protected(&absent_entry, now_ms),
+                "absent contact is never protected"
+            );
+        }
+
+        /// E-112: when an accepted adapter peer sends 0 handshake bytes after the attach header,
+        /// `handle_adapter_conn` times out after `BLE_HANDSHAKE_TIMEOUT`, logs `"adapter handshake
+        /// timed out"`, releases its permit, and never activates the adapter slot.
+        #[tokio::test(start_paused = true)]
+        async fn adapter_handshake_times_out_when_accepted_peer_sends_nothing() {
+            use tokio::io::AsyncWriteExt;
+            let mut a = Peer::new("A");
+            a.start_direct_protected(&[], false).await;
+            let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
+            let attach = crate::protected::AdapterAttach {
+                adapter: 1,
+                role: crate::protected::AdapterRole::Responder,
+                kind: DiscoveryLinkKind::Ble,
+                slot: "127.0.0.1:47306".into(),
+                expected_peer: None,
+                transport: None,
+            };
+            let body = serde_json::to_vec(&attach).unwrap();
+            client.write_u32(body.len() as u32).await.unwrap();
+            client.write_all(&body).await.unwrap();
+            let permit = a
+                .state()
+                .links
+                .try_acquire_handshake(LinkClass::Adapter)
+                .unwrap();
+            handle_adapter_conn(Arc::clone(a.state()), server, permit).await;
+            assert!(
+                a.events_named("rejected").iter().any(|e| {
+                    e["details"]["error"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("adapter handshake timed out"))
+                }),
+                "{:?}",
+                a.events_named("rejected")
+            );
+            assert!(!a.state().links.has_live_adapter(&attach.slot));
+            a.stop().await;
         }
 
         #[tokio::test]

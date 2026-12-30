@@ -8,150 +8,353 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowManager
-import android.widget.*
+import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.EditText
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.util.concurrent.RejectedExecutionException
 
 /**
- * "Log, fixed routes and raw settings", below the place Settings ([SettingsPlaceActivity]): today's main screen with
- * every control and id it had, for finding faults and for developers. The instrumented tests and the phone scripts
- * open it by this name and use its ids.
+ * "Developer & advanced", below Settings ([SettingsPlaceActivity]): the single home for the
+ * live status diagnostics, Node ID and public key copy, Mailbox, Feeds, Secure sessions,
+ * Saved outgoing / incoming inspectors, Fixed routes & raw JSON settings, and the in-memory
+ * network log. Styled in [PathweftNetworkTheme] using [Look] (E-120 / D-136).
  */
 class SettingsActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
+    private val texts by lazy { ResourceSettingsTexts(resources) }
+    private lateinit var look: Look
     private lateinit var status: TextView
-    private lateinit var identity: TextView
-    private lateinit var result: TextView
-    private lateinit var received: TextView
     private lateinit var bluetooth: TextView
     private lateinit var centralStatus: TextView
-    private lateinit var oldIdentityStatus: TextView
-    private lateinit var oldIdentityReview: Button
-    private lateinit var appAccessButton: Button
-    private lateinit var secureSessionsButton: Button
-    private lateinit var restartNotice: TextView
+    private lateinit var yourIdRow: View
+    private lateinit var yourIdText: TextView
+    private lateinit var publicKeyText: TextView
+    private lateinit var mailboxRow: View
+    private lateinit var mailboxText: TextView
+    private lateinit var feedsRow: View
+    private lateinit var feedsText: TextView
+    private lateinit var secureSessionsRow: View
+    private lateinit var secureSessionsText: TextView
     private lateinit var log: TextView
     /** The names the owner gave, by node ID, for the log; read again each time the page comes back. */
     private var names: Map<String, String> = emptyMap()
+    private var lastStatus: JSONObject? = null
     private var logAt = 0L
     private var askingLog = false
     private var generation = 0
-    private val start = StartFlow(this) { render() }
     private val savedDialogs by lazy { SavedMessageDialogs(this) }
-    private val contactDialogs by lazy {
-        ContactDialogs(this, { cards.scan(ScannerActivity.KIND_PERSON) })
-    }
     private val feedDialogs by lazy { FeedDialogs(this) { cards.scan(ScannerActivity.KIND_FEED) } }
     private val mailboxDialogs by lazy { MailboxDialogs(this) { cards.scan(ScannerActivity.KIND_MAILBOX_INVITE) } }
     private val secureSessionDialogs by lazy { SecureSessionDialogs(this) }
     private val cards = CardScan(this)
-    private val terms = TermsDialogs(this)
     private val poll = object : Runnable {
-        override fun run() { render(); handler.postDelayed(this, 500) }
+        override fun run() { render(); handler.postDelayed(this, POLL_MS) }
     }
+
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         if (BuildConfig.DEBUG) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         NodeController.initialize(this)
-        val look = Look(this)
-        val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(32, 24, 32, 40) }
+        look = Look(this)
+
+        val hPad = look.px(16f)
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(hPad, look.px(12f), hPad, look.px(28f))
+        }
         setScreen(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(header(look), LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-            addView(ScrollView(this@SettingsActivity).apply { addView(column) },
-                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+            setBackgroundColor(look.ground)
+            addView(header(look), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(ScrollView(this@SettingsActivity).apply {
+                setBackgroundColor(look.ground)
+                addView(column, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         })
-        fun text(value: String, size: Float = 16f): TextView = TextView(this).apply {
-            text = value; textSize = size; setPadding(0, 12, 0, 12); column.addView(this)
+
+        // 1. Compact live status card.
+        val statusCard = card().apply {
+            setPadding(look.px(16f), look.px(14f), look.px(16f), look.px(14f))
         }
-        fun button(label: String, action: () -> Unit) = Button(this).apply {
-            text = label; column.addView(this)
-            setOnClickListener {
-                try { action() } catch (_: java.util.concurrent.RejectedExecutionException) {
-                    Toast.makeText(this@SettingsActivity, "Pathweft is busy. Try again.", Toast.LENGTH_SHORT).show()
-                }
+        status = look.label(14.5f, look.ink).apply {
+            id = R.id.network_status
+            minLines = 4
+            setLineSpacing(look.dp(2f), 1f)
+        }
+        bluetooth = look.label(14f, look.soft).apply {
+            id = R.id.bluetooth_status
+            setPadding(0, look.px(8f), 0, 0)
+            setLineSpacing(look.dp(2f), 1f)
+        }
+        centralStatus = look.label(13.5f, look.wait).apply {
+            id = R.id.central_status
+            setPadding(0, look.px(6f), 0, 0)
+            visibility = View.GONE
+        }
+        statusCard.addView(status, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        statusCard.addView(bluetooth, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        statusCard.addView(centralStatus, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        column.addView(statusCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+        // 2. Tools & identity grouped card.
+        val toolsCard = card()
+
+        // Your ID (tap to copy full Node ID).
+        val idRow = actionRow(
+            viewId = R.id.settings_your_id,
+            titleText = texts.text(SettingsMsg.YOUR_ID),
+            showChevron = false,
+            onClick = { copyId() },
+        )
+        yourIdRow = idRow.container
+        yourIdText = idRow.subtitle
+        toolsCard.addView(idRow.container, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        toolsCard.addView(divider())
+
+        // Public key (tap the row to copy the full 128-hex key; not selectable so TalkBack has one stop).
+        val keyContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            minimumHeight = look.px(64f)
+            setPadding(look.px(16f), look.px(12f), look.px(16f), look.px(12f))
+            background = rowTouch()
+            isClickable = true
+            isFocusable = true
+            contentDescription = "${getString(R.string.settings_public_key)}. ${getString(R.string.settings_public_key_copy)}"
+            setOnClickListener { copyPublicKey() }
+            addView(look.label(16.5f, look.ink, look.semibold).apply {
+                text = getString(R.string.settings_public_key)
+            })
+            publicKeyText = look.label(12f, look.soft).apply {
+                id = R.id.public_identity
+                typeface = Typeface.MONOSPACE
+                setPadding(0, look.px(4f), 0, 0)
+                setLineSpacing(look.dp(2f), 1f)
+            }
+            addView(publicKeyText, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(look.label(13f, look.live, look.medium).apply {
+                text = getString(R.string.settings_public_key_copy)
+                setPadding(0, look.px(4f), 0, 0)
+            })
+        }
+        toolsCard.addView(keyContainer, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        toolsCard.addView(divider())
+
+        // Mailbox (moved from Settings — sole home).
+        val mailboxViews = actionRow(
+            viewId = R.id.mailbox,
+            titleText = texts.text(SettingsMsg.MAILBOX),
+            showChevron = true,
+            onClick = { safely { mailboxDialogs.show() } },
+        )
+        mailboxRow = mailboxViews.container
+        mailboxText = mailboxViews.subtitle
+        toolsCard.addView(mailboxRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        toolsCard.addView(divider())
+
+        // Feeds (moved from Settings — sole home).
+        val feedsViews = actionRow(
+            viewId = R.id.feeds,
+            titleText = texts.text(SettingsMsg.FEEDS),
+            showChevron = true,
+            onClick = { safely { feedDialogs.showFeeds() } },
+        )
+        feedsRow = feedsViews.container
+        feedsText = feedsViews.subtitle
+        toolsCard.addView(feedsRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        toolsCard.addView(divider())
+
+        // Secure sessions.
+        val sessionsViews = actionRow(
+            viewId = R.id.secure_sessions,
+            titleText = getString(R.string.settings_secure_sessions),
+            showChevron = true,
+            onClick = { safely { secureSessionDialogs.show() } },
+        )
+        secureSessionsRow = sessionsViews.container
+        secureSessionsText = sessionsViews.subtitle
+        toolsCard.addView(secureSessionsRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        toolsCard.addView(divider())
+
+        // Saved outgoing & Saved incoming inspectors.
+        val outgoingRow = actionRow(
+            viewId = R.id.saved_outgoing,
+            titleText = getString(R.string.settings_saved_outgoing),
+            showChevron = true,
+            onClick = { safely { savedDialogs.showOutbox() } },
+        )
+        toolsCard.addView(outgoingRow.container, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        toolsCard.addView(divider())
+
+        val incomingRow = actionRow(
+            viewId = R.id.saved_incoming,
+            titleText = getString(R.string.settings_saved_incoming),
+            showChevron = true,
+            onClick = { safely { savedDialogs.showInbox() } },
+        )
+        toolsCard.addView(incomingRow.container, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        toolsCard.addView(divider())
+
+        // Fixed routes & raw settings.
+        val rawRow = actionRow(
+            viewId = R.id.connection_settings,
+            titleText = getString(R.string.settings_connection_settings),
+            subtitleText = getString(R.string.settings_connection_settings_text),
+            showChevron = true,
+            onClick = { safely { showConnectionSettings() } },
+        )
+        toolsCard.addView(rawRow.container, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+        column.addView(toolsCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+            topMargin = look.px(16f)
+        })
+
+        // 3. Log of the network.
+        column.addView(sectionCaption(getString(R.string.settings_log_title)).apply {
+            setPadding(look.px(4f), look.px(20f), look.px(4f), look.px(8f))
+        })
+        val logCard = card().apply {
+            setPadding(look.px(14f), look.px(12f), look.px(14f), look.px(12f))
+        }
+        log = look.label(13.5f, look.ink, look.text).apply {
+            id = R.id.raw_log
+            fontFeatureSettings = "tnum"
+            setTextIsSelectable(true)
+            setLineSpacing(look.dp(2.5f), 1f)
+            text = getString(R.string.settings_log_off)
+        }
+        logCard.addView(log, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        column.addView(logCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+    }
+
+    private class RowViews(val container: LinearLayout, val subtitle: TextView)
+
+    private fun sectionCaption(label: String): TextView = look.label(13.5f, look.soft, look.semibold).apply {
+        text = label
+        setPadding(look.px(4f), look.px(4f), look.px(4f), look.px(8f))
+        look.heading(this)
+    }
+
+    private fun card(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = GradientDrawable().apply {
+            cornerRadius = look.dp(14f)
+            setColor(look.bar)
+            setStroke(1.coerceAtLeast(look.px(1f)), look.line)
+        }
+        clipToOutline = true
+    }
+
+    private fun divider(): View = View(this).apply {
+        setBackgroundColor(look.line)
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, 1.coerceAtLeast(look.px(1f)))
+    }
+
+    private fun rowTouch() =
+        RippleDrawable(ColorStateList.valueOf((look.ink and 0x00FFFFFF) or 0x22000000), null, ColorDrawable(0xFFFFFFFF.toInt()))
+
+    private fun actionRow(
+        viewId: Int,
+        titleText: String,
+        subtitleText: String? = null,
+        showChevron: Boolean,
+        onClick: () -> Unit,
+    ): RowViews {
+        val subtitle = look.label(14.5f, look.soft).apply {
+            setPadding(0, look.px(2f), 0, 0)
+            if (subtitleText == null) {
+                visibility = View.GONE
+            } else {
+                text = subtitleText
+                visibility = View.VISIBLE
             }
         }
-        button(getString(R.string.inbox_title)) {
-            startActivity(Intent(this, InboxActivity::class.java))
-        }.id = R.id.chat_inbox
-        // Shown only while an older single-key identity is waiting to be set aside.
-        oldIdentityStatus = text(getString(R.string.old_identity_status)).apply {
-            id = R.id.old_identity_status; visibility = View.GONE; setTextColor(look.wait) }
-        oldIdentityReview = button(getString(R.string.old_identity_review)) { start.showOldIdentityDialog() }.apply {
-            id = R.id.old_identity_review; visibility = View.GONE }
-        // Running status uses up to four lines; reserve them so the buttons never move.
-        status = text("Preparing identity…").apply { id = R.id.network_status; minLines = 4 }
-        identity = text("").apply { id = R.id.public_identity; typeface = Typeface.MONOSPACE; textSize = 12f; setTextIsSelectable(true) }
-        button("Copy my public key") {
-            getSystemService(ClipboardManager::class.java).setPrimaryClip(
-                ClipData.newPlainText("Pathweft public key", NodeController.publicIdentity.optString("public_key")))
-            Toast.makeText(this, "Public key copied", Toast.LENGTH_SHORT).show()
+        val row = object : LinearLayout(this) {
+            override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+                super.onInitializeAccessibilityNodeInfo(info)
+                info.className = "android.widget.Button"
+            }
+        }.apply {
+            id = viewId
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = look.px(if (subtitleText == null) 56f else 64f)
+            setPadding(look.px(16f), look.px(10f), look.px(14f), look.px(10f))
+            background = rowTouch()
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onClick() }
+            val textColumn = LinearLayout(this@SettingsActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(look.label(16.5f, look.ink, look.semibold).apply { text = titleText })
+                addView(subtitle)
+            }
+            addView(textColumn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = look.px(12f) })
+            if (showChevron) {
+                addView(ImageView(this@SettingsActivity).apply {
+                    setImageResource(R.drawable.ic_settings_chevron)
+                    imageTintList = ColorStateList.valueOf(look.soft)
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                }, LinearLayout.LayoutParams(look.px(20f), look.px(20f)))
+            }
+            if (subtitleText != null) {
+                contentDescription = texts.text(SettingsMsg.ROW_SPOKEN, titleText, subtitleText)
+            } else {
+                contentDescription = titleText
+            }
         }
-        button("Start network") { start.startNetwork() }.id = R.id.start_network
-        button("Stop network") { start.stopNetwork() }.id = R.id.stop_network
-        bluetooth = text("Bluetooth stopped").apply { id = R.id.bluetooth_status }
-        centralStatus = text("", 14f).apply { id = R.id.central_status; visibility = View.GONE }
-        button("Listen over Bluetooth") { start.startBluetooth() }.id = R.id.start_bluetooth
-        button("Stop Bluetooth") { NodeController.submit("ble_stop") }.id = R.id.stop_bluetooth
-        button("Connection settings") { showConnectionSettings() }.id = R.id.connection_settings
-        text("Send a test message", 20f)
-        val destination = EditText(this).apply { id = R.id.recipient_id; hint = "Recipient node ID (64 hex characters)"; isSingleLine = true; column.addView(this) }
-        val message = EditText(this).apply { id = R.id.message_text; hint = "Message (up to 4000 UTF-8 bytes)"; minLines = 2;
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE; column.addView(this) }
-        button("Send and confirm delivery") {
-            if (!NodeController.running) Toast.makeText(this, "Start the network first", Toast.LENGTH_SHORT).show()
-            else NodeController.submit("send", JSONObject().put("to", destination.text.toString().trim())
-                .put("message", message.text.toString()).put("timeout_ms", 3000))
-        }.id = R.id.send_message
-        button("Save in outbox") {
-            if (!NodeController.running) Toast.makeText(this, "Start the network first", Toast.LENGTH_SHORT).show()
-            else NodeController.submit("queue", JSONObject().put("to", destination.text.toString().trim())
-                .put("message", message.text.toString()).put("ttl_ms", 3_600_000))
-        }.id = R.id.queue_message
-        button("Save via mailbox") {
-            queueMailbox(destination.text.toString().trim(), message.text.toString())
-        }.id = R.id.queue_mailbox
-        result = text("").apply { id = R.id.operation_result }
-        button("Saved outgoing") { savedDialogs.showOutbox() }.id = R.id.saved_outgoing
-        button("Saved incoming") { savedDialogs.showInbox() }.id = R.id.saved_incoming
-        button("My contact card") {
-            startActivity(Intent(this, TogetherActivity::class.java).putExtra(TogetherActivity.OWN_CARD, true))
-        }.id = R.id.my_contact_card
-        button("Add contact") { contactDialogs.showAdd() }.id = R.id.add_contact
-        button(getString(R.string.contacts_title)) {
-            startActivity(Intent(this, ContactsActivity::class.java))
-        }.id = R.id.contacts
-        button(getString(R.string.groups_title)) {
-            startActivity(Intent(this, GroupsActivity::class.java))
-        }.id = R.id.groups
-        button("Feeds") { feedDialogs.showFeeds() }.id = R.id.feeds
-        button("Mailbox") { mailboxDialogs.show() }.id = R.id.mailbox
-        appAccessButton = button(getString(R.string.app_access_title)) {
-            startActivity(Intent(this, AppApprovalsActivity::class.java))
-        }.apply { id = R.id.app_access }
-        secureSessionsButton = button("Secure sessions") { secureSessionDialogs.show() }.apply { id = R.id.secure_sessions }
-        restartNotice = text("").apply { id = R.id.restart_notice; visibility = View.GONE; setTextColor(look.wait) }
-        text(getString(R.string.app_version, BuildConfig.VERSION_NAME), 14f)
-        button(getString(R.string.terms_title)) { terms.showTerms() }.id = R.id.terms_of_use
-        button(getString(R.string.privacy_title)) { terms.showPrivacy() }.id = R.id.privacy_policy
-        button(getString(R.string.report_button)) { terms.report() }.id = R.id.report_open
-        button(getString(R.string.licenses)) { showLicences() }.id = R.id.licenses
-        text(getString(R.string.settings_log_title), 20f)
-        log = text(getString(R.string.settings_log_off), 14f).apply {
-            id = R.id.raw_log; typeface = look.text; fontFeatureSettings = "tnum"; setTextIsSelectable(true) }
-        text("Received messages", 20f)
-        received = text("No messages yet.")
+        return RowViews(row, subtitle)
+    }
+
+    private fun safely(action: () -> Unit) {
+        try {
+            action()
+        } catch (_: RejectedExecutionException) {
+            Toast.makeText(this, R.string.settings_busy, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun copyId() {
+        val id = NodeController.publicIdentity.optString("id")
+        if (id.isEmpty()) return
+        getSystemService(ClipboardManager::class.java).setPrimaryClip(
+            ClipData.newPlainText(getString(R.string.settings_id_clip), id)
+        )
+        if (Build.VERSION.SDK_INT < 33) {
+            Toast.makeText(this, R.string.settings_id_copied, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun copyPublicKey() {
+        val key = NodeController.publicIdentity.optString("public_key")
+        if (key.isEmpty()) return
+        getSystemService(ClipboardManager::class.java).setPrimaryClip(
+            ClipData.newPlainText(getString(R.string.settings_public_key_clip), key)
+        )
+        if (Build.VERSION.SDK_INT < 33) {
+            Toast.makeText(this, R.string.settings_public_key_copied, Toast.LENGTH_SHORT).show()
+        }
     }
 
     /**
@@ -176,9 +379,11 @@ class SettingsActivity : Activity() {
             id = R.id.catchup_relays_error; visibility = View.GONE; setTextColor(getColor(R.color.pw_wait))
         }
         label("Settings (JSON)")
-        val input = EditText(this).apply { id = R.id.settings_json; setText(CatchupRelays.withRelays(saved, emptyList()).toString());
+        val input = EditText(this).apply {
+            id = R.id.settings_json; setText(CatchupRelays.withRelays(saved, emptyList()).toString())
             minLines = 8; textSize = 12f; typeface = Typeface.MONOSPACE
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE; column.addView(this) }
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE; column.addView(this)
+        }
         val dialog = AlertDialog.Builder(this).setTitle("Pinned contacts and manual routes")
             .setView(ScrollView(this).apply { setPadding(48, 0, 48, 0); addView(column) })
             .setMessage("Set pinned contacts, routes and a mailbox relay for development.")
@@ -193,13 +398,22 @@ class SettingsActivity : Activity() {
             }
             try {
                 NodeController.submit("configure", CatchupRelays.withRelays(
-                    JSONObject(input.text.toString()), (parsed as CatchupRelays.Parsed.Relays).relays))
-            } catch (_: Exception) { Toast.makeText(this, "Settings must be valid JSON", Toast.LENGTH_LONG).show() }
+                    JSONObject(input.text.toString()), (parsed as CatchupRelays.Parsed.Relays).relays)) { response ->
+                    if (!response.optBoolean("ok")) {
+                        ifOpen {
+                            Toast.makeText(this, response.optString("error").ifEmpty { "Could not save settings" },
+                                Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                Toast.makeText(this, "Settings must be valid JSON", Toast.LENGTH_LONG).show()
+            }
             dialog.dismiss()
         }
     }
 
-    /** Back to the place Settings, and the name of this page, as on the pages of the design below a place. */
+    /** Back to Settings, and the title "Developer & advanced". */
     private fun header(look: Look) = LinearLayout(this).apply {
         gravity = Gravity.CENTER_VERTICAL
         minimumHeight = look.px(60f)
@@ -219,14 +433,15 @@ class SettingsActivity : Activity() {
             id = R.id.raw_settings_title
             setText(R.string.settings_raw)
             look.heading(this)
-        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = look.px(4f) })
+        }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = look.px(4f) })
     }
 
     private fun showMailboxKey() {
         NodeController.submit("mailbox_identity") { response ->
             ifOpen {
                 if (!response.optBoolean("ok")) {
-                    Toast.makeText(this, response.optString("error"), Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, response.optString("error").ifEmpty { "Could not get the mailbox public key" },
+                        Toast.LENGTH_LONG).show()
                     return@ifOpen
                 }
                 val key = response.getJSONObject("result").getString("public_key")
@@ -241,55 +456,43 @@ class SettingsActivity : Activity() {
         }
     }
 
-    private fun queueMailbox(to: String, message: String) {
-        if (!NodeController.running) {
-            Toast.makeText(this, "Start the network first", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val activeMailbox = NodeController.snapshot.optJSONObject("mailbox_client")?.optBoolean("configured") == true
-        if (!activeMailbox && JSONObject(NodeController.settings()).optJSONObject("mailbox_client") == null) {
-            Toast.makeText(this, "Redeem a mailbox invite or configure a mailbox relay first", Toast.LENGTH_LONG).show()
-            return
-        }
-        val label = EditText(this).apply {
-            id = R.id.mailbox_deposit_label
-            hint = "Recipient’s deposit label"
-            isSingleLine = true
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-        }
-        AlertDialog.Builder(this).setTitle("Save via mailbox").setView(label)
-            .setNegativeButton("Cancel", null)
-            .setPositiveButton("Save") { _, _ ->
-                NodeController.submit("queue_mailbox", JSONObject().put("to", to)
-                    .put("message", message).put("label", label.text.toString().trim()))
-            }.show()
-    }
-
     private fun wifiAddress(): String = try {
         NetworkInterface.getNetworkInterfaces().toList().filter { it.name == "wlan0" }
             .flatMap { it.inetAddresses.toList() }.filterIsInstance<Inet4Address>().firstOrNull()?.hostAddress ?: "not connected"
     } catch (_: Exception) { "unavailable" }
+
     private fun render() {
         NodeController.poll()
+        val running = NodeController.running || PathweftService.active
         val snapshot = NodeController.snapshot
+        val live = snapshot.takeIf { NodeController.running && it.optBoolean("running") }
+        lastStatus = if (running) live ?: lastStatus else null
+        val savedSettings = try { JSONObject(NodeController.settings()) } catch (_: Exception) { JSONObject() }
+
+        // Status card.
         val listener = snapshot.optString("listen", "")
         val found = snapshot.optJSONObject("discovery")?.takeIf { it.optBoolean("enabled") }
             ?.let { "\nRoutes found automatically: ${it.optInt("routes")}" } ?: ""
         val modeTag = if (snapshot.optBoolean("protected_links", false)) "Protected · " else ""
-        status.show(if (NodeController.running) "Running · ${modeTag}Wi-Fi ${wifiAddress()}\nTCP $listener\nForwarded packets: ${snapshot.optInt("forwarded")} · Received: ${snapshot.optInt("delivered_texts")}$found" else "Network stopped · Wi-Fi ${wifiAddress()}")
-        identity.show("Node ID\n${NodeController.publicIdentity.optString("id")}\n\nPublic key\n${NodeController.publicIdentity.optString("public_key")}")
-        result.show(start.notice ?: NodeController.lastMessage)
-        val older = NodeController.oldIdentity
-        oldIdentityStatus.visibility = if (older) View.VISIBLE else View.GONE
-        oldIdentityReview.visibility = if (older) View.VISIBLE else View.GONE
-        start.offerOldIdentity(older)
+        status.show(
+            if (NodeController.running) {
+                "Running · ${modeTag}Wi-Fi ${wifiAddress()}\nTCP $listener\nForwarded packets: ${snapshot.optInt("forwarded")} · Received: ${snapshot.optInt("delivered_texts")}$found"
+            } else {
+                "Network stopped · Wi-Fi ${wifiAddress()}"
+            }
+        )
         val ble = snapshot.optJSONObject("bluetooth") ?: JSONObject()
-        val links = ble.optJSONArray("links") ?: org.json.JSONArray()
+        val links = ble.optJSONArray("links") ?: JSONArray()
         val blePrefix = if (ble.optBoolean("protected", false)) "Bluetooth (protected)" else "Bluetooth"
-        bluetooth.show(ble.optString("error").takeIf { it != "null" && it.isNotEmpty() }
-            ?: if (ble.optBoolean("listening")) "$blePrefix ${if (ble.optBoolean("advertising")) "listening" else "starting"} · ${links.length()} links\n" +
-                (0 until links.length()).joinToString("\n") { links.getJSONObject(it).optString("local", "Connecting…") }
-            else "Bluetooth stopped")
+        bluetooth.show(
+            ble.optString("error").takeIf { it != "null" && it.isNotEmpty() }
+                ?: if (ble.optBoolean("listening")) {
+                    "$blePrefix ${if (ble.optBoolean("advertising")) "listening" else "starting"} · ${links.length()} links\n" +
+                        (0 until links.length()).joinToString("\n") { links.getJSONObject(it).optString("local", "Connecting…") }
+                } else {
+                    "Bluetooth stopped"
+                }
+        )
         val centralOff = when {
             !BlePermissions.centralSupported(Build.VERSION.SDK_INT) ->
                 "Dialling other devices is off: it needs Android 12 or later."
@@ -301,30 +504,34 @@ class SettingsActivity : Activity() {
         }
         centralStatus.show(centralOff)
         centralStatus.visibility = if (centralOff.isEmpty()) View.GONE else View.VISIBLE
-        val appSummary = try {
-            AppAccessRegistry.summarize(AppAccess.list(this))
-        } catch (_: Exception) {
-            AppAccessSummary(0, 0)
-        }
-        val appCounts = listOfNotNull(
-            appSummary.pending.takeIf { it > 0 }
-                ?.let { resources.getQuantityString(R.plurals.app_access_count_pending, it, it) },
-            appSummary.approved.takeIf { it > 0 }
-                ?.let { resources.getQuantityString(R.plurals.app_access_count_approved, it, it) },
-        )
-        val appLabel = if (appCounts.isEmpty()) getString(R.string.app_access_title)
-        else getString(R.string.app_access_button_summary, appCounts.joinToString(", "))
-        appAccessButton.show(appLabel)
+
+        // Your ID & Public key.
+        val ownId = NodeController.publicIdentity.optString("id")
+        val idInfo = DeveloperSettingsModel.yourId(ownId, texts)
+        yourIdText.showLine(idInfo.text)
+        yourIdRow.contentDescription = idInfo.spoken
+        val pubKey = NodeController.publicIdentity.optString("public_key")
+        publicKeyText.show(pubKey.ifEmpty { texts.text(SettingsMsg.YOUR_ID_UNKNOWN) })
+
+        // Mailbox & Feeds (using the shared formatters extracted from SettingsModel).
+        val mailboxSummary = DeveloperSettingsModel.mailboxSummary(running, savedSettings, lastStatus, texts)
+        mailboxText.showLine(mailboxSummary)
+        mailboxRow.contentDescription = if (mailboxSummary.isEmpty()) texts.text(SettingsMsg.MAILBOX)
+            else texts.text(SettingsMsg.ROW_SPOKEN, texts.text(SettingsMsg.MAILBOX), mailboxSummary)
+
+        val feedsSummary = DeveloperSettingsModel.feedsSummary(running, lastStatus, texts)
+        feedsText.showLine(feedsSummary)
+        feedsRow.contentDescription = if (feedsSummary.isEmpty()) texts.text(SettingsMsg.FEEDS)
+            else texts.text(SettingsMsg.ROW_SPOKEN, texts.text(SettingsMsg.FEEDS), feedsSummary)
+
+        // Secure sessions.
         val sessions = NodeController.sessions
         val notices = NodeController.restartState.notices
-        secureSessionsButton.show(SecureSessions.summary(sessions, notices.size)?.let { "Secure sessions · $it" } ?: "Secure sessions")
-        val noticeText = listOfNotNull(
-            sessions.waitingRequests.takeIf { it > 0 }?.let { RestartWording.waitingNotice(it) },
-            notices.lastOrNull()?.text,
-        ).joinToString("\n\n")
-        restartNotice.show(noticeText)
-        restartNotice.visibility = if (noticeText.isEmpty()) View.GONE else View.VISIBLE
-        received.show(NodeController.formattedReceivedTexts())
+        val sessionSummary = if (!running) texts.text(SettingsMsg.WHEN_ON)
+            else SecureSessions.summary(sessions, notices.size) ?: texts.text(SettingsMsg.NONE)
+        secureSessionsText.showLine(sessionSummary)
+        secureSessionsRow.contentDescription = texts.text(SettingsMsg.ROW_SPOKEN, getString(R.string.settings_secure_sessions), sessionSummary)
+
         showLog()
     }
 
@@ -334,7 +541,7 @@ class SettingsActivity : Activity() {
      */
     private fun showLog() {
         if (!NodeController.running) { log.show(getString(R.string.settings_log_off)); return }
-        val now = android.os.SystemClock.elapsedRealtime()
+        val now = SystemClock.elapsedRealtime()
         if (askingLog || now - logAt < LOG_MS) return
         askingLog = true
         logAt = now
@@ -344,15 +551,35 @@ class SettingsActivity : Activity() {
                 if (seq != generation) return@runOnUiThread
                 askingLog = false
                 val answer = reply.optJSONObject("result")?.takeIf { reply.optBoolean("ok") } ?: return@runOnUiThread
-                val lines = RawLog.lines(answer, names, NetworkTimes(java.time.ZoneId.systemDefault(), java.util.Locale.getDefault(),
-                    android.text.format.DateFormat.is24HourFormat(this)), System.currentTimeMillis(), ResourceTexts(resources),
-                    ResourceSettingsTexts(resources))
+                val lines = RawLog.lines(
+                    answer,
+                    names,
+                    NetworkTimes(
+                        java.time.ZoneId.systemDefault(),
+                        java.util.Locale.getDefault(),
+                        android.text.format.DateFormat.is24HourFormat(this),
+                    ),
+                    System.currentTimeMillis(),
+                    ResourceTexts(resources),
+                    ResourceSettingsTexts(resources),
+                )
                 log.show(if (lines.isEmpty()) getString(R.string.settings_log_empty) else lines.joinToString("\n") { it.time + "  " + it.text })
             }
         }
     }
+
     /** Polling runs every 500 ms; only touch views whose text changed, so selections and UI inspection are not disrupted. */
-    private fun TextView.show(value: String) { if (text.toString() != value) text = value }
+    private fun TextView.show(value: String) {
+        if (text.toString() != value) text = value
+    }
+
+    /** Keeps row height stable while waiting for an unread status value. */
+    private fun TextView.showLine(value: String) {
+        val shown = value.ifEmpty { " " }
+        if (text.toString() != shown) text = shown
+        visibility = View.VISIBLE
+    }
+
     @Deprecated("Plain Activity result API; this app has no AndroidX dependency.")
     override fun onActivityResult(code: Int, resultCode: Int, data: Intent?) {
         @Suppress("DEPRECATION") super.onActivityResult(code, resultCode, data)
@@ -360,38 +587,48 @@ class SettingsActivity : Activity() {
             when (kind) {
                 ScannerActivity.KIND_FEED -> feedDialogs.followScanned(card)
                 ScannerActivity.KIND_MAILBOX_INVITE -> mailboxDialogs.handleScanned(card)
-                else -> contactDialogs.check(card)
             }
         }
     }
+
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, permissions, results)
-        if (!cards.onPermissionResult(code, results)) start.onPermissionResult(code, permissions, results)
+        cards.onPermissionResult(code, results)
     }
+
+    /** Grows whenever the page comes to the front or leaves it; a pending read is dropped and can never stay stuck. */
+    private fun invalidateReads() {
+        generation++
+        askingLog = false
+    }
+
     override fun onResume() {
         super.onResume()
-        // Returning from Settings with access granted: drop the stale refusal message.
-        if (Build.VERSION.SDK_INT >= 37 && checkSelfPermission(StartFlow.LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED) start.setNotice(null)
         // The identity file can change while the app is closed; look again every time the screen returns.
         if (!NodeController.running) try { NodeController.submit("identity") }
-            catch (_: java.util.concurrent.RejectedExecutionException) { }
+            catch (_: RejectedExecutionException) { }
         // E-54: what the owner wanted and is not running (a refused or failed start) comes back when the app opens.
         if (!PathweftService.active && NodeController.networkWanted(this) && Terms.agreed(this)) {
             try { startForegroundService(Intent(this, PathweftService::class.java)) } catch (_: Exception) { }
         }
-        generation++
+        invalidateReads()
         logAt = 0
-        try { GroupsScreen.loadPinned(this) { pinned -> runOnUiThread { if (pinned != null) { names = pinned.names; logAt = 0 } } } }
-        catch (_: java.util.concurrent.RejectedExecutionException) { }
+        try {
+            GroupsScreen.loadPinned(this) { pinned ->
+                runOnUiThread { if (pinned != null) { names = pinned.names; logAt = 0 } }
+            }
+        } catch (_: RejectedExecutionException) { }
         handler.post(poll)
     }
+
     override fun onPause() {
-        generation++
-        askingLog = false
+        invalidateReads()
         handler.removeCallbacks(poll)
         super.onPause()
     }
+
     private companion object {
+        const val POLL_MS = 500L
         /** The log is asked for this often while the page is in front. */
         const val LOG_MS = 2_000L
     }

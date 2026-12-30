@@ -1,7 +1,5 @@
 package org.estudely.pathweft
 
-import org.json.JSONArray
-import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -51,23 +49,10 @@ class SettingsModelTest {
         assertEquals(SettingsTarget.entries.toSet(), SETTINGS_TARGET_IDS.keys)
     }
 
-    private val id = "7aaabcb2c18c" + "0".repeat(52)
-    private val defaults = JSONObject("""{"name":"Android","listen":"0.0.0.0:0","relay":true,"contacts":[],"routes":[]}""")
-
     private fun input(
-        running: Boolean = true, settings: JSONObject = defaults, status: JSONObject? = status(), startByItself: Boolean = true,
-        ownId: String = id, blocked: Int? = 0,
+        running: Boolean = true, startByItself: Boolean = true, blocked: Int? = 0,
         keepRunning: KeepRunningState = KeepRunningState.ALLOWED,
-    ) = SettingsInput(running, settings, status, startByItself, ownId, blocked, "0.2.0", keepRunning = keepRunning)
-
-    /** The node's status as it comes: every field is there, here only the ones the place reads. */
-    private fun status(mailbox: JSONObject = JSONObject().put("configured", false), followed: Int? = 0): JSONObject =
-        JSONObject().put("running", true).put("mailbox_client", mailbox)
-            .put("feeds", if (followed == null) JSONObject().put("enabled", false) else JSONObject().put("enabled", true).put("followed", followed))
-
-    private fun redeemed(labels: List<String>) = JSONObject().put("configured", true).put("redeemed", true)
-        .put("relay", JSONObject().put("public_key", "ab".repeat(64)).put("address", "192.168.0.5:47001"))
-        .put("relay_id", "cd".repeat(32)).put("labels", JSONArray(labels))
+    ) = SettingsInput(running = running, startByItself = startByItself, blocked = blocked, version = "0.2.0", keepRunning = keepRunning)
 
     private fun screen(input: SettingsInput) = SettingsModel.build(input, SettingsXmlTexts)
     private fun SettingsScreen.toggle(switch: SettingsSwitch) = items.filterIsInstance<SettingsItem.Toggle>().single { it.switch == switch }
@@ -82,17 +67,14 @@ class SettingsModelTest {
         assertEquals("Settings", shown.title)
         assertEquals(listOf("Start by itself",
             "Show names in notifications", "Keep Pathweft running",
-            "Internet chat", "Blocked people", "Nearby", "Mailbox", "Feeds", "Your ID", "Log, fixed routes and raw settings",
+            "Internet", "Blocked people", "Nearby", "Developer & advanced",
             "Show the guide", "Report a person or a problem", "Terms of use", "Privacy policy", "Open-source licences"),
             shown.items.mapNotNull { (it as? SettingsItem.Toggle)?.title ?: (it as? SettingsItem.KeepRunning)?.title ?: (it as? SettingsItem.InternetToggle)?.title ?: (it as? SettingsItem.Link)?.title })
         assertEquals(listOf("Also after the phone restarts",
             "Says who wrote, never what. You can then reply from the notification. Apps that may read your notifications, or a watch, see the names too."),
             shown.items.filterIsInstance<SettingsItem.Toggle>().map { it.text })
         assertEquals("None", shown.link(SettingsTarget.BLOCKED_PEOPLE).text)
-        assertEquals("None. A relay can keep messages for you while you are away.", shown.link(SettingsTarget.MAILBOX).text)
-        assertEquals("None", shown.link(SettingsTarget.FEEDS).text)
-        assertEquals("7aaabcb2c18c… Tap to copy it", shown.link(SettingsTarget.YOUR_ID).text)
-        assertEquals("For finding faults and for developers", shown.link(SettingsTarget.RAW).text)
+        assertEquals("Log, mailbox, feeds, your ID, raw tools", shown.link(SettingsTarget.RAW).text)
         // The version is the last thing on the page, after a gap that parts the rows of the design from the rest.
         assertEquals(SettingsItem.Caption("version", "Pathweft 0.2.0"), shown.items.last())
         val gap = shown.items.indexOfFirst { it is SettingsItem.Gap }
@@ -112,17 +94,17 @@ class SettingsModelTest {
         assertEquals("Off. For people far away", off.text)
         assertFalse(off.on)
         assertFalse(off.attention)
-        assertEquals("Internet chat, Off. For people far away. Opens internet settings.", off.description)
+        assertEquals("Internet, Off. For people far away. Opens internet settings.", off.description)
         for (state in listOf("Starting…", "On · 2 relays", "Paused while roaming", "Checking relays…")) {
             val row = screen(input().copy(internetText = state, internetOn = true)).internet()
             assertEquals(state, row.text)
             assertTrue(row.on)
-            assertEquals("Internet chat, $state. Opens internet settings.", row.description)
+            assertEquals("Internet, $state. Opens internet settings.", row.description)
         }
         // Attention (for example a blocked network) is carried on the row, for the attention colour.
         val attention = screen(input().copy(internetText = "Allow background data for Pathweft in Android settings.", internetOn = true, internetAttention = true)).internet()
         assertTrue(attention.attention)
-        assertEquals("Internet chat", attention.title)
+        assertEquals("Internet", attention.title)
     }
 
     // Keep Pathweft running.
@@ -160,25 +142,31 @@ class SettingsModelTest {
         assertEquals("after Show names in notifications", 2, row)
         assertEquals(SettingsSwitch.SHOW_NAMES, (shown.items[row - 1] as SettingsItem.Toggle).switch)
         assertEquals(SettingsSwitch.START_BY_ITSELF, (shown.items[row - 2] as SettingsItem.Toggle).switch)
-        // With the delivery check row there, "Keep Pathweft running" still comes before it.
-        val deliveryTexts = object : DeliveryCheckTexts {
-            override fun text(id: DeliveryCheckMsg, vararg args: Any): String = when (id) {
-                DeliveryCheckMsg.TITLE -> "Help test delivery"
-                DeliveryCheckMsg.OFF -> "Off"
-                else -> ""
-            }
-            override fun plural(id: DeliveryCheckPlural, count: Int, vararg args: Any): String = ""
-        }
-        TestingTelemetry.requiredForTest = false
+        // With the required testing data row present, "Keep Pathweft running" still comes before it.
+        val validAppKey = "0123456789abcdef0123456789abcdef"
+        DeliveryCheckKey.appKeyForTest = validAppKey
+        TestingTelemetry.requiredForTest = true
         try {
             val withDelivery = screen(input().copy(
-                deliveryCheck = DeliveryCheckStatus(available = true, on = false),
-                deliveryCheckTexts = deliveryTexts,
+                deliveryCheck = DeliveryCheckStatus(available = true, on = true, testerDisplay = "7F3K-92QD"),
+                deliveryCheckTexts = DeliveryCheckXmlTexts,
             ))
             val keepAt = withDelivery.items.indexOf(withDelivery.keepRunning())
-            val deliveryAt = withDelivery.items.indexOfFirst { it is SettingsItem.DeliveryCheckToggle }
+            val deliveryAt = withDelivery.items.indexOfFirst { it is SettingsItem.Link && it.target == SettingsTarget.DELIVERY_CHECK_SENT }
             assertEquals(2, keepAt)
-            assertTrue("the delivery check row follows", deliveryAt == keepAt + 1)
+            assertEquals("the testing data row follows", keepAt + 1, deliveryAt)
+        } finally {
+            TestingTelemetry.requiredForTest = null
+            DeliveryCheckKey.appKeyForTest = null
+        }
+        // When TestingTelemetry.required is false, no legacy toggle row is emitted (E-120).
+        TestingTelemetry.requiredForTest = false
+        try {
+            val withoutDelivery = screen(input().copy(
+                deliveryCheck = DeliveryCheckStatus(available = true, on = true),
+                deliveryCheckTexts = DeliveryCheckXmlTexts,
+            ))
+            assertFalse(withoutDelivery.items.any { it is SettingsItem.Link && it.target == SettingsTarget.DELIVERY_CHECK_SENT })
         } finally {
             TestingTelemetry.requiredForTest = null
         }
@@ -190,9 +178,6 @@ class SettingsModelTest {
         // "Show names in notifications" (D-96) is off by default and after an update.
         assertFalse(screen(input()).toggle(SettingsSwitch.SHOW_NAMES).on)
         assertTrue(screen(input().copy(showNames = true)).toggle(SettingsSwitch.SHOW_NAMES).on)
-        // What an older version saved for the switches it had changes nothing here (D-129).
-        val old = JSONObject(defaults.toString()).put("discovery", false).put("protected_links", false).put("forward_secrecy", false)
-        assertEquals(screen(input()), screen(input(settings = old)))
     }
 
     // Blocked people.
@@ -205,51 +190,7 @@ class SettingsModelTest {
         assertEquals("the row keeps its room", "", unread.text)
         assertEquals("Blocked people", unread.description)
         // The list is read with the network off too.
-        assertEquals("2 people", screen(input(running = false, status = null, blocked = 2)).link(SettingsTarget.BLOCKED_PEOPLE).text)
-    }
-
-    // The mailbox.
-
-    @Test fun theMailboxSaysWhetherARelayKeepsMessagesAndWhetherAnybodyCanLeaveOne() {
-        fun mailbox(input: SettingsInput) = screen(input).link(SettingsTarget.MAILBOX).text
-        assertEquals("None. A relay can keep messages for you while you are away.", mailbox(input()))
-        assertEquals("On. A relay keeps messages for you while you are away.", mailbox(input(status = status(redeemed(listOf("a1b2"))))))
-        assertEquals("On, but nobody can leave messages there yet.", mailbox(input(status = status(redeemed(emptyList())))))
-        val byHand = JSONObject().put("configured", true).put("redeemed", false)
-        assertEquals("Set up in the raw settings.", mailbox(input(status = status(byHand))))
-    }
-
-    @Test fun withTheNetworkOffTheMailboxIsKnownOnlyWhenItWasSetUpByHand() {
-        fun mailbox(input: SettingsInput) = screen(input).link(SettingsTarget.MAILBOX).text
-        assertEquals("Shown when Pathweft is on.", mailbox(input(running = false, status = null)))
-        val settings = JSONObject(defaults.toString()).put("mailbox_client", JSONObject().put("relay", JSONObject()))
-        assertEquals("Set up in the raw settings.", mailbox(input(running = false, status = null, settings = settings)))
-        // Running, but no status yet, or a status that failed: nothing is said yet.
-        assertEquals("", mailbox(input(status = null)))
-        assertEquals("", mailbox(input(status = JSONObject().put("running", true).put("error", "busy"))))
-    }
-
-    // The feeds.
-
-    @Test fun feedsAreCountedFromTheNodesStatus() {
-        fun feeds(input: SettingsInput) = screen(input).link(SettingsTarget.FEEDS).text
-        assertEquals("None", feeds(input(status = status(followed = 0))))
-        assertEquals("Following 1 feed", feeds(input(status = status(followed = 1))))
-        assertEquals("Following 4 feeds", feeds(input(status = status(followed = 4))))
-        assertEquals("a node without feeds follows none", "None", feeds(input(status = status(followed = null))))
-        assertEquals("Shown when Pathweft is on.", feeds(input(running = false, status = null)))
-        assertEquals("", feeds(input(status = null)))
-    }
-
-    // The ID.
-
-    @Test fun theIdShowsItsStartAndIsSpokenWithoutTheDots() {
-        val row = screen(input()).link(SettingsTarget.YOUR_ID)
-        assertEquals("7aaabcb2c18c… Tap to copy it", row.text)
-        assertEquals("Your ID, beginning 7aaabcb2c18c. Tap to copy it.", row.description)
-        val unknown = screen(input(ownId = "")).link(SettingsTarget.YOUR_ID)
-        assertEquals("Not known yet", unknown.text)
-        assertEquals("Your ID, Not known yet", unknown.description)
+        assertEquals("2 people", screen(input(running = false, blocked = 2)).link(SettingsTarget.BLOCKED_PEOPLE).text)
     }
 
     // Spoken.
@@ -258,8 +199,7 @@ class SettingsModelTest {
         val shown = screen(input(blocked = 2))
         assertEquals("Keep Pathweft running, Android lets Pathweft keep running.", shown.keepRunning().description)
         assertEquals("Blocked people, 2 people", shown.link(SettingsTarget.BLOCKED_PEOPLE).description)
-        assertEquals("Mailbox, None. A relay can keep messages for you while you are away.", shown.link(SettingsTarget.MAILBOX).description)
-        assertEquals("Log, fixed routes and raw settings, For finding faults and for developers", shown.link(SettingsTarget.RAW).description)
+        assertEquals("Developer & advanced, Log, mailbox, feeds, your ID, raw tools", shown.link(SettingsTarget.RAW).description)
         assertEquals("Terms of use", shown.link(SettingsTarget.TERMS).description)
     }
 
@@ -275,9 +215,13 @@ class SettingsModelTest {
         for (id in SettingsMsg.values()) assertTrue(id.resource, SettingsXmlTexts.has(id.resource))
         for (id in SettingsPlural.values()) assertTrue(id.resource, SettingsXmlTexts.has(id.resource))
         // Every text of the place's own file is used: by the model, or by the screen itself.
-        val screenOnly = setOf("settings_id_copied", "settings_id_clip", "settings_busy", "settings_not_saved", "settings_back",
-            "settings_log_title", "settings_log_empty",
-            "settings_log_off")
+        val screenOnly = setOf(
+            "settings_id_copied", "settings_id_clip", "settings_busy", "settings_not_saved", "settings_back",
+            "settings_log_title", "settings_log_empty", "settings_log_off",
+            "settings_public_key", "settings_public_key_copy", "settings_public_key_copied", "settings_public_key_clip",
+            "settings_secure_sessions", "settings_saved_outgoing", "settings_saved_incoming",
+            "settings_connection_settings", "settings_connection_settings_text",
+        )
         val used = SettingsMsg.values().map { it.resource } + SettingsPlural.values().map { it.resource }
         assertEquals(emptySet<String>(), SettingsXmlTexts.ownStrings + SettingsXmlTexts.ownPlurals - used.toSet() - screenOnly)
     }

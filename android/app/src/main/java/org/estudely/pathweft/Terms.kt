@@ -55,6 +55,31 @@ internal object Terms {
     /** A longer address could be too much for one hand-over between apps; the extras then carry the text alone. */
     const val LONGEST_MAIL_ADDRESS = 100_000
 
+    /** Every field of an outgoing report-by-mail intent, kept pure so JVM tests can check it directly. */
+    internal data class MailIntentSpec(
+        val action: String,
+        val dataUri: String,
+        val email: String,
+        val subject: String,
+        val body: String,
+        val flags: Int,
+    )
+
+    /**
+     * Build the report mail specification. Subject and body stand in both the RFC 6068 `mailto:` address
+     * (Fastmail reads only the address) and the standard extras (others read only the extras).
+     * [Intent.FLAG_ACTIVITY_NEW_TASK] launches the mail client in its own task so cold-starting apps such
+     * as Fastmail do not get embedded inside Pathweft's task stack.
+     */
+    fun mailIntentSpec(subject: String, body: String): MailIntentSpec = MailIntentSpec(
+        action = Intent.ACTION_SENDTO,
+        dataUri = mailAddress(subject, body),
+        email = CONTACT,
+        subject = subject,
+        body = body,
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK,
+    )
+
     /** The mailto: address with subject and text inside, encoded as RFC 6068 says: some mail apps read only this. */
     fun mailAddress(subject: String, body: String): String {
         // URLEncoder writes for web forms: there a space is "+", which mail apps would show as it is.
@@ -145,10 +170,12 @@ internal class TermsDialogs(private val activity: Activity) {
         val subject = activity.getString(R.string.report_subject)
         val body = activity.getString(
             if (nearby) R.string.report_body_nearby else R.string.report_body, message.orEmpty(), details)
-        return Intent(Intent.ACTION_SENDTO, Uri.parse(Terms.mailAddress(subject, body)))
-            .putExtra(Intent.EXTRA_EMAIL, arrayOf(Terms.CONTACT))
-            .putExtra(Intent.EXTRA_SUBJECT, subject)
-            .putExtra(Intent.EXTRA_TEXT, body)
+        val spec = Terms.mailIntentSpec(subject, body)
+        return Intent(spec.action, Uri.parse(spec.dataUri))
+            .addFlags(spec.flags)
+            .putExtra(Intent.EXTRA_EMAIL, arrayOf(spec.email))
+            .putExtra(Intent.EXTRA_SUBJECT, spec.subject)
+            .putExtra(Intent.EXTRA_TEXT, spec.body)
     }
 
     private fun write(about: String?, message: String?, nearby: Boolean, started: () -> Unit) {

@@ -118,7 +118,7 @@ internal object ContactBlocks {
             append("\n\nTheir mailbox deposit label will also be removed at your relay so it stops holding copies from them.")
         }
         append("\n\nMessages you saved to send to them that are still waiting will be cancelled, and sending to them is refused while they are blocked.")
-        append("\n\nMessages already in your inbox stay untouched. You can unblock them later. Internet chat will need a new invite.")
+        append("\n\nMessages already in your inbox stay untouched. You can unblock them later. To reach them over the internet again, you will need a new invite.")
     }
 
     fun unblockConfirmMessage(entry: Entry): String = buildString {

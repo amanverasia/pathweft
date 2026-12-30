@@ -30,7 +30,7 @@
     <string name="network_map_nobody_added_body">Meet in person and scan each other’s card, or send an internet invite.</string>
     <string name="network_map_relay_sentence">Relays do not tell who is online. Messages wait there until the other phone looks.</string>
     <string name="network_map_cloud_title">Internet relays</string>
-    <string name="network_map_cloud_off">Internet chat is off</string>
+    <string name="network_map_cloud_off">Internet is off</string>
     <string name="network_map_card_hops">%1$d hops, through %2$s’s phone.</string>
     <string name="network_map_card_hops_estimated">%1$d hops, probably through %2$s’s phone.</string>
     <string name="network_map_card_range">%1$d–%2$d hops, through %3$s’s phone.</string>

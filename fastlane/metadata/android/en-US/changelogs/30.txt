@@ -1,0 +1,1 @@
+Texts should arrive faster over weak Bluetooth links and when another Pathweft phone is nearby. Settings is tidier: Mailbox, Feeds and Your ID moved to Developer & advanced, and buttons that appeared twice are gone. “Internet chat” is now simply called “Internet”.

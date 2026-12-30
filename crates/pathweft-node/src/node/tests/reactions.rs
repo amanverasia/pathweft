@@ -665,7 +665,10 @@ async fn internet_only_features_and_reactions_arrive() {
 
     // Exchange hellos over the internet first so texts seal on the forward-secrecy session.
     wait_until(
-        || a.node().status()["hello_received"] == 1 && b.node().status()["hello_received"] == 1,
+        || {
+            a.node().status()["hello_received"].as_u64().unwrap_or(0) >= 1
+                && b.node().status()["hello_received"].as_u64().unwrap_or(0) >= 1
+        },
         "hellos over internet",
     )
     .await;
@@ -765,7 +768,10 @@ async fn internet_direct_sends_stop_after_block_or_internet_off() {
         .unwrap();
 
     wait_until(
-        || a.node().status()["hello_received"] == 1 && b.node().status()["hello_received"] == 1,
+        || {
+            a.node().status()["hello_received"].as_u64().unwrap_or(0) >= 1
+                && b.node().status()["hello_received"].as_u64().unwrap_or(0) >= 1
+        },
         "hellos over internet",
     )
     .await;

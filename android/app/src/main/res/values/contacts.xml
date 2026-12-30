@@ -1,5 +1,4 @@
 <resources>
-    <string name="contacts_title">Contacts</string>
     <string name="contacts_block_action">Block</string>
     <string name="contacts_unblock_action">Unblock</string>
     <string name="contact_name_hint">Name</string>

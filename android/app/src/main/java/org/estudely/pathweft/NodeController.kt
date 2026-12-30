@@ -87,6 +87,9 @@ object NodeController {
     @Volatile var oldIdentity = false
         private set
 
+    /** Directory holding plain internet chat settings files (`settings.json`, `forgotten`), or null before init. */
+    internal fun internetDirectory(): File? = if (::directory.isInitialized) File(directory, "internet") else null
+
     @Synchronized fun initialize(context: Context) {
         if (::app.isInitialized) return
         app = context.applicationContext as Application
@@ -499,9 +502,6 @@ object NodeController {
     fun events(): JSONArray = synchronized(history) { history.all() }
 
     fun receivedTexts(): JSONArray = synchronized(history) { history.receivedTexts() }
-
-    fun formattedReceivedTexts(limit: Int = EventHistory.DEFAULT_DISPLAY_LIMIT): String =
-        synchronized(history) { history.formatReceived(limit) }
 
     internal fun internetAsk(command: String, payload: JSONObject = JSONObject(), done: (JSONObject) -> Unit) {
         require(command.startsWith("internet_"))

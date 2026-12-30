@@ -57,7 +57,8 @@ internal class DirectFixture {
     }
 
     fun install(context: Context) {
-        TestingTelemetry.requiredForTest = false
+        // E-120: the required-mode testing-data row replaces the legacy optional switch.
+        TestingTelemetry.requiredForTest = true
         DeliveryCheckKey.appKeyForTest = "0123456789abcdef0123456789abcdef"
         DeliveryCheck.bridgeForTest = delivery
         DeliveryCheck.contactNamesForTest = mapOf("id_bea" to "Bea", "id_dev" to "Dev")

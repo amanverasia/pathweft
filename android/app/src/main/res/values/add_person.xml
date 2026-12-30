@@ -3,8 +3,8 @@
     <string name="add_person_together_text">Scan each other’s code. The safest way.</string>
     <string name="add_person_far_title">We’re far apart</string>
     <string name="add_person_far_on_text">Send an invite link in any app.</string>
-    <string name="add_person_far_off_text">Send an invite link. Turns on internet chat.</string>
-    <string name="add_person_far_wait_text">Send an invite link. Works when internet chat shows On.</string>
+    <string name="add_person_far_off_text">Send an invite link. Turns on Internet in Pathweft.</string>
+    <string name="add_person_far_wait_text">Send an invite link. Works when Internet shows On.</string>
     <string name="add_person_got_invite_title">I got an invite</string>
     <string name="add_person_got_invite_text">Open the link they sent, or paste their message here.</string>
     <string name="add_person_review">Review</string>
@@ -26,8 +26,8 @@
     <string name="add_sheet_also_title">Also chat over the internet</string>
     <string name="add_sheet_also_on_named">So you can keep writing when you’re apart. Sets itself up once %1$s has added you too.</string>
     <string name="add_sheet_also_on">So you can keep writing when you’re apart. Sets itself up once you have both added each other.</string>
-    <string name="add_sheet_also_off_named">Turns on internet chat. You can also do this later on %1$s’s page.</string>
-    <string name="add_sheet_also_off">Turns on internet chat. You can also do this later on their page.</string>
+    <string name="add_sheet_also_off_named">Turns on Internet in Pathweft. You can also do this later on %1$s’s page.</string>
+    <string name="add_sheet_also_off">Turns on Internet in Pathweft. You can also do this later on their page.</string>
 
     <string name="add_person_nearby">In person</string>
     <string name="add_person_scan_title">Scan a QR code</string>

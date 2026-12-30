@@ -687,7 +687,8 @@ async fn secure_recovery_and_reset_use_the_same_session() {
         .await
         .unwrap();
     wait_for(|| {
-        a.node().status()["hello_received"] == 1 && b.node().status()["hello_received"] == 1
+        a.node().status()["hello_received"].as_u64().unwrap_or(0) >= 1
+            && b.node().status()["hello_received"].as_u64().unwrap_or(0) >= 1
     })
     .await;
     let mut count = 0;
@@ -1413,7 +1414,8 @@ async fn group_internet_secure_and_block() {
         .await
         .unwrap();
     wait_for(|| {
-        a.node().status()["hello_received"] == 1 && b.node().status()["hello_received"] == 1
+        a.node().status()["hello_received"].as_u64().unwrap_or(0) >= 1
+            && b.node().status()["hello_received"].as_u64().unwrap_or(0) >= 1
     })
     .await;
     let endpoint = b
@@ -1699,7 +1701,8 @@ async fn group_internet_secure_gates_and_maximum_wrap() {
         .await
         .unwrap();
     wait_for(|| {
-        a.node().status()["hello_received"] == 1 && b.node().status()["hello_received"] == 1
+        a.node().status()["hello_received"].as_u64().unwrap_or(0) >= 1
+            && b.node().status()["hello_received"].as_u64().unwrap_or(0) >= 1
     })
     .await;
     let src = &a.node().state;
@@ -2651,7 +2654,8 @@ async fn store_pair(
     ia.enable(lab.clone()).await.unwrap();
     ib.enable(lab).await.unwrap();
     wait_for(|| {
-        a.node().status()["hello_received"] == 1 && b.node().status()["hello_received"] == 1
+        a.node().status()["hello_received"].as_u64().unwrap_or(0) >= 1
+            && b.node().status()["hello_received"].as_u64().unwrap_or(0) >= 1
     })
     .await;
     (a, b, ia, ib, sa, sb, rb)
@@ -3926,7 +3930,8 @@ async fn offer_pair(
     b.start_direct(&[&a], true).await;
     a.start_direct(&[&b], true).await;
     wait_for(|| {
-        a.node().status()["hello_received"] == 1 && b.node().status()["hello_received"] == 1
+        a.node().status()["hello_received"].as_u64().unwrap_or(0) >= 1
+            && b.node().status()["hello_received"].as_u64().unwrap_or(0) >= 1
     })
     .await;
     let id = queue_text(a.node(), b.id).await;
@@ -4144,7 +4149,8 @@ async fn offer_to_unenrolled_phone_commits_ratchet_and_activates_after_enroll() 
     b.start_direct(&[&a], true).await;
     a.start_direct(&[&b], true).await;
     wait_for(|| {
-        a.node().status()["hello_received"] == 1 && b.node().status()["hello_received"] == 1
+        a.node().status()["hello_received"].as_u64().unwrap_or(0) >= 1
+            && b.node().status()["hello_received"].as_u64().unwrap_or(0) >= 1
     })
     .await;
     let id = queue_text(a.node(), b.id).await;
@@ -4356,4 +4362,181 @@ async fn a_long_text_goes_over_mock_relays_as_parts_in_order() {
     sender.stop().await;
     a.stop().await;
     b.stop().await;
+}
+
+/// E-123 (3): eight offline internet contacts holding all Hello offer slots must yield the oldest
+/// slot to a reachable contact when it needs an offer, and the evicted offline internet contact
+/// must not thrash back into the outbox on subsequent driver passes.
+#[tokio::test]
+async fn eight_offline_internet_contacts_yield_to_reachable_contact_without_thrashing() {
+    let relays = [Mock::new().await];
+    let mut a = Peer::new("a");
+    let mut c = Peer::new("c");
+    let offline: Vec<Peer> = (0..HELLO_MAX_LIVE)
+        .map(|i| Peer::new(&format!("off{i}")))
+        .collect();
+    c.start_custom(
+        vec![a.key],
+        vec![Route {
+            destination: a.id,
+            via: a.addr,
+            expected_peer: None,
+        }],
+        false,
+    )
+    .await;
+    // First give C an offered & confirmed key on A while C has changing keys off, so C has
+    // `never_offered() == false` and `peer_speaks_protocol == false`.
+    a.start_direct(&[&c], true).await;
+    wait_for(|| {
+        c.node().status()["hello_ignored"] == 1
+            && a.node()
+                .state
+                .sessions
+                .as_ref()
+                .unwrap()
+                .view(c.id)
+                .newest_acked
+            && a.node()
+                .state
+                .outbox
+                .lock()
+                .unwrap()
+                .hello_entries(outbox::now_ms().unwrap())
+                .is_empty()
+    })
+    .await;
+    a.stop().await;
+
+    // Restart A with the 8 offline internet contacts + C, all without nearby routes initially.
+    let mut contacts: Vec<PublicKey> = offline.iter().map(|p| p.key).collect();
+    contacts.push(c.key);
+    a.start_custom(contacts, Vec::new(), true).await;
+    a.node()
+        .state
+        .hello_preempt_min_age_ms
+        .store(0, Ordering::Relaxed);
+
+    // Wire valid internet routes for all 8 offline contacts so `internet_direct_allowed` is true
+    // for every one of them even though none of them is online.
+    let pairs: Vec<(PeerRoute, Target)> = offline
+        .iter()
+        .map(|peer| {
+            let (secret, remote) = TransportMasterSecret::generate()
+                .derive(a.id, Purpose::Pairwise(peer.id), 1)
+                .unwrap();
+            (
+                PeerRoute {
+                    receiving_secret: secret.clone(),
+                    sender_transport_key: remote,
+                    sender_public_key: peer.key,
+                },
+                Target {
+                    recipient: remote,
+                    signer: secret,
+                    relays: relays.iter().map(Mock::url).collect(),
+                },
+            )
+        })
+        .collect();
+    let mut service = InternetService::new(
+        a.node(),
+        Store::new(&a.dir.0, *a.id.as_bytes()),
+        Arc::new(StaticRoutes {
+            version: 1,
+            group_copies: true,
+            delay: 0,
+            pairs,
+        }),
+        now,
+    );
+    service
+        .enable(settings(&relays, Default::default()))
+        .await
+        .unwrap();
+
+    // All 8 offline internet contacts hold all 8 offer slots and have active internet bindings.
+    let live_recipients = |peer: &Peer| -> HashSet<NodeId> {
+        peer.node()
+            .state
+            .outbox
+            .lock()
+            .unwrap()
+            .hello_entries(outbox::now_ms().unwrap())
+            .into_iter()
+            .filter(|entry| entry.live)
+            .map(|entry| entry.recipient)
+            .collect()
+    };
+    wait_for(|| live_recipients(&a).len() == HELLO_MAX_LIVE).await;
+    for peer in &offline {
+        assert!(a.node().state.internet_direct_allowed(peer.id));
+    }
+    assert!(!live_recipients(&a).contains(&c.id));
+
+    let oldest_offline = a
+        .node()
+        .state
+        .outbox
+        .lock()
+        .unwrap()
+        .hello_entries(outbox::now_ms().unwrap())
+        .into_iter()
+        .filter(|entry| entry.live)
+        .min_by_key(|entry| (entry.created_at_ms, entry.id))
+        .unwrap()
+        .recipient;
+
+    // Bring C in reach: C preempts the oldest offline internet contact's slot and gets its offer.
+    let routed = a
+        .node()
+        .request(Request::Route {
+            to: c.id,
+            via: c.addr,
+            expected_peer: None,
+        })
+        .await;
+    assert!(routed.ok, "{:?}", routed.error);
+    wait_for(|| {
+        c.node().status()["hello_ignored"] == 2
+            && !live_recipients(&a).contains(&c.id)
+            && !live_recipients(&a).contains(&oldest_offline)
+    })
+    .await;
+    let preempted = a.events_named("hello_preempted");
+    assert_eq!(preempted.len(), 1, "{preempted:?}");
+    assert_eq!(preempted[0]["details"]["contact"], json!(oldest_offline));
+    assert_eq!(preempted[0]["details"]["for"], json!(c.id));
+
+    // Subsequent passes (even with min_age = 0 and stale_ms = 0) must NOT rotate the evicted
+    // offline internet contact back in or thrash among the remaining offline internet contacts.
+    a.node().state.hello_stale_ms.store(0, Ordering::Relaxed);
+    let queued_after_c = a
+        .events_named("queued")
+        .into_iter()
+        .filter(|e| e["details"]["kind"] == "hello")
+        .count();
+    for _ in 0..3 {
+        a.node()
+            .state
+            .hello_pass(outbox::now_ms().unwrap(), std::time::Instant::now())
+            .await
+            .unwrap();
+    }
+    let queued_later = a
+        .events_named("queued")
+        .into_iter()
+        .filter(|e| e["details"]["kind"] == "hello")
+        .count();
+    assert_eq!(
+        queued_later, queued_after_c,
+        "evicted offline internet contact must not thrash back into the outbox"
+    );
+    assert_eq!(a.events_named("hello_preempted").len(), 1);
+    assert_eq!(live_recipients(&a).len(), HELLO_MAX_LIVE - 1);
+    assert!(!live_recipients(&a).contains(&oldest_offline));
+
+    service.stop().await;
+    a.stop().await;
+    c.stop().await;
 }

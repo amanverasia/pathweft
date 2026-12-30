@@ -104,6 +104,7 @@ internal class InternetSettingsActivity : InternetPage() {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        CheckPrefs.init(this)
         if (state?.containsKey("advanced") == true) advancedChoice = state.getBoolean("advanced")
         setHeadTitle(R.string.settings_internet)
     }
@@ -154,14 +155,17 @@ internal class InternetSettingsActivity : InternetPage() {
                     }
                     return@ifOpen
                 }
+                val running = NodeController.running || PathweftService.active
+                val offlineOn = if (running) false else CheckPrefs.internetOfflineOn(NodeController.internetDirectory())
                 // Ignore unrelated chat traffic so it cannot reset TalkBack focus.
                 val visible = JSONObject(result.toString()).apply {
                     remove("messages")
                     remove("contacts")
+                    put("_offline_on", offlineOn)
                 }.toString()
                 if (visible != last) {
                     last = visible
-                    render(InternetModel(result))
+                    render(InternetModel(result), offlineOn)
                 } else refreshTimes.forEach { it() }
             }
         }
@@ -190,20 +194,33 @@ internal class InternetSettingsActivity : InternetPage() {
         return detail to spoken
     }
 
-    private fun render(model: InternetModel) {
+    private fun render(model: InternetModel, offlineOn: Boolean) {
         current = model
         setHeadTitle(R.string.settings_internet)
         fun change(command: String, body: JSONObject) = internetChange(command, body, ::refresh)
         fun configure(key: String, value: Boolean) = change("internet_configure", JSONObject().put(key, value))
-        fun toggleInternet(on: Boolean) = configure("enabled", on)
+        fun toggleInternet(on: Boolean) {
+            CheckPrefs.saveInternetChoice(on)
+            last = ""
+            configure("enabled", on)
+        }
         val relays = model.relays.map { row ->
             val (detail, _) = relayDetail(model, row)
             InternetRelayInput(row.getString("host"), row.getString("url"), detail,
                 row.optString("source") == "custom", model.verdict(row))
         }
+        val running = NodeController.running || PathweftService.active
+        val rowState = SettingsModel.resolveInternetState(
+            running = running,
+            model = model,
+            liveLabel = internetLabel(model),
+            stoppedLabel = getString(R.string.internet_stopped),
+            offlineOn = { offlineOn },
+        )
+        val effectiveState = if (!model.enabled && rowState.on) "stopped" else model.state
         val input = InternetPageInput(
-            enabled = model.enabled, state = model.state, stateText = internetLabel(model),
-            attention = model.attention, needsEnrollment = model.state == "needs_enrollment",
+            enabled = rowState.on, state = effectiveState, stateText = rowState.text,
+            attention = rowState.attention, needsEnrollment = model.state == "needs_enrollment",
             customOnly = model.data.optBoolean("custom_only"),
             relays = relays, advancedOpen = advancedChoice)
         val texts = ResourceInternetPageTexts(resources)
@@ -390,6 +407,7 @@ internal class InternetSettingsActivity : InternetPage() {
     }
 
     private fun reset(enroll: Boolean) {
+        CheckPrefs.saveInternetChoice(enroll)
         internetCall("internet_reset", JSONObject().put("enroll", enroll)) {
             last = ""
             shownItems = emptyList()

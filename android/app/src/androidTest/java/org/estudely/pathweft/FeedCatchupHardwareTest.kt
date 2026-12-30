@@ -33,7 +33,7 @@ class FeedCatchupHardwareTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context = instrumentation.targetContext
     // A person agrees to the terms before the network can start (Terms.kt); these tests start it.
-    init { Terms.agree(context) }
+    init { Terms.agree(context); Guide.markSeen(context) }
     private val device = UiDevice.getInstance(instrumentation)
     private val packageName = context.packageName
 
@@ -94,12 +94,14 @@ class FeedCatchupHardwareTest {
     private fun grantStartPermissions() {
         if (Build.VERSION.SDK_INT >= 33) instrumentation.uiAutomation.grantRuntimePermission(packageName, Manifest.permission.POST_NOTIFICATIONS)
         if (Build.VERSION.SDK_INT >= 37) instrumentation.uiAutomation.grantRuntimePermission(packageName, LOCAL_NETWORK)
+        if (Build.VERSION.SDK_INT >= 31) listOf(BlePermissions.CONNECT, BlePermissions.ADVERTISE, BlePermissions.SCAN)
+            .forEach { instrumentation.uiAutomation.grantRuntimePermission(packageName, it) }
     }
 
     private fun launch() {
         context.startActivity(Intent(context, SettingsActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
-        assertTrue(device.wait(Until.hasObject(By.res(packageName, "start_network")), 10_000))
+        assertTrue(device.wait(Until.hasObject(By.res(packageName, "raw_settings_title")), 10_000))
     }
 
     private fun awaitRunning(running: Boolean) {
@@ -107,15 +109,23 @@ class FeedCatchupHardwareTest {
         await("running=$running", 20) { if (running) allowPrompts(); NodeController.running == running && PathweftService.active == running }
     }
 
+    private fun switchNetworkThroughUi(on: Boolean) {
+        context.startActivity(Intent(context, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
+        assertTrue(device.wait(Until.hasObject(By.res(packageName, "network_switch")), 10_000))
+        view("network_switch").click()
+        awaitRunning(on)
+    }
+
     private fun startNetworkFromUi() {
-        view("start_network").click()
-        awaitRunning(true)
+        switchNetworkThroughUi(true)
         await("feeds in node status", 15) { NodeController.snapshot.optJSONObject("feeds") != null }
+        launch()
     }
 
     private fun stopNetworkFromUi() {
-        view("stop_network").click()
-        awaitRunning(false)
+        switchNetworkThroughUi(false)
+        launch()
     }
 
     private fun request(operation: String, payload: JSONObject = JSONObject()): JSONObject {

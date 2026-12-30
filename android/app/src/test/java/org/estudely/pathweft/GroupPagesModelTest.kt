@@ -160,7 +160,7 @@ class GroupPagesModelTest {
         val on = InternetModel(JSONObject().put("enabled", true).put("state", "on").put("contacts", contacts))
         assertEquals(emptyList<GroupPagesModel.GroupNote>(), notes(on))
         val off = InternetModel(JSONObject().put("enabled", false).put("state", "off").put("contacts", contacts))
-        val offNote = GroupPagesModel.GroupNote("Turn on internet chat to reach members who are far away.", true)
+        val offNote = GroupPagesModel.GroupNote("Turn on Internet in Settings to reach members who are far away.", true)
         assertEquals(listOf(offNote), notes(off))
         // "Turn on" only when the person turned internet chat off: a network that waits, has no relay or is starting
         // still has it on, so the note would be wrong.

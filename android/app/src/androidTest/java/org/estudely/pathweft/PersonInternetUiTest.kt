@@ -60,14 +60,14 @@ class PersonInternetUiTest {
 
     @Test fun activeIsAPlainRowWithStop() {
         open(PersonInput.InternetCardInput("active", enabled = true))
-        find(By.text("Internet chat"))
+        find(By.text("Internet"))
         find(By.text("On · renews by itself"))
         assertTrue(find(By.text("Stop")).isEnabled)
     }
 
     @Test fun settingUpHasNoButton() {
         open(PersonInput.InternetCardInput("setting_up", enabled = true))
-        find(By.text("Setting up internet chat…"))
+        find(By.text("Setting up Internet…"))
         find(By.text("Usually a few seconds. Nearby chat works meanwhile."))
         assertFalse(device.hasObject(By.text("Stop")))
     }
@@ -81,20 +81,20 @@ class PersonInternetUiTest {
 
     @Test fun stoppedOffersSetUp() {
         open(PersonInput.InternetCardInput("stopped", enabled = true))
-        find(By.text("Internet chat is stopped with Anna"))
+        find(By.text("Reaching Anna over the internet is stopped"))
         assertTrue(find(By.text("Set up")).isEnabled)
     }
 
     @Test fun internetOffOffersTurnOn() {
         open(PersonInput.InternetCardInput(null, enabled = false))
         find(By.text("Also chat over the internet"))
-        find(By.text("Turns on internet chat first."))
+        find(By.text("Turns on Internet in Pathweft first."))
         assertTrue(find(By.text("Turn on")).isEnabled)
     }
 
     @Test fun waitingForContactNamesThePerson() {
         open(PersonInput.InternetCardInput("waiting_for_contact", enabled = true))
-        find(By.text("Sets itself up when Anna turns on internet chat and you are near each other. An older Pathweft needs an update first."))
+        find(By.text("Sets itself up when Anna turns on Internet and you are near each other. An older Pathweft needs an update first."))
     }
 
     companion object {

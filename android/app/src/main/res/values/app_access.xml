@@ -7,15 +7,6 @@
         <item quantity="one">Approved · %1$d contact</item>
         <item quantity="other">Approved · %1$d contacts</item>
     </plurals>
-    <plurals name="app_access_count_pending">
-        <item quantity="one">%1$d pending</item>
-        <item quantity="other">%1$d pending</item>
-    </plurals>
-    <plurals name="app_access_count_approved">
-        <item quantity="one">%1$d approved</item>
-        <item quantity="other">%1$d approved</item>
-    </plurals>
-    <string name="app_access_button_summary">App access · %1$s</string>
     <string name="app_access_row">%1$s\n%2$s</string>
     <string name="app_access_review_message">This app is requesting access to its own channel. Choose the contacts it can send to and receive from.</string>
     <string name="app_access_manage_message">Change which contacts this app can message, or revoke its access.</string>

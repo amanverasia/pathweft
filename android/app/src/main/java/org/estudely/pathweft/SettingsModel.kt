@@ -1,10 +1,8 @@
 package org.estudely.pathweft
 
-import org.json.JSONObject
-
 /*
  * What the Settings place shows (D-56, mine/settings-*.png): the switches, the rows that lead on, and at the end what
- * Google Play asks for and the version. Worked out from the saved settings, the node's status and what was read. No
+ * Google Play asks for and the version. Worked out from what was read. No
  * Android types: SettingsPlaceActivity only draws the result, and SettingsModelTest checks every state.
  */
 
@@ -16,18 +14,12 @@ internal enum class KeepRunningState { BACKGROUND_RESTRICTED, MAY_PAUSE, ALLOWED
 
 /** Where a row leads. */
 // delivery check (D-94): DELIVERY_CHECK_SENT
-internal enum class SettingsTarget { BLOCKED_PEOPLE, NEARBY, MAILBOX, INTERNET, FEEDS, YOUR_ID, RAW, GUIDE, REPORT, TERMS, PRIVACY, LICENCES, DELIVERY_CHECK_SENT }
+internal enum class SettingsTarget { BLOCKED_PEOPLE, NEARBY, INTERNET, RAW, GUIDE, REPORT, TERMS, PRIVACY, LICENCES, DELIVERY_CHECK_SENT }
 
 internal data class SettingsInput(
     /** The node runs. */
     val running: Boolean,
-    /** The saved settings of the node, as `NodeController.settings()` gives them. */
-    val settings: JSONObject,
-    /** The node's last `status` while it runs (`NodeController.snapshot`); null with the network off. */
-    val status: JSONObject? = null,
     val startByItself: Boolean = true,
-    /** This phone's node ID; empty while it is not known (not read yet, or an older identity waits). */
-    val ownId: String = "",
     /** How many people are blocked; null until the list was read. */
     val blocked: Int? = null,
     val version: String,
@@ -58,9 +50,6 @@ internal sealed interface SettingsItem {
 
     data class Toggle(override val key: String, val switch: SettingsSwitch, val title: String, val text: String, val on: Boolean) : SettingsItem
 
-    // delivery check (D-94)
-    data class DeliveryCheckToggle(override val key: String, val title: String, val text: String, val on: Boolean) : SettingsItem
-
     // iroh trial (D-97)
     data class DirectToggle(override val key: String, val title: String, val text: String, val on: Boolean) : SettingsItem
 
@@ -73,7 +62,7 @@ internal sealed interface SettingsItem {
     /** The "Keep Pathweft running" row: its text is what Android says about Pathweft in the background. */
     data class KeepRunning(override val key: String, val title: String, val text: String, val description: String, val attention: Boolean, val state: KeepRunningState) : SettingsItem
 
-    /** The split Internet chat row: the words open the page, the switch turns internet chat on or off. */
+    /** The split Internet row: the words open the page, the switch turns internet on or off. */
     data class InternetToggle(override val key: String, val title: String, val text: String, val description: String, val on: Boolean, val attention: Boolean) : SettingsItem
 
     /** Room between the rows of the design and the rows about the app. */
@@ -83,6 +72,14 @@ internal sealed interface SettingsItem {
 }
 
 internal data class SettingsScreen(val title: String, val items: List<SettingsItem>)
+
+/** Resolved display fields for the Internet chat row in Settings (E-125). */
+internal data class InternetRowState(
+    val text: String,
+    val on: Boolean,
+    val attention: Boolean,
+    val off: Boolean,
+)
 
 /** Every text of the place. The Android side reads them from `res/values/settings.xml`, and the few shared ones from their files. */
 internal enum class SettingsMsg(val resource: String) {
@@ -150,29 +147,21 @@ internal interface SettingsTexts {
 }
 
 internal object SettingsModel {
-    /** So many characters of the ID are shown; the rest is copied. */
-    private const val ID_SHOWN = 12
-
     fun build(input: SettingsInput, texts: SettingsTexts): SettingsScreen {
         val items = mutableListOf<SettingsItem>()
         items += toggles(input, texts)
         // Directly after the switches, before the delivery check row: what Android says about the background.
         items += keepRunning(input, texts)
-        // delivery check (D-94)
-        val delivery = DeliveryCheck.settingsItems(input.deliveryCheck, input.deliveryCheckTexts, input.deliveryCheckNowMs, input.deliveryCheckTimeZone)
-        items += delivery.take(1)
-        // iroh trial (D-97): directly under "Help test delivery".
+        // delivery check (D-94): required-mode non-toggle link row (E-120 removed the legacy toggle UI).
+        items += DeliveryCheck.settingsItems(input.deliveryCheck, input.deliveryCheckTexts, input.deliveryCheckNowMs, input.deliveryCheckTimeZone)
+        // iroh trial (D-97): directly under the testing data row.
         items += DirectCheck.settingsItems(input.deliveryCheck, input.directCheck, input.directCheckTexts,
             input.deliveryCheckTexts, input.deliveryCheckNowMs, input.deliveryCheckTimeZone, input.directCheckFailed)
-        items += delivery.drop(1)
-        // Below them: internet chat is a switch first, a page second.
+        // Below them: internet is a switch first, a page second.
         items += internetToggle(input, texts)
         items += link(SettingsTarget.BLOCKED_PEOPLE, texts.text(SettingsMsg.BLOCKED), blocked(input.blocked, texts), texts)
         // Always here, also with Nearby off, so it can be turned on again from here.
         items += link(SettingsTarget.NEARBY, texts.text(SettingsMsg.NEARBY), null, texts)
-        items += link(SettingsTarget.MAILBOX, texts.text(SettingsMsg.MAILBOX), mailbox(input, texts), texts)
-        items += link(SettingsTarget.FEEDS, texts.text(SettingsMsg.FEEDS), feeds(input, texts), texts)
-        items += yourId(input.ownId, texts)
         items += link(SettingsTarget.RAW, texts.text(SettingsMsg.RAW), texts.text(SettingsMsg.RAW_TEXT), texts)
         items += SettingsItem.Gap("gap")
         items += link(SettingsTarget.GUIDE, texts.text(SettingsMsg.GUIDE), null, texts)
@@ -217,6 +206,36 @@ internal object SettingsModel {
         return delivery to direct
     }
 
+    /**
+     * E-125: pick the Internet chat state to show in Settings. Before the first start (while
+     * Pathweft is off, or while starting before the node has answered with live status), show
+     * "On / Starts when Pathweft is on" when D-122 will enable it automatically, while still
+     * honoring an explicit user "Off" choice. [offlineOn] is evaluated lazily so running steady-state
+     * refreshes do not read disk or lock [CheckPrefs].
+     */
+    fun resolveInternetState(
+        running: Boolean,
+        model: InternetModel,
+        liveLabel: String,
+        stoppedLabel: String,
+        offlineOn: () -> Boolean,
+        hasLiveStatus: Boolean = running && model.data.has("state"),
+    ): InternetRowState {
+        if (hasLiveStatus || model.enabled || model.state == "needs_enrollment") {
+            return InternetRowState(
+                text = liveLabel,
+                on = model.enabled,
+                attention = model.attention,
+                off = !model.enabled && model.state == "off",
+            )
+        }
+        return if (offlineOn()) {
+            InternetRowState(text = stoppedLabel, on = true, attention = false, off = false)
+        } else {
+            InternetRowState(text = liveLabel, on = false, attention = false, off = true)
+        }
+    }
+
     private fun toggles(input: SettingsInput, texts: SettingsTexts): List<SettingsItem.Toggle> = listOf(
         Triple(SettingsSwitch.START_BY_ITSELF, SettingsMsg.START_BY_ITSELF, SettingsMsg.START_BY_ITSELF_TEXT),
         Triple(SettingsSwitch.SHOW_NAMES, SettingsMsg.SHOW_NAMES, SettingsMsg.SHOW_NAMES_TEXT),
@@ -253,40 +272,5 @@ internal object SettingsModel {
         count == null -> ""
         count <= 0 -> texts.text(SettingsMsg.NONE)
         else -> texts.plural(SettingsPlural.BLOCKED_PEOPLE, count, count)
-    }
-
-    /**
-     * The mailbox lives in the running node, so with the network off only one set up by hand in the raw settings is
-     * known. A redeemed mailbox without deposit labels takes nothing for anybody yet, which the owner must know.
-     */
-    private fun mailbox(input: SettingsInput, texts: SettingsTexts): String {
-        val byHand = input.settings.optJSONObject("mailbox_client") != null
-        if (!input.running) return texts.text(if (byHand) SettingsMsg.MAILBOX_RAW else SettingsMsg.WHEN_ON)
-        // The node's status always names it; a status without it is no status yet (or a failed one).
-        val status = input.status?.takeIf { it.has("mailbox_client") } ?: return ""
-        val account = MailboxAccount.parse(status.optJSONObject("mailbox_client"))
-        return when {
-            !account.configured -> texts.text(SettingsMsg.MAILBOX_NONE)
-            !account.redeemed -> texts.text(SettingsMsg.MAILBOX_RAW)
-            account.labels.isEmpty() -> texts.text(SettingsMsg.MAILBOX_NO_LABELS)
-            else -> texts.text(SettingsMsg.MAILBOX_ON)
-        }
-    }
-
-    /** The node's status counts the feeds that are followed; without feeds (`"enabled": false`) none can be. */
-    private fun feeds(input: SettingsInput, texts: SettingsTexts): String {
-        if (!input.running) return texts.text(SettingsMsg.WHEN_ON)
-        val feeds = input.status?.optJSONObject("feeds") ?: return ""
-        val followed = feeds.optInt("followed")
-        return if (followed <= 0) texts.text(SettingsMsg.NONE) else texts.plural(SettingsPlural.FEEDS_FOLLOWED, followed, followed)
-    }
-
-    private fun yourId(id: String, texts: SettingsTexts): SettingsItem.Link {
-        val title = texts.text(SettingsMsg.YOUR_ID)
-        if (id.isEmpty()) return link(SettingsTarget.YOUR_ID, title, texts.text(SettingsMsg.YOUR_ID_UNKNOWN), texts)
-        val start = id.take(ID_SHOWN)
-        val shown = if (id.length > ID_SHOWN) "$start…" else start
-        return link(SettingsTarget.YOUR_ID, title, texts.text(SettingsMsg.YOUR_ID_TEXT, shown), texts,
-            texts.text(SettingsMsg.YOUR_ID_SPOKEN, start))
     }
 }

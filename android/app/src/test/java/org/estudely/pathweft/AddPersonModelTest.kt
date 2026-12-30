@@ -77,10 +77,10 @@ class AddPersonModelTest {
         val far = rows[1].text
         assertEquals(when (model.state) {
             "on" -> "Send an invite link in any app."
-            "off" -> "Send an invite link. Turns on internet chat."
-            else -> "Send an invite link. Works when internet chat shows On."
+            "off" -> "Send an invite link. Turns on Internet in Pathweft."
+            else -> "Send an invite link. Works when Internet shows On."
         }, far)
-        assertEquals("Internet chat", rows.last().title)
+        assertEquals("Internet", rows.last().title)
         assertEquals(label, rows.last().text)
         assertEquals(if (attention) Tone.ATTENTION else Tone.NORMAL, rows.last().tone)
     }

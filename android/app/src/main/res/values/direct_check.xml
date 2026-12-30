@@ -20,7 +20,7 @@
     <string name="direct_check_off">For testers. Tries whether your phone and a contact’s phone can connect directly over the internet. That contact’s phone and a relay of the company number 0 see your phone’s IP addresses.</string>
     <string name="direct_check_on_last">On. Last test %1$s: %2$s.</string>
     <string name="direct_check_on_none">On. No test yet.</string>
-    <string name="direct_check_wait_internet">On. Waiting: needs Internet chat.</string>
+    <string name="direct_check_wait_internet">On. Waiting: needs Internet.</string>
     <string name="direct_check_wait_connection">On. Waiting for a connection you allow.</string>
     <string name="direct_check_wait_vpn">On. Paused while a VPN is on.</string>
     <string name="direct_check_wait_network_off">On. Turn Pathweft on first.</string>

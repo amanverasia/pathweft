@@ -4,7 +4,6 @@ package org.estudely.pathweft
 
 import android.app.Activity
 import android.app.AlertDialog
-import android.app.Dialog
 import android.content.Context
 import android.content.res.ColorStateList
 import android.content.res.Configuration
@@ -13,7 +12,6 @@ import android.graphics.Canvas
 import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.Path
-import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
@@ -25,9 +23,6 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
-import android.view.Window
-import android.view.WindowManager
-import android.widget.CheckBox
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -154,27 +149,13 @@ internal data class DeliveryCheckStatus(
 
 internal enum class DeliveryCheckMsg(val resource: String) {
     TITLE("delivery_check_title"),
-    OFF("delivery_check_off"),
-    ON_NOT_SENT("delivery_check_on_not_sent"),
-    ON_LAST_SENT("delivery_check_on_last_sent"),
-    ON_NO_NUMBER_NOT_SENT("delivery_check_on_no_number_not_sent"),
-    ON_NO_NUMBER_LAST_SENT("delivery_check_on_no_number_last_sent"),
     TODAY_AT("delivery_check_today_at"),
     YESTERDAY_AT("delivery_check_yesterday_at"),
     DATE_AT("delivery_check_date_at"),
     WHAT_IS_SENT("delivery_check_what_is_sent"),
-    ON_TITLE("delivery_check_on_title"),
     ON_P1("delivery_check_on_p1"),
     ON_P2("delivery_check_on_p2"),
-    ON_P3("delivery_check_on_p3"),
-    NOT_NOW("delivery_check_not_now"),
-    TURN_ON("delivery_check_turn_on"),
-    OFF_TITLE("delivery_check_off_title"),
-    OFF_BODY("delivery_check_off_body"),
-    OFF_DELETE("delivery_check_off_delete"),
     CANCEL("delivery_check_cancel"),
-    TURN_OFF("delivery_check_turn_off"),
-    FAILED("delivery_check_failed"),
     SENT_UNAVAILABLE("delivery_check_sent_unavailable"),
     SENT_NONE_YET("delivery_check_sent_none_yet"),
     SENT_HEADER_NUMBER("delivery_check_sent_header_number"),
@@ -242,27 +223,13 @@ internal interface DeliveryCheckTexts {
 
 internal val DELIVERY_CHECK_STRINGS: Map<DeliveryCheckMsg, Int> = mapOf(
     DeliveryCheckMsg.TITLE to R.string.delivery_check_title,
-    DeliveryCheckMsg.OFF to R.string.delivery_check_off,
-    DeliveryCheckMsg.ON_NOT_SENT to R.string.delivery_check_on_not_sent,
-    DeliveryCheckMsg.ON_LAST_SENT to R.string.delivery_check_on_last_sent,
-    DeliveryCheckMsg.ON_NO_NUMBER_NOT_SENT to R.string.delivery_check_on_no_number_not_sent,
-    DeliveryCheckMsg.ON_NO_NUMBER_LAST_SENT to R.string.delivery_check_on_no_number_last_sent,
     DeliveryCheckMsg.TODAY_AT to R.string.delivery_check_today_at,
     DeliveryCheckMsg.YESTERDAY_AT to R.string.delivery_check_yesterday_at,
     DeliveryCheckMsg.DATE_AT to R.string.delivery_check_date_at,
     DeliveryCheckMsg.WHAT_IS_SENT to R.string.delivery_check_what_is_sent,
-    DeliveryCheckMsg.ON_TITLE to R.string.delivery_check_on_title,
     DeliveryCheckMsg.ON_P1 to R.string.delivery_check_on_p1,
     DeliveryCheckMsg.ON_P2 to R.string.delivery_check_on_p2,
-    DeliveryCheckMsg.ON_P3 to R.string.delivery_check_on_p3,
-    DeliveryCheckMsg.NOT_NOW to R.string.delivery_check_not_now,
-    DeliveryCheckMsg.TURN_ON to R.string.delivery_check_turn_on,
-    DeliveryCheckMsg.OFF_TITLE to R.string.delivery_check_off_title,
-    DeliveryCheckMsg.OFF_BODY to R.string.delivery_check_off_body,
-    DeliveryCheckMsg.OFF_DELETE to R.string.delivery_check_off_delete,
     DeliveryCheckMsg.CANCEL to R.string.delivery_check_cancel,
-    DeliveryCheckMsg.TURN_OFF to R.string.delivery_check_turn_off,
-    DeliveryCheckMsg.FAILED to R.string.delivery_check_failed,
     DeliveryCheckMsg.SENT_UNAVAILABLE to R.string.delivery_check_sent_unavailable,
     DeliveryCheckMsg.SENT_NONE_YET to R.string.delivery_check_sent_none_yet,
     DeliveryCheckMsg.SENT_HEADER_NUMBER to R.string.delivery_check_sent_header_number,
@@ -943,32 +910,6 @@ internal class DeliveryCheckWorker(
         }
     }
 
-    fun switchOn(payload: JSONObject, onDone: (DeliveryCheckStatus) -> Unit) {
-        try {
-            executor.execute {
-                val appKey = appKeyProvider()
-                val bridge = bridgeProvider()
-                val status = try {
-                    if (!bridge.isRunning()) {
-                        CheckPrefs.saveDeliveryChoice(on = true, deleteResults = false)
-                        CheckPrefs.deliveryOfflineStatus(appKey)
-                    } else {
-                        val reply = bridge.checkSet(payload)
-                        val parsed = DeliveryCheckStatus.parse(reply, appKey)
-                        if (reply.optBoolean("ok", false)) CheckPrefs.clearDeliveryPending(parsed)
-                        parsed
-                    }
-                } catch (_: Throwable) {
-                    DeliveryCheckStatus.UNAVAILABLE
-                }
-                if (serviceActive) serviceStarted()
-                runCatching { onDone(status) }
-            }
-        } catch (_: Throwable) {
-            runCatching { onDone(DeliveryCheckStatus.UNAVAILABLE) }
-        }
-    }
-
     /**
      * Cancels any running upload immediately, waits on the single worker thread until it has
      * completely ended, then calls `check_set(on=false, delete_results=...)`. When
@@ -1048,6 +989,11 @@ internal class DeliveryCheckWorker(
                 val bridge = bridgeProvider()
                 if (!bridge.isRunning()) return DeliveryCheckRoundResult.ABORTED
                 val status = DeliveryCheckStatus.parse(bridge.checkStatus(), appKey)
+                if (!TestingTelemetry.required) {
+                    // E-120 pre-public-beta safeguard: no report uploads while testing data is not
+                    // required. A pending deletion of older results may still finish; it removes data.
+                    if (!status.deletePending) return DeliveryCheckRoundResult.NONE
+                }
                 if (!status.on && !status.deletePending) return DeliveryCheckRoundResult.NONE
 
                 var completed = 0
@@ -1063,6 +1009,10 @@ internal class DeliveryCheckWorker(
                     if (!nextReply.optBoolean("ok", false)) return DeliveryCheckRoundResult.FAILED
                     val next = nextReply.optJSONObject("result") ?: return DeliveryCheckRoundResult.FAILED
                     val action = next.optString("action", "none")
+                    if (!TestingTelemetry.required && action != "delete") {
+                        // Only deletions of old results may run while testing data is not required.
+                        return if (putsSucceeded > 0) DeliveryCheckRoundResult.UPLOADED else DeliveryCheckRoundResult.NONE
+                    }
                     if (action == "none" || action.isEmpty()) {
                         return if (putsSucceeded > 0) DeliveryCheckRoundResult.UPLOADED else DeliveryCheckRoundResult.NONE
                     }
@@ -1181,6 +1131,7 @@ internal class DeliveryCheckWorker(
         if (generation.get() != gen || pendingSwitchOff.get() > 0) {
             return@synchronized DeliveryCheckSendNowOutcome.CHECK_OFF
         }
+        if (!TestingTelemetry.required) return@synchronized DeliveryCheckSendNowOutcome.CHECK_OFF
         // The press itself clears the failure pause, before anything is asked of the node.
         backoff.reset()
         val appKey = appKeyProvider()
@@ -1332,6 +1283,10 @@ internal object DeliveryCheck {
                     TestingTelemetry.collectExitInfo(app)
                     TestingTelemetry.flushAsync(app, urgent = false)
                 }
+            } else {
+                // E-120 pre-public-beta safeguard: the toggle UI is gone. The node may load
+                // an earlier saved on=true from its own state file, so turn it off here.
+                runCatching { turnOffSavedDeliveryIfNotRequired(bridge) }
             }
             // E-116: apply any offline direct-test toggle BEFORE defaultOn() so an offline
             // turn-off is never overwritten by D-122.
@@ -1339,10 +1294,55 @@ internal object DeliveryCheck {
                 CheckPrefs.applyPending(bridge, directBridge) { triggerUrgentUpload() }
             }
             // D-122: after the testing data above, which the direct tests need to be on.
-            if (Terms.agreed(app) && !CheckPrefs.isDirectPending()) {
+            // E-120 safeguard: while testing data is not required, direct tests stay off too.
+            if (TestingTelemetry.required && Terms.agreed(app) && !CheckPrefs.isDirectPending()) {
                 runCatching { DirectCheck.defaultOn() }
             }
         }
+    }
+
+    /**
+     * E-120 pre-public-beta safeguard (D-136 / Opus 5.6), without an Android Context so the
+     * startup rule can be tested on the JVM. While [TestingTelemetry.required] is false, the
+     * delivery check must be off even if the node saved `on: true` in its own state file:
+     * ask it to switch off, retry like [DirectCheck.serviceStarted], and record each reply.
+     * Returns true when the node is off (or required is true, or the node is not running).
+     */
+    internal fun turnOffSavedDeliveryIfNotRequired(
+        bridge: DeliveryCheckBridge,
+        attempts: Int = 5,
+        waitMs: Long = 2_000,
+        sleeper: (Long) -> Boolean = { ms ->
+            try {
+                Thread.sleep(ms)
+                true
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                false
+            }
+        },
+    ): Boolean {
+        if (TestingTelemetry.required) return true
+        if (!bridge.isRunning()) return true
+        val appKey = DeliveryCheckKey.current()
+        for (attempt in 1..attempts) {
+            val raw = runCatching { bridge.checkStatus() }.getOrNull()
+            val result = raw?.takeIf { it.optBoolean("ok", false) }?.optJSONObject("result")
+            if (result == null) {
+                if (attempt < attempts && !sleeper(waitMs)) return false
+                continue
+            }
+            if (!result.optBoolean("on", false)) {
+                CheckPrefs.recordDelivery(DeliveryCheckStatus.parse(raw, appKey))
+                return true
+            }
+            val reply = runCatching { bridge.checkSet(buildSetPayload(on = false, deleteResults = false)) }.getOrNull()
+            if (reply != null) CheckPrefs.recordDelivery(DeliveryCheckStatus.parse(reply, appKey))
+            val after = reply?.takeIf { it.optBoolean("ok", false) }?.optJSONObject("result")
+            if (after != null && !after.optBoolean("on", false)) return true
+            if (attempt < attempts && !sleeper(waitMs)) return false
+        }
+        return false
     }
 
     fun triggerUrgentUpload() = worker.triggerUrgentUpload()
@@ -1420,7 +1420,7 @@ internal object DeliveryCheck {
                 runCatching {
                     val parsed = DeliveryCheckStatus.parse(testBridge.checkStatus(), appKey)
                     CheckPrefs.recordDelivery(parsed)
-                    parsed
+                    if (TestingTelemetry.required) parsed else DeliveryCheckStatus.UNAVAILABLE
                 }.getOrDefault(DeliveryCheckStatus.UNAVAILABLE)
             } else {
                 CheckPrefs.deliveryOfflineStatus(appKey)
@@ -1443,7 +1443,7 @@ internal object DeliveryCheck {
             NodeController.checkAsk("check_status") { reply ->
                 val parsed = DeliveryCheckStatus.parse(reply, appKey)
                 CheckPrefs.recordDelivery(parsed)
-                onDone(parsed)
+                onDone(if (TestingTelemetry.required) parsed else DeliveryCheckStatus.UNAVAILABLE)
             }
         }
         if (CheckPrefs.hasPending()) {
@@ -1501,14 +1501,6 @@ internal object DeliveryCheck {
         .put("app_version", appVersion)
         .put("delete_results", deleteResults)
 
-    fun turnOn(onDone: (DeliveryCheckStatus) -> Unit) {
-        worker.switchOn(buildSetPayload(on = true, deleteResults = false), onDone)
-    }
-
-    fun turnOff(deleteResults: Boolean, onDone: (DeliveryCheckStatus) -> Unit) {
-        worker.switchOff(buildSetPayload(on = false, deleteResults = deleteResults), deleteResults, afterDelete = false, onDone = onDone)
-    }
-
     // testing telemetry (D-118): wait until the immediate DELETE round finishes before calling onDone.
     fun turnOffAndDelete(onDone: (DeliveryCheckStatus) -> Unit) {
         worker.switchOff(buildSetPayload(on = false, deleteResults = true), deleteResults = true, afterDelete = true, onDone = onDone)
@@ -1561,204 +1553,11 @@ internal object DeliveryCheck {
                 ),
             )
         }
-        val title = texts.text(DeliveryCheckMsg.TITLE)
-        val subtitle = if (!status.on) {
-            texts.text(DeliveryCheckMsg.OFF)
-        } else {
-            val sent = status.lastUploadMs?.let { DeliveryCheckFormat.formatLastSent(it, nowMs, timeZone, texts) }
-            when {
-                status.testerDisplay.isNotEmpty() && sent != null ->
-                    texts.text(DeliveryCheckMsg.ON_LAST_SENT, status.testerDisplay, sent)
-                status.testerDisplay.isNotEmpty() ->
-                    texts.text(DeliveryCheckMsg.ON_NOT_SENT, status.testerDisplay)
-                sent != null ->
-                    texts.text(DeliveryCheckMsg.ON_NO_NUMBER_LAST_SENT, sent)
-                else ->
-                    texts.text(DeliveryCheckMsg.ON_NO_NUMBER_NOT_SENT)
-            }
-        }
-        val items = mutableListOf<SettingsItem>(
-            SettingsItem.DeliveryCheckToggle("switch:delivery_check", title, subtitle, status.on)
-        )
-        if (status.on) {
-            val sentTitle = texts.text(DeliveryCheckMsg.WHAT_IS_SENT)
-            items += SettingsItem.Link(
-                key = "row:delivery_check_sent",
-                target = SettingsTarget.DELIVERY_CHECK_SENT,
-                title = sentTitle,
-                text = null,
-                description = sentTitle,
-            )
-        }
-        return items
-    }
-}
-
-internal object DeliveryCheckDialogs {
-    private var openSheet: WeakReference<Dialog>? = null
-    private var openScroll: WeakReference<ScrollView>? = null
-    private var openColumn: WeakReference<LinearLayout>? = null
-
-    fun dismiss() {
-        openSheet?.get()?.let { if (it.isShowing) runCatching { it.dismiss() } }
-        openSheet = null
-        openScroll = null
-        openColumn = null
-    }
-
-    fun updateHeight(activity: Activity) {
-        val dialog = openSheet?.get() ?: return
-        val scrollView = openScroll?.get() ?: return
-        val column = openColumn?.get() ?: return
-        if (!dialog.isShowing) return
-        scrollView.post {
-            val spec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
-            column.measure(spec, spec)
-            val capped = (activity.resources.displayMetrics.heightPixels * 0.85).toInt()
-            scrollView.layoutParams = scrollView.layoutParams.apply {
-                height = if (column.measuredHeight > capped) capped else WRAP_CONTENT
-            }
-            dialog.window?.setLayout(MATCH_PARENT, WRAP_CONTENT)
-        }
-    }
-
-    /** Also used by the iroh trial's question (DirectCheck.kt). */
-    fun openBottomSheet(activity: Activity, windowTitle: String, buildInner: (Dialog, Look, LinearLayout) -> Unit, onDismiss: () -> Unit) {
-        if (activity.isFinishing || activity.isDestroyed) return
-        if (openSheet?.get()?.let { it.isShowing && it.ownerActivity?.isDestroyed == false } == true) return
-        val look = Look(activity)
-        val dialog = Dialog(activity).apply {
-            requestWindowFeature(Window.FEATURE_NO_TITLE)
-            setTitle(windowTitle)
-        }
-        openSheet = WeakReference(dialog)
-        dialog.setOwnerActivity(activity)
-
-        val handle = View(activity).apply {
-            background = GradientDrawable().apply { cornerRadius = look.dp(2f); setColor(look.none) }
-            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-        }
-        val inner = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
-        buildInner(dialog, look, inner)
-
-        val column = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(look.px(20f), look.px(12f), look.px(20f), look.px(20f))
-            addView(handle, LinearLayout.LayoutParams(look.px(32f), look.px(4f)).apply { bottomMargin = look.px(14f) })
-            addView(inner, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadii = floatArrayOf(look.dp(20f), look.dp(20f), look.dp(20f), look.dp(20f), 0f, 0f, 0f, 0f)
-                setColor(look.ground)
-            }
-        }
-        val scrollView = ScrollView(activity).apply { addView(column) }
-        openScroll = WeakReference(scrollView)
-        openColumn = WeakReference(column)
-        dialog.setContentView(scrollView)
-        dialog.window?.apply {
-            setLayout(MATCH_PARENT, WRAP_CONTENT)
-            setGravity(Gravity.BOTTOM)
-            setBackgroundDrawable(ColorDrawable(0))
-            @Suppress("DEPRECATION") addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
-            attributes = attributes.apply { dimAmount = 0.45f }
-        }
-        dialog.setOnDismissListener {
-            if (openSheet?.get() === dialog) {
-                openSheet = null
-                openScroll = null
-                openColumn = null
-            }
-            onDismiss()
-        }
-        dialog.show()
-        updateHeight(activity)
-    }
-
-    fun showTurnOnSheet(activity: Activity, onConfirm: () -> Unit, onDismiss: () -> Unit) {
-        val titleText = activity.getString(R.string.delivery_check_on_title)
-        openBottomSheet(activity, titleText, { dialog, look, inner ->
-            inner.addView(look.label(20f, look.ink, look.semibold).apply {
-                id = R.id.delivery_check_sheet_title
-                letterSpacing = -0.018f
-                text = titleText
-                look.heading(this)
-            })
-            val bodyText = listOf(
-                activity.getString(R.string.delivery_check_on_p1),
-                activity.getString(R.string.delivery_check_on_p2),
-                activity.getString(R.string.delivery_check_on_p3),
-            ).joinToString("\n\n")
-            inner.addView(look.internetRunning(look.soft).apply {
-                id = R.id.delivery_check_sheet_body
-                text = bodyText
-                setPadding(0, look.px(10f), 0, look.px(6f))
-            })
-            inner.addView(
-                look.internetFilledButton(activity, activity.getString(R.string.delivery_check_turn_on)) {
-                    dialog.dismiss()
-                    onConfirm()
-                }.apply { id = R.id.delivery_check_turn_on },
-                LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = look.px(16f) },
-            )
-            inner.addView(
-                look.internetTextButton(activity, activity.getString(R.string.delivery_check_not_now), look.live) {
-                    dialog.dismiss()
-                }.apply { id = R.id.delivery_check_not_now },
-                LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = look.px(4f) },
-            )
-        }, onDismiss)
-    }
-
-    fun showTurnOffSheet(
-        activity: Activity,
-        initialDeleteChecked: Boolean = true,
-        onDeleteCheckedChanged: (Boolean) -> Unit = {},
-        onConfirm: (deleteResults: Boolean) -> Unit,
-        onDismiss: () -> Unit,
-    ) {
-        val titleText = activity.getString(R.string.delivery_check_off_title)
-        openBottomSheet(activity, titleText, { dialog, look, inner ->
-            inner.addView(look.label(20f, look.ink, look.semibold).apply {
-                id = R.id.delivery_check_sheet_title
-                letterSpacing = -0.018f
-                text = titleText
-                look.heading(this)
-            })
-            inner.addView(look.internetRunning(look.soft).apply {
-                id = R.id.delivery_check_sheet_body
-                setText(R.string.delivery_check_off_body)
-                setPadding(0, look.px(10f), 0, look.px(10f))
-            })
-            val deleteBox = CheckBox(activity).apply {
-                id = R.id.delivery_check_delete_box
-                setText(R.string.delivery_check_off_delete)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
-                setTextColor(look.ink)
-                typeface = look.text
-                buttonTintList = ColorStateList.valueOf(look.live)
-                minimumHeight = look.px(48f)
-                setPadding(look.px(8f), look.px(8f), 0, look.px(8f))
-                isChecked = initialDeleteChecked
-                setOnCheckedChangeListener { _, checked -> onDeleteCheckedChanged(checked) }
-            }
-            inner.addView(deleteBox, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-            inner.addView(
-                look.internetFilledButton(activity, activity.getString(R.string.delivery_check_turn_off)) {
-                    val deleteResults = deleteBox.isChecked
-                    dialog.dismiss()
-                    onConfirm(deleteResults)
-                }.apply { id = R.id.delivery_check_turn_off },
-                LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = look.px(16f) },
-            )
-            inner.addView(
-                look.internetTextButton(activity, activity.getString(R.string.delivery_check_cancel), look.live) {
-                    dialog.dismiss()
-                }.apply { id = R.id.delivery_check_cancel },
-                LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = look.px(4f) },
-            )
-        }, onDismiss)
+        // E-120 pre-public-beta safeguard (D-136 / Opus 5.6): the legacy optional toggle UI and
+        // DeliveryCheckDialogs were removed. When TestingTelemetry.required is false, emit no rows;
+        // service start turns off any node-saved on state, readStatus/prefs never keep "on", the
+        // worker uploads no reports and DirectCheck.defaultOn() does not run.
+        return emptyList()
     }
 }
 

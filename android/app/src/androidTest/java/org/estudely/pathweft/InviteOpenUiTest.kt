@@ -115,7 +115,7 @@ class InviteOpenUiTest {
         val activity = openLink()
         assertSecure(activity)
         find("the invite title", By.textContains("Invite from"))
-        text("Internet chat is off. Relays will see your IP address and when you send or check, never the text.")
+        text("Internet is off in Pathweft. Relays will see your IP address and when you send or check, never the text.")
         text("Turn on")
         assertTrue("Connect is off while internet chat is off", !text("Connect").isEnabled)
     }
@@ -350,7 +350,7 @@ class InviteOpenUiTest {
         waitConnectEnabled()
         // And the poll still runs: a later status change reaches the page.
         InviteOpenActivity.pictureStatus = status("off", false)
-        text("Internet chat is off. Relays will see your IP address and when you send or check, never the text.")
+        text("Internet is off in Pathweft. Relays will see your IP address and when you send or check, never the text.")
     }
 
     @Test fun recreateWithAnErrorStaysOnTheError() {

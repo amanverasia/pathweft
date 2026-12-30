@@ -1,26 +1,12 @@
 <resources>
     <item name="bluetooth_status" type="id" />
     <item name="central_status" type="id" />
-    <item name="start_bluetooth" type="id" />
-    <item name="stop_bluetooth" type="id" />
     <item name="network_status" type="id" />
     <item name="public_identity" type="id" />
-    <item name="start_network" type="id" />
-    <item name="stop_network" type="id" />
     <item name="connection_settings" type="id" />
     <item name="settings_json" type="id" />
-    <item name="operation_result" type="id" />
-    <item name="recipient_id" type="id" />
-    <item name="message_text" type="id" />
-    <item name="send_message" type="id" />
-    <item name="queue_message" type="id" />
-    <item name="queue_mailbox" type="id" />
-    <item name="mailbox_deposit_label" type="id" />
     <item name="saved_outgoing" type="id" />
     <item name="saved_incoming" type="id" />
-    <item name="my_contact_card" type="id" />
-    <item name="add_contact" type="id" />
-    <item name="contacts" type="id" />
     <item name="contacts_screen_list" type="id" />
     <item name="contacts_active_list" type="id" />
     <item name="contacts_blocked_list" type="id" />
@@ -29,12 +15,10 @@
     <item name="contact_mailbox_drop_relay_key" type="id" />
     <item name="contact_mailbox_drop_address" type="id" />
     <item name="contact_mailbox_drop_label" type="id" />
-    <item name="app_access" type="id" />
     <item name="contact_card_input" type="id" />
     <item name="contact_code" type="id" />
     <item name="contact_name" type="id" />
     <item name="contact_rename" type="id" />
-    <item name="licenses" type="id" />
     <item name="licenses_text" type="id" />
     <item name="chat_delete" type="id" />
     <item name="scanner_preview" type="id" />
@@ -51,10 +35,7 @@
     <item name="catchup_relays" type="id" />
     <item name="catchup_relays_help" type="id" />
     <item name="catchup_relays_error" type="id" />
-    <item name="old_identity_status" type="id" />
-    <item name="old_identity_review" type="id" />
     <item name="secure_sessions" type="id" />
-    <item name="restart_notice" type="id" />
     <item name="restart_notices_clear" type="id" />
     <item name="secure_sessions_disabled" type="id" />
     <item name="restart_request_review" type="id" />
@@ -70,7 +51,6 @@
     <item name="mailbox_leave" type="id" />
     <item name="app_access_list" type="id" />
     <item name="app_inbox_space" type="id" />
-    <item name="chat_inbox" type="id" />
     <item name="inbox_root" type="id" />
     <item name="inbox_status" type="id" />
     <item name="inbox_new_chat" type="id" />
@@ -78,7 +58,6 @@
     <item name="inbox_invites" type="id" />
     <item name="inbox_row" type="id" />
     <item name="chat_delivery" type="id" />
-    <item name="groups" type="id" />
     <item name="groups_screen_root" type="id" />
     <item name="groups_create" type="id" />
     <item name="groups_refresh" type="id" />
@@ -133,9 +112,6 @@
     <item name="safe_scroll" type="id" />
     <item name="privacy_open" type="id" />
     <item name="terms_document" type="id" />
-    <item name="terms_of_use" type="id" />
-    <item name="privacy_policy" type="id" />
-    <item name="report_open" type="id" />
     <item name="contact_report" type="id" />
     <item name="group_report" type="id" />
     <item name="network_map" type="id" />

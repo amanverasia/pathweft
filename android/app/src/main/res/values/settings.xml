@@ -39,11 +39,11 @@
     <string name="settings_your_id_text">%1$s Tap to copy it</string>
     <string name="settings_your_id_spoken">Your ID, beginning %1$s. Tap to copy it.</string>
     <string name="settings_your_id_unknown">Not known yet</string>
-    <string name="settings_raw">Log, fixed routes and raw settings</string>
-    <string name="settings_raw_text">For finding faults and for developers</string>
+    <string name="settings_raw">Developer &amp; advanced</string>
+    <string name="settings_raw_text">Log, mailbox, feeds, your ID, raw tools</string>
     <string name="settings_row_spoken">%1$s, %2$s</string>
 
-    <!-- The log on the page "Log, fixed routes and raw settings" (RawLog.kt); its other lines are those of "Lately" on Network. -->
+    <!-- The log on the page "Developer & advanced" (RawLog.kt); its other lines are those of "Lately" on Network. -->
     <string name="settings_log_link_opened">Link opened over %1$s</string>
     <string name="settings_log_link_closed">Link closed over %1$s</string>
     <string name="settings_log_over_bluetooth">Bluetooth</string>
@@ -62,7 +62,18 @@
     <string name="settings_busy">Pathweft is busy. Try again.</string>
     <string name="settings_not_saved">Pathweft could not save this choice. Try again.</string>
     <string name="settings_back">Back</string>
-    <string name="settings_internet">Internet chat</string>
+    <string name="settings_internet">Internet</string>
     <string name="settings_internet_off">Off. For people far away</string>
     <string name="settings_internet_open_spoken">%1$s, %2$s. Opens internet settings.</string>
+
+    <!-- Developer & advanced (SettingsActivity). -->
+    <string name="settings_public_key">Public key</string>
+    <string name="settings_public_key_copy">Tap to copy full public key</string>
+    <string name="settings_public_key_copied">Public key copied.</string>
+    <string name="settings_public_key_clip">Pathweft public key</string>
+    <string name="settings_secure_sessions">Secure sessions</string>
+    <string name="settings_saved_outgoing">Saved outgoing</string>
+    <string name="settings_saved_incoming">Saved incoming</string>
+    <string name="settings_connection_settings">Fixed routes &amp; raw settings</string>
+    <string name="settings_connection_settings_text">Catch-up relays and JSON config</string>
 </resources>

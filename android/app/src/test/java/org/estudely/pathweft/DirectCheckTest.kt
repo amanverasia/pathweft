@@ -76,7 +76,7 @@ private const val QUESTION_DELIVERY =
     " messages, names or keys. The results are encrypted so that only the team can read them. Cloudflare " +
     "stores them for us and sees your IP address. We keep them for 90 days."
 private const val PRIVACY_APP =
-    "In test versions (internal and closed testing), testing data is required and turns on after you agree in the “Before you start” screen. " +
+    "In test versions (internal and closed testing, and the app file on GitHub), testing data is required and turns on after you agree in the “Before you start” screen. " +
     "Once a day, when an urgent event occurs, or when you tap Send the results now, your phone sends sealed technical " +
     "diagnostics to the team under a random test number: device info (brand, manufacturer, Android API and patch level, " +
     "whether Play Services and Bluetooth/Direct Wi-Fi features are present), app health (standby bucket, battery setting, " +
@@ -171,7 +171,7 @@ class DirectCheckTest {
             assertEquals(other, "On. Last test today at 18:20: did not work.", row(status(last = last(other))))
         }
         fun waiting(reason: String) = row(status(state = "waiting", reason = reason, last = last("direct")))
-        assertEquals("On. Waiting: needs Internet chat.", waiting("internet_chat"))
+        assertEquals("On. Waiting: needs Internet.", waiting("internet_chat"))
         assertEquals("On. Paused while a VPN is on.", waiting("vpn"))
         for (reason in listOf("roaming", "captive", "not_validated", "no_facts", "delivery_off")) {
             assertEquals(reason, "On. Waiting for a connection you allow.", waiting(reason))

@@ -55,14 +55,14 @@ class AddPersonUiTest {
         val together = row("We’re together")
         val far = row("We’re far apart")
         assertTrue(together.visibleBounds.top < far.visibleBounds.top)
-        assertEquals("We’re far apart, Send an invite link. Turns on internet chat.",
+        assertEquals("We’re far apart, Send an invite link. Turns on Internet in Pathweft.",
             device.findObject(By.descStartsWith("We’re far apart, ")).contentDescription)
         val got = row("I got an invite")
         assertEquals("I got an invite, Open the link they sent, or paste their message here.", got.contentDescription)
         assertTrue(far.visibleBounds.top < got.visibleBounds.top)
         assertFalse(device.hasObject(By.descStartsWith("Scan a QR code, ")))
         assertFalse(device.hasObject(By.descStartsWith("Show my card, ")))
-        find(By.desc("Internet chat, Off"))
+        find(By.desc("Internet, Off"))
     }
 
     @Test fun gotAnInviteWithNothingUsableOpensThePasteSheet() {

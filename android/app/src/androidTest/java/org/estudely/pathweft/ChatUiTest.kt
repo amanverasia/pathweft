@@ -146,9 +146,9 @@ class ChatUiTest {
         view("chat_delete")
         device.pressBack()
         assertTrue(device.wait(Until.gone(res("chat_delete")), 5000))
-        // The length counter counts bytes.
-        view("group_chat_input").text = "héllo"
-        assertTrue(device.wait(Until.hasObject(res("chat_count").text("6 / 512 bytes")), 5000))
+        // E-98: the length counter appears from 400 bytes and counts UTF-8 bytes.
+        view("group_chat_input").text = "é".repeat(200)
+        assertTrue(device.wait(Until.hasObject(res("chat_count").text("400 / 4000 bytes")), 5000))
         // No group things in a personal chat.
         assertFalse(device.hasObject(res("group_chat_retract")))
     }

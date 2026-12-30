@@ -3,6 +3,8 @@ package org.estudely.pathweft
 import android.Manifest
 import android.app.KeyguardManager
 import android.app.NotificationManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -26,7 +28,7 @@ class ControlUiTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context = instrumentation.targetContext
     // A person agrees to the terms before the network can start (Terms.kt); these tests start it.
-    init { Terms.agree(context) }
+    init { Terms.agree(context); Guide.markSeen(context) }
     private val device = UiDevice.getInstance(instrumentation)
     private val packageName = context.packageName
 
@@ -44,11 +46,6 @@ class ControlUiTest {
             return settled(selector, "view $name")
         }
         return found
-    }
-    /** The result line sits at the bottom of the page, off-screen on a phone, and UiAutomator only sees on-screen nodes. */
-    private fun resultLine(): BySelector {
-        view("operation_result")
-        return By.res(packageName, "operation_result")
     }
     /**
      * Find an object and wait until its position has been stable for 200 ms. Scrolling views keep gliding
@@ -81,15 +78,25 @@ class ControlUiTest {
         await("running=$running") { NodeController.running == running && PathweftService.active == running }
         // A dialog that is still closing can take the scroll (its own ScrollView), leaving the main
         // page scrolled down with the status line off screen; scroll again until it is shown.
-        val selector = By.res(packageName, "network_status").textStartsWith(if (running) "Running" else "Network stopped")
         val deadline = SystemClock.elapsedRealtime() + 5000
         var shown = false
         while (!shown && SystemClock.elapsedRealtime() < deadline) {
-            scrollToTop()
-            shown = device.wait(Until.hasObject(selector), 500)
+            if (device.hasObject(By.res(packageName, "network_status"))) {
+                scrollToTop()
+                val selector = By.res(packageName, "network_status")
+                    .textStartsWith(if (running) "Running" else "Network stopped")
+                shown = device.wait(Until.hasObject(selector), 500)
+            } else if (device.hasObject(By.res(packageName, "network_switch"))) {
+                shown = device.hasObject(By.res(packageName, "network_switch").checked(running)) &&
+                    device.hasObject(By.res(packageName, "network_line")
+                        .textStartsWith(if (running) "On" else "Off."))
+            } else {
+                SystemClock.sleep(100)
+            }
         }
         assertTrue("expected running=$running; node=${NodeController.running} service=${PathweftService.active} " +
             "status='${device.findObject(By.res(packageName, "network_status"))?.text}' " +
+            "line='${device.findObject(By.res(packageName, "network_line"))?.text}' " +
             "message='${NodeController.lastMessage}' windows=${windowSummary()}", shown)
     }
     /** Which packages and texts are on screen, for a failed visibility check. */
@@ -105,6 +112,8 @@ class ControlUiTest {
     private fun grantStartPermissions() {
         if (Build.VERSION.SDK_INT >= 33) instrumentation.uiAutomation.grantRuntimePermission(packageName, Manifest.permission.POST_NOTIFICATIONS)
         if (Build.VERSION.SDK_INT >= 37) instrumentation.uiAutomation.grantRuntimePermission(packageName, LOCAL_NETWORK)
+        if (Build.VERSION.SDK_INT >= 31) listOf(BlePermissions.CONNECT, BlePermissions.ADVERTISE, BlePermissions.SCAN)
+            .forEach { instrumentation.uiAutomation.grantRuntimePermission(packageName, it) }
     }
     /** A real handset: wake the screen, refuse a secure lock, dismiss only a plain swipe lock (like BleHardwareTest). */
     private fun wakeAndVerifyUnlocked() {
@@ -118,9 +127,24 @@ class ControlUiTest {
             SystemClock.sleep(100)
         }
     }
+    /** Opens the Network screen, whose switch starts and stops the network (E-120). */
+    private fun launchMain() {
+        context.startActivity(Intent(context, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
+        assertTrue(device.wait(Until.hasObject(By.res(packageName, "network_switch")), 5000))
+    }
+
+    /** Opens Developer & advanced below Settings (E-120). */
     private fun launch() {
-        context.startActivity(Intent(context, SettingsActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        assertTrue(device.wait(Until.hasObject(By.res(packageName, "start_network")), 5000))
+        context.startActivity(Intent(context, SettingsActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
+        assertTrue(device.wait(Until.hasObject(By.res(packageName, "raw_settings_title")), 5000))
+    }
+
+    /** Starts Pathweft directly through its service for tests about the screens below Settings. */
+    private fun startNetworkService() {
+        context.startForegroundService(Intent(context, PathweftService::class.java))
+        await("running") { NodeController.running && PathweftService.active }
     }
     @After fun stopTestService() {
         PathweftService.stopForGood(context)
@@ -132,22 +156,17 @@ class ControlUiTest {
     @Test fun a0_localNetworkExplanationRefusalAndSettingsPath() {
         Assume.assumeTrue(Build.VERSION.SDK_INT >= 37)
         Assume.assumeTrue(context.checkSelfPermission(LOCAL_NETWORK) == PackageManager.PERMISSION_DENIED)
-        launch()
-        // Dialog buttons may be shown in capitals, so use the framework's stable button IDs. Wait for the
-        // titled dialog to appear and to close, so a closing dialog's button is never tapped by mistake.
-        fun answer(title: String, positive: Boolean) {
-            view("start_network").click()
-            assertTrue("Missing dialog: $title", device.wait(Until.hasObject(By.text(title)), 5000))
-            settled(By.res("android", if (positive) "button1" else "button2"), "dialog button").click()
-            assertTrue(device.wait(Until.gone(By.text(title)), 5000))
-        }
+        if (Build.VERSION.SDK_INT >= 31) listOf(BlePermissions.CONNECT, BlePermissions.ADVERTISE, BlePermissions.SCAN)
+            .forEach { instrumentation.uiAutomation.grantRuntimePermission(packageName, it) }
+        launchMain()
+        val needLocal = context.getString(R.string.network_need_local_network)
         fun expectRefusalNotice() {
-            assertTrue(device.wait(Until.hasObject(resultLine().textContains("needs local network access")), 5000))
+            assertTrue(device.wait(Until.hasObject(By.text(needLocal)), 5000))
             assertFalse(NodeController.running)
         }
         // No question of our own (D-122): Android's prompt comes at once. Refused twice.
         repeat(2) {
-            view("start_network").click()
+            view("network_switch").click()
             // The second prompt offers "Don't allow" with a different ID: deny and don't ask again.
             settled(By.res(Pattern.compile(
                 "com\\.android\\.permissioncontroller:id/permission_deny(_and_dont_ask_again)?_button")),
@@ -155,23 +174,31 @@ class ControlUiTest {
             expectRefusalNotice()
         }
         // Android no longer asks: the app offers Settings instead.
-        answer("Local connections are turned off", positive = true)
+        view("network_switch").click()
+        assertTrue("Missing dialog: Local connections are turned off",
+            device.wait(Until.hasObject(By.text("Local connections are turned off")), 5000))
+        settled(By.res("android", "button1"), "Open settings").click()
+        assertTrue(device.wait(Until.gone(By.text("Local connections are turned off")), 5000))
         assertTrue(device.wait(Until.hasObject(By.pkg("com.android.settings")), 5000))
         device.pressBack()
         instrumentation.uiAutomation.grantRuntimePermission(packageName, LOCAL_NETWORK)
-        launch()
-        assertTrue(device.wait(Until.gone(resultLine().textContains("needs local network access")), 5000))
+        launchMain()
+        assertTrue(device.wait(Until.gone(By.text(needLocal)), 5000))
     }
 
     @Test fun a_permissionDenialRelayAlwaysOnAndBackgroundLifecycle() {
         // This test deliberately requires a fresh install, rather than silently
         // granting permissions or resetting a real user's app state.
         Assume.assumeTrue(Build.VERSION.SDK_INT == 36)
-        launch()
+        // The Network switch also asks for Bluetooth on a fresh install; grant only those, so the
+        // notification question below still comes up as on a fresh install.
+        listOf(BlePermissions.CONNECT, BlePermissions.ADVERTISE, BlePermissions.SCAN)
+            .forEach { instrumentation.uiAutomation.grantRuntimePermission(packageName, it) }
+        launchMain()
         await("identity") { NodeController.publicIdentity.optString("id").length == 64 }
         val identity = NodeController.publicIdentity.toString()
         assertEquals(PackageManager.PERMISSION_DENIED, context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS))
-        view("start_network").click()
+        view("network_switch").click()
         settled(By.res("com.android.permissioncontroller", "permission_deny_button"),
             "notification permission dialog on a fresh install").click()
         assertRunning(true)
@@ -180,11 +207,11 @@ class ControlUiTest {
         assertTrue(NodeController.snapshot.optBoolean("relay", false))
         device.pressHome()
         assertTrue(NodeController.running && PathweftService.active)
-        launch()
-        view("stop_network").click()
+        launchMain()
+        view("network_switch").click()
         assertRunning(false)
         assertFalse(File(context.filesDir, "pathweft/control.sock").exists())
-        view("start_network").click()
+        view("network_switch").click()
         assertRunning(true)
         assertTrue(NodeController.snapshot.optBoolean("relay", false))
         assertEquals(identity, NodeController.publicIdentity.toString())
@@ -203,8 +230,10 @@ class ControlUiTest {
         }
         applyInvalid()
         assertRunning(false)
-        view("start_network").click()
+        launchMain()
+        view("network_switch").click()
         assertRunning(true)
+        launch()
         val listener = NodeController.snapshot.getString("listen")
         // Clear the previous error before checking the second application.
         NodeController.submit("settings").get(5, TimeUnit.SECONDS)
@@ -215,15 +244,15 @@ class ControlUiTest {
 
     @Test fun c_buttonsKeepTheirPositionWhenTheNetworkStarts() {
         grantStartPermissions()
-        launch()
+        launchMain()
         assertRunning(false)
-        val stopped = view("start_network").visibleBounds
-        view("start_network").click()
+        val stopped = view("network_switch").visibleBounds
+        view("network_switch").click()
         assertRunning(true)
-        assertEquals(stopped, view("start_network").visibleBounds)
-        view("stop_network").click()
+        assertEquals(stopped, view("network_switch").visibleBounds)
+        view("network_switch").click()
         assertRunning(false)
-        assertEquals(stopped, view("start_network").visibleBounds)
+        assertEquals(stopped, view("network_switch").visibleBounds)
     }
 
     /** E-119, D-129: no switch here, and neither an older version's saved `false` nor the raw editor turns them off. */
@@ -241,11 +270,12 @@ class ControlUiTest {
             val old = JSONObject(NodeController.settings())
                 .put("discovery", false).put("protected_links", false).put("forward_secrecy", false)
             assertTrue(prefs.edit().putString("settings", old.toString()).commit())
-            launch()
+            launchMain()
             assertRunning(false)
-            view("start_network").click()
+            view("network_switch").click()
             assertRunning(true)
             allOn("all three on after an older version saved them off")
+            launch()
             view("connection_settings").click()
             val shown = JSONObject(view("settings_json").text)
             for (key in NodeSwitches.ALWAYS_ON) assertFalse(key, shown.has(key))
@@ -268,15 +298,15 @@ class ControlUiTest {
     /** E-54: what ended without the owner comes back when the app opens. What they stopped stays off. */
     @Test fun c4_theNetworkComesBackWhenTheAppOpensUntilTheOwnerStopsIt() {
         grantStartPermissions()
-        launch()
+        launchMain()
         assertRunning(false)
         assertFalse(NodeController.networkWanted(context))
-        view("start_network").click()
+        view("network_switch").click()
         assertRunning(true)
         device.pressHome()
         context.stopService(Intent(context, PathweftService::class.java))
         await("service ended") { !PathweftService.active && !NodeController.running }
-        launch()
+        launchMain()
         assertRunning(true)
         // The same intent as a tap on Stop in the notification.
         device.pressHome()
@@ -284,7 +314,7 @@ class ControlUiTest {
         shown.single { it.id == 1 }.notification.actions.single().actionIntent.send()
         await("service stopped") { !PathweftService.active && !NodeController.running }
         assertFalse(NodeController.networkWanted(context))
-        launch()
+        launchMain()
         assertRunning(false)
     }
 
@@ -310,12 +340,15 @@ class ControlUiTest {
         File(context.filesDir, "pathweft/control.sock.outbox.json").delete()
         launch()
         assertRunning(false)
-        view("queue_message").click()
+        // E-120 removed the raw queue button; the node request still refuses while Pathweft is off.
+        val queued = NodeController.submit("queue", JSONObject().put("to", TEST_CONTACT_ID)
+            .put("message", "offline check").put("ttl_ms", 3_600_000)).get(5, TimeUnit.SECONDS)
+        assertFalse(queued.toString(), queued.optBoolean("ok"))
         assertFalse(NodeController.running)
         assertFalse(File(context.filesDir, "pathweft/control.sock.outbox.json").exists())
         view("saved_outgoing").click()
         assertFalse(device.hasObject(By.text("No saved outgoing messages.")))
-        view("start_network").click()
+        startNetworkService()
         assertRunning(true)
         view("saved_outgoing").click()
         assertTrue(device.wait(Until.hasObject(By.text("No saved outgoing messages.")), 5000))
@@ -348,8 +381,8 @@ class ControlUiTest {
             val original = NodeController.settings()
             val settings = JSONObject(original).put("contacts", org.json.JSONArray().put(TEST_CONTACT_KEY))
             assertTrue(NodeController.submit("configure", settings).get(10, TimeUnit.SECONDS).optBoolean("ok"))
-            launch()
-            view("start_network").click()
+            launchMain()
+            view("network_switch").click()
             assertRunning(true)
             val queued = NodeController.submit("queue", JSONObject().put("to", TEST_CONTACT_ID)
                 .put("message", "durability check").put("ttl_ms", 3_600_000)).get(10, TimeUnit.SECONDS)
@@ -359,8 +392,8 @@ class ControlUiTest {
         } else {
             val saved = JSONObject(marker.readText())
             val id = saved.getString("message_id")
-            launch()
-            view("start_network").click()
+            launchMain()
+            view("network_switch").click()
             assertRunning(true)
             val outbox = NodeController.submit("outbox").get(10, TimeUnit.SECONDS)
             assertTrue(outbox.toString(), outbox.optBoolean("ok"))
@@ -386,19 +419,20 @@ class ControlUiTest {
         fun name() = ContactNames.read(context)[TEST_CONTACT_KEY]
         try {
             grantStartPermissions()
-            launch()
-            view("start_network").click()
+            launchMain()
+            view("network_switch").click()
             assertRunning(true)
             val listener = NodeController.snapshot.getString("listen")
-            view("my_contact_card").click()
+            // My card moved from the raw page to Network → My card (same Together page).
+            view("network_my_card").click()
             settled(By.res(packageName, "contact_name"), "own name").text = "Test Phone"
             settled(By.res("android", "button1"), "Show my card").click()
             repeat(2) { time ->
-                if (time > 0) view("my_contact_card").click() // The name is asked only once.
+                if (time > 0) view("network_my_card").click() // The name is asked only once.
                 assertTrue(device.wait(Until.hasObject(By.res(packageName, "together_qr")), 5000))
                 val card = settled(By.res(packageName, "together_card_text"), "card text").text
                 assertTrue(card, card.startsWith("pathweft:contact/2/") && card.endsWith("/Test-Phone"))
-                if (time == 0) { // Turning the phone, for example to show the code, keeps the card.
+                if (time == 0) { // Turning the phone, for example to show the card, keeps the card.
                     device.setOrientationLeft()
                     await("phone turned") { device.displayWidth > device.displayHeight }
                     settled(By.res(packageName, "together_qr"), "card after turning")
@@ -409,7 +443,12 @@ class ControlUiTest {
                 assertTrue(device.wait(Until.gone(By.res(packageName, "together_qr")), 5000))
             }
 
-            view("add_contact").click()
+            // Add contact moved to Add a person → I got an invite → paste sheet (nothing usable in clipboard).
+            context.getSystemService(ClipboardManager::class.java)
+                .setPrimaryClip(ClipData.newPlainText("test", "not a card"))
+            view("network_add_person").click()
+            settled(By.text(context.getString(R.string.network_add_person)), "Add a person")
+            settled(By.descStartsWith("I got an invite, "), "I got an invite").click()
             settled(By.res(packageName, "contact_card_input"), "card input").text = TEST_CONTACT_CARD
             settled(By.res("android", "button1"), "Check").click()
             // The safety code is a grid of six groups, read out as one text.
@@ -428,8 +467,12 @@ class ControlUiTest {
             assertTrue(NodeController.running)
             assertEquals(listener, NodeController.snapshot.getString("listen"))
             await("name saved") { name() == "Tess" }
-            // The list of people, then the page of the person, where Rename is in the menu at the top.
-            view("contacts").click()
+            // The list of people moved from the raw page to Settings → Blocked people, then the person's page.
+            launchMain()
+            settled(By.res(packageName, "nav_settings"), "Settings tab").click()
+            assertTrue(device.wait(Until.hasObject(By.res(packageName, "settings_list")), 5000))
+            view("settings_blocked_people").click()
+            assertTrue(device.wait(Until.hasObject(By.res(packageName, "contacts_screen_list")), 5000))
             view("person_list_row").click()
             view("person_block") // The menu offers Rename once the person was read.
             view("person_more").click()
@@ -454,20 +497,35 @@ class ControlUiTest {
     @Test fun g_scanOpensCameraAndReturns() {
         instrumentation.uiAutomation.grantRuntimePermission(packageName, Manifest.permission.CAMERA)
         val expectScan = InstrumentationRegistry.getArguments().getString("scan_expect") == "true"
-        launch()
-        view("add_contact").click()
-        settled(By.res("android", "button3"), "Scan button").click()
-        assertTrue("scanner did not open", device.wait(Until.hasObject(By.res(packageName, "scanner_hint")), 5000))
-        if (expectScan) {
-            val code = device.wait(Until.findObject(By.res(packageName, "contact_code")), 60_000)
-                ?: error("no card scanned within 60 s")
-            assertTrue(code.contentDescription, Regex("""Safety code: \d{5}(, \d{5}){5}""").matches(code.contentDescription))
-            settled(By.text("Cancel"), "Cancel").click()
-        } else {
-            device.pressBack()
-            assertTrue("scanner did not return to Add contact",
-                device.wait(Until.hasObject(By.res(packageName, "add_contact")), 5000))
-            assertFalse(device.hasObject(By.res(packageName, "contact_code")))
+        // Add contact is reached through Add a person → I got an invite → paste sheet (E-120).
+        context.getSystemService(ClipboardManager::class.java)
+            .setPrimaryClip(ClipData.newPlainText("test", "not a card"))
+        // The own name is not what this test sets up; keep it so TogetherActivity shows its scan button directly.
+        val savedOwn = ContactNames.own(context)
+        ContactNames.saveOwn(context, "Scan Tester")
+        try {
+            context.startActivity(Intent(context, AddPersonActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
+            settled(By.descStartsWith("I got an invite, "), "I got an invite").click()
+            settled(By.res("android", "button3"), "Scan button").click()
+            // "Scan" on Add a person opens TogetherActivity first; its button opens the camera scanner.
+            assertTrue("Together page did not open",
+                device.wait(Until.hasObject(By.res(packageName, "together_scan")), 5000))
+            settled(By.res(packageName, "together_scan"), "Scan their code").click()
+            assertTrue("scanner did not open", device.wait(Until.hasObject(By.res(packageName, "scanner_hint")), 5000))
+            if (expectScan) {
+                val code = device.wait(Until.findObject(By.res(packageName, "contact_code")), 60_000)
+                    ?: error("no card scanned within 60 s")
+                assertTrue(code.contentDescription, Regex("""Safety code: \d{5}(, \d{5}){5}""").matches(code.contentDescription))
+                settled(By.text("Cancel"), "Cancel").click()
+            } else {
+                device.pressBack()
+                assertTrue("scanner did not return to Together",
+                    device.wait(Until.hasObject(By.res(packageName, "together_scan")), 5000))
+                assertFalse(device.hasObject(By.res(packageName, "contact_code")))
+            }
+        } finally {
+            if (savedOwn == null) ContactNames.saveOwn(context, "") else ContactNames.saveOwn(context, savedOwn)
         }
     }
 
@@ -509,15 +567,12 @@ class ControlUiTest {
                 .put("forward_secrecy", false)
                 .put("mailbox_client", JSONObject()
                     .put("relay", JSONObject().put("public_key", TEST_MAILBOX_RELAY_KEY))))
-            view("start_network").click()
+            startNetworkService()
             assertRunning(true)
             val previous = entries().map { it.getString("message_id") }.toSet()
 
-            view("recipient_id").text = TEST_CONTACT_ID
-            view("message_text").text = text
-            view("queue_mailbox").click()
-            settled(By.res(packageName, "mailbox_deposit_label"), "Deposit label").text = label
-            settled(By.res("android", "button1"), "Save via mailbox").click()
+            // E-120 removed the raw queue box; the same operation is sent directly to the node.
+            submit("queue_mailbox", JSONObject().put("to", TEST_CONTACT_ID).put("message", text).put("label", label))
             await("mailbox entry persisted") { entries().any { it.getString("message_id") !in previous } }
             val first = entries().single { it.getString("message_id") !in previous }
             val id = first.getString("message_id")
@@ -526,9 +581,10 @@ class ControlUiTest {
             assertTrue(first.isNull("receipt_id"))
             assertEquals(86_400_000L, first.getLong("expires_at_ms") - first.getLong("created_at_ms"))
 
-            view("stop_network").click()
+            launchMain()
+            view("network_switch").click()
             assertRunning(false)
-            view("start_network").click()
+            view("network_switch").click()
             assertRunning(true)
             val restored = entries().single { it.getString("message_id") == id }
             assertEquals(first.getLong("expires_at_ms"), restored.getLong("expires_at_ms"))
@@ -569,7 +625,7 @@ class ControlUiTest {
         closeDialog()
         assertTrue(device.wait(Until.gone(By.res(packageName, "feeds_notice")), 5000))
 
-        view("start_network").click()
+        startNetworkService()
         assertRunning(true)
         try {
             await("feeds in node status") { NodeController.snapshot.optJSONObject("feeds") != null }
@@ -661,7 +717,7 @@ class ControlUiTest {
             settled(By.res("android", "button2"), "Cancel").click()
             assertTrue(device.wait(Until.gone(By.res(packageName, "catchup_relays")), 5000))
 
-            view("start_network").click()
+            startNetworkService()
             assertRunning(true)
             await("catch-up relays in node status") {
                 NodeController.snapshot.optJSONObject("feeds")?.optJSONArray("sync_from")?.length() == 2 }
@@ -725,29 +781,32 @@ class ControlUiTest {
             val oldApprovals = """{"org.example.old":{"signers":["aa"],"installed_at":1,"contacts":["${"0".repeat(64)}"]}}"""
             assertTrue(approvalPrefs.edit().putString("records", oldApprovals).commit())
 
-            context.startActivity(Intent(context, SettingsActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
-            // The app opens and shows the dialog by itself instead of failing.
+            // Network screen (MainActivity) shows the older-identity notice instead of failing to start.
+            launchMain()
+            val need = By.text(context.getString(R.string.network_need_older_identity))
+            assertTrue("Missing older-identity notice", device.wait(Until.hasObject(need), 15_000))
+            assertTrue(NodeController.oldIdentity)
+
+            // Review opens the dialog; Not now touches nothing.
+            settled(By.text(context.getString(R.string.network_need_review)).clickable(true), "Review").click()
             assertTrue("Missing dialog: Older identity", device.wait(Until.hasObject(By.text("Older identity")), 15_000))
             assertTrue(device.hasObject(By.text("This app was created with an older single-key identity, which cannot be used " +
                 "any more. Start fresh? Saved messages, contacts and app approvals tied to the old identity will be set aside, not deleted.")))
-            assertTrue(NodeController.oldIdentity)
-
-            // Not now: nothing is touched, and a status line stays on the main screen.
             settled(By.res("android", "button2"), "Not now").click()
             assertTrue(device.wait(Until.gone(By.text("Older identity")), 5000))
-            assertEquals("Older identity not archived \u2014 start fresh to use Pathweft", view("old_identity_status").text)
+            assertTrue("the older-identity notice stays", device.hasObject(need))
             assertEquals(OLD_IDENTITY_FILE, planted.readText())
             assertEquals(archivesBefore, archives())
+
             // Starting the network offers the dialog again instead of failing with the node's error.
-            view("start_network").click()
+            view("network_switch").click()
             assertTrue(device.wait(Until.hasObject(By.text("Older identity")), 5000))
             settled(By.res("android", "button2"), "Not now").click()
             assertTrue(device.wait(Until.gone(By.text("Older identity")), 5000))
             assertFalse(NodeController.running)
 
-            // The status line's button opens the dialog again; Start fresh sets the old files aside.
-            view("old_identity_review").click()
+            // Review opens the dialog again; Start fresh sets the old files aside.
+            settled(By.text(context.getString(R.string.network_need_review)).clickable(true), "Review").click()
             assertTrue(device.wait(Until.hasObject(By.text("Older identity")), 5000))
             settled(By.res("android", "button1"), "Start fresh").click()
             assertTrue(device.wait(Until.gone(By.text("Older identity")), 5000))
@@ -765,14 +824,15 @@ class ControlUiTest {
             assertTrue(fresh, fresh.contains("\"version\":2") && !fresh.contains("secret_key"))
             assertEquals(128, NodeController.publicIdentity.getString("public_key").length)
             assertEquals(64, NodeController.publicIdentity.getString("id").length)
-            assertTrue(device.wait(Until.gone(By.res(packageName, "old_identity_status")), 5000))
+            assertTrue(device.wait(Until.gone(need), 5000))
             // The old approval is kept under its own key and the live registry starts empty.
             assertEquals("{}", approvalPrefs.getString("records", null))
             assertEquals(oldApprovals, approvalPrefs.getString("set_aside_" + created.name, null))
-            assertTrue(device.wait(Until.hasObject(resultLine().textContains(created.name)), 5000))
+            assertTrue("archive result says where files went: ${NodeController.lastMessage}",
+                NodeController.lastMessage.contains(created.name))
 
             // The app starts normally with the new identity.
-            view("start_network").click()
+            view("network_switch").click()
             assertRunning(true)
         } finally {
             // Always put the real files back, even when the service takes long to stop.
@@ -808,7 +868,7 @@ class ControlUiTest {
         settled(By.res("android", "button2"), "Close").click()
         assertTrue(device.wait(Until.gone(By.res(packageName, "mailbox_notice")), 5000))
 
-        view("start_network").click()
+        startNetworkService()
         assertRunning(true)
 
         view("mailbox").click()
@@ -864,7 +924,7 @@ class ControlUiTest {
             assertTrue(NodeController.submit("configure", cleanSettings).get(10, TimeUnit.SECONDS).optBoolean("ok"))
 
             launch()
-            view("start_network").click()
+            startNetworkService()
             assertRunning(true)
 
             view("mailbox").click()
@@ -936,7 +996,9 @@ class ControlUiTest {
 
     /** The list of people, the page of the person, and Mailbox drop-off in its menu at the top. */
     private fun openMailboxDrop() {
-        view("contacts").click()
+        context.startActivity(Intent(context, ContactsActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        assertTrue(device.wait(Until.hasObject(By.res(packageName, "contacts_screen_list")), 5000))
         view("person_list_row").click()
         view("person_block") // The menu offers Mailbox drop-off once the person was read.
         view("person_more").click()
@@ -953,7 +1015,7 @@ class ControlUiTest {
     }
 
     @Test fun o_contactMailboxDropSetsAndClearsTargetAndDisablesRetry() = withMailboxDropContact {
-        view("start_network").click()
+        startNetworkService()
         assertRunning(true)
 
         val contact = JSONObject().put("contact", TEST_CONTACT_ID)

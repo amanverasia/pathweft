@@ -46,7 +46,7 @@ class InternetPageModelTest {
         val off = items(input(enabled = false, state = "off", stateText = "Off"))
         val offSwitch = off.filterIsInstance<InternetPageItem.Switch>().single()
         assertFalse(offSwitch.on)
-        assertEquals("Internet chat", offSwitch.title)
+        assertEquals("Internet", offSwitch.title)
         assertEquals("When nobody is nearby, messages go through free relays on the internet. Pathweft never uses roaming data.", offSwitch.text)
         assertEquals(InternetPageTone.SOFT, offSwitch.tone)
         assertFalse(off.any { it is InternetPageItem.SetupAgain })
@@ -108,6 +108,6 @@ class InternetPageModelTest {
         for ((id, resource) in INTERNET_PAGE_STRINGS) assertEquals(id.resource, strings[resource])
         for (id in InternetPageMsg.values()) assertTrue(id.resource, InternetPageXmlTexts.has(id.resource))
         // The renamed switch.
-        assertEquals("Internet chat", InternetPageXmlTexts.text(InternetPageMsg.SWITCH_TITLE))
+        assertEquals("Internet", InternetPageXmlTexts.text(InternetPageMsg.SWITCH_TITLE))
     }
 }

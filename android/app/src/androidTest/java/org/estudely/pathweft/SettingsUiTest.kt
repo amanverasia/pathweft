@@ -82,6 +82,18 @@ class SettingsUiTest {
         assertTrue(device.wait(Until.hasObject(res("settings_list")), 10_000))
     }
 
+    private fun launchRaw() {
+        context.startActivity(Intent(context, SettingsActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
+        assertTrue(device.wait(Until.hasObject(res("raw_settings_title")), 10_000))
+    }
+
+    /** The network log sits below the fold on the longer Developer & advanced page: bring it on screen first. */
+    private fun showLog() {
+        if (device.hasObject(By.scrollable(true))) UiScrollable(UiSelector().scrollable(true)).flingToEnd(10)
+        assertTrue(device.wait(Until.hasObject(res("raw_log")), 5000))
+    }
+
     private fun res(name: String): BySelector = By.res(packageName, name)
 
     /** Rows below the fold are scrolled to first: UiAutomator sees only what is on the screen. */
@@ -141,11 +153,12 @@ class SettingsUiTest {
         // The block list is read in the background.
         find(res("settings_blocked_people"), "blocked people")
         assertTrue("blocked people", device.wait(Until.hasObject(res("settings_blocked_people").desc("Blocked people, None")), 5000))
-        assertEquals("Mailbox, Shown when Pathweft is on.", find(res("settings_mailbox"), "mailbox").contentDescription)
-        assertEquals("Feeds, Shown when Pathweft is on.", find(res("settings_feeds"), "feeds").contentDescription)
-        val id = NodeController.publicIdentity.optString("id")
-        assertTrue(find(res("settings_your_id"), "your ID").contentDescription.startsWith("Your ID, beginning ${id.take(12)}"))
-        find(res("settings_raw"), "the raw page")
+        // E-120: Mailbox, Feeds, and Your ID moved out of Settings into Developer & advanced.
+        assertEquals("Developer & advanced, Log, mailbox, feeds, your ID, raw tools",
+            find(res("settings_raw"), "Developer & advanced").contentDescription)
+        assertFalse(device.hasObject(res("settings_mailbox")))
+        assertFalse(device.hasObject(res("settings_feeds")))
+        assertFalse(device.hasObject(res("settings_your_id")))
         for (row in listOf("settings_guide", "settings_report", "settings_terms", "settings_privacy", "settings_licences")) find(res(row), row)
         assertEquals("Pathweft " + BuildConfig.VERSION_NAME, find(res("settings_version"), "the version").text)
     }
@@ -220,7 +233,8 @@ class SettingsUiTest {
     }
 
     @Test fun e_theIdIsCopied() {
-        launch()
+        // E-120: Your ID moved to Developer & advanced.
+        launchRaw()
         val id = NodeController.publicIdentity.optString("id")
         assertEquals(64, id.length)
         find(res("settings_your_id"), "your ID").click()
@@ -235,20 +249,30 @@ class SettingsUiTest {
 
     @Test fun f_eachRowLeadsWhereItSays() {
         launch()
-        // The network is off: the mailbox and the feeds say so, as on the old page.
-        find(res("settings_mailbox"), "mailbox").click()
+        // E-120: Developer & advanced is the single home for Mailbox, Feeds, Your ID and the raw tools.
+        find(res("settings_raw"), "Developer & advanced").click()
+        assertEquals("Developer & advanced", find(res("raw_settings_title"), "its title").text)
+        // The network is off: the mailbox and the feeds say so.
+        find(res("mailbox"), "mailbox").click()
         assertTrue(find(res("mailbox_notice"), "the mailbox notice").text.contains("Start the network first"))
         find(By.res("android", "button2"), "Close").click()
-        find(res("settings_feeds"), "feeds").click()
+        find(res("feeds"), "feeds").click()
         assertTrue(find(res("feeds_notice"), "the feeds notice").text.contains("Start the network first"))
         find(By.res("android", "button2"), "Close").click()
-        // The page with every control of today's main screen, and Back to the place.
-        find(res("settings_raw"), "the raw page").click()
-        assertEquals("Log, fixed routes and raw settings", find(res("raw_settings_title"), "its title").text)
-        find(res("start_network"), "a control of the old page")
+        val id = NodeController.publicIdentity.optString("id")
+        assertTrue(find(res("settings_your_id"), "your ID").contentDescription.startsWith("Your ID, beginning ${id.take(12)}"))
+        for (row in listOf("public_identity", "secure_sessions", "saved_outgoing", "saved_incoming",
+            "connection_settings", "raw_log")) find(res(row), row)
+        // The ~16 duplicate raw controls are gone from the cleaned-up page.
+        for (gone in listOf("start_network", "stop_network", "start_bluetooth", "recipient_id", "message_text",
+            "send_message", "queue_message", "queue_mailbox", "operation_result", "my_contact_card", "add_contact",
+            "contacts", "chat_inbox", "groups", "app_access", "terms_of_use", "privacy_policy", "report_open",
+            "old_identity_review")) {
+            assertFalse("old raw control $gone", device.hasObject(res(gone)))
+        }
         find(res("raw_settings_back"), "Back").click()
         find(res("settings_list"), "the place again")
-        // Blocked people opens the list of people.
+        // Blocked people opens the list of people and their contacts.
         val people = instrumentation.addMonitor(ContactsActivity::class.java.name, null, false)
         try {
             find(res("settings_blocked_people"), "blocked people").click()
@@ -271,13 +295,14 @@ class SettingsUiTest {
     }
 
     @Test fun g_theRawPageShowsTheLogOfTheNetworkWhileItRuns() {
-        context.startActivity(Intent(context, SettingsActivity::class.java)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
-        assertTrue(device.wait(Until.hasObject(res("start_network")), 10_000))
+        launchRaw()
+        showLog()
         val off = context.getString(R.string.settings_log_off)
         assertEquals(off, find(res("raw_log"), "the log").text)
+        // Start the network through NodeController's service, as the Network switch does.
         context.startForegroundService(Intent(context, PathweftService::class.java))
         await("the network runs") { NodeController.running }
+        showLog()
         // Alone on this phone the node has nothing nearby to tell yet, or D-122 internet chat logs its state.
         assertTrue("log did not leave off state", device.wait(Until.hasObject(res("raw_log").text(java.util.regex.Pattern.compile("^(?!\\Q$off\\E$).*", java.util.regex.Pattern.DOTALL))), 10_000))
         val logText = find(res("raw_log"), "the log").text
@@ -288,6 +313,19 @@ class SettingsUiTest {
             context.getString(R.string.internet_log_on) + context.getString(R.string.internet_log_off)
         assertTrue("unexpected raw_log: $logText", logText == empty ||
             logText.lines().all { "  " in it && it.substringAfter("  ") in internet })
+    }
+
+    @Test fun h_theRawPageShowsTheLogWhenOpenedWhileTheNetworkRuns() {
+        // E-120 regression: the log request must not be lost when onResume raises the generation.
+        context.startForegroundService(Intent(context, PathweftService::class.java))
+        await("the network runs") { NodeController.running }
+        launchRaw()
+        showLog()
+        val off = context.getString(R.string.settings_log_off)
+        assertTrue("log stayed on its off text",
+            device.wait(Until.hasObject(res("raw_log").text(java.util.regex.Pattern.compile(
+                "^(?!\\Q$off\\E$).*", java.util.regex.Pattern.DOTALL))), 10_000))
+        assertTrue(find(res("raw_log"), "the log").text != off)
     }
 
     @Test fun i_showNamesInNotificationsSavesTheChoice() {

@@ -591,11 +591,14 @@ enum Role {
 }
 struct LabelEntry {
     role: Role,
+    installed_at: u64,
     last_used: u64,
     carried: bool,
     /// For our own paths: the least and the most that this one can cost. Who asked for it knows
     /// it. The other end does not know what the request started with.
     cost: (u32, u32),
+    /// When a frame was last accepted from the contact on this label.
+    heard_at: Option<u64>,
     /// `hop` frames accepted on this label, one bucket per direction (E-5). Per label, so a flood
     /// on one path does not starve other paths that share the same neighbour link.
     hops: [Bucket; 2],
@@ -604,9 +607,11 @@ impl LabelEntry {
     fn new(role: Role, now: u64) -> Self {
         Self {
             role,
+            installed_at: now,
             last_used: now,
             carried: false,
             cost: (0, u32::MAX),
+            heard_at: None,
             hops: [Bucket::full(now, HOP_BURST), Bucket::full(now, HOP_BURST)],
         }
     }
@@ -835,6 +840,12 @@ impl Discovery {
     pub fn first_link(&self, destination: NodeId) -> Option<LinkId> {
         self.endpoint_route(destination).map(|(_, link, _)| link)
     }
+    pub fn route_label(&self, destination: NodeId) -> Option<Code> {
+        self.endpoint_route(destination).map(|(label, _, _)| label)
+    }
+    pub fn spare_labels(&self) -> HashMap<NodeId, Code> {
+        self.spares.clone()
+    }
     pub fn link_kind(&self, link: LinkId) -> Option<LinkKind> {
         self.links.get(&link).map(|l| l.kind)
     }
@@ -976,7 +987,10 @@ impl Discovery {
             Input::ForwardFailed { link, frame } => self.forward_failed(link, frame, &mut outs),
             Input::Invalidate { destination } => {
                 if let Some(label) = self.routes.remove(&destination) {
-                    self.labels.remove(&label);
+                    self.keep_spare(destination, label);
+                    if let Some(entry) = self.labels.get_mut(&label) {
+                        entry.heard_at = None;
+                    }
                 }
                 if let Some(a) = self.attempts.get_mut(&destination) {
                     a.failures = 0;
@@ -1122,15 +1136,28 @@ impl Discovery {
         self.drop_label(code, None, outs);
         true
     }
+    /// Of two old labels, keep the one the contact last sent on.
+    fn keep_spare(&mut self, peer: NodeId, old: Code) {
+        let heard = |c: &Code| {
+            self.labels
+                .get(c)
+                .map(|l| l.heard_at.unwrap_or(l.installed_at))
+        };
+        let gone = match self.spares.get(&peer) {
+            Some(spare) if heard(spare) > heard(&old) => Some(old),
+            _ => self.spares.insert(peer, old),
+        };
+        if let Some(gone) = gone {
+            self.labels.remove(&gone);
+        }
+    }
     /// Send to `peer` on `label` from now on, and keep the label before it open for what `peer`
     /// sends. When two contacts look for each other at the same moment, each installs the label of
     /// its own answer and then switches to the label of the other one's answer. Each then sends on
     /// the label that the other one used before (E-51).
     fn use_label(&mut self, peer: NodeId, label: Code) {
-        if let Some(before) = self.routes.insert(peer, label)
-            && let Some(oldest) = self.spares.insert(peer, before)
-        {
-            self.labels.remove(&oldest);
+        if let Some(before) = self.routes.insert(peer, label) {
+            self.keep_spare(peer, before);
         }
     }
     /// A path of our own to `peer`, on which we send from now on.
@@ -1513,10 +1540,28 @@ impl Discovery {
                     }
                 }
             }
-            Role::Endpoint { peer, .. } => {
+            Role::Endpoint { peer, dir, .. } => {
                 if self.routes.get(&peer) == Some(&label) {
                     self.routes.remove(&peer);
-                    outs.push(Output::RouteInvalidated { destination: peer });
+                    let now = self.ran_at.unwrap_or(0);
+                    // A RouteError raced ahead of a new label's reply falls back to the
+                    // previous label of the same direction, still open as our spare.
+                    let spare = self.spares.remove(&peer).filter(|spare| {
+                        self.labels.get(spare).is_some_and(|entry| {
+                            entry
+                                .heard_at
+                                .is_some_and(|at| now.saturating_sub(at) < 10_000)
+                                && matches!(
+                                    entry.role,
+                                    Role::Endpoint { peer: p, dir: d, .. } if p == peer && d == dir
+                                )
+                        })
+                    });
+                    if let Some(spare) = spare {
+                        self.routes.insert(peer, spare);
+                    } else {
+                        outs.push(Output::RouteInvalidated { destination: peer });
+                    }
                 }
             }
         }
@@ -2232,10 +2277,32 @@ impl Discovery {
                 .route_identity(dest)
                 .box_from(target, &proof)
                 .is_ok_and(|plain| plain.as_slice() == proof_plain(&req, &label, cost).as_slice());
-            if !ok || self.labels.contains_key(&label) || !self.make_room(from, Some(dest), outs) {
+            if !ok || self.labels.contains_key(&label) {
                 return;
             }
             let cost = cost.saturating_sub(start);
+            let keep_route = self
+                .endpoint_route(dest)
+                .and_then(|(current_label, _, _)| {
+                    let existing = self.labels.get(&current_label)?;
+                    let spare_heard = self
+                        .spares
+                        .get(&dest)
+                        .and_then(|spare| self.labels.get(spare))
+                        .map(|entry| entry.heard_at.unwrap_or(entry.installed_at));
+                    let fresh = existing
+                        .heard_at
+                        .is_some_and(|at| now.saturating_sub(at) < 10_000);
+                    Some(existing.cost.1 < cost && fresh && existing.heard_at > spare_heard)
+                })
+                .unwrap_or(false);
+            let keep_old_answer = self.endpoint_route(dest).and_then(|(old_label, _, dir)| {
+                let entry = self.labels.get(&old_label)?;
+                (dir == Direction::TowardRequester && entry.heard_at.is_none()).then_some(old_label)
+            });
+            if !self.make_room(from, Some(dest), outs) {
+                return;
+            }
             // The contact has left the labels of its earlier answers.
             self.pending
                 .retain(|_, p| p.destination != dest || p.counter > counter);
@@ -2244,7 +2311,25 @@ impl Discovery {
                 peer: dest,
                 dir: Direction::TowardTarget,
             };
-            self.install_path(now, dest, label, role, (cost, cost));
+            if keep_route {
+                if let Some(old_spare) = self.spares.insert(dest, label) {
+                    self.labels.remove(&old_spare);
+                }
+                let mut entry = LabelEntry::new(role, now);
+                entry.cost = (cost, cost);
+                entry.heard_at = Some(now);
+                self.labels.insert(label, entry);
+            } else if let Some(old_label) = keep_old_answer {
+                self.routes.insert(dest, label);
+                if let Some(gone) = self.spares.insert(dest, old_label) {
+                    self.labels.remove(&gone);
+                }
+                let mut entry = LabelEntry::new(role, now);
+                entry.cost = (cost, cost);
+                self.labels.insert(label, entry);
+            } else {
+                self.install_path(now, dest, label, role, (cost, cost));
+            }
             let a = self.attempts.entry(dest).or_default();
             *a = Attempt::default();
             outs.push(Output::RouteFound { destination: dest });
@@ -2388,6 +2473,7 @@ impl Discovery {
                     };
                     if !bytes.is_empty() && max_hops <= crate::DEFAULT_HOPS && left < max_hops {
                         entry.record_hop(now);
+                        entry.heard_at = Some(now);
                         outs.push(Output::DeliverDatagram {
                             source: peer,
                             bytes: bytes.to_vec(),
@@ -2404,6 +2490,7 @@ impl Discovery {
                 };
                 if envelope.validate().is_ok() && envelope.destination == self.id {
                     entry.record_hop(now);
+                    entry.heard_at = Some(now);
                     outs.push(Output::Deliver { envelope });
                 }
             }

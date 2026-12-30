@@ -25,8 +25,11 @@ internal fun Activity.internetChange(command: String, body: JSONObject, done: ()
 }
 
 /** Turning the switch on: it just turns on (D-122). How it works stays a tap away. */
-internal fun Activity.turnOnInternet(turnedOn: () -> Unit) =
+internal fun Activity.turnOnInternet(turnedOn: () -> Unit) {
+    CheckPrefs.init(this)
+    CheckPrefs.saveInternetChoice(true)
     internetChange("internet_configure", JSONObject().put("enabled", true), turnedOn)
+}
 
 /** The one sheet that may be open at a time, so two taps can never stack two sheets. */
 private var internetSheet: java.lang.ref.WeakReference<Dialog>? = null

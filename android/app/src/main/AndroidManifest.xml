@@ -82,7 +82,7 @@
         <!-- delivery check (D-94) -->
         <activity android:name=".DeliveryCheckSentActivity" android:exported="false" android:theme="@style/PathweftNetworkTheme"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
-        <!-- "Log, fixed routes and raw settings": today's main screen with all its controls, below the place Settings. -->
+        <!-- "Developer & advanced": live status, Your ID, Mailbox, Feeds, raw tools and the log, below Settings. -->
         <activity android:name=".SettingsActivity" android:exported="false" android:theme="@style/PathweftNetworkTheme"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
         <activity android:name=".ScannerActivity" android:exported="false"

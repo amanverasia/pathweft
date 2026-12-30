@@ -58,7 +58,7 @@ class DirectCheckUiTest {
             Intent(context, DeliveryCheckSentActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK),
         )
-        assertTrue(device.wait(Until.hasObject(By.text("Help test delivery")), 10_000))
+        assertTrue(device.wait(Until.hasObject(By.text("Testing data (required)")), 10_000))
     }
 
     @Test fun theSwitchTurnsOnAndOffWithoutAQuestion() {
@@ -83,7 +83,7 @@ class DirectCheckUiTest {
         openSettings()
         assertNotNull(find(By.textContains(": through a relay."), "last result"))
         for ((reason, text) in listOf(
-            "internet_chat" to "On. Waiting: needs Internet chat.",
+            "internet_chat" to "On. Waiting: needs Internet.",
             "not_validated" to "On. Waiting for a connection you allow.",
             "vpn" to "On. Paused while a VPN is on.",
         )) {
@@ -96,14 +96,14 @@ class DirectCheckUiTest {
     @Test fun nothingIsThereWhileTheFirstSwitchIsOffOrTheTrialIsHidden() {
         fixture.deliveryOn = false
         openSettings()
-        find(res("settings_delivery_check"), "Help test delivery switch")
+        find(res("settings_delivery_check_sent"), "Testing data (required) row")
         assertFalse(device.hasObject(res("settings_direct_check")))
 
         fixture.deliveryOn = true
         fixture.direct = DirectFixture.status()
         DirectTrial.shownForTest = false
         openSettings()
-        find(res("settings_delivery_check_sent"), "Tests and results")
+        find(res("settings_delivery_check_sent"), "Testing data (required) row")
         assertFalse(device.hasObject(res("settings_direct_check")))
         openTests()
         assertFalse(device.hasObject(res("direct_check_section")))

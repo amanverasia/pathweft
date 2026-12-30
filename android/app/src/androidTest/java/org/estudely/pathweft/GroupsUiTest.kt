@@ -33,7 +33,7 @@ class GroupsUiTest {
     private val args = InstrumentationRegistry.getArguments()
     private val context = instrumentation.targetContext
     // A person agrees to the terms before the network can start (Terms.kt); these tests start it.
-    init { Terms.agree(context) }
+    init { Terms.agree(context); Guide.markSeen(context) }
     private val device = UiDevice.getInstance(instrumentation)
     private val packageName = context.packageName
     private val isolated = packageName.endsWith(".approvaltest")
@@ -78,18 +78,20 @@ class GroupsUiTest {
     private fun grantStartPermissions() {
         if (Build.VERSION.SDK_INT >= 33) instrumentation.uiAutomation.grantRuntimePermission(packageName, Manifest.permission.POST_NOTIFICATIONS)
         if (Build.VERSION.SDK_INT >= 37) instrumentation.uiAutomation.grantRuntimePermission(packageName, "android.permission.ACCESS_LOCAL_NETWORK")
+        if (Build.VERSION.SDK_INT >= 31) listOf(BlePermissions.CONNECT, BlePermissions.ADVERTISE, BlePermissions.SCAN)
+            .forEach { instrumentation.uiAutomation.grantRuntimePermission(packageName, it) }
     }
 
     private fun launchMain() {
-        context.startActivity(Intent(context, SettingsActivity::class.java)
+        context.startActivity(Intent(context, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
-        assertTrue(device.wait(Until.hasObject(By.res(packageName, "start_network")), 5000))
+        assertTrue(device.wait(Until.hasObject(By.res(packageName, "network_switch")), 5000))
     }
 
     private fun startNetwork() {
         grantStartPermissions()
         launchMain()
-        view("start_network").click()
+        view("network_switch").click()
         await("network running") { NodeController.running && PathweftService.active }
     }
 

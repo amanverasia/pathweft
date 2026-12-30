@@ -5,12 +5,12 @@
     <string name="guide_next">Next</string>
     <string name="guide_welcome">Welcome to Pathweft</string>
     <string name="guide_private">Pathweft brings Bluetooth, Wi-Fi, nearby phones and the internet together into one network. The built-in chat is the first thing that runs on it. Your messages are encrypted end to end.</string>
-    <string name="guide_paths">Chat nearby over Bluetooth or Wi-Fi without the internet. Internet chat reaches people far away.</string>
+    <string name="guide_paths">Chat nearby over Bluetooth or Wi-Fi without the internet. With Internet on, you also reach people far away.</string>
     <string name="guide_people">Add people</string>
     <string name="guide_nearby">Open Add a person and choose We’re together. Take turns showing your code and scanning each other’s.</string>
     <string name="guide_away">Far apart? On the same page, choose We’re far apart and send the invite link privately. The other person taps the link, or pastes it in I got an invite.</string>
-    <string name="guide_internet">Internet chat</string>
-    <string name="guide_relays">Internet chat is on by default. It uses free public relays to pass messages along. You can turn it off in Settings.</string>
+    <string name="guide_internet">Internet</string>
+    <string name="guide_relays">Internet is on by default. It uses free public relays to pass messages along. You can turn it off in Settings.</string>
     <string name="guide_privacy">Relays can see your IP address, when you send or check for messages, how much data you exchange and the inbox keys you use. They can’t read what you write.</string>
     <string name="guide_chat">Start chatting</string>
     <string name="guide_start">Once you’ve added someone, open Chats and choose their name to write a message.</string>

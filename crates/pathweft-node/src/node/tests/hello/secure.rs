@@ -129,11 +129,10 @@ async fn secure_pair() -> (Peer, Peer) {
     for (me, other) in [(&a, &b), (&b, &a)] {
         wait_until("the hello exchange", || {
             let view = me.state().sessions.as_ref().unwrap().view(other.id);
-            view.peer_hello_id.is_some() && view.newest_acked
-        })
-        .await;
-        wait_until("the finished hello entry to be cleared", || {
-            me.outbox_entries().is_empty()
+            view.peer_hello_id.is_some()
+                && view.newest_acked
+                && !view.reoffer_hello
+                && me.outbox_entries().is_empty()
         })
         .await;
     }
@@ -264,7 +263,12 @@ async fn a_hello_first_flight_is_secure_readable_and_leaves_no_plaintext_at_rest
     assert_eq!(counter(&b, "secure_received"), 1);
     assert_eq!(counter(&b, "delivered_texts"), 1);
     assert_eq!(counter(&b, "undecryptable"), 0);
-    assert_eq!(counter(&a, "receipts"), 1 + 1); // the hello receipt and this one
+    let a_hellos = a.queued_hellos().len() as u64;
+    assert!(
+        (1..=2).contains(&a_hellos),
+        "bounded startup hellos: {a_hellos}"
+    );
+    assert_eq!(counter(&a, "receipts"), a_hellos + 1); // startup hello(s) and this message
 
     // The sessions request.
     // Slice 3b: B's receipt is a Secure message, so A's session is already established and A has
@@ -363,8 +367,9 @@ fn assert_same(left: &[u8], right: &[u8], what: &str) {
 }
 
 /// Wait until the hello driver finished the replacement cycle after a hello key was consumed:
-/// `me` queued `hellos` Hello entries in total, the last one is receipted and cleared. Without
-/// this, a byte comparison of a session file would see the driver's own bookkeeping.
+/// `me` issued up to key id `hellos`, no hello or first-hello re-offer is still waiting, and the
+/// newest key is receipted and cleared. Without this, a byte comparison of a session file would
+/// see the driver's own bookkeeping.
 async fn settle_hellos(me: &Peer, other: &Peer, hellos: usize) {
     let hello_entries = || {
         me.outbox_entries()
@@ -372,16 +377,23 @@ async fn settle_hellos(me: &Peer, other: &Peer, hellos: usize) {
             .filter(|entry| entry["kind"] == "hello")
             .count()
     };
+    let newest_id = || {
+        fs::read_to_string(me.sessions_dir().join(format!("{}.json", other.id)))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|file| {
+                file["issued"]
+                    .as_array()
+                    .and_then(|keys| keys.last())
+                    .and_then(|key| key["id"].as_u64())
+            })
+    };
     wait_until("the hello driver to finish", || {
-        me.queued_hellos().len() == hellos
+        let view = me.state().sessions.as_ref().unwrap().view(other.id);
+        newest_id().is_some_and(|id| id >= hellos as u64)
             && hello_entries() == 0
-            && me
-                .state()
-                .sessions
-                .as_ref()
-                .unwrap()
-                .view(other.id)
-                .newest_acked
+            && !view.reoffer_hello
+            && view.newest_acked
     })
     .await;
 }
@@ -462,9 +474,15 @@ async fn a_reply_rides_the_same_session_and_several_messages_go_both_ways() {
     assert_eq!(counter(&a, "secure_received"), 2);
     assert_eq!(counter(&b, "secure_received"), 4);
     // Receipts stay plain in slice 3a: every message was confirmed by a plain receipt.
-    // (B also queued one replacement Hello when A's first flight consumed its key.)
+    // (B also queued one replacement Hello when A's first flight consumed its key, and either
+    // side may have queued one E-123 first-hello re-offer.)
     wait_until("the receipts", || {
-        counter(&a, "receipts") == 1 + 4 && counter(&b, "receipts") == 1 + 1 + 2
+        let a_hellos = a.queued_hellos().len() as u64;
+        let b_hellos = b.queued_hellos().len() as u64;
+        (1..=2).contains(&a_hellos)
+            && (2..=3).contains(&b_hellos)
+            && counter(&a, "receipts") == a_hellos + 4
+            && counter(&b, "receipts") == b_hellos + 2
     })
     .await;
     // A later first-flight is impossible: A's messages after the reply carry no init block.

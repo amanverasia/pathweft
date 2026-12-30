@@ -3,6 +3,47 @@ use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use pathweft_core::NumberProof;
 
+async fn wait_until_for(what: &str, peer: &Peer, limit: Duration, mut done: impl FnMut() -> bool) {
+    timeout(limit, async {
+        while !done() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{} never saw {what}: {}", peer.name, peer.node().status()));
+}
+
+/// Forgetting a group refuses after ~200 ms if another operation transiently holds the group lock
+/// (by design, e.g. under heavy disk writing). Retry that expected transient refusal cleanly while
+/// still failing immediately on any other error (E-124).
+async fn forget_group(peer: &Peer, group: NodeId) {
+    const BUSY: &str = "an operation on this group is running; ask again when it has finished";
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let response = peer.node().request(Request::GroupForget { group }).await;
+            if response.ok {
+                return;
+            }
+            if response.error.as_deref() == Some(BUSY) {
+                sleep(Duration::from_millis(25)).await;
+                continue;
+            }
+            panic!(
+                "{} GroupForget failed unexpectedly: {:?}",
+                peer.name, response.error
+            );
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "{} GroupForget stayed busy for 10s: {}",
+            peer.name,
+            peer.node().status()
+        )
+    });
+}
+
 fn prepare(peers: &[&Peer]) {
     speed_up(peers);
     for peer in peers {
@@ -284,7 +325,7 @@ async fn witnessed_forget_note_allows_early_completion_without_the_store() {
     let group = group_of(&a, &[&b]).await;
     prepare(&[&a, &b]);
     assert_eq!(request(&b, text(group)).await["seq"], 1);
-    request(&b, Request::GroupForget { group }).await;
+    forget_group(&b, group).await;
     rejoin(&a, &b, group).await;
     b.node().state.resume_catchup_for_test();
     assert_eq!(
@@ -302,7 +343,7 @@ async fn no_reservation_or_forget_note_keeps_the_full_recovery_window() {
     start(&mut b, &[&a]).await;
     let group = group_of(&a, &[&b]).await;
     prepare(&[&a, &b]);
-    request(&b, Request::GroupForget { group }).await;
+    forget_group(&b, group).await;
     rejoin(&a, &b, group).await;
     let state = &b.node().state;
     assert!(state.groups.admission.message_note(group).is_none());
@@ -431,7 +472,7 @@ async fn a_later_high_report_beats_empty_and_survives_restart_before_and_after_r
     seed_messages(&b, group, &["before".into()]).await;
     assert!(requests(&b, group).is_empty());
     keep_old_proof(&b, &a, group, 91).await;
-    request(&b, Request::GroupForget { group }).await;
+    forget_group(&b, group).await;
     a.node().state.catchup_hold_replies_test(true);
     rejoin(&a, &b, group).await;
     wait_same_log(&c, &a, group).await;
@@ -464,7 +505,7 @@ async fn a_later_high_report_beats_empty_and_survives_restart_before_and_after_r
     start(&mut b, &[&a, &c]).await;
     assert_eq!(request(&b, text(group)).await["seq"], 93);
     assert!(requests(&b, group).is_empty());
-    request(&b, Request::GroupForget { group }).await;
+    forget_group(&b, group).await;
     let forgotten = note(&b, group).unwrap();
     assert_eq!(forgotten["last_seq"], 93);
     assert!(forgotten.get("number_check").is_none());
@@ -486,7 +527,7 @@ async fn forgetting_and_importing_identical_history_discards_the_open_round() {
     wait_until("initial request", &b, || !requests(&b, group).is_empty()).await;
     let stale = requests(&b, group)[0];
     state.quiet_catchup_for_test();
-    request(&b, Request::GroupForget { group }).await;
+    forget_group(&b, group).await;
     import(&a, &b, group).await;
     assert!(
         state
@@ -546,6 +587,13 @@ async fn empty_secure_report_without_a_note_releases_a_walk_then_only_this_admis
     start_secure(&mut b, &[&a]).await;
     let group = group_of(&a, &[&b]).await;
     prepare(&[&a, &b]);
+    // E-124: give the walk-resume check headroom under heavy disk writing while keeping the
+    // wait strictly below the 60 s answer deadline so real hangs and missed deadlines still fail.
+    for peer in [&a, &b] {
+        peer.node()
+            .state
+            .catchup_set_answer_wait_test(Duration::from_secs(60));
+    }
     a.node().state.catchup_hold_replies_test(true);
     rejoin(&a, &b, group).await;
     let state = &b.node().state;
@@ -557,9 +605,15 @@ async fn empty_secure_report_without_a_note_releases_a_walk_then_only_this_admis
     assert_eq!(state.catchup_awaiting_id_test(group), None);
     waiting(&b, group, true).await;
     a.node().state.catchup_hold_replies_test(false);
-    wait_until("walk resumed before the deadline", &b, || {
-        state.catchup_stats().have_pages_received > 0 && state.number_report_test(group) == Some(0)
-    })
+    wait_until_for(
+        "walk resumed before the deadline",
+        &b,
+        Duration::from_secs(35),
+        || {
+            state.catchup_stats().have_pages_received > 0
+                && state.number_report_test(group) == Some(0)
+        },
+    )
     .await;
     finish(&b, group, 0).await;
     let first = note(&b, group).unwrap();
@@ -571,7 +625,7 @@ async fn empty_secure_report_without_a_note_releases_a_walk_then_only_this_admis
     assert_eq!(request(&b, text(group)).await["seq"], 1);
     rejoin(&a, &b, group).await;
     waiting(&b, group, true).await;
-    request(&b, Request::GroupForget { group }).await;
+    forget_group(&b, group).await;
     assert!(note(&b, group).unwrap().get("number_check").is_none());
 }
 

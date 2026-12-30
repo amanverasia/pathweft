@@ -63,6 +63,9 @@ pub(crate) const MIN_TTL_MS: u64 = 1000;
 /// owner's `queue` allowed before the 4 Dec 2026 follow-ups. A message's lifetime now goes up to
 /// `MAX_WAIT_MS` (7 days); this stays the ceiling of a hello or a reset.
 pub(crate) const MAX_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+/// E-123: an offer of a hello key waits behind other due entries for at most this long past its
+/// due time, then sorts by its due time again so busy queues cannot starve it.
+pub(crate) const HELLO_DEFER_MAX_MS: u64 = 2 * 60 * 1000;
 /// Failed direct tries after which a waiting message may be left at the contact's mailbox by the
 /// node itself (E-16 follow-up). Six is where the retry backoff reaches its 30 s cap.
 pub(crate) const DIRECT_GIVE_UP_TRIES: u32 = 6;
@@ -568,6 +571,10 @@ impl Entry {
         (self.packet.destination, self.channel.as_ref())
     }
 
+    pub(crate) fn queue_key(&self) -> (NodeId, Option<AppChannel>) {
+        (self.packet.destination, self.channel.clone())
+    }
+
     /// A receipt finishes this entry.
     fn confirmed(&mut self, receipt_id: Uuid, now: u64) {
         // One that was encrypted again counts its attempts from the start. It was sent before.
@@ -743,9 +750,12 @@ impl Entry {
         self.receipt_queries
     }
 
-    /// True before any receipt query or redelivery was tried for this entry.
-    pub(crate) fn first_recovery(&self) -> bool {
-        self.receipt_queries == 0 && self.redeliveries == 0
+    pub(crate) fn redelivery_count(&self) -> u32 {
+        self.redeliveries
+    }
+
+    pub(crate) fn last_attempt_ms(&self) -> Option<u64> {
+        self.last_attempt_ms
     }
 
     /// E-38 (D-48): a group-scoped row that used up its recovery rounds. It stays `unconfirmed`
@@ -989,6 +999,15 @@ fn new_entry(
 }
 
 /// Only opened after the node has exclusively bound its private control socket.
+pub(crate) type BleQueueKey = (NodeId, Option<AppChannel>);
+
+pub(crate) struct BleFlightSnapshot {
+    pub in_flight: HashSet<Uuid>,
+    pub waiting_msgs: HashSet<Uuid>,
+    pub queued_dests: HashSet<NodeId>,
+    pub broken_link_queues: HashSet<BleQueueKey>,
+}
+
 pub(crate) struct Outbox {
     path: PathBuf,
     document: Document,
@@ -1751,6 +1770,53 @@ impl Outbox {
     #[cfg(test)]
     pub(crate) fn set_receipt_wait_ms(&mut self, ms: u64) {
         self.receipt_wait_ms = ms;
+    }
+
+    pub(crate) fn receipt_wait_ms(&self) -> u64 {
+        self.receipt_wait_ms
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_in_flight(&self, id: Uuid) -> bool {
+        self.document
+            .entries
+            .iter()
+            .any(|e| e.packet.id == id && e.state == DeliveryState::InFlight)
+    }
+
+    /// Snapshot of ids and queued direct-text destinations for scheduling without nested locks.
+    pub(crate) fn ble_flight_snapshot(&self, now: u64) -> BleFlightSnapshot {
+        let mut in_flight = HashSet::new();
+        let mut waiting_msgs = HashSet::new();
+        let mut queued_dests = HashSet::new();
+        let mut broken_link_queues = HashSet::new();
+        for entry in &self.document.entries {
+            match entry.state {
+                DeliveryState::InFlight => {
+                    in_flight.insert(entry.packet.id);
+                }
+                DeliveryState::Unconfirmed if now < entry.expires_at_ms => {
+                    waiting_msgs.insert(entry.message_id());
+                    if entry.is_direct_text()
+                        && entry.last_error == Some(Failure::WriteFailed)
+                        && (entry.redeliveries == 0
+                            || entry.last_redelivery_error == Some(Failure::NoRoute))
+                    {
+                        broken_link_queues.insert(entry.queue_key());
+                    }
+                }
+                DeliveryState::Queued if entry.is_direct_text() && now < entry.expires_at_ms => {
+                    queued_dests.insert(entry.packet.destination);
+                }
+                _ => {}
+            }
+        }
+        BleFlightSnapshot {
+            in_flight,
+            waiting_msgs,
+            queued_dests,
+            broken_link_queues,
+        }
     }
 
     pub fn list(&self) -> Value {
@@ -3142,6 +3208,10 @@ impl Outbox {
     /// copies, hellos and other control entries keep their own schedule: they take another way or
     /// carry no text.
     fn turns(&self, now: u64) -> Vec<Turn> {
+        self.turns_with(now, &|_| false)
+    }
+
+    fn turns_with(&self, now: u64, hold_queued: &dyn Fn(&Entry) -> bool) -> Vec<Turn> {
         let entries = &self.document.entries;
         let mut turns = vec![Turn::Own; entries.len()];
         // Per queue: the index of its first waiting text, and whether an older text is uncertain.
@@ -3159,6 +3229,10 @@ impl Outbox {
                         if let Turn::First { due_ms } = &mut turns[first] {
                             *due_ms = (*due_ms).min(entry.next_attempt_ms);
                         }
+                    }
+                    None if hold_queued(entry) => {
+                        *uncertain = true;
+                        turns[index] = Turn::Held;
                     }
                     None => {
                         *first = Some(index);
@@ -3206,7 +3280,17 @@ impl Outbox {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn ready(&mut self, now: u64) -> Result<Option<Entry>> {
+        self.ready_with(now, &|_| false, &|e| e.last_attempt_ms.unwrap())
+    }
+
+    pub(crate) fn ready_with(
+        &mut self,
+        now: u64,
+        hold_queued: &dyn Fn(&Entry) -> bool,
+        receipt_wait_start: &dyn Fn(&Entry) -> u64,
+    ) -> Result<Option<Entry>> {
         ensure!(
             !self.failed,
             "outbox storage failed; restart before further changes"
@@ -3229,7 +3313,7 @@ impl Outbox {
                 }
                 changed = true;
             } else if entry.state == DeliveryState::InFlight
-                && now.saturating_sub(entry.last_attempt_ms.unwrap()) >= self.receipt_wait_ms
+                && now.saturating_sub(receipt_wait_start(entry)) >= self.receipt_wait_ms
             {
                 entry.state = DeliveryState::Unconfirmed;
                 entry.last_error = Some(Failure::ReceiptTimeout);
@@ -3245,7 +3329,7 @@ impl Outbox {
                 }
             }
         }
-        let turns = self.turns(now);
+        let turns = self.turns_with(now, hold_queued);
         // Ties go to the older entry, never to the random envelope id (E-71).
         Ok(self
             .document
@@ -3265,8 +3349,13 @@ impl Outbox {
                         && !e.scoped_retries_exhausted());
                 (waiting && due_ms <= now).then_some((due_ms, index, e))
             })
-            // An offer of a hello key can wait: whatever else is due goes first.
-            .min_by_key(|(due_ms, index, e)| (e.kind == EntryKind::Hello, *due_ms, *index))
+            // An offer of a hello key waits behind other due entries for up to HELLO_DEFER_MAX_MS,
+            // then sorts by its due time again so failing retries cannot starve it (E-123).
+            .min_by_key(|(due_ms, index, e)| {
+                let defer =
+                    e.kind == EntryKind::Hello && now.saturating_sub(*due_ms) < HELLO_DEFER_MAX_MS;
+                (defer, *due_ms, *index)
+            })
             .map(|(_, _, e)| e.clone()))
     }
 
@@ -3329,11 +3418,21 @@ impl Outbox {
         self.note(next)
     }
 
+    #[cfg(test)]
     pub fn wait_ms(&self, now: u64) -> Option<u64> {
+        self.wait_ms_with(now, &|_| false, &|e| e.last_attempt_ms.unwrap())
+    }
+
+    pub(crate) fn wait_ms_with(
+        &self,
+        now: u64,
+        hold_queued: &dyn Fn(&Entry) -> bool,
+        receipt_wait_start: &dyn Fn(&Entry) -> u64,
+    ) -> Option<u64> {
         if self.failed {
             return None;
         }
-        let turns = self.turns(now);
+        let turns = self.turns_with(now, hold_queued);
         self.document
             .entries
             .iter()
@@ -3345,12 +3444,9 @@ impl Outbox {
                     // The first of the queue stands for it; only the end of a lifetime matters.
                     Turn::Behind | Turn::Held => entry.expires_at_ms,
                 }),
-                DeliveryState::InFlight => Some(
-                    entry
-                        .last_attempt_ms
-                        .unwrap()
-                        .saturating_add(self.receipt_wait_ms),
-                ),
+                DeliveryState::InFlight => {
+                    Some(receipt_wait_start(entry).saturating_add(self.receipt_wait_ms))
+                }
                 DeliveryState::Unconfirmed
                     if now < entry.expires_at_ms && !entry.scoped_retries_exhausted() =>
                 {
@@ -3568,6 +3664,16 @@ impl Outbox {
     }
 
     pub fn query_attempt(&mut self, id: Uuid, now: u64, error: Option<Failure>) -> Result<bool> {
+        self.query_attempt_with_min_pause(id, now, error, 0)
+    }
+
+    pub(crate) fn query_attempt_with_min_pause(
+        &mut self,
+        id: Uuid,
+        now: u64,
+        error: Option<Failure>,
+        min_pause_ms: u64,
+    ) -> Result<bool> {
         let mut next = self.document.clone();
         let Some(entry) = next.entries.iter_mut().find(|e| {
             e.names(id) && e.state == DeliveryState::Unconfirmed && now < e.expires_at_ms
@@ -3582,6 +3688,9 @@ impl Outbox {
             entry.control_resend_started_ms = Some(now.max(entry.created_at_ms));
         }
         entry.schedule_recovery(now, self.recovery_step_ms);
+        if min_pause_ms > 0 && error.is_none() {
+            entry.next_attempt_ms = entry.next_attempt_ms.max(now.saturating_add(min_pause_ms));
+        }
         entry.last_query_error = error;
         if entry.was_tried_in_vain(error) {
             self.note(next)?;
@@ -4656,6 +4765,53 @@ mod tests {
         rewrite(&outbox, |d| d["version"] = json!(6));
         rewrite(&outbox, |d| d["entries"][0]["kind"] = json!("other"));
         assert!(Outbox::open(outbox.path.clone(), owner.id(), 2000).is_err());
+    }
+
+    #[test]
+    fn a_starving_hello_offer_stops_deferring_after_two_minutes() {
+        let (_directory, owner, peer, mut outbox) = fixture();
+        let start = 10_000;
+        let hello = packet(&owner, &peer);
+        let hello_id = hello.id;
+        outbox.enqueue_hello(hello, MAX_TTL_MS, start, 16).unwrap();
+        // 16 other contacts with waiting messages that keep failing and backing off.
+        let mut msg_ids = Vec::new();
+        for i in 0..16 {
+            let other = Identity::generate().unwrap();
+            let msg = packet(&owner, &other);
+            msg_ids.push(msg.id);
+            outbox.enqueue(msg, 60 * 60 * 1000, start + 10 + i).unwrap();
+        }
+        // Before HELLO_DEFER_MAX_MS, messages go ahead of the older due Hello.
+        let mut now = start + 100;
+        for _ in 0..16 {
+            let next = outbox.ready(now).unwrap().unwrap();
+            assert_eq!(next.kind, EntryKind::Message);
+            outbox
+                .attempt(next.packet.id, now, Some(Failure::NoRoute))
+                .unwrap();
+            now += 2_000;
+        }
+        // Just short of 2 minutes past the Hello's due time: still defers to a due message.
+        let just_before = start + HELLO_DEFER_MAX_MS - 1;
+        let next = outbox.ready(just_before).unwrap().unwrap();
+        assert_eq!(next.kind, EntryKind::Message);
+        // Keep a message freshly due right at the 2-minute mark too.
+        outbox
+            .attempt(next.packet.id, just_before, Some(Failure::NoRoute))
+            .unwrap();
+        // At HELLO_DEFER_MAX_MS past the Hello's due time, it sorts by due time again and wins.
+        let at_limit = start + HELLO_DEFER_MAX_MS;
+        let next = outbox.ready(at_limit).unwrap().unwrap();
+        assert_eq!(next.kind, EntryKind::Hello);
+        assert_eq!(next.packet.id, hello_id);
+        // After a failed try moves its next_attempt_ms forward, it defers behind due messages again.
+        outbox
+            .attempt(hello_id, at_limit, Some(Failure::NoRoute))
+            .unwrap();
+        let after_retry = at_limit + 5_000;
+        let next = outbox.ready(after_retry).unwrap().unwrap();
+        assert_eq!(next.kind, EntryKind::Message);
     }
 
     #[test]

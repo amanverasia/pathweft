@@ -1,5 +1,6 @@
 package org.estudely.pathweft
 
+import android.content.Intent
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -75,8 +76,8 @@ class TermsTest {
     @Test fun bothTextsAreInTheAppAndNameTheAddressForReports() {
         // testing telemetry (D-118)
         for ((name, sentence) in mapOf(
-            "terms" to "Test versions (internal and closed testing) require sealed technical diagnostics",
-            "privacy" to "In test versions (internal and closed testing), testing data is required and turns on after you agree",
+            "terms" to "Test versions (internal and closed testing, and the app file on GitHub) require sealed technical diagnostics",
+            "privacy" to "In test versions (internal and closed testing, and the app file on GitHub), testing data is required and turns on after you agree",
         )) {
             val text = File("src/main/assets/$name.html").readText()
             assertTrue(name, sentence in text && "mailto:${Terms.CONTACT}" in text)
@@ -138,5 +139,26 @@ class TermsTest {
         assertEquals(mapOf("subject" to "s"), read(address))
         // Half of an emoji must not stop the report.
         assertEquals("a?", read(Terms.mailAddress("s", "a\uD83D"))["body"])
+    }
+
+    @Test fun mailIntentUsesActionSendtoNewTaskAndAgreesBetweenUriAndExtras() {
+        val subject = "Pathweft: report"
+        val body = "What happened, and when?\n\nThe Nearby message:\nKite (K7QD) at 19:15\nHello\n\nPathweft 0.3.26, Android 15"
+        val spec = Terms.mailIntentSpec(subject, body)
+        assertEquals(Intent.ACTION_SENDTO, spec.action)
+        assertEquals(Terms.CONTACT, spec.email)
+        assertEquals(subject, spec.subject)
+        assertEquals(body, spec.body)
+        assertTrue(
+            "mail intent must launch external mail app in its own task (E-125)",
+            (spec.flags and Intent.FLAG_ACTIVITY_NEW_TASK) != 0,
+        )
+        val parsed = read(spec.dataUri)
+        assertEquals(subject, parsed["subject"])
+        assertEquals(body, parsed["body"]!!.replace("\r\n", "\n"))
+        // Verify TermsDialogs.mail actually applies spec.flags.
+        val source = File("src/main/java/org/estudely/pathweft/Terms.kt").readText()
+        assertTrue("TermsDialogs.mail uses Terms.mailIntentSpec", "Terms.mailIntentSpec(subject, body)" in source)
+        assertTrue("TermsDialogs.mail applies spec.flags", ".addFlags(spec.flags)" in source)
     }
 }

@@ -4,9 +4,12 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.File
+import java.nio.file.Files
 import java.util.TimeZone
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -18,7 +21,6 @@ import java.util.concurrent.TimeUnit
  */
 class CheckPrefsTest {
     private val validAppKey = "0123456789abcdef0123456789abcdef"
-    private val defaults = JSONObject("""{"name":"Android","listen":"0.0.0.0:0","relay":true,"contacts":[],"routes":[]}""")
     private val now = 1_798_309_200_000L
     private val utc = TimeZone.getTimeZone("UTC")
     private lateinit var store: MemoryCheckPrefsStore
@@ -58,10 +60,6 @@ class CheckPrefsTest {
         return SettingsModel.build(
             SettingsInput(
                 running = running,
-                settings = defaults,
-                status = if (running) JSONObject().put("running", true).put("mailbox_client", JSONObject().put("configured", false))
-                    .put("feeds", JSONObject().put("enabled", true).put("followed", 0)) else null,
-                ownId = "7aaabcb2c18c" + "0".repeat(52),
                 blocked = 0,
                 version = "0.3.25",
                 internetText = if (running) "On · 3 relays" else "Pathweft is off.",
@@ -82,7 +80,6 @@ class CheckPrefsTest {
         when (it) {
             is SettingsItem.Toggle -> it.title
             is SettingsItem.KeepRunning -> it.title
-            is SettingsItem.DeliveryCheckToggle -> it.title
             is SettingsItem.DirectToggle -> it.title
             is SettingsItem.InternetToggle -> it.title
             is SettingsItem.Link -> it.title
@@ -108,13 +105,10 @@ class CheckPrefsTest {
             "Keep Pathweft running",
             "Testing data (required)",
             "Test direct connections",
-            "Internet chat",
+            "Internet",
             "Blocked people",
             "Nearby",
-            "Mailbox",
-            "Feeds",
-            "Your ID",
-            "Log, fixed routes and raw settings",
+            "Developer & advanced",
             "Show the guide",
             "Report a person or a problem",
             "Terms of use",
@@ -125,12 +119,11 @@ class CheckPrefsTest {
         assertEquals(expectedTitles, titles(starting))
         assertEquals(expectedTitles, titles(on))
 
-        // Direct row says why while off, and Mailbox/Feeds stay visible with "Shown when Pathweft is on."
+        // Direct row says why while off; the required testing-data link keeps its place too.
         val directOff = off.items.filterIsInstance<SettingsItem.DirectToggle>().single()
         assertTrue(directOff.on)
         assertEquals("On. Turn Pathweft on first.", directOff.text)
-        assertEquals("Shown when Pathweft is on.", off.items.filterIsInstance<SettingsItem.Link>().single { it.target == SettingsTarget.MAILBOX }.text)
-        assertEquals("Shown when Pathweft is on.", off.items.filterIsInstance<SettingsItem.Link>().single { it.target == SettingsTarget.FEEDS }.text)
+        assertEquals("Developer & advanced", off.items.filterIsInstance<SettingsItem.Link>().single { it.target == SettingsTarget.RAW }.title)
     }
 
     @Test fun directSwitchChangedWhileOffHoldsAcrossRestartAndStart() {
@@ -207,24 +200,40 @@ class CheckPrefsTest {
         assertFalse(DirectCheck.statusNow().on)
     }
 
-    @Test fun deliverySwitchChangedWhileOffHoldsAcrossRestartAndStart() {
+    @Test fun requiredTestingDataIsOnWhileOffToday() {
+        // Today TestingTelemetry.required is true: an old saved "off" never hides testing data.
+        CheckPrefs.saveDeliveryChoice(on = false, deleteResults = false)
+        val status = CheckPrefs.deliveryOfflineStatus(validAppKey)
+        assertTrue(status.available)
+        assertTrue(status.on)
+        val items = DeliveryCheck.settingsItems(status, DeliveryCheckXmlTexts)
+        assertEquals(1, items.size)
+        val link = items.single() as SettingsItem.Link
+        assertEquals(SettingsTarget.DELIVERY_CHECK_SENT, link.target)
+        assertEquals("Testing data (required)", link.title)
+    }
+
+    @Test fun oldSavedOnDeliveryIsNotHonouredWhenTestingTelemetryIsNotRequired() {
+        // E-120 pre-public-beta safeguard (D-136 / Opus 5.6): once the toggle UI is gone, flipping
+        // TestingTelemetry.required off must not let a previously saved "on" preference stay in force.
         TestingTelemetry.requiredForTest = false
-        var running = false
-        var nodeDeliveryOn = false
-        var deletedOnNode = false
+        // A saved "on" from the old toggle, already applied (no pending write).
+        CheckPrefs.saveDeliveryChoice(on = true, deleteResults = false)
+        CheckPrefs.clearDeliveryPending(DeliveryCheckStatus(available = true, on = true))
+        assertEquals(true, store.getBoolean("delivery_on"))
+        assertEquals(DeliveryCheckStatus.UNAVAILABLE, CheckPrefs.deliveryOfflineStatus(validAppKey))
+        assertEquals(emptyList<SettingsItem>(), DeliveryCheck.settingsItems(CheckPrefs.deliveryOfflineStatus(validAppKey), DeliveryCheckXmlTexts))
+
+        // A stale pending "on" from the old toggle is dropped, never sent to the node.
+        CheckPrefs.saveDeliveryChoice(on = true, deleteResults = false)
         val calls = mutableListOf<String>()
         val deliveryBridge = object : DeliveryCheckBridge {
-            override fun isRunning() = running
-            override fun checkStatus(): JSONObject {
-                calls += "status"
-                return JSONObject().put("ok", true).put(
-                    "result", JSONObject().put("available", true).put("on", nodeDeliveryOn).put("tester", "7F3K92QD"),
-                )
-            }
+            override fun isRunning() = true
+            override fun checkStatus() = JSONObject().put("ok", true).put(
+                "result", JSONObject().put("available", true).put("on", false),
+            )
             override fun checkSet(payload: JSONObject): JSONObject {
-                nodeDeliveryOn = payload.optBoolean("on", false)
-                if (payload.optBoolean("delete_results", false)) deletedOnNode = true
-                calls += "set:$nodeDeliveryOn:del=${payload.optBoolean("delete_results", false)}"
+                calls += "set:" + payload.optBoolean("on", false)
                 return checkStatus()
             }
             override fun checkNextUpload() = JSONObject().put("ok", true).put("result", JSONObject().put("action", "none"))
@@ -232,51 +241,82 @@ class CheckPrefsTest {
             override fun internetStatus() = JSONObject().put("ok", true)
         }
         val directBridge = object : DirectBridge {
-            override fun isRunning() = running
+            override fun isRunning() = true
             override fun status() = JSONObject().put("ok", true).put("result", JSONObject().put("available", true).put("on", false).put("state", "off"))
             override fun set(on: Boolean) = status()
             override fun testNow() = JSONObject().put("ok", false)
         }
-        DeliveryCheck.bridgeForTest = deliveryBridge
-        DirectCheck.bridgeForTest = directBridge
-
-        val worker = DeliveryCheckWorker(bridgeProvider = { deliveryBridge }, appKeyProvider = { validAppKey })
-
-        // Turn ON while Pathweft is off: zero bridge calls, saved in store.
-        val onLatch = CountDownLatch(1)
-        var statusOn: DeliveryCheckStatus? = null
-        worker.switchOn(DeliveryCheck.buildSetPayload(on = true, deleteResults = false)) {
-            statusOn = it
-            onLatch.countDown()
-        }
-        assertTrue(onLatch.await(5, TimeUnit.SECONDS))
-        assertTrue(statusOn!!.available && statusOn!!.on)
-        assertTrue("no bridge call while off", calls.isEmpty())
-
-        // Simulated restart while off: shows ON.
-        assertTrue(CheckPrefs.deliveryOfflineStatus(validAppKey).on)
-
-        // Start Pathweft: pending ON is applied to the node.
-        running = true
         CheckPrefs.applyPending(deliveryBridge, directBridge)
-        assertTrue(nodeDeliveryOn)
         assertFalse(CheckPrefs.isDeliveryPending())
+        assertEquals(false, store.getBoolean("delivery_on"))
+        assertTrue(calls.none { it == "set:true" })
+        assertFalse(CheckPrefs.deliveryOfflineStatus(validAppKey).available)
+    }
 
-        // Stop Pathweft, turn OFF with deleteResults=true while off, then start again.
-        running = false
-        val offLatch = CountDownLatch(1)
-        worker.switchOff(DeliveryCheck.buildSetPayload(on = false, deleteResults = true), deleteResults = true) {
-            offLatch.countDown()
+    @Test fun deleteWhileOffIsAppliedAtNextStartInRequiredAndOptionalModes() {
+        for (required in listOf(true, false)) {
+            TestingTelemetry.requiredForTest = required
+            store = MemoryCheckPrefsStore()
+            CheckPrefs.storeForTest = store
+            var running = false
+            var nodeOn = true
+            var deletePending = false
+            val calls = mutableListOf<String>()
+            val deliveryBridge = object : DeliveryCheckBridge {
+                override fun isRunning() = running
+                override fun checkStatus() = JSONObject().put("ok", true).put(
+                    "result", JSONObject().put("available", true).put("on", nodeOn).put("delete_pending", deletePending),
+                )
+                override fun checkSet(payload: JSONObject): JSONObject {
+                    val on = payload.optBoolean("on", false)
+                    val del = payload.optBoolean("delete_results", false)
+                    calls += "set:on=$on:del=$del"
+                    nodeOn = on
+                    if (del) deletePending = true
+                    return checkStatus()
+                }
+                override fun checkNextUpload() = JSONObject().put("ok", true).put("result", JSONObject().put("action", "none"))
+                override fun checkUploaded(id: String?, deletion: Boolean, ok: Boolean) = checkStatus()
+                override fun internetStatus() = JSONObject().put("ok", true)
+            }
+            val directBridge = object : DirectBridge {
+                override fun isRunning() = true
+                override fun status() = JSONObject().put("ok", true).put("result", JSONObject().put("available", true).put("on", false).put("state", "off"))
+                override fun set(on: Boolean) = status()
+                override fun testNow() = JSONObject().put("ok", false)
+            }
+            val executor = java.util.concurrent.Executors.newSingleThreadScheduledExecutor()
+            try {
+                val worker = DeliveryCheckWorker(
+                    bridgeProvider = { deliveryBridge },
+                    appKeyProvider = { validAppKey },
+                    executor = executor,
+                )
+                val offlineDone = CountDownLatch(1)
+                worker.switchOff(
+                    DeliveryCheck.buildSetPayload(on = false, deleteResults = true),
+                    deleteResults = true,
+                    afterDelete = true,
+                ) { offlineDone.countDown() }
+                assertTrue("offline switchOff callback", offlineDone.await(5, TimeUnit.SECONDS))
+                assertTrue("no bridge call while off", calls.isEmpty())
+                assertTrue("pending delete saved while off", CheckPrefs.isDeliveryPending())
+                assertEquals(true, store.getBoolean("delivery_delete"))
+                assertEquals(false, store.getBoolean("delivery_on"))
+                if (!required) assertFalse("off while off", CheckPrefs.deliveryOfflineStatus(validAppKey).on)
+
+                running = true
+                var deleteQueued = false
+                CheckPrefs.applyPending(deliveryBridge, directBridge) { deleteQueued = true }
+                assertEquals(listOf("set:on=false:del=true"), calls)
+                assertTrue("delete upload queued", deleteQueued)
+                assertFalse(CheckPrefs.isDeliveryPending())
+                assertEquals(false, store.getBoolean("delivery_delete"))
+                assertEquals(false, store.getBoolean("delivery_on"))
+            } finally {
+                executor.shutdownNow()
+            }
         }
-        assertTrue(offLatch.await(5, TimeUnit.SECONDS))
-        assertFalse(CheckPrefs.deliveryOfflineStatus(validAppKey).on)
-
-        var deleteTriggered = false
-        running = true
-        CheckPrefs.applyPending(deliveryBridge, directBridge) { deleteTriggered = true }
-        assertFalse(nodeDeliveryOn)
-        assertTrue(deletedOnNode)
-        assertTrue(deleteTriggered)
     }
 
     @Test fun actionsNeedingNetworkSayTurnPathweftOnFirstWhileOff() {
@@ -314,5 +354,123 @@ class CheckPrefsTest {
         }
         assertTrue(sendLatch.await(5, TimeUnit.SECONDS))
         assertEquals(DeliveryCheckSendNowOutcome.NOT_ON, sendOutcome)
+    }
+
+    @Test fun internetChatPreStartShowsOnUntilUserTurnsItOff() {
+        val dir = Files.createTempDirectory("pw-internet-pref-test").toFile()
+        try {
+            // Fresh install before agreeing: Off.
+            CheckPrefs.agreedForTest = false
+            assertFalse(CheckPrefs.internetOfflineOn(dir))
+
+            // Fresh install after agreeing (D-122), before first start: shows On / Starts when Pathweft is on.
+            CheckPrefs.agreedForTest = true
+            assertTrue(CheckPrefs.internetOfflineOn(dir))
+            val preStart = SettingsModel.resolveInternetState(
+                running = false,
+                model = InternetModel(),
+                liveLabel = "Off",
+                stoppedLabel = "Starts when Pathweft is on",
+                offlineOn = { CheckPrefs.internetOfflineOn(dir) },
+            )
+            assertTrue(preStart.on)
+            assertFalse(preStart.off)
+            assertEquals("Starts when Pathweft is on", preStart.text)
+            val preStartScreen = SettingsModel.build(
+                SettingsInput(
+                    running = false,
+                    version = "0.3.26",
+                    internetText = preStart.text,
+                    internetOn = preStart.on,
+                    internetAttention = preStart.attention,
+                    internetOff = preStart.off,
+                ),
+                SettingsXmlTexts,
+            )
+            val internetItem = preStartScreen.items.filterIsInstance<SettingsItem.InternetToggle>().single()
+            assertTrue(internetItem.on)
+            assertEquals("Starts when Pathweft is on", internetItem.text)
+
+            // While starting (PathweftService active, before the node answers with live status),
+            // keep the pre-start On state so the row never flickers to Off.
+            val starting = SettingsModel.resolveInternetState(
+                running = true,
+                model = InternetModel(),
+                liveLabel = "Off",
+                stoppedLabel = "Starts when Pathweft is on",
+                offlineOn = { CheckPrefs.internetOfflineOn(dir) },
+            )
+            assertTrue(starting.on)
+            assertFalse(starting.off)
+            assertEquals("Starts when Pathweft is on", starting.text)
+
+            // User explicitly turns Internet chat OFF before first start: Settings shows Off and
+            // PathweftService skips internet_default_on.
+            CheckPrefs.saveInternetChoice(false)
+            assertTrue(CheckPrefs.isInternetOffByChoice())
+            assertFalse(CheckPrefs.internetOfflineOn(dir))
+            val explicitOff = SettingsModel.resolveInternetState(
+                running = false,
+                model = InternetModel(),
+                liveLabel = "Off",
+                stoppedLabel = "Starts when Pathweft is on",
+                offlineOn = { CheckPrefs.internetOfflineOn(dir) },
+            )
+            assertFalse(explicitOff.on)
+            assertTrue(explicitOff.off)
+            val offScreen = SettingsModel.build(
+                SettingsInput(
+                    running = false,
+                    version = "0.3.26",
+                    internetText = explicitOff.text,
+                    internetOn = explicitOff.on,
+                    internetAttention = explicitOff.attention,
+                    internetOff = explicitOff.off,
+                ),
+                SettingsXmlTexts,
+            )
+            val offItem = offScreen.items.filterIsInstance<SettingsItem.InternetToggle>().single()
+            assertFalse(offItem.on)
+            assertEquals("Off. For people far away", offItem.text)
+
+            // If settings.json still has enabled=true (e.g. a failed internet_configure(false)),
+            // Rust will connect on next start so offline status still reports On.
+            File(dir, "settings.json").writeText("""{"version":1,"revision":3,"enabled":true,"enrolled":true,"relays":[]}""")
+            assertTrue(CheckPrefs.internetOfflineOn(dir))
+            File(dir, "settings.json").delete()
+
+            // User turns it back ON before first start: shows On again and default_on is not blocked.
+            CheckPrefs.saveInternetChoice(true)
+            assertFalse(CheckPrefs.isInternetOffByChoice())
+            assertTrue(CheckPrefs.internetOfflineOn(dir))
+
+            // Upgraded user who previously enrolled and turned Internet chat off: stays Off.
+            File(dir, "settings.json").writeText("""{"version":1,"revision":3,"enabled":false,"enrolled":true,"relays":[]}""")
+            assertFalse(CheckPrefs.internetOfflineOn(dir))
+
+            // User who previously enabled Internet chat (settings.json enabled=true) while stopped: shows On.
+            File(dir, "settings.json").writeText("""{"version":1,"revision":3,"enabled":true,"enrolled":true,"relays":[]}""")
+            assertTrue(CheckPrefs.internetOfflineOn(dir))
+
+            // User who used "Forget internet setup": stays Off.
+            File(dir, "settings.json").delete()
+            File(dir, "forgotten").writeText("")
+            assertFalse(CheckPrefs.internetOfflineOn(dir))
+
+            // While running with live status, live bridge model is authoritative and offlineOn is never read.
+            var offlineRead = false
+            val liveOff = SettingsModel.resolveInternetState(
+                running = true,
+                model = InternetModel(JSONObject().put("enabled", false).put("state", "off")),
+                liveLabel = "Off",
+                stoppedLabel = "Starts when Pathweft is on",
+                offlineOn = { offlineRead = true; true },
+            )
+            assertFalse(offlineRead)
+            assertFalse(liveOff.on)
+            assertTrue(liveOff.off)
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }

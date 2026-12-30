@@ -27,8 +27,9 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * delivery check (D-94 / D-101): instrumented test for the "Help test delivery" switch, both
- * bottom-sheet questions and the "Help test delivery" page, driven by a made-up bridge answer.
+ * delivery check (D-94 / D-101): instrumented test for the required-mode "Testing data (required)"
+ * row and the "Help test delivery" page, driven by a made-up bridge answer. E-120 removed the
+ * legacy optional toggle and its on/off sheets.
  */
 class DeliveryCheckUiTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
@@ -147,61 +148,42 @@ class DeliveryCheckUiTest {
         return device.wait(Until.findObject(selector), 5000) ?: error("Missing $what")
     }
 
-    @Test fun switchTurnOnWhatIsSentAndTurnOff() {
-        context.startActivity(
-            Intent(context, SettingsPlaceActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK),
-        )
-        assertTrue(device.wait(Until.hasObject(res("settings_list")), 10_000))
+    @Test fun requiredTestingDataRowOpensPageWithHeaderParticipantsAndSendNow() {
+        // E-120: TestingTelemetry.required is true in closed testing; Settings shows the non-toggle
+        // required row and opens the page directly (the legacy optional switch and its sheets are gone).
+        TestingTelemetry.requiredForTest = true
+        checkOn = true
+        try {
+            context.startActivity(
+                Intent(context, SettingsPlaceActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK),
+            )
+            assertTrue(device.wait(Until.hasObject(res("settings_list")), 10_000))
+            assertFalse("legacy optional switch must be gone", device.hasObject(res("settings_delivery_check")))
+            find(res("settings_delivery_check_sent"), "required testing data row").click()
 
-        // Switch starts off and "What is sent" is absent.
-        val toggle = find(res("settings_delivery_check"), "Help test delivery switch")
-        assertTrue(toggle.isCheckable)
-        assertFalse(toggle.isChecked)
-        assertFalse(device.hasObject(res("settings_delivery_check_sent")))
+            // "Testing data (required)" page shows title, header, summary, and local contact names.
+            assertNotNull(device.wait(Until.findObject(By.text("Testing data (required)")), 5000))
+            val header = find(res("delivery_check_sent_header"), "report header")
+            assertTrue(header.text.contains("7F3K-92QD"))
+            // E-101: the header names the version running now, not the older one in the last report.
+            assertTrue(header.text, header.text.contains("Pathweft ${BuildConfig.VERSION_NAME} "))
+            assertFalse(header.text, header.text.contains("0.3.15"))
+            val participants = find(res("delivery_check_sent_participants"), "participants")
+            assertTrue(participants.text.contains("Bea"))
+            assertTrue(participants.text.contains("Eli"))
 
-        // Tap switch -> turn-on bottom sheet with the design wording.
-        toggle.click()
-        assertNotNull(device.wait(Until.findObject(By.text("Help test delivery?")), 5000))
-        find(res("delivery_check_turn_on"), "Turn on").click()
-
-        // Switch is now on and "Tests and results" appears underneath.
-        assertTrue(device.wait(Until.hasObject(res("settings_delivery_check").checked(true)), 5000))
-        val testsAndResults = find(res("settings_delivery_check_sent"), "Tests and results")
-        assertTrue(testsAndResults.text?.contains("Tests and results") == true ||
-            device.hasObject(By.text("Tests and results")))
-        testsAndResults.click()
-
-        // "Help test delivery" page shows title, header, summary, and local contact names.
-        assertNotNull(device.wait(Until.findObject(By.text("Help test delivery")), 5000))
-        val header = find(res("delivery_check_sent_header"), "report header")
-        assertTrue(header.text.contains("7F3K-92QD"))
-        // E-101: the header names the version running now, not the older one in the last report.
-        assertTrue(header.text, header.text.contains("Pathweft ${BuildConfig.VERSION_NAME} "))
-        assertFalse(header.text, header.text.contains("0.3.15"))
-        val participants = find(res("delivery_check_sent_participants"), "participants")
-        assertTrue(participants.text.contains("Bea"))
-        assertTrue(participants.text.contains("Eli"))
-
-        // "Send the results now" button is on the page while the switch is on; pressing it shows its line.
-        val sendNow = find(res("delivery_check_send_now"), "Send the results now button")
-        assertTrue(sendNow.text.contains("Send the results now"))
-        assertTrue(sendNow.isEnabled)
-        sendNow.click()
-        val sendStatus = device.wait(Until.findObject(By.text("Nothing new to send.")), 5000)
-        assertNotNull("status line after Send the results now", sendStatus)
-        device.pressBack()
-
-        // Tap switch again -> turn-off bottom sheet with ticked delete checkbox.
-        find(res("settings_delivery_check"), "Help test delivery switch").click()
-        assertNotNull(device.wait(Until.findObject(By.text("Stop helping test delivery?")), 5000))
-        val deleteBox = find(res("delivery_check_delete_box"), "Also delete checkbox")
-        assertTrue("delete checkbox defaults to checked", deleteBox.isChecked)
-        find(res("delivery_check_turn_off"), "Turn off").click()
-
-        assertTrue(device.wait(Until.hasObject(res("settings_delivery_check").checked(false)), 5000))
-        assertTrue(device.wait(Until.gone(res("settings_delivery_check_sent")), 5000))
-        assertTrue(lastDeleteResults == true)
+            // "Send the results now" is on the page; pressing it shows its line.
+            val sendNow = find(res("delivery_check_send_now"), "Send the results now button")
+            assertTrue(sendNow.text.contains("Send the results now"))
+            assertTrue(sendNow.isEnabled)
+            sendNow.click()
+            val sendStatus = device.wait(Until.findObject(By.text("Nothing new to send.")), 5000)
+            assertNotNull("status line after Send the results now", sendStatus)
+        } finally {
+            TestingTelemetry.requiredForTest = null
+            lastDeleteResults = null
+        }
     }
 
     private fun findAnywhere(selector: BySelector, what: String): UiObject2 {
@@ -276,8 +258,8 @@ class DeliveryCheckUiTest {
         assertNotNull(findAnywhere(By.text("Starts by itself when Mira’s phone is reached."), "waiting delivery text"))
         assertNotNull(findAnywhere(By.text("Eli’s phone was not reached yet. Pathweft tries again by itself."), "waiting retry text"))
         assertNotNull(findAnywhere(By.text("No way there now"), "No way title"))
-        assertNotNull(findAnywhere(By.text("Not nearby, and no internet chat with Sam."), "no way text"))
-        assertNotNull(findAnywhere(By.text("Not nearby, and internet chat is not working right now."), "no way internet text"))
+        assertNotNull(findAnywhere(By.text("Not nearby, and not connected with Sam over the internet."), "no way text"))
+        assertNotNull(findAnywhere(By.text("Not nearby, and Pathweft can’t use the internet right now."), "no way internet text"))
         assertNotNull(findAnywhere(By.text("Turned off there"), "Turned off title"))
         assertNotNull(findAnywhere(By.text("Chen turned test messages off."), "off text"))
         assertFalse("Not sent badge must not appear before any run", device.hasObject(By.text("Not sent")))
@@ -375,6 +357,8 @@ class DeliveryCheckUiTest {
     }
 
     @Test fun notOnStaysVisibleAndThePageGoesOnOnceTheNodeIsBack() {
+        // The page is the required-mode page of closed testing; without required testing data Send does nothing.
+        TestingTelemetry.requiredForTest = true
         checkOn = true
         fakePeople = JSONArray().put(person("contact_bea", "taking_part"))
         context.startActivity(

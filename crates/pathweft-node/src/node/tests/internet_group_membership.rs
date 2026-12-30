@@ -559,7 +559,8 @@ async fn ratcheted_batches_and_summaries_work_over_the_internet() {
         .await
         .unwrap();
     wait_for(|| {
-        a.node().status()["hello_received"] == 1 && b.node().status()["hello_received"] == 1
+        a.node().status()["hello_received"].as_u64().unwrap_or(0) >= 1
+            && b.node().status()["hello_received"].as_u64().unwrap_or(0) >= 1
     })
     .await;
     add(&a, group, &c).await;

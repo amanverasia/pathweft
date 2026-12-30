@@ -1,5 +1,4 @@
 <resources xmlns:tools="http://schemas.android.com/tools">
-    <string name="inbox_title">Inbox</string>
     <string name="inbox_open">Open Inbox</string>
     <string name="inbox_messages">Chat messages</string>
     <string name="inbox_invites">Group invitations</string>

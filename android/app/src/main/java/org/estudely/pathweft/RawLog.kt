@@ -6,7 +6,7 @@ import java.time.format.DateTimeFormatter
 
 /**
  * The whole short log of the node (`lately` in its `network` answer, newest first, at most 50 lines, only in memory),
- * for the page "Log, fixed routes and raw settings". The Network screen shows three of its lines; this shows every
+ * for the page "Developer & advanced". The Network screen shows three of its lines; this shows every
  * one, links to devices nearby too, with seconds. It names people by the names the owner gave them, or by the start
  * of their ID, and never a message or a device in between. No Android types: RawLogTest checks it.
  */

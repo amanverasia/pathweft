@@ -254,7 +254,8 @@ async fn internet_relay_records_single_out_and_in_and_ignores_hello() {
         .await
         .unwrap();
     wait_for(|| {
-        a.node().status()["hello_received"] == 1 && b.node().status()["hello_received"] == 1
+        a.node().status()["hello_received"].as_u64().unwrap_or(0) >= 1
+            && b.node().status()["hello_received"].as_u64().unwrap_or(0) >= 1
     })
     .await;
     wait_for(|| !a.events_named("delivery_confirmed").is_empty()).await;

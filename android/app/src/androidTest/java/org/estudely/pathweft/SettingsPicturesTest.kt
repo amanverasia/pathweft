@@ -87,7 +87,7 @@ class SettingsPicturesTest {
             shell("cmd uimode night $night")
             SystemClock.sleep(1500)
             both("settings-$look")
-            open(SettingsActivity::class.java, "start_network")
+            open(SettingsActivity::class.java, "raw_settings_title")
             picture("raw-$look")
         }
         shell("cmd uimode night no")
@@ -95,7 +95,7 @@ class SettingsPicturesTest {
             shell("settings put system font_scale $scale")
             SystemClock.sleep(1500)
             both("settings-font-$scale")
-            open(SettingsActivity::class.java, "start_network")
+            open(SettingsActivity::class.java, "raw_settings_title")
             picture("raw-font-$scale")
         }
         shell("settings put system font_scale 1.0")
@@ -107,7 +107,7 @@ class SettingsPicturesTest {
         shell("settings put system font_scale 1.3")
         SystemClock.sleep(1500)
         both("settings-320dp-font-1.3")
-        open(SettingsActivity::class.java, "start_network")
+        open(SettingsActivity::class.java, "raw_settings_title")
         picture("raw-320dp-font-1.3")
     }
 }

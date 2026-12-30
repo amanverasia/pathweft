@@ -18,7 +18,7 @@ class BleHardwareTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context = instrumentation.targetContext
     // A person agrees to the terms before the network can start (Terms.kt); these tests start it.
-    init { Terms.agree(context) }
+    init { Terms.agree(context); Guide.markSeen(context) }
     private val device = UiDevice.getInstance(instrumentation)
     private fun await(description: String, seconds: Int = 15, condition: () -> Boolean) {
         val deadline = SystemClock.elapsedRealtime() + seconds * 1000
@@ -74,11 +74,10 @@ class BleHardwareTest {
             request("configure", JSONObject().put("name", "BLEPhone").put("listen", "127.0.0.1:0")
                 .put("relay", true).put("contacts", JSONArray().put(key))
                 .put("protected_links", false).put("forward_secrecy", false).put("discovery", false))
-            context.startActivity(Intent(context, SettingsActivity::class.java)
+            context.startActivity(Intent(context, MainActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
-            click("start_network")
+            click("network_switch")
             await("network start") { allowPrompt(); NodeController.running }
-            click("start_bluetooth")
             await("Bluetooth advertising") {
                 allowPrompt()
                 NodeController.snapshot.optJSONObject("bluetooth")?.optBoolean("advertising") == true
