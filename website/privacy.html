@@ -48,12 +48,12 @@
 
   <main id="text">
     <h1>Privacy <em>policy</em></h1>
-    <p class="when">For the Android app Pathweft (com.pathweft.app) and the website pathweft.com.<br>Last changed on 29 December 2026.</p>
+    <p class="when">For the Android app Pathweft (com.pathweft.app) and the website pathweft.com.<br>Last changed on 30 December 2026.</p>
 
     <section class="short" aria-labelledby="short">
       <h2 id="short">In short</h2>
       <ul>
-        <li>Your messages are encrypted from sender to recipient. We do not run a messaging server.</li>
+        <li>Your messages and photos are encrypted from sender to recipient. We do not run a messaging server.</li>
         <li>Pathweft has no account, no ads and no analytics companies, and it does not use your location. Test versions send sealed technical diagnostics to us. This is required, and you agree to it before you start.</li>
         <li>Your chat history and secret keys stay out of Android backups. Internet relays, used by internet chat, can store encrypted copies and see connection details. Internet chat is on after you agree, and you can turn it off.</li>
         <li>People nearby can notice that a phone with Pathweft is there. They cannot read what you write. Notes you write in Nearby are different: they are public, so anyone around you with Pathweft can read them.</li>
@@ -72,7 +72,9 @@
         <li><b>Your identity.</b> Secret keys, which the app makes on your phone when you open it for the first time, and the name for your contact card, if you enter one.</li>
         <li><b>Your people.</b> Their public keys, the names you give them, and when their phone was last in reach. These names are never sent to anyone.</li>
         <li><b>Your messages.</b> In each chat, the newest 256 that you sent and the newest 256 that you got. In each group, the newest 256, for up to 30 days. Messages that still have to go out wait for up to 7 days.</li>
+        <li><b>Your photos.</b> The photos you send and get, until you delete them, their chat or the contact. Group photos go after 30 days. At most 64 MB in all and 16 MB for each chat. A photo that waits to go out gives up after 7 days.</li>
         <li><b>Nearby.</b> While Nearby is on, up to the latest 200 public notes for up to 6 hours, your chosen Nearby name, your daily Nearby keys (an old key is deleted the next time you write in Nearby or Pathweft starts, once its day has ended and its last note has expired), and the names, signs and daily keys of authors you blocked, until you unblock them or turn Nearby off. Turning Nearby off deletes all of this. While Pathweft itself is off, nothing is cleaned up: old notes, or what you turned off, go the next time it starts.</li>
+        <li><b>Requests to chat.</b> Requests you sent or got in Nearby, for up to 30 hours.</li>
         <li><b>The rest.</b> Your groups and their members, the people you blocked, the apps you allowed, your settings, and records that the encryption needs.</li>
       </ul>
       <p>Saved messages are encrypted, but the key is on the same phone. Whoever can unlock your phone and open Pathweft can read them. Pathweft does not take part in Android’s backup, nor in the copy to a new phone.</p>
@@ -82,7 +84,7 @@
       <h2 id="leaves">What leaves your phone, and who gets it</h2>
       <dl>
         <dt>The people you write to</dt>
-        <dd>They get your message. Your phone also tells the sender of each message that it has arrived, but not whether you read it. The other person can keep, copy and pass on what you write.</dd>
+        <dd>They get your message or photo. Your phone also tells the sender of each message that it has arrived, but not whether you read it. The other person can keep, copy and pass on what you send. Pathweft shrinks a photo and removes its location and other details before it leaves your phone. Photos go only to phones near you, also through phones in between. They do not use internet chat or mailboxes. If you enter the address of another device yourself, photos can use that connection too.</dd>
         <dt>Whoever gets your contact card</dt>
         <dd>The card holds your public keys and the name you chose for it. Whoever has it can write to you only after you have added them too.</dd>
         <dt>Your contacts</dt>
@@ -90,7 +92,7 @@
         <dt>The members of your groups</dt>
         <dd>Every member sees the name of the group, the public keys of all members and the messages. Members also hand on messages to others who missed them, and some of them may be people you have not added yourself. If you take a message back, it disappears on the phones that hear about it.</dd>
         <dt>Phones in between</dt>
-        <dd>If someone is too far away, the phones of other people who use Pathweft can pass your message on, and yours does the same for them. They pass on sealed packets. They see how big a packet is, when it comes, and a random label for the path. They do not see who writes to whom or what is written, and they do not store the packets. There is one exception: if you enter fixed routes by hand in the raw settings, the devices on such a route also see the public IDs of the sender and the recipient. Public Nearby notes are not sealed and work differently; see “Nearby (public channel)” below.</dd>
+        <dd>If someone is too far away, the phones of other people who use Pathweft can pass your message or photo on, and yours does the same for them. They pass on sealed packets. They see how big a packet is, when it comes, and a random label for the path. They do not see who writes to whom or what is written, and they do not store the packets. There is one exception: if you enter fixed routes by hand in the raw settings, the devices on such a route also see the public IDs of the sender and the recipient. Public Nearby notes are not sealed and work differently; see “Nearby (public channel)” below.</dd>
         <dt>Other apps on your phone</dt>
         <dd>They get nothing until you allow it. Then an app gets the IDs of the people you picked for it, and it can exchange its own messages with them. It never sees your chats. What the app does with its messages is up to its maker.</dd>
         <dt>The makers of Pathweft</dt>
@@ -119,6 +121,7 @@
         <li><b>Public and not deletable.</b> Everyone nearby with Pathweft, including a silent receiver or a computer that logs everything, can read every note, name, daily key and time, and can keep them for ever. Honest phones drop notes after 6 hours (at most 200 kept), but we and you cannot delete a note from other people’s phones.</li>
         <li><b>Passing on and storing.</b> While Nearby is on, your phone receives, keeps up to the latest 200 public notes for up to 6 hours, and passes them on up to 8 hops — including notes you have not read or from someone you blocked.</li>
         <li><b>Daily keys and what can be guessed.</b> When you first write each day, your phone makes a fresh random day key (replaced after 04:00 local time) that is not linked to your contact card, plus a separate random link key held in memory only for each run and day. Even so, a direct neighbour, someone with several devices, or a contact standing next to you can often tell which notes came from your phone. Reusing the same name lets others link you across days.</li>
+        <li><b>Ask to chat.</b> You can ask the writer of a note to chat, and others can ask you. The request is sealed, and phones nearby pass it on for up to 6 hours, over Bluetooth and local Wi-Fi only. They see which daily key sent it and when, but not whom it is for. Someone who watches the times can guess who is talking to whom. If the answer is yes, both phones get each other’s contact card, so that person then knows which notes of that day were yours. If you do not want requests, turn off “Let people ask to chat” in Settings → Nearby.</li>
         <li><b>Reports.</b> Reporting a Nearby note currently opens your e-mail app to write to <!--email_off--><a href="mailto:support@pathweft.com">support@pathweft.com</a><!--/email_off--> with only that note, its name, 4 signs and time, what you add, your e-mail address, and the versions of Pathweft and Android. We do not get your Nearby name or your other messages. We handle and delete these e-mails as described under “If you write to us” (at most 12 months).</li>
       </ul>
     </section>
@@ -148,9 +151,11 @@
         <dt>Nearby devices (Bluetooth, Direct Wi-Fi on Android 13+, and since Android 17, the local network)</dt>
         <dd>To find other phones with Pathweft and to connect to them over Bluetooth, Direct Wi-Fi (Wi-Fi Aware or Wi-Fi Direct), or the local Wi-Fi network. Pathweft declares to Android that it does not work out your location from this and never asks for Location permission.</dd>
         <dt>Camera</dt>
-        <dd>Only while you scan a QR code. The app reads the code from the picture at once. No picture is saved or sent. You can also paste the text of a card and never allow the camera.</dd>
+        <dd>Only while you scan a QR code. The app reads the code from the picture at once. No picture of a code is saved or sent. You can also paste the text of a card and never allow the camera.</dd>
+        <dt>Photos</dt>
+        <dd>Pathweft asks for no access to your photos. When you add one to a chat, Android’s photo picker gives Pathweft only the photo you choose.</dd>
         <dt>Notifications</dt>
-        <dd>To show that Pathweft is running, and to tell you about a new message, a group invitation, an internet connection request or an app that asks for access. The notice about a message contains neither its text nor a name. If you turn on “Show names in notifications”, it says who wrote, or in which group, but never what.</dd>
+        <dd>To show that Pathweft is running, and to tell you about a new message, a group invitation, a request to chat from someone nearby, an internet connection request or an app that asks for access. The notice about a message contains neither its text nor a name. If you turn on “Show names in notifications”, it says who wrote, or in which group, but never what.</dd>
         <dt>Running in the background</dt>
         <dd>To keep the connections open while you use other apps, until you switch Pathweft off. Android calls this a foreground service.</dd>
         <dt>Starting with the phone</dt>
