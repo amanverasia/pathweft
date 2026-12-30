@@ -4010,7 +4010,7 @@ impl State {
                     continue;
                 };
                 let payload = Payload::GroupMsgCapability(GroupMessageCapability {
-                    version: GroupMessageCapability::VERSION,
+                    version: self.groupmsg.announced(),
                     challenge,
                     response: false,
                 });
@@ -4042,7 +4042,7 @@ impl State {
                     continue;
                 };
                 let payload = Payload::GroupMsgCapability(GroupMessageCapability {
-                    version: GroupMessageCapability::VERSION,
+                    version: self.groupmsg.announced(),
                     challenge,
                     response: false,
                 });

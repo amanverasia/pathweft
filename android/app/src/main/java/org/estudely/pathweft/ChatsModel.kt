@@ -107,12 +107,16 @@ internal data class ChatsInput(
     val nearby: NearbyRow? = null,
     /** Hide the Nearby row while the search panel is open. */
     val nearbyHidden: Boolean = false,
+    /** Waiting incoming Ask-to-chat requests (`asks_waiting`); 0 hides the line. */
+    val nearbyAsksWaiting: Int = 0,
+    /** Optional follow-up text when no requests wait (e.g. yes_sent / expired yes_sent / unseen agreed). */
+    val nearbyAsksNotice: String? = null,
 )
 
 /** The status and the review button supplied by the Chats page. */
 internal data class ChatsInternet(val model: InternetModel, val requestText: String, val review: String)
 
-internal enum class ChatAction { REVIEW_INVITATIONS, REVIEW_INTERNET_REQUESTS, OPEN_NETWORK, ADD_PERSON, NOTIFICATION_SETTINGS }
+internal enum class ChatAction { REVIEW_INVITATIONS, REVIEW_INTERNET_REQUESTS, REVIEW_NEARBY_ASKS, OPEN_NETWORK, ADD_PERSON, NOTIFICATION_SETTINGS }
 
 /** The colour of a short state: none, the path colour, or the attention colour. Never the only sign. */
 internal enum class Ink { SOFT, LIVE, WAIT }
@@ -190,7 +194,7 @@ internal enum class ChatsMsg {
     GROUP_INTERNET_LIMIT, MEMBERS_IN_REACH_INTERNET,
 }
 
-internal enum class ChatsPlural { NEED_INVITATIONS, MEMBERS_IN_REACH, MEMBERS_BY_INTERNET, UNREAD, KEY_CHANGES }
+internal enum class ChatsPlural { NEED_INVITATIONS, NEED_NEARBY_ASKS, MEMBERS_IN_REACH, MEMBERS_BY_INTERNET, UNREAD, KEY_CHANGES }
 
 internal interface ChatsTexts {
     fun text(id: ChatsMsg, vararg args: Any): String
@@ -216,6 +220,16 @@ internal object ChatsModel {
         input.internet?.takeIf { input.running }?.let {
             if (it.model.enabled && it.model.requests > 0)
                 items += ChatsItem.Need("internet-requests", it.requestText, it.review, ChatAction.REVIEW_INTERNET_REQUESTS)
+        }
+        if (!input.nearbyHidden) {
+            if (input.nearbyAsksWaiting > 0) {
+                items += ChatsItem.Need("nearby-asks",
+                    texts.plural(ChatsPlural.NEED_NEARBY_ASKS, input.nearbyAsksWaiting, input.nearbyAsksWaiting),
+                    texts.text(ChatsMsg.REVIEW), ChatAction.REVIEW_NEARBY_ASKS)
+            } else if (!input.nearbyAsksNotice.isNullOrEmpty()) {
+                items += ChatsItem.Need("nearby-asks", input.nearbyAsksNotice,
+                    texts.text(ChatsMsg.REVIEW), ChatAction.REVIEW_NEARBY_ASKS)
+            }
         }
         if (!input.running) {
             input.nearby?.takeIf { it.visible && !input.nearbyHidden }?.let { items.add(0, nearbyItem(it, null, texts)) }

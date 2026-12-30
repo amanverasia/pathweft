@@ -106,6 +106,13 @@ internal data class ChatInput(
     val internet: InternetModel,
     /** E-63: the owner never held a message, so the chat says below the newest one how to copy or report one. */
     val holdHint: Boolean = false,
+    /** The photos of this chat from the node (P6); empty until the node answers, which is the common case today. */
+    val photos: List<PhotoItem> = emptyList(),
+    /**
+     * Exclusive upper time border of this page's photos: [GroupChat.photoBorder] of the next newer page, read with
+     * this page. [Long.MAX_VALUE] on the newest page, so a photo newer than the last text shows.
+     */
+    val photoUntilMs: Long = Long.MAX_VALUE,
     /** The message a search led here to (0.3.23): marked briefly; null in an ordinary chat. */
     val highlightedId: String? = null,
     /** Personal (0.3.23): the message being answered above the write box; null when not replying. */
@@ -231,6 +238,12 @@ internal sealed interface ChatItem {
                 ChatOption.OPEN_LINK.takeIf { links.isNotEmpty() },
                 ChatOption.REPORT.takeIf { report != null },
             )
+    }
+    /** One photo (P6): the bubble in PhotoView.kt draws it; the author's name stands above it in a group. */
+    data class Photo(
+        override val key: String, val id: String, val mine: Boolean, val author: String?, val photo: PhotoItem,
+    ) : ChatItem {
+        val complete: Boolean get() = photo.complete
     }
     /** What happened to a message: below it, when it is open. */
     data class Trace(
@@ -452,7 +465,24 @@ internal object ChatModel {
         val page = input.page ?: return emptyList()
         val items = mutableListOf<ChatItem>()
         if (input.older) items += ChatItem.Page("older", texts.text(ChatMsg.OLDER), older = true, enabled = !input.paging)
-        if (page.messages.isEmpty()) items += ChatItem.Note("empty", texts.text(if (input.alone) ChatMsg.NO_PEERS else ChatMsg.EMPTY))
+        // Photos stand among the texts by their created_ms, and every photo belongs to exactly one page:
+        // [this page's photo border, photoUntilMs) here, no lower bound on the oldest page, no upper bound on the
+        // newest, and the border time belongs to the newer page (both pages use the same border).
+        // A row without a time (an older node) stands on the newest page only, at the end, as photos did before.
+        val lowMs = if (input.older) GroupChat.photoBorder(page) ?: Long.MIN_VALUE else Long.MIN_VALUE
+        val span = input.photos.filter { photo ->
+            if (photo.createdMs == 0L) !input.newer
+            else photo.createdMs >= lowMs && photo.createdMs < input.photoUntilMs
+        }
+        val pendingPhotos = span.sortedBy { if (it.createdMs == 0L) Long.MAX_VALUE else it.createdMs }.toMutableList()
+        fun emitPhoto(photo: PhotoItem) {
+            items += ChatItem.Photo(
+                "photo:${photo.id}", photo.id, photo.mine,
+                author = if (input.group && !photo.mine) photo.peerName.takeIf { it.isNotBlank() } else null,
+                photo = photo,
+            )
+        }
+        if (page.messages.isEmpty() && span.isEmpty()) items += ChatItem.Note("empty", texts.text(if (input.alone) ChatMsg.NO_PEERS else ChatMsg.EMPTY))
         val seen = HashMap<String, Int>()
         var before: String? = null
         val gaps = if (input.group) page.returnGaps.groupingBy { it }.eachCount() else emptyMap()
@@ -466,6 +496,9 @@ internal object ChatModel {
         }
         for ((index, message) in page.messages.withIndex()) {
             showGaps(index)
+            while (pendingPhotos.isNotEmpty() && pendingPhotos.first().createdMs in 1..message.timeMs) {
+                emitPhoto(pendingPhotos.removeAt(0))
+            }
             val base = "${message.author}:${message.id}"
             val copy = seen.merge(base, 1, Int::plus)!!
             val key = if (copy == 1) base else "$base:$copy"
@@ -474,6 +507,7 @@ internal object ChatModel {
             before = message.author
         }
         showGaps(page.messages.size)
+        for (photo in pendingPhotos) emitPhoto(photo)
         // Only below the newest message, where the person reads and where every one of them is above (E-72).
         if (input.group && input.earlier > 0 && !input.newer && page.messages.isNotEmpty()) {
             items += ChatItem.Earlier("earlier", texts.plural(ChatPlural.EARLIER, input.earlier, input.earlier))

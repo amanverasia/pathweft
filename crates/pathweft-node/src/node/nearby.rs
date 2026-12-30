@@ -31,7 +31,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
 const NEARBY_FILE_VERSION: u8 = 1;
-const NEARBY_STATE_LIMIT: usize = 1024 * 1024;
+const NEARBY_STATE_LIMIT: usize = 2 * 1024 * 1024;
 /// A save at most every 5 minutes (and at stop); never on an async worker (E-45).
 const SAVE_INTERVAL_MS: u64 = 300_000;
 /// The least time between two writes for what the person did themselves.
@@ -135,17 +135,27 @@ pub(super) fn nearby_eligible(kind: LinkKind, entry: Option<&DiscoveryLinkEntry>
     }
 }
 
-fn err(text: &'static str) -> anyhow::Error {
+pub(super) fn err(text: &'static str) -> anyhow::Error {
     anyhow::anyhow!(text)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct BlockedAuthor {
-    author: String,
-    name: Option<String>,
-    signs: Option<String>,
+pub(super) struct BlockedAuthor {
+    pub(super) author: String,
+    pub(super) name: Option<String>,
+    pub(super) signs: Option<String>,
+    /// Older blocks have the smaller number: the first to make room in a full list.
+    #[serde(default)]
+    pub(super) order: u64,
+    /// Seconds counted since this author was last heard from (`age_blocks`).
+    #[serde(default)]
+    pub(super) quiet_secs: u64,
 }
+
+/// The most that one look at the wall clock adds to a block's quiet time, so that
+/// setting the clock forward once cannot make a blocked author look long gone.
+const QUIET_STEP_MAX_SECS: u64 = 3600;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -161,7 +171,7 @@ struct PlainMessage {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PlainState {
+pub(super) struct PlainState {
     version: u8,
     saved_at_ms: Option<u64>,
     next_seq: u64,
@@ -171,6 +181,14 @@ struct PlainState {
     messages: Vec<PlainMessage>,
     seen: Vec<String>,
     blocked: Vec<BlockedAuthor>,
+    #[serde(default, with = "storage::base64_bytes")]
+    pub(super) ask_state: Vec<u8>,
+    #[serde(default)]
+    pub(super) ask_revision: u64,
+    #[serde(default)]
+    pub(super) ask_peer_day_ends: Vec<nearby_ask::PlainPeerDayEnd>,
+    #[serde(default)]
+    pub(super) ask_carried: Vec<nearby_ask::PlainAskCarried>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -182,10 +200,11 @@ struct StateFile {
     sealed: Vec<u8>,
 }
 
-/// One item for a link's writer task (B2): proof frames ride the same low queue as
-/// public frames, in order, but report no `Written`.
-enum WriterItem {
+/// One item for a link's writer task (B2): proof frames and Ask-to-chat frames ride the
+/// same low queue as channel frames, in order, without reporting channel `Written`.
+pub(super) enum WriterItem {
     Proof(Vec<u8>),
+    AskFrame(Vec<u8>),
     Frame(u64, Vec<u8>),
 }
 
@@ -221,9 +240,10 @@ fn conn_of(binding: &LinkBinding) -> u64 {
     u64::from_be_bytes(bytes[..8].try_into().unwrap())
 }
 
-struct NearbyInner {
-    spread: Spread,
-    days: DayIdentityManager,
+pub(super) struct NearbyInner {
+    pub(super) spread: Spread,
+    pub(super) days: DayIdentityManager,
+    pub(super) ask: nearby_ask::AskNodeState,
     /// The link key (A1): a fresh random identity, memory only, never saved, replaced
     /// at every process start and at each 04:00 day change. Neighbour keys are derived
     /// from neighbours' link public keys, proved with these.
@@ -236,14 +256,18 @@ struct NearbyInner {
     link_rotated_at_ms: u64,
     /// Day-key bytes read from disk but not restored (no trusted clock). Kept verbatim
     /// so a later save never throws the keys away.
-    saved_day_keys: Option<Zeroizing<Vec<u8>>>,
-    days_authoritative: bool,
-    file_saved_at_ms: Option<u64>,
+    pub(super) saved_day_keys: Option<Zeroizing<Vec<u8>>>,
+    pub(super) days_authoritative: bool,
+    pub(super) file_saved_at_ms: Option<u64>,
     seq_by_id: HashMap<MessageId, u64>,
     next_seq: u64,
     read_seq: u64,
     max_seq_given: u64,
-    blocked: BTreeMap<String, BlockedAuthor>,
+    pub(super) blocked: BTreeMap<String, BlockedAuthor>,
+    /// The wall clock at the last count of quiet time, and what was counted since
+    /// the blocks were last marked for saving.
+    quiet_seen_wall: Option<u64>,
+    quiet_unsaved: u64,
     up: HashMap<LinkId, UpNeighbour>,
     proof_keys: HashMap<(LinkId, u64), (NeighbourKey, Code, Code)>,
     proof_seen: HashMap<(LinkId, u64), [u8; 32]>,
@@ -255,22 +279,69 @@ struct NearbyInner {
     last_down: HashMap<LinkId, (NeighbourKey, u64)>,
     pending_frames: HashMap<LinkId, VecDeque<Vec<u8>>>,
     writers: HashMap<(LinkId, u64), tokio::sync::mpsc::Sender<WriterItem>>,
-    name_day_changed: bool,
-    day_signs_seen: Option<String>,
-    dirty: bool,
-    dirty_seq: u64,
+    pub(super) name_day_changed: bool,
+    pub(super) day_signs_seen: Option<String>,
+    pub(super) dirty: bool,
+    pub(super) dirty_seq: u64,
     /// The `dirty_seq` the file on disk covers.
-    saved_seq: u64,
-    saving: bool,
-    last_save_ms: u64,
-    last_fail_ms: u64,
-    fail_count: u64,
+    pub(super) saved_seq: u64,
+    pub(super) saving: bool,
+    pub(super) last_save_ms: u64,
+    pub(super) last_fail_ms: u64,
+    pub(super) fail_count: u64,
 }
 
 impl NearbyInner {
-    fn mark_dirty(&mut self) {
+    pub(super) fn mark_dirty(&mut self) {
         self.dirty = true;
         self.dirty_seq = self.dirty_seq.saturating_add(1);
+    }
+
+    /// Count the time blocked authors have not been heard from: what the wall clock
+    /// moved since the last look, but never more than an hour a look.
+    pub(super) fn age_blocks(&mut self, now_secs: u64) {
+        let last = self.quiet_seen_wall.replace(now_secs);
+        let passed = last
+            .map_or(0, |last| now_secs.saturating_sub(last))
+            .min(QUIET_STEP_MAX_SECS);
+        if self.blocked.is_empty() {
+            self.quiet_unsaved = 0;
+            return;
+        }
+        for entry in self.blocked.values_mut() {
+            entry.quiet_secs = entry.quiet_secs.saturating_add(passed);
+        }
+        self.quiet_unsaved = self.quiet_unsaved.saturating_add(passed);
+        if self.quiet_unsaved >= QUIET_STEP_MAX_SECS {
+            self.quiet_unsaved = 0;
+            self.mark_dirty();
+        }
+    }
+
+    /// A note or an Ask step from `author` arrived, shown or not. The author bytes are
+    /// not verified here: a forged one can only make a block stay.
+    pub(super) fn note_heard(&mut self, class: u8, wire: &[u8]) {
+        if self.blocked.is_empty() {
+            return;
+        }
+        let start = if class == pathweft_core::spread::CLASS_ASK {
+            1
+        } else {
+            2
+        };
+        let Some(author) = wire
+            .get(start..start + 64)
+            .and_then(|bytes| <&[u8; 64]>::try_from(bytes).ok())
+            .and_then(|bytes| PublicKey::from_bytes(bytes).ok())
+        else {
+            return;
+        };
+        if let Some(entry) = self.blocked.get_mut(&author.to_string())
+            && entry.quiet_secs > 0
+        {
+            entry.quiet_secs = 0;
+            self.mark_dirty();
+        }
     }
 
     /// Whether a save is due at `mono_ms`. Pure check (2): `saving` is only set
@@ -327,7 +398,7 @@ impl NearbyInner {
 }
 
 pub(super) struct NearbyRuntime {
-    inner: Mutex<NearbyInner>,
+    pub(super) inner: Mutex<NearbyInner>,
     /// Latest private-activity time per link (mono ms), recorded by private
     /// sends without touching the inner lock (8) and handed to the core on
     /// the tick.
@@ -338,10 +409,19 @@ pub(super) struct NearbyRuntime {
     path: PathBuf,
     /// One save at a time, from its snapshot to its write, so that a save that was
     /// still running at stop cannot replace the newer stop-save.
-    writing: Arc<tokio::sync::Mutex<()>>,
+    pub(super) writing: Arc<tokio::sync::Mutex<()>>,
     /// One waiter at a time in [`NearbyRuntime::save_own`], so that changes that
     /// come together share a write.
     own_turn: tokio::sync::Mutex<()>,
+    /// Single serialized worker for save-before-receive Ask-to-chat commits.
+    pub(super) ask_commit_tx: Mutex<Option<tokio::sync::mpsc::Sender<nearby_ask::AskCommitItem>>>,
+    /// Tests only: 0 = real system wall clock, 1 = untrusted (`None`), >= 2 = wall_ms.
+    #[cfg(test)]
+    pub(super) wall_override: Arc<std::sync::atomic::AtomicU64>,
+    /// Tests only: added to `started.elapsed()` so simulated time advances monotonic
+    /// timers (churn wait, write window, repeats) in lockstep with `wall_override`.
+    #[cfg(test)]
+    pub(super) mono_offset_ms: Arc<std::sync::atomic::AtomicU64>,
     /// Tests only: the spacing of background saves, so that a test can make it long.
     #[cfg(test)]
     pub(super) own_spacing_ms: std::sync::atomic::AtomicU64,
@@ -359,14 +439,24 @@ pub(super) struct NearbyRuntime {
     pub(super) writes: Arc<std::sync::atomic::AtomicUsize>,
     /// Tests only: runs once on the blocking worker, before the next write.
     #[cfg(test)]
-    before_write: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub(super) before_write: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     started: Instant,
     state_weak: Mutex<Option<Weak<State>>>,
 }
 
+/// Candidate ask-state data for atomic save-before-receive snapshots.
+pub(super) struct AskSnapshotOverride<'a> {
+    pub(super) bytes: &'a [u8],
+    pub(super) revision: u64,
+    pub(super) needed_day_keys: &'a [PublicKey],
+    pub(super) signer_day: Option<PublicKey>,
+    pub(super) now_secs: u64,
+}
+
 impl NearbyRuntime {
-    pub(super) fn bind_state(&self, weak: Weak<State>) {
-        *self.state_weak.lock().unwrap() = Some(weak);
+    pub(super) fn bind_state(self: &Arc<Self>, weak: Weak<State>) {
+        *self.state_weak.lock().unwrap() = Some(weak.clone());
+        self.start_ask_worker(weak);
     }
 
     fn load_plain(path: &Path, owner: NodeId, identity: &Identity) -> Result<Option<PlainState>> {
@@ -387,11 +477,51 @@ impl NearbyRuntime {
     }
 
     pub(super) fn open(config: &Config, identity: &Identity) -> Result<Self> {
-        Self::open_at(config, identity, wall_now_ms())
+        #[cfg(test)]
+        {
+            Self::open_with_clock(
+                config,
+                identity,
+                Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            )
+        }
+        #[cfg(not(test))]
+        {
+            Self::open_at(config, identity, wall_now_ms())
+        }
     }
 
     /// As [`Self::open`], at the wall time `wall_ms`.
     fn open_at(config: &Config, identity: &Identity, wall_ms: Option<u64>) -> Result<Self> {
+        Self::open_impl(
+            config,
+            identity,
+            wall_ms,
+            #[cfg(test)]
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn open_with_clock(
+        config: &Config,
+        identity: &Identity,
+        wall_override: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Result<Self> {
+        let wall_ms = match wall_override.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => wall_now_ms(),
+            1 => None,
+            ms => Some(ms),
+        };
+        Self::open_impl(config, identity, wall_ms, wall_override)
+    }
+
+    fn open_impl(
+        config: &Config,
+        identity: &Identity,
+        wall_ms: Option<u64>,
+        #[cfg(test)] wall_override: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Result<Self> {
         let owner = identity.id();
         let path = storage::state_path(&config.control_socket, ".nearby.json")?;
         // B3: a damaged, oversized or newer state file must never stop the node. Move
@@ -423,20 +553,41 @@ impl NearbyRuntime {
         let (mut next_seq, mut read_seq, mut blocked, mut name_day_changed) =
             (1_u64, 0_u64, BTreeMap::new(), false);
         let mut file_saved_at_ms: Option<u64> = None;
-        if let Some(plain) = plain {
+        let mut blocked_keys: Vec<PublicKey> = Vec::new();
+        if let Some(plain) = plain.as_ref() {
             file_saved_at_ms = plain.saved_at_ms;
             next_seq = plain.next_seq.max(1);
             read_seq = plain.read_seq;
             name_day_changed = plain.name_day_changed;
-            for author in plain.blocked {
-                blocked.insert(author.author.clone(), author);
+            for author in &plain.blocked {
+                if let Ok(key) = author.author.parse::<PublicKey>() {
+                    blocked_keys.push(key);
+                }
+                blocked.insert(author.author.clone(), author.clone());
             }
+        }
+        let downtime_secs = match (file_saved_at_ms, wall_ms) {
+            (Some(saved), Some(now)) if now >= saved => (now - saved) / 1000,
+            _ => 0,
+        };
+        // Restore order (contract & D3): restore AskState FIRST so its needed_day_keys
+        // protect retired day keys when DayIdentityManager::restore prunes below.
+        let ask = nearby_ask::AskNodeState::open(
+            identity,
+            plain.as_ref(),
+            wall_secs,
+            downtime_secs,
+            &blocked_keys,
+        )?;
+        let needed_day_keys = wall_secs
+            .map(|now| ask.needed_day_keys(now))
+            .unwrap_or_default();
+        if let Some(plain) = plain {
             let day_keys_hex = Zeroizing::new(plain.day_keys_hex);
             if !day_keys_hex.is_empty()
                 && let Ok(bytes) = hex::decode(&*day_keys_hex)
             {
-                // The node does not use Ask to chat yet, so no day key is needed past its time.
-                match DayIdentityManager::restore(&bytes, wall_secs, &[]) {
+                match DayIdentityManager::restore(&bytes, wall_secs, &needed_day_keys) {
                     Ok(restored) => {
                         // The two differ in length only by the keys that were dropped.
                         dropped = restored.export().len() < bytes.len();
@@ -481,13 +632,10 @@ impl NearbyRuntime {
                 }
             }
         }
+        days.set_needed_day_keys(&needed_day_keys);
         // The app keeps the rules acceptance (node contract); the node must be able to
         // compose once the app sends, so it marks the current version accepted.
         days.accept_rules(RULES_VERSION);
-        let downtime_secs = match (file_saved_at_ms, wall_ms) {
-            (Some(saved), Some(now)) if now >= saved => (now - saved) / 1000,
-            _ => 0,
-        };
         let clock = Clock {
             mono_ms: 0,
             wall_secs,
@@ -519,6 +667,7 @@ impl NearbyRuntime {
             inner: Mutex::new(NearbyInner {
                 spread,
                 days,
+                ask,
                 link_identity,
                 link_expires_at,
                 link_expiry_by_tick: false,
@@ -532,6 +681,8 @@ impl NearbyRuntime {
                 read_seq,
                 max_seq_given: read_seq,
                 blocked,
+                quiet_seen_wall: None,
+                quiet_unsaved: 0,
                 up: HashMap::new(),
                 proof_keys: HashMap::new(),
                 proof_seen: HashMap::new(),
@@ -563,6 +714,11 @@ impl NearbyRuntime {
             path,
             writing: Arc::default(),
             own_turn: tokio::sync::Mutex::default(),
+            ask_commit_tx: Mutex::new(None),
+            #[cfg(test)]
+            wall_override,
+            #[cfg(test)]
+            mono_offset_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(test)]
             own_spacing_ms: std::sync::atomic::AtomicU64::new(OWN_SAVE_SPACING_MS),
             #[cfg(test)]
@@ -580,17 +736,48 @@ impl NearbyRuntime {
         })
     }
 
-    /// The person turned Nearby off (item 10): remove the saved state (the
-    /// sealed day keys with it) so turning it back on starts empty.
-    pub(super) fn discard_saved(config: &Config) {
-        if let Ok(path) = storage::state_path(&config.control_socket, ".nearby.json") {
-            Self::discard_saved_at(&path);
-        }
-    }
-
-    fn discard_saved_at(path: &Path) {
-        let _ = std::fs::remove_file(path);
+    /// Nearby is off (item 10): remove the saved state (the sealed day keys with it)
+    /// so turning it back on starts empty. Only agreed Ask to chat rows the app has
+    /// not saved as contacts yet are kept, and wait for Nearby to be on again.
+    /// `forget` is a contact the person deleted: its row counts as saved.
+    pub(super) fn discard_saved_at(
+        path: &Path,
+        identity: &Identity,
+        forget: Option<NodeId>,
+    ) -> Result<()> {
         let _ = std::fs::remove_file(StateFile::aside_path(path));
+        let owner = identity.id();
+        let kept = Self::load_plain(path, owner, identity)
+            .ok()
+            .flatten()
+            .and_then(|plain| {
+                nearby_ask::unsaved_agreed_only(identity, &plain.ask_state, forget).map(
+                    |ask_state| PlainState {
+                        version: 1,
+                        saved_at_ms: None,
+                        next_seq: 1,
+                        read_seq: 0,
+                        day_keys_hex: String::new(),
+                        name_day_changed: false,
+                        messages: Vec::new(),
+                        seen: Vec::new(),
+                        blocked: Vec::new(),
+                        ask_state,
+                        ask_revision: plain.ask_revision,
+                        ask_peer_day_ends: Vec::new(),
+                        ask_carried: Vec::new(),
+                    },
+                )
+            });
+        match kept {
+            // A failed write leaves the old file: it is tried again at the next start.
+            Some(plain) => seal_and_write(path, identity, plain),
+            None => match std::fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error.into()),
+            },
+        }
     }
 
     /// Tests only: hold the Nearby lock, as a long status or read would.
@@ -605,21 +792,50 @@ impl NearbyRuntime {
         self.noted.lock().unwrap().contains(&link)
     }
 
-    fn mono_ms(&self) -> u64 {
-        let ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    pub(super) fn mono_ms(&self) -> u64 {
+        let base = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         #[cfg(test)]
-        let ms = ms + self.ahead_ms.load(std::sync::atomic::Ordering::Relaxed);
-        ms
+        {
+            base.saturating_add(
+                self.mono_offset_ms
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            )
+            .saturating_add(self.ahead_ms.load(std::sync::atomic::Ordering::Relaxed))
+        }
+        #[cfg(not(test))]
+        {
+            base
+        }
     }
 
-    fn wall_ms(&self) -> Option<u64> {
+    pub(super) fn wall_ms(&self) -> Option<u64> {
+        #[cfg(test)]
+        {
+            let override_ms = self
+                .wall_override
+                .load(std::sync::atomic::Ordering::Relaxed);
+            match override_ms {
+                0 => {}
+                1 => return None,
+                ms => {
+                    return Some(
+                        ms.saturating_add(self.ahead_ms.load(std::sync::atomic::Ordering::Relaxed))
+                            .saturating_sub(
+                                self.wall_behind_ms
+                                    .load(std::sync::atomic::Ordering::Relaxed),
+                            ),
+                    );
+                }
+            }
+        }
         let ms = wall_now_ms();
         #[cfg(test)]
         let ms = ms.map(|ms| {
-            ms + self.ahead_ms.load(std::sync::atomic::Ordering::Relaxed)
-                - self
-                    .wall_behind_ms
-                    .load(std::sync::atomic::Ordering::Relaxed)
+            ms.saturating_add(self.ahead_ms.load(std::sync::atomic::Ordering::Relaxed))
+                .saturating_sub(
+                    self.wall_behind_ms
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                )
         });
         ms
     }
@@ -661,7 +877,7 @@ impl NearbyRuntime {
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    fn clock(&self) -> Clock {
+    pub(super) fn clock(&self) -> Clock {
         #[cfg(test)]
         if self.no_clock.load(std::sync::atomic::Ordering::Relaxed) {
             return Clock {
@@ -675,17 +891,17 @@ impl NearbyRuntime {
         }
     }
 
-    /// What the person did themselves (name, block, unblock, own note and day key) is
-    /// written at once, not with the next regular save: a phone that restarts without
-    /// a stop must not forget it. Received notes and read marks do not come here, so
-    /// strangers cannot cause writes.
+    /// What the person did themselves (name, block, unblock, own note, Ask actions and day
+    /// key) is written at once, not with the next regular save: a phone that restarts
+    /// without a stop must not forget it. Received notes and read marks do not come here,
+    /// so strangers cannot cause writes.
     ///
     /// For a change nobody waits on: writes that come together are joined, at most
     /// about one per second. The pause is never slept with `own_turn` held.
     ///
     /// Call after the change is made and marked dirty. An error means it is only in
     /// memory; the tick tries again.
-    async fn save_own(&self, identity: Arc<Identity>) -> Result<()> {
+    pub(super) async fn save_own(&self, identity: Arc<Identity>) -> Result<()> {
         let wanted = self.inner.lock().unwrap().dirty_seq;
         loop {
             let pause = {
@@ -714,9 +930,9 @@ impl NearbyRuntime {
     }
 
     /// The same, for a request that answers only once the change is on disk (block,
-    /// unblock): no pause. The app holds one lock for every request while it waits,
-    /// so a pause here would hold up private sends, events and "Stop network".
-    async fn save_own_now(&self, identity: Arc<Identity>) -> Result<()> {
+    /// unblock, Ask actions): no pause. The app holds one lock for every request while
+    /// it waits, so a pause here would hold up private sends, events and "Stop network".
+    pub(super) async fn save_own_now(&self, identity: Arc<Identity>) -> Result<()> {
         let wanted = self.inner.lock().unwrap().dirty_seq;
         let _turn = self.own_turn.lock().await;
         if self.inner.lock().unwrap().saved_seq >= wanted {
@@ -734,14 +950,49 @@ impl NearbyRuntime {
         OWN_SAVE_SPACING_MS
     }
 
-    /// Phase 1 of a save (short, under the lock): clone the plain state out.
-    fn snapshot_plain(&self) -> Result<(PlainState, u64)> {
-        let mut inner = self.inner.lock().unwrap();
-        let mono = self.mono_ms();
+    /// Snapshot `PlainState` under the already-held `inner` lock, setting `needed_day_keys`
+    /// right before exporting `days`. When `ask_override` is passed (for atomic
+    /// save-before-receive), `inner.ask` is not mutated yet and the snapshot uses the
+    /// candidate ask bytes and its `needed_day_keys`.
+    pub(super) fn snapshot_plain_locked(
+        &self,
+        inner: &mut NearbyInner,
+        mono: u64,
+        ask_override: Option<AskSnapshotOverride<'_>>,
+    ) -> (PlainState, u64) {
         let wall_ms = self
             .wall_ms()
             .filter(|ms| trusted_wall_secs(Some(*ms)).is_some());
+        let wall_secs = trusted_wall_secs(wall_ms);
         let saved_at_ms = wall_ms.or(inner.file_saved_at_ms);
+
+        let had_override = ask_override.is_some();
+        let (ask_state, ask_revision, snapshot_seq) = match ask_override {
+            Some(ov) => {
+                if let Some(signer) = ov.signer_day {
+                    inner.days.mark_used(&signer, ov.now_secs);
+                }
+                inner.days.set_needed_day_keys(ov.needed_day_keys);
+                // Numbered now: what changes during the write must not count as saved.
+                inner.mark_dirty();
+                (ov.bytes.to_vec(), ov.revision, inner.dirty_seq)
+            }
+            None => {
+                if let Some(now) = wall_secs {
+                    inner.sync_needed_day_keys(now);
+                }
+                inner.sync_ask_blocks(wall_secs.unwrap_or(0));
+                let bytes = if inner.ask.authoritative {
+                    inner.ask.state.export()
+                } else if let Some(saved) = &inner.ask.saved_bytes {
+                    saved.to_vec()
+                } else {
+                    inner.ask.state.export()
+                };
+                (bytes, inner.ask.revision, inner.dirty_seq)
+            }
+        };
+
         let day_keys: Zeroizing<Vec<u8>> = if inner.days_authoritative {
             inner.days.export()
         } else if let Some(saved) = &inner.saved_day_keys {
@@ -749,6 +1000,12 @@ impl NearbyRuntime {
         } else {
             inner.days.export()
         };
+
+        // Restore needed_day_keys back to the committed ask state if we used an override.
+        if had_override && let Some(now) = wall_secs {
+            inner.sync_needed_day_keys(now);
+        }
+
         let exported = inner.spread.export(mono);
         let mut messages: Vec<PlainMessage> = exported
             .iter()
@@ -767,6 +1024,10 @@ impl NearbyRuntime {
             })
             .collect();
         messages.sort_by_key(|m| m.seq);
+        let ask_clock = Clock {
+            mono_ms: mono,
+            wall_secs,
+        };
         let plain = PlainState {
             version: 1,
             saved_at_ms,
@@ -782,9 +1043,48 @@ impl NearbyRuntime {
                 .map(|id| hex::encode(id.0))
                 .collect(),
             blocked: inner.blocked.values().cloned().collect(),
+            ask_state,
+            ask_revision,
+            ask_peer_day_ends: inner.ask.export_peer_day_ends(wall_secs),
+            ask_carried: inner.ask.spreader.export_carried(ask_clock),
         };
         inner.file_saved_at_ms = saved_at_ms;
-        Ok((plain, inner.dirty_seq))
+        (plain, snapshot_seq)
+    }
+
+    /// Phase 1 of a save (short, under the lock): clone the plain state out.
+    fn snapshot_plain(&self) -> Result<(PlainState, u64)> {
+        let mut inner = self.inner.lock().unwrap();
+        let mono = self.mono_ms();
+        Ok(self.snapshot_plain_locked(&mut inner, mono, None))
+    }
+
+    /// Seal and write `plain` on a blocking worker while holding `turn`, never holding
+    /// the Nearby `inner` lock.
+    pub(super) async fn write_plain_with_turn(
+        &self,
+        turn: tokio::sync::OwnedMutexGuard<()>,
+        identity: Arc<Identity>,
+        plain: PlainState,
+    ) -> Result<()> {
+        let path = self.path.clone();
+        #[cfg(test)]
+        let before_write = self.before_write.lock().unwrap().take();
+        #[cfg(test)]
+        let writes = self.writes.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let _turn = turn;
+            #[cfg(test)]
+            if let Some(hook) = before_write {
+                hook();
+            }
+            #[cfg(test)]
+            writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            seal_and_write(&path, &identity, plain)
+        })
+        .await
+        .context("nearby save task stopped")
+        .and_then(|result| result)
     }
 
     /// Phase 2 runs on a blocking worker (E-45): seal outside every lock, write, and
@@ -794,42 +1094,13 @@ impl NearbyRuntime {
         // future is dropped.
         let turn = self.writing.clone().lock_owned().await;
         let snapshot = self.snapshot_plain();
-        let path = self.path.clone();
-        let owner = identity.id();
         let mono = self.mono_ms();
-        #[cfg(test)]
-        let before_write = self.before_write.lock().unwrap().take();
-        #[cfg(test)]
-        let writes = self.writes.clone();
-        let write = move |plain: PlainState| -> Result<()> {
-            let _turn = turn;
-            #[cfg(test)]
-            if let Some(hook) = before_write {
-                hook();
-            }
-            let json = serde_json::to_vec(&plain)?;
-            ensure!(
-                json.len() <= NEARBY_STATE_LIMIT,
-                "nearby state is too large"
-            );
-            let sealed = identity.seal_at_rest(STATE_LABEL, &json)?;
-            let file = StateFile {
-                version: NEARBY_FILE_VERSION,
-                owner,
-                sealed,
-            };
-            let bytes = serde_json::to_vec(&file)?;
-            #[cfg(test)]
-            writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            storage::write_private_state(&path, owner, &bytes, NEARBY_STATE_LIMIT)
-        };
         // A task that stops (a panic) is a failed save like any other, so that
         // `saving` is always cleared and the save is tried again.
         let written = match snapshot {
-            Ok((plain, seq)) => tokio::task::spawn_blocking(move || write(plain))
+            Ok((plain, seq)) => self
+                .write_plain_with_turn(turn, identity, plain)
                 .await
-                .context("nearby save task stopped")
-                .and_then(|result| result)
                 .map(|()| seq),
             Err(error) => Err(error),
         };
@@ -852,6 +1123,30 @@ impl NearbyRuntime {
             }
         }
     }
+}
+
+/// Seal `plain` to this phone and replace the file. Blocking.
+fn seal_and_write(path: &Path, identity: &Identity, mut plain: PlainState) -> Result<()> {
+    let owner = identity.id();
+    let mut json = serde_json::to_vec(&plain)?;
+    if json.len() > NEARBY_STATE_LIMIT && !plain.ask_carried.is_empty() {
+        // Carried third-party steps are soft cache: drop them first so ask state
+        // and day keys always fit within NEARBY_STATE_LIMIT.
+        plain.ask_carried.clear();
+        json = serde_json::to_vec(&plain)?;
+    }
+    ensure!(
+        json.len() <= NEARBY_STATE_LIMIT,
+        "nearby state is too large"
+    );
+    let sealed = identity.seal_at_rest(STATE_LABEL, &json)?;
+    let file = StateFile {
+        version: NEARBY_FILE_VERSION,
+        owner,
+        sealed,
+    };
+    let bytes = serde_json::to_vec(&file)?;
+    storage::write_private_state(path, owner, &bytes, NEARBY_STATE_LIMIT)
 }
 
 impl StateFile {
@@ -915,7 +1210,7 @@ fn proof_key(public: &PublicKey) -> NeighbourKey {
 }
 
 impl State {
-    fn nearby_runtime(&self) -> Result<&NearbyRuntime> {
+    pub(super) fn nearby_runtime(&self) -> Result<&NearbyRuntime> {
         self.nearby.as_deref().ok_or_else(|| err("nearby_off"))
     }
 
@@ -947,7 +1242,12 @@ impl State {
     /// Queue one frame on a link's low queue through its writer task; never waits (B2).
     /// Returns whether the frame has its place. Creates the per-link writer task on
     /// first use; that task reports `Written` in send order and ends with its link.
-    fn nearby_enqueue(&self, runtime: &Arc<NearbyRuntime>, link: LinkId, item: WriterItem) -> bool {
+    pub(super) fn nearby_enqueue(
+        &self,
+        runtime: &Arc<NearbyRuntime>,
+        link: LinkId,
+        item: WriterItem,
+    ) -> bool {
         let Some(rt) = &self.discovery else {
             return false;
         };
@@ -973,7 +1273,7 @@ impl State {
                                 break;
                             }
                             let (number, bytes) = match item {
-                                WriterItem::Proof(bytes) => {
+                                WriterItem::Proof(bytes) | WriterItem::AskFrame(bytes) => {
                                     let _ = handle.queue_low_frame(bytes).await;
                                     continue;
                                 }
@@ -1021,12 +1321,17 @@ impl State {
                             sends.push((link, number, bytes));
                         }
                     }
-                    Output::Delivered { message, .. } => {
+                    Output::Delivered { message, own, .. } => {
                         let id = message.id();
                         if !inner.seq_by_id.contains_key(&id) {
                             let seq = inner.next_seq;
                             inner.next_seq = seq.saturating_add(1);
                             inner.seq_by_id.insert(id, seq);
+                        }
+                        if !own && let Some(now) = runtime.clock().wall_secs {
+                            inner
+                                .ask
+                                .note_channel_message(&message, now, self.nearby_offset());
                         }
                         inner.mark_dirty();
                     }
@@ -1107,6 +1412,7 @@ impl State {
             .collect();
         for link in links {
             self.nearby_input(Input::PrivateActivity { link });
+            self.nearby_ask_on_private_activity(runtime, link);
         }
     }
 
@@ -1170,6 +1476,7 @@ impl State {
         };
         for link in self.nearby_rotate_link_key(&runtime) {
             self.nearby_input(Input::NeighbourDown { link });
+            self.nearby_ask_on_neighbour_down(&runtime, link);
         }
         if !self.protected_links {
             self.nearby_down_all();
@@ -1262,6 +1569,7 @@ impl State {
                 };
                 if was_key.is_some() {
                     self.nearby_input(Input::NeighbourDown { link });
+                    self.nearby_ask_on_neighbour_down(&runtime, link);
                 }
             }
         }
@@ -1351,6 +1659,7 @@ impl State {
                 own_code: row.own,
                 peer_code: row.peer,
             });
+            self.nearby_ask_on_neighbour_up(&runtime, row.link, key, medium, row.own, row.peer);
             self.nearby_replay_pending(row.link);
         }
         runtime
@@ -1358,6 +1667,46 @@ impl State {
             .lock()
             .unwrap()
             .prune(runtime.mono_ms(), &live, &live_conns);
+    }
+
+    pub(super) fn nearby_dispatch_frame(
+        &self,
+        runtime: &Arc<NearbyRuntime>,
+        link: LinkId,
+        frame: SpreadFrame,
+    ) {
+        if let SpreadFrame::Item { class, bytes, .. } = &frame {
+            runtime.inner.lock().unwrap().note_heard(*class, bytes);
+        }
+        match &frame {
+            SpreadFrame::Have {
+                class: pathweft_core::spread::CLASS_ASK,
+                ..
+            }
+            | SpreadFrame::Want {
+                class: pathweft_core::spread::CLASS_ASK,
+                ..
+            }
+            | SpreadFrame::Item {
+                class: pathweft_core::spread::CLASS_ASK,
+                ..
+            } => {
+                self.nearby_ask_on_frame(runtime, link, frame);
+            }
+            SpreadFrame::Gone { .. } => {
+                self.nearby_input(Input::Frame {
+                    link: Some(link),
+                    frame: frame.clone(),
+                });
+                self.nearby_ask_on_frame(runtime, link, frame);
+            }
+            _ => {
+                self.nearby_input(Input::Frame {
+                    link: Some(link),
+                    frame,
+                });
+            }
+        }
     }
 
     fn nearby_replay_pending(&self, link: LinkId) {
@@ -1374,10 +1723,7 @@ impl State {
             .unwrap_or_default();
         for bytes in frames {
             if let Ok(frame) = SpreadFrame::decode(&bytes) {
-                self.nearby_input(Input::Frame {
-                    link: Some(link),
-                    frame,
-                });
+                self.nearby_dispatch_frame(&runtime, link, frame);
             }
         }
     }
@@ -1398,6 +1744,7 @@ impl State {
         };
         for link in links {
             self.nearby_input(Input::NeighbourDown { link });
+            self.nearby_ask_on_neighbour_down(&runtime, link);
         }
     }
 
@@ -1410,6 +1757,7 @@ impl State {
         self.nearby_sync();
         self.nearby_drain_activity(&runtime);
         self.nearby_input(Input::Tick);
+        self.nearby_ask_tick(&runtime).await;
         self.nearby_drop_old_keys(&runtime);
         self.nearby_maybe_save(&runtime).await;
     }
@@ -1522,6 +1870,13 @@ impl State {
                 inner
                     .proof_keys
                     .insert((link, key_conn), (proof_key(&public), own, peer));
+                // A newly verified proof (identical repeats are dropped by the
+                // digest cache above) may follow either side's link-key rotation.
+                // The receiver of a rotation clears its proofs, so prove ourselves
+                // again on the next sync: otherwise one side can stay down until
+                // the next rotation even though the other thinks the link is up.
+                inner.proof_sent_for.remove(&link);
+                inner.proof_sent_at.remove(&link);
             }
             return true;
         }
@@ -1549,10 +1904,7 @@ impl State {
             });
         if up {
             if let Ok(frame) = SpreadFrame::decode(bytes) {
-                self.nearby_input(Input::Frame {
-                    link: Some(link),
-                    frame,
-                });
+                self.nearby_dispatch_frame(&runtime, link, frame);
             }
             self.nearby_replay_pending(link);
             return true;
@@ -1607,7 +1959,7 @@ impl State {
         }
     }
 
-    fn nearby_offset(&self) -> i32 {
+    pub(super) fn nearby_offset(&self) -> i32 {
         self.utc_offset_secs()
     }
 
@@ -1646,6 +1998,19 @@ impl State {
         let clock = runtime.clock();
         let mut inner = runtime.inner.lock().unwrap();
         let now_secs = clock.wall_secs.unwrap_or(0);
+        let asks_allowed = inner.ask.state.asks_enabled();
+        let asks_waiting = clock
+            .wall_secs
+            .map(|now| {
+                inner
+                    .ask
+                    .state
+                    .rows(now, &[])
+                    .into_iter()
+                    .filter(|r| r.state == pathweft_core::nearby_ask::RowState::Waiting)
+                    .count()
+            })
+            .unwrap_or(0);
         let current_signs = clock
             .wall_secs
             .and_then(|now| inner.days.current_public_key(now))
@@ -1687,6 +2052,8 @@ impl State {
             "busy": busy,
             "next_send_ms": next_send_ms,
             "latest": latest,
+            "asks_allowed": asks_allowed,
+            "asks_waiting": asks_waiting,
         }))
     }
 
@@ -1755,15 +2122,17 @@ impl State {
             .map_err(|_| err("nearby_bad_name"))?;
         inner.days.accept_rules(RULES_VERSION);
         let mut signs: Option<String> = None;
-        if let Some(now) = clock.wall_secs
-            && let Ok((key, _)) = inner.days.ensure_key(now, |_| offset)
-        {
-            signs = Some(key.signs());
-            inner.day_signs_seen = signs.clone();
+        if let Some(now) = clock.wall_secs {
+            inner.sync_needed_day_keys(now);
+            if let Ok((key, _)) = inner.days.ensure_key(now, |_| offset) {
+                signs = Some(key.signs());
+                inner.day_signs_seen = signs.clone();
+            }
         }
         // Also without a trusted clock: what is saved must be what now holds, with the
         // new name, not the keys kept unread from the file.
         inner.days_authoritative = true;
+        inner.ask.mutation_seq = inner.ask.mutation_seq.saturating_add(1);
         inner.mark_dirty();
         drop(inner);
         self.nearby_save_soon();
@@ -1826,6 +2195,7 @@ impl State {
                 return Err(err("nearby_too_fast"));
             }
             inner.days.accept_rules(RULES_VERSION);
+            inner.sync_needed_day_keys(now);
             let composed = inner
                 .days
                 .compose_message(now, |_| offset, None, text)
@@ -1842,6 +2212,7 @@ impl State {
             }
             inner.days_authoritative = true;
             inner.day_signs_seen = Some(author_signs(&message.author()));
+            inner.ask.mutation_seq = inner.ask.mutation_seq.saturating_add(1);
             let outputs = inner.spread.handle(
                 clock,
                 Input::LocalMessage {
@@ -1897,47 +2268,16 @@ impl State {
     /// Block or unblock, answering only once it is on disk. If the write fails it
     /// still holds in memory, the tick tries again, and the answer says so.
     pub(super) async fn nearby_block_saved(&self, author: &str, block: bool) -> Result<Value> {
-        let reply = self.nearby_block(author, block)?;
         let runtime = self.nearby_arc()?;
+        let key: PublicKey = author.parse().map_err(|_| err("nearby_unknown"))?;
+        let revision_bump = self.nearby_block_apply(&runtime, key, block)?;
         runtime
             .save_own_now(self.identity.clone())
             .await
             .map_err(|_| err("nearby_not_saved"))?;
-        Ok(reply)
-    }
-
-    fn nearby_block(&self, author: &str, block: bool) -> Result<Value> {
-        let runtime = self.nearby_runtime()?;
-        let key: PublicKey = author.parse().map_err(|_| err("nearby_unknown"))?;
-        let author_hex = key.to_string();
-        let mut inner = runtime.inner.lock().unwrap();
-        if block {
-            let (name, signs) = match inner
-                .spread
-                .visible_messages()
-                .iter()
-                .rev()
-                .find(|m| m.author() == key)
-            {
-                Some(m) => (Some(m.name().to_owned()), Some(m.author_signs())),
-                None => inner
-                    .blocked
-                    .get(&author_hex)
-                    .map(|b| (b.name.clone(), b.signs.clone()))
-                    .unwrap_or((None, None)),
-            };
-            inner.blocked.insert(
-                author_hex,
-                BlockedAuthor {
-                    author: key.to_string(),
-                    name,
-                    signs,
-                },
-            );
-        } else {
-            inner.blocked.remove(&author_hex);
+        if let Some(rev) = revision_bump {
+            self.emit("nearby_asks_changed", json!({"revision": rev}));
         }
-        inner.mark_dirty();
         Ok(json!({}))
     }
 
@@ -1980,7 +2320,7 @@ impl State {
 /// one (they still spread through the core like any other message). Ordinary
 /// names such as "Mary Jane" do not match: the last four are not all
 /// upper-case signs characters.
-fn nearby_name_fakes_signs(name: &str) -> bool {
+pub(super) fn nearby_name_fakes_signs(name: &str) -> bool {
     let mut tail = name.chars().rev();
     let last_four: Vec<char> = tail.by_ref().take(4).collect();
     last_four.len() == 4
@@ -2182,7 +2522,13 @@ mod tests {
                 author,
                 name: Some("Moss".into()),
                 signs: None,
+                order: 0,
+                quiet_secs: 0,
             }],
+            ask_state: Vec::new(),
+            ask_revision: 0,
+            ask_peer_day_ends: Vec::new(),
+            ask_carried: Vec::new(),
         };
         let sealed = identity
             .seal_at_rest(STATE_LABEL, &serde_json::to_vec(&plain).unwrap())
@@ -2629,7 +2975,7 @@ mod tests {
         let (runtime, _, _dir) = test_runtime("discard");
         let path = runtime.path.clone();
         std::fs::write(&path, b"sealed").unwrap();
-        NearbyRuntime::discard_saved_at(&path);
+        let _ = NearbyRuntime::discard_saved_at(&path, &Identity::generate().unwrap(), None);
         assert!(!path.exists());
     }
     /// Signs-name rule (item 7 + screens review): any non-letter/non-digit

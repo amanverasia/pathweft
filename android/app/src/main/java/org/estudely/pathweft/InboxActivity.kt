@@ -62,6 +62,21 @@ class InboxActivity : Activity() {
     private var nearbyRow: NearbyRow? = null
     private var nearbyAt = 0L
     private var askingNearby = false
+    /** Ask to chat state: hidden on an older node, refreshed on open, resume, event revision and poll. */
+    private var nearbyAsksSupported = false
+    private var nearbyAsksAllowed = true
+    private var nearbyAsksWaiting = 0
+    private var nearbyAsks: List<NearbyAskRow> = emptyList()
+    private var nearbyMessages: List<NearbyMessage> = emptyList()
+    private var nearbyAsksLoadedRev = -1L
+    private var nearbyAsksAt = 0L
+    private var askingNearbyAsks = false
+    private var pendingReviewAsks = false
+    private var openRequestHandle: NearbyAskRequestHandle? = null
+    private var openAgreedHandle: NearbyAskAgreedHandle? = null
+    private var openReportHandle: NearbyAskReportHandle? = null
+    private var openListDialog: android.app.Dialog? = null
+    private var restoreAskSheet: Bundle? = null
     private var askingNetwork = false
     private var askingReach = false
     /** Grows whenever the screen comes to the front or leaves it; an answer that belongs to an earlier one is dropped. */
@@ -77,6 +92,8 @@ class InboxActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        pendingReviewAsks = intent?.getBooleanExtra(EXTRA_REVIEW_NEARBY_ASKS, false) == true
+        restoreAskSheet = savedInstanceState?.getBundle("inbox_ask_sheet")
         NodeController.initialize(this)
         look = Look(this)
         val list = LinearLayout(this).apply {
@@ -135,9 +152,46 @@ class InboxActivity : Activity() {
         newChat.iconOnly(newChat.measuredWidth > room)
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_REVIEW_NEARBY_ASKS, false)) {
+            pendingReviewAsks = true
+            nearbyAsksAt = 0
+            refresh()
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        val sheet = Bundle()
+        when {
+            openRequestHandle?.dialog?.isShowing == true -> {
+                sheet.putString("kind", "request")
+                sheet.putString("row_id", openRequestHandle!!.rowId)
+            }
+            openAgreedHandle?.dialog?.isShowing == true -> {
+                sheet.putString("kind", "agreed")
+                sheet.putString("row_id", openAgreedHandle!!.rowId)
+                sheet.putString("draft", openAgreedHandle!!.currentDraft())
+            }
+            openReportHandle?.dialog?.isShowing == true -> {
+                sheet.putString("kind", "report")
+                sheet.putString("row_id", openReportHandle!!.rowId)
+                sheet.putString("draft", openReportHandle!!.currentDraft())
+            }
+            openListDialog?.isShowing == true -> {
+                sheet.putString("kind", "list")
+            }
+            else -> return
+        }
+        outState.putBundle("inbox_ask_sheet", sheet)
+    }
+
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
         fitHeader()
+        resizeNearbyDialogs()
     }
 
     override fun onResume() {
@@ -146,8 +200,13 @@ class InboxActivity : Activity() {
         NodeController.internetSync()
         generation++
         contactsKey = null
-        inboxAt = 0; networkAt = 0; slowAt = 0; nearbyAt = 0
+        inboxAt = 0; networkAt = 0; slowAt = 0; nearbyAt = 0; nearbyAsksAt = 0
         reachDue.clear()
+        NearbyPrefs.takePendingBlock(this)?.let { (author, name, signs) ->
+            showNearbyBlock(look, nearbyTexts, name, signs, author, askBlockActions(author, name, signs)) { ok ->
+                if (ok) { nearbyAsksAt = 0; fetchNearbyAsks(generation, force = true) }
+            }
+        }
         handler.post(tick)
     }
 
@@ -158,6 +217,7 @@ class InboxActivity : Activity() {
         choosing = false
         loadingInbox = false
         askingNearby = false
+        askingNearbyAsks = false
         askingNetwork = false
         askingReach = false
         handler.removeCallbacks(tick)
@@ -210,35 +270,57 @@ class InboxActivity : Activity() {
         if (running && !askingReach) askReach(seq, now)
         // The Nearby row, asked at the inbox's rhythm while Chats is in front (never while it is away).
         // An older node or Nearby off there hides the row; nothing crashes.
+        val nearbyLive = running || NearbyNodes.override != null
         if (!NearbyPrefs.nearbyOn(this)) {
             // Switched off: the row goes at once, with no wait for the next ask.
             nearbyRow = null
-        } else if (!running) {
+            nearbyAsksSupported = false; nearbyAsksWaiting = 0; nearbyAsks = emptyList()
+            NearbyAskNotify.clear(this)
+        } else if (!nearbyLive) {
             // The off row shows only once this node has answered nearby_status successfully (N1).
             nearbyRow = NearbyModel.row(
                 NearbyRowInput(false, null, nodeAnswered = NearbyPrefs.nodeAnswered(this)), nearbyTexts)
-        } else if (!askingNearby && now - nearbyAt >= INBOX_MS) {
-            askingNearby = true
-            nearbyAt = now
-            NearbyNodes.get().status { answer ->
-                runOnUiThread {
-                    if (seq != generation) return@runOnUiThread
-                    askingNearby = false
-                    // Only a definitive failure hides the row; a busy worker keeps the last answer.
-                    if (answer is NearbyAnswer.Ok) NearbyPrefs.setNodeAnswered(this, true)
-                    if (answer is NearbyAnswer.Failed && answer.definitive) NearbyPrefs.setNodeAnswered(this, false)
-                    nearbyRow = when (answer) {
-                        is NearbyAnswer.Ok -> NearbyModel.row(NearbyRowInput(true, answer.value,
-                            switchedOn = NearbyPrefs.nearbyOn(this)), nearbyTexts)
-                        is NearbyAnswer.Failed -> if (answer.definitive)
-                            NearbyModel.row(NearbyRowInput(true, null, answer.error,
-                                switchedOn = NearbyPrefs.nearbyOn(this)), nearbyTexts) else nearbyRow
+            nearbyAsksWaiting = 0
+        } else {
+            val statusInterval = if (NearbyNodes.override != null) ASKS_POLL_MS else INBOX_MS
+            if (!askingNearby && now - nearbyAt >= statusInterval) {
+                askingNearby = true
+                nearbyAt = now
+                NearbyNodes.get().status { answer ->
+                    runOnUiThread {
+                        if (seq != generation) return@runOnUiThread
+                        askingNearby = false
+                        // Only a definitive failure hides the row; a busy worker keeps the last answer.
+                        if (answer is NearbyAnswer.Ok) {
+                            NearbyPrefs.setNodeAnswered(this, true)
+                            nearbyAsksSupported = answer.value.asksSupported
+                            nearbyAsksAllowed = answer.value.asksAllowed
+                            val prevWaiting = nearbyAsksWaiting
+                            nearbyAsksWaiting = if (answer.value.asksSupported) answer.value.asksWaiting else 0
+                            if (!answer.value.asksSupported) {
+                                nearbyAsks = emptyList(); nearbyAsksLoadedRev = -1L
+                            } else if (nearbyAsksWaiting != prevWaiting || nearbyAsksLoadedRev < 0) {
+                                fetchNearbyAsks(seq, force = true)
+                            }
+                        }
+                        if (answer is NearbyAnswer.Failed && answer.definitive) {
+                            NearbyPrefs.setNodeAnswered(this, false)
+                            nearbyAsksSupported = false; nearbyAsksWaiting = 0; nearbyAsks = emptyList()
+                        }
+                        nearbyRow = when (answer) {
+                            is NearbyAnswer.Ok -> NearbyModel.row(NearbyRowInput(true, answer.value,
+                                switchedOn = NearbyPrefs.nearbyOn(this)), nearbyTexts)
+                            is NearbyAnswer.Failed -> if (answer.definitive)
+                                NearbyModel.row(NearbyRowInput(true, null, answer.error,
+                                    switchedOn = NearbyPrefs.nearbyOn(this)), nearbyTexts) else nearbyRow
+                        }
+                        if (answer is NearbyAnswer.Ok && answer.value.unread > 0)
+                            NearbyNotify.maybePost(this, answer.value.unread)
+                        show()
                     }
-                    if (answer is NearbyAnswer.Ok && answer.value.unread > 0)
-                        NearbyNotify.maybePost(this, answer.value.unread)
-                    show()
                 }
             }
+            if (nearbyAsksSupported) fetchNearbyAsks(seq, force = false)
         }
         if (now - slowAt >= SLOW_MS) {
             slowAt = now
@@ -298,6 +380,12 @@ class InboxActivity : Activity() {
 
     private fun show() {
         val internet = NodeController.internet
+        val reviewList = if (nearbyAsksSupported && NearbyPrefs.nearbyOn(this))
+            NearbyAskModel.reviewRows(nearbyAsks, NearbyPrefs.yesSentIds(this), NearbyPrefs.seenAgreedIds(this))
+            else emptyList()
+        val asksNotice = if (nearbyAsksWaiting == 0) reviewList.firstOrNull()?.let {
+            NearbyAskModel.stateText(it, nearbyTexts, NearbyPrefs.yesSentIds(this))
+        } else null
         val screen = ChatsModel.build(ChatsInput(
             running = NodeController.running,
             snapshot = snapshot,
@@ -314,6 +402,8 @@ class InboxActivity : Activity() {
             nearby = nearbyRow,
             // Search takes the place of the list, so the fixed Nearby row goes with it.
             nearbyHidden = ::searchPanel.isInitialized && searchPanel.isOpen(),
+            nearbyAsksWaiting = if (nearbyAsksSupported && NearbyPrefs.nearbyOn(this)) nearbyAsksWaiting else 0,
+            nearbyAsksNotice = asksNotice,
             nowMs = System.currentTimeMillis(),
             times = NetworkTimes(ZoneId.systemDefault(), Locale.getDefault(), DateFormat.is24HourFormat(this)),
         ), texts)
@@ -382,8 +472,321 @@ class InboxActivity : Activity() {
     }
 
     override fun onDestroy() {
+        NearbyAskNotify.reviewOpen = false
+        dismissNearbyDialogs()
         if (::searchPanel.isInitialized) searchPanel.dispose()
         super.onDestroy()
+    }
+
+    // Ask to chat requests & sheets.
+
+    private fun fetchNearbyAsks(seq: Int, force: Boolean) {
+        if (askingNearbyAsks || !nearbyAsksSupported) return
+        val now = SystemClock.elapsedRealtime()
+        val interval = if (openRequestHandle?.dialog?.isShowing == true || NearbyNodes.override != null)
+            ASKS_POLL_MS else INBOX_MS
+        if (!NearbyAskModel.shouldRefresh(
+                loadedRevision = nearbyAsksLoadedRev,
+                eventRevision = NearbyAskBridge.eventRevision,
+                lastFetchMs = nearbyAsksAt,
+                nowMs = now,
+                pollMs = interval,
+                force = force,
+            )) return
+        askingNearbyAsks = true
+        nearbyAsksAt = now
+        NearbyNodes.get().asks { answer ->
+            runOnUiThread {
+                if (seq != generation) return@runOnUiThread
+                askingNearbyAsks = false
+                when (answer) {
+                    is NearbyAnswer.Ok -> {
+                        val page = answer.value
+                        val asks = NearbyPrefs.withAskCards(this@InboxActivity, page.asks)
+                        nearbyAsks = asks
+                        nearbyAsksWaiting = page.waiting
+                        nearbyAsksLoadedRev = page.revision
+                        NearbyAskBridge.handlePage(this@InboxActivity, NearbyAsksPage(asks, page.waiting, page.revision),
+                            asksAllowed = nearbyAsksAllowed)
+                        openRequestHandle?.let { handle ->
+                            val row = NearbyAskModel.rowForSheet(nearbyAsks, handle.rowId, handle.author)
+                            // No row left for them: the sheet closes rather than answer into nothing.
+                            if (row != null) handle.update(row) else handle.dialog.dismiss()
+                        }
+                        if (nearbyAsks.any { it.direction == NearbyAskDirection.IN && it.state == NearbyAskState.WAITING } &&
+                            nearbyMessages.isEmpty()) {
+                            NearbyNodes.get().read(null, NearbyModel.READ_LIMIT) { read ->
+                                runOnUiThread {
+                                    if (seq == generation && read is NearbyAnswer.Ok) {
+                                        nearbyMessages = read.value.first
+                                    }
+                                }
+                            }
+                        }
+                        show()
+                        maybeRestoreAskSheet()
+                        if (pendingReviewAsks) {
+                            pendingReviewAsks = false
+                            openNearbyAskReview()
+                        }
+                    }
+                    is NearbyAnswer.Failed -> {
+                        if (answer.definitive) {
+                            nearbyAsksSupported = false
+                            nearbyAsksWaiting = 0
+                            nearbyAsks = emptyList()
+                            nearbyAsksLoadedRev = -1L
+                            show()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun maybeRestoreAskSheet() {
+        val state = restoreAskSheet ?: return
+        val kind = state.getString("kind") ?: run { restoreAskSheet = null; return }
+        val rowId = state.getString("row_id").orEmpty()
+        val draft = state.getString("draft").orEmpty()
+        when (kind) {
+            "request" -> {
+                val row = nearbyAsks.firstOrNull { it.id == rowId } ?: return
+                restoreAskSheet = null
+                openRequestSheet(row)
+            }
+            "agreed" -> {
+                val row = nearbyAsks.firstOrNull { it.id == rowId } ?: return
+                restoreAskSheet = null
+                openAgreedSheet(row, draft.takeIf { it.isNotEmpty() })
+            }
+            "report" -> {
+                val row = nearbyAsks.firstOrNull { it.id == rowId } ?: return
+                restoreAskSheet = null
+                NearbyNodes.get().askReportText(row.id) { ans ->
+                    runOnUiThread {
+                        if (ans is NearbyAnswer.Ok) openAskReportSheet(row, ans.value, draft)
+                    }
+                }
+            }
+            "list" -> {
+                restoreAskSheet = null
+                openNearbyAskReview()
+            }
+            else -> restoreAskSheet = null
+        }
+    }
+
+    private fun openNearbyAskReview() {
+        if (!nearbyAsksSupported) return
+        val review = NearbyAskModel.reviewRows(nearbyAsks, NearbyPrefs.yesSentIds(this), NearbyPrefs.seenAgreedIds(this))
+        if (review.size == 1) {
+            val single = review.single()
+            if (single.state == NearbyAskState.AGREED) openAgreedSheet(single)
+            else openRequestSheet(single)
+        } else {
+            NearbyAskNotify.reviewOpen = true
+            openListDialog = showNearbyAskRequestsListSheet(look, nearbyTexts, review, onPick = { picked ->
+                if (picked.state == NearbyAskState.AGREED) openAgreedSheet(picked)
+                else openRequestSheet(picked)
+            }, onDismissed = {
+                openListDialog = null
+                if (openRequestHandle?.dialog?.isShowing != true) NearbyAskNotify.reviewOpen = false
+            })
+        }
+    }
+
+    private fun openRequestSheet(row: NearbyAskRow) {
+        NearbyAskNotify.reviewOpen = true
+        lateinit var handle: NearbyAskRequestHandle
+        handle = showNearbyAskRequestSheet(look, nearbyTexts, row, askHost) {
+            if (openRequestHandle === handle) openRequestHandle = null
+            NearbyAskNotify.reviewOpen = false
+        }
+        openRequestHandle = handle
+    }
+
+    private fun openAgreedSheet(row: NearbyAskRow, draftName: String? = null) {
+        NearbyAskBridge.saver(this).saveIfNeeded(row)
+        val handle = showNearbyAskAgreedSheet(look, nearbyTexts, row, askHost, draftName) {
+            if (openAgreedHandle?.rowId == row.id) openAgreedHandle = null
+        }
+        openAgreedHandle = handle
+    }
+
+    private fun openAskReportSheet(row: NearbyAskRow, report: NearbyAskReport, draftExtra: String = "") {
+        val handle = showNearbyAskReportSheet(look, nearbyTexts, row, report, askHost, draftExtra) {
+            if (openReportHandle?.rowId == row.id) openReportHandle = null
+        }
+        openReportHandle = handle
+    }
+
+    /** What the name step needs, when it is opened over Chats. */
+    private val nameActions = object : NearbyActions by NearbyNoActions {
+        override fun agreeRules(name: String, done: (NearbyError?) -> Unit) = changeName(name) { error ->
+            if (error == null) NearbyPrefs.agreeRules(this@InboxActivity)
+            done(error)
+        }
+        override fun changeName(name: String, done: (NearbyError?) -> Unit) {
+            NearbyNodes.get().setName(name) { answer -> done((answer as? NearbyAnswer.Failed)?.error) }
+        }
+        override fun openTerms() { TermsDialogs(this@InboxActivity).showTerms() }
+    }
+
+    private fun askBlockActions(author: String, name: String, signs: String) = object : NearbyActions {
+        override fun openPerson(line: NearbyMessageLine) = Unit
+        override fun copy(text: String) = Unit
+        override fun report(line: NearbyMessageLine) = Unit
+        override fun confirmBlock(line: NearbyMessageLine) = Unit
+        override fun agreeRules(name: String, done: (NearbyError?) -> Unit) = Unit
+        override fun changeName(name: String, done: (NearbyError?) -> Unit) = Unit
+        override fun openTerms() = Unit
+        override fun seenNewDay() = Unit
+        override fun sendReport(report: NearbyReport, extra: String, blockAfter: Boolean, mailStarted: () -> Unit, done: (Boolean) -> Unit) = done(false)
+        override fun contactWarning(name: String): String? = null
+        override fun block(author: String, done: (Boolean) -> Unit) = askHost.blockAskAuthor(author, name, signs, done)
+    }
+
+    private val askHost = object : NearbyAskHost {
+        override fun onNeedsName(why: NearbyError, onNamed: (String) -> Unit) {
+            showNearbyNameStepForAsk(look, nearbyTexts, "", nameActions, why, onNamed)
+        }
+
+        override fun openAskSettings() {
+            startActivity(Intent(this@InboxActivity, NearbySettingsActivity::class.java))
+        }
+
+        override fun answerAsk(id: String, answer: String, done: (NearbyAnswer<String>) -> Unit) {
+            NearbyNodes.get().askAnswer(id, answer) { res ->
+                runOnUiThread {
+                    if (res is NearbyAnswer.Ok) {
+                        nearbyAsksAt = 0
+                        fetchNearbyAsks(generation, force = true)
+                    }
+                    done(res)
+                }
+            }
+        }
+
+        override fun dismissAsk(id: String, done: (NearbyAnswer<Unit>) -> Unit) {
+            NearbyNodes.get().askDismiss(id) { res ->
+                runOnUiThread {
+                    if (res is NearbyAnswer.Ok) {
+                        nearbyAsksAt = 0
+                        fetchNearbyAsks(generation, force = true)
+                    }
+                    done(res)
+                }
+            }
+        }
+
+        override fun blockAskAuthor(author: String, name: String, signs: String, done: (Boolean) -> Unit) {
+            NearbyNodes.get().block(author) { res ->
+                // Not saved: the block holds all the same, as in the channel.
+                val notSaved = res is NearbyAnswer.Failed && res.error == NearbyError.NOT_SAVED
+                val ok = res is NearbyAnswer.Ok || notSaved
+                runOnUiThread {
+                    if (notSaved) android.widget.Toast.makeText(this@InboxActivity,
+                        nearbyTexts.text(NearbyMsg.BLOCK_NOT_SAVED), android.widget.Toast.LENGTH_LONG).show()
+                    if (!ok) {
+                        val msg = if (res is NearbyAnswer.Failed && res.error == NearbyError.BLOCK_FULL)
+                            nearbyTexts.text(NearbyMsg.BLOCK_FULL) else nearbyTexts.text(NearbyMsg.TRY_AGAIN)
+                        android.widget.Toast.makeText(this@InboxActivity, msg, android.widget.Toast.LENGTH_SHORT).show()
+                    } else {
+                        nearbyAsksAt = 0
+                        fetchNearbyAsks(generation, force = true)
+                    }
+                    done(ok)
+                }
+            }
+        }
+
+        override fun reportAsk(row: NearbyAskRow) {
+            NearbyNodes.get().askReportText(row.id) { res ->
+                runOnUiThread {
+                    when (res) {
+                        is NearbyAnswer.Ok -> openAskReportSheet(row, res.value)
+                        is NearbyAnswer.Failed -> android.widget.Toast.makeText(
+                            this@InboxActivity, nearbyTexts.text(NearbyMsg.TRY_AGAIN), android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            }
+        }
+
+        override fun sendAskReport(
+            report: NearbyAskReport,
+            extra: String,
+            blockAfter: Boolean,
+            mailStarted: () -> Unit,
+            done: (Boolean) -> Unit,
+        ) {
+            val clock = NearbyClock(ZoneId.systemDefault(), DateFormat.is24HourFormat(this@InboxActivity))
+            val timeText = report.askedAtMs?.let { clock.time(it) }.orEmpty()
+            val handed = NearbyReports.submitAsk(this@InboxActivity, report, extra, blockAfter, timeText, mailStarted)
+            if (handed && NearbyReports.askConnector != null) {
+                android.widget.Toast.makeText(this@InboxActivity, nearbyTexts.text(NearbyMsg.REPORT_SENT),
+                    android.widget.Toast.LENGTH_SHORT).show()
+            }
+            done(handed)
+        }
+
+        override fun stashPendingBlock(author: String, name: String, signs: String) {
+            NearbyPrefs.stashPendingBlock(this@InboxActivity, author, name, signs)
+        }
+
+        override fun savedContactKeys(): List<String> {
+            NearbyAskBridge.contactStoreOverride?.let { return it.savedContactKeys() }
+            return try {
+                val arr = JSONObject(NodeController.contactSettings()).optJSONArray("contacts")
+                if (arr == null) emptyList() else List(arr.length()) { arr.optString(it) }.filter { it.isNotEmpty() }
+            } catch (_: Exception) { emptyList() }
+        }
+
+        override fun contactNames(): Map<String, String> {
+            NearbyAskBridge.contactStoreOverride?.let { return it.contactNames() }
+            return try { ContactNames.read(this@InboxActivity) } catch (_: Exception) { emptyMap() }
+        }
+
+        override fun ownCardName(): String? {
+            NearbyAskBridge.contactStoreOverride?.let { return it.ownName() }
+            return try { ContactNames.own(this@InboxActivity) } catch (_: Exception) { null }
+        }
+
+        override fun saveContactName(publicKey: String, name: String): Boolean {
+            NearbyAskBridge.contactStoreOverride?.let { return it.saveContactName(publicKey, name) }
+            return try { ContactNames.save(this@InboxActivity, publicKey, name, now = true) } catch (_: Exception) { false }
+        }
+
+        override fun lookupVerificationCode(publicKey: String, done: (PersonSafetyCode) -> Unit) {
+            NearbyAskBridge.verificationCodeOverride?.let { fn ->
+                val value = fn(publicKey)
+                done(if (value.isNullOrEmpty()) PersonSafetyCode.Unknown else PersonSafetyCode.Shown(value))
+                return
+            }
+            try {
+                NodeController.submit("verification_code", JSONObject().put("peer", publicKey)) { answer ->
+                    done(if (answer.optBoolean("ok"))
+                        PersonSafetyCode.Shown(answer.optJSONObject("result")?.optString("code").orEmpty())
+                    else PersonSafetyCode.Failed(answer.optString("error", "unavailable")))
+                }
+            } catch (_: Exception) { done(PersonSafetyCode.Unknown) }
+        }
+
+        override fun openChat(contactId: String, name: String) = open(ChatKey(contactId, false), name)
+
+        override fun onAskAgreed(row: NearbyAskRow) {
+            openAgreedSheet(row)
+        }
+
+        override fun onAsksChanged() {
+            nearbyAsksAt = 0
+            fetchNearbyAsks(generation, force = true)
+        }
+
+        override fun quoteForAuthor(author: String): Pair<String, Long?>? =
+            nearbyMessages.lastOrNull { it.author == author && !NearbySafe.nameEndsWithSigns(it.name) }
+                ?.let { it.text to it.writtenAtMs }
     }
 
     private val actions = object : ChatsActions {
@@ -395,6 +798,7 @@ class InboxActivity : Activity() {
                     .putExtra(GroupsActivity.EXTRA_REVIEW, true))
                 ChatAction.REVIEW_INTERNET_REQUESTS ->
                     startActivity(Intent(this@InboxActivity, InternetRequestsActivity::class.java))
+                ChatAction.REVIEW_NEARBY_ASKS -> openNearbyAskReview()
                 ChatAction.OPEN_NETWORK -> Places.open(this@InboxActivity, NavBar.Place.NETWORK)
                 ChatAction.ADD_PERSON -> startActivity(Intent(this@InboxActivity, AddPersonActivity::class.java))
                 ChatAction.NOTIFICATION_SETTINGS -> startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
@@ -412,14 +816,16 @@ class InboxActivity : Activity() {
         override fun openNearby() = startActivity(Intent(this@InboxActivity, NearbyActivity::class.java))
     }
 
-    private companion object {
-        const val TICK_MS = 1_000L
-        const val INBOX_MS = 15_000L
-        const val INBOX_RETRY_MS = 3_000L
+    companion object {
+        const val EXTRA_REVIEW_NEARBY_ASKS = "review_nearby_asks"
+        private const val TICK_MS = 1_000L
+        private const val INBOX_MS = 15_000L
+        private const val INBOX_RETRY_MS = 3_000L
+        private const val ASKS_POLL_MS = 3_000L
         /** Who has a path changes slowly; the list is not the place to follow it by the second. */
-        const val NETWORK_MS = 4_000L
-        const val REACH_MS = 10_000L
-        const val REACH_GONE_MS = 60_000L
-        const val SLOW_MS = 2_000L
+        private const val NETWORK_MS = 4_000L
+        private const val REACH_MS = 10_000L
+        private const val REACH_GONE_MS = 60_000L
+        private const val SLOW_MS = 2_000L
     }
 }

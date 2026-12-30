@@ -193,6 +193,13 @@ impl ScopedGroup {
             Inner::GroupMsgHave(have) if have.group_id() == self.group_id => {}
             Inner::GroupMsgWant(want) if want.group_id == self.group_id => {}
             Inner::GroupMsgSync(sync) if sync.group_id == self.group_id => {}
+            // A group item's offer names this group. A want names only its transfer: the node
+            // takes it only for a row of this group sent to this member.
+            Inner::ItemOffer {
+                group_id: Some(group_id),
+                ..
+            } if *group_id == self.group_id => {}
+            Inner::ItemWant { .. } => {}
             Inner::Receipt { .. } | Inner::ReceiptRequest { .. } | Inner::SessionAck {} => {}
             _ => {
                 return Err(Error::InvalidEnvelope(
@@ -373,6 +380,45 @@ mod tests {
             let bytes = inner.to_bytes().unwrap();
             assert!(wrapper_other.verify_inner(&bytes).is_err(), "{inner:?}");
         }
+    }
+
+    /// A group-only session carries an offer only for its own group, never a
+    /// personal one; a want names a transfer only.
+    #[test]
+    fn item_offers_pass_only_for_the_wrappers_own_group() {
+        let group = NodeId([5; 32]);
+        let other = NodeId([6; 32]);
+        let wrapper = secure_wrapper(group);
+        let offer = |group_id| Inner::ItemOffer {
+            item_id: uuid::Uuid::new_v4(),
+            item_kind: crate::ItemKind::Photo,
+            group_id,
+            total_len: 2_000,
+            piece_size: crate::ITEM_PIECE_BYTES as u32,
+            piece_count: 1,
+            hash: [1; 32],
+            expiry_ms: 1_800_000_000_000,
+            key: [2; 32],
+            photo: Some(crate::PhotoMeta {
+                thumbnail_len: 100,
+                width: 2,
+                height: 2,
+            }),
+            voice: None,
+            duration_ms: None,
+            codec: None,
+        };
+        let verify = |inner: &Inner| wrapper.verify_inner(&inner.to_bytes().unwrap());
+        assert!(verify(&offer(Some(group))).is_ok());
+        assert!(verify(&offer(Some(other))).is_err());
+        assert!(verify(&offer(None)).is_err());
+        let want = Inner::ItemWant {
+            item_id: uuid::Uuid::new_v4(),
+            status: crate::ItemWantStatus::Done,
+            ranges: Vec::new(),
+            reason: None,
+        };
+        assert!(verify(&want).is_ok());
     }
 
     #[test]

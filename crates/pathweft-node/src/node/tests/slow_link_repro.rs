@@ -1,6 +1,7 @@
 //! Baseline reproduction and measurement tests for E-118 and E-126 slow BLE link bugs.
 use super::*;
 use crate::protected::{AdapterAttach, AdapterRole};
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2600,4 +2601,334 @@ async fn measure_b2a() {
 #[ignore]
 async fn measure_b2b() {
     run_case_b2("B2b_direct_look", true).await;
+}
+
+// ---------------------------------------------------------------------------
+// Photos on slow links: text delay with and without the largest photo, at
+// 1.5, 3.5 and 25 KB/s, with two phones and with a third phone in reach.
+// ---------------------------------------------------------------------------
+
+fn photo_jpeg(total: usize) -> Vec<u8> {
+    let mut bytes = vec![
+        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xDA, 0x00, 0x02,
+    ];
+    bytes.resize(total.saturating_sub(2), 0x40);
+    bytes.push(0xFF);
+    bytes.push(0xD9);
+    bytes
+}
+
+fn photo_parts(thumbnail_len: usize, data_len: usize) -> (String, String) {
+    let thumbnail = photo_jpeg(thumbnail_len);
+    let data = photo_jpeg(data_len);
+    (B64.encode(&thumbnail), B64.encode(&data))
+}
+
+async fn photo_list(peer: &Peer, contact: NodeId) -> Value {
+    let reply = peer
+        .node()
+        .request(Request::ItemList {
+            contact: Some(contact),
+            group: None,
+            start: 0,
+            limit: None,
+        })
+        .await;
+    assert!(reply.ok, "{:?}", reply.error);
+    reply.result.unwrap()
+}
+
+fn photo_row(list: &Value, id: Option<Uuid>, own: bool) -> Option<Value> {
+    list["items"].as_array()?.iter().find_map(|row| {
+        if row["own"] != own {
+            return None;
+        }
+        if let Some(id) = id
+            && row["id"] != id.to_string()
+        {
+            return None;
+        }
+        Some(row.clone())
+    })
+}
+
+async fn photo_wait_progress(
+    peer: &Peer,
+    contact: NodeId,
+    id: Uuid,
+    at_least: u64,
+    max_wait: Duration,
+) {
+    timeout(max_wait, async {
+        loop {
+            let list = photo_list(peer, contact).await;
+            if let Some(row) = photo_row(&list, Some(id), true)
+                && (row["progress"].as_u64().unwrap_or(0) >= at_least || row["state"] == "sent")
+            {
+                return;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("photo progress {at_least} never reached on {}", peer.name));
+}
+
+async fn photo_wait_sent(peer: &Peer, contact: NodeId, id: Uuid, max_wait: Duration) {
+    timeout(max_wait, async {
+        loop {
+            let list = photo_list(peer, contact).await;
+            if photo_row(&list, Some(id), true).is_some_and(|row| row["state"] == "sent") {
+                return;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("photo not sent on {}", peer.name));
+}
+
+async fn photo_wait_received(peer: &Peer, contact: NodeId, max_wait: Duration) {
+    timeout(max_wait, async {
+        loop {
+            let list = photo_list(peer, contact).await;
+            if photo_row(&list, None, false).is_some_and(|row| row["state"] == "received") {
+                return;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("photo not received on {}", peer.name));
+}
+
+/// Warm sessions and the photo capability with a tiny photo at full speed, then
+/// delete everything so the measurement starts with empty stores.
+async fn photo_warm(a: &Peer, b: &Peer) {
+    let (thumbnail, data) = photo_parts(512, 1_024);
+    let reply = a
+        .node()
+        .item_send(
+            Some(b.id),
+            None,
+            "photo",
+            &thumbnail,
+            &data,
+            Some(2),
+            Some(2),
+            None,
+        )
+        .await;
+    assert!(reply.ok, "{:?}", reply.error);
+    let id: Uuid = reply.result.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    photo_wait_sent(a, b.id, id, Duration::from_secs(30)).await;
+    photo_wait_received(b, a.id, Duration::from_secs(30)).await;
+    for peer in [a, b] {
+        let reply = peer
+            .node()
+            .request(Request::ItemDeleteAll { kind: None })
+            .await;
+        assert!(reply.ok, "{:?}", reply.error);
+    }
+    timeout(Duration::from_secs(10), async {
+        while !photo_list(a, b.id).await["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+            || !photo_list(b, a.id).await["items"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("warm photo deleted");
+}
+
+async fn photo_text_delay(a: &Peer, to: NodeId, text: String, max_wait: Duration) -> Duration {
+    let started = Instant::now();
+    let id = queue_text_sized(a, to, text).await.unwrap();
+    timeout(max_wait, async {
+        while !is_delivered(a, id) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("text {id} not delivered in {max_wait:?} on {}", a.name));
+    started.elapsed()
+}
+
+fn photo_resends(a: &Peer, events_before: usize) -> (usize, usize) {
+    let events = a.events_named("redelivery_sent");
+    let mut ids = std::collections::HashSet::new();
+    for event in &events[events_before..] {
+        if let Some(id) = event["details"]["message_id"].as_str() {
+            ids.insert(id.to_owned());
+        }
+    }
+    (ids.len(), events.len() - events_before)
+}
+
+fn photo_ms(times: &[Duration]) -> (u64, u64) {
+    let mut sorted: Vec<u64> = times.iter().map(|d| d.as_millis() as u64).collect();
+    sorted.sort_unstable();
+    if sorted.is_empty() {
+        return (0, 0);
+    }
+    (sorted[sorted.len() / 2], *sorted.last().unwrap())
+}
+
+async fn measure_photo_case(label: &str, rate_bps: u64, third: bool) {
+    let (mut a, mut b, c, ab, ac, bc) = if third {
+        let (a, b, c, ab, ac, bc) = setup_triangle().await;
+        (a, b, Some(c), ab, Some(ac), Some(bc))
+    } else {
+        let (a, b, ab) = setup_pair(&format!("photo:{label}"), false).await;
+        (a, b, None, ab, None, None)
+    };
+    photo_warm(&a, &b).await;
+    wait_quiet(&ab, Duration::from_millis(400), Duration::from_secs(10)).await;
+    if let Some(pipe) = &ac {
+        wait_quiet(pipe, Duration::from_millis(400), Duration::from_secs(10)).await;
+    }
+    if let Some(pipe) = &bc {
+        wait_quiet(pipe, Duration::from_millis(400), Duration::from_secs(10)).await;
+    }
+
+    ab.set_rate(rate_bps);
+    // A third phone in reach has links of the same simulated speed as the
+    // direct pair, so a relay route through it is never the cheaper choice.
+    if let Some(pipe) = &ac {
+        pipe.set_rate(rate_bps);
+    }
+    if let Some(pipe) = &bc {
+        pipe.set_rate(rate_bps);
+    }
+    let route_start = route_summary(&a, b.id);
+    let base_ev = EventSnap::take(&a, &b, c.as_ref());
+    let base_ac = ac.as_ref().map(SlowPipe::total_bytes).unwrap_or(0);
+    let base_bc = bc.as_ref().map(SlowPipe::total_bytes).unwrap_or(0);
+    let redel_before = a.events_named("redelivery_sent").len();
+
+    // Without a photo: five 512-byte texts, one after another.
+    let mut base_times = Vec::new();
+    for i in 0..5 {
+        base_times.push(photo_text_delay(&a, b.id, make_512(i), Duration::from_secs(180)).await);
+    }
+    let no_photo_ev = EventSnap::take(&a, &b, c.as_ref());
+    let (no_photo_resent, no_photo_copies) = photo_resends(&a, redel_before);
+    let (base_med, base_max) = photo_ms(&base_times);
+
+    // With the largest allowed photo (200 KiB data + 6 KiB thumbnail, 69 pieces).
+    let redel_photo = a.events_named("redelivery_sent").len();
+    let (thumbnail, data) = photo_parts(6 * 1024, 200 * 1024);
+    let started = Instant::now();
+    let reply = a
+        .node()
+        .item_send(
+            Some(b.id),
+            None,
+            "photo",
+            &thumbnail,
+            &data,
+            Some(2),
+            Some(2),
+            None,
+        )
+        .await;
+    assert!(reply.ok, "{:?}", reply.error);
+    let photo_id: Uuid = reply.result.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut loaded_times = Vec::new();
+    for (n, threshold) in [5_u64, 25, 45, 65, 85].into_iter().enumerate() {
+        photo_wait_progress(&a, b.id, photo_id, threshold, Duration::from_secs(2_400)).await;
+        loaded_times
+            .push(photo_text_delay(&a, b.id, make_512(100 + n), Duration::from_secs(300)).await);
+    }
+    photo_wait_sent(&a, b.id, photo_id, Duration::from_secs(2_400)).await;
+    photo_wait_received(&b, a.id, Duration::from_secs(60)).await;
+    let photo_took = started.elapsed();
+    let photo_ev = EventSnap::take(&a, &b, c.as_ref());
+    let (photo_resent, photo_copies) = photo_resends(&a, redel_photo);
+    let (photo_med, photo_max) = photo_ms(&loaded_times);
+    let photo_ms_total = photo_took.as_millis() as u64;
+    let piece_avg = photo_ms_total / 69;
+
+    let ac_bytes = ac.as_ref().map(|p| p.total_bytes() - base_ac).unwrap_or(0);
+    let bc_bytes = bc.as_ref().map(|p| p.total_bytes() - base_bc).unwrap_or(0);
+    let route_end = route_summary(&a, b.id);
+    eprintln!(
+        "PHOTO_MEASURE[{label}] rate_bps={rate_bps} third={third} \
+no_photo: median_ms={base_med} max_ms={base_max} resent_texts={no_photo_resent} \
+copies={no_photo_copies} duplicates={} ; \
+with_photo: median_ms={photo_med} max_ms={photo_max} resent_texts={photo_resent} \
+copies={photo_copies} duplicates={} ; \
+photo_ms={photo_ms_total} pieces=69 piece_avg_ms={piece_avg} \
+limit_ms={} over_one_piece_ms={} \
+route_start=[{route_start}] route_end=[{route_end}] \
+bytes_ac={ac_bytes} bytes_bc={bc_bytes} c_forwarded={}",
+        no_photo_ev.b_duplicates - base_ev.b_duplicates,
+        photo_ev.b_duplicates - no_photo_ev.b_duplicates,
+        base_max + piece_avg,
+        photo_max.saturating_sub(base_max + piece_avg),
+        photo_ev.c_forwarded - base_ev.c_forwarded,
+    );
+
+    ab.abort();
+    if let Some(pipe) = ac {
+        pipe.abort();
+    }
+    if let Some(pipe) = bc {
+        pipe.abort();
+    }
+    a.stop().await;
+    b.stop().await;
+    if let Some(mut c) = c {
+        c.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn measure_photos_1500_two_phones() {
+    measure_photo_case("1500_two", 1_500, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn measure_photos_3500_two_phones() {
+    measure_photo_case("3500_two", 3_500, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn measure_photos_25000_two_phones() {
+    measure_photo_case("25000_two", 25_000, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn measure_photos_1500_three_phones() {
+    measure_photo_case("1500_three", 1_500, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn measure_photos_3500_three_phones() {
+    measure_photo_case("3500_three", 3_500, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn measure_photos_25000_three_phones() {
+    measure_photo_case("25000_three", 25_000, true).await;
 }

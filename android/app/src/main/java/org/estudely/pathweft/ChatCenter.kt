@@ -13,6 +13,10 @@ internal class ChatCenter(
     private val invitations: () -> JSONObject,
     /** The owner's names for contacts, by node ID; read only for a message notice with the names switch on. */
     private val contactNames: () -> Map<String, String> = { emptyMap() },
+    /** Arrived photos for the chat list (point 4); null in tests that do not exercise them. */
+    private val photoArrivals: PhotoArrivalStore? = null,
+    /** Node IDs of blocked people; their arrivals never notify (point 4). */
+    private val blockedIds: () -> Set<String> = { emptySet() },
 ) {
     private val prefs = app.getSharedPreferences("chat_read", 0)
     @Volatile var revision = 0L
@@ -64,6 +68,7 @@ internal class ChatCenter(
     }
 
     fun forget(key: ChatKey) {
+        photoArrivals?.forget(key)
         // The old order, exactly: the snapshot and read-mark edit, kept reply texts, the mute, then the notice.
         val drop = noticeEdit(key, mute = false, prefs.edit().remove(key.storageKey).remove(ChatInbox.migrationKey(key)))
         // A deleted chat keeps no reply text or recent token either (D-96), and nothing new is kept for it.
@@ -155,6 +160,29 @@ internal class ChatCenter(
         return true
     }
 
+    /** Photos seen on screen (point 2): remembered here, never in the texts' read set that trims them away. */
+    fun markPhotosRead(key: ChatKey, ids: Set<String>) {
+        val store = photoArrivals ?: return
+        if (store.markSeen(key, ids)) revision++
+    }
+
+    /** A deleted photo leaves no stale preview or unread count behind. */
+    fun photoDeleted(itemId: String) {
+        photoArrivals?.forgetItem(itemId)
+        revision++
+    }
+
+    fun photosDeleted() {
+        photoArrivals?.clear()
+        revision++
+    }
+
+    /** The owner just sent an item here: the chat list previews it like a last message (point 4). */
+    fun recordOwnItem(key: ChatKey, id: String, kind: String) {
+        photoArrivals?.record(key, PhotoArrivalStore.Stored(id, kind, "", true, System.currentTimeMillis()))
+        revision++
+    }
+
     /** Something about a chat changed without a new message, for example the person left a group (E-66). */
     fun changed() {
         revision++
@@ -226,6 +254,25 @@ internal class ChatCenter(
             if (next <= start || page == 15) { incomplete = true; break }
             start = next
         }
+        // Arrived photos stand in the chat list like a last message (point 4): "Photo" preview, its time,
+        // and its unseen ids in the unread count until the owner opens the chat.
+        photoArrivals?.let { store ->
+            for (index in rows.indices) {
+                val row = rows[index]
+                val last = store.last(row.key) ?: continue
+                var merged = row.copy(unread = row.unread + store.unseen(row.key, store.seenIds(row.key)).size)
+                if (last.timeMs > row.timeMs || row.preview == "No messages yet") {
+                    merged = merged.copy(
+                        preview = PhotoEventWords.preview(last, app.getString(R.string.photo_notice),
+                            app.getString(R.string.photo_notice_voice), app.getString(R.string.photo_you_prefix)),
+                        timeMs = maxOf(row.timeMs, last.timeMs),
+                        mine = last.own,
+                        author = last.author.takeIf { row.key.group && !last.own && it.isNotEmpty() } ?: row.author,
+                    )
+                }
+                rows[index] = merged
+            }
+        }
         val invites = ready()
         // Chats seen here exist again: a late reply failure may keep text for them once more.
         if (rows.isNotEmpty()) ReplyDrafts.unforget(app, rows.map { it.key })
@@ -246,6 +293,26 @@ internal class ChatCenter(
         val personalRows by lazy { result(personal())?.let(::direct).orEmpty() }
         // The same worker as setMuted: a chat cannot become muted between this check and the snapshot below.
         val muted = MutedChatsStore.keys(app, owner)
+        // Arrived photos (point 4): remember them for the chat list, and ring once per burst like a text —
+        // never for a muted, focused or blocked chat, and never with content in the notice.
+        photoArrivals?.let { store ->
+            if (arrivals.items.isNotEmpty()) {
+                val now = System.currentTimeMillis()
+                for ((key, list) in arrivals.items) for (arrival in list)
+                    store.record(key, PhotoArrivalStore.Stored(arrival.id, arrival.kind, arrival.author, false, now))
+                val names = runCatching { contactNames() }.getOrDefault(emptyMap())
+                val blocked = runCatching { blockedIds() }.getOrDefault(emptySet())
+                outer@ for ((key, list) in arrivals.items) {
+                    if (ChatNotifications.focused == key || key in muted) continue
+                    for (arrival in list) {
+                        if (arrival.author.isNotEmpty() && arrival.author in blocked) continue
+                        ChatNotifications.postPhoto(app, name = names[arrival.author],
+                            silent = !ChatNotifications.wouldRing(key), ringKey = key, kind = arrival.kind)
+                        break@outer
+                    }
+                }
+            }
+        }
         for ((key, ids) in arrivals.messages) {
             if (ChatNotifications.focused == key || key in muted) continue
             val row = (if (key.group) activity(key.id) else personalRows[key]) ?: continue

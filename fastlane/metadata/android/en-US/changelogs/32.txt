@@ -1,0 +1,1 @@
+Send photos in chats: pick a photo, it is shrunk and its location details are removed. Photos go between phones near each other, also through a phone in between, not over internet chat; one waits until you are near. In Nearby you can now ask someone to chat: if they say yes, both get each other's contact card and can write. They can also say not now.

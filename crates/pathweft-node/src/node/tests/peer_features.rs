@@ -1,6 +1,7 @@
 //! Step T3: what the other phone can do is remembered on disk per contact, seeded back at
-//! startup, and saved exactly as answered (capped at what this node announced, which stays 2
-//! in production; a test can announce more). A damaged file never stops the node.
+//! startup, and saved exactly as answered (capped at what this node announced: 4 in
+//! production since step P4; most tests here announce 2, so that the steps up and down can be
+//! shown). A damaged file never stops the node.
 use super::*;
 use crate::node::tests::group_messages;
 use pathweft_core::GroupMessageCapability;
@@ -20,6 +21,16 @@ async fn answer_probe(a: &Peer, b: &Peer, answer_version: u8) {
     a.node().state.received_on(packet, None).await.unwrap();
 }
 
+/// Both announce the group-message floor, set before the group makes them probe.
+fn announce_floor(a: &Peer, b: &Peer) {
+    for peer in [a, b] {
+        peer.node()
+            .state
+            .groupmsg
+            .set_announced_version_test(GroupMessageCapability::VERSION);
+    }
+}
+
 async fn features_of(a: &Peer) -> Arc<crate::peer_features::PeerFeatures> {
     let features = a
         .node()
@@ -36,6 +47,7 @@ async fn a_probe_answer_is_saved_and_seeds_the_next_start() {
     let (mut a, mut b) = (Peer::new("A"), Peer::new("B"));
     group_messages::start_secure(&mut a, &[&b]).await;
     group_messages::start_secure(&mut b, &[&a]).await;
+    announce_floor(&a, &b);
     let _group = group_messages::group_of(&a, &[&b]).await;
     // B answers more than A announces: A saves the negotiated version, 2. (This branch
     // announces 3 in production; pin 2 here so the cap is what the test is about, and clear
@@ -90,6 +102,7 @@ async fn a_saved_version_never_fills_the_live_support_row() {
     let (mut a, mut b) = (Peer::new("A"), Peer::new("B"));
     group_messages::start_secure(&mut a, &[&b]).await;
     group_messages::start_secure(&mut b, &[&a]).await;
+    announce_floor(&a, &b);
     let _group = group_messages::group_of(&a, &[&b]).await;
     assert_eq!(
         features_of(&a).await.contact_version(b.id),
@@ -119,6 +132,7 @@ async fn a_higher_announced_version_is_saved_as_answered() {
     let (mut a, mut b) = (Peer::new("A"), Peer::new("B"));
     group_messages::start_secure(&mut a, &[&b]).await;
     group_messages::start_secure(&mut b, &[&a]).await;
+    announce_floor(&a, &b);
     let _group = group_messages::group_of(&a, &[&b]).await;
     // Test setting only: A announces 3 and B really answers 3; the saved value is 3, stored
     // as a plain number with no meaning attached in this change.
@@ -156,6 +170,7 @@ async fn a_damaged_peer_features_file_never_stops_the_node() {
     let (mut a, mut b) = (Peer::new("A"), Peer::new("B"));
     group_messages::start_secure(&mut a, &[&b]).await;
     group_messages::start_secure(&mut b, &[&a]).await;
+    announce_floor(&a, &b);
     let _group = group_messages::group_of(&a, &[&b]).await;
     a.node().state.groupmsg.set_announced_version_test(2);
     timeout(Duration::from_secs(10), async {
@@ -191,6 +206,7 @@ async fn blocking_a_contact_forgets_its_saved_and_in_memory_version() {
     let (mut a, mut b) = (Peer::new("A"), Peer::new("B"));
     group_messages::start_secure(&mut a, &[&b]).await;
     group_messages::start_secure(&mut b, &[&a]).await;
+    announce_floor(&a, &b);
     let _group = group_messages::group_of(&a, &[&b]).await;
     a.node().state.groupmsg.set_announced_version_test(2);
     timeout(Duration::from_secs(10), async {
@@ -228,6 +244,7 @@ async fn a_lower_answer_overwrites_the_live_row_but_not_the_saved_one() {
     let (mut a, mut b) = (Peer::new("A"), Peer::new("B"));
     group_messages::start_secure(&mut a, &[&b]).await;
     group_messages::start_secure(&mut b, &[&a]).await;
+    announce_floor(&a, &b);
     let _group = group_messages::group_of(&a, &[&b]).await;
     answer_probe(&a, &b, 2).await;
     timeout(Duration::from_secs(10), async {
@@ -277,6 +294,25 @@ async fn a_lower_answer_overwrites_the_live_row_but_not_the_saved_one() {
         2,
         "feature readers see the higher of saved and live"
     );
+    a.stop().await;
+    b.stop().await;
+}
+
+/// What the node really announces: 4 (photos, step P4). A peer of this build is saved as 4.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_node_announces_version_four() {
+    let (mut a, mut b) = (Peer::new("A"), Peer::new("B"));
+    group_messages::start_secure(&mut a, &[&b]).await;
+    group_messages::start_secure(&mut b, &[&a]).await;
+    let _group = group_messages::group_of(&a, &[&b]).await;
+    answer_probe(&a, &b, 9).await;
+    timeout(Duration::from_secs(10), async {
+        while features_of(&a).await.contact_version(b.id) != 4 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
     a.stop().await;
     b.stop().await;
 }

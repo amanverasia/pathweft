@@ -95,7 +95,8 @@ internal data class PersonInput(
      */
     data class InternetCardInput(val state: String?, val enabled: Boolean, val relayHosts: String? = null, val notice: String? = null)
     /** [key] is null for a blocked node ID that is not among the contacts, and for an ID nobody added. */
-    data class Known(val key: String?, val name: String?, val blocked: Boolean, val hasMailboxLabel: Boolean = false)
+    data class Known(val key: String?, val name: String?, val blocked: Boolean, val hasMailboxLabel: Boolean = false,
+                     val metInNearby: Boolean = false)
 }
 
 /**
@@ -169,7 +170,7 @@ internal enum class PersonMsg {
     THIS_PHONE, LINK_BLUETOOTH, LINK_WIFI, LINK_WIFI_AWARE, LINK_WIFI_DIRECT, LINK_DIRECT_WIFI, LINK_OTHER, LINK_FIXED, ANOTHER_DEVICE, SOME_DEVICES, DEVICE_NOTE, DEVICES_NOTE,
     MAYBE_DEVICES,
     WRITE_TO,
-    CODE_TITLE, CODE_NOTE, CODE_LOOKING_UP, CODE_UNKNOWN, CODE_FAILED, CODE_DESCRIPTION,
+    CODE_TITLE, CODE_NOTE, CODE_LOOKING_UP, CODE_UNKNOWN, CODE_FAILED, CODE_DESCRIPTION, CODE_MET_IN_NEARBY,
     SAFETY_UNCHECKED, SAFETY_CHECKED, SAFETY_CHECK, SAFETY_DIALOG_TITLE, SAFETY_DIALOG_TEXT,
     SAFETY_CONFIRM,
     ENCRYPTION_TITLE, KEYS_CHANGE, KEYS_STARTING, KEYS_NEXT, KEYS_NOT_YET,
@@ -248,6 +249,9 @@ internal object PersonModel {
                     if (checked) null else texts.text(PersonMsg.SAFETY_CHECK),
                     if (checked) null else PersonAction.CHECK_SAFETY_CODE,
                 )
+            }
+            if (contact && known.metInNearby && input.safetyCode != SafetyCodeMarks.State.CHECKED) {
+                items += PersonItem.Note("met-in-nearby", texts.text(PersonMsg.CODE_MET_IN_NEARBY), PersonTone.ATTENTION)
             }
             if (contact && !blocked) items += keys(input, name, clock, texts)
             val apps = when {

@@ -46,18 +46,50 @@ internal interface NearbyActions {
     fun sendReport(report: NearbyReport, extra: String, blockAfter: Boolean, mailStarted: () -> Unit, done: (Boolean) -> Unit)
     /** The look-alike warning for [name] against the owner's contacts, or null (design B). */
     fun contactWarning(name: String): String?
+    /** Start "Ask to chat" for [line] (or open the name step first when no name is set today). */
+    fun askToChat(line: NearbyMessageLine) {}
+    /** Open the Agreed sheet / chat for an agreed ask row. */
+    fun openAgreedAsk(row: NearbyAskRow) {}
+    /** Dismiss an ended ask row from the person sheet. */
+    fun dismissAsk(id: String, done: (Boolean) -> Unit) { done(false) }
+    /** Whether Ask to chat is supported by the running node (for TalkBack actions on message rows). */
+    fun asksSupported(): Boolean = false
 }
 
-/** Every sheet an activity opened, so onDestroy can dismiss them all (including nested block sheets). */
-private val nearbyDialogs = java.util.WeakHashMap<Activity, MutableList<Dialog>>()
+/** Does nothing: a screen that needs only some of the actions delegates the rest to this. */
+internal object NearbyNoActions : NearbyActions {
+    override fun openPerson(line: NearbyMessageLine) = Unit
+    override fun copy(text: String) = Unit
+    override fun report(line: NearbyMessageLine) = Unit
+    override fun confirmBlock(line: NearbyMessageLine) = Unit
+    override fun block(author: String, done: (Boolean) -> Unit) = done(false)
+    override fun agreeRules(name: String, done: (NearbyError?) -> Unit) = Unit
+    override fun changeName(name: String, done: (NearbyError?) -> Unit) = Unit
+    override fun openTerms() = Unit
+    override fun seenNewDay() = Unit
+    override fun sendReport(report: NearbyReport, extra: String, blockAfter: Boolean, mailStarted: () -> Unit,
+                            done: (Boolean) -> Unit) = done(false)
+    override fun contactWarning(name: String): String? = null
+}
 
-internal fun Activity.trackNearbyDialog(dialog: Dialog) {
-    synchronized(nearbyDialogs) { nearbyDialogs.getOrPut(this) { mutableListOf() }.add(dialog) }
+/** Every sheet an activity opened, with its resize hook so orientation changes keep it fitted. */
+private val nearbyDialogs = java.util.WeakHashMap<Activity, MutableList<Pair<Dialog, () -> Unit>>>()
+
+internal fun Activity.trackNearbyDialog(dialog: Dialog, resize: () -> Unit = {}) {
+    synchronized(nearbyDialogs) {
+        val list = nearbyDialogs.getOrPut(this) { mutableListOf() }
+        list.add(dialog to resize)
+    }
+}
+
+internal fun Activity.resizeNearbyDialogs() {
+    val tracked = synchronized(nearbyDialogs) { nearbyDialogs[this]?.toList().orEmpty() }
+    tracked.forEach { (dialog, resize) -> if (dialog.isShowing) runCatching { resize() } }
 }
 
 internal fun Activity.dismissNearbyDialogs() {
     val tracked = synchronized(nearbyDialogs) { nearbyDialogs.remove(this).orEmpty() }
-    tracked.forEach { runCatching { it.dismiss() } }
+    tracked.forEach { runCatching { it.first.dismiss() } }
 }
 
 internal fun lookSheetButton(context: android.content.Context, look: Look, style: ButtonStyle, label: Int): Button =
@@ -119,17 +151,15 @@ internal fun Activity.nearbySheet(look: Look, buttons: List<Button>, fill: (Line
     return dialog
 }
 
-private fun Look.sheetTitle(context: android.content.Context, text: String): TextView =
+internal fun Look.sheetTitle(context: android.content.Context, text: String): TextView =
     label(20f, ink, bold).apply {
         // Titles are shown unchanged (names were cleaned when read) and are never cut to a name's length.
         this.text = text
-        maxLines = 2
-        ellipsize = android.text.TextUtils.TruncateAt.END
         lookHeading(this)
         setPadding(0, 0, 0, px(6f))
     }
 
-private fun Look.lookHeading(view: TextView) { heading(view) }
+internal fun Look.lookHeading(view: TextView) { heading(view) }
 
 /**
  * The 4 signs in their own chip: monospace, soft, on the line colour. A name can never fake them,
@@ -145,30 +175,61 @@ internal fun Look.signsChip(context: android.content.Context, signs: String, tit
         if (!title) importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO
     }
 
-/**
- * A person's title: the name ellipsizes on its own, so the 4 signs that tell them from an impostor
- * are never cut off, however long the name is.
- */
-private fun Look.personTitle(context: android.content.Context, name: String, signs: String): LinearLayout {
-    val (shownName, shownSigns) = NearbySafe.signsTitle(name, signs)
-    return LinearLayout(context).apply {
-        gravity = Gravity.CENTER_VERTICAL
-        setPadding(0, 0, 0, px(6f))
-        val nameView = label(20f, ink, bold).apply {
-            // Isolated, so in Arabic or Hebrew the name keeps its direction and the signs
-            // chip still stands after it, as the person text says.
-            text = NearbySafe.wrapped(shownName)
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-            lookHeading(this)
-        }
-        addView(nameView, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        if (shownSigns.isNotEmpty()) addView(signsChip(context, shownSigns, title = true),
-            LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = px(8f) })
+/** The 4 signs as a chip inside running text, so a title wraps as one sentence around them. */
+private class SignsSpan(private val look: Look, private val size: Float) : android.text.style.ReplacementSpan() {
+    private fun chipPaint(paint: android.graphics.Paint) = android.graphics.Paint(paint).apply {
+        textSize = paint.textSize * size
+        typeface = android.graphics.Typeface.MONOSPACE
+    }
+
+    override fun getSize(paint: android.graphics.Paint, text: CharSequence, start: Int, end: Int,
+                         fm: android.graphics.Paint.FontMetricsInt?): Int {
+        fm?.let { paint.getFontMetricsInt(it) }
+        return (chipPaint(paint).measureText(text, start, end) + 2 * look.px(8f)).toInt()
+    }
+
+    override fun draw(canvas: android.graphics.Canvas, text: CharSequence, start: Int, end: Int, x: Float,
+                      top: Int, y: Int, bottom: Int, paint: android.graphics.Paint) {
+        val chip = chipPaint(paint)
+        val width = chip.measureText(text, start, end) + 2 * look.px(8f)
+        val back = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply { color = look.line }
+        val radius = look.px(6f).toFloat()
+        canvas.drawRoundRect(x, y + chip.ascent() - look.px(2f), x + width, y + chip.descent() + look.px(2f),
+            radius, radius, back)
+        chip.color = look.soft
+        canvas.drawText(text, start, end, x + look.px(8f), y.toFloat(), chip)
     }
 }
 
-private fun Look.sheetText(context: android.content.Context, text: String, color: Int = soft, size: Float = 15.5f): TextView =
+/**
+ * A title around a person's name and 4 signs (e.g. "Kite K7QD asks to chat"): one text, so the name,
+ * the signs and the words follow each other with normal spaces and wrap together. A name is never cut.
+ * The signs stand in their own chip, which a name can never fake.
+ */
+internal fun Look.signsText(context: android.content.Context, template: String, name: String, signs: String): TextView {
+    val (shownName, shownSigns) = NearbySafe.signsTitle(name, signs)
+    val built = android.text.SpannableStringBuilder()
+    built.append(template.substringBefore("\u0001")).append(NearbySafe.wrapped(shownName))
+    if (shownSigns.isNotEmpty()) {
+        built.append(template.substringAfter("\u0001").substringBefore("\u0002"))
+        val from = built.length
+        built.append(shownSigns)
+        built.setSpan(SignsSpan(this, 0.85f), from, built.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+    }
+    built.append(template.substringAfter("\u0002"))
+    return label(20f, ink, bold).apply {
+        text = built
+        setLineSpacing(0f, 1.1f)
+        lookHeading(this)
+        setPadding(0, 0, 0, px(6f))
+    }
+}
+
+/** A person's name and signs as a title. */
+internal fun Look.personTitle(context: android.content.Context, name: String, signs: String): TextView =
+    signsText(context, "\u0001 \u0002", name, signs)
+
+internal fun Look.sheetText(context: android.content.Context, text: String, color: Int = soft, size: Float = 15.5f): TextView =
     label(size, color).apply {
         this.text = text
         setLineSpacing(0f, 1.1f)
@@ -182,7 +243,7 @@ private fun TextView.say(problem: String) {
     post { requestRectangleOnScreen(android.graphics.Rect(0, 0, width, height)) }
 }
 
-private fun nameField(activity: Activity, look: Look, initial: String, hint: String): EditText =
+internal fun nameField(activity: Activity, look: Look, initial: String, hint: String): EditText =
     EditText(activity).apply {
         id = R.id.nearby_name_field
         background = look.chatShape(look.ground, 12f)
@@ -193,7 +254,9 @@ private fun nameField(activity: Activity, look: Look, initial: String, hint: Str
         setTextColor(look.ink)
         setHintTextColor(look.soft)
         inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
-        maxLines = 1
+        // A long name wraps instead of running out of the field.
+        setHorizontallyScrolling(false)
+        maxLines = 3
         setText(initial)
         setHint(hint)
         setSelection(initial.length)
@@ -320,6 +383,10 @@ internal class NearbyMessageRow(
                 info.addAction(AccessibilityNodeInfo.AccessibilityAction(
                     R.id.nearby_copy, context.getString(R.string.nearby_copy)))
                 if (shown.canReport) {
+                    if (actions.asksSupported()) {
+                        info.addAction(AccessibilityNodeInfo.AccessibilityAction(
+                            R.id.nearby_action_ask, context.getString(R.string.nearby_ask_to_chat)))
+                    }
                     info.addAction(AccessibilityNodeInfo.AccessibilityAction(
                         R.id.nearby_report, context.getString(R.string.nearby_report)))
                     info.addAction(AccessibilityNodeInfo.AccessibilityAction(
@@ -331,6 +398,9 @@ internal class NearbyMessageRow(
                 val shown = line ?: return super.performAccessibilityAction(host, action, args)
                 return when (action) {
                     R.id.nearby_copy -> { actions.copy(shown.copyText); true }
+                    R.id.nearby_action_ask -> if (shown.canReport && actions.asksSupported()) {
+                        actions.askToChat(shown); true
+                    } else super.performAccessibilityAction(host, action, args)
                     R.id.nearby_report -> if (shown.canReport) { actions.report(shown); true }
                         else super.performAccessibilityAction(host, action, args)
                     R.id.nearby_action_block -> if (shown.canReport) { actions.confirmBlock(shown); true }
@@ -409,26 +479,88 @@ internal class NearbyMessageRow(
     }
 }
 
-private fun nearbyErrorText(texts: NearbyTexts, error: NearbyError?): String = when (error) {
+internal fun nearbyErrorText(texts: NearbyTexts, error: NearbyError?): String = when (error) {
     // A bad name from the node is not a length problem (the sheet checks the length first):
     // the plain words, unless the name really is the wrong length.
     NearbyError.BAD_NAME, NearbyError.RESERVED_NAME ->
         texts.text(NearbySafe.badNameText(error, lengthWrong = false))
+    NearbyError.BLOCK_FULL -> texts.text(NearbyMsg.BLOCK_FULL)
     else -> texts.text(NearbyMsg.TRY_AGAIN)
 }
 
-/** The person sheet: who this may be, and Block or Report as two separate buttons. Never Ask to chat (later). */
-internal fun Activity.showNearbyPerson(look: Look, texts: NearbyTexts, line: NearbyMessageLine, actions: NearbyActions): Dialog {
+/** The person sheet: who this may be, Ask to chat (or its state when supported), and Block / Report separately. */
+internal fun Activity.showNearbyPerson(
+    look: Look,
+    texts: NearbyTexts,
+    line: NearbyMessageLine,
+    actions: NearbyActions,
+    askView: PersonAskView = PersonAskView.Hidden,
+): Dialog {
     val name = NearbySafe.name(line.authorName.orEmpty(), texts.text(NearbyMsg.SOMEONE))
     val signs = line.signs
     lateinit var dialog: Dialog
+    val buttons = mutableListOf<Button>()
+    var askButton: Button? = null
+    var openChatButton: Button? = null
+    var dismissButton: Button? = null
+    when (askView) {
+        PersonAskView.CanAsk -> {
+            askButton = lookSheetButton(this, look, ButtonStyle.GO, R.string.nearby_ask_to_chat).apply {
+                id = R.id.nearby_ask_button
+            }
+            buttons += askButton
+        }
+        is PersonAskView.Status -> {
+            if (askView.canOpenChat) {
+                openChatButton = lookSheetButton(this, look, ButtonStyle.GO, R.string.nearby_ask_open_chat).apply {
+                    id = R.id.nearby_ask_open_chat
+                }
+                buttons += openChatButton
+            }
+            if (askView.canDismiss) {
+                dismissButton = lookSheetButton(this, look, ButtonStyle.QUIET, R.string.nearby_ask_dismiss).apply {
+                    id = R.id.nearby_ask_dismiss
+                }
+                buttons += dismissButton
+            }
+        }
+        PersonAskView.Hidden, PersonAskView.AsksOff -> Unit
+    }
     val block = lookSheetButton(this, look, ButtonStyle.FIX, R.string.nearby_block)
     val report = lookSheetButton(this, look, ButtonStyle.QUIET, R.string.nearby_report)
-    dialog = nearbySheet(look, listOf(block, report)) { column ->
+    buttons += block
+    buttons += report
+    dialog = nearbySheet(look, buttons) { column ->
         column.addView(look.personTitle(this, name, signs))
         actions.contactWarning(name)?.let { column.addView(look.sheetText(this, it, look.wait)) }
         column.addView(look.sheetText(this, texts.text(NearbyMsg.PERSON_INTRO)))
         line.sameName?.let { column.addView(look.sheetText(this, it, look.wait, 14f)) }
+        when (askView) {
+            is PersonAskView.Status -> column.addView(look.sheetText(this, askView.text,
+                if (askView.canOpenChat) look.live else look.ink, 15.5f).apply {
+                id = R.id.nearby_ask_state
+                typeface = look.semibold
+            })
+            PersonAskView.AsksOff -> column.addView(look.sheetText(this, texts.text(NearbyMsg.ASKS_OFF_NOTE), look.soft, 14.5f).apply {
+                id = R.id.nearby_ask_state
+            })
+            PersonAskView.Hidden, PersonAskView.CanAsk -> Unit
+        }
+    }
+    askButton?.setOnClickListener { dialog.dismiss(); actions.askToChat(line) }
+    openChatButton?.setOnClickListener {
+        dialog.dismiss()
+        if (askView is PersonAskView.Status) actions.openAgreedAsk(askView.row)
+    }
+    dismissButton?.setOnClickListener {
+        if (askView is PersonAskView.Status) {
+            dismissButton.isEnabled = false
+            actions.dismissAsk(askView.row.id) { ok ->
+                runOnUiThread {
+                    if (ok) dialog.dismiss() else dismissButton.isEnabled = true
+                }
+            }
+        }
     }
     block.setOnClickListener { dialog.dismiss(); showNearbyBlock(look, texts, line, actions) {} }
     report.setOnClickListener { dialog.dismiss(); actions.report(line) }
@@ -436,30 +568,9 @@ internal fun Activity.showNearbyPerson(look: Look, texts: NearbyTexts, line: Nea
     return dialog
 }
 
-/**
- * "Block Kite M3XA?" as one row: only the name ellipsizes, so the 4 signs are never cut off.
- * The words around the name and signs come from the BLOCK_TITLE text itself.
- */
-private fun Activity.blockTitleRow(look: Look, texts: NearbyTexts, name: String, signs: String): LinearLayout {
+private fun Activity.blockTitleRow(look: Look, texts: NearbyTexts, name: String, signs: String): TextView {
     val (shownName, shownSigns) = NearbySafe.signsTitle(name, signs)
-    val probe = texts.text(NearbyMsg.BLOCK_TITLE, "\u0001", "\u0002")
-    val prefix = probe.substringBefore("\u0001")
-    val between = probe.substringAfter("\u0001").substringBefore("\u0002")
-    val suffix = probe.substringAfter("\u0002")
-    fun part(text: String): TextView = look.label(20f, look.ink, look.bold).apply {
-        this.text = text; maxLines = 1; look.lookHeading(this)
-    }
-    return LinearLayout(this).apply {
-        gravity = Gravity.CENTER_VERTICAL
-        setPadding(0, 0, 0, look.px(6f))
-        addView(part(prefix), LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
-        addView(part(NearbySafe.wrapped(shownName)).apply {
-            ellipsize = android.text.TextUtils.TruncateAt.END
-        }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = look.px(1f) })
-        if (between.isNotBlank()) addView(part(between), LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
-        if (shownSigns.isNotEmpty()) addView(look.signsChip(this@blockTitleRow, shownSigns, title = true),
-            LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = look.px(6f) })
-        if (suffix.isNotBlank()) addView(part(suffix), LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+    return look.signsText(this, texts.text(NearbyMsg.BLOCK_TITLE, "\u0001", "\u0002"), name, signs).apply {
         contentDescription = texts.text(NearbyMsg.BLOCK_TITLE, shownName, shownSigns)
     }
 }

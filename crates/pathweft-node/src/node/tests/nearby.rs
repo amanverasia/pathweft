@@ -870,7 +870,10 @@ async fn actor_connection(
         stream,
         session,
         rx,
-        Some(low_rx),
+        LaneReceivers {
+            low: Some(low_rx),
+            ..Default::default()
+        },
         BLE_HANDSHAKE_TIMEOUT,
         shutdown_rx,
         move |frame| {
@@ -1933,8 +1936,8 @@ async fn nearby_waits_after_our_own_private_send_on_the_link() {
             channel: None,
             to: c.id,
             message: "via actor".into(),
-            timeout_ms: 800,
             reply: None,
+            timeout_ms: 800,
         })
         .await;
     let delta = timeout(Duration::from_secs(15), async {

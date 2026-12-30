@@ -1304,6 +1304,24 @@ impl State {
         }
         self.group_network.received.fetch_add(1, Ordering::Relaxed);
         self.scoped_received.fetch_add(1, Ordering::Relaxed);
+        // A piece of a group item (step P4): taken only from the member whose
+        // offer made the row, on a link that member proved for that group.
+        if let Payload::ItemPiece {
+            item_id,
+            index,
+            data,
+        } = &payload
+        {
+            if let Some(link) = link
+                && let Some(Some(group)) = self.item_incoming_group(peer, *item_id).await
+                && self.scoped_authorized(group, peer).ok() == Some(key)
+                && self.has_scoped_route(group, peer)
+                && link.proven(group) == Some(key)
+            {
+                self.item_piece_received(peer, *item_id, *index, data).await;
+            }
+            return Ok(());
+        }
         let Payload::ScopedGroup(scoped) = payload else {
             // A group-only peer gets no text, app message, mailbox label or session of its own.
             self.group_network.drop("not_group_scoped");
@@ -1335,6 +1353,7 @@ impl State {
                 Proof::Repeat => return Ok(()),
                 Proof::New => {}
             }
+            self.item_peer_back(peer, true);
             self.scoped_live
                 .proved
                 .lock()
@@ -1761,6 +1780,66 @@ impl State {
             Inner::SessionAck {} => return Ok(()),
             // Step R1: reactions and features are not handled yet; ignore, never error.
             Inner::Reaction { .. } | Inner::GroupReaction { .. } | Inner::Features { .. } => {
+                return Ok(());
+            }
+            // Item offers/wants over the scoped session (step P4): the ratchet
+            // already committed above; handle after the guard dropped, sender-fit
+            // and store checks inside. Group-only members take items this way;
+            // pieces still travel as plain envelopes for the member key.
+            Inner::ItemOffer {
+                item_id,
+                item_kind,
+                group_id,
+                total_len,
+                piece_size,
+                piece_count,
+                hash,
+                expiry_ms,
+                key: piece_key,
+                photo,
+                voice,
+                duration_ms,
+                codec,
+            } => {
+                self.item_offer_received(
+                    key,
+                    packet.source,
+                    Some(group),
+                    super::items::ItemOfferMsg {
+                        item_id,
+                        kind: item_kind,
+                        group_id,
+                        total_len,
+                        piece_size,
+                        piece_count,
+                        hash,
+                        expiry_ms,
+                        key: piece_key,
+                        photo,
+                        voice,
+                        duration_ms,
+                        codec,
+                    },
+                )
+                .await;
+                return Ok(());
+            }
+            Inner::ItemWant {
+                item_id,
+                status,
+                ranges,
+                reason,
+            } => {
+                self.item_want_received(
+                    packet.source,
+                    Some(group),
+                    super::items::ItemWantMsg {
+                        item_id,
+                        status,
+                        ranges,
+                        reason,
+                    },
+                );
                 return Ok(());
             }
             inner => inner

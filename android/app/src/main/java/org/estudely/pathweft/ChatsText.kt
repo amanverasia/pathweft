@@ -71,6 +71,7 @@ internal val CHATS_STRINGS: Map<ChatsMsg, Int> = mapOf(
 
 internal val CHATS_PLURALS: Map<ChatsPlural, Int> = mapOf(
     ChatsPlural.NEED_INVITATIONS to R.plurals.chats_need_invitations,
+    ChatsPlural.NEED_NEARBY_ASKS to R.plurals.chats_need_nearby_asks,
     ChatsPlural.MEMBERS_IN_REACH to R.plurals.chats_members_in_reach,
     ChatsPlural.MEMBERS_BY_INTERNET to R.plurals.chats_members_by_internet,
     ChatsPlural.UNREAD to R.plurals.chats_unread,

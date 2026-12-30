@@ -2,5 +2,13 @@
     <application>
         <provider android:name=".DebugControlProvider" android:authorities="${applicationId}.debug"
             android:exported="true" android:permission="android.permission.DUMP" />
+        <!-- Debug only: the real chat list with 100 photos, for the memory test. -->
+        <activity android:name=".PhotoListActivity" android:exported="false"
+            android:theme="@style/PathweftNetworkTheme"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
+        <!-- Debug only: the photo screens against a fake node, for the on-screen checks. -->
+        <activity android:name=".PhotoPreviewActivity" android:exported="true"
+            android:theme="@style/PathweftNetworkTheme"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
     </application>
 </manifest>

@@ -250,8 +250,10 @@ class PersonActivity : Activity() {
                     is PersonListRead.Result.Read -> {
                         readError = null
                         val entry = (result.sections.active + result.sections.blocked).firstOrNull { it.id == person }
-                        known = entry?.let { PersonInput.Known(it.key, it.name, it.blocked, it.hasMailboxLabel) }
-                            ?: PersonInput.Known(key = null, name = null, blocked = false)
+                        known = entry?.let {
+                            PersonInput.Known(it.key, it.name, it.blocked, it.hasMailboxLabel,
+                                metInNearby = NearbyPrefs.isMetInNearby(this, it.key, person))
+                        } ?: PersonInput.Known(key = null, name = null, blocked = false)
                         if (known?.key == null || known?.blocked == true) reply = null
                     }
                     // The same read is tried again soon; until one works, the page says why it shows nothing.

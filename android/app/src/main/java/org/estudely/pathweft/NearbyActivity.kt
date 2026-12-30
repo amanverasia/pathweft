@@ -67,6 +67,11 @@ class NearbyActivity : Activity() {
     private var messages: List<NearbyMessage> = emptyList()
     private var lastSeq = 0L
     private var markedSeq = 0L
+    private var asks: List<NearbyAskRow> = emptyList()
+    private var asksSupported = false
+    private var asksLoadedRev = -1L
+    private var asksFetchedAt = 0L
+    private var fetchingAsks = false
     private var region = NearbyRegion.NONE
     private var looksBluetooth = true
     private var looksWifi = true
@@ -97,6 +102,21 @@ class NearbyActivity : Activity() {
     private var recreateText: String? = null
     /** Whether the clock strip already shows the clock sentence, so the note never repeats it. */
     private var stripIsClock = false
+    // Active Ask-to-chat sheet tracking so rotation and dark/font recreation keep sheets & drafts.
+    private var openSheetKind: String? = null
+    private var openSheetAuthor: String? = null
+    private var openSheetName: String? = null
+    private var openSheetSigns: String? = null
+    private var openSheetRowId: String? = null
+    private var openNameHandle: NearbyAskNameHandle? = null
+    private var openAgreedHandle: NearbyAskAgreedHandle? = null
+    private var restoreSheetState: Bundle? = null
+
+    private fun clearTrackedSheet() {
+        openSheetKind = null; openSheetAuthor = null; openSheetName = null
+        openSheetSigns = null; openSheetRowId = null
+        openNameHandle = null; openAgreedHandle = null
+    }
 
     private val tick = object : Runnable {
         override fun run() {
@@ -107,6 +127,8 @@ class NearbyActivity : Activity() {
             if (region != before) render() else { updateNote(sendAgainSecondsNow()); updateSendEnabled() }
             val now = SystemClock.elapsedRealtime()
             if (!fetching && now - fetchedAt >= READ_MS) fetch()
+            else if (asksSupported && !fetchingAsks && NearbyAskBridge.eventRevision >= 0 &&
+                NearbyAskBridge.eventRevision != asksLoadedRev) fetchAsks(generation, force = false)
             handler.postDelayed(this, TICK_MS)
         }
     }
@@ -194,6 +216,7 @@ class NearbyActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         recreateText = savedInstanceState?.getString("nearby_in_flight")
+        restoreSheetState = savedInstanceState?.getBundle("nearby_ask_sheet")
         NodeController.initialize(this)
         node = NearbyNodes.get()
         look = Look(this)
@@ -371,6 +394,7 @@ class NearbyActivity : Activity() {
         fitComposer()
         val width = minOf(resources.displayMetrics.widthPixels, look.px(NearbyModel.LANDSCAPE_MAX_DP.toFloat()))
         history.layoutParams = FrameLayout.LayoutParams(width, WRAP_CONTENT).apply { gravity = Gravity.CENTER_HORIZONTAL }
+        resizeNearbyDialogs()
     }
 
     /** Send beside the field, or under it at 200% text / on a narrow screen (section F). */
@@ -399,6 +423,18 @@ class NearbyActivity : Activity() {
         // NearbySendOutcome what happened - sent (clear the draft) or failed (keep it).
         // A screen recreated twice during one send still carries it on.
         (recreateText ?: inFlightText?.takeIf { sending })?.let { outState.putString("nearby_in_flight", it) }
+        openSheetKind?.let { kind ->
+            val sheet = Bundle().apply {
+                putString("kind", kind)
+                openSheetAuthor?.let { putString("author", it) }
+                openSheetName?.let { putString("name", it) }
+                openSheetSigns?.let { putString("signs", it) }
+                openSheetRowId?.let { putString("row_id", it) }
+                openNameHandle?.let { putString("draft", it.currentDraft()) }
+                openAgreedHandle?.let { putString("draft", it.currentDraft()) }
+            }
+            outState.putBundle("nearby_ask_sheet", sheet)
+        }
     }
 
     override fun onResume() {
@@ -412,6 +448,7 @@ class NearbyActivity : Activity() {
         generation++
         fetchedAt = 0
         fullNext = true // Somebody may have been unblocked in Settings meanwhile.
+        asksFetchedAt = 0
         NearbyStart.sendNow()
         resolveRecreatedSend()
         // Coming back from the mail step of "Report and block": offer the block now, once.
@@ -425,6 +462,7 @@ class NearbyActivity : Activity() {
         active = false
         generation++
         fetching = false
+        fetchingAsks = false
         handler.removeCallbacks(tick)
         super.onPause()
     }
@@ -458,6 +496,7 @@ class NearbyActivity : Activity() {
                         if (before != null && (before.clockOk != answer.value.clockOk || before.busy != answer.value.busy ||
                                 before.nameDayChanged != answer.value.nameDayChanged)) fullNext = true
                         known = true; status = answer.value
+                        asksSupported = answer.value.asksSupported
                         statusElapsedMs = SystemClock.elapsedRealtime()
                         NearbyPrefs.setNodeAnswered(this@NearbyActivity, true)
                     }
@@ -466,10 +505,12 @@ class NearbyActivity : Activity() {
                         // A busy worker or a timeout keeps the last answer, the composer and the row.
                         if (answer.definitive) {
                             known = false; status = null; messages = emptyList(); lastSeq = 0; fullNext = true
+                            asksSupported = false; asks = emptyList(); asksLoadedRev = -1L
                             NearbyPrefs.setNodeAnswered(this@NearbyActivity, false)
                         }
                     }
                 }
+                if (asksSupported) fetchAsks(seq, force = asksFetchedAt == 0L)
                 val now = SystemClock.elapsedRealtime()
                 // While an own message waits for somebody, its state is read each time as well.
                 val waits = (status?.devices ?: 0) > 0 && messages.any { it.state == "waiting" }
@@ -492,6 +533,7 @@ class NearbyActivity : Activity() {
                             lastSeq = maxOf(lastSeq, read.value.second)
                         }
                         render()
+                        maybeRestoreSheet()
                         if (atBottom) {
                             scroll.post { if (active) scroll.scrollTo(0, history.height) }
                             markReadNow()
@@ -499,6 +541,77 @@ class NearbyActivity : Activity() {
                     }
                 }
             }
+        }
+    }
+
+    private fun fetchAsks(seq: Int, force: Boolean = false) {
+        if (!active || !asksSupported || fetchingAsks) return
+        val now = SystemClock.elapsedRealtime()
+        if (!NearbyAskModel.shouldRefresh(
+                loadedRevision = asksLoadedRev,
+                eventRevision = NearbyAskBridge.eventRevision,
+                lastFetchMs = asksFetchedAt,
+                nowMs = now,
+                pollMs = READ_MS,
+                force = force,
+            )) return
+        fetchingAsks = true
+        asksFetchedAt = now
+        node.asks { answer ->
+            runOnUiThread {
+                if (seq != generation || !active) return@runOnUiThread
+                fetchingAsks = false
+                when (answer) {
+                    is NearbyAnswer.Ok -> {
+                        val page = answer.value
+                        val rows = NearbyPrefs.withAskCards(this@NearbyActivity, page.asks)
+                        asks = rows
+                        asksLoadedRev = page.revision
+                        NearbyAskBridge.handlePage(this@NearbyActivity, NearbyAsksPage(rows, page.waiting, page.revision),
+                            asksAllowed = status?.asksAllowed ?: true)
+                        maybeRestoreSheet()
+                    }
+                    is NearbyAnswer.Failed -> {
+                        if (answer.definitive) {
+                            asksSupported = false
+                            asks = emptyList()
+                            asksLoadedRev = -1L
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun maybeRestoreSheet() {
+        val state = restoreSheetState ?: return
+        if (!active || status == null) return
+        val kind = state.getString("kind") ?: run { restoreSheetState = null; return }
+        val author = state.getString("author").orEmpty()
+        val name = state.getString("name").orEmpty()
+        val signs = state.getString("signs").orEmpty()
+        val rowId = state.getString("row_id").orEmpty()
+        val draft = state.getString("draft").orEmpty()
+        when (kind) {
+            "ask" -> {
+                restoreSheetState = null
+                openAskDialog(author, name, signs, status?.name.orEmpty())
+            }
+            "name_for_ask" -> {
+                restoreSheetState = null
+                openNameStepForAsk(author, name, signs, draft)
+            }
+            "agreed" -> {
+                val row = asks.firstOrNull { it.id == rowId } ?: return
+                restoreSheetState = null
+                openAgreedDialog(row, draft.takeIf { it.isNotEmpty() })
+            }
+            "person" -> {
+                val line = shown?.messages?.firstOrNull { it.author == author } ?: return
+                restoreSheetState = null
+                actions.openPerson(line)
+            }
+            else -> restoreSheetState = null
         }
     }
 
@@ -707,10 +820,194 @@ class NearbyActivity : Activity() {
         }
     }
 
+    private fun openAskDialog(author: String, targetName: String, targetSigns: String, ownName: String) {
+        openSheetKind = "ask"
+        openSheetAuthor = author
+        openSheetName = targetName
+        openSheetSigns = targetSigns
+        openSheetRowId = null
+        val dialog = showNearbyAskSheet(look, texts, author, targetName, targetSigns, ownName, askHost)
+        dialog.setOnDismissListener { if (openSheetKind == "ask" && openSheetAuthor == author) clearTrackedSheet() }
+        dialogs += dialog
+    }
+
+    private fun openNameStepForAsk(author: String, targetName: String, targetSigns: String, initialDraft: String = "") {
+        openSheetKind = "name_for_ask"
+        openSheetAuthor = author
+        openSheetName = targetName
+        openSheetSigns = targetSigns
+        openSheetRowId = null
+        val handle = showNearbyNameStepForAsk(look, texts, initialDraft, actions) { newName ->
+            status = status?.copy(name = newName)
+            openAskDialog(author, targetName, targetSigns, newName)
+        }
+        openNameHandle = handle
+        handle.dialog.setOnDismissListener { if (openNameHandle === handle) clearTrackedSheet() }
+        dialogs += handle.dialog
+    }
+
+    private fun openAgreedDialog(row: NearbyAskRow, draftName: String? = null) {
+        NearbyAskBridge.saver(this).saveIfNeeded(row)
+        openSheetKind = "agreed"
+        openSheetRowId = row.id
+        openSheetAuthor = row.author
+        val handle = showNearbyAskAgreedSheet(look, texts, row, askHost, draftName) {
+            if (openAgreedHandle?.rowId == row.id) clearTrackedSheet()
+        }
+        openAgreedHandle = handle
+        dialogs += handle.dialog
+    }
+
+    private val askHost = object : NearbyAskHost {
+        override fun openAskSettings() {
+            startActivity(Intent(this@NearbyActivity, NearbySettingsActivity::class.java))
+        }
+
+        override fun submitAsk(author: String, done: (NearbyAnswer<NearbyAskCreated>) -> Unit) {
+            node.ask(author) { answer ->
+                runOnUiThread {
+                    done(answer)
+                    if (answer is NearbyAnswer.Ok) {
+                        asksFetchedAt = 0
+                        val seq = generation
+                        node.asks { page ->
+                            runOnUiThread {
+                                if (seq != generation || !active) return@runOnUiThread
+                                if (page is NearbyAnswer.Ok) {
+                                    val full = page.value
+                                    val rows = NearbyPrefs.withAskCards(this@NearbyActivity, full.asks)
+                                    asks = rows
+                                    asksLoadedRev = full.revision
+                                    NearbyAskBridge.handlePage(this@NearbyActivity,
+                                        NearbyAsksPage(rows, full.waiting, full.revision),
+                                        asksAllowed = status?.asksAllowed ?: true)
+                                    if (answer.value.state == NearbyAskState.AGREED.wire) {
+                                        asks.firstOrNull { it.id == answer.value.id }?.let { openAgreedDialog(it) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        override fun dismissAsk(id: String, done: (NearbyAnswer<Unit>) -> Unit) {
+            node.askDismiss(id) { answer ->
+                runOnUiThread {
+                    if (answer is NearbyAnswer.Ok) { asksFetchedAt = 0; fetchAsks(generation, force = true) }
+                    done(answer)
+                }
+            }
+        }
+
+        override fun savedContactKeys(): List<String> {
+            NearbyAskBridge.contactStoreOverride?.let { return it.savedContactKeys() }
+            return try {
+                val arr = org.json.JSONObject(NodeController.contactSettings()).optJSONArray("contacts")
+                if (arr == null) emptyList() else List(arr.length()) { arr.optString(it) }.filter { it.isNotEmpty() }
+            } catch (_: Exception) { emptyList() }
+        }
+
+        override fun contactNames(): Map<String, String> {
+            NearbyAskBridge.contactStoreOverride?.let { return it.contactNames() }
+            return try { ContactNames.read(this@NearbyActivity) } catch (_: Exception) { emptyMap() }
+        }
+
+        override fun ownCardName(): String? {
+            NearbyAskBridge.contactStoreOverride?.let { return it.ownName() }
+            return try { ContactNames.own(this@NearbyActivity) } catch (_: Exception) { null }
+        }
+
+        override fun saveContactName(publicKey: String, name: String): Boolean {
+            NearbyAskBridge.contactStoreOverride?.let { return it.saveContactName(publicKey, name) }
+            return try { ContactNames.save(this@NearbyActivity, publicKey, name, now = true) } catch (_: Exception) { false }
+        }
+
+        override fun lookupVerificationCode(publicKey: String, done: (PersonSafetyCode) -> Unit) {
+            NearbyAskBridge.verificationCodeOverride?.let { fn ->
+                val value = fn(publicKey)
+                done(if (value.isNullOrEmpty()) PersonSafetyCode.Unknown else PersonSafetyCode.Shown(value))
+                return
+            }
+            try {
+                NodeController.submit("verification_code", org.json.JSONObject().put("peer", publicKey)) { answer ->
+                    done(if (answer.optBoolean("ok"))
+                        PersonSafetyCode.Shown(answer.optJSONObject("result")?.optString("code").orEmpty())
+                    else PersonSafetyCode.Failed(answer.optString("error", "unavailable")))
+                }
+            } catch (_: Exception) { done(PersonSafetyCode.Unknown) }
+        }
+
+        override fun openChat(contactId: String, name: String) {
+            startActivity(Intent(this@NearbyActivity, GroupChatActivity::class.java)
+                .putExtra(GroupChatActivity.EXTRA_CONTACT, contactId).putExtra("name", name))
+        }
+
+        override fun onNeedsName(why: NearbyError, onNamed: (String) -> Unit) {
+            val author = openSheetAuthor.orEmpty()
+            val targetName = openSheetName.orEmpty()
+            val targetSigns = openSheetSigns.orEmpty()
+            openSheetKind = "name_for_ask"
+            val handle = showNearbyNameStepForAsk(look, texts, "", actions, why) { newName ->
+                status = status?.copy(name = newName)
+                onNamed(newName)
+            }
+            openNameHandle = handle
+            handle.dialog.setOnDismissListener { if (openNameHandle === handle) clearTrackedSheet() }
+            dialogs += handle.dialog
+        }
+
+        override fun onAsksChanged() {
+            asksFetchedAt = 0
+            fetchAsks(generation, force = true)
+        }
+    }
+
     private val actions = object : NearbyActions {
         override fun openPerson(line: NearbyMessageLine) {
-            dialogs += showNearbyPerson(look, texts, line, this)
+            val askView = NearbyAskModel.personAskView(
+                asksSupported = asksSupported,
+                asksAllowed = status?.asksAllowed == true,
+                author = line.author,
+                asks = asks,
+                texts = texts,
+                wasYesSentIds = NearbyPrefs.yesSentIds(this@NearbyActivity),
+            )
+            openSheetKind = "person"
+            openSheetAuthor = line.author
+            val dialog = showNearbyPerson(look, texts, line, this, askView)
+            dialog.setOnDismissListener { if (openSheetKind == "person" && openSheetAuthor == line.author) clearTrackedSheet() }
+            dialogs += dialog
         }
+
+        override fun askToChat(line: NearbyMessageLine) {
+            if (!asksSupported) return
+            val name = NearbySafe.askName(line.authorName.orEmpty(), texts.text(NearbyMsg.SOMEONE))
+            val ownName = status?.name
+            if (!NearbyPrefs.rulesAgreed(this@NearbyActivity) || ownName.isNullOrEmpty()) {
+                openNameStepForAsk(line.author, name, line.signs)
+            } else {
+                openAskDialog(line.author, name, line.signs, ownName)
+            }
+        }
+
+        override fun openAgreedAsk(row: NearbyAskRow) {
+            openAgreedDialog(row)
+        }
+
+        override fun dismissAsk(id: String, done: (Boolean) -> Unit) {
+            node.askDismiss(id) { answer ->
+                val ok = answer is NearbyAnswer.Ok
+                runOnUiThread {
+                    if (ok) { asksFetchedAt = 0; fetchAsks(generation, force = true) }
+                    else Toast.makeText(this@NearbyActivity, texts.text(NearbyMsg.TRY_AGAIN), Toast.LENGTH_SHORT).show()
+                    done(ok)
+                }
+            }
+        }
+
+        override fun asksSupported(): Boolean = asksSupported && status?.asksAllowed == true
 
         override fun copy(text: String) {
             val clipboard = getSystemService(ClipboardManager::class.java)
@@ -742,8 +1039,12 @@ class NearbyActivity : Activity() {
                 runOnUiThread {
                     if (notSaved) Toast.makeText(this@NearbyActivity,
                         texts.text(NearbyMsg.BLOCK_NOT_SAVED), Toast.LENGTH_LONG).show()
-                    if (holds) { fetchedAt = 0; fullNext = true; fetch() }
-                    else Toast.makeText(this@NearbyActivity, texts.text(NearbyMsg.TRY_AGAIN), Toast.LENGTH_SHORT).show()
+                    if (holds) { fetchedAt = 0; asksFetchedAt = 0; fullNext = true; fetch() }
+                    else {
+                        val msg = if (answer is NearbyAnswer.Failed && answer.error == NearbyError.BLOCK_FULL)
+                            texts.text(NearbyMsg.BLOCK_FULL) else texts.text(NearbyMsg.TRY_AGAIN)
+                        Toast.makeText(this@NearbyActivity, msg, Toast.LENGTH_SHORT).show()
+                    }
                     done(holds)
                 }
             }

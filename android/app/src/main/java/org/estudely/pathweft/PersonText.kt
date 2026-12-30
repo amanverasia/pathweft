@@ -70,6 +70,7 @@ internal val PERSON_STRINGS: Map<PersonMsg, Int> = mapOf(
     PersonMsg.SAFETY_DIALOG_TITLE to R.string.person_safety_dialog_title,
     PersonMsg.SAFETY_DIALOG_TEXT to R.string.person_safety_dialog_text,
     PersonMsg.SAFETY_CONFIRM to R.string.person_safety_confirm,
+    PersonMsg.CODE_MET_IN_NEARBY to R.string.person_code_met_in_nearby,
     PersonMsg.ENCRYPTION_TITLE to R.string.person_encryption_title,
     PersonMsg.KEYS_CHANGE to R.string.person_keys_change,
     PersonMsg.KEYS_STARTING to R.string.person_keys_starting,

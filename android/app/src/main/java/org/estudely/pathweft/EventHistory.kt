@@ -97,6 +97,7 @@ class EventHistory(
         private const val EMPTY_TEXT = "No messages yet."
 
         fun isTextReceived(event: JSONObject): Boolean =
-            !event.isNull("event") && event.opt("event") == TEXT_RECEIVED
+            // `item_received` rings like a text (contract), so it shares the protected ring.
+            !event.isNull("event") && (event.opt("event") == TEXT_RECEIVED || event.opt("event") == "item_received")
     }
 }

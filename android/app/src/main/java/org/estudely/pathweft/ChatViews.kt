@@ -21,6 +21,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.accessibility.AccessibilityNodeInfo
@@ -87,7 +88,7 @@ internal fun chatTap(opens: Boolean, links: List<LinkText.Link>, recent: Boolean
 
 private fun Look.rounded(color: Int, radius: Float) = GradientDrawable().apply { cornerRadius = dp(radius); setColor(color) }
 
-private fun Look.press(content: Drawable?): Drawable =
+internal fun Look.press(content: Drawable?): Drawable =
     RippleDrawable(ColorStateList.valueOf((ink and 0x00FFFFFF) or 0x22000000), content, if (content == null) ColorDrawable(0xFFFFFFFF.toInt()) else null)
 
 /** The colours of the chat that the Network screen does not have. */
@@ -98,7 +99,7 @@ internal class ChatColors(context: Context) {
 }
 
 /** Says "button" to TalkBack for a view that is drawn as one. */
-private fun View.speaksAsButton() {
+internal fun View.speaksAsButton() {
     accessibilityDelegate = object : View.AccessibilityDelegate() {
         override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
             super.onInitializeAccessibilityNodeInfo(host, info)
@@ -849,8 +850,42 @@ internal class ChatNoteRow(context: Context, look: Look) : LinearLayout(context)
 /** Keeps the rows in order and touches a row only when its content changed, so that nothing flickers or loses focus. */
 internal class ChatRows(
     private val container: LinearLayout, private val look: Look, private val colors: ChatColors, private val actions: ChatActions,
+    private val photoNode: PhotoNode = PhotoNodeBridge,
+    private val onOpenPhoto: (PhotoItem) -> Unit = {},
+    private val onRetryPhoto: (PhotoItem) -> Unit = {},
 ) {
     private val rows = LinkedHashMap<String, Pair<View, ChatItem>>()
+
+    /**
+     * Photo rows hold their picture only while on the screen or within one screen height of it. Every scroll and
+     * layout change draws a frame, so one pass before each frame covers them all: new rows, page turns, rotation and
+     * a chat that opens at its end.
+     */
+    private val photoWindow = ViewTreeObserver.OnPreDrawListener {
+        syncPhotoWindows()
+        true
+    }
+
+    init {
+        container.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(view: View) = view.viewTreeObserver.addOnPreDrawListener(photoWindow)
+            override fun onViewDetachedFromWindow(view: View) = view.viewTreeObserver.removeOnPreDrawListener(photoWindow)
+        })
+        if (container.isAttachedToWindow) container.viewTreeObserver.addOnPreDrawListener(photoWindow)
+    }
+
+    /** One position check per row against the list's viewport (the container's parent is what scrolls). */
+    private fun syncPhotoWindows() {
+        val viewport = container.parent as? View ?: return
+        val height = viewport.height
+        if (height <= 0) return
+        val from = viewport.scrollY - height - container.top
+        val to = viewport.scrollY + height * 2 - container.top
+        for ((view, _) in rows.values) {
+            val row = view as? PhotoBubbleRow ?: continue
+            row.setHeld(row.height > 0 && row.bottom > from && row.top < to)
+        }
+    }
 
     private fun create(item: ChatItem): View = when (item) {
         is ChatItem.Say -> ChatSayRow(container.context, look, colors, actions)
@@ -858,6 +893,8 @@ internal class ChatRows(
         is ChatItem.Page -> ChatPageRow(container.context, look, actions)
         is ChatItem.Note -> ChatNoteRow(container.context, look)
         is ChatItem.Earlier -> ChatEarlierRow(container.context, look, actions)
+        is ChatItem.Photo -> PhotoBubbleRow(container.context, look, colors, photoNode, onOpenPhoto, onRetryPhoto)
+            .apply { windowed() }
     }
 
     /** The room above a row: 6 dp between messages, 5 more where the author changes, and a frame close below its message. */
@@ -904,6 +941,8 @@ internal class ChatWriteBar(context: Context, private val look: Look) : LinearLa
     val count = look.label(13f, look.soft)
     val input = EditText(context)
     val send = Button(context)
+    /** P6: shown only while the node says photos can be sent (PhotoButtons keeps it GONE until then). */
+    val photo: ImageView = PhotoButtons.create(context, look)
     private val notes = LinearLayout(context)
     // While replying (0.3.23): "Replying to NAME", the first line of the original, the older-phone note
     // below it, and a 48 dp close button. The texts arrive already direction-isolated from the model.
@@ -982,6 +1021,8 @@ internal class ChatWriteBar(context: Context, private val look: Look) : LinearLa
         send.setPadding(look.px(20f), 0, look.px(20f), 0)
         // Send stays at the bottom while the text grows to more lines (not on the first line's baseline).
         val row = LinearLayout(context).apply { gravity = Gravity.BOTTOM; isBaselineAligned = false }
+        // The icon buttons stand left of the field, 48 dp each; a microphone button goes beside this one.
+        row.addView(photo, LayoutParams(look.px(48f), look.px(50f)).apply { marginEnd = look.px(4f) })
         row.addView(input, LayoutParams(0, WRAP_CONTENT, 1f))
         row.addView(send, LayoutParams(WRAP_CONTENT, look.px(50f)).apply { marginStart = look.px(10f) })
         addView(row, LayoutParams(MATCH_PARENT, WRAP_CONTENT))

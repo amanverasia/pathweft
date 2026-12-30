@@ -24,10 +24,14 @@ class NearbySettingsActivity : Activity() {
     private lateinit var nameValue: TextView
     private lateinit var blockedValue: TextView
     private lateinit var nameRow: LinearLayout
+    private lateinit var asksRow: LinearLayout
+    private lateinit var asksPill: PillSwitch
+    private lateinit var asksHint: TextView
     private lateinit var nearbyPill: PillSwitch
     private lateinit var nearbyHint: TextView
     /** Whether the node's first answer has come; until then the name row shows the loading words. */
     private var answeredOnce = false
+    private var togglingAsks = false
     private var node: NearbyNode = NearbyNodes.get()
     private var status: NearbyStatus? = null
     private var blocked: List<NearbyBlocked> = emptyList()
@@ -101,6 +105,47 @@ class NearbySettingsActivity : Activity() {
         nameRow = row(R.string.nearby_your_name, nameValue) { changeName() }
         content.addView(nameRow)
 
+        // "Let people ask to chat" switch (on by default; hidden on an older node or when Nearby is off).
+        asksHint = look.label(15.5f, look.soft).apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
+        asksPill = PillSwitch(this, look).apply {
+            id = R.id.nearby_asks_switch
+            isClickable = false
+            isFocusable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        asksRow = object : LinearLayout(this) {
+            @Suppress("DEPRECATION")
+            override fun onInitializeAccessibilityNodeInfo(info: android.view.accessibility.AccessibilityNodeInfo) {
+                super.onInitializeAccessibilityNodeInfo(info)
+                info.className = "android.widget.Switch"
+                info.isCheckable = true
+                info.isChecked = asksPill.checked
+            }
+        }.apply {
+            orientation = LinearLayout.HORIZONTAL
+            minimumHeight = look.px(60f)
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(look.px(20f), look.px(10f), look.px(20f), look.px(10f))
+            background = look.chatRipple(null)
+            isClickable = true
+            isFocusable = true
+            visibility = View.GONE
+            val words = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(look.label(17.5f, look.ink, look.semibold).apply {
+                    setText(R.string.nearby_asks_allowed)
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                })
+                addView(asksHint)
+            }
+            addView(words, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(asksPill, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+                topMargin = -look.px(8f); bottomMargin = -look.px(8f)
+            })
+            setOnClickListener { toggleAsksAllowed() }
+        }
+        content.addView(asksRow)
+
         // No notifications row yet: the notice comes later from the service, with its permission
         // request, and the code stays unused behind NearbyNotify.ENABLED (review item 6).
 
@@ -141,6 +186,11 @@ class NearbySettingsActivity : Activity() {
         super.onPause()
     }
 
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        resizeNearbyDialogs()
+    }
+
     override fun onDestroy() {
         dismissNearbyDialogs()
         dialogs.forEach { runCatching { it.dismiss() } }
@@ -176,6 +226,7 @@ class NearbySettingsActivity : Activity() {
             status = null
             blocked = emptyList()
             answeredOnce = false
+            NearbyAskNotify.clear(this)
         }
         try {
             NodeController.setSwitch(NodeSwitches.NEARBY, on) {}
@@ -185,6 +236,37 @@ class NearbySettingsActivity : Activity() {
         fetchedAt = 0
         render()
         fetch()
+    }
+
+    private fun toggleAsksAllowed() {
+        val current = status ?: return
+        if (!current.asksSupported || togglingAsks) return
+        val next = !current.asksAllowed
+        togglingAsks = true
+        node.setAsksAllowed(next) { answer ->
+            runOnUiThread {
+                togglingAsks = false
+                if (!active) return@runOnUiThread
+                // Not saved: the switch holds all the same.
+                val notSaved = answer is NearbyAnswer.Failed && answer.error == NearbyError.NOT_SAVED
+                if (notSaved) Toast.makeText(this@NearbySettingsActivity,
+                    texts.text(NearbyMsg.ASK_NOT_SAVED), Toast.LENGTH_LONG).show()
+                when (if (notSaved) NearbyAnswer.Ok(next) else answer) {
+                    is NearbyAnswer.Ok -> {
+                        val allowed = if (notSaved) next else (answer as NearbyAnswer.Ok).value
+                        status = status?.copy(asksAllowed = allowed)
+                        if (!allowed) NearbyAskNotify.clear(this@NearbySettingsActivity)
+                        fetchedAt = 0
+                        render()
+                        fetch()
+                    }
+                    is NearbyAnswer.Failed -> {
+                        Toast.makeText(this@NearbySettingsActivity, texts.text(NearbyMsg.TRY_AGAIN), Toast.LENGTH_SHORT).show()
+                        render()
+                    }
+                }
+            }
+        }
     }
 
     private fun render() {
@@ -200,6 +282,18 @@ class NearbySettingsActivity : Activity() {
         // With Nearby off there is no name to change; the switch row stays, to turn it on again.
         nameRow.visibility = if (on) View.VISIBLE else View.GONE
         whileOn.forEach { it.visibility = if (on) View.VISIBLE else View.GONE }
+        val asksSupported = on && status?.asksSupported == true
+        asksRow.visibility = if (asksSupported) View.VISIBLE else View.GONE
+        if (asksSupported) {
+            val allowed = status?.asksAllowed == true
+            asksPill.checked = allowed
+            val hint = texts.text(if (allowed) NearbyMsg.ASKS_ALLOWED_ON else NearbyMsg.ASKS_ALLOWED_OFF)
+            asksHint.text = hint
+            asksRow.contentDescription = texts.text(NearbyMsg.ASKS_ALLOWED) + ". " + hint
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                asksRow.stateDescription = texts.text(if (allowed) NearbyMsg.ASK_STATE_ON else NearbyMsg.ASK_STATE_OFF)
+            }
+        }
         val name = status?.name
         nameValue.text = when {
             status == null && !answeredOnce && networkOff -> texts.text(NearbyMsg.OFF)

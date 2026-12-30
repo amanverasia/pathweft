@@ -56,6 +56,13 @@ class SettingsPlaceActivity : Activity() {
     private val keepRunningWorker = Executors.newSingleThreadExecutor { task ->
         Thread(task, "keep-running").apply { isDaemon = true }
     }
+    // Photos (point 13): space used for the Settings row, read on its own worker, stopped with the screen.
+    private val photoWorker = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "photo-settings").apply { isDaemon = true }
+    }
+    private var photoSpace: Long? = null
+    private var readingPhotos = false
+    private var photosAt = 0L
     /** Grows whenever the screen comes to the front or leaves it; an answer that belongs to an earlier one is dropped. */
     private var generation = 0
 
@@ -99,6 +106,7 @@ class SettingsPlaceActivity : Activity() {
         deliveryCheckAt = 0
         // The battery state may have changed while Android's pages were open: read it again.
         keepRunningAt = 0
+        photosAt = 0
         handler.post(tick)
     }
 
@@ -116,6 +124,7 @@ class SettingsPlaceActivity : Activity() {
         keepRunningDialog?.dismiss()
         keepRunningDialog = null
         keepRunningWorker.shutdownNow()
+        photoWorker.shutdownNow()
         super.onDestroy()
     }
 
@@ -145,6 +154,26 @@ class SettingsPlaceActivity : Activity() {
         if (now - badgesAt >= BADGES_MS) {
             badgesAt = now
             Places.badges(this) { unread, asking -> if (seq == generation) nav.showCounts(unread, asking, ResourceTexts(resources)) }
+        }
+        if (!readingPhotos && now - photosAt >= PHOTOS_MS) {
+            readingPhotos = true
+            photosAt = now
+            try {
+                photoWorker.execute {
+                    val node = PhotoNodeHolder.node()
+                    val bytes = try {
+                        if (node.supported()) node.photoSpaceBytes() else null
+                    } catch (_: Exception) { null }
+                    runOnUiThread {
+                        if (seq != generation || isFinishing || isDestroyed) return@runOnUiThread
+                        readingPhotos = false
+                        if (bytes != photoSpace) { photoSpace = bytes; show() }
+                    }
+                }
+            } catch (_: RejectedExecutionException) {
+                readingPhotos = false
+                photosAt = now - PHOTOS_MS + RETRY_MS
+            }
         }
         if (!readingKeepRunning && now - keepRunningAt >= KEEP_RUNNING_MS) {
             readingKeepRunning = true
@@ -226,6 +255,7 @@ class SettingsPlaceActivity : Activity() {
             directCheckTexts = directCheckTexts,
             directCheckFailed = directCheckFailed,
             keepRunning = keepRunningState,
+            photoSpaceBytes = photoSpace,
         )
     }
 
@@ -299,9 +329,31 @@ class SettingsPlaceActivity : Activity() {
                     SettingsTarget.LICENCES -> showLicences()
                     // delivery check (D-94)
                     SettingsTarget.DELIVERY_CHECK_SENT -> startActivity(Intent(this@SettingsPlaceActivity, DeliveryCheckSentActivity::class.java))
+                    SettingsTarget.PHOTOS_DELETE -> confirmDeleteAllPhotos()
                 }
             } catch (_: RejectedExecutionException) { busy() }
         }
+    }
+
+    /** Delete every photo on this phone, after asking; photos on other phones stay (point 13). */
+    private fun confirmDeleteAllPhotos() {
+        if (isFinishing || isDestroyed) return
+        AlertDialog.Builder(this)
+            .setMessage(R.string.photo_delete_all_ask)
+            .setNegativeButton(R.string.photo_cancel, null)
+            .setPositiveButton(R.string.photo_delete_all) { _, _ ->
+                photoWorker.execute {
+                    val ok = try { PhotoNodeHolder.node().deleteAllPhotos() } catch (_: Exception) { false }
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) Toast.makeText(
+                            this@SettingsPlaceActivity,
+                            if (ok) getString(R.string.photo_deleted_all) else getString(R.string.photo_could_not_delete),
+                            Toast.LENGTH_LONG).show()
+                        photosAt = 0 // read the new space at once
+                    }
+                }
+            }
+            .show()
     }
 
     /** The sheet behind "Keep Pathweft running": what to choose in Android's pages, and the way there. */
@@ -349,6 +401,7 @@ class SettingsPlaceActivity : Activity() {
         // delivery check (D-94)
         const val DELIVERY_CHECK_MS = 5_000L
         const val KEEP_RUNNING_MS = 5_000L
+        const val PHOTOS_MS = 30_000L
     }
 }
 

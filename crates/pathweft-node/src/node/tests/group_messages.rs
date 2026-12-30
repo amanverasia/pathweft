@@ -3410,3 +3410,83 @@ async fn group_message_worker_lets_go_of_the_node_state_at_shutdown() {
         6
     );
 }
+
+/// Item offers/wants over an established session are ignored until P4: no error counted
+/// as rejected, nothing saved, and the session/link stays usable for an ordinary text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn item_offer_and_want_are_ignored_without_rejection() {
+    let (mut a, mut b) = (Peer::new("a"), Peer::new("b"));
+    start_secure(&mut a, &[&b]).await;
+    start_secure(&mut b, &[&a]).await;
+    let group = group_of(&a, &[&b]).await;
+    let warm = send(&a, group, "warm").await;
+    wait_delivered(&a, group, &warm, 1).await;
+
+    let rejected_before = b.node().status()["rejected"].as_u64().unwrap_or(0);
+    let item_id = Uuid::new_v4();
+    let offer = Inner::ItemOffer {
+        item_id,
+        item_kind: pathweft_core::ItemKind::Photo,
+        group_id: None,
+        total_len: 7000,
+        piece_size: 3072,
+        piece_count: 3,
+        hash: [7; 32],
+        expiry_ms: 1_800_000_100_000,
+        key: [9; 32],
+        photo: Some(pathweft_core::PhotoMeta {
+            thumbnail_len: 100,
+            width: 1280,
+            height: 960,
+        }),
+        voice: None,
+        duration_ms: None,
+        codec: None,
+    };
+    let want = Inner::ItemWant {
+        item_id,
+        status: pathweft_core::ItemWantStatus::Missing,
+        ranges: vec![pathweft_core::PieceRange::new(0, 3)],
+        reason: None,
+    };
+    let state = a.node().state.clone();
+    let sessions = state.sessions.as_ref().unwrap();
+    for inner in [offer, want] {
+        let guard = sessions.lock(b.id).await.unwrap();
+        let record = sessions
+            .reply_record_locked(&guard, None)
+            .unwrap()
+            .expect("a live session");
+        let sealed = state
+            .mint_on_locked(sessions, &guard, b.id, record, &inner.to_bytes().unwrap())
+            .unwrap()
+            .expect("sealed");
+        drop(guard);
+        let packet = state
+            .identity
+            .seal(b.key, Payload::secure(&sealed.header, &sealed.ciphertext))
+            .unwrap();
+        send_raw(&b, &packet).await;
+    }
+    // Give the receiver a moment to (not) reject them, then prove the session still works.
+    sleep(Duration::from_millis(700)).await;
+    assert_eq!(
+        b.node().status()["rejected"].as_u64().unwrap_or(0),
+        rejected_before,
+        "item offer/want must be ignored, not rejected with an error"
+    );
+    let sent = request(
+        &a,
+        Request::Send {
+            to: b.id,
+            message: "after items".into(),
+            timeout_ms: 5000,
+            channel: None,
+            reply: None,
+        },
+    )
+    .await;
+    assert_eq!(sent["status"], "delivered", "{sent}");
+    // `delivered` above means B received and receipted the text over the same session:
+    // the ignored offer/want broke neither the session nor the link.
+}

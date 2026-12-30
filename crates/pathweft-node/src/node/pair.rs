@@ -1625,6 +1625,15 @@ impl State {
         self.ensure_not_personal("pair contacts")?;
         let cleaned = clean_own_name(name);
         *self.pair.card_name.lock().unwrap() = cleaned.clone();
+        if let Ok(runtime) = self.nearby_arc() {
+            let mut inner = runtime.inner.lock().unwrap();
+            let own = if cleaned.is_empty() {
+                None
+            } else {
+                Some(cleaned.clone())
+            };
+            let _ = inner.ask.state.set_own_card_name(own);
+        }
         Ok(json!({"name": cleaned}))
     }
 

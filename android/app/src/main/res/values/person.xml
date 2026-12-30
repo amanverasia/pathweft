@@ -63,6 +63,7 @@
     <string name="person_safety_dialog_title">Compare the safety code</string>
     <string name="person_safety_dialog_text">Compare it with them on a call or in person. If it differs, someone may have swapped the link: delete the contact.</string>
     <string name="person_safety_confirm">I compared it, it matches</string>
+    <string name="person_code_met_in_nearby">Safety code not compared yet. You met in Nearby.</string>
     <string name="person_safety_code_unavailable">The safety code could not be loaded.</string>
 
     <string name="person_encryption_title">Encryption</string>

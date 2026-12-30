@@ -8,6 +8,10 @@
         <item quantity="one">%1$d group invitation waits for you.</item>
         <item quantity="other">%1$d group invitations wait for you.</item>
     </plurals>
+    <plurals name="chats_need_nearby_asks">
+        <item quantity="one">%1$d person nearby asks to chat.</item>
+        <item quantity="other">%1$d people nearby ask to chat.</item>
+    </plurals>
     <string name="chats_review">Review</string>
     <string name="chats_off">Pathweft is off. Your chats show here when it is on.</string>
     <string name="chats_open_network">Open Network</string>

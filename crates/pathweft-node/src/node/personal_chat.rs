@@ -89,6 +89,9 @@ impl State {
         // way. A later personal deletion replaces that record only after this retry (see
         // `forget_personal_messages`, which finishes an earlier deletion first); that is
         // acceptable, and the leftover is reported without names or ids.
+        // The chat's items go inside the saved deletion too (step P4). Blocking,
+        // like the saves above.
+        self.item_chat_removed(contact)?;
         let extras_gone = self
             .chat_extras
             .forget_blocking(crate::chat_extras::ChatId::personal(contact))?;

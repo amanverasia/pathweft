@@ -282,7 +282,7 @@ impl State {
     }
 
     /// The plain, signed support probe: no ratchet step, no message content.
-    async fn send_scoped_probe(&self, group: NodeId, peer: NodeId) {
+    pub(in crate::node) async fn send_scoped_probe(&self, group: NodeId, peer: NodeId) {
         let Some(challenge) = self.groupmsg.probe_scoped(group, peer) else {
             return;
         };
@@ -850,6 +850,9 @@ impl State {
             {
                 if let Some(features) = self.groupmsg.peer_features() {
                     features.raise_scoped(group, peer, version);
+                }
+                if version >= crate::node::items::ITEM_FEATURE_VERSION {
+                    self.item_route_found();
                 }
                 self.poke_group_message_rows(group, peer);
                 self.groupmsg.catchup_wake.notify_one();

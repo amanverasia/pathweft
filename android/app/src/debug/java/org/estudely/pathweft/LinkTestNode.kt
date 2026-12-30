@@ -35,6 +35,8 @@ internal class LinkTestNode(private val run: Int, private val clock: () -> Long)
         /** What one burst really sends, and what its speed is worked out from. */
         const val BURST_BYTES = 32 * FILL_BYTES
         const val ALIVE_MS = 15_000L
+        /** How long a closed link may take to send what was queued for it. */
+        const val END_MS = 3_000L
         private const val MAX_ENDED = 200
         private const val LOST_MS = 30_000L
         private const val MAX_QUEUED = 256
@@ -129,6 +131,11 @@ internal class LinkTestNode(private val run: Int, private val clock: () -> Long)
     @Synchronized fun tick() {
         val now = clock()
         pings.entries.removeAll { (_, sent) -> (now - sent.first > LOST_MS).also { if (it) lost++ } }
+        // A closed link whose queue nothing takes is ended here.
+        links.values.filter { pipe -> pipe.endingMs?.let { now - it >= END_MS } == true }.forEach {
+            it.queue.clear()
+            it.close()
+        }
         update()
         for (pipe in links.values) {
             if (pipe.peer == null) continue
@@ -240,8 +247,10 @@ internal class LinkTestNode(private val run: Int, private val clock: () -> Long)
         }
     }
 
+    /** Close [pipe] after what is queued for it: the other end may not have heard the hello yet. */
     private fun end(pipe: Pipe) {
-        pipe.queue.clear()
+        if (pipe.endingMs != null) return
+        pipe.endingMs = clock()
         pipe.queue.put(EOF)
     }
 
@@ -272,6 +281,8 @@ internal class LinkTestNode(private val run: Int, private val clock: () -> Long)
         var lastByteMs: Long? = null
         var lastAnswerMs: Long? = null
         var everSilent = false
+        /** When this node closed the link; nothing more is queued for it. */
+        var endingMs: Long? = null
         var otherRemained = false
         /** What came over the radio, and what was handed to the bridge to send. */
         var bytesIn = 0L
@@ -282,7 +293,7 @@ internal class LinkTestNode(private val run: Int, private val clock: () -> Long)
         @Volatile private var closed = false
 
         fun send(type: Int, write: DataOutputStream.() -> Unit) {
-            if (closed || queue.size >= MAX_QUEUED) return
+            if (closed || endingMs != null || queue.size >= MAX_QUEUED) return
             val bytes = ByteArrayOutputStream()
             DataOutputStream(bytes).write()
             val frame = ByteArrayOutputStream(bytes.size() + 3)

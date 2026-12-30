@@ -10,7 +10,10 @@ pub mod fuzz_api;
 mod groups;
 mod history;
 mod inbox;
+// The item store's API is built ahead of step P4, which connects it.
 pub mod internet;
+#[allow(dead_code)]
+pub(crate) mod items;
 mod mailbox;
 mod node;
 mod outbox;
@@ -605,6 +608,56 @@ pub enum Request {
     /// the relay where that succeeds within a short time. A mailbox set in the settings file
     /// (`pickup`) is refused: remove it there.
     MailboxLeave,
+    /// What item kinds this node sends and whether a chat can take one now
+    /// (docs/items-node-contract.md). Owner only; never through an app.
+    ItemCanSend {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        contact: Option<NodeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<NodeId>,
+        kind: String,
+    },
+    /// One chat's items, newest first (docs/items-node-contract.md). Owner only.
+    ItemList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        contact: Option<NodeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<NodeId>,
+        #[serde(default)]
+        start: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
+    /// The per-member state of one own group item. Owner only.
+    ItemRecipients {
+        id: Uuid,
+    },
+    /// Part of one item's bytes (thumbnail or data), base64. Owner only.
+    ItemRead {
+        id: Uuid,
+        part: String,
+        #[serde(default)]
+        offset: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max: Option<usize>,
+    },
+    /// Send one own failed item again, with fresh transfer ids and keys. Owner only.
+    ItemRetry {
+        id: Uuid,
+    },
+    /// Delete one item from this phone. Owner only.
+    ItemDelete {
+        id: Uuid,
+    },
+    /// Delete every item, or every item of one kind. Owner only.
+    ItemDeleteAll {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+    },
+    /// Item space used and left. Owner only; answering changes nothing.
+    ItemSpace,
+    /// The current item revision. Owner only; answering changes nothing.
+    ItemRevision,
     /// Nearby public channel (docs/nearby-node-contract.md). Owner commands only: the app
     /// operations (`AppOperation`) have no Nearby variant, so another app can never use them.
     NearbyStatus,
@@ -638,6 +691,27 @@ pub enum Request {
     NearbyBlocked,
     NearbyReportText {
         id: String,
+    },
+    /// Ask to chat (docs/ask-to-chat-contract.md). Owner commands only; never in `AppOperation`.
+    NearbyAsk {
+        author: String,
+    },
+    NearbyAsks,
+    NearbyAskAnswer {
+        id: String,
+        answer: NearbyAskAnswerKind,
+    },
+    NearbyAskSaved {
+        id: String,
+    },
+    NearbyAskDismiss {
+        id: String,
+    },
+    NearbyAskReportText {
+        id: String,
+    },
+    NearbySetAsksAllowed {
+        on: bool,
     },
     /// E-121: set the person's own card name used for pairing codes, links, requests and
     /// challenges. Kept in memory only; the app sets it after every node start and on change.
@@ -702,6 +776,14 @@ pub enum Request {
     InternetPendingCancel {
         public_key: PublicKey,
     },
+}
+
+/// The person's answer to an incoming Ask-to-chat request (`docs/ask-to-chat-contract.md`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NearbyAskAnswerKind {
+    Yes,
+    NotNow,
 }
 
 #[derive(Serialize, Deserialize)]

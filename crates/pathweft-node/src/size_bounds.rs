@@ -1524,3 +1524,124 @@ fn the_worst_conversations_answer_stays_bounded_at_the_most_contacts() {
         "conversations answer {bytes} bytes exceeds 4 MiB"
     );
 }
+
+/// Step P2 (large-items design section 4.2): the measured size of one 3,072-byte item
+/// piece through every route an envelope can take. The piece payload is the P1 format
+/// (`Payload::ItemPiece { item_id, index, data }`, data the URL-safe-no-pad base64 of
+/// the AEAD-sealed piece), built here as JSON of exactly that shape and sealed through
+/// the same protected-content overhead a real seal pays (measured below from a small
+/// real seal), because the item format itself lands in P1. Typical rows use the
+/// pseudo-random ciphertext of [`typical`]; worst rows use all-`255` ciphertext (three
+/// decimal digits plus a comma per byte in the envelope JSON).
+#[test]
+fn item_piece_sizes_through_every_route() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use pathweft_core::internet::carrier::{MAX_SIZE as CARRIER_MAX, encode_carrier};
+
+    let (a, b) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+    // Protected-content overhead: everything `Identity::seal` adds around the payload
+    // JSON (domain, version, ids, source, destination). Fixed lengths, measured here.
+    let probe_payload = Payload::Text {
+        text: "x".into(),
+        reply: None,
+    };
+    let probe = a.seal(b.public_key(), probe_payload.clone()).unwrap();
+    let overhead = probe.ciphertext.len() - 16 - serde_json::to_vec(&probe_payload).unwrap().len();
+    eprintln!("protected content overhead {overhead}");
+    assert_eq!(overhead, 252);
+
+    let item_id = Uuid::from_u128(1);
+    let piece = |data_len: usize, index: u32, fill: fn(usize) -> Vec<u8>| {
+        // Sealed piece: plaintext plus the 16-byte AEAD tag, then base64url-no-pad.
+        let sealed = fill(data_len + 16);
+        let data = URL_SAFE_NO_PAD.encode(&sealed);
+        let payload_json = serde_json::json!({
+            "kind": "item_piece",
+            "item_id": item_id.to_string(),
+            "index": index,
+            "data": data,
+        })
+        .to_string()
+        .len();
+        let plaintext = overhead + payload_json;
+        let ciphertext = plaintext + 16;
+        let envelope = envelope_with(&a, &b, fill(ciphertext));
+        (
+            payload_json,
+            plaintext,
+            ciphertext,
+            json_len(&envelope),
+            envelope,
+        )
+    };
+
+    let (payload_len, plaintext, ciphertext, typical_json, typical_env) = piece(3072, 0, typical);
+    let (_, _, _, worst_json, worst_env) = piece(3072, 0, worst);
+    eprintln!(
+        "full piece: payload_json={payload_len} plaintext={plaintext} ciphertext={ciphertext} envelope_json_typical={typical_json} envelope_json_worst={worst_json} sealed_hop_typical={} carrier={}",
+        typical_json + 48 + 15,
+        encode_carrier(&typical_env).unwrap().len()
+    );
+    // Pinned measurements (28 December 2026): sealed piece 3,088 bytes, 4,118 base64
+    // characters, payload JSON 4,208, plaintext 4,460, envelope ciphertext 4,476.
+    assert_eq!((payload_len, plaintext, ciphertext), (4208, 4460, 4476));
+    assert_eq!((typical_json, worst_json), (16288, 18258));
+    assert_eq!(encode_carrier(&typical_env).unwrap().len(), 4585);
+    // The piece must fit where a text fits: the 32 KiB frame and the discovery hop
+    // (worst-case digits included), and its plaintext must seal at all.
+    assert_eq!(plaintext + 16, ciphertext);
+    assert!(plaintext <= MAX_PLAINTEXT_BYTES, "{plaintext}");
+    assert!(typical_json <= wire::MAX_FRAME_BYTES, "{typical_json}");
+    assert!(worst_json <= wire::MAX_FRAME_BYTES, "{worst_json}");
+    assert!(typical_json <= HOP_ENVELOPE_JSON_BYTES, "{typical_json}");
+    assert!(worst_json <= HOP_ENVELOPE_JSON_BYTES, "{worst_json}");
+    assert!(encode_carrier(&typical_env).unwrap().len() <= CARRIER_MAX);
+    assert!(encode_carrier(&worst_env).unwrap().len() <= CARRIER_MAX);
+    // Over the relay bulk threshold on a relaying phone (design section 4.6), while an
+    // ordinary maximum text stays under it.
+    let threshold = crate::protected::RELAY_BULK_THRESHOLD_BYTES;
+    assert!(typical_json > threshold, "{typical_json} vs {threshold}");
+    assert!(worst_json > threshold, "{worst_json} vs {threshold}");
+    let text_env = a
+        .seal(
+            b.public_key(),
+            Payload::Text {
+                text: "a".repeat(MAX_TEXT_BYTES),
+                reply: None,
+            },
+        )
+        .unwrap();
+    assert!(json_len(&text_env) <= threshold, "{}", json_len(&text_env));
+
+    // A piece is never wrapped or deposited, and must not fit there by accident: the
+    // redelivery wrapper and the sealed mailbox copy both refuse it (measured).
+    let wrapped = a.seal(
+        b.public_key(),
+        Payload::Redelivery {
+            packet: typical_env.clone(),
+        },
+    );
+    eprintln!("full piece redelivery wrapper: {wrapped:?}");
+    assert!(matches!(wrapped, Err(Error::InvalidText)));
+    let deposit = Deposit::new(relay(), Uuid::new_v4(), b.public_key(), &typical_env);
+    eprintln!(
+        "full piece mailbox copy: {}",
+        match &deposit {
+            Ok(d) => format!("sealed {}", d.copy.sealed.len()),
+            Err(e) => format!("refused ({e})"),
+        }
+    );
+    assert!(
+        deposit.is_err(),
+        "a piece must not fit a sealed mailbox copy"
+    );
+
+    // The largest photo (200 KiB + 6 KiB thumbnail = 69 pieces: 68 full, last 2,048
+    // bytes) on the wire, typical digits.
+    let (_, _, _, last_json, _) = piece(2048, 68, typical);
+    let total = 68 * typical_json + last_json;
+    eprintln!(
+        "largest photo: 69 pieces, envelope JSON typical total {total} (last piece {last_json})"
+    );
+    assert_eq!((last_json, total), (11424, 1_119_008));
+}

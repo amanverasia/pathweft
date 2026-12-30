@@ -56,9 +56,9 @@ class LinkTestNodeTest {
                     if (n <= 0) break
                     if (air.deadFrom !== name.first) to.outputStream.write(bytes, 0, n)
                 }
-                name.first.closed.add(name.second)
                 from.close()
                 to.close()
+                name.first.closed.add(name.second) // only now does its node know
             }
         }
     }
@@ -162,6 +162,49 @@ class LinkTestNodeTest {
             assertFalse(ended.getBoolean("open"))
             assertTrue(ended.getBoolean("other_link_remained"))
         }
+    }
+
+    /** Hand one frame over, as the radio does. */
+    private fun frame(from: RawPipeStream, to: RawPipeStream) {
+        val bytes = ByteArray(8_192)
+        val n = from.inputStream.read(bytes)
+        assertTrue("a frame to hand over", n > 0)
+        to.outputStream.write(bytes, 0, n)
+    }
+
+    /** The other end's hello reaches the closer before its own has left: it must still go out. */
+    @Test fun closingASpareStillSendsWhatWasQueued() {
+        val a = Phone(10); val b = Phone(20)
+        val a1 = a.open("a1"); val b1 = b.open("b1")
+        frame(a1, b1); frame(b1, a1)
+        val a2 = a.open("a2"); val b2 = b.open("b2")
+        frame(b2, a2) // a closes a2 now, with its own hello still waiting to be sent
+        val bytes = ByteArray(8_192)
+        while (true) {
+            val n = a2.inputStream.read(bytes)
+            if (n <= 0) break
+            b2.outputStream.write(bytes, 0, n)
+        }
+        a2.close(); b2.close()
+        for (phone in listOf(a, b)) {
+            val ended = phone.node.linkRecords(0).getJSONObject(0)
+            assertFalse(ended.getBoolean("open"))
+            assertTrue("phone ${phone.run}", ended.getBoolean("other_link_remained"))
+        }
+    }
+
+    /** Nothing takes what is queued for the spare: it ends all the same. */
+    @Test fun aSpareOnAStuckLinkEndsWithinAFixedTime() {
+        val a = Phone(10); val b = Phone(20)
+        val a1 = a.open("a1"); val b1 = b.open("b1")
+        frame(a1, b1); frame(b1, a1)
+        a.open("a2"); val b2 = b.open("b2")
+        frame(b2, a.pipes.getValue("a2"))
+        now += 3_000
+        a.node.tick()
+        val ended = a.node.linkRecords(0).getJSONObject(0)
+        assertFalse(ended.getBoolean("open"))
+        assertTrue(ended.getBoolean("other_link_remained"))
     }
 
     @Test fun aBurstIsCountedAsWhatItSends() {

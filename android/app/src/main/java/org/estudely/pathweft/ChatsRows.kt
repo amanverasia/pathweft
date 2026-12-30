@@ -402,7 +402,11 @@ internal class ChatNeedRow(context: Context, private val look: Look, private val
         this.item = item
         text.showText(item.text)
         button.showLabel(item.button)
-        button.id = if (item.action == ChatAction.REVIEW_INVITATIONS) R.id.inbox_invites else View.NO_ID
+        button.id = when (item.action) {
+            ChatAction.REVIEW_INVITATIONS -> R.id.inbox_invites
+            ChatAction.REVIEW_NEARBY_ASKS -> R.id.inbox_nearby_asks
+            else -> View.NO_ID
+        }
     }
 }
 

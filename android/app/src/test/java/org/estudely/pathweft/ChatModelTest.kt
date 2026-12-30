@@ -62,10 +62,11 @@ class ChatModelTest {
     private fun personal(
         page: GroupChat.Page? = GroupChat.Page(emptyList(), null), person: ChatPersonReach? = null, running: Boolean = true,
         opened: Set<String> = emptySet(), older: Boolean = false, newer: Boolean = false, is24Hour: Boolean = true,
-        paging: Boolean = false,
+        paging: Boolean = false, photos: List<PhotoItem> = emptyList(), photoUntilMs: Long = Long.MAX_VALUE,
     ) = ChatModel.build(ChatInput(id = anna, group = false, name = "Anna", me = me, names = names, page = page, running = running,
         person = person, opened = opened, older = older, newer = newer, paging = paging, nowMs = now,
-        times = ChatTimes(zone, Locale.ENGLISH, is24Hour), internet = InternetModel()), ChatXmlTexts)
+        times = ChatTimes(zone, Locale.ENGLISH, is24Hour), internet = InternetModel(), photos = photos,
+        photoUntilMs = photoUntilMs), ChatXmlTexts)
 
     /** The node said that Anna has no path now. */
     private val noPath = ChatPersonReach(null, false, null)
@@ -73,10 +74,10 @@ class ChatModelTest {
     private fun inGroup(
         page: GroupChat.Page? = GroupChat.Page(emptyList(), null), members: ChatGroupReach? = null, opened: Set<String> = emptySet(),
         alone: Boolean = false, earlier: Int = 0, older: Boolean = false, newer: Boolean = false, holdHint: Boolean = false,
-        internet: InternetModel = InternetModel(),
+        internet: InternetModel = InternetModel(), photos: List<PhotoItem> = emptyList(), photoUntilMs: Long = Long.MAX_VALUE,
     ) = ChatModel.build(ChatInput(id = group, group = true, name = "Lake trip", me = me, names = names, page = page, running = true,
         members = members, opened = opened, alone = alone, nowMs = now, times = times, earlier = earlier, older = older,
-        newer = newer, internet = internet, holdHint = holdHint), ChatXmlTexts)
+        newer = newer, internet = internet, holdHint = holdHint, photos = photos, photoUntilMs = photoUntilMs), ChatXmlTexts)
 
     private fun returnedChat(gaps: String? = null): List<String> {
         val result = JSONObject().put("messages", org.json.JSONArray().apply {
@@ -113,6 +114,124 @@ class ChatModelTest {
 
     @Test fun returnBeforeAnyNewPostIsAtTheEnd() {
         assertEquals(listOf("m1", "m2", "m3", "gap"), returnedChat("[3]"))
+    }
+
+    // Photos among the texts by created_ms (review point 1).
+
+    private fun photo(id: String, mine: Boolean, createdMs: Long) =
+        PhotoItem(id, mine, if (mine) "Anna" else "Anna", PhotoStatus.SENT, 100, 800, 600, createdMs = createdMs)
+
+    private fun kinds(items: List<ChatItem>): List<String> = items.map {
+        when (it) {
+            is ChatItem.Say -> "say:${it.id}"
+            is ChatItem.Photo -> "photo:${it.id}"
+            is ChatItem.Note -> "note:${it.key}"
+            else -> "other:${it.key}"
+        }
+    }
+
+    @Test fun photosStandAmongTextsByTheirTime() {
+        val t0 = ms("2026-12-16T12:00:00Z")
+        val p = page(
+            message("m1", me, "2026-12-16T12:00:00Z"),
+            message("m2", anna, "2026-12-16T12:10:00Z"),
+            message("m3", me, "2026-12-16T12:20:00Z"),
+        )
+        val items = personal(page = p, older = true, photos = listOf(
+            photo("pa", false, t0 + 1_300_000),         // newer than the last text: still this (newest) page
+            photo("pb", true, t0 + 60_000),           // between m1 and m2
+            photo("pc", false, t0 + 900_000),         // between m2 and m3
+            photo("pz", false, 0),                    // no time: at the end, as before
+            photo("before", false, t0 - 60_000),      // older than the first text: the older page's
+        )).items
+        assertEquals(
+            listOf("say:m1", "photo:pb", "say:m2", "photo:pc", "say:m3", "photo:pa", "photo:pz"),
+            kinds(items).filter { it.startsWith("say:") || it.startsWith("photo:") },
+        )
+    }
+
+    @Test fun anOlderPageShowsOnlyItsOwnPhotos() {
+        val p = page(message("m1", me, "2026-12-16T12:00:00Z"))
+        // The oldest page has no lower bound: a photo before its first text still shows here.
+        val oldest = personal(page = p, newer = true, photoUntilMs = ms("2026-12-16T13:00:00Z"), photos = listOf(
+            photo("old", false, ms("2026-12-16T11:00:00Z")),
+            photo("same", false, ms("2026-12-16T12:00:00Z")),
+            photo("after", false, ms("2026-12-16T13:30:00Z")),
+        )).items
+        assertEquals(listOf("old", "same"), oldest.filterIsInstance<ChatItem.Photo>().map { it.id })
+    }
+
+    /** A chat of texts in the order the node keeps them. */
+    private fun texts(times: List<Long>) = times.mapIndexed { n, time -> GroupChat.Message("m$n", anna, time, "Text $n", false) }
+
+    /** The page at [start] as the node cuts it. */
+    private fun cut(all: List<GroupChat.Message>, start: Int): GroupChat.Page {
+        val end = (all.size - start).coerceAtLeast(0)
+        val first = (end - GroupChat.PAGE).coerceAtLeast(0)
+        return GroupChat.Page(all.subList(first, end), if (first > 0) start + GroupChat.PAGE else null)
+    }
+
+    /** The photos the screen shows on the page at [start], with the border read as the activity reads it. */
+    private fun shownAt(all: List<GroupChat.Message>, start: Int, photos: List<PhotoItem>, group: Boolean): List<String> {
+        val page = cut(all, start)
+        val newer = GroupChat.newerStart(start)?.let { cut(all, it) }
+        val until = newer?.let { GroupChat.photoBorder(it) } ?: Long.MAX_VALUE
+        val items = if (group) inGroup(page, older = page.older != null, newer = start > 0, photos = photos, photoUntilMs = until).items
+            else personal(page = page, older = page.older != null, newer = start > 0, photos = photos, photoUntilMs = until).items
+        // Nothing of the newer page is shown.
+        assertEquals(page.messages.map { it.id }, items.filterIsInstance<ChatItem.Say>().map { it.id })
+        return items.filterIsInstance<ChatItem.Photo>().map { it.id }
+    }
+
+    private fun walk(all: List<GroupChat.Message>, photos: List<PhotoItem>, group: Boolean): List<String> =
+        (0 until maxOf(1, all.size) step GroupChat.PAGE).flatMap { shownAt(all, it, photos, group) }
+
+    /** A photo before, at and after every text, among them both sides of every page border, and one without a time. */
+    private fun around(all: List<GroupChat.Message>) = all.flatMapIndexed { n, message ->
+        listOf(photo("before$n", false, message.timeMs - 1), photo("at$n", false, message.timeMs),
+            photo("after$n", false, message.timeMs + 1))
+    } + photo("zero", false, 0)
+
+    /** Every page of one-to-one and group chats, as texts keep arriving: each photo on exactly one. */
+    @Test fun everyPhotoLandsOnExactlyOnePage() {
+        for (size in listOf(1, 32, 33, 64, 70, 73, 100)) for (group in listOf(false, true)) {
+            val all = texts((0 until size).map { 1_000L + it * 10 })
+            val photos = around(all)
+            assertEquals("$size texts, group $group", photos.map { it.id }.sorted(), walk(all, photos, group).sorted())
+        }
+    }
+
+    @Test fun textsWithEqualTimesAtABorderLoseNoPhoto() {
+        // The last text of the older page and the first of the newer one share a time.
+        val all = texts((0 until 70).map { 1_000L + (if (it == 38) 37 else it) * 10 })
+        val photos = listOf(photo("same", false, 1_370), photo("next", false, 1_371))
+        for (group in listOf(false, true)) assertEquals(listOf("next", "same"), walk(all, photos, group).sorted())
+        assertEquals("the border time belongs to the newer page", listOf("same", "next"), shownAt(all, 0, photos, false))
+    }
+
+    /** A group keeps the order of writing: a text fetched late stands above texts that arrived before it. */
+    @Test fun aLateTextAtTheTopOfAGroupPageLosesNoPhoto() {
+        val times = (0 until 70).map { 1_000L + it * 10 }.toMutableList()
+        times[38] = 5_000 // the first text of the newest page arrived last
+        times[10] = 4_000 // and one in the middle of an older page
+        val all = texts(times)
+        val photos = around(texts((0 until 70).map { 1_000L + it * 10 })) + photo("latest", false, 6_000)
+        assertEquals(photos.map { it.id }.sorted(), walk(all, photos, group = true).sorted())
+    }
+
+    @Test fun theEndPagesHaveNoOuterBorder() {
+        val all = texts((0 until 70).map { 1_000L + it * 10 })
+        val photos = listOf(photo("long-before", false, 1), photo("long-after", false, 1_000_000))
+        assertEquals(listOf("long-after"), shownAt(all, 0, photos, false))
+        assertEquals(listOf("long-before"), shownAt(all, 64, photos, false))
+        assertEquals(emptyList<String>(), shownAt(all, 32, photos, false))
+        assertEquals(listOf("long-after", "long-before"), walk(emptyList(), photos, false).sortedBy { it })
+    }
+
+    @Test fun aPhotoOnlyChatHasNoEmptyNote() {
+        val items = personal(photos = listOf(photo("p1", false, ms("2026-12-16T12:00:00Z")))).items
+        assertTrue(items.filterIsInstance<ChatItem.Photo>().isNotEmpty())
+        assertTrue(items.filterIsInstance<ChatItem.Note>().none { it.text == ChatXmlTexts.text(ChatMsg.EMPTY) })
     }
 
     private fun gapKeys(count: Int, gaps: String): List<String> {

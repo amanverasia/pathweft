@@ -267,6 +267,18 @@ internal object GroupChat {
         val incoming: List<String>? = null,
     )
 
+    /** The texts on one chat page, as the node cuts it: [start] counts from the newest one. */
+    const val PAGE = 32
+
+    /** Where the next newer page of the page at [start] begins; null for the newest page. */
+    fun newerStart(start: Int): Int? = if (start > 0) maxOf(0, start - PAGE) else null
+
+    /**
+     * The time where the photos of a page begin, and those of the next older page end: its earliest text. That is its
+     * first text, except in a group, where one fetched late stands above older ones. Null when no text has a time.
+     */
+    fun photoBorder(page: Page): Long? = page.messages.filter { it.timeMs > 0 }.minOfOrNull { it.timeMs }
+
     fun page(result: JSONObject, start: Int): Page {
         val rows = result.getJSONArray("messages")
         val messages = (0 until rows.length()).mapNotNull { index ->

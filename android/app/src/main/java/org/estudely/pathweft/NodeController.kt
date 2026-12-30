@@ -69,6 +69,7 @@ object NodeController {
     private val chats by lazy {
         ChatCenter(app, { native("personal_messages") }, { chatRequest(it) },
             { native("request", JSONObject().put("command", "group_invitations")) },
+            photoArrivals = PhotoArrivalStore(app), blockedIds = { blockedNodeIds() },
             contactNames = {
                 // The owner's names for contacts, by node ID (as the Chats list shows them); runs on the worker.
                 val saved = ContactNames.read(app)
@@ -533,6 +534,7 @@ object NodeController {
             if (running && events != null && events.length() > 0) {
                 val extras = runCatching { chats.onEvents(publicIdentity.getString("id"), events) }
                     .getOrDefault(emptyMap())
+                runCatching { NearbyAskBridge.onEvents(app, events) }
                 // Reply links and reactions (0.3.23) refresh the open chat only; nothing else follows.
                 extras.forEach { (key, dropped) -> runCatching { chatExtrasListener?.invoke(key, dropped) } }
             }
@@ -851,7 +853,9 @@ object NodeController {
             val live = if (running) native("request", JSONObject().put("command", "add_contact").put("public_key", key))
                 else JSONObject().put("ok", true).put("result", JSONObject().put("added", !known))
             if (live.optBoolean("ok")) {
-                updateSettings(updated)
+                if (!updateSettings(updated)) {
+                    return JSONObject().put("ok", false).put("error", "the contact settings could not be saved")
+                }
                 if (running) {
                     val sync = syncMailboxLabelsIfActive()
                     val liveResult = live.optJSONObject("result")
@@ -910,7 +914,43 @@ object NodeController {
             runCatching { runPairSavingPass(retry = true) }
         }
         refreshSessions()
+        runCatching { refreshNearbyAsks() }
     }
+
+    private var nearbyAsksCheckedAt = 0L
+    private var nearbyAsksLoadedRev = -1L
+    private var nearbyAsksSupported: Boolean? = null
+
+    /**
+     * Background sync of `nearby_asks`: recovers `contact_saved: false` rows after a restart or lost
+     * event and clears/updates the silent request notice. Runs on the worker; stops probing an older
+     * node once it answers with `unknown variant`.
+     */
+    private fun refreshNearbyAsks() {
+        if (!running || NearbyNodes.override != null || !NearbyPrefs.nearbyOn(app)) return
+        if (nearbyAsksSupported == false) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (!NearbyAskModel.shouldRefresh(
+                loadedRevision = nearbyAsksLoadedRev,
+                eventRevision = NearbyAskBridge.eventRevision,
+                lastFetchMs = nearbyAsksCheckedAt,
+                nowMs = now,
+                pollMs = NEARBY_ASKS_POLL_MS,
+            )) return
+        nearbyAsksCheckedAt = now
+        val response = native("request", JSONObject().put("command", "nearby_asks"))
+        if (!response.optBoolean("ok")) {
+            val err = response.optString("error")
+            if (NearbyAnswer.Failed(NearbyError.of(err), err).definitive) nearbyAsksSupported = false
+            return
+        }
+        nearbyAsksSupported = true
+        val page = NearbyAsksPage.parse(response.optJSONObject("result")) ?: return
+        nearbyAsksLoadedRev = page.revision
+        NearbyAskBridge.handlePage(app, page)
+    }
+
+    private val NEARBY_ASKS_POLL_MS = 15_000L
 
     fun poll() {
         if (worker.activeCount != 0 || worker.queue.isNotEmpty() || !polling.compareAndSet(false, true)) return
@@ -983,6 +1023,15 @@ object NodeController {
      * [submit] instead where it has a case of its own: those also keep the saved settings in step. [done] runs on the
      * worker; a stopped network, a busy worker or a refusal give `{"ok":false,"error":…}`.
      */
+    /** Called after the node deleted one photo (or all photos): clear the chat-list arrival memory. */
+    internal fun photoDeleted(itemId: String) {
+        if (::app.isInitialized) runCatching { chats.photoDeleted(itemId) }
+    }
+
+    internal fun photosDeleted() {
+        if (::app.isInitialized) runCatching { chats.photosDeleted() }
+    }
+
     internal fun ask(command: String, payload: JSONObject = JSONObject(), done: (JSONObject) -> Unit) {
         try {
             worker().execute {
@@ -1129,6 +1178,16 @@ object NodeController {
     internal fun groupPostPending(group: String): Boolean {
         val pending = pendingPosts[group] ?: return false
         return synchronized(pending) { !pending.callbackDone }
+    }
+
+    /** Photos seen on screen (point 2): kept with the arrivals, no native call. */
+    internal fun markPhotosRead(key: ChatKey, ids: Set<String>) {
+        runCatching { chats.markPhotosRead(key, ids) }
+    }
+
+    /** A just-sent item previews in the chat list (point 4); runs on the caller's worker. */
+    internal fun recordOwnPhoto(key: ChatKey, id: String, kind: String) {
+        runCatching { chats.recordOwnItem(key, id, kind) }
     }
 
     internal fun markRead(key: ChatKey, ids: Set<String>, retained: List<String>? = null): Boolean {
@@ -1582,6 +1641,7 @@ object NodeController {
         ChatNotifications.cancelPendingConnected(app)
         val apps = try { AppAccess.removeContact(app, id) } catch (_: Exception) { -1 }
         ContactNames.save(app, key, null, now = true)
+        runCatching { NearbyPrefs.clearMetInNearby(app, key, id) }
         saveRestartState(restartState.answered(id), now = true)
         runCatching { chats.forget(ChatKey(id, false)) }
         if (!node || !running) return DeletionEnd(apps, null, null)
@@ -1635,6 +1695,9 @@ object NodeController {
             if (running) {
                 synchronized(history) { history.clear() }
                 sessionsDirty = true
+                nearbyAsksSupported = null
+                nearbyAsksLoadedRev = -1L
+                nearbyAsksCheckedAt = 0L
                 handOverLegacyLabelMap()
                 // The sync may take back the label of a contact who left the settings: only once they are on disk.
                 if (saved) syncMailboxLabelsIfActive()
@@ -1734,7 +1797,14 @@ object NodeController {
                     else native("start", JSONObject(settings())).also {
                         running = it.optBoolean("ok")
                         if (running) asked?.let(wish::networkStarted)
-                        if (running) { synchronized(history) { history.clear() }; sessionsDirty = true }
+                        if (running) {
+                            synchronized(history) { history.clear() }
+                            sessionsDirty = true
+                            nearbyAsksSupported = null
+                            nearbyAsksLoadedRev = -1L
+                            nearbyAsksCheckedAt = 0L
+                            NearbyAskBridge.saver(app).clear()
+                        }
                         // Apps uninstalled while the network was stopped (or before the process started).
                         if (running) { pairSetOwnNameNow(); startInternet(); applyRemovedApps(); handOverLegacyLabelMap(); runCatching { finishDeletions() } }
                         // E-121: after every node start, save and acknowledge any pairing rows the app never saved.
@@ -1820,6 +1890,8 @@ object NodeController {
                         native("mailbox_redeem", request)
                     }
                 }
+                // Photos (contract): `item_send` is a bridge operation of its own, not a `request` command.
+                "item_send" -> native("item_send", payload)
                 "mailbox_add_label", "mailbox_list_labels" -> {
                     check(running) { "Start the network first" }
                     native("request", JSONObject(payload.toString()).put("command", operation))

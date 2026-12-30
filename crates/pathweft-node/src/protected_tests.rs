@@ -2380,6 +2380,570 @@ async fn a_frame_the_engine_does_not_read_counts_on_arrival_and_after_its_handli
     a.stop().await;
 }
 
+// --- Bulk lane (large-items design section 4.6, step P2) ---
+
+/// A stream whose every write takes `delay`, so a test can queue frames while one is
+/// still being written, as on a slow Bluetooth link.
+struct SlowWrite<S> {
+    inner: S,
+    delay: Duration,
+    sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for SlowWrite<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for SlowWrite<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let delay = self.delay;
+        let sleep = self
+            .sleep
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(delay)));
+        match sleep.as_mut().poll(cx) {
+            std::task::Poll::Ready(()) => {
+                self.sleep = None;
+                std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// One protected pair over an in-memory duplex: side A writes slowly through `handle`,
+/// side B records every frame with the time it arrived. Returns the handle, the
+/// arrivals, and the two writer tasks (aborted by the caller at the end).
+async fn slow_pair(
+    delay: Duration,
+    with_bulk: bool,
+) -> (
+    OutboundHandle,
+    Arc<Mutex<Vec<(String, std::time::Instant)>>>,
+    tokio::task::JoinHandle<DuplexOutcome>,
+    tokio::task::JoinHandle<DuplexOutcome>,
+) {
+    slow_pair_mode(delay, with_bulk, false).await
+}
+
+async fn slow_pair_mode(
+    delay: Duration,
+    with_bulk: bool,
+    bulk_closed: bool,
+) -> (
+    OutboundHandle,
+    Arc<Mutex<Vec<(String, std::time::Instant)>>>,
+    tokio::task::JoinHandle<DuplexOutcome>,
+    tokio::task::JoinHandle<DuplexOutcome>,
+) {
+    let (a_io, b_io) = tokio::io::duplex(1 << 16);
+    let (a_side, b_side) = tokio::join!(
+        ProtectedStream::handshake_as(
+            SlowWrite {
+                inner: a_io,
+                delay,
+                sleep: None,
+            },
+            AdapterRole::Initiator,
+            LinkAuthConfig::anonymous(None),
+        ),
+        ProtectedStream::handshake_as(
+            b_io,
+            AdapterRole::Responder,
+            LinkAuthConfig::anonymous(None)
+        ),
+    );
+    let a_side = a_side.unwrap();
+    let b_side = b_side.unwrap();
+    let (a_stream, a_session) = a_side.into_parts();
+    let (b_stream, b_session) = b_side.into_parts();
+    let arrivals: Arc<Mutex<Vec<(String, std::time::Instant)>>> = Arc::default();
+    let seen = arrivals.clone();
+    let (b_tx, b_rx) = mpsc::channel(LINK_SEND_QUEUE);
+    let (b_bulk_tx, b_bulk_rx) = mpsc::channel(LINK_BULK_SEND_QUEUE);
+    let (b_shutdown_tx, shutdown_b) = watch::channel(false);
+    // The senders and the shutdown sender stay alive inside the task: dropping them
+    // would end B's writer at once.
+    let b_task = tokio::spawn(async move {
+        let _keepalive = (b_tx, b_bulk_tx, b_shutdown_tx);
+        run_duplex_link(
+            b_stream,
+            b_session,
+            b_rx,
+            LaneReceivers {
+                bulk: Some(b_bulk_rx),
+                low: None,
+            },
+            Duration::from_secs(2),
+            shutdown_b,
+            move |frame| {
+                let seen = seen.clone();
+                Box::pin(async move {
+                    seen.lock().unwrap().push((
+                        String::from_utf8_lossy(&frame).into_owned(),
+                        std::time::Instant::now(),
+                    ));
+                })
+            },
+        )
+        .await
+    });
+    let (tx, rx) = mpsc::channel(LINK_SEND_QUEUE);
+    let context = LinkContext::new(LinkBinding::for_test(3));
+    let (handle, bulk_rx) = if bulk_closed {
+        // The writer gets a bulk lane whose senders are already gone: the lane
+        // is over, the link is not (review point 7).
+        let (bulk_tx, bulk_rx) = mpsc::channel(LINK_BULK_SEND_QUEUE);
+        drop(bulk_tx);
+        (
+            OutboundHandle::new(1, None, tx.clone(), Duration::from_secs(5), context),
+            LaneReceivers {
+                bulk: Some(bulk_rx),
+                low: None,
+            },
+        )
+    } else if with_bulk {
+        let (bulk_tx, bulk_rx) = mpsc::channel(LINK_BULK_SEND_QUEUE);
+        (
+            OutboundHandle::new_with_bulk(
+                1,
+                None,
+                tx.clone(),
+                bulk_tx,
+                Duration::from_secs(5),
+                context,
+            ),
+            LaneReceivers {
+                bulk: Some(bulk_rx),
+                low: None,
+            },
+        )
+    } else {
+        (
+            OutboundHandle::new(1, None, tx.clone(), Duration::from_secs(5), context),
+            LaneReceivers::default(),
+        )
+    };
+    // The handle's own senders keep both lanes open; this extra clone is not needed.
+    drop(tx);
+    let (a_shutdown_tx, shutdown_a) = watch::channel(false);
+    let a_task = tokio::spawn(async move {
+        let _keepalive = a_shutdown_tx;
+        run_duplex_link(
+            a_stream,
+            a_session,
+            rx,
+            bulk_rx,
+            Duration::from_secs(2),
+            shutdown_a,
+            |_frame| Box::pin(async {}),
+        )
+        .await
+    });
+    (handle, arrivals, a_task, b_task)
+}
+
+#[tokio::test]
+async fn bulk_lane_text_overtakes_queued_bulk_and_bulk_paces_itself() {
+    let delay = Duration::from_millis(40);
+    let (handle, arrivals, a_task, b_task) = slow_pair(delay, true).await;
+    // First bulk frame starts (slowly) writing.
+    let first = handle.queue_bulk_frame(b"bulk-1".to_vec());
+    sleep(Duration::from_millis(10)).await;
+    // One more bulk frame may wait (room for one), then a text is queued.
+    let second = handle.queue_bulk_frame(b"bulk-2".to_vec());
+    let text = handle.queue_frame(b"text-1".to_vec());
+    timeout(Duration::from_secs(5), first)
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(5), text)
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(5), second)
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        while arrivals.lock().unwrap().len() < 3 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let seen = arrivals.lock().unwrap().clone();
+    let order: Vec<&str> = seen.iter().map(|(frame, _)| frame.as_str()).collect();
+    assert_eq!(order, ["bulk-1", "text-1", "bulk-2"], "{seen:?}");
+    // The text waited only for the bulk frame already being written plus its own write,
+    // while the second bulk also waited its own write time again (the half-time rule).
+    let text_gap = seen[1].1.duration_since(seen[0].1);
+    let bulk_gap = seen[2].1.duration_since(seen[0].1);
+    assert!(
+        text_gap < delay * 2,
+        "text waited {text_gap:?} behind bulk frames"
+    );
+    assert!(
+        bulk_gap >= delay * 3 / 2,
+        "second bulk frame came after only {bulk_gap:?}: no half-time wait"
+    );
+    a_task.abort();
+    b_task.abort();
+}
+
+#[tokio::test]
+async fn normal_frames_without_a_bulk_lane_behave_as_before() {
+    // A phone without items: no bulk lane is ever fed (and the writer has none), so
+    // frames keep their order and their old timing — no pacing gaps appear.
+    let delay = Duration::from_millis(30);
+    let (handle, arrivals, a_task, b_task) = slow_pair(delay, false).await;
+    let mut pending = Vec::new();
+    for n in 1..=4 {
+        pending.push(handle.queue_frame(format!("text-{n}").into_bytes()));
+    }
+    for frame in pending {
+        timeout(Duration::from_secs(5), frame)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    // Even a bulk-queued frame on a lane-less handle is just the next normal frame.
+    let fifth = handle.queue_bulk_frame(b"text-5".to_vec());
+    timeout(Duration::from_secs(5), fifth)
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        while arrivals.lock().unwrap().len() < 5 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let seen = arrivals.lock().unwrap().clone();
+    let order: Vec<&str> = seen.iter().map(|(frame, _)| frame.as_str()).collect();
+    assert_eq!(
+        order,
+        ["text-1", "text-2", "text-3", "text-4", "text-5"],
+        "{seen:?}"
+    );
+    for pair in seen.windows(2) {
+        let gap = pair[1].1.duration_since(pair[0].1);
+        assert!(
+            gap < delay * 2,
+            "gap {gap:?} between normal frames grew; pacing must not touch them"
+        );
+    }
+    a_task.abort();
+    b_task.abort();
+}
+
+#[tokio::test]
+async fn bulk_lane_holds_one_frame_and_relay_size_chooses_the_lane() {
+    let (tx, mut normal_rx) = mpsc::channel(LINK_SEND_QUEUE);
+    let (bulk_tx, mut bulk_rx) = mpsc::channel(LINK_BULK_SEND_QUEUE);
+    let context = LinkContext::new(LinkBinding::for_test(9));
+    let handle =
+        OutboundHandle::new_with_bulk(1, None, tx, bulk_tx, Duration::from_secs(5), context);
+    // Room for one bulk frame: the next one is refused at once and never queued.
+    let _first = handle.queue_bulk_frame(vec![1]);
+    let second = handle.queue_bulk_frame(vec![2]);
+    let err = timeout(Duration::from_secs(2), second)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(err.to_string().contains("bulk send queue is full"), "{err}");
+    match bulk_rx.try_recv().unwrap() {
+        Queued::Frame { bytes, .. } => assert_eq!(bytes, vec![1]),
+        Queued::Close => panic!("unexpected close"),
+    }
+    // Relayed frames: at the threshold the normal lane, over it the bulk lane.
+    assert!(!relay_frame_is_bulk(&vec![0; RELAY_BULK_THRESHOLD_BYTES]));
+    assert!(relay_frame_is_bulk(&vec![
+        0;
+        RELAY_BULK_THRESHOLD_BYTES + 1
+    ]));
+    let _small = handle.queue_relay_frame(vec![0; RELAY_BULK_THRESHOLD_BYTES]);
+    let _large = handle.queue_relay_frame(vec![0; RELAY_BULK_THRESHOLD_BYTES + 1]);
+    match normal_rx.try_recv().unwrap() {
+        Queued::Frame { bytes, .. } => assert_eq!(bytes.len(), RELAY_BULK_THRESHOLD_BYTES),
+        Queued::Close => panic!("unexpected close"),
+    }
+    match bulk_rx.try_recv().unwrap() {
+        Queued::Frame { bytes, .. } => assert_eq!(bytes.len(), RELAY_BULK_THRESHOLD_BYTES + 1),
+        Queued::Close => panic!("unexpected close"),
+    }
+}
+
+/// Step P4 relay switch: a phone relaying frames that carry no items sends the same
+/// bytes in the same order as before the bulk lane existed (frames at or below the
+/// threshold take the normal queue exactly as they did).
+#[tokio::test]
+async fn relayed_frames_arrive_unchanged_in_order() {
+    let (mut a, mut b, mut c) = (
+        TestPeer::new("RA"),
+        TestPeer::new("RB"),
+        TestPeer::new("RC"),
+    );
+    b.start(|cfg| {
+        cfg.public_relay = true;
+        cfg.routes = vec![
+            Route {
+                destination: a.id,
+                via: a.addr,
+                expected_peer: None,
+            },
+            Route {
+                destination: c.id,
+                via: c.addr,
+                expected_peer: None,
+            },
+        ];
+    })
+    .await;
+    a.start(|cfg| {
+        cfg.contacts = vec![c.key];
+        cfg.routes = vec![Route {
+            destination: c.id,
+            via: b.addr,
+            expected_peer: Some(b.key),
+        }];
+    })
+    .await;
+    c.start(|cfg| {
+        cfg.contacts = vec![a.key];
+        cfg.routes = vec![Route {
+            destination: a.id,
+            via: b.addr,
+            expected_peer: None,
+        }];
+    })
+    .await;
+    let sent = ["relay-one", "relay-two", "relay-three"];
+    for text in sent {
+        send_ok(&a, &c, text).await;
+    }
+    send_ok(&c, &a, "relay-back").await;
+    assert_eq!(
+        texts(&c).await,
+        sent.iter().map(|s| s.to_string()).collect::<Vec<_>>()
+    );
+    assert_eq!(texts(&a).await, vec!["relay-back".to_owned()]);
+    a.stop().await;
+    b.stop().await;
+    c.stop().await;
+}
+
+// --- P2 review tests (points 3, 5 and 7): each rule pinned alone ---
+
+/// (5a) Two bulk frames and no text: the gap between their arrivals is at
+/// least one and a half write times (the half-time pause). Fails without it.
+#[tokio::test]
+async fn bulk_only_frames_obey_the_half_time_pause() {
+    let delay = Duration::from_millis(40);
+    let (handle, arrivals, a_task, b_task) = slow_pair(delay, true).await;
+    let first = handle.queue_bulk_frame(b"bulk-a".to_vec());
+    timeout(Duration::from_secs(5), first)
+        .await
+        .unwrap()
+        .unwrap();
+    // Queue the second the moment the first write finished: without the
+    // pause it would arrive one write time later.
+    let second = handle.queue_bulk_frame(b"bulk-b".to_vec());
+    timeout(Duration::from_secs(5), second)
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        while arrivals.lock().unwrap().len() < 2 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let seen = arrivals.lock().unwrap().clone();
+    assert_eq!(seen[0].0, "bulk-a");
+    assert_eq!(seen[1].0, "bulk-b");
+    let gap = seen[1].1.duration_since(seen[0].1);
+    assert!(
+        gap >= delay * 3 / 2,
+        "bulk gap {gap:?} under 1.5x the {delay:?} write: no half-time pause"
+    );
+    a_task.abort();
+    b_task.abort();
+}
+
+/// (5b) Text 1 is being written, bulk 1 becomes due, text 2 is queued: the
+/// order is text 1, text 2, bulk 1 (biased select). Repeated rounds, because
+/// an unbiased select picks bulk 1 sometimes.
+#[tokio::test]
+async fn two_texts_beat_a_due_bulk_frame_repeatedly() {
+    let delay = Duration::from_millis(40);
+    let (handle, arrivals, a_task, b_task) = slow_pair(delay, true).await;
+    for round in 0..8 {
+        let base = arrivals.lock().unwrap().len();
+        let text1 = handle.queue_frame(format!("text1-{round}").into_bytes());
+        sleep(Duration::from_millis(10)).await;
+        let bulk = handle.queue_bulk_frame(format!("bulk-{round}").into_bytes());
+        let text2 = handle.queue_frame(format!("text2-{round}").into_bytes());
+        timeout(Duration::from_secs(5), text1)
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(Duration::from_secs(5), text2)
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(Duration::from_secs(5), bulk)
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(Duration::from_secs(5), async {
+            while arrivals.lock().unwrap().len() < base + 3 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let seen = arrivals.lock().unwrap().clone();
+        let order: Vec<&str> = seen[base..]
+            .iter()
+            .map(|(frame, _)| frame.as_str())
+            .collect();
+        assert_eq!(
+            order,
+            [
+                format!("text1-{round}").as_str(),
+                format!("text2-{round}").as_str(),
+                format!("bulk-{round}").as_str()
+            ],
+            "round {round}"
+        );
+    }
+    a_task.abort();
+    b_task.abort();
+}
+
+/// (5c) Byte order of normal frames with the production lane present
+/// (`Some(bulk_rx)` in the writer, as every real link runs it).
+#[tokio::test]
+async fn normal_frames_keep_exact_byte_order_with_bulk_lane_present() {
+    let (handle, arrivals, a_task, b_task) = slow_pair(Duration::from_millis(5), true).await;
+    let sent = ["ord-1", "ord-2", "ord-3", "ord-4", "ord-5"];
+    let mut pending = Vec::new();
+    for frame in sent {
+        pending.push(handle.queue_frame(frame.as_bytes().to_vec()));
+    }
+    for frame in pending {
+        timeout(Duration::from_secs(5), frame)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    timeout(Duration::from_secs(5), async {
+        while arrivals.lock().unwrap().len() < sent.len() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let seen = arrivals.lock().unwrap().clone();
+    let order: Vec<&str> = seen.iter().map(|(frame, _)| frame.as_str()).collect();
+    assert_eq!(order, sent);
+    a_task.abort();
+    b_task.abort();
+}
+
+/// (7) A bulk lane whose senders are gone means "lane over", never "link
+/// closed": normal frames keep flowing on the same writer.
+#[tokio::test]
+async fn closed_bulk_lane_leaves_the_link_open() {
+    let (handle, arrivals, a_task, b_task) =
+        slow_pair_mode(Duration::from_millis(10), false, true).await;
+    let frame = handle.queue_frame(b"still-open".to_vec());
+    timeout(Duration::from_secs(5), frame)
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        while arrivals.lock().unwrap().is_empty() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(arrivals.lock().unwrap()[0].0, "still-open");
+    a_task.abort();
+    b_task.abort();
+}
+
+/// (3) The relay threshold compares the envelope (for hop frames, the sealed
+/// box), on both sides of 14 KiB.
+#[tokio::test]
+async fn relay_threshold_compares_envelope_and_sealed_hop() {
+    use pathweft_core::discovery::{Code, Direction, Frame};
+    // Plain frames: exactly the threshold is normal, one over is bulk.
+    assert!(!relay_frame_is_bulk(&vec![
+        0_u8;
+        RELAY_BULK_THRESHOLD_BYTES
+    ]));
+    assert!(relay_frame_is_bulk(&vec![
+        0_u8;
+        RELAY_BULK_THRESHOLD_BYTES + 1
+    ]));
+    // Hop frames: the JSON frame is far larger than the sealed box, but the
+    // sealed length decides.
+    let hop = |sealed_len: usize| {
+        Frame::Hop {
+            link: Code([1_u8; 16]),
+            label: Code([2_u8; 16]),
+            dir: Direction::TowardTarget,
+            hops_left: None,
+            sealed: vec![7_u8; sealed_len],
+        }
+        .to_bytes()
+        .unwrap()
+    };
+    let small = hop(RELAY_BULK_THRESHOLD_BYTES);
+    assert!(
+        small.len() > RELAY_BULK_THRESHOLD_BYTES,
+        "frame JSON {small_len} must exceed the threshold for this test to bite",
+        small_len = small.len()
+    );
+    assert!(
+        !relay_frame_is_bulk(&small),
+        "sealed at threshold stays normal"
+    );
+    let big = hop(RELAY_BULK_THRESHOLD_BYTES + 1);
+    assert!(
+        relay_frame_is_bulk(&big),
+        "sealed over threshold takes bulk"
+    );
+}
+
 /// Nearby part 3 (design A7): a private frame overtakes waiting public ones, and a full
 /// public queue never makes a private frame fail. The writer is held by a tiny duplex
 /// buffer, so the queue order at the moment the private frame arrives is known.
@@ -2399,7 +2963,10 @@ async fn a_private_frame_overtakes_waiting_low_frames_and_a_full_low_queue_never
         stream,
         session,
         rx,
-        Some(low_rx),
+        LaneReceivers {
+            low: Some(low_rx),
+            ..Default::default()
+        },
         Duration::from_secs(5),
         shutdown_rx,
         |_| Box::pin(async {}),
@@ -2511,7 +3078,10 @@ async fn a_low_frame_is_refused_without_a_low_queue() {
         stream,
         session,
         rx,
-        None,
+        LaneReceivers {
+            low: None,
+            ..Default::default()
+        },
         Duration::from_secs(2),
         shutdown_rx,
         |_| Box::pin(async {}),

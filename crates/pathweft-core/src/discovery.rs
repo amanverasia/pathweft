@@ -1967,6 +1967,11 @@ impl Discovery {
                 {
                     l.greet_back_at = Some(now);
                     greet.insert(p);
+                } else if let Some(at) = l.greet_back_at {
+                    // Rate-limited: send the greeting as soon as the limit allows,
+                    // so the neighbour learns our Nearby sign without waiting for
+                    // the next 30 s hello.
+                    l.next_hello = l.next_hello.min(at.saturating_add(3_000));
                 }
             }
             let known = |b: &Binding| b.link == p && b.expires > now;

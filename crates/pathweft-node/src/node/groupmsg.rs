@@ -352,7 +352,7 @@ pub(super) struct Runtime {
     /// a restart does not ask again. `None` until the node attaches it.
     peer_features: Mutex<Option<Arc<crate::peer_features::PeerFeatures>>>,
     /// The capability version this node announces in probes and answers. Production keeps
-    /// `GroupMessageCapability::VERSION` (2); tests raise it with `set_announced_version_test`.
+    /// `GroupMessageCapability::VERSION`; tests change it with `set_announced_version_test`.
     announced_version: AtomicU8,
     /// What the node has learned about a group-only member's support, per (group, peer) and apart
     /// from the contact path's per-peer state: a challenge sent in one group is answered in that
@@ -441,6 +441,10 @@ impl Runtime {
             committed_numbers: Mutex::default(),
             support: Mutex::new(HashMap::new()),
             peer_features: Mutex::new(None),
+            // Step P4 raises the announced probe version to 4 (the photo
+            // feature, design section 3); peers answer min(theirs, asked), so
+            // older apps still read as their own version. `VERSION` in core
+            // stays the group-message floor every build answers for.
             announced_version: AtomicU8::new(GroupMessageCapability::VERSION),
             scoped_support: Mutex::new(HashMap::new()),
             proof_retry: Mutex::new(HashMap::new()),
@@ -798,6 +802,34 @@ impl Runtime {
             None => self.support.lock().unwrap().get(&peer).map(snapshot),
         }
         .unwrap_or_default()
+    }
+
+    /// The live probe answer only (`0` = nobody answered since this start). Item
+    /// sends gate on this plus a saved version of 4+: the saved floor every
+    /// contact is seeded with (version 2) is not a probe answer, so it must not
+    /// read as "known too old" (step P4 review of the first group test).
+    pub(super) fn live_contact_version(&self, peer: NodeId) -> u8 {
+        self.support
+            .lock()
+            .unwrap()
+            .get(&peer)
+            .map_or(0, |row| row.version)
+    }
+
+    pub(super) fn live_scoped_version(&self, group: NodeId, peer: NodeId) -> u8 {
+        self.scoped_support
+            .lock()
+            .unwrap()
+            .get(&(group, peer))
+            .map_or(0, |row| row.version)
+    }
+
+    /// Tests only: pretend a live probe answered `version` for this contact.
+    #[cfg(test)]
+    pub(super) fn set_live_contact_version_for_test(&self, peer: NodeId, version: u8) {
+        let mut support = self.support.lock().unwrap();
+        let row = support.entry(peer).or_default();
+        row.version = version;
     }
 
     /// Confirmed v2 support with a pinned contact (needed to initiate catch-up, §4.1).
@@ -2450,7 +2482,7 @@ impl State {
         self.group_copy_transmit(&packet, &written).await.is_ok()
     }
 
-    async fn send_capability_probe(&self, key: PublicKey, peer: NodeId) {
+    pub(super) async fn send_capability_probe(&self, key: PublicKey, peer: NodeId) {
         // Two invitees may never have spoken to each other. If the first attempt
         // can only start discovery, don't spend the peer's 12-second probe slot
         // on a challenge that never leaves this device.
@@ -3581,6 +3613,9 @@ impl State {
                 if let Some(features) = self.groupmsg.peer_features() {
                     features.raise_contact(peer, version);
                 }
+                if version >= crate::node::items::ITEM_FEATURE_VERSION {
+                    self.item_route_found();
+                }
                 // Step R2 downgrade path: this answer matched a live challenge from this very
                 // peer, so the negotiated version is current truth. A contact saved as 3 that
                 // now negotiates lower went back to an older app: keeping 3 would send it
@@ -3594,7 +3629,7 @@ impl State {
                     .peer_features()
                     .map_or(0, |features| features.contact_version(peer));
                 let negotiated = self.groupmsg.announced().min(capability.version);
-                if saved >= features::FEATURES_VERSION && negotiated < features::FEATURES_VERSION {
+                if saved >= features::FEATURES_VERSION && negotiated < saved {
                     self.groupmsg.set_contact_version(peer, negotiated);
                 }
                 self.features_note_proof(peer);

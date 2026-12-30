@@ -103,4 +103,55 @@
     <string name="nearby_loading">Please wait…</string>
     <string name="nearby_on_hint">On. People nearby can reach you here.</string>
     <string name="nearby_off_hint">Off. Nobody nearby can reach you here.</string>
+
+    <!-- Ask to chat (docs/ask-to-chat-contract.md, docs/nearby-design.md parts D and F). -->
+    <string name="nearby_ask_to_chat">Ask to chat</string>
+    <string name="nearby_ask_title" tools:ignore="PluralsCandidate">Ask %1$s %2$s to chat?</string>
+    <string name="nearby_ask_body_1">They see your name here, %1$s, and can say yes or not answer.</string>
+    <string name="nearby_ask_body_2">If they say yes, you both get each other’s contact card, with your permanent ID and the name on your card. You then know each other’s real contact, also after today.</string>
+    <string name="nearby_ask_button">Ask</string>
+    <string name="nearby_ask_state_asked">Asked. No answer yet</string>
+    <string name="nearby_ask_state_no_answer">No answer</string>
+    <string name="nearby_ask_state_day_ended">No answer. Ask again when they write something new.</string>
+    <string name="nearby_ask_error_again">Already asked. No answer yet</string>
+    <string name="nearby_ask_error_too_many">You asked many people. Try again in an hour.</string>
+    <string name="nearby_ask_error_full">Too many open requests. Try again later.</string>
+    <string name="nearby_ask_error_off">Turn on “Let people ask to chat” first.</string>
+    <string name="nearby_ask_error_contacts_full">Your contact list is full. Delete a contact first.</string>
+    <string name="nearby_ask_error_bad_name">Today’s name can pass for someone’s signs. Choose another.</string>
+    <string name="nearby_ask_not_saved">This could not be saved yet. It is sent once it is saved.</string>
+    <string name="nearby_ask_no_room">Your contact list is full. Delete a contact to add %1$s.</string>
+    <string name="nearby_ask_nearby_settings">Nearby settings</string>
+    <string name="nearby_block_full">Block list is full on this phone.</string>
+    <string name="nearby_ask_request_title" tools:ignore="PluralsCandidate">%1$s %2$s asks to chat</string>
+    <string name="nearby_ask_request_intro">From Nearby. Pathweft doesn’t know who this is.</string>
+    <string name="nearby_ask_wrote_at">What they wrote at %1$s</string>
+    <string name="nearby_ask_request_card_named">If you say yes, they get your contact card, with your permanent ID and the name %1$s. You get theirs.</string>
+    <string name="nearby_ask_request_card_unnamed">If you say yes, they get your contact card, with your permanent ID. You get theirs.</string>
+    <string name="nearby_ask_yes">Yes, chat</string>
+    <string name="nearby_ask_waiting_finish">Waiting for %1$s to finish. This needs them nearby.</string>
+    <string name="nearby_ask_did_not_finish">%1$s did not finish. Ask them to ask again.</string>
+    <string name="nearby_ask_agreed_title">You can write to %1$s</string>
+    <string name="nearby_ask_agreed_body">You met in Nearby. Check that it is really them: meet and compare these digits. Until then, treat them as a stranger.</string>
+    <string name="nearby_ask_name_label">Name on this phone</string>
+    <string name="nearby_ask_open_chat">Open chat</string>
+    <string name="nearby_ask_later">Later</string>
+    <string name="nearby_ask_name_conflict">This name looks like your contact %1$s. Choose another name.</string>
+    <string name="nearby_ask_name_own_clash">This looks like your own name. Choose another name.</string>
+    <string name="nearby_ask_list_title">Chat requests nearby</string>
+    <string name="nearby_ask_list_empty">No requests waiting.</string>
+    <string name="nearby_ask_dismiss">Dismiss</string>
+    <string name="nearby_asks_allowed">Let people ask to chat</string>
+    <string name="nearby_asks_allowed_on">They see only your name here until you say yes</string>
+    <string name="nearby_asks_allowed_off">Off. Nobody nearby can ask to chat with you.</string>
+    <string name="nearby_asks_off_note">Asking to chat is off in Nearby settings.</string>
+    <string name="nearby_ask_notification_title">Someone nearby asks to chat</string>
+    <string name="nearby_ask_notification_channel">Chat requests nearby</string>
+    <string name="nearby_ask_report_title">Report this request</string>
+    <string name="nearby_ask_report_intro">We get this request’s name and time, and what you add. We don’t get your name or your messages.</string>
+    <string name="nearby_ask_report_intro_mail">We get this request’s name and time, what you add, your e-mail address, and the versions of Pathweft and Android.</string>
+    <string name="nearby_ask_report_help">We can’t remove people from Nearby. Blocking hides them today. Is someone in danger? Call the police first.</string>
+    <string name="nearby_ask_continue">Continue</string>
+    <string name="nearby_ask_state_on">On</string>
+    <string name="nearby_ask_state_off">Off</string>
 </resources>

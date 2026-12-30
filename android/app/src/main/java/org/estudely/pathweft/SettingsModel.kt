@@ -14,7 +14,7 @@ internal enum class KeepRunningState { BACKGROUND_RESTRICTED, MAY_PAUSE, ALLOWED
 
 /** Where a row leads. */
 // delivery check (D-94): DELIVERY_CHECK_SENT
-internal enum class SettingsTarget { BLOCKED_PEOPLE, NEARBY, INTERNET, RAW, GUIDE, REPORT, TERMS, PRIVACY, LICENCES, DELIVERY_CHECK_SENT }
+internal enum class SettingsTarget { BLOCKED_PEOPLE, NEARBY, INTERNET, RAW, GUIDE, REPORT, TERMS, PRIVACY, LICENCES, DELIVERY_CHECK_SENT, PHOTOS_DELETE }
 
 internal data class SettingsInput(
     /** The node runs. */
@@ -43,6 +43,8 @@ internal data class SettingsInput(
     val showNames: Boolean = false,
     /** What Android says about Pathweft in the background; UNKNOWN until it was read (or when it cannot be). */
     val keepRunning: KeepRunningState = KeepRunningState.UNKNOWN,
+    /** Bytes of received photos on this phone; null while unknown or when the node has no item support (no row then). */
+    val photoSpaceBytes: Long? = null,
 )
 
 internal sealed interface SettingsItem {
@@ -133,6 +135,8 @@ internal enum class SettingsMsg(val resource: String) {
     PRIVACY("privacy_title"),
     LICENCES("licenses"),
     VERSION("app_version"),
+    PHOTOS_DELETE("settings_photos_delete"),
+    PHOTOS_SPACE("settings_photos_space"),
 }
 
 /** The texts that have a number in them: the form follows the number. */
@@ -162,6 +166,11 @@ internal object SettingsModel {
         items += link(SettingsTarget.BLOCKED_PEOPLE, texts.text(SettingsMsg.BLOCKED), blocked(input.blocked, texts), texts)
         // Always here, also with Nearby off, so it can be turned on again from here.
         items += link(SettingsTarget.NEARBY, texts.text(SettingsMsg.NEARBY), null, texts)
+        // Photos (point 13): space used and deleting them all, in the rows' style; absent without item support.
+        input.photoSpaceBytes?.let { bytes ->
+            items += link(SettingsTarget.PHOTOS_DELETE, texts.text(SettingsMsg.PHOTOS_DELETE),
+                texts.text(SettingsMsg.PHOTOS_SPACE, PhotoModel.sizeWords(bytes)), texts)
+        }
         items += link(SettingsTarget.RAW, texts.text(SettingsMsg.RAW), texts.text(SettingsMsg.RAW_TEXT), texts)
         items += SettingsItem.Gap("gap")
         items += link(SettingsTarget.GUIDE, texts.text(SettingsMsg.GUIDE), null, texts)

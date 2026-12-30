@@ -52,13 +52,38 @@ class SettingsModelTest {
     private fun input(
         running: Boolean = true, startByItself: Boolean = true, blocked: Int? = 0,
         keepRunning: KeepRunningState = KeepRunningState.ALLOWED,
-    ) = SettingsInput(running = running, startByItself = startByItself, blocked = blocked, version = "0.2.0", keepRunning = keepRunning)
+        photoSpaceBytes: Long? = null,
+    ) = SettingsInput(running = running, startByItself = startByItself, blocked = blocked, version = "0.2.0",
+        keepRunning = keepRunning, photoSpaceBytes = photoSpaceBytes)
 
     private fun screen(input: SettingsInput) = SettingsModel.build(input, SettingsXmlTexts)
     private fun SettingsScreen.toggle(switch: SettingsSwitch) = items.filterIsInstance<SettingsItem.Toggle>().single { it.switch == switch }
     private fun SettingsScreen.link(target: SettingsTarget) = items.filterIsInstance<SettingsItem.Link>().single { it.target == target }
     private fun SettingsScreen.internet() = items.filterIsInstance<SettingsItem.InternetToggle>().single()
     private fun SettingsScreen.keepRunning() = items.filterIsInstance<SettingsItem.KeepRunning>().single()
+
+    // Photos (review point 13): the row is there only when the node speaks items.
+
+    @Test fun photoRowAbsentWithoutItemSupport() {
+        val shown = screen(input(photoSpaceBytes = null))
+        assertTrue(shown.items.filterIsInstance<SettingsItem.Link>().none { it.target == SettingsTarget.PHOTOS_DELETE })
+    }
+
+    @Test fun photoRowShowsSpaceUsed() {
+        val shown = screen(input(photoSpaceBytes = 2048))
+        val row = shown.link(SettingsTarget.PHOTOS_DELETE)
+        assertEquals("Delete all photos", row.title)
+        assertEquals("Photos use 2 KB on this phone.", row.text)
+    }
+
+    @Test fun photoRowIsInSettingsBeforeDeveloperAndAdvanced() {
+        val shown = screen(input(photoSpaceBytes = 2048))
+        val photo = shown.items.indexOf(shown.link(SettingsTarget.PHOTOS_DELETE))
+        val nearby = shown.items.indexOf(shown.link(SettingsTarget.NEARBY))
+        val raw = shown.items.indexOf(shown.link(SettingsTarget.RAW))
+        assertTrue("photo row after Nearby", photo > nearby)
+        assertTrue("photo row before Developer & advanced", photo < raw)
+    }
 
     // As drawn.
 

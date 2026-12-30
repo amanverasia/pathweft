@@ -1,4 +1,4 @@
-<resources>
+<resources xmlns:tools="http://schemas.android.com/tools">
     <!-- The Settings place (D-56, mine/settings-*.png). Each text is "settings_" and the name of its entry in SettingsModel.kt, in lower case. -->
     <string name="settings_title">Settings</string>
     <string name="settings_start_by_itself">Start by itself</string>
@@ -19,6 +19,8 @@
 
     <string name="settings_blocked">Blocked people</string>
     <string name="settings_nearby">Nearby</string>
+    <string name="settings_photos_delete">Delete all photos</string>
+    <string name="settings_photos_space" tools:ignore="PluralsCandidate">Photos use %1$s on this phone.</string>
     <string name="settings_none">None</string>
     <plurals name="settings_blocked_people">
         <item quantity="one">%1$d person</item>

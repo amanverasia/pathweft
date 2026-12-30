@@ -111,6 +111,9 @@
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
         <activity android:name=".NearbySettingsActivity" android:exported="false" android:theme="@style/PathweftNetworkTheme"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
+        <activity android:name=".PhotoFullActivity" android:exported="false"
+            android:theme="@style/PathweftNetworkTheme"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
         <provider android:name=".AppAccessProvider" android:authorities="${applicationId}.apps"
             android:exported="true" android:grantUriPermissions="false" />
         <service android:name=".PathweftService" android:exported="false"

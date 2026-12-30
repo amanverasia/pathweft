@@ -57,7 +57,13 @@ impl EventBuffer {
         self.next_seq = self.next_seq.wrapping_add(1);
         let chat = matches!(
             value.get("event").and_then(Value::as_str),
-            Some("text_received" | "group_message_received" | "group_invitation_ready")
+            Some(
+                "text_received"
+                    | "group_message_received"
+                    | "group_invitation_ready"
+                    | "nearby_ask_agreed"
+                    | "item_received",
+            )
         );
         let target = if chat {
             &mut self.texts
@@ -388,6 +394,46 @@ impl Bridge {
         if operation.starts_with("direct_") {
             return direct::switch_dispatch(self, operation, payload);
         }
+        // `item_send` carries a whole photo, so it has its own 320 KiB branch
+        // before the general 128 KiB check (docs/items-node-contract.md).
+        // The reply means "saved and shown", never "sent".
+        if operation == "item_send" {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct ItemSendPayload {
+                #[serde(default)]
+                contact: Option<NodeId>,
+                #[serde(default)]
+                group: Option<NodeId>,
+                kind: String,
+                thumbnail: String,
+                data: String,
+                #[serde(default)]
+                width: Option<u32>,
+                #[serde(default)]
+                height: Option<u32>,
+                #[serde(default)]
+                duration_ms: Option<u32>,
+            }
+            ensure!(
+                payload.len() <= 320 * 1024,
+                "item_request_too_large: the request is over 320 KiB"
+            );
+            // The parser's own words could repeat parts of the request: leave them out.
+            let request: ItemSendPayload = serde_json::from_str(payload)
+                .map_err(|_| anyhow::anyhow!("item_bad_request: missing, extra or wrong fields"))?;
+            let host = self.host.as_ref().context("node is stopped")?;
+            return Ok(host.runtime.block_on(host.node.item_send(
+                request.contact,
+                request.group,
+                &request.kind,
+                &request.thumbnail,
+                &request.data,
+                request.width,
+                request.height,
+                request.duration_ms,
+            )));
+        }
         ensure!(
             payload.len() <= 128 * 1024,
             "native request exceeds size limit"
@@ -536,10 +582,8 @@ impl Bridge {
                     }),
                     check_key,
                     check_device,
+                    utc_offset_secs,
                 ))?;
-                if let Some(offset) = utc_offset_secs {
-                    node.set_utc_offset_secs(offset);
-                }
                 let status = node.status();
                 let internet = Some(internet::InternetHost::start(
                     &runtime,
@@ -1989,6 +2033,49 @@ mod tests {
         invoke(&mut bridge, &directory.0, "stop", json!({}));
     }
 
+    /// `item_send` carries a whole photo: it alone may be up to 320 KiB, a
+    /// request over that is refused before it is parsed, and a parse error
+    /// repeats nothing from the request.
+    #[test]
+    fn item_send_has_its_own_size_limit_and_echoes_nothing() {
+        let directory = TestDirectory::new();
+        let mut bridge = Bridge::default();
+        let refusal = |bridge: &mut Bridge, operation: &str, payload: &str| -> String {
+            match bridge.dispatch(&directory.0, operation, payload) {
+                Ok(response) => response.error.expect("refused"),
+                Err(error) => error.to_string(),
+            }
+        };
+        let over = "x".repeat(320 * 1024 + 1);
+        assert!(refusal(&mut bridge, "item_send", &over).starts_with("item_request_too_large"));
+        let wrong = json!({"kind": "photo", "secretfield": "secretvalue"}).to_string();
+        let said = refusal(&mut bridge, "item_send", &wrong);
+        assert!(said.starts_with("item_bad_request"), "{said}");
+        assert!(!said.contains("secret"), "{said}");
+        // Between 128 and 320 KiB only `item_send` gets as far as parsing.
+        let large =
+            json!({"kind": "photo", "thumbnail": "", "data": "A".repeat(200 * 1024)}).to_string();
+        assert_eq!(refusal(&mut bridge, "item_send", &large), "node is stopped");
+        assert!(refusal(&mut bridge, "status", &large).contains("exceeds size limit"));
+    }
+
+    /// A photo that arrived is kept in the chat ring: a burst of other events
+    /// cannot push it out before the app reads it.
+    #[test]
+    fn item_received_survives_a_burst_of_other_events() {
+        let mut buffer = EventBuffer::default();
+        buffer.push(json!({"event": "item_received"}));
+        for _ in 0..EVENT_CAPACITY + 6 {
+            buffer.push(json!({"event": "items_changed"}));
+        }
+        assert!(
+            buffer
+                .drain()
+                .iter()
+                .any(|event| event.to_string().contains("item_received"))
+        );
+    }
+
     /// With the feature: no runner before `direct_test_relay`, and any
     /// non-local relay host is refused.
     #[cfg(feature = "direct-test")]
@@ -3094,6 +3181,172 @@ mod tests {
         buffer.push(json!({"event": "hello_received", "details": {"seq": 1}}));
         buffer.clear();
         assert!(buffer.drain().is_empty());
+    }
+
+    #[test]
+    fn nearby_ask_agreed_events_use_chat_ring_and_survive_other_bursts() {
+        let mut buffer = EventBuffer::default();
+        buffer.push(json!({
+            "event": "nearby_ask_agreed",
+            "details": {"id": "01".repeat(16), "contact": "aa".repeat(16)}
+        }));
+        for i in 0..100 {
+            buffer.push(json!({"event": "nearby_asks_changed", "details": {"revision": i}}));
+        }
+        let drained = buffer.drain();
+        assert_eq!(drained.len(), 1 + EVENT_CAPACITY);
+        assert_eq!(drained[0]["event"], "nearby_ask_agreed");
+        assert_eq!(drained[1]["event"], "nearby_asks_changed");
+        assert_eq!(drained[1]["details"]["revision"], 100 - EVENT_CAPACITY);
+    }
+
+    #[test]
+    fn nearby_ask_commands_are_refused_through_app_request() {
+        let directory = TestDirectory::new();
+        let mut bridge = Bridge::default();
+        invoke(
+            &mut bridge,
+            &directory.0,
+            "start",
+            json!({"nearby": true, "discovery": true, "protected_links": true}),
+        );
+        for command in [
+            "nearby_ask",
+            "nearby_asks",
+            "nearby_ask_answer",
+            "nearby_ask_saved",
+            "nearby_ask_dismiss",
+            "nearby_ask_report_text",
+            "nearby_set_asks_allowed",
+        ] {
+            let reply = bridge.dispatch(
+                &directory.0,
+                "app_request",
+                &json!({
+                    "channel": "com.example.other",
+                    "contacts": [],
+                    "request": {"command": command}
+                })
+                .to_string(),
+            );
+            assert!(
+                reply.is_err() || !reply.unwrap().ok,
+                "{command} must be refused through app_request"
+            );
+        }
+        invoke(&mut bridge, &directory.0, "stop", json!({}));
+    }
+
+    #[test]
+    fn private_sends_through_bridge_lock_are_not_stalled_by_ask_commands() {
+        let dir_a = TestDirectory::new();
+        let dir_b = TestDirectory::new();
+        let id_a = identity(&dir_a.0).unwrap();
+        let id_b = identity(&dir_b.0).unwrap();
+
+        let mut bridge_b = Bridge::default();
+        let started_b = invoke(
+            &mut bridge_b,
+            &dir_b.0,
+            "start",
+            plain_mode(json!({
+                "name": "BridgeB",
+                "listen": "127.0.0.1:0",
+                "contacts": [id_a.public_key()],
+                "nearby": false,
+            })),
+        );
+        let addr_b = started_b["listen"].as_str().unwrap().to_owned();
+
+        let bridge_a = Arc::new(Mutex::new(Bridge::default()));
+        let addr_a = {
+            let mut guard = bridge_a.lock().unwrap();
+            let started_a = invoke(
+                &mut guard,
+                &dir_a.0,
+                "start",
+                plain_mode(json!({
+                    "name": "BridgeA",
+                    "listen": "127.0.0.1:0",
+                    "contacts": [id_b.public_key()],
+                    "routes": [{"destination": id_b.id(), "via": addr_b}],
+                    "nearby": true,
+                })),
+            );
+            // Trigger an immediate Nearby name save so `last_save_ms` is freshly set right
+            // before Ask commands compete with private sends for the single bridge lock.
+            invoke(
+                &mut guard,
+                &dir_a.0,
+                "request",
+                json!({"command": "nearby_set_name", "name": "Kite"}),
+            );
+            started_a["listen"].as_str().unwrap().to_owned()
+        };
+        invoke(
+            &mut bridge_b,
+            &dir_b.0,
+            "request",
+            json!({"command": "route", "to": id_a.id(), "via": addr_a}),
+        );
+        std::thread::sleep(Duration::from_millis(80));
+
+        // Thread 1 runs Ask commands back-to-back through the shared bridge lock while
+        // Thread 2 measures private `Send` calls through the very same bridge lock.
+        let bridge_asks = bridge_a.clone();
+        let path_asks = dir_a.0.clone();
+        let ask_thread = std::thread::spawn(move || {
+            for on in [false, true, false, true] {
+                let mut guard = bridge_asks.lock().unwrap();
+                let reply = guard
+                    .dispatch(
+                        &path_asks,
+                        "request",
+                        &json!({"command": "nearby_set_asks_allowed", "on": on}).to_string(),
+                    )
+                    .unwrap();
+                assert!(
+                    reply.ok,
+                    "nearby_set_asks_allowed failed: {:?}",
+                    reply.error
+                );
+            }
+        });
+
+        // Give the Ask thread a head start so it holds the bridge lock during a save.
+        std::thread::sleep(Duration::from_millis(15));
+        let mut worst_send = Duration::ZERO;
+        for i in 0..3 {
+            let started = Instant::now();
+            let reply = {
+                let mut guard = bridge_a.lock().unwrap();
+                guard
+                    .dispatch(
+                        &dir_a.0,
+                        "request",
+                        &json!({
+                            "command": "send",
+                            "to": id_b.id(),
+                            "message": format!("private through lock {i}"),
+                            "timeout_ms": 5000,
+                        })
+                        .to_string(),
+                    )
+                    .unwrap()
+            };
+            let elapsed = started.elapsed();
+            assert!(reply.ok, "private send {i} failed: {:?}", reply.error);
+            worst_send = worst_send.max(elapsed);
+        }
+        ask_thread.join().unwrap();
+
+        assert!(
+            worst_send < Duration::from_millis(750),
+            "private send through Android bridge lock was stalled for {worst_send:?} by Ask commands"
+        );
+
+        invoke(&mut bridge_a.lock().unwrap(), &dir_a.0, "stop", json!({}));
+        invoke(&mut bridge_b, &dir_b.0, "stop", json!({}));
     }
 
     #[test]

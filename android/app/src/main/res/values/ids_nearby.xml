@@ -25,4 +25,15 @@
     <item name="nearby_notifications_switch" type="id" />
     <item name="nearby_switch" type="id" />
     <item name="nearby_action_block" type="id" />
+    <item name="nearby_action_ask" type="id" />
+    <item name="nearby_asks_switch" type="id" />
+    <item name="nearby_ask_button" type="id" />
+    <item name="nearby_ask_state" type="id" />
+    <item name="nearby_ask_yes" type="id" />
+    <item name="nearby_ask_not_now" type="id" />
+    <item name="nearby_ask_agreed_name" type="id" />
+    <item name="nearby_ask_open_chat" type="id" />
+    <item name="nearby_ask_later" type="id" />
+    <item name="nearby_ask_code" type="id" />
+    <item name="nearby_ask_dismiss" type="id" />
 </resources>

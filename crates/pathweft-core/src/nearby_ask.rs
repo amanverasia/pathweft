@@ -33,7 +33,7 @@
 use crate::discovery::Random;
 use crate::nearby::{AuthorTag, MessageId, NearbyError, author_tag, validate_name};
 use crate::spread::{CLASS_ASK, HaveEntry};
-use crate::{ContactCard, Error, Identity, PublicKey, seal_anonymous};
+use crate::{ContactCard, Error, Identity, NodeId, PublicKey, seal_anonymous};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -81,7 +81,7 @@ pub const MAX_WAITING_INCOMING: usize = 10;
 pub const MAX_DEVICE_STEPS_PER_MINUTE: usize = 10;
 /// Day keys whose channel messages this phone holds or has seen are remembered this far
 /// ahead at most; the caller gives the real end (the next 04:00) when noting one.
-const MAX_SEEN_REMEMBERED: usize = 4096;
+const MAX_SEEN_REMEMBERED: usize = 1_000;
 /// Blocks remembered at once; the cap keeps every export restorable (count is u16).
 pub const MAX_BLOCKED: usize = 1024;
 /// Own outgoing asks open at once (contract `nearby_ask_full`).
@@ -806,6 +806,8 @@ pub struct AskState {
     /// `(digest of the declined step-1 wire, valid until)`: the same bytes brought
     /// again stay dead until the ask itself could no longer be valid.
     declined_digests: Vec<([u8; 16], u64)>,
+    /// Permanent contact block list keys (not part of the Ask snapshot; the node syncs them).
+    blocked_contacts: Vec<NodeId>,
 }
 
 impl AskState {
@@ -829,11 +831,25 @@ impl AskState {
             received_stamps: Vec::new(),
             device_stamps: Vec::new(),
             declined_digests: Vec::new(),
+            blocked_contacts: Vec::new(),
         })
     }
 
     pub fn own_card(&self) -> &ContactCard {
         &self.own_card
+    }
+
+    /// Change the phone's own contact-card name (never sent until a later step is sealed).
+    pub fn set_own_card_name(&mut self, name: Option<String>) -> Result<(), AskError> {
+        let own_card = ContactCard::new(self.own_contact.public_key(), name)
+            .map_err(|_| AskError::InvalidCard("invalid own card name"))?;
+        self.own_card = own_card;
+        Ok(())
+    }
+
+    /// Keep the permanent contact block list keys in step with the node.
+    pub fn set_blocked_contacts(&mut self, blocked: Vec<NodeId>) {
+        self.blocked_contacts = blocked;
     }
 
     pub fn asks_enabled(&self) -> bool {
@@ -1108,12 +1124,17 @@ impl AskState {
         }
         let mut i = 0;
         while i < self.records.len() {
-            let drop_it = self.records[i].peer_day == peer_day && self.records[i].phase.is_active();
-            if drop_it {
-                self.records.remove(i);
-            } else {
-                i += 1;
+            if self.records[i].peer_day == peer_day {
+                if self.records[i].phase.is_active() {
+                    self.records.remove(i);
+                    continue;
+                }
+                if self.records[i].phase == Phase::Completed && !self.records[i].contact_saved {
+                    self.records[i].contact_saved = true;
+                    self.records[i].peer_card = None;
+                }
             }
+            i += 1;
         }
         Ok(())
     }
@@ -1124,6 +1145,26 @@ impl AskState {
 
     pub fn is_blocked_day(&self, peer_day: &PublicKey) -> bool {
         self.is_blocked(peer_day)
+    }
+
+    /// Every blocked day key, so the node can keep this list equal to its own.
+    pub fn blocked_days(&self) -> &[PublicKey] {
+        &self.blocked
+    }
+
+    /// Forget everything but the agreed rows whose card is not saved yet (and this
+    /// phone's card), for a phone that turns Nearby off. Says whether any are left.
+    pub fn keep_only_unsaved_agreed(&mut self) -> bool {
+        self.enabled = true;
+        self.blocked.clear();
+        self.seen_today.clear();
+        self.own_stamps.clear();
+        self.received_stamps.clear();
+        self.device_stamps.clear();
+        self.declined_digests.clear();
+        self.records
+            .retain(|rec| rec.phase == Phase::Completed && !rec.contact_saved);
+        !self.records.is_empty()
     }
 }
 
@@ -1507,10 +1548,7 @@ impl AskState {
                 if self.promised_count() >= MAX_UNSAVED_AGREED {
                     // At the cap no auto-yes is promised: their ask supersedes ours
                     // and waits like any ordinary incoming request.
-                    let row_id = match self.new_row_id() {
-                        Ok(id) => id,
-                        Err(_) => return ReceiveOutcome::dropped(DropReason::Malformed),
-                    };
+                    let row_id = self.records[idx].row_id;
                     let rec = Record {
                         row_id,
                         contact_saved: false,
@@ -1547,10 +1585,8 @@ impl AskState {
                 };
                 // The canonical request number is A's (the smaller day key's) ask:
                 // the one in this wire, not our superseded outgoing number.
-                let row_id = match self.new_row_id() {
-                    Ok(id) => id,
-                    Err(_) => return ReceiveOutcome::dropped(DropReason::Malformed),
-                };
+                // The row on screen stays the one it was: our own ask's row id.
+                let row_id = self.records[idx].row_id;
                 let rec = Record {
                     row_id,
                     contact_saved: false,
@@ -1690,6 +1726,9 @@ impl AskState {
         }
         if card.key == self.own_contact.public_key() {
             return ReceiveOutcome::dropped(DropReason::WrongStep);
+        }
+        if self.blocked_contacts.contains(&card.key.node_id()) {
+            return ReceiveOutcome::dropped(DropReason::Blocked);
         }
         if self.device_count(now_secs) >= MAX_DEVICE_STEPS_PER_MINUTE {
             return ReceiveOutcome::dropped(DropReason::DeviceRateLimited);
@@ -5122,5 +5161,64 @@ mod tests {
                 .is_empty(),
             "the Done bytes are stored; after the lifetime the key is not needed"
         );
+    }
+
+    #[test]
+    fn blocked_contact_step2_is_dropped_and_no_card_goes_out() {
+        let a_contact = ident(seed(0xa1));
+        let b_contact = ident(seed(0xb1));
+        let a_day = ident(seed(0xa2));
+        let b_day = ident(seed(0xb2));
+        let mut a_state = make_state(seed(0xa1), "Dev", 3);
+        let mut b_state = make_state(seed(0xb1), "Mica", 5);
+        a_state
+            .note_seen_today(b_day.public_key(), UNTIL, "Juniper")
+            .unwrap();
+        b_state
+            .note_seen_today(a_day.public_key(), UNTIL, "Kite")
+            .unwrap();
+        let ask = a_state
+            .begin_ask_with_number(T0, &a_day, b_day.public_key(), num(31))
+            .unwrap();
+        let at_b = b_state.receive(T0 + 10, &ask, &ids(&b_day));
+        assert_eq!(at_b.dropped, None);
+        let yes = b_state
+            .answer_yes(T0 + 20, &ids(&b_day), a_day.public_key())
+            .unwrap();
+        assert_eq!(
+            b_contact.public_key().node_id(),
+            b_state.own_card().key.node_id()
+        );
+        a_state.set_blocked_contacts(vec![b_contact.public_key().node_id()]);
+        let at_a = a_state.receive(T0 + 30, &yes, &ids(&a_day));
+        assert_eq!(at_a.dropped, Some(DropReason::Blocked));
+        assert!(at_a.actions.is_empty(), "no Done/card may go out: {at_a:?}");
+        assert!(
+            a_state
+                .rows(T0 + 31, &[])
+                .iter()
+                .all(|row| row.state != RowState::Agreed),
+            "blocked contact must not complete the exchange"
+        );
+        let _ = a_contact;
+    }
+
+    #[test]
+    fn blocking_marks_agreed_unsaved_rows_saved_so_they_are_not_added_later() {
+        let ex = run_exchange();
+        let mut a_state = ex.a_state;
+        let rows = a_state.rows(T0 + 50, &[]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, RowState::Agreed);
+        assert!(!rows[0].contact_saved);
+        a_state.block(ex.b_day_key, T0 + 51).unwrap();
+        let rows = a_state.rows(T0 + 52, &[]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, RowState::Agreed);
+        assert!(
+            rows[0].contact_saved,
+            "blocked agreed row must count as saved"
+        );
+        assert!(rows[0].peer_card.is_none());
     }
 }

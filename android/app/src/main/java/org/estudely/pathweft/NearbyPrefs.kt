@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import org.json.JSONObject
 
 /** This phone's Nearby choices: the rules agreed (version 1), and the quiet notice, off by default. */
 internal object NearbyPrefs {
@@ -31,7 +32,10 @@ internal object NearbyPrefs {
     /** Off also forgets a block that waits for the mail step of a report: it names somebody. */
     fun setNearbyOn(context: Context, on: Boolean) {
         prefs(context).edit().putBoolean("on", on).apply()
-        if (!on) takePendingBlock(context)
+        if (!on) {
+            takePendingBlock(context)
+            NearbyAskNotify.clear(context)
+        }
     }
 
     /** How long a stashed block stays offerable: the next return from the mail step, not days later. */
@@ -88,6 +92,319 @@ internal object NearbyPrefs {
      */
     fun mayNotify(on: Boolean, unread: Int, lastMs: Long, nowMs: Long): Boolean =
         on && unread > 0 && (lastMs <= 0L || nowMs - lastMs < 0 || nowMs - lastMs >= NOTIFICATION_MS)
+
+    /** Contacts met in Nearby (marked "Safety code not compared yet. You met in Nearby." on PersonActivity). */
+    private val metLock = Any()
+
+    fun isMetInNearby(context: Context, publicKey: String?, contactId: String?): Boolean {
+        val set = prefs(context).getStringSet("met_in_nearby", null) ?: return false
+        return (!publicKey.isNullOrEmpty() && publicKey in set) ||
+            (!contactId.isNullOrEmpty() && contactId in set)
+    }
+
+    @android.annotation.SuppressLint("ApplySharedPref")
+    fun markMetInNearby(context: Context, publicKey: String, contactId: String): Boolean = synchronized(metLock) {
+        val next = HashSet(prefs(context).getStringSet("met_in_nearby", emptySet()).orEmpty())
+        if (publicKey.isNotEmpty()) next += publicKey
+        if (contactId.isNotEmpty()) next += contactId
+        prefs(context).edit().putStringSet("met_in_nearby", next).commit()
+    }
+
+    @android.annotation.SuppressLint("ApplySharedPref")
+    fun clearMetInNearby(context: Context, publicKey: String?, contactId: String?): Boolean = synchronized(metLock) {
+        val current = prefs(context).getStringSet("met_in_nearby", null) ?: return true
+        val next = HashSet(current)
+        var changed = false
+        if (!publicKey.isNullOrEmpty()) changed = next.remove(publicKey) || changed
+        if (!contactId.isNullOrEmpty()) changed = next.remove(contactId) || changed
+        if (!changed) true else prefs(context).edit().putStringSet("met_in_nearby", next).commit()
+    }
+
+    /** Incoming ask ids where the owner tapped "Yes, chat", so expiry shows "… did not finish." */
+    private val askSetLock = Any()
+
+    fun yesSentIds(context: Context): Set<String> =
+        prefs(context).getStringSet("ask_yes_sent", emptySet()).orEmpty().toSet()
+
+    fun noteYesSent(context: Context, id: String) = synchronized(askSetLock) {
+        if (id.isEmpty()) return
+        val next = HashSet(prefs(context).getStringSet("ask_yes_sent", emptySet()).orEmpty())
+        if (next.add(id)) prefs(context).edit().putStringSet("ask_yes_sent", next).apply()
+    }
+
+    fun pruneYesSent(context: Context, activeIds: Set<String>) = synchronized(askSetLock) {
+        val current = prefs(context).getStringSet("ask_yes_sent", null) ?: return
+        val next = current.filterTo(HashSet()) { it in activeIds }
+        if (next.size != current.size) prefs(context).edit().putStringSet("ask_yes_sent", next).apply()
+    }
+
+    /** Agreed ask ids whose "You can write to …" sheet was already shown and closed. */
+    fun seenAgreedIds(context: Context): Set<String> =
+        prefs(context).getStringSet("ask_seen_agreed", emptySet()).orEmpty().toSet()
+
+    fun noteAgreedSeen(context: Context, id: String) = synchronized(askSetLock) {
+        if (id.isEmpty()) return
+        val next = HashSet(prefs(context).getStringSet("ask_seen_agreed", emptySet()).orEmpty())
+        if (next.add(id)) prefs(context).edit().putStringSet("ask_seen_agreed", next).apply()
+    }
+
+    data class SavedAskCard(val contact: String, val publicKey: String, val cardName: String?)
+
+    private val askCardLock = Any()
+
+    /** Keep the contact fields of an agreed ask by row id; the node's saved rows no longer carry them. */
+    fun rememberAskCard(context: Context, id: String, contact: String, publicKey: String, cardName: String?) {
+        if (id.isEmpty() || contact.isEmpty() || publicKey.isEmpty()) return
+        synchronized(askCardLock) {
+            val all = try { JSONObject(prefs(context).getString("ask_cards", "{}") ?: "{}") } catch (_: Exception) { JSONObject() }
+            all.put(id, JSONObject().put("contact", contact).put("public_key", publicKey)
+                .put("card_name", cardName.orEmpty()))
+            while (all.length() > 64) {
+                val oldest = all.keys().next()
+                all.remove(oldest)
+            }
+            prefs(context).edit().putString("ask_cards", all.toString()).apply()
+        }
+    }
+
+    fun askCard(context: Context, id: String): SavedAskCard? = synchronized(askCardLock) {
+        val all = try { JSONObject(prefs(context).getString("ask_cards", "{}") ?: "{}") } catch (_: Exception) { return null }
+        val row = all.optJSONObject(id) ?: return null
+        val contact = row.optString("contact")
+        val publicKey = row.optString("public_key")
+        if (contact.isEmpty() || publicKey.isEmpty()) return null
+        SavedAskCard(contact, publicKey, row.optString("card_name").takeIf { it.isNotEmpty() })
+    }
+
+    fun pruneAskCards(context: Context, activeIds: Set<String>) = synchronized(askCardLock) {
+        val all = try { JSONObject(prefs(context).getString("ask_cards", "{}") ?: "{}") } catch (_: Exception) { return }
+        var changed = false
+        for (id in all.keys().asSequence().toList()) {
+            if (id !in activeIds) { all.remove(id); changed = true }
+        }
+        if (changed) prefs(context).edit().putString("ask_cards", all.toString()).apply()
+    }
+
+    /** Fill saved agreed rows' missing contact fields from the card remembered when the app saved them. */
+    fun withAskCards(context: Context, rows: List<NearbyAskRow>): List<NearbyAskRow> = rows.map { row ->
+        if (row.state == NearbyAskState.AGREED && (row.contact.isNullOrEmpty() || row.publicKey.isNullOrEmpty())) {
+            val card = askCard(context, row.id)
+            if (card != null) NearbyAskModel.withRememberedCard(row, card.contact, card.publicKey, card.cardName) else row
+        } else row
+    }
+
+    fun lastAskNotifiedMs(context: Context): Long = prefs(context).getLong("last_ask_notified", 0)
+
+    fun noteAskNotified(context: Context, nowMs: Long) {
+        prefs(context).edit().putLong("last_ask_notified", nowMs).apply()
+    }
+}
+
+/**
+ * The silent Ask-to-chat notice (owner question 1): posted even when Nearby channel notifications are off,
+ * no name or id anywhere in the notice or intent, at most one every 10 minutes, and removed as soon as
+ * the request is answered or ended.
+ */
+internal object NearbyAskNotify {
+    const val ID = 10
+    const val CHANNEL = "nearby_asks"
+    @Volatile var reviewOpen = false
+
+    fun maybePost(
+        context: Context,
+        waiting: Int,
+        asksAllowed: Boolean = true,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        if (waiting <= 0 || !NearbyPrefs.nearbyOn(context) || !asksAllowed) {
+            clear(context)
+            return
+        }
+        if (!NearbyAskModel.mayNotifyAsk(
+                nearbyOn = NearbyPrefs.nearbyOn(context),
+                asksAllowed = asksAllowed,
+                waiting = waiting,
+                reviewOpen = reviewOpen,
+                lastNotifiedMs = NearbyPrefs.lastAskNotifiedMs(context),
+                nowMs = nowMs,
+            )) return
+        if (Build.VERSION.SDK_INT >= 33 &&
+            context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        if (!manager.areNotificationsEnabled()) return
+        val channel = NotificationChannel(
+            CHANNEL, context.getString(R.string.nearby_ask_notification_channel),
+            NotificationManager.IMPORTANCE_LOW).apply {
+            setSound(null, null)
+            enableVibration(false)
+            setShowBadge(false)
+        }
+        manager.createNotificationChannel(channel)
+        val open = PendingIntent.getActivity(
+            context, ID,
+            Intent(context, InboxActivity::class.java).putExtra(InboxActivity.EXTRA_REVIEW_NEARBY_ASKS, true),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val notice = Notification.Builder(context, CHANNEL)
+            .setSmallIcon(R.drawable.ic_pathweft)
+            .setContentTitle(context.getString(R.string.nearby_ask_notification_title))
+            .setVisibility(Notification.VISIBILITY_SECRET)
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(true)
+            .setSound(null)
+            .setVibrate(null)
+            .setDefaults(0)
+            .build()
+        try {
+            manager.notify(ID, notice)
+            NearbyPrefs.noteAskNotified(context, nowMs)
+        } catch (_: SecurityException) { /* Permission changed. */ }
+    }
+
+    fun clear(context: Context) {
+        context.getSystemService(NotificationManager::class.java)?.cancel(ID)
+    }
+}
+
+/**
+ * Shared Ask-to-chat revision tracking, event handling, and contact-saving coordination.
+ * Uses [NearbyNodes.get] (or a test [contactStoreOverride]) so UI tests run cleanly with [FakeNearbyNode].
+ */
+internal object NearbyAskBridge {
+    /** Latest revision seen from a `nearby_asks_changed` event (or -1 if none yet). */
+    @Volatile var eventRevision: Long = -1L
+    /** Tests may supply a custom store so UI tests can save contacts without starting the Rust node. */
+    @Volatile var contactStoreOverride: NearbyContactStore? = null
+    /** Tests may override verification code lookup for the Agreed sheet when the Rust node is stopped. */
+    @Volatile var verificationCodeOverride: ((String) -> String?)? = null
+
+    private var cachedApp: Context? = null
+    private var defaultSaver: NearbyAskSaver? = null
+    private var overrideSaver: Pair<NearbyContactStore, NearbyAskSaver>? = null
+
+    @Synchronized fun saver(context: Context): NearbyAskSaver {
+        val override = contactStoreOverride
+        if (override != null) {
+            val existing = overrideSaver
+            if (existing != null && existing.first === override) return existing.second
+            return NearbyAskSaver(override).also { overrideSaver = override to it }
+        }
+        val app = context.applicationContext
+        if (defaultSaver == null || cachedApp !== app) {
+            cachedApp = app
+            defaultSaver = NearbyAskSaver(AndroidNearbyContactStore(app))
+        }
+        return defaultSaver!!
+    }
+
+    @Synchronized fun resetForTests() {
+        eventRevision = -1L
+        defaultSaver?.clear()
+        overrideSaver?.second?.clear()
+        overrideSaver = null
+    }
+
+    /** Process newly drained node events on the controller worker. */
+    fun onEvents(context: Context, events: org.json.JSONArray) {
+        val app = context.applicationContext
+        var sawReceived = false
+        for (index in 0 until events.length()) {
+            when (val parsed = NearbyAskModel.parseEvent(events.optJSONObject(index))) {
+                is NearbyAskEvent.Changed -> {
+                    if (parsed.revision > eventRevision) eventRevision = parsed.revision
+                }
+                is NearbyAskEvent.Received -> {
+                    sawReceived = true
+                    if (eventRevision < 0) eventRevision = 0
+                }
+                is NearbyAskEvent.Agreed -> {
+                    val row = NearbyAskRow(
+                        id = parsed.id,
+                        direction = NearbyAskDirection.OUT,
+                        author = "",
+                        name = parsed.name,
+                        signs = parsed.signs,
+                        askedAtMs = System.currentTimeMillis(),
+                        expiresAtMs = 0,
+                        state = NearbyAskState.AGREED,
+                        contact = parsed.contact,
+                        publicKey = parsed.publicKey,
+                        cardName = parsed.cardName,
+                        contactSaved = false,
+                    )
+                    saver(app).saveIfNeeded(row)
+                }
+                null -> Unit
+            }
+        }
+        if (sawReceived) {
+            NearbyAskNotify.maybePost(app, waiting = 1)
+        }
+    }
+
+    /** Record any `yes_sent` rows observed, prune stale ids, save unsaved agreed rows, and sync the notice. */
+    fun handlePage(context: Context, page: NearbyAsksPage, asksAllowed: Boolean = true) {
+        val app = context.applicationContext
+        if (page.revision > eventRevision) eventRevision = page.revision
+        for (row in page.asks) {
+            if (row.direction == NearbyAskDirection.IN && row.state == NearbyAskState.YES_SENT) {
+                NearbyPrefs.noteYesSent(app, row.id)
+            }
+        }
+        NearbyPrefs.pruneYesSent(app, page.asks.map { it.id }.toSet())
+        NearbyPrefs.pruneAskCards(app, page.asks.map { it.id }.toSet())
+        saver(app).saveAllUnsaved(page.asks)
+        if (page.waiting <= 0 || !asksAllowed || !NearbyPrefs.nearbyOn(app)) {
+            NearbyAskNotify.clear(app)
+        } else {
+            NearbyAskNotify.maybePost(app, page.waiting, asksAllowed = asksAllowed)
+        }
+    }
+}
+
+/** Real Android contact store backed by NodeController, ContactNames, NearbyPrefs, and NearbyNodes. */
+internal class AndroidNearbyContactStore(private val app: Context) : NearbyContactStore {
+    override fun savedContactKeys(): List<String> = try {
+        val arr = org.json.JSONObject(NodeController.settings()).optJSONArray("contacts")
+        if (arr == null) emptyList() else List(arr.length()) { arr.optString(it) }.filter { it.isNotEmpty() }
+    } catch (_: Exception) { emptyList() }
+
+    override fun addContact(publicKey: String, done: (Boolean) -> Unit) {
+        try {
+            NodeController.submit("add_contact", org.json.JSONObject().put("public_key", publicKey)) { reply ->
+                if (!reply.optBoolean("ok")) {
+                    done(false)
+                    return@submit
+                }
+                // The node may be pinned live while the app's own contact list was not
+                // written. Only a contact in the saved settings counts as saved.
+                val saved = runCatching {
+                    val arr = org.json.JSONObject(NodeController.settings()).optJSONArray("contacts")
+                    arr != null && (0 until arr.length()).any { arr.optString(it) == publicKey }
+                }.getOrDefault(false)
+                done(saved)
+            }
+        } catch (_: Exception) {
+            done(false)
+        }
+    }
+
+    override fun contactNames(): Map<String, String> = try { ContactNames.read(app) } catch (_: Exception) { emptyMap() }
+
+    override fun ownName(): String? = try { ContactNames.own(app) } catch (_: Exception) { null }
+
+    override fun saveContactName(publicKey: String, name: String): Boolean =
+        try { ContactNames.save(app, publicKey, name, now = true) } catch (_: Exception) { false }
+
+    override fun markMetInNearby(publicKey: String, contactId: String): Boolean =
+        try { NearbyPrefs.markMetInNearby(app, publicKey, contactId) } catch (_: Exception) { false }
+
+    override fun rememberAsk(id: String, contact: String, publicKey: String, cardName: String?) =
+        NearbyPrefs.rememberAskCard(app, id, contact, publicKey, cardName)
+
+    override fun askSaved(id: String, done: (Boolean) -> Unit) {
+        NearbyNodes.get().askSaved(id) { answer -> done(answer is NearbyAnswer.Ok) }
+    }
 }
 
 /**
@@ -210,6 +527,8 @@ internal object NearbySendOutcome {
 internal object NearbyReports {
     /** Set by the app once the in-app report exists; tests set it to see the hand-over without mail. */
     @Volatile var connector: ((NearbyReport, String, Boolean) -> Boolean)? = null
+    /** Same hook for reporting an incoming Ask to chat request (`nearby_ask_report_text`). */
+    @Volatile var askConnector: ((NearbyAskReport, String, Boolean) -> Boolean)? = null
     /** Tests set false: the test package brings a mail app of its own. */
     @Volatile var mailAppOverride: Boolean? = null
 
@@ -229,6 +548,24 @@ internal object NearbyReports {
         if (blockAfter && !(mailAppOverride ?: activity.packageManager.queryIntentActivities(mail, 0).isNotEmpty()))
             return false
         // The existing mail report (TermsDialogs): the reported name and signs, and the report's own text.
+        TermsDialogs(activity).report(about(report), report.toMailText(extra, timeText),
+            nearby = true, started = mailStarted)
+        return true
+    }
+
+    private fun about(report: NearbyAskReport) =
+        listOf(NearbySafe.askName(report.name, "Someone"), report.signs).joinToString(" ").trim()
+
+    /** As [notSent], for the report about a request to chat. */
+    fun notSentAsk(activity: Activity, report: NearbyAskReport, extra: String, timeText: String) =
+        TermsDialogs(activity).noMail(about(report), report.toMailText(extra, timeText), nearby = true)
+
+    fun submitAsk(activity: Activity, report: NearbyAskReport, extra: String, blockAfter: Boolean, timeText: String,
+                  mailStarted: () -> Unit = {}): Boolean {
+        askConnector?.let { return it(report, extra, blockAfter) }
+        val mail = Intent(Intent.ACTION_SENDTO, android.net.Uri.parse("mailto:" + Terms.CONTACT))
+        if (blockAfter && !(mailAppOverride ?: activity.packageManager.queryIntentActivities(mail, 0).isNotEmpty()))
+            return false
         TermsDialogs(activity).report(about(report), report.toMailText(extra, timeText),
             nearby = true, started = mailStarted)
         return true

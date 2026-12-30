@@ -1,0 +1,56 @@
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Photos in chats (design sections 4 and 7). Short plain words, in the style of chat_screen.xml. -->
+    <string name="photo_add">Add photo</string>
+    <string name="photo_peer_needs_update">%1$s’s app needs an update for photos.</string>
+    <string name="photo_group_needs_update">The other members’ apps need an update for photos.</string>
+    <string name="photo_sending" tools:ignore="PluralsCandidate">Sending %1$d%%</string>
+    <string name="photo_waits_near_you">Waits until you are near %1$s</string>
+    <string name="photo_waits_near_each_other">Waits until you are near each other</string>
+    <string name="photo_sent">Sent</string>
+    <string name="photo_sent_to_n_of_m" tools:ignore="PluralsCandidate">Sent to %1$d of %2$d</string>
+    <string name="photo_not_sent">Not sent</string>
+    <string name="photo_not_sent_older">Not sent: older app</string>
+    <string name="photo_not_sent_no_room">Not sent: no room on %1$s’s phone</string>
+    <string name="photo_not_sent_room_full_for_you">A photo from %1$s was not taken: photo space full. Delete photos in Settings.</string>
+    <string name="photo_not_sent_after_7_days">Not sent after 7 days</string>
+    <string name="photo_receiving" tools:ignore="PluralsCandidate">Receiving %1$d%%</string>
+    <string name="photo_paused_out_of_reach">Paused: %1$s is out of reach</string>
+    <string name="photo_received">Received</string>
+    <string name="photo_failed_receive">Photo could not be received</string>
+    <string name="photo_failed_ask_again">Photo could not be received. Ask %1$s to send it again.</string>
+    <string name="photo_failed_space_full">A photo from %1$s was not taken: photo space full. Delete photos in Settings.</string>
+    <string name="photo_queue_full">Too many photos are waiting to send. Wait or delete some.</string>
+    <string name="photo_space_full">Photo space is full. Delete photos in Settings.</string>
+    <string name="photo_cannot_show">Photo cannot be shown.</string>
+    <string name="photo_could_not_save">Could not save the photo.</string>
+    <string name="photo_could_not_delete">Could not delete the photo.</string>
+    <string name="photo_zoom">Zoom</string>
+    <!-- A received photo's notice: the kind's word only, never the content (contract). -->
+    <string name="photo_notice">Photo</string>
+    <string name="photo_you_prefix">You: </string>
+    <string name="photo_loading">Loading…</string>
+    <string name="photo_notice_voice">Voice message</string>
+    <string name="photo_notice_from" tools:ignore="PluralsCandidate">%1$s from %2$s</string>
+    <string name="photo_retry">Retry</string>
+    <string name="photo_preview_details" tools:ignore="PluralsCandidate">About %1$s. Location and other details are removed.</string>
+    <string name="photo_preview_waits_near">Photos go only nearby. It waits until you are near %1$s.</string>
+    <string name="photo_send">Send</string>
+    <string name="photo_cancel">Cancel</string>
+    <string name="photo_save_to_gallery">Save to gallery</string>
+    <string name="photo_saved_to_gallery">Saved to gallery</string>
+    <string name="photo_delete">Delete</string>
+    <string name="photo_delete_ask_title">Delete this photo?</string>
+    <string name="photo_delete_ask_body">It is deleted on this phone only. The other phone keeps its copy.</string>
+    <string name="photo_close">Close</string>
+    <string name="photo_space_used" tools:ignore="PluralsCandidate">Photos use %1$s on this phone.</string>
+    <string name="photo_delete_all">Delete all photos</string>
+    <string name="photo_delete_all_ask">Delete all photos on this phone? Photos being received are deleted too. Ones already received by other people stay on their phones.</string>
+    <string name="photo_deleted_all">Photos deleted</string>
+    <string name="photo_too_large">This photo is too large.</string>
+    <string name="photo_not_a_photo">This is not a photo.</string>
+    <string name="photo_desc_from">Photo from %1$s, received</string>
+    <string name="photo_desc_to_sending" tools:ignore="PluralsCandidate">Photo to %1$s, sending, %2$d percent</string>
+    <string name="photo_desc_to">Photo to %1$s</string>
+    <string name="photo_desc_receiving" tools:ignore="PluralsCandidate">Photo from %1$s, receiving, %2$d percent</string>
+    <string name="photo_open">Open photo</string>
+</resources>

@@ -26,6 +26,15 @@ internal enum class NearbyMsg {
     NOTIFICATIONS, NOTIFICATIONS_OFF, NOTIFICATIONS_ON, BLOCKED, BLOCKED_NONE, RULES, RULES_SUB, PASSING_ON,
     STAY_6H, COMPOSER_HINT, SEND_BUTTON, SOMEONE, TRY_AGAIN, BAD_TEXT, MESSAGE_DESCRIPTION, OPEN_PERSON,
     NOTIFICATION_TITLE, NOTIFICATION_CHANNEL, NEW_MANY, MAY_NOT_CONTACT, LOADING, ON_HINT, OFF_HINT,
+    ASK_TO_CHAT, ASK_TITLE, ASK_BODY_1, ASK_BODY_2, ASK_BUTTON, ASK_STATE_ASKED, ASK_STATE_NO_ANSWER,
+    ASK_STATE_DAY_ENDED, ASK_ERROR_AGAIN, ASK_ERROR_TOO_MANY, ASK_ERROR_FULL, BLOCK_FULL, ASK_REQUEST_TITLE,
+    ASK_REQUEST_INTRO, ASK_WROTE_AT, ASK_REQUEST_CARD_NAMED, ASK_REQUEST_CARD_UNNAMED, ASK_YES,
+    ASK_WAITING_FINISH, ASK_DID_NOT_FINISH, ASK_AGREED_TITLE, ASK_AGREED_BODY, ASK_NAME_LABEL,
+    ASK_OPEN_CHAT, ASK_LATER, ASK_NAME_CONFLICT, ASK_NAME_OWN_CLASH, ASK_LIST_TITLE, ASK_LIST_EMPTY,
+    ASK_DISMISS, ASKS_ALLOWED, ASKS_ALLOWED_ON, ASKS_ALLOWED_OFF, ASKS_OFF_NOTE, ASK_NOTIFICATION_TITLE,
+    ASK_NOTIFICATION_CHANNEL, ASK_REPORT_TITLE, ASK_REPORT_INTRO, ASK_REPORT_INTRO_MAIL, ASK_REPORT_HELP,
+    ASK_CONTINUE, ASK_STATE_ON, ASK_STATE_OFF, ASK_ERROR_OFF, ASK_ERROR_CONTACTS_FULL,
+    ASK_ERROR_BAD_NAME, ASK_NOT_SAVED, ASK_NO_ROOM, ASK_NEARBY_SETTINGS,
 }
 
 /** The texts with a number in them: the form follows the number. */
@@ -39,20 +48,34 @@ internal interface NearbyTexts {
 /** The exact `error` texts of the node contract, and what the screens do with each. */
 internal enum class NearbyError {
     OFF, BAD_NAME, RESERVED_NAME, BAD_TEXT, TOO_FAST, CLOCK, NO_NAME, UNKNOWN_MESSAGE,
+    ASK_UNKNOWN, ASK_OWN, ASK_BLOCKED, ASK_AGAIN, ASK_TOO_MANY, ASK_FULL, ASK_NOT_FOUND, ASK_WRONG_STATE,
+    ASK_OFF, ASK_CONTACTS_FULL, BLOCK_FULL,
     /** A block or unblock that holds but could not be written yet. */
     NOT_SAVED, OTHER;
 
     companion object {
-        fun of(error: String): NearbyError = when (error) {
-            "nearby_off" -> OFF
-            "nearby_bad_name" -> BAD_NAME
-            "nearby_reserved_name" -> RESERVED_NAME
-            "nearby_bad_text" -> BAD_TEXT
-            "nearby_too_fast" -> TOO_FAST
-            "nearby_clock" -> CLOCK
-            "nearby_no_name" -> NO_NAME
-            "nearby_unknown" -> UNKNOWN_MESSAGE
-            "nearby_not_saved" -> NOT_SAVED
+        /** Matches exact error text or the contract's error prefix (`startsWith`). */
+        fun of(error: String): NearbyError = when {
+            error.startsWith("nearby_ask_wrong_state") -> ASK_WRONG_STATE
+            error.startsWith("nearby_ask_off") -> ASK_OFF
+            error.startsWith("nearby_ask_contacts_full") -> ASK_CONTACTS_FULL
+            error.startsWith("nearby_ask_not_found") -> ASK_NOT_FOUND
+            error.startsWith("nearby_ask_too_many") -> ASK_TOO_MANY
+            error.startsWith("nearby_ask_unknown") -> ASK_UNKNOWN
+            error.startsWith("nearby_ask_blocked") -> ASK_BLOCKED
+            error.startsWith("nearby_ask_again") -> ASK_AGAIN
+            error.startsWith("nearby_ask_full") -> ASK_FULL
+            error.startsWith("nearby_ask_own") -> ASK_OWN
+            error.startsWith("Block list is full") || error.startsWith("nearby_block_full") || error.contains("BlockListFull") -> BLOCK_FULL
+            error.startsWith("nearby_reserved_name") -> RESERVED_NAME
+            error.startsWith("nearby_bad_name") -> BAD_NAME
+            error.startsWith("nearby_bad_text") -> BAD_TEXT
+            error.startsWith("nearby_too_fast") -> TOO_FAST
+            error.startsWith("nearby_no_name") -> NO_NAME
+            error.startsWith("nearby_unknown") -> UNKNOWN_MESSAGE
+            error.startsWith("nearby_clock") -> CLOCK
+            error.startsWith("nearby_off") -> OFF
+            error.startsWith("nearby_not_saved") -> NOT_SAVED
             else -> OTHER
         }
     }
@@ -74,6 +97,12 @@ internal data class NearbyStatus(
     /** `next_send_ms`: how long to wait before the next own message, in ms. A duration, not a clock time. */
     val nextSendWaitMs: Long,
     val latest: NearbyLatest?,
+    /** `asks_allowed`: the switch "Let people ask to chat" (on by default, D-122). */
+    val asksAllowed: Boolean = true,
+    /** `asks_waiting`: incoming requests in `waiting`, for the line in Chats. */
+    val asksWaiting: Int = 0,
+    /** True when the node reported `asks_allowed`; false for an older node that does not know Ask to chat. */
+    val asksSupported: Boolean = true,
 ) {
     companion object {
         /** Null when the reply says nothing usable, so the row in Chats is not shown on a guess. */
@@ -82,6 +111,7 @@ internal data class NearbyStatus(
             val latest = result.optJSONObject("latest")?.let {
                 NearbyLatest(NearbySafe.name(it.optString("name"), ""), NearbySafe.text(it.optString("text")))
             }
+            val asksSupported = result.has("asks_allowed")
             return NearbyStatus(
                 name = if (result.isNull("name")) null else NearbySafe.name(result.optString("name"), "").takeIf { it.isNotEmpty() },
                 signs = NearbySafe.signs(result.optString("signs")),
@@ -93,6 +123,9 @@ internal data class NearbyStatus(
                 busy = result.optBoolean("busy"),
                 nextSendWaitMs = result.optLong("next_send_ms", 0).coerceAtLeast(0),
                 latest = latest,
+                asksAllowed = if (asksSupported) result.optBoolean("asks_allowed", true) else false,
+                asksWaiting = if (asksSupported) result.optInt("asks_waiting", 0).coerceIn(0, 1_000) else 0,
+                asksSupported = asksSupported,
             )
         }
     }
@@ -219,6 +252,12 @@ internal object NearbySafe {
     /** A name as one line: invisible and control characters gone (FeedText), at most 20 characters. */
     fun name(value: String?, fallback: String): String =
         drop(FeedText.clean(value.orEmpty(), MAX_NAME_CHARS), ::droppedName).takeIf { it.isNotEmpty() } ?: fallback
+
+    /** A name from an Ask row: cleaned, and any name ending in fake signs falls back to [fallback]. */
+    fun askName(value: String?, fallback: String): String {
+        val cleaned = name(value, fallback)
+        return if (nameEndsWithSigns(cleaned)) fallback else cleaned
+    }
 
     /** Message text: lines kept (at most 8), invisible and control characters gone, length bounded. */
     fun text(value: String?): String {

@@ -309,6 +309,37 @@ internal object ChatNotifications {
         else notify(null)
     }
 
+    /**
+     * A received photo or voice note (point 4): the notice says only "Photo" (or the kind's word), never content;
+     * with names on it may say whose it is. It rings like a text under the one-ring rule ([RingGate] via
+     * [wouldRing]/[recordRing], already applied by the caller through `silent`).
+     */
+    fun postPhoto(context: Context, name: String?, silent: Boolean, ringKey: ChatKey, kind: String = "photo") {
+        if (!allowed(context)) return
+        val manager = context.getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(NotificationChannel("chat_messages",
+            context.getString(R.string.inbox_messages), NotificationManager.IMPORTANCE_DEFAULT))
+        val open = PendingIntent.getActivity(context, MESSAGES, Intent(context, InboxActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val word = if (kind == "voice") context.getString(R.string.photo_notice_voice) else context.getString(R.string.photo_notice)
+        val title = if (NoticeNames.on(context) && !name.isNullOrEmpty())
+            context.getString(R.string.photo_notice_from, word, name) else word
+        val builder = Notification.Builder(context, "chat_messages")
+            .setSmallIcon(R.drawable.ic_pathweft)
+            .setContentTitle(title)
+            .setContentText(context.getString(R.string.inbox_open))
+            .setVisibility(PRIVATE_VISIBILITY)
+            .setOnlyAlertOnce(silent)
+            .setContentIntent(open)
+            .setAutoCancel(true)
+        if (silent) builder.setSound(null as android.net.Uri?)
+        val built = builder.build()
+        try {
+            synchronized(postLock) { id3Posts++; manager.notify(MESSAGES, built) }
+            if (!silent) recordRing(ringKey)
+        } catch (_: SecurityException) { /* Permission changed. */ }
+    }
+
     /** The message notice is showing right now (so a silent repost would not bring back a swiped-away alert). */
     fun isMessageShowing(context: Context): Boolean = runCatching {
         context.getSystemService(NotificationManager::class.java)

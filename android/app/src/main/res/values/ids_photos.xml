@@ -1,0 +1,20 @@
+<resources>
+    <!-- Photos in chats: the button, the bubble, the full screen and the Settings rows. -->
+    <item name="photo_add_button" type="id" />
+    <item name="photo_bubble" type="id" />
+    <item name="photo_image" type="id" />
+    <item name="photo_status" type="id" />
+    <item name="photo_full_image" type="id" />
+    <item name="photo_save" type="id" />
+    <item name="photo_delete_button" type="id" />
+    <item name="photo_close_button" type="id" />
+    <item name="photo_space" type="id" />
+    <item name="photo_delete_all" type="id" />
+    <item name="photo_preview_image" type="id" />
+    <item name="photo_preview_send" type="id" />
+    <item name="photo_preview_cancel" type="id" />
+    <item name="photo_retry_button" type="id" />
+    <item name="settings_photos_delete" type="id" />
+    <item name="photo_preview_details" type="id" />
+    <item name="photo_full_status" type="id" />
+</resources>

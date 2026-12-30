@@ -50,10 +50,21 @@ pub(crate) const MAX_ADAPTER_LINKS: usize = 16;
 /// peers are local processes (adapters, tests, demos sharing 127.0.0.1) and are exempt.
 pub(crate) const MAX_INBOUND_LINKS_PER_IP: usize = 4;
 pub(crate) const LINK_SEND_QUEUE: usize = 32;
+/// Places in the bulk queue of a link (large-items design section 4.6, step P2): room for one
+/// frame only, so bulk traffic (item pieces) can never fill a link behind private messages.
+/// The writer takes the normal queue first (biased) and, after a bulk frame took `t` to write,
+/// waits another `t` before the next bulk frame, so bulk uses at most half a link's time.
+pub(crate) const LINK_BULK_SEND_QUEUE: usize = 1;
 /// Places in the low-priority queue of a link (Nearby part 3, design A7). The writer takes
 /// from it only when the normal queue is empty, so a public frame never delays a private one
 /// beyond the frame already being written, and a full low queue never fails a private send.
 pub(crate) const LINK_LOW_SEND_QUEUE: usize = 2;
+/// An envelope (or, for a discovery hop frame, its sealed box) longer than this
+/// (14 KiB) goes through the bulk lane even on a relaying phone that cannot see
+/// inside envelopes (review of step P2, design section 4.6). 14 KiB sits above
+/// every text and group message (12,659 bytes at most) and below a full piece
+/// envelope (16,288 bytes typical).
+pub(crate) const RELAY_BULK_THRESHOLD_BYTES: usize = 14 * 1024;
 pub(crate) const TCP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const BLE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const MAX_ATTACH_HEADER_BYTES: usize = 1024;
@@ -633,6 +644,9 @@ pub(crate) struct OutboundHandle {
     id: u64,
     peer_identity: Option<PublicKey>,
     tx: mpsc::Sender<Queued>,
+    /// The bulk queue beside `tx`; `None` on handles built without one (tests), where bulk
+    /// frames fall back to the normal queue so they behave exactly as before.
+    bulk_tx: Option<mpsc::Sender<Queued>>,
     /// The low-priority queue beside `tx`; `None` on handles built without one (tests),
     /// where low frames fall back to the normal queue.
     low_tx: Option<mpsc::Sender<Queued>>,
@@ -641,7 +655,7 @@ pub(crate) struct OutboundHandle {
 }
 
 impl OutboundHandle {
-    #[allow(dead_code)] // kept for test handles without a low queue
+    #[allow(dead_code)] // kept for test handles without a bulk queue
     pub(crate) fn new(
         id: u64,
         peer_identity: Option<PublicKey>,
@@ -653,12 +667,34 @@ impl OutboundHandle {
             id,
             peer_identity,
             tx,
+            bulk_tx: None,
             low_tx: None,
             io_timeout,
             context,
         }
     }
 
+    #[allow(dead_code)] // test handles with only a bulk lane
+    pub(crate) fn new_with_bulk(
+        id: u64,
+        peer_identity: Option<PublicKey>,
+        tx: mpsc::Sender<Queued>,
+        bulk_tx: mpsc::Sender<Queued>,
+        io_timeout: Duration,
+        context: LinkContext,
+    ) -> Self {
+        Self::new_with_lanes(
+            id,
+            peer_identity,
+            tx,
+            Some(bulk_tx),
+            None,
+            io_timeout,
+            context,
+        )
+    }
+
+    #[allow(dead_code)] // test handles with only a low lane
     pub(crate) fn new_with_low(
         id: u64,
         peer_identity: Option<PublicKey>,
@@ -667,14 +703,56 @@ impl OutboundHandle {
         io_timeout: Duration,
         context: LinkContext,
     ) -> Self {
+        Self::new_with_lanes(
+            id,
+            peer_identity,
+            tx,
+            None,
+            Some(low_tx),
+            io_timeout,
+            context,
+        )
+    }
+
+    fn new_with_lanes(
+        id: u64,
+        peer_identity: Option<PublicKey>,
+        tx: mpsc::Sender<Queued>,
+        bulk_tx: Option<mpsc::Sender<Queued>>,
+        low_tx: Option<mpsc::Sender<Queued>>,
+        io_timeout: Duration,
+        context: LinkContext,
+    ) -> Self {
         Self {
             id,
             peer_identity,
             tx,
-            low_tx: Some(low_tx),
+            bulk_tx,
+            low_tx,
             io_timeout,
             context,
         }
+    }
+
+    /// A real link handle with both extra lanes: bulk (item pieces) and low (Nearby).
+    pub(crate) fn new_with_all_lanes(
+        id: u64,
+        peer_identity: Option<PublicKey>,
+        tx: mpsc::Sender<Queued>,
+        bulk_tx: mpsc::Sender<Queued>,
+        low_tx: mpsc::Sender<Queued>,
+        io_timeout: Duration,
+        context: LinkContext,
+    ) -> Self {
+        Self::new_with_lanes(
+            id,
+            peer_identity,
+            tx,
+            Some(bulk_tx),
+            Some(low_tx),
+            io_timeout,
+            context,
+        )
     }
 
     pub(crate) fn context(&self) -> &LinkContext {
@@ -720,6 +798,35 @@ impl OutboundHandle {
         }
     }
 
+    /// Queue a bulk frame (an item piece). It has its place in the bulk queue — room for one
+    /// frame — when this returns; the future only tells how writing it went. A full bulk queue
+    /// fails here and never touches the normal queue. On a handle without a bulk queue the
+    /// frame goes to the normal queue unchanged, as it would have before the bulk lane existed.
+    pub(crate) fn queue_bulk_frame(
+        &self,
+        bytes: Vec<u8>,
+    ) -> impl Future<Output = Result<()>> + use<> {
+        let sender = self.bulk_tx.clone().unwrap_or_else(|| self.tx.clone());
+        let (ack_tx, ack_rx) = oneshot::channel();
+        let queued = sender.try_send(Queued::Frame { bytes, ack: ack_tx });
+        let io_timeout = self.io_timeout;
+        async move {
+            match queued {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    bail!("protected link bulk send queue is full");
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    bail!("protected link closed");
+                }
+            }
+            timeout(io_timeout, ack_rx)
+                .await
+                .context("protected link write timed out")?
+                .context("protected link writer task stopped")?
+        }
+    }
+
     /// Queue a low-priority (public) frame. It has its place in the low queue when this is
     /// called, and the future only tells how writing it went. A full low queue fails here
     /// and never touches the normal queue, so public traffic cannot make a private frame
@@ -753,6 +860,66 @@ impl OutboundHandle {
         })
     }
 
+    #[allow(dead_code)] // the item sender (step P4) sends pieces through here
+    pub(crate) async fn send_bulk_frame(&self, bytes: Vec<u8>) -> Result<()> {
+        self.queue_bulk_frame(bytes).await
+    }
+
+    /// Queue a frame being relayed onward: over [`RELAY_BULK_THRESHOLD_BYTES`] it takes the
+    /// bulk lane (a relay cannot see inside envelopes, so size is its only signal), at or
+    /// below it the normal queue, exactly as before.
+    pub(crate) fn queue_relay_frame(
+        &self,
+        bytes: Vec<u8>,
+    ) -> impl Future<Output = Result<()>> + use<> {
+        let queued = self.try_queue_relay_frame(bytes);
+        async move {
+            match queued {
+                Ok(written) => written.await,
+                Err(_) => bail!("protected link closed"),
+            }
+        }
+    }
+
+    /// Queue a relayed frame, or give it back when the link had already closed.
+    fn try_queue_relay_frame(
+        &self,
+        bytes: Vec<u8>,
+    ) -> std::result::Result<impl Future<Output = Result<()>> + use<>, Vec<u8>> {
+        let bulk = self
+            .bulk_tx
+            .as_ref()
+            .filter(|_| relay_frame_is_bulk(&bytes));
+        let bulk_lane = bulk.is_some();
+        let sender = bulk.unwrap_or(&self.tx);
+        let (ack_tx, ack_rx) = oneshot::channel();
+        let full = match sender.try_send(Queued::Frame { bytes, ack: ack_tx }) {
+            Ok(()) => false,
+            Err(mpsc::error::TrySendError::Full(_)) => true,
+            Err(mpsc::error::TrySendError::Closed(Queued::Frame { bytes, .. })) => {
+                return Err(bytes);
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        };
+        let io_timeout = self.io_timeout;
+        Ok(async move {
+            if full && bulk_lane {
+                bail!("protected link bulk send queue is full");
+            }
+            if full {
+                bail!("protected link send queue is full");
+            }
+            timeout(io_timeout, ack_rx)
+                .await
+                .context("protected link write timed out")?
+                .context("protected link writer task stopped")?
+        })
+    }
+
+    #[allow(dead_code)] // the relay path (step P4) sends onward frames through here
+    pub(crate) async fn send_relay_frame(&self, bytes: Vec<u8>) -> Result<()> {
+        self.queue_relay_frame(bytes).await
+    }
     /// End the link in good order. Returns when its writer knows, or when the link is over.
     pub(crate) async fn close(&self) {
         let _ = self.tx.send(Queued::Close).await;
@@ -765,11 +932,39 @@ pub(crate) enum DuplexOutcome {
     Aborted(anyhow::Error),
 }
 
+/// Whether a relayed frame takes the bulk lane: its ENVELOPE over 14 KiB
+/// (review of step P2). For a plain envelope frame that is the frame itself;
+/// for a discovery hop frame it is the sealed box length, not the (much
+/// larger) JSON number-array frame. An envelope of exactly the threshold
+/// stays on the normal queue.
+pub(crate) fn relay_frame_is_bulk(bytes: &[u8]) -> bool {
+    if bytes.len() <= RELAY_BULK_THRESHOLD_BYTES {
+        return false;
+    }
+    if let Ok(pathweft_core::discovery::Frame::Hop { sealed, .. }) =
+        serde_json::from_slice::<pathweft_core::discovery::Frame>(bytes)
+    {
+        return sealed.len() > RELAY_BULK_THRESHOLD_BYTES;
+    }
+    true
+}
+
+/// The extra send lanes of one link, by name (step P4 review: named fields, so
+/// the Nearby branch's low lane joins as a field instead of another bare
+/// `Option<Receiver>` beside this one). A lane whose senders are all gone
+/// means "lane over", never "link closed": the writer drops that lane and
+/// carries on with the normal queue.
+#[derive(Default)]
+pub(crate) struct LaneReceivers {
+    pub(crate) bulk: Option<mpsc::Receiver<Queued>>,
+    pub(crate) low: Option<mpsc::Receiver<Queued>>,
+}
+
 pub(crate) async fn run_duplex_link<S, F>(
     stream: S,
     session: LinkSession,
     mut rx: mpsc::Receiver<Queued>,
-    mut low_rx: Option<mpsc::Receiver<Queued>>,
+    lanes: LaneReceivers,
     write_timeout: Duration,
     mut shutdown: watch::Receiver<bool>,
     on_frame: F,
@@ -816,26 +1011,78 @@ where
 
     let writer_session = session.clone();
     let writer_fut = async move {
+        let mut bulk_rx = lanes.bulk;
+        let mut low_rx = lanes.low;
+        // Half-time rule (design section 4.6): after a bulk frame took `t` to write, the next
+        // bulk frame waits another `t`. Normal frames are never paced and are taken first
+        // (biased select), including while a bulk wait is running, so a text waits at most
+        // for the bulk frame already being written. Order is normal frames, bulk frames,
+        // then the Nearby low lane (public frames).
+        let mut bulk_ready_at: Option<tokio::time::Instant> = None;
         loop {
             // A handshake can finish after the node began to stop. That link's receiver starts
             // with the final value and never sees a change.
-            // The normal queue first (biased): a low frame is taken only when no private
-            // frame is waiting, so queued public frames never delay a private one.
-            let next = if *shutdown.borrow() {
-                None
+            enum Pick {
+                Frame(Queued, bool),
+                Again,
+                BulkClosed,
+                LowClosed,
+                Close,
+            }
+            let bulk_due = bulk_ready_at.is_none_or(|at| at <= tokio::time::Instant::now());
+            let pick = if *shutdown.borrow() {
+                Pick::Close
             } else {
                 tokio::select! {
                     biased;
-                    _ = shutdown.changed() => None,
-                    msg = rx.recv() => msg,
+                    _ = shutdown.changed() => Pick::Close,
+                    msg = rx.recv() => match msg {
+                        Some(frame) => Pick::Frame(frame, false),
+                        None => Pick::Close,
+                    },
+                    msg = async {
+                        match bulk_rx.as_mut() {
+                            Some(queue) => queue.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    }, if bulk_due => match msg {
+                        Some(frame) => Pick::Frame(frame, true),
+                        // Every bulk sender is gone: this lane is over, the link is not.
+                        None => Pick::BulkClosed,
+                    },
                     msg = async {
                         match low_rx.as_mut() {
                             Some(low) => low.recv().await,
-                            None => std::future::pending::<Option<Queued>>().await,
+                            None => std::future::pending().await,
                         }
-                    } => msg,
+                    } => match msg {
+                        Some(frame) => Pick::Frame(frame, false),
+                        // Every low sender is gone: this lane is over, the link is not.
+                        None => Pick::LowClosed,
+                    },
+                    _ = async {
+                        match bulk_ready_at {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending().await,
+                        }
+                    }, if !bulk_due => Pick::Again,
                 }
             };
+            let (next, is_bulk) = match pick {
+                Pick::Frame(frame, is_bulk) => (Some(frame), is_bulk),
+                // The pacing wait ran out: look again with the bulk lane due.
+                Pick::Again => continue,
+                Pick::BulkClosed => {
+                    bulk_rx = None;
+                    continue;
+                }
+                Pick::LowClosed => {
+                    low_rx = None;
+                    continue;
+                }
+                Pick::Close => (None, false),
+            };
+            let write_started = tokio::time::Instant::now();
             let Some(Queued::Frame { bytes, ack }) = next else {
                 let close_wire = {
                     let mut guard = writer_session.lock().unwrap();
@@ -876,6 +1123,9 @@ where
 
             match written {
                 Ok(Ok(())) => {
+                    if is_bulk {
+                        bulk_ready_at = Some(tokio::time::Instant::now() + write_started.elapsed());
+                    }
                     let _ = ack.send(Ok(()));
                 }
                 Ok(Err(err)) => {
@@ -1375,27 +1625,19 @@ impl LinkPool {
     ) -> Result<()> {
         let slot = addr.to_string();
         if let Some(adapter) = self.lookup_adapter(&slot, expected_peer)? {
-            return adapter.send_frame(bytes).await;
+            return adapter.send_relay_frame(bytes).await;
         }
         let key = PoolKey {
             addr,
             expected_peer,
         };
         let handle = self.ensure_tcp(key).await?;
-        let (ack_tx, ack_rx) = oneshot::channel();
-        match handle.tx.try_send(Queued::Frame { bytes, ack: ack_tx }) {
-            Ok(()) => timeout(handle.io_timeout, ack_rx)
-                .await
-                .context("protected link write timed out")?
-                .context("protected link writer task stopped")?,
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                bail!("protected link send queue is full");
-            }
-            Err(mpsc::error::TrySendError::Closed(unsent)) => {
-                let Queued::Frame { bytes, .. } = unsent else {
-                    return Ok(());
-                };
-                // Handle closed before any byte was queued; remove stale entry and redial once.
+        // Relayed frames over the bulk threshold take the bulk lane here, so a piece
+        // crossing a relaying phone paces itself (design section 4.6).
+        match handle.try_queue_relay_frame(bytes) {
+            Ok(written) => written.await,
+            Err(bytes) => {
+                // Handle closed before any byte was queued; remove the stale entry and redial once.
                 {
                     let mut pool = self.pool.lock().unwrap();
                     if pool.get(&key).is_some_and(|h| h.id == handle.id) {
@@ -1403,7 +1645,7 @@ impl LinkPool {
                     }
                 }
                 let fresh = self.ensure_tcp(key).await?;
-                fresh.send_frame(bytes).await
+                fresh.send_relay_frame(bytes).await
             }
         }
     }
@@ -1513,16 +1755,18 @@ impl LinkPool {
         }
         let (stream, session) = protected.into_parts();
         let (tx, rx) = mpsc::channel(LINK_SEND_QUEUE);
+        let (bulk_tx, bulk_rx) = mpsc::channel(LINK_BULK_SEND_QUEUE);
         let (low_tx, low_rx) = mpsc::channel(LINK_LOW_SEND_QUEUE);
         let id = self.next_link_id();
-        let handle = OutboundHandle {
+        let handle = OutboundHandle::new_with_all_lanes(
             id,
             peer_identity,
             tx,
-            low_tx: Some(low_tx),
-            io_timeout: TCP_HANDSHAKE_TIMEOUT,
-            context: context.clone(),
-        };
+            bulk_tx,
+            low_tx,
+            TCP_HANDSHAKE_TIMEOUT,
+            context.clone(),
+        );
         {
             let mut pool = self.pool.lock().unwrap();
             pool.insert(key, handle.clone());
@@ -1538,7 +1782,10 @@ impl LinkPool {
                 stream,
                 session,
                 rx,
-                Some(low_rx),
+                LaneReceivers {
+                    bulk: Some(bulk_rx),
+                    low: Some(low_rx),
+                },
                 TCP_HANDSHAKE_TIMEOUT,
                 shutdown,
                 move |frame| {

@@ -217,7 +217,7 @@ class NearbyUiTest {
         openNearby()
         text("Is the food stall still open?").click()
         text("Anybody can choose this name. The 4 characters after it tell people apart today.")
-        assertFalse("Ask to chat is a later step, and no dead button stands here",
+        assertTrue("Ask to chat is shown when the node supports it",
             device.hasObject(By.text("Ask to chat")))
         text("Report").click()
         text("Report this message")
@@ -230,12 +230,13 @@ class NearbyUiTest {
         // Block, as its own button and its own sheet.
         text("Is the food stall still open?").click()
         text("Block").click()
-        // The title is parts (prefix, name, signs chip, ?) so the signs are never cut off.
-        assertTrue(device.wait(Until.hasObject(By.desc("Block Kite K7QD?")), 10_000))
-        assertTrue(device.wait(Until.hasObject(By.text("K7QD")), 10_000))
+        // One text that wraps: name, signs and words together, read as one sentence.
+        assertTrue(device.wait(Until.hasObject(By.desc("Block Kite K7QD?").textContains("K7QD")), 10_000))
         text("You no longer see what they write here today. They are not told.")
         text("Other people still see it, and your phone still passes it on. Names change every day, so a block ends when theirs changes.")
         text("Block").click()
+        // The tap is handled after click() returns: the sheet goes once the block is made.
+        assertTrue(device.wait(Until.gone(By.desc("Block Kite K7QD?")), 10_000))
         assertTrue(fake.blockedAuthors.contains("author-kite"))
         device.wait(Until.gone(By.text("Is the food stall still open?")), 10_000)
         assertFalse(device.hasObject(By.text("Is the food stall still open?")))
@@ -296,8 +297,8 @@ class NearbyUiTest {
         openNearby()
         // The 20-character name keeps its signs whole on the person sheet.
         text("Hello from the stall").click()
-        assertTrue(device.wait(Until.hasObject(By.text("K7QD")), 10_000))
-        assertTrue(device.wait(Until.hasObject(By.textContains("AnnaFromTheStall")), 10_000))
+        assertTrue(device.wait(Until.hasObject(By.text(java.util.regex.Pattern.compile(
+            "\\W*AnnaFromTheStall1234\\W* K7QD"))), 10_000))
         // By mail, the report sheet says what we get, including the sender's address.
         text("Report").click()
         text("We get this message, its name and time, what you add, your e-mail address, and the versions of Pathweft and Android.")
@@ -305,7 +306,7 @@ class NearbyUiTest {
         device.pressBack()
         // The right-to-left name and its signs.
         text("سلام دنیا").click()
-        assertTrue(device.wait(Until.hasObject(By.text("M3XA")), 10_000))
+        assertTrue(device.wait(Until.hasObject(By.text(java.util.regex.Pattern.compile("\\W*کایت\\W* M3XA"))), 10_000))
         device.pressBack()
         // A clock refusal shows the clock sentence once (the strip), not a bad-text note.
         fake.failSendWith = NearbyError.CLOCK
@@ -445,7 +446,7 @@ class NearbyUiTest {
         device.wait(Until.hasObject(By.text("سلام دنیا")), 10_000)
         shot("10-long-and-rtl-names")
         text("Hello from the stall").click()
-        device.wait(Until.hasObject(By.text("K7QD")), 10_000)
+        device.wait(Until.hasObject(By.textContains("K7QD")), 10_000)
         shot("11-person-long-name")
         device.pressBack()
         Thread.sleep(500)
@@ -470,7 +471,7 @@ class NearbyUiTest {
         openNearby()
         device.wait(Until.hasObject(By.text("שלום לכולם")), 10_000)
         text("שלום לכולם").click()
-        device.wait(Until.hasObject(By.text("K7QD")), 10_000)
+        device.wait(Until.hasObject(By.textContains("K7QD")), 10_000)
         shot("15-hebrew-person")
         device.pressBack()
         Thread.sleep(400)

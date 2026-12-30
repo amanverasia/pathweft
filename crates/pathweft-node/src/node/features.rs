@@ -25,7 +25,7 @@ use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Version 3 means replies and reactions.
-pub(super) const FEATURES_VERSION: u8 = pathweft_core::GroupMessageCapability::VERSION;
+pub(super) const FEATURES_VERSION: u8 = 3;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// A received `Features` is answered unless one was sent to the contact inside this time.
 const ANSWER_QUIET_MS: u64 = 12 * 60 * 60 * 1000;
@@ -434,9 +434,14 @@ impl State {
     /// Raise a contact's saved version from what it proved. Received values only raise here;
     /// the single exception is a fresh probe answer (see `receive_capability`).
     pub(super) fn features_raise(&self, peer: NodeId, version: u8) {
-        let negotiated = version.min(FEATURES_VERSION);
+        let negotiated = version.min(self.groupmsg.announced());
+        let before = self.peer_version(peer);
         self.groupmsg.raise_contact_version(peer, negotiated);
         self.features_note_proof(peer);
+        // A photo may be waiting to hear this.
+        if before < items::ITEM_FEATURE_VERSION && negotiated >= items::ITEM_FEATURE_VERSION {
+            self.item_route_found();
+        }
     }
 
     /// Handle a received `Features`: raise (never lower), note the proof, and owe an answer of
@@ -517,7 +522,7 @@ impl State {
             return false;
         }
         let features = Inner::Features {
-            version: FEATURES_VERSION,
+            version: self.groupmsg.announced(),
         };
         let plaintext = match features.to_bytes() {
             Ok(p) => p,

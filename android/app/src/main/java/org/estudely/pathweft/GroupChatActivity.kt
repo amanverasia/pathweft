@@ -48,8 +48,9 @@ class GroupChatActivity : Activity() {
         const val EXTRA_HIGHLIGHT_START = "highlight_start"
         private const val HIGHLIGHT_MS = 3_000L
         /** The node reads one chat page at a time (personal and group alike): 32 messages. */
-        private const val SEARCH_PAGE = 32
+        private const val SEARCH_PAGE = GroupChat.PAGE
         private const val READ_MS = 3_000L
+        private const val PHOTOS_RETRY_MS = 2_000L
         /** The node looks for the person while it is asked at least every 15 s; this is well inside. */
         private const val REACH_MS = 4_000L
         private const val MOST_PAGES_BACK = 63
@@ -111,6 +112,8 @@ class GroupChatActivity : Activity() {
     /** Earlier group messages actually on screen; passed to E-72's note so a whole-chat mark cannot hide it. */
     private var visibleEarlierIds: Set<String> = emptySet()
     private val previous = ArrayDeque<Int>()
+    /** Where the photos of [page] end: read from the next newer page every time [page] is read, never kept longer. */
+    private var photoUntilMs = Long.MAX_VALUE
     private var start = 0
     private var active = false
     private var reading = 0
@@ -132,6 +135,108 @@ class GroupChatActivity : Activity() {
     }
     private var person: ChatPersonReach? = null
     private var members: ChatGroupReach? = null
+    // Photos (P6): asked for off the main thread; the button stays hidden until `item_can_send` offers the kind.
+    // Refresh by revision (contract): a chat reloads when the node's revision has moved, on open and on resume.
+    private var photos: List<PhotoItem> = emptyList()
+    private var itemCanSend: ItemCanSend? = null
+    private var photosRevision: Long? = null
+    private var knownPhotoIds: Set<String> = emptySet()
+    private var photoSending = false
+    private var photoSendUnknown = false
+    private var photoReasonShown: String? = null
+    private val photosLoading = java.util.concurrent.atomic.AtomicBoolean(false)
+    private var photosRetryPending = false
+    private val photoWorker = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
+        Thread(task, "photo-chat").apply { isDaemon = true }
+    }
+
+    private fun loadPhotos(force: Boolean = false) {
+        if (!photosLoading.compareAndSet(false, true)) return // at most one reload at a time (small point)
+        val node = PhotoNodeHolder.node()
+        try {
+        photoWorker.execute {
+            try {
+            // Point 2: against a node without item support, one probe per node start and then nothing at all.
+            val supported = try { node.supported() } catch (_: Exception) { false }
+            if (!supported) {
+                runOnUiThread {
+                    if (active && !isFinishing && !isDestroyed) {
+                        photos = emptyList(); itemCanSend = null
+                        render()
+                    }
+                }
+                return@execute
+            }
+            val revision = try { node.revision() } catch (_: Exception) { null }
+            if (!force && revision != null && revision == photosRevision) {
+                // Whether a photo may be sent changes without a new revision: the other app's answer, a way to it.
+                val capable = try { node.canSend(key.id, key.group) } catch (_: Exception) { null }
+                runOnUiThread {
+                    if (active && !isFinishing && !isDestroyed && capable != null && capable != itemCanSend) {
+                        itemCanSend = capable
+                        render()
+                    }
+                }
+                return@execute
+            }
+            // Every page (point 12): the node counts newest first with `start`; older message pages need them.
+            // A failed list (null page) keeps the old photos, revision and send block, and tries again soon (point 3).
+            val loaded = mutableListOf<PhotoItem>()
+            var start = 0
+            var guard = 0
+            var failed = revision == null
+            while (!failed && guard++ < 20) {
+                val pageItems = try { node.listPhotos(key.id, key.group, start, 100) } catch (_: Exception) { null }
+                if (pageItems == null) { failed = true; break }
+                if (pageItems.isEmpty()) break
+                loaded += pageItems
+                start += pageItems.size
+                val total = try { node.totalPhotos(key.id, key.group) } catch (_: Exception) { -1 }
+                if (total >= 0 && loaded.size >= total) break
+            }
+            if (failed) {
+                runOnUiThread {
+                    if (active && !isFinishing && !isDestroyed && !photosRetryPending) {
+                        photosRetryPending = true
+                        history.postDelayed({ photosRetryPending = false; loadPhotos(force = true) }, PHOTOS_RETRY_MS)
+                    }
+                }
+                return@execute
+            }
+            val capable = try { node.canSend(key.id, key.group) } catch (_: Exception) { null }
+            val withNames = loaded.map { item ->
+                var named = PhotoModel.namedPhotos(listOf(item), title(), names).single()
+                if (named.mine && named.recipientsTotal > 0) {
+                    val members = try { node.recipients(named.id) } catch (_: Exception) { emptyList() }
+                    named = named.copy(members = members.map { member ->
+                        member.copy(member = names[member.member] ?: member.member)
+                    })
+                }
+                named
+            }.sortedBy { it.createdMs }
+            runOnUiThread {
+                if (active && !isFinishing && !isDestroyed) {
+                    val fresh = withNames.map { it.id }.toSet() - knownPhotoIds
+                    knownPhotoIds = withNames.map { it.id }.toSet()
+                    photos = withNames
+                    itemCanSend = capable
+                    photosRevision = revision
+                    photoSendUnknown = false // the list is known again after a timed-out send (point 12)
+                    val wasAtBottom = !scroll.canScrollVertically(1)
+                    render()
+                    // A new photo scrolls into view under the same at-bottom rule as a new text (point 1).
+                    if (fresh.isNotEmpty() && wasAtBottom) scroll.post { scroll.scrollTo(0, history.height) }
+                    visibleMessages()
+                }
+            }
+            } catch (_: Exception) { /* the next poll tries again */ } finally {
+                photosLoading.set(false)
+            }
+        }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            photosLoading.set(false)
+        }
+    }
     /** The node is older than the engine part of D-56: it knows neither `contact` in `network` nor `group_reach`. */
     private var olderNode = false
     /** The person left the group or was removed from it (E-66): its messages stay to read, nothing can be written. */
@@ -193,8 +298,16 @@ class GroupChatActivity : Activity() {
                 if (bottom - top < oldBottom - oldTop && atBottom) post { scrollTo(0, history.height) }
             }
         }
-        rows = ChatRows(history, look, ChatColors(this), actions)
+        rows = ChatRows(history, look, ChatColors(this), actions, PhotoNodeHolder.node(),
+            onOpenPhoto = { startActivity(Intent(this, PhotoFullActivity::class.java)
+                .putExtra(PhotoFullActivity.EXTRA_ITEM, it.id).putExtra(PhotoFullActivity.EXTRA_NAME, it.peerName)
+                .putExtra(PhotoFullActivity.EXTRA_MINE, it.mine)) },
+            onRetryPhoto = { item -> photoWorker.execute {
+                try { PhotoNodeHolder.node().retryPhoto(item.id) } catch (_: Exception) { }
+                runOnUiThread { if (active) loadPhotos() }
+            } })
         write = ChatWriteBar(this, look)
+        write.photo.setOnClickListener { PhotoFlow.launch(this) }
         write.input.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, before: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, after: Int) {}
@@ -346,6 +459,7 @@ class GroupChatActivity : Activity() {
         fillKeptReply()
         loadNames(thenRead = true)
         askReach()
+        loadPhotos()
     }
 
     private fun openSafetyCode() {
@@ -364,6 +478,7 @@ class GroupChatActivity : Activity() {
     override fun onDestroy() {
         // Leaving the chat drops the reply being written (0.3.23); rotation keeps it (saved state above).
         if (isFinishing) replyTarget = null
+        photoWorker.shutdownNow() // the closed chat's photo thread stops with it (point 12)
         if (::look.isInitialized) linkSheets.dismiss()
         if (::searchPanel.isInitialized) searchPanel.dispose()
         super.onDestroy()
@@ -468,9 +583,27 @@ class GroupChatActivity : Activity() {
             times = ChatTimes(ZoneId.systemDefault(), Locale.getDefault(), DateFormat.is24HourFormat(this)),
             earlier = if (key.group) above.unseen else 0,
             holdHint = !getSharedPreferences(HINTS, MODE_PRIVATE).getBoolean(HELD, false),
+            photos = PhotoModel.namedPhotos(photos, title(), names),
+            photoUntilMs = photoUntilMs,
             highlightedId = highlightId,
             replyTarget = if (key.group) null else replyTarget,
         ), texts)
+        // Own photos carry this chat's name, never a raw id (point 5); the button follows sendAllowed/node_ok (point 12).
+        PhotoButtons.show(write.photo, PhotoModel.photoButtonVisible(itemCanSend) && !photoSending && !photoSendUnknown && !notMember)
+        val reason = itemCanSend?.takeIf { !it.nodeOk }?.nodeReason
+        val older = PhotoModel.needsUpdate(itemCanSend)
+        val reasonText = when {
+            older && key.group -> getString(R.string.photo_group_needs_update)
+            older -> getString(R.string.photo_peer_needs_update, title() ?: ChatModel.name(key.id, null))
+            reason == "queue_full" -> getString(R.string.photo_queue_full)
+            reason == "space_full" -> getString(R.string.photo_space_full)
+            else -> null
+        }
+        if (reasonText != null && reasonText != photoReasonShown && write.input.text.isEmpty())
+            write.note(reasonText, attention = !older)
+        // The line goes with its reason.
+        else if (reasonText == null && photoReasonShown != null && write.status.text.toString() == photoReasonShown) write.note("")
+        photoReasonShown = reasonText
         header.bind(screen.header)
         write.reply(screen.replyBar)
         if (write.input.hint?.toString() != screen.hint) write.input.hint = screen.hint
@@ -501,6 +634,14 @@ class GroupChatActivity : Activity() {
         if (looking && start == 0 && !scroll.canScrollVertically(1)) ChatNotifications.focused = key
         else if (ChatNotifications.focused == key) ChatNotifications.focused = null
         if (!looking) return
+        // Received photos on screen take the same unread mark (point 4).
+        val seenPhotos = mutableSetOf<String>()
+        fun collect(view: android.view.View) {
+            if (view is PhotoBubbleRow) view.readCandidate()?.let { seenPhotos += it }
+            if (view is android.view.ViewGroup) for (i in 0 until view.childCount) collect(view.getChildAt(i))
+        }
+        collect(history)
+        if (seenPhotos.isNotEmpty()) NodeController.markPhotosRead(key, seenPhotos)
         val visible = Rect()
         val current = page
         val visibleEarlier = if (key.group && current != null) current.messages.filter { it.earlier && it.text != null }
@@ -536,6 +677,7 @@ class GroupChatActivity : Activity() {
         if (viewed.isNotEmpty() && NodeController.markRead(key, viewed.values.toSet())) {
             marked += viewed.values
             unreadViews.keys.removeAll(viewed.keys)
+            if (key.group && above.viewed(page, viewed.values)) render()
         }
     }
 
@@ -553,7 +695,7 @@ class GroupChatActivity : Activity() {
         }
         val seq = ++reading
         val since = if (key.group && !sinceRefused) above.since else null
-        NodeController.readChat(key, start, since) { reply ->
+        readPage(start, since) { reply, newer ->
             runOnUiThread {
                 if (seq != reading || !active) return@runOnUiThread
                 paging = false
@@ -593,9 +735,11 @@ class GroupChatActivity : Activity() {
                 if (notMember) write.note(getString(R.string.group_actions_chat_left))
                 val follow = page == null || !scroll.canScrollVertically(1)
                 val changed = page != next
+                photoUntilMs = newer?.let { GroupChat.photoBorder(it) } ?: Long.MAX_VALUE
                 page = next
                 opened.retainAll(next.messages.map { it.id }.toSet())
                 render()
+                loadPhotos()
                 // After a successful read (and every later one): a kept reply text whose identity was not
                 // known at first, or that arrived while this chat was open, fills the still-empty box.
                 fillKeptReply()
@@ -614,6 +758,21 @@ class GroupChatActivity : Activity() {
                     visibleMessages()
                 }
                 history.postDelayed(refresh, READ_MS)
+            }
+        }
+    }
+
+    /**
+     * The page at [at], and with an older one the next newer page, of which only the time of its photo border is used:
+     * it is not shown, counted, marked or searched. Either read failing fails both.
+     */
+    private fun readPage(at: Int, since: String?, done: (JSONObject, GroupChat.Page?) -> Unit) {
+        NodeController.readChat(key, at, since) { reply ->
+            val newerAt = GroupChat.newerStart(at)
+            if (newerAt == null || !reply.optBoolean("ok")) done(reply, null)
+            else NodeController.readChat(key, newerAt) { newer ->
+                if (newer.optBoolean("ok")) done(reply, GroupChat.page(newer.getJSONObject("result"), newerAt))
+                else done(newer, null)
             }
         }
     }
@@ -1067,6 +1226,38 @@ class GroupChatActivity : Activity() {
         if (waiting) {
             writing = true
             write.enable(false)
+        }
+    }
+
+    // Photos (P6): the picker answer; the preview and the sending happen in PhotoFlow, off the main thread.
+    @Deprecated("Plain Activity result API; this app has no AndroidX dependency.")
+    override fun onActivityResult(code: Int, resultCode: Int, data: Intent?) {
+        @Suppress("DEPRECATION") super.onActivityResult(code, resultCode, data)
+        val node = PhotoNodeHolder.node()
+        PhotoFlow.onPickResult(this, code, resultCode, data,
+            peerName = title() ?: ChatModel.name(key.id, null),
+            nearby = itemCanSend?.let { if (key.group) it.membersNearby > 0 else it.nearby } == true) { prepared ->
+            if (photoSending || photoSendUnknown) return@onPickResult
+            photoSending = true
+            render()
+            photoWorker.execute {
+                val id = try {
+                    node.sendPhoto(key.id, key.group, "photo", prepared.thumbnailBytes, prepared.photoBytes,
+                        prepared.width, prepared.height)
+                } catch (_: Exception) { null }
+                if (id != null) NodeController.recordOwnPhoto(key, id, "photo")
+                val timedOut = id == null && node.lastError() == "item_timeout"
+                runOnUiThread {
+                    photoSending = false
+                    if (!isFinishing && !isDestroyed) {
+                        if (id == null) write.note(
+                            PhotoModel.errorText(node.lastError(), ResourcePhotoTexts(resources)), attention = true)
+                        // Timed out: the photo may be saved after all; no second send until the list says (point 12).
+                        photoSendUnknown = timedOut
+                        loadPhotos(force = true)
+                    }
+                }
+            }
         }
     }
 

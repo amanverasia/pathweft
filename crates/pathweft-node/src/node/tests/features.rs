@@ -66,10 +66,10 @@ async fn features_teaches_both_ways_and_then_stays_quiet_for_a_day() {
     assert_eq!(a.node().state.peer_version(b.id), 0, "nothing learned yet");
     // A tells B over the established session (its own hello-loop tick may beat this one).
     let _ = a.node().features_tick().await.unwrap();
-    wait_version(&b, a.id, 3).await;
+    wait_version(&b, a.id, GroupMessageCapability::VERSION).await;
     // B answers (its own job may beat this explicit pass), and A learns 3 from the answer.
     let _ = b.node().features_tick().await.unwrap();
-    wait_version(&a, b.id, 3).await;
+    wait_version(&a, b.id, GroupMessageCapability::VERSION).await;
     // Each side answers the other's `Features` once; the 12-hour rule then stops the
     // ping-pong. Tick both ways until settled, then further ticks send nothing. (Review nit:
     // poll for settled instead of counting fixed ticks — under load an answer can land
@@ -123,6 +123,7 @@ async fn the_pause_between_questions_survives_a_restart() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_received_features_never_lowers_the_saved_version() {
     let (mut a, mut b) = established_pair().await;
+    forget_version(&a, b.id);
     a.node().state.features_raise(b.id, 3);
     assert_eq!(a.node().state.peer_version(b.id), 3);
     a.node().state.features_receive(b.id, 2);
@@ -143,6 +144,7 @@ async fn a_fresh_probe_answer_lowering_is_the_downgrade_path() {
     // A knows B as version 3 (saved, with a fresh proof), then B answers a re-probe as 2:
     // B went back to an older app, and the saved value follows the fresh answer.
     a.node().state.groupmsg.set_support_version(b.id, 0);
+    forget_version(&a, b.id);
     a.node().state.features_raise(b.id, 3);
     assert_eq!(a.node().state.peer_version(b.id), 3);
     answer_reprobe(&a, &b, 2).await;
@@ -151,6 +153,12 @@ async fn a_fresh_probe_answer_lowering_is_the_downgrade_path() {
     let features = a.node().state.groupmsg.peer_features().unwrap();
     features.wait_saved().await;
     assert_eq!(features.contact_version(b.id), 2);
+    // The same from 4, where photos begin, to 3.
+    a.node().state.groupmsg.set_support_version(b.id, 0);
+    a.node().state.features_raise(b.id, 4);
+    assert_eq!(a.node().state.peer_version(b.id), 4);
+    answer_reprobe(&a, &b, 3).await;
+    assert_eq!(a.node().state.peer_version(b.id), 3);
     a.stop().await;
     b.stop().await;
 }
@@ -199,8 +207,8 @@ async fn a_pair_without_a_group_learns_within_seconds() {
             .await;
         assert!(response.ok, "{:?}", response.error);
     }
-    wait_version(&a, b.id, 3).await;
-    wait_version(&b, a.id, 3).await;
+    wait_version(&a, b.id, GroupMessageCapability::VERSION).await;
+    wait_version(&b, a.id, GroupMessageCapability::VERSION).await;
     a.stop().await;
     b.stop().await;
 }

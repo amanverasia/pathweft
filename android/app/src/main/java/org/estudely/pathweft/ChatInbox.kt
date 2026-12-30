@@ -215,6 +215,9 @@ internal object ChatInbox {
     fun sorted(rows: List<Row>) = rows.sortedWith(compareByDescending<Row> { it.timeMs }
         .thenBy { it.name.orEmpty().lowercase() }.thenBy { it.key.storageKey })
 
+    /** One arrived item (`item_received`): its row id, its kind (`photo`, later `voice`) and its writer. */
+    data class ItemArrival(val id: String, val kind: String, val author: String)
+
     /** Only newly drained receive events can notify. Reconcile with the visible IDs, since
      * membership, blocking, a retraction or a forget can change before the worker runs. */
     data class Arrivals(
@@ -224,6 +227,7 @@ internal object ChatInbox {
         val extras: Set<ChatKey> = emptySet(),
         /** Among [extras]: chats where a reaction of the owner's was dropped unsent. */
         val dropped: Set<ChatKey> = emptySet(),
+        val items: Map<ChatKey, List<ItemArrival>> = emptyMap(), val itemsChanged: Boolean = false,
     )
 
     fun arrivals(events: JSONArray): Arrivals {
@@ -231,6 +235,8 @@ internal object ChatInbox {
         val offers = mutableSetOf<Pair<String, String>>()
         val extras = mutableSetOf<ChatKey>()
         val dropped = mutableSetOf<ChatKey>()
+        val items = mutableMapOf<ChatKey, MutableList<ItemArrival>>()
+        var itemsChanged = false
         var changed = false
         for (index in 0 until events.length()) {
             val event = events.optJSONObject(index) ?: continue
@@ -257,9 +263,27 @@ internal object ChatInbox {
                     extras.add(ChatKey(it, false))
                     if (details.optBoolean("reaction_dropped")) dropped.add(ChatKey(it, false))
                 }
+                "item_received" -> {
+                    // A received photo rings like a text (contract); its content is never in the notice.
+                    changed = true
+                    itemsChanged = true
+                    val contact = details.optString("contact")
+                    val groupId = details.optString("group")
+                    val key = when {
+                        groupId.isNotEmpty() -> ChatKey(groupId, true)
+                        contact.isNotEmpty() -> ChatKey(contact, false)
+                        else -> null
+                    }
+                    val id = details.optString("id")
+                    if (key != null && id.isNotEmpty()) {
+                        items.getOrPut(key) { mutableListOf() } += ItemArrival(
+                            id, details.optString("kind").ifEmpty { "photo" }, details.optString("author"))
+                    }
+                }
+                "items_changed" -> { changed = true; itemsChanged = true }
             }
         }
-        return Arrivals(messages, offers, changed, extras, dropped)
+        return Arrivals(messages, offers, changed, extras, dropped, items, itemsChanged)
     }
 
     fun shouldNotify(ids: Set<String>, retained: Set<String>, seen: Set<String>): Boolean =

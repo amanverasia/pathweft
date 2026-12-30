@@ -126,8 +126,9 @@ impl GroupMessageCapability {
     /// Version 2 negotiates catch-up (Have/Want/Sync); version 1 peers keep live delivery.
     /// Version 3 means replies and reactions (0.3.23 step R2): a peer that answers 3 can read
     /// the new forms, and `min(own, asked)` keeps a 0.3.22 peer at 2, which must never be sent
-    /// them.
-    pub const VERSION: u8 = 3;
+    /// them. Version 4 means photos (large items): item offers go only to a peer that answers 4.
+    /// (Longer messages are 2, replies 3, photos 4.)
+    pub const VERSION: u8 = 4;
 
     pub(crate) fn validate(&self) -> Result<(), Error> {
         if self.version == 0 || self.challenge.is_nil() {

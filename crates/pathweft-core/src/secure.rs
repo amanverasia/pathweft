@@ -4,7 +4,8 @@
 
 use crate::{
     AppChannel, Error, GroupMessageCopy, GroupMessageReceipt, GroupMsgHave, GroupMsgSync,
-    GroupMsgWant, MAX_TEXT_BYTES, NodeId, Payload, ratchet::Header,
+    GroupMsgWant, ItemCodec, ItemKind, ItemRefuseReason, ItemWantStatus, MAX_TEXT_BYTES, NodeId,
+    Payload, PhotoMeta, PieceRange, VoiceMeta, ratchet::Header,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
@@ -303,6 +304,48 @@ pub enum Inner {
     Features {
         version: u8,
     },
+    /// A large item on offer (docs/large-items-design.md section 4.1): the item id, its kind,
+    /// sizes, SHA-256 of the whole item, an expiry in milliseconds since the Unix epoch, and the
+    /// fresh per-recipient piece key `K`. Photo-only fields live in `photo`, required for photos
+    /// and absent for other kinds such as voice. A ratchet message, never receipted as a text.
+    /// Older versions drop this unknown kind as malformed (no reset, no receipt).
+    ItemOffer {
+        item_id: Uuid,
+        item_kind: ItemKind,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "crate::item::option_group_id"
+        )]
+        group_id: Option<NodeId>,
+        total_len: u32,
+        piece_size: u32,
+        piece_count: u16,
+        #[serde(with = "crate::hex32")]
+        hash: [u8; 32],
+        expiry_ms: u64,
+        #[serde(with = "crate::hex32")]
+        key: [u8; 32],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        photo: Option<PhotoMeta>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voice: Option<VoiceMeta>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codec: Option<ItemCodec>,
+    },
+    /// Which pieces of an item are still missing, or `done`, or a refusal with its reason.
+    /// Never stored and never receipted, like `SessionAck`. Ranges are half-open
+    /// (`start` inclusive, `end` exclusive), at most 16, sorted and non-overlapping.
+    ItemWant {
+        item_id: Uuid,
+        status: ItemWantStatus,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ranges: Vec<PieceRange>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<ItemRefuseReason>,
+    },
 }
 
 impl Inner {
@@ -321,6 +364,9 @@ impl Inner {
             | Inner::Reaction { id, .. }
             | Inner::GroupReaction { id, .. }
             | Inner::GroupEvents { id, .. } => Some(*id),
+            // Offers and wants name their item; the item id is the message's id here. The node
+            // handles both kinds by their variant before any text-style bookkeeping.
+            Inner::ItemOffer { item_id, .. } | Inner::ItemWant { item_id, .. } => Some(*item_id),
             Inner::Receipt { .. }
             | Inner::ReceiptRequest { .. }
             | Inner::Features { .. }
@@ -351,6 +397,8 @@ impl Inner {
             | Inner::InternetOffer { .. }
             | Inner::Reaction { .. }
             | Inner::GroupReaction { .. }
+            | Inner::ItemOffer { .. }
+            | Inner::ItemWant { .. }
             | Inner::Features { .. }
             | Inner::GroupEvents { .. }
             | Inner::GroupHave { .. } => None,
@@ -421,6 +469,42 @@ impl Inner {
             Inner::GroupHave {
                 tips, version_hint, ..
             } => return validate_group_have(tips, *version_hint),
+            Inner::ItemOffer {
+                item_id,
+                item_kind,
+                total_len,
+                piece_size,
+                piece_count,
+                hash,
+                expiry_ms,
+                key,
+                photo,
+                voice,
+                duration_ms,
+                codec,
+                ..
+            } => {
+                return crate::item::validate_item_offer(
+                    *item_id,
+                    *item_kind,
+                    *total_len,
+                    *piece_size,
+                    *piece_count,
+                    hash,
+                    *expiry_ms,
+                    key,
+                    photo.as_ref(),
+                    voice.as_ref(),
+                    *duration_ms,
+                    *codec,
+                );
+            }
+            Inner::ItemWant {
+                item_id,
+                status,
+                ranges,
+                reason,
+            } => return crate::item::validate_item_want(*item_id, *status, ranges, *reason),
         };
         if id.is_nil() {
             return Err(Error::InvalidEnvelope("nil message id"));
@@ -552,6 +636,8 @@ impl Inner {
             | Inner::InternetOffer { .. }
             | Inner::Reaction { .. }
             | Inner::GroupReaction { .. }
+            | Inner::ItemOffer { .. }
+            | Inner::ItemWant { .. }
             | Inner::Features { .. }
             | Inner::SessionAck {} => None,
         }

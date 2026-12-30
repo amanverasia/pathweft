@@ -13,9 +13,9 @@ use crate::mailbox::{
 use crate::outbox::{self, DeliveryState, Failure, Outbox};
 use crate::protected::{
     AdapterEnded, AdapterHello, AdapterNeighbour, AdapterRole, AdapterTransport,
-    BLE_HANDSHAKE_TIMEOUT, DuplexOutcome, LINK_LOW_SEND_QUEUE, LINK_SEND_QUEUE, LinkClass,
-    LinkContext, LinkPool, OutboundHandle, PoolKey, ProtectedStream, TCP_HANDSHAKE_TIMEOUT,
-    run_duplex_link,
+    BLE_HANDSHAKE_TIMEOUT, DuplexOutcome, LINK_BULK_SEND_QUEUE, LINK_LOW_SEND_QUEUE,
+    LINK_SEND_QUEUE, LaneReceivers, LinkClass, LinkContext, LinkPool, OutboundHandle, PoolKey,
+    ProtectedStream, TCP_HANDSHAKE_TIMEOUT, run_duplex_link,
 };
 use crate::sessions::{
     ContactGuard, FirstFlight, Label, MAX_SESSIONS, PEER_SILENT_AFTER, PendingCreated,
@@ -63,9 +63,11 @@ mod group_adapter;
 mod groupmsg;
 mod groupnet;
 mod invitations;
+pub(crate) mod items;
 mod lan;
 mod long_text;
 mod nearby;
+mod nearby_ask;
 mod network_view;
 pub(crate) mod pair;
 pub(crate) mod personal_chat;
@@ -506,6 +508,16 @@ enum SecureOutcome {
         send_answer: bool,
         ack_due: Option<u32>,
     },
+    /// An item offer was committed (step P4); handle it with no session lock held.
+    ItemOffer {
+        offer: items::ItemOfferMsg,
+        ack_due: Option<u32>,
+    },
+    /// An item want was committed (step P4), handled like `ItemOffer`.
+    ItemWant {
+        want: items::ItemWantMsg,
+        ack_due: Option<u32>,
+    },
 }
 
 /// What happened to the reset an undecryptable message called for.
@@ -561,6 +573,15 @@ enum Body {
     },
     InternetOffer {
         send_answer: bool,
+    },
+    /// An item offer (step P4): carried out and handled only after the session
+    /// commit, so no store call happens under the session lock.
+    ItemOffer {
+        offer: items::ItemOfferMsg,
+    },
+    /// An item want (step P4), handled like `ItemOffer` above.
+    ItemWant {
+        want: items::ItemWantMsg,
     },
 }
 
@@ -1264,6 +1285,16 @@ pub(crate) struct State {
     /// Per-chat reply links, reactions and unconfirmed sends (0.3.23 step R3). A damaged
     /// chat file opens empty inside it and never stops the node.
     chat_extras: Arc<crate::chat_extras::ChatExtras>,
+    /// The item store (photos and later kinds, steps P3/P4): rows and files live on its
+    /// own blocking storage thread; this handle is only ever called async or off-thread.
+    pub(super) items: Arc<crate::items::ItemStore>,
+    /// Sender-side piece keys sealed by this module (the store keeps its own sealed
+    /// copies for its thread; offers need the plaintext key from here).
+    pub(super) item_keys: Arc<items::ItemKeys>,
+    /// Transfer pacing and serving state, memory only (node/items.rs).
+    pub(super) items_rt: Mutex<items::ItemRuntime>,
+    /// Wakes the item transfer tick (a want arrived, a piece was written, a send saved).
+    pub(super) items_wake: Arc<Notify>,
     /// `Features` throttle and version-proof times (0.3.23 step R2), saved across restarts.
     features: Arc<features::FeaturesThrottle>,
     /// Wakes the `features.rs` job: something there is due now.
@@ -1309,6 +1340,8 @@ pub(crate) struct State {
     nearby: Option<Arc<nearby::NearbyRuntime>>,
     /// E-121 local pairing state and shared invite ledger (`<control>.pair-*.json`).
     pair: pair::PairRuntime,
+    /// The Nearby state file, also used while Nearby is off.
+    nearby_file: PathBuf,
     /// Host UTC offset override for Nearby day keys (B9); `i32::MIN` = unset, fall
     /// back to the delivery check's reported offset.
     utc_offset: std::sync::atomic::AtomicI32,
@@ -1445,6 +1478,7 @@ struct PickupRuntime {
 }
 
 impl State {
+    #[cfg(test)]
     fn new(
         config: &Config,
         identity: Identity,
@@ -1453,6 +1487,30 @@ impl State {
         outbox: Outbox,
         inbox: Inbox,
         mailbox_network: mailbox::routed::Network,
+    ) -> Result<Self> {
+        Self::new_with_clock(
+            config,
+            identity,
+            listen,
+            events,
+            outbox,
+            inbox,
+            mailbox_network,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_clock(
+        config: &Config,
+        identity: Identity,
+        listen: SocketAddr,
+        events: EventSink,
+        outbox: Outbox,
+        inbox: Inbox,
+        mailbox_network: mailbox::routed::Network,
+        #[cfg(test)] nearby_clock: Option<Arc<AtomicU64>>,
     ) -> Result<Self> {
         let scoped_routes = Arc::new(scoped_routes::ScopedRoutes::open(
             &config.control_socket,
@@ -1534,11 +1592,19 @@ impl State {
             .as_ref()
             .map(|settings| FeedRuntime::open(settings, &config.name, events.clone()))
             .transpose()?;
+        let nearby_file = storage::state_path(&config.control_socket, ".nearby.json")?;
         let nearby_rt = if config.nearby {
-            Some(Arc::new(nearby::NearbyRuntime::open(config, &identity)?))
+            #[cfg(test)]
+            let rt = match nearby_clock {
+                Some(clock) => nearby::NearbyRuntime::open_with_clock(config, &identity, clock)?,
+                None => nearby::NearbyRuntime::open(config, &identity)?,
+            };
+            #[cfg(not(test))]
+            let rt = nearby::NearbyRuntime::open(config, &identity)?;
+            Some(Arc::new(rt))
         } else {
             // Item 10: with Nearby off, yesterday's saved day keys go too.
-            nearby::NearbyRuntime::discard_saved(config);
+            let _ = nearby::NearbyRuntime::discard_saved_at(&nearby_file, &identity, None);
             None
         };
         let identity = Arc::new(identity);
@@ -1613,6 +1679,12 @@ impl State {
             crate::chat_extras::ChatExtras::directory_for(&config.control_socket)?,
             owner,
         )?;
+        let items = Arc::new(crate::items::ItemStore::open(
+            storage::state_path(&config.control_socket, ".items")?,
+            identity.clone(),
+            owner,
+        )?);
+        let item_keys = items::ItemKeys::open(&config.control_socket, identity.clone(), owner);
         // Files of groups this node no longer knows (forgotten while it was stopped) are
         // removed now, not left for ever. Personal chats are not reconciled: the saved
         // chat-deletion record covers them, and a contact missing from a desktop config
@@ -1682,6 +1754,10 @@ impl State {
             direct,
             chat_deletion: Mutex::new(()),
             chat_extras,
+            items,
+            item_keys,
+            items_rt: Mutex::new(items::ItemRuntime::default()),
+            items_wake: Arc::default(),
             features: features::FeaturesThrottle::open(&config.control_socket, owner),
             features_wake: Notify::new(),
             features_pass: tokio::sync::Mutex::new(()),
@@ -1714,6 +1790,7 @@ impl State {
             feeds,
             nearby: nearby_rt,
             pair: pair_runtime,
+            nearby_file,
             utc_offset: std::sync::atomic::AtomicI32::new(i32::MIN),
             sessions,
             disabled_session_store,
@@ -1798,6 +1875,7 @@ impl State {
         let Ok(now) = outbox::now_ms() else {
             return;
         };
+        let link_is_new;
         let trigger = {
             let mut activity = self.contact_activity.lock().unwrap();
             let entry = activity.entry(contact).or_default();
@@ -1823,6 +1901,7 @@ impl State {
                 }
             });
             let bypass = fresh_link || new_link;
+            link_is_new = bypass;
             let bypass_allowed = bypass
                 && entry
                     .last_bypass_ms
@@ -1839,6 +1918,7 @@ impl State {
             }
             allowed
         };
+        self.item_peer_back(contact, link_is_new);
         if !trigger {
             return;
         }
@@ -1926,6 +2006,9 @@ impl State {
             });
         }
         self.sweep_scopes().await;
+        // Their items leave too, at once and with no answer (step P4); the block
+        // itself is already saved, so a failure here only delays the cleanup.
+        self.item_peer_removed(contact, true).await;
         let queued = self
             .mailbox_client
             .lock()
@@ -2093,6 +2176,9 @@ impl State {
             features.forget_contact(contact);
         }
         self.groupmsg.forget_contact_support(contact);
+        if let Err(error) = self.nearby_ask_forget_contact(contact).await {
+            first_error.get_or_insert(error);
+        }
         if let Err(error) = self.internet_revoke(contact, Some(false)).await {
             first_error.get_or_insert(error);
         }
@@ -2119,6 +2205,8 @@ impl State {
         };
         self.outbox_wake.notify_one();
         self.direct.wake.notify_one(); // iroh trial (D-97): settle any run (H4)
+        // Their items leave with the contact (step P4).
+        self.item_peer_removed(contact, false).await;
         let invitations = match self.close_invitations_with(contact).await {
             Ok(invitations) => invitations,
             Err(error) => {
@@ -3257,6 +3345,7 @@ impl State {
     /// E-56: a path to these contacts was just found. What waits for them goes out now, not after
     /// the rest of its pause.
     fn contacts_reached(&self, contacts: &[NodeId]) {
+        self.item_route_found();
         let Ok(now) = outbox::now_ms() else {
             return;
         };
@@ -3287,6 +3376,7 @@ impl State {
     /// E-115: a route set by hand to `contact` just changed. What waits for them goes out
     /// on the new route now, not after the rest of its pause on the old one.
     fn route_changed(&self, contact: NodeId) {
+        self.item_route_found();
         let Ok(now) = outbox::now_ms() else {
             return;
         };
@@ -3477,7 +3567,7 @@ impl State {
         let sent: SentFuture = match target {
             DiscoveryTarget::Adapter { slot, .. } => {
                 let open = links.lookup_adapter(&slot, None).ok().flatten();
-                let written = open.map(|handle| handle.queue_frame(bytes));
+                let written = open.map(|handle| handle.queue_relay_frame(bytes));
                 Box::pin(async move {
                     match written {
                         Some(written) => written.await.is_ok(),
@@ -3490,7 +3580,7 @@ impl State {
                 expected_peer,
             } if self.protected_links => match links.live_tcp(address, expected_peer) {
                 Some(handle) => {
-                    let written = handle.queue_frame(bytes);
+                    let written = handle.queue_relay_frame(bytes);
                     Box::pin(async move { written.await.is_ok() })
                 }
                 None if let Some(dial) = lan_dial => Box::pin(async move {
@@ -3499,7 +3589,7 @@ impl State {
                         expected_peer,
                     };
                     match dial.open(&links, key, bound).await {
-                        Ok(handle) => handle.send_frame(bytes).await.is_ok(),
+                        Ok(handle) => handle.send_relay_frame(bytes).await.is_ok(),
                         Err(_) => false,
                     }
                 }),
@@ -4353,6 +4443,18 @@ impl State {
                     {
                         self.group_receipt(key, packet.id, None, scope).await?;
                     }
+                }
+                // Item pieces are not connected yet (steps P1/P3); P4 handles them. Until
+                // then a piece envelope, which no current sender produces, is dropped.
+                Payload::ItemPiece {
+                    item_id,
+                    index,
+                    data,
+                } => {
+                    // Step P4: write the piece only for a live incoming row
+                    // from this authenticated sender (checks inside).
+                    self.item_piece_received(packet.source, item_id, index, &data)
+                        .await;
                 }
                 Payload::Hello { id, hk_public } => {
                     self.accept_hello(key, &packet, None, id, hk_public).await?;
@@ -5578,6 +5680,23 @@ impl State {
             }
             return Ok(());
         }
+        if let SecureOutcome::ItemOffer { offer, ack_due } = outcome {
+            // The ratchet committed; now (no session lock held) check the sender
+            // against the row the offer names and answer with a want or silence.
+            self.item_offer_received(key, packet.source, None, offer)
+                .await;
+            if let Some(record_id) = ack_due {
+                self.send_session_ack(key, packet.source, record_id).await?;
+            }
+            return Ok(());
+        }
+        if let SecureOutcome::ItemWant { want, ack_due } = outcome {
+            self.item_want_received(packet.source, None, want);
+            if let Some(record_id) = ack_due {
+                self.send_session_ack(key, packet.source, record_id).await?;
+            }
+            return Ok(());
+        }
         if let SecureOutcome::CatchUp { reply, ack_due } = outcome {
             // The ratchet committed first, resetting the session's catch-up send credit; now
             // answer the committed request if one is due.
@@ -5890,6 +6009,14 @@ impl State {
                     }),
                     Body::InternetOffer { send_answer } => Ok(SecureOutcome::InternetOffer {
                         send_answer,
+                        ack_due: ack_due_session,
+                    }),
+                    Body::ItemOffer { offer } => Ok(SecureOutcome::ItemOffer {
+                        offer,
+                        ack_due: ack_due_session,
+                    }),
+                    Body::ItemWant { want } => Ok(SecureOutcome::ItemWant {
+                        want,
                         ack_due: ack_due_session,
                     }),
                     Body::Group { group, answer } => Ok(SecureOutcome::Done {
@@ -6269,6 +6396,10 @@ impl State {
             // An internet offer is a direct, established-session exchange
             // only: on mailbox pickup it is ignored and never answered.
             Ok(Inner::InternetOffer { .. }) => endpoint.is_none(),
+            // Item offers/wants are direct-session exchanges until P4 handles them: on
+            // mailbox pickup they are ignored (key not used up); direct, they fall
+            // through to the explicit ignore arm in the body match below.
+            Ok(Inner::ItemOffer { .. } | Inner::ItemWant { .. }) => endpoint.is_none(),
             // Reactions and features are direct-session exchanges only (step R1 ignores them;
             // a mailbox copy is never consumed for one).
             Ok(Inner::Reaction { .. } | Inner::GroupReaction { .. } | Inner::Features { .. }) => {
@@ -6561,6 +6692,95 @@ impl State {
                 self.features_receive(packet.source, version);
                 Body::Features
             }
+            // Item offers/wants (step P4): from the internet or a blocked sender they
+            // are ignored here — committed with the session (the ratchet stays in
+            // step), no receipt, nothing saved, no answer. Otherwise the message is
+            // carried out and handled after the commit, sender-fit and all.
+            Inner::ItemOffer {
+                item_id,
+                item_kind,
+                group_id,
+                total_len,
+                piece_size,
+                piece_count,
+                hash,
+                expiry_ms,
+                key: piece_key,
+                photo,
+                voice,
+                duration_ms,
+                codec,
+            } if internet::internet_origin() || self.is_blocked(&packet.source) => {
+                let _ = (
+                    item_id,
+                    item_kind,
+                    group_id,
+                    total_len,
+                    piece_size,
+                    piece_count,
+                    hash,
+                    expiry_ms,
+                    piece_key,
+                    photo,
+                    voice,
+                    duration_ms,
+                    codec,
+                );
+                Body::Ignored
+            }
+            Inner::ItemOffer {
+                item_id,
+                item_kind,
+                group_id,
+                total_len,
+                piece_size,
+                piece_count,
+                hash,
+                expiry_ms,
+                key: piece_key,
+                photo,
+                voice,
+                duration_ms,
+                codec,
+            } => Body::ItemOffer {
+                offer: items::ItemOfferMsg {
+                    item_id,
+                    kind: item_kind,
+                    group_id,
+                    total_len,
+                    piece_size,
+                    piece_count,
+                    hash,
+                    expiry_ms,
+                    key: piece_key,
+                    photo,
+                    voice,
+                    duration_ms,
+                    codec,
+                },
+            },
+            Inner::ItemWant {
+                item_id,
+                status,
+                ranges,
+                reason,
+            } if internet::internet_origin() || self.is_blocked(&packet.source) => {
+                let _ = (item_id, status, ranges, reason);
+                Body::Ignored
+            }
+            Inner::ItemWant {
+                item_id,
+                status,
+                ranges,
+                reason,
+            } => Body::ItemWant {
+                want: items::ItemWantMsg {
+                    item_id,
+                    status,
+                    ranges,
+                    reason,
+                },
+            },
             Inner::InternetOffer { record, answer, .. } => {
                 // D-95: only from exactly the pinned, unblocked contact on
                 // its authenticated session (the key the session accepted).
@@ -7878,6 +8098,8 @@ impl State {
             self.scoped_scope_ended(peer, group).await;
         }
         self.group_network.forget_group(group);
+        // The group's items leave with it (step P4).
+        self.item_group_removed(group).await;
         self.sweep_scopes().await;
         if value["files"] == 0 {
             self.group_network.clear_receipts().await?;
@@ -8132,6 +8354,29 @@ impl State {
                 }
                 Err(error) => Err(error),
             },
+            Request::ItemCanSend {
+                contact,
+                group,
+                kind,
+            } => self.item_can_send(contact, group, &kind).await,
+            Request::ItemList {
+                contact,
+                group,
+                start,
+                limit,
+            } => self.item_list(contact, group, start, limit).await,
+            Request::ItemRecipients { id } => self.item_recipients(id).await,
+            Request::ItemRead {
+                id,
+                part,
+                offset,
+                max,
+            } => self.item_read(id, &part, offset, max).await,
+            Request::ItemRetry { id } => self.item_retry(id).await,
+            Request::ItemDelete { id } => self.item_delete(id).await,
+            Request::ItemDeleteAll { kind } => self.item_delete_all(kind.as_deref()).await,
+            Request::ItemSpace => self.item_space().await,
+            Request::ItemRevision => self.item_revision().await,
             Request::NearbyStatus => self.nearby_status(),
             Request::NearbyRead { after, limit } => self.nearby_read(after, limit),
             Request::NearbyMarkRead { seq } => self.nearby_mark_read(seq),
@@ -8180,6 +8425,13 @@ impl State {
             Request::InternetPendingCancel { public_key } => {
                 self.internet_pending_cancel(public_key).await
             }
+            Request::NearbyAsk { author } => self.nearby_ask(&author).await,
+            Request::NearbyAsks => self.nearby_asks(),
+            Request::NearbyAskAnswer { id, answer } => self.nearby_ask_answer(&id, answer).await,
+            Request::NearbyAskSaved { id } => self.nearby_ask_saved(&id).await,
+            Request::NearbyAskDismiss { id } => self.nearby_ask_dismiss(&id).await,
+            Request::NearbyAskReportText { id } => self.nearby_ask_report_text(&id),
+            Request::NearbySetAsksAllowed { on } => self.nearby_set_asks_allowed(on).await,
             Request::Status => Ok(self.status()),
             Request::Network {
                 after,
@@ -10268,7 +10520,9 @@ impl State {
                 SecureOutcome::Undecryptable { ack: true, .. } => {
                     page.acknowledge().await?;
                 }
-                SecureOutcome::InternetOffer { ack_due, .. } => {
+                SecureOutcome::InternetOffer { ack_due, .. }
+                | SecureOutcome::ItemOffer { ack_due, .. }
+                | SecureOutcome::ItemWant { ack_due, .. } => {
                     // Offers never travel by mailbox pickup and are never
                     // answered from it (the receive filter already drops
                     // them there); release the copy and send only an owed
@@ -11601,8 +11855,22 @@ impl Node {
         events: EventSink,
         check_key: Option<PublicKey>,
         device: Option<check::DeviceValues>,
+        // The host's UTC offset in seconds, needed before restored Nearby notes are read.
+        utc_offset_secs: Option<i32>,
     ) -> Result<Self> {
-        Self::start_inner_with(config, events, false, false, true, check_key, device).await
+        Self::start_inner_full(
+            config,
+            events,
+            false,
+            false,
+            true,
+            check_key,
+            device,
+            utc_offset_secs,
+            #[cfg(test)]
+            None,
+        )
+        .await
     }
 
     async fn start_inner(config: Config, events: EventSink, app_access: bool) -> Result<Self> {
@@ -11618,6 +11886,55 @@ impl Node {
         // delivery check (D-94)
         check_key: Option<PublicKey>,
         check_device: Option<check::DeviceValues>,
+    ) -> Result<Self> {
+        Self::start_inner_full(
+            config,
+            events,
+            app_access,
+            quiet_catchup,
+            keep_history,
+            check_key,
+            check_device,
+            None,
+            #[cfg(test)]
+            None,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    async fn start_with_nearby_clock(
+        config: Config,
+        events: EventSink,
+        nearby_clock: Arc<AtomicU64>,
+        utc_offset_secs: Option<i32>,
+    ) -> Result<Self> {
+        Self::start_inner_full(
+            config,
+            events,
+            false,
+            false,
+            false,
+            None,
+            None,
+            utc_offset_secs,
+            Some(nearby_clock),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_inner_full(
+        config: Config,
+        events: EventSink,
+        app_access: bool,
+        quiet_catchup: bool,
+        keep_history: bool,
+        // delivery check (D-94)
+        check_key: Option<PublicKey>,
+        check_device: Option<check::DeviceValues>,
+        utc_offset_secs: Option<i32>,
+        #[cfg(test)] nearby_clock: Option<Arc<AtomicU64>>,
     ) -> Result<Self> {
         let identity = storage::load_identity(&config.identity)?;
         config.validate(identity.id())?;
@@ -11672,7 +11989,7 @@ impl Node {
         let state_lock = guard._state_lock.clone();
         let mut state = tokio::task::spawn_blocking(move || {
             let _state_lock = state_lock;
-            State::new(
+            State::new_with_clock(
                 &config,
                 identity,
                 listen,
@@ -11680,10 +11997,14 @@ impl Node {
                 outbox,
                 inbox,
                 mailbox_network,
+                #[cfg(test)]
+                nearby_clock,
             )
         })
         .await??;
         state.groups.bind_state_lock(&guard._state_lock);
+        // A crash between a group forget and its item deletion leaves item rows behind.
+        state.reconcile_item_groups().await;
         // Before the first packet: a repeat of an older message must be recognised.
         if keep_history {
             state.keep_history(&control_path)?;
@@ -11719,8 +12040,15 @@ impl Node {
         #[cfg(not(test))]
         let _ = quiet_catchup;
         let state = Arc::new(state);
+        if let Some(offset) = utc_offset_secs {
+            state
+                .utc_offset
+                .store(offset.clamp(-86_400, 86_400), Ordering::Relaxed);
+        }
         if let Some(runtime) = state.nearby.as_ref() {
             runtime.bind_state(Arc::downgrade(&state));
+            state.nearby_note_restored();
+            state.nearby_ask_pin_unsaved_contacts(true);
         }
         // delivery check (D-94): install any injected owner key, then clean up check messages
         // a crash left in the inbox before the first packet is served.
@@ -11747,6 +12075,28 @@ impl Node {
             restoring.restore_scoped_routes()
         })
         .await??;
+        // Item transfers (step P4): one task ticks offers, wants and pieces;
+        // every pass goes through the store's async or blocking calls.
+        {
+            let items_state = state.clone();
+            let mut shutdown = state.links.shutdown_receiver();
+            tokio::spawn(async move {
+                // `None`: nothing to do until woken.
+                let mut wait = Some(Duration::from_millis(250));
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.changed() => break,
+                        _ = items_state.items_wake.notified() => {}
+                        _ = tokio::time::sleep(wait.unwrap_or_default()), if wait.is_some() => {}
+                    }
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                    wait = items_state.items_tick().await;
+                }
+            });
+        }
         let (stop, receive) = oneshot::channel();
         let served = state.clone();
         let job = tokio::spawn(async move {
@@ -12504,11 +12854,13 @@ async fn handle_protected_tcp(
     };
     let (stream, session) = link.into_parts();
     let (tx, rx) = mpsc::channel(LINK_SEND_QUEUE);
+    let (bulk_tx, bulk_rx) = mpsc::channel(LINK_BULK_SEND_QUEUE);
     let (low_tx, low_rx) = mpsc::channel(LINK_LOW_SEND_QUEUE);
-    let handle = OutboundHandle::new_with_low(
+    let handle = OutboundHandle::new_with_all_lanes(
         state.links.next_link_id(),
         None,
         tx,
+        bulk_tx,
         low_tx,
         TCP_HANDSHAKE_TIMEOUT,
         context.clone(),
@@ -12535,7 +12887,10 @@ async fn handle_protected_tcp(
             stream,
             session,
             rx,
-            low_rx,
+            LaneReceivers {
+                bulk: Some(bulk_rx),
+                low: low_rx,
+            },
             TCP_HANDSHAKE_TIMEOUT,
             state_for_task.links.shutdown_receiver(),
             move |frame| {
@@ -12676,12 +13031,14 @@ async fn handle_adapter_conn(
     state.register_link(&context);
     let (stream, session) = protected.into_parts();
     let (tx, rx) = mpsc::channel(LINK_SEND_QUEUE);
+    let (bulk_tx, bulk_rx) = mpsc::channel(LINK_BULK_SEND_QUEUE);
     let (low_tx, low_rx) = mpsc::channel(LINK_LOW_SEND_QUEUE);
     let id = state.links.next_link_id();
-    let handle = OutboundHandle::new_with_low(
+    let handle = OutboundHandle::new_with_all_lanes(
         id,
         peer_identity,
         tx,
+        bulk_tx,
         low_tx,
         BLE_HANDSHAKE_TIMEOUT,
         context.clone(),
@@ -12693,6 +13050,7 @@ async fn handle_adapter_conn(
         state.record_rejected(&err);
         return;
     }
+    state.item_route_found();
 
     let disc_entry =
         state.register_adapter_discovery_link(&attach.slot, attach.kind, attach.transport, id);
@@ -12736,7 +13094,10 @@ async fn handle_adapter_conn(
         stream,
         session,
         rx,
-        Some(low_rx),
+        LaneReceivers {
+            bulk: Some(bulk_rx),
+            low: Some(low_rx),
+        },
         BLE_HANDSHAKE_TIMEOUT,
         state.links.shutdown_receiver(),
         move |frame| {
@@ -19325,10 +19686,12 @@ mod tests {
     mod group_repair;
     mod group_state;
     mod group_status;
+    mod items;
     mod lan_neighbours;
     mod long_text;
     mod moves;
     mod nearby;
+    mod nearby_ask;
     mod network_view;
     mod own_messages;
     mod peer_features;
