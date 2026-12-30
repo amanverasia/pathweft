@@ -63,10 +63,10 @@ class TermsTest {
     @Test fun theFirstQuestionSaysWhatIsOn() {
         val text = File("src/main/res/values/terms.xml").readText()
         for (words in listOf(
-            "internet chat through free public relays, which see your IP address",
+            "Internet through free public relays, which see your IP address",
             "test messages to your contacts’ phones",
             "Direct connection tests are on too: your contacts’ phones and a relay server of the company number 0 see your phone’s IP addresses.",
-            "You can turn internet chat and these tests off in Settings.",
+            "You can turn Internet and these tests off in Settings.",
             "Nearby is on too: your phone receives, keeps for up to 6 hours and passes on public notes over Bluetooth and local Wi-Fi.",
             "Anyone nearby with Pathweft can read what you post there, and notes cannot be deleted from other phones.",
         )) assertTrue(words, words in text)

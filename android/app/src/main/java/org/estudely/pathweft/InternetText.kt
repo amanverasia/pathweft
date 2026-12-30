@@ -91,6 +91,7 @@ internal fun internetError(code: String) = when (code.removePrefix("internet:"))
     "bad_invite" -> R.string.internet_bad_invite
     "own_invite" -> R.string.internet_own_invite
     "blocked_or_conflict" -> R.string.internet_blocked_or_conflict
+    "too_many_contacts" -> R.string.pair_error_too_many_contacts
     "already_connected" -> R.string.internet_already_connected
     "bad_relay_url" -> R.string.internet_bad_relay_url
     "relay_exists" -> R.string.internet_exists
@@ -104,5 +105,9 @@ internal fun internetError(code: String) = when (code.removePrefix("internet:"))
     "no_relay" -> R.string.internet_no_relay
     "not_on" -> R.string.internet_not_on
     "unknown_request", "no_relay_change" -> R.string.internet_gone
+    "unknown_pending" -> R.string.pair_error_unknown_pending
+    "expired", "not_ready", "not_cancellable", "store_unavailable", "not_running", "bad_payload",
+    "scan_in_person", "too_many_pairings", "self", "blocked", "internet_off", "store_failed" ->
+        pairErrorResource(code)
     else -> R.string.internet_failed
 }

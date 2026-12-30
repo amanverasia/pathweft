@@ -21,29 +21,51 @@ internal class ChatCenter(
     private fun reads(owner: String, key: ChatKey) = ChatInbox.readIds(owner,
         prefs.getString("owner", null), prefs.getString(key.storageKey, null))
 
-    fun mark(owner: String, key: ChatKey, ids: Set<String>) {
+    private fun migrated(key: ChatKey) = prefs.getString(ChatInbox.migrationKey(key), null) == "1"
+
+    /**
+     * E-128: apply [ChatInbox.migratePersonalReads] once per personal chat and persist any
+     * migrated marks and marker together. Never sets the marker when [incoming] is missing for a
+     * chat with 64 or more saved marks.
+     */
+    private fun migrateReads(owner: String, key: ChatKey, previous: Set<String>, incoming: List<String>?): Set<String> {
+        if (owner.isEmpty() || prefs.getString("owner", null) != owner) return previous
+        val result = ChatInbox.migratePersonalReads(key, previous, incoming, migrated(key))
+        if (result.markMigrated || result.readsChanged) {
+            val edit = prefs.edit()
+            if (result.markMigrated) edit.putString(ChatInbox.migrationKey(key), "1")
+            if (result.readsChanged) edit.putString(key.storageKey, ChatInbox.encode(result.reads))
+            edit.apply()
+        }
+        return result.reads
+    }
+
+    fun mark(owner: String, key: ChatKey, ids: Set<String>, retainedIncoming: List<String>? = null) {
         if (owner.isEmpty() || ids.isEmpty()) return
-        val previous = reads(owner, key)
-        if (previous.containsAll(ids)) return
-        val next = ChatInbox.updatedReads(key, previous, ids) { retained(key).orEmpty() }
+        val sameOwner = prefs.getString("owner", null) == owner
+        val stored = if (sameOwner) reads(owner, key) else emptySet()
+        val plan = ChatInbox.planMark(key, stored, ids, migrated(key), sameOwner, retainedIncoming) { retained(key) }
+        if (!plan.changed && !plan.markMigrated) return
         val editor = prefs.edit()
-        if (prefs.getString("owner", null) != owner) {
+        if (!sameOwner) {
             editor.clear().putString("owner", owner)
             // A kept reply text belongs to the identity it was written under (D-96).
             ReplyDrafts.clearAll(app)
         }
-        editor.putString(key.storageKey, next).apply()
-        revision++
+        if (plan.markMigrated) editor.putString(ChatInbox.migrationKey(key), "1")
+        if (plan.reads != null) editor.putString(key.storageKey, plan.reads)
+        editor.apply()
+        if (plan.changed) revision++
     }
 
-    fun retained(key: ChatKey): Set<String>? {
+    fun retained(key: ChatKey): List<String>? {
         val row = (if (key.group) activity(key.id) else result(personal())?.let(::direct)?.get(key)) ?: return null
-        return ChatInbox.ids(row.optJSONArray("incoming"))
+        return ChatInbox.orderedIds(row.optJSONArray("incoming"))
     }
 
     fun forget(key: ChatKey) {
         // The old order, exactly: the snapshot and read-mark edit, kept reply texts, the mute, then the notice.
-        val drop = noticeEdit(key, mute = false, prefs.edit().remove(key.storageKey))
+        val drop = noticeEdit(key, mute = false, prefs.edit().remove(key.storageKey).remove(ChatInbox.migrationKey(key)))
         // A deleted chat keeps no reply text or recent token either (D-96), and nothing new is kept for it.
         ReplyDrafts.forget(app, key)
         // …and no mute either: a later chat with the same person starts unmuted.
@@ -163,20 +185,23 @@ internal class ChatCenter(
         // The names the app itself shows, only for a message notice and only with the switch on (D-96).
         val savedNames = if (notice != null && NoticeNames.on(app))
             runCatching { contactNames() }.getOrDefault(emptyMap()) else null
-        fun seen(key: ChatKey, item: JSONObject, savedName: String? = null): Set<String> {
-            val seen = reads(owner, key)
+        fun seen(key: ChatKey, item: JSONObject, savedName: String? = null): Pair<Set<String>, Set<String>> {
+            val ordered = ChatInbox.orderedIds(item.optJSONArray("incoming"))
+            val incoming = ordered.toSet()
+            val seen = migrateReads(owner, key, reads(owner, key), ordered)
             // A name is kept only for a chat whose row was actually added to the snapshot; a muted chat never is.
-            val added = notice?.include(key, ChatInbox.ids(item.optJSONArray("incoming")), seen,
+            val added = notice?.include(key, incoming, seen,
                 ChatNotifications.focused, muted = key in muted) == true
             if (added && savedNames != null) notice?.includeName(key, savedName ?: savedNames[key.id])
-            return seen
+            return incoming to seen
         }
         val contacts = result(personal())
         val rows = mutableListOf<ChatInbox.Row>()
         var incomplete = contacts == null
         if (contacts != null) {
             for ((key, item) in direct(contacts)) {
-                rows.add(ChatInbox.row(key, null, item, owner, seen(key, item), muted = key in muted))
+                val (incoming, read) = seen(key, item)
+                rows.add(ChatInbox.row(key, null, item, owner, read, muted = key in muted, incoming = incoming))
             }
         }
         var start = 0
@@ -191,9 +216,10 @@ internal class ChatCenter(
                 val item = activity(key.id)
                 if (item == null) { incomplete = true; continue }
                 // A group the person left or was removed from stays, to read, until it is forgotten (E-66, D-62).
+                val (incoming, read) = seen(key, item, group.optString("name"))
                 rows.add(ChatInbox.row(key, group.optString("name"), item, owner,
-                    seen(key, item, group.optString("name")), member = group.optBoolean("owner_is_member"),
-                    muted = key in muted))
+                    read, member = group.optBoolean("owner_is_member"),
+                    muted = key in muted, incoming = incoming))
             }
             if (response.isNull("next_start")) break
             val next = response.optInt("next_start", -1)
@@ -223,7 +249,10 @@ internal class ChatCenter(
         for ((key, ids) in arrivals.messages) {
             if (ChatNotifications.focused == key || key in muted) continue
             val row = (if (key.group) activity(key.id) else personalRows[key]) ?: continue
-            if (ChatInbox.shouldNotify(ids, ChatInbox.ids(row.optJSONArray("incoming")), reads(owner, key))
+            val ordered = ChatInbox.orderedIds(row.optJSONArray("incoming"))
+            val incoming = ordered.toSet()
+            val seen = migrateReads(owner, key, reads(owner, key), ordered)
+            if (ChatInbox.shouldNotify(ids, incoming, seen)
                 && ChatNotifications.focused != key) {
                 // One long text rings once: parts from this chat within 5 seconds of its ring update silently.
                 ChatNotifications.post(app, invitation = false, silent = !ChatNotifications.wouldRing(key), ringKey = key) {

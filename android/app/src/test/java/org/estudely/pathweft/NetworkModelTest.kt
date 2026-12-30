@@ -190,6 +190,15 @@ class NetworkModelTest {
         assertEquals(Item.Connection.State.BAD, row.state)
     }
 
+    @Test fun bluetoothThatIsTryingAgainShowsPlainWordsWithoutACode() {
+        val busy = screen(input(reply(), bluetooth = BluetoothInput(listening = false, wanted = true, retrying = true))).bluetooth()
+        assertEquals("Bluetooth is busy. Trying again.", busy.text)
+        assertEquals(Item.Connection.State.IDLE, busy.state)
+        assertNull(busy.button)
+        val advertisingWait = screen(input(reply(), bluetooth = BluetoothInput(listening = true, retrying = true))).bluetooth()
+        assertEquals("Bluetooth is busy. Trying again.", advertisingWait.text)
+    }
+
     @Test fun bluetoothWithoutPermissionOffersAllow() {
         val row = screen(input(reply(), bluetooth = BluetoothInput(missingPermission = true))).bluetooth()
         assertEquals(Offer("Allow", Action.ALLOW_BLUETOOTH), row.button)

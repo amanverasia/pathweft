@@ -1,4 +1,7 @@
 <resources>
+    <item name="chat_safety_banner" type="id" />
+    <item name="chat_safety_check" type="id" />
+    <item name="chat_safety_close" type="id" />
     <item name="bluetooth_status" type="id" />
     <item name="central_status" type="id" />
     <item name="network_status" type="id" />
@@ -15,8 +18,6 @@
     <item name="contact_mailbox_drop_relay_key" type="id" />
     <item name="contact_mailbox_drop_address" type="id" />
     <item name="contact_mailbox_drop_label" type="id" />
-    <item name="contact_card_input" type="id" />
-    <item name="contact_code" type="id" />
     <item name="contact_name" type="id" />
     <item name="contact_rename" type="id" />
     <item name="licenses_text" type="id" />
@@ -125,4 +126,5 @@
     <item name="network_map_bottom" type="id" />
     <item name="network_map_latest" type="id" />
     <item name="network_map_list" type="id" />
+    <item name="update_restart" type="id" />
 </resources>

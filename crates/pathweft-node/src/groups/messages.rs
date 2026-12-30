@@ -578,6 +578,9 @@ pub(crate) struct ChatPage {
     /// than it, in ID order (at most every held message). Those on the page are marked `earlier`.
     /// A row that was there already and moved up is not one of them.
     pub(crate) earlier: Option<Vec<MessageId>>,
+    /// D-141: for `start == 0`, the visible, non-retracted incoming message IDs of this exact
+    /// snapshot so the built-in chat marks only what was here when the page was read.
+    pub(crate) incoming: Option<Vec<MessageId>>,
 }
 
 /// One of the owner's own signed items, for the group outbox.
@@ -1188,12 +1191,23 @@ impl MessageStore {
         let return_gaps = membership.map_or_else(Vec::new, |membership| {
             membership.return_gaps(identity.id(), &rows, first, end, start == 0)
         });
+        let incoming = (start == 0).then(|| {
+            rows.iter()
+                .filter(|record| {
+                    record.kind == Kind::Message
+                        && record.retracted.is_none()
+                        && record.author() != identity.id()
+                })
+                .map(|record| record.id())
+                .collect()
+        });
         Ok(ChatPage {
             return_gaps,
             rows: page,
             next,
             last_arrived,
             earlier: earlier.map(|earlier| earlier.into_iter().collect()),
+            incoming,
         })
     }
 

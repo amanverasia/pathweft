@@ -10,5 +10,4 @@
     <string name="own_name_note">Whoever scans your card sees this name. Use English letters, digits, - and _, or leave it empty.</string>
     <string name="own_name_problem">Use only English letters, digits, - and _.</string>
     <string name="own_name_show">Show my card</string>
-    <string name="own_name_change">Change name</string>
 </resources>

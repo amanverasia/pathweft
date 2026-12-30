@@ -16,6 +16,7 @@ class QrFrameDecoder(private val prefixes: List<String>) {
     private fun maxChars(prefix: String) = when (prefix) {
         INTERNET_INVITE_PREFIX -> MAX_INTERNET_INVITE_CHARS
         INVITE_LINK_PREFIX -> MAX_PASTED_CHARS
+        CONTACT_INVITE_PREFIX -> MAX_CONTACT_INVITE_CHARS
         FEED_PREFIX -> MAX_FEED_CARD_CHARS
         INVITE_PREFIX -> MAX_INVITE_CARD_CHARS
         GROUP_INVITE_PREFIX -> MAX_GROUP_INVITE_CHARS
@@ -52,12 +53,13 @@ class QrFrameDecoder(private val prefixes: List<String>) {
             FEED_PREFIX -> ScannerActivity.KIND_FEED
             INVITE_PREFIX -> ScannerActivity.KIND_MAILBOX_INVITE
             GROUP_INVITE_PREFIX -> ScannerActivity.KIND_GROUP_INVITE
+            CONTACT_INVITE_PREFIX -> ScannerActivity.KIND_PERSON
             else -> ScannerActivity.KIND_CONTACT
         }
     }
 
     companion object {
-        internal fun person() = QrFrameDecoder(listOf(CARD_PREFIX, INTERNET_INVITE_PREFIX, INVITE_LINK_PREFIX))
+        internal fun person() = QrFrameDecoder(listOf(CARD_PREFIX, INTERNET_INVITE_PREFIX, INVITE_LINK_PREFIX, CONTACT_INVITE_PREFIX))
 
         /** An invite scan: the old invite text, or an invite link shown as a QR code by another app. */
         internal fun invite() = QrFrameDecoder(listOf(INTERNET_INVITE_PREFIX, INVITE_LINK_PREFIX))
@@ -67,6 +69,9 @@ class QrFrameDecoder(private val prefixes: List<String>) {
         /** The opened end of an invite link (see InviteLink); the full form is checked there, not here. */
         const val INVITE_LINK_PREFIX = "https://pathweft.com/i#"
         const val CARD_PREFIX = "pathweft:contact/"
+        /** Nearby-only invite (E-121). */
+        const val CONTACT_INVITE_PREFIX = "pathweft:contact-invite/1/"
+        const val MAX_CONTACT_INVITE_CHARS = 512
         const val FEED_PREFIX = "pathweft:feed/"
         const val INVITE_PREFIX = "pathweft:mailbox-invite/"
         /** Longest contact card the Rust parser accepts (identity v2: 128 hex characters of key plus a name). */

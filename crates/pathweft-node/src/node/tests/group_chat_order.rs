@@ -27,11 +27,17 @@ fn speed_up(peers: &[&Peer]) {
 
 /// One page of the chat, as the person's own chat (`own_chat`) or another app with the groups
 /// permission reads it.
-async fn page(peer: &Peer, group: NodeId, since: Option<&str>, own_chat: bool) -> Response {
+async fn page_at(
+    peer: &Peer,
+    group: NodeId,
+    start: usize,
+    since: Option<&str>,
+    own_chat: bool,
+) -> Response {
     let channel: AppChannel = CHANNEL.parse().unwrap();
     let read = AppOperation::GroupMessages {
         group,
-        start: 0,
+        start,
         since: since.map(str::to_owned),
     };
     let node = peer.node();
@@ -40,6 +46,10 @@ async fn page(peer: &Peer, group: NodeId, since: Option<&str>, own_chat: bool) -
     } else {
         node.request_for_app_grant(channel, &[], true, read).await
     }
+}
+
+async fn page(peer: &Peer, group: NodeId, since: Option<&str>, own_chat: bool) -> Response {
+    page_at(peer, group, 0, since, own_chat).await
 }
 
 /// What the list of chats reads about the group (E-77).
@@ -93,6 +103,7 @@ async fn a_message_fetched_by_catch_up_stands_above_the_reply_that_had_seen_it()
     let shown = chat(&b, group, None).await;
     assert_eq!(texts(&shown), vec!["at the station"]);
     assert_eq!(shown["last_arrived"], json!(answer));
+    assert_eq!(shown["incoming"], json!([answer]), "{shown}");
     assert!(shown.get("earlier").is_none() && shown.get("earlier_ids").is_none());
     let mark = shown["last_arrived"].as_str().unwrap().to_owned();
     let answered_ms = shown["messages"][0]["received_at_ms"].as_u64().unwrap();
@@ -111,6 +122,20 @@ async fn a_message_fetched_by_catch_up_stands_above_the_reply_that_had_seen_it()
     );
     assert_eq!(shown["earlier"], json!(1), "{shown}");
     assert_eq!(shown["earlier_ids"], json!([question]), "{shown}");
+    assert_eq!(
+        shown["incoming"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .collect::<HashSet<_>>(),
+        HashSet::from([&json!(question), &json!(answer)]),
+        "{shown}"
+    );
+    // An older page (`start > 0`) omits `incoming` even for the built-in chat.
+    let older = page_at(&b, group, 1, None, true).await;
+    assert!(older.ok, "{:?}", older.error);
+    let older = older.result.unwrap();
+    assert!(older.get("incoming").is_none(), "{older}");
     let rows = shown["messages"].as_array().unwrap();
     assert_eq!(rows[0]["message_id"], json!(question));
     assert_eq!(rows[0]["earlier"], json!(true));
@@ -152,7 +177,7 @@ async fn a_message_fetched_by_catch_up_stands_above_the_reply_that_had_seen_it()
         texts(&other),
         vec!["where shall we meet?", "at the station"]
     );
-    for field in ["last_arrived", "earlier", "earlier_ids"] {
+    for field in ["last_arrived", "earlier", "earlier_ids", "incoming"] {
         assert!(other.get(field).is_none(), "{other}");
     }
     let other_activity = activity(&b, group, false).await;

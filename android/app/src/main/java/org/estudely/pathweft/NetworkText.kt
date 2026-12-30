@@ -24,6 +24,7 @@ internal val NETWORK_STRINGS: Map<Msg, Int> = mapOf(
     Msg.BLUETOOTH_NEEDS_PERMISSION to R.string.network_bluetooth_needs_permission,
     Msg.BLUETOOTH_LINKS to R.string.network_bluetooth_links,
     Msg.BLUETOOTH_LOOKING to R.string.network_bluetooth_looking,
+    Msg.BLUETOOTH_BUSY_TRYING to R.string.network_bluetooth_busy_trying,
     Msg.BLUETOOTH_FOUND_ONLY to R.string.network_bluetooth_found_only,
     Msg.BLUETOOTH_NO_SCAN to R.string.network_bluetooth_no_scan,
     Msg.BLUETOOTH_IDLE to R.string.network_bluetooth_idle,

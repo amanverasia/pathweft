@@ -5,4 +5,9 @@
     <item name="invite_for_name" type="id" />
     <item name="invite_open_name" type="id" />
     <item name="invite_open_code" type="id" />
+    <item name="invite_open_from_clipboard" type="id" />
+    <item name="invite_open_approved" type="id" />
+    <item name="invite_open_connected" type="id" />
+    <item name="pair_invite_confirm_code" type="id" />
+    <item name="pair_invite_message" type="id" />
 </resources>

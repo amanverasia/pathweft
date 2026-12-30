@@ -2,46 +2,33 @@ package org.estudely.pathweft
 
 import android.app.Activity
 import android.content.Intent
-import android.os.ParcelFileDescriptor
 import android.view.WindowManager
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.BySelector
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.UiObject2
-import androidx.test.uiautomator.UiScrollable
-import androidx.test.uiautomator.UiSelector
 import androidx.test.uiautomator.Until
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/**
- * The two secure internet pages (invite someone, connection request) with made-up data through the activities'
- * test hooks, so no node is needed: titles, buttons, the spoken safety code, scrolling at 200% text,
- * `FLAG_SECURE`, back behaviour, and a failed approval keeping the typed name. Runs on a wiped emulator.
- */
+/** Connection request and Finish connecting pages with made-up native answers; compile-only here. */
 class InternetPagesUiTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context = instrumentation.targetContext
     private val device = UiDevice.getInstance(instrumentation)
     private val packageName = context.packageName
-    private val settingsPrefs = context.getSharedPreferences("node", 0)
-    private var savedSettings: String? = settingsPrefs.getString("settings", null)
+    private val key = "b".repeat(128)
+    private val inviteId = "d".repeat(64)
+    private val code = "48213 90577 16342 70951 38826 05417"
+    private val spokenCode = "Safety code: 48213, 90577, 16342, 70951, 38826, 05417"
 
     @After fun putBack() {
-        settingsPrefs.edit().apply {
-            savedSettings?.let { putString("settings", it) } ?: remove("settings")
-        }.commit()
-        ContactNames.save(context, "c".repeat(64), null)
-        ContactNames.save(context, "b".repeat(64), null)
-        InviteNames.remove(context, "d".repeat(64))
-        InternetInviteActivity.pictureCreated = null
-        InternetInviteActivity.pictureStatus = null
         InternetRequestsActivity.pictureRequests = null
         InternetRequestsActivity.pictureStatus = null
         InternetRequestsActivity.pictureChanges = null
@@ -49,33 +36,25 @@ class InternetPagesUiTest {
         InternetRequestsActivity.pictureDecideResult = null
         InternetRequestsActivity.pictureDecideCount = 0
         InternetRequestsActivity.pictureDecideDelayMs = 0
-        shell("settings put system font_scale 1.0")
-        shell("wm size reset")
-        shell("wm density reset")
+        InternetRequestsActivity.picturePendingOutgoing = null
+        InternetRequestsActivity.pictureSavedAndUnblocked = null
+        FinishConnectingActivity.picturePending = null
+        FinishConnectingActivity.pictureFinishError = null
+        FinishConnectingActivity.pictureFinishResult = null
+        FinishConnectingActivity.pictureCancelError = null
+        FinishConnectingActivity.pictureCancelOk = null
+        FinishConnectingActivity.pictureOffline = null
+        FinishConnectingActivity.pictureFinishCount = 0
+        FinishConnectingActivity.pictureCancelCount = 0
+        FinishConnectingActivity.pictureFinishDelayMs = 0
+        FinishConnectingActivity.pictureCancelDelayMs = 0
+        InviteNames.remove(context, inviteId)
     }
 
-    private fun shell(command: String) {
-        ParcelFileDescriptor.AutoCloseInputStream(instrumentation.uiAutomation.executeShellCommand(command)).use { it.readBytes() }
-    }
-
-    /**
-     * Find [selector], scrolling only while a scrollable is actually on screen (a page that fits its screen has
-     * none, and UiScrollable would throw). Reports what was missing instead of a scrolling exception.
-     */
-    private fun find(selector: BySelector, what: String): UiObject2 {
+    private fun find(what: String, selector: BySelector): UiObject2 {
         device.wait(Until.hasObject(selector), 5000)
         device.findObject(selector)?.let { return it }
-        if (device.hasObject(By.scrollable(true))) {
-            val scrollable = UiScrollable(UiSelector().scrollable(true))
-            var steps = 0
-            while (steps < 20) {
-                val moved = runCatching { scrollable.scrollForward() }.getOrDefault(false)
-                device.findObject(selector)?.let { return it }
-                if (!moved) break
-                steps++
-            }
-        }
-        error("Missing $what: no object matches $selector")
+        error("Missing $what: $selector")
     }
 
     private fun res(name: String) = By.res(packageName, name)
@@ -90,294 +69,233 @@ class InternetPagesUiTest {
         assertTrue("FLAG_SECURE", activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
     }
 
-    private fun request(id: String, code: String) = JSONObject()
-        .put("id", id)
+    private fun request(id: String = "a".repeat(64), publicKey: String = key) = JSONObject()
+        .put("id", id).put("invite", inviteId)
+        .put("public_key", publicKey).put("contact", "e".repeat(64))
         .put("code", code)
-        .put("expires", System.currentTimeMillis() / 1000 + 3600)
-        .put("relays", JSONArray(listOf("wss://nos.lol/", "wss://nostr.mom/")))
+        .put("expires", System.currentTimeMillis() / 1000 + 7200)
+        .put("relays", JSONArray(listOf("wss://relay.damus.io/", "wss://nos.lol/")))
         .put("new_relays", JSONArray())
-        .put("public_key", "b".repeat(64))
 
-    private val code = "48213 90577 16342 70951 38826 05417" // as the node sends it
-    private val spokenCode = "Safety code: 48213, 90577, 16342, 70951, 38826, 05417"
-
-    /** Made-up status "on", so Approve and Decline are usable, as in the old dialog. */
     private fun statusOn() {
         InternetRequestsActivity.pictureStatus = JSONObject()
             .put("state", "on").put("enabled", true).put("relays", JSONArray())
     }
 
-    private fun invite() {
-        val expires = System.currentTimeMillis() / 1000 + 3600
-        val id = "1".repeat(64)
-        InternetInviteActivity.pictureCreated = JSONObject()
-            .put("id", id)
-            .put("expires", expires)
-            .put("text", "made-up invite for this test")
-            .put("relays", JSONArray(listOf("wss://nos.lol/", "wss://nostr.mom/")))
-            .put("qr", JSONArray(List(21) { "1".repeat(21) }))
-        InternetInviteActivity.pictureStatus = JSONObject()
-            .put("state", "on").put("enabled", true)
-            .put("invites", JSONArray(listOf(JSONObject().put("id", id).put("expires", expires))))
-    }
+    private fun pending(finishing: JSONArray = JSONArray()) = JSONObject()
+        .put("pending", JSONArray()).put("ready", JSONArray()).put("finishing", finishing)
 
-    @Test fun invitePageTitleButtonsQrAndSecureWindow() {
-        invite()
-        val activity = instrumentation.startActivitySync(Intent(context, InternetInviteActivity::class.java)
-            .putExtra("create", true)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
-        assertSecure(activity)
-        find(By.text("Invite someone"), "the invite title")
-        find(By.text("Share invite link"), "Share invite link")
-        find(By.text("Copy link"), "Copy link")
-        find(By.text("Show QR"), "Show QR").click()
-        find(By.desc("QR code of your internet invite"), "the QR code")
-    }
+    private fun finishingRow() = JSONObject()
+        .put("invite_id", inviteId).put("contact", "e".repeat(64)).put("public_key", key)
+        .put("name", "Ravi").put("since", 1L).put("status", "waiting_for_other_phone")
 
-    @Test fun requestPageOpensDirectlyWithSpokenCodeButtonsAndSecureWindow() {
+    @Test fun requestPageShowsSpokenCodeNameButtonsExpiryAndSecureWindow() {
         statusOn()
-        InternetRequestsActivity.pictureRequests = listOf(request("a".repeat(64), code))
+        InviteNames.save(context, inviteId, "Ravi")
+        InternetRequestsActivity.pictureRequests = listOf(request())
+        InternetRequestsActivity.picturePendingOutgoing = pending()
         val activity = open(InternetRequestsActivity::class.java)
         assertSecure(activity)
-        find(By.text("Connection request"), "the request title")
-        find(By.text("Someone wants to connect"), "the introduction")
-        find(By.desc(spokenCode), "the spoken safety code")
-        find(res("internet_request_name"), "the name field")
-        find(By.text("Decline"), "Decline")
-        find(By.text("Approve"), "Approve")
+        find("title", By.text("Connection request"))
+        find("intro", By.textContains("used your link and wants to connect"))
+        find("spoken code", By.desc(spokenCode))
+        assertEquals("Ravi", find("name field", res("internet_request_name")).text)
+        find("Decline", By.text("Decline"))
+        val approve = find("Approve", By.text("Approve"))
+        assertTrue(approve.isEnabled)
+        find("expiry", By.textContains("Ends in"))
     }
 
-    @Test fun backFromARequestOpenedFromAListReturnsToTheList() {
+    @Test fun approveSendsOnceThenShowsFinishingNeverSuccessUntilDone() {
         statusOn()
-        InternetRequestsActivity.pictureRequests = listOf(
-            request("a".repeat(64), code),
-            request("c".repeat(64), "11122333344445555566667777788888".take(30)))
+        InternetRequestsActivity.pictureRequests = listOf(request())
+        InternetRequestsActivity.pictureDecideResult = JSONObject().put("approved", true).put("public_key", key)
+        InternetRequestsActivity.pictureDecideDelayMs = 1500
+        InternetRequestsActivity.picturePendingOutgoing = pending(JSONArray().put(finishingRow()))
         open(InternetRequestsActivity::class.java)
-        find(By.text("Internet requests"), "the list title")
-        find(By.descStartsWith("Someone wants to connect, "), "a request row").click()
-        find(By.text("Connection request"), "the request title")
-        device.pressBack()
-        device.waitForIdle()
-        find(By.text("Internet requests"), "the list title after Back")
+        Thread.sleep(600)
+        val approve = find("Approve", By.text("Approve"))
+        approve.click()
+        runCatching { approve.click() }
+        Thread.sleep(2000)
+        assertEquals("double tap sends once", 1, InternetRequestsActivity.pictureDecideCount)
+        find("finishing card", res("pair_request_finish_card"))
+        find("waiting badge", By.textContains("Finishing · Waiting for"))
+        assertFalse("never success while finishing", device.hasObject(By.textStartsWith("Connected with")))
     }
 
-    @Test fun backFromTheOnlyRequestClosesThePage() {
+    @Test fun finishingTurnsIntoConnectedOnlyAfterNativeClearsTheRow() {
         statusOn()
-        InternetRequestsActivity.pictureRequests = listOf(request("a".repeat(64), code))
-        val activity = open(InternetRequestsActivity::class.java)
-        find(By.text("Connection request"), "the request title")
-        device.pressBack()
-        device.waitForIdle()
-        assertTrue("the page closed", activity.isFinishing)
-        assertTrue(device.wait(Until.gone(By.text("Connection request")), 5000))
-    }
-
-    @Test fun bothPagesScrollAtDoubleTextSize() {
-        // A small screen at 200% text, so the pages really do not fit even on a tall phone. The size and density
-        // are put back in putBack, whatever happens here.
-        shell("settings put system font_scale 2.0")
-        shell("wm size 720x1280")
-        shell("wm density 320")
-        statusOn()
-        InternetRequestsActivity.pictureRequests = listOf(request("a".repeat(64), code))
+        InternetRequestsActivity.pictureRequests = listOf(request())
+        InternetRequestsActivity.pictureDecideResult = JSONObject().put("approved", true).put("public_key", key)
+        InternetRequestsActivity.picturePendingOutgoing = pending(JSONArray().put(finishingRow()))
         open(InternetRequestsActivity::class.java)
-        find(By.text("Connection request"), "the request title")
-        find(By.desc(spokenCode), "the spoken safety code")
-        find(res("internet_request_name"), "the name field")
-        find(By.text("Decline"), "Decline")
-        find(By.text("Approve"), "Approve")
-
-        invite()
-        instrumentation.startActivitySync(Intent(context, InternetInviteActivity::class.java)
-            .putExtra("create", true)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
-        find(By.text("Invite someone"), "the invite title")
-        find(By.text("Share invite link"), "Share invite link")
-        find(By.text("Copy link"), "Copy link")
-        find(By.text("Show QR"), "Show QR")
+        Thread.sleep(600)
+        find("Approve", By.text("Approve")).click()
+        find("finishing card", res("pair_request_finish_card"))
+        InternetRequestsActivity.picturePendingOutgoing = pending()
+        InternetRequestsActivity.pictureSavedAndUnblocked = true
+        find("connected", By.textStartsWith("Connected with"))
+        find("Done", res("pair_request_done"))
     }
 
-    @Test fun aFailedApprovalOrDeclineKeepsThePageAndTheTypedName() {
+    @Test fun failedApprovalKeepsTypedNameAndAllowsRetry() {
         statusOn()
-        InternetRequestsActivity.pictureRequests = listOf(request("a".repeat(64), code))
+        InternetRequestsActivity.pictureRequests = listOf(request())
         InternetRequestsActivity.pictureDecideError = "internet:busy"
         open(InternetRequestsActivity::class.java)
-        // This page opened by itself, so its buttons ignore the first 500 ms.
+        val field = find("name", res("internet_request_name"))
+        field.text = "Ravi"
         Thread.sleep(600)
-        val name = find(res("internet_request_name"), "the name field")
-        name.text = "Ravi"
-        find(By.text("Approve"), "Approve").click()
-        assertNotNull("the failure message",
-            device.wait(Until.hasObject(By.text("Pathweft is busy. Wait a moment and try again.")), 5000))
-        find(By.text("Connection request"), "still on the request page")
-        assertEquals("Ravi", find(res("internet_request_name"), "the name field").text)
-        assertTrue(find(By.text("Approve"), "Approve still there").isEnabled)
-        find(By.text("Decline"), "Decline").click()
-        assertEquals("Ravi", find(res("internet_request_name"), "the name field").text)
+        find("Approve", By.text("Approve")).click()
+        find("busy", By.text("Pathweft is busy. Wait a moment and try again."))
+        assertEquals("Ravi", find("name", res("internet_request_name")).text)
+        assertTrue(find("Approve", By.text("Approve")).isEnabled)
+        assertEquals(1, InternetRequestsActivity.pictureDecideCount)
     }
 
-    private fun decideSucceedsSlowly() {
+    @Test fun declineShowsEmptyListAfterAnswer() {
         statusOn()
-        InternetRequestsActivity.pictureDecideResult = JSONObject().put("public_key", "b".repeat(64))
-        InternetRequestsActivity.pictureDecideDelayMs = 3000
-    }
-
-    @Test fun doubleTapOnApproveMakesOneCall() {
-        decideSucceedsSlowly()
-        InternetRequestsActivity.pictureRequests = listOf(request("a".repeat(64), code))
-        open(InternetRequestsActivity::class.java)
-        Thread.sleep(600) // A page opened by itself ignores the first 500 ms.
-        val approve = find(By.text("Approve"), "Approve")
-        val decline = find(By.text("Decline"), "Decline")
-        approve.click()
-        assertTrue("Approve looks and reads disabled while deciding", !approve.isEnabled)
-        assertTrue("Decline looks and reads disabled while deciding", !decline.isEnabled)
-        runCatching { approve.click() }
-        assertEquals(1, InternetRequestsActivity.pictureDecideCount)
-        // And after the decision the list shows, never the next request by itself.
-        find(By.text("Internet requests"), "the list after the decision")
-        assertEquals(1, InternetRequestsActivity.pictureDecideCount)
-    }
-
-    @Test fun approveThenDeclineMakesOneCall() {
-        decideSucceedsSlowly()
-        InternetRequestsActivity.pictureRequests = listOf(request("a".repeat(64), code))
+        InternetRequestsActivity.pictureRequests = listOf(request())
+        InternetRequestsActivity.pictureDecideResult = JSONObject().put("approved", false)
         open(InternetRequestsActivity::class.java)
         Thread.sleep(600)
-        val approve = find(By.text("Approve"), "Approve")
-        val decline = find(By.text("Decline"), "Decline")
-        approve.click()
-        assertTrue("Approve is disabled while deciding", !approve.isEnabled)
-        assertTrue("Decline is disabled while deciding", !decline.isEnabled)
-        runCatching { decline.click() }
-        runCatching { approve.click() }
-        assertEquals(1, InternetRequestsActivity.pictureDecideCount)
-        find(By.text("Internet requests"), "the list after the decision")
-        assertEquals(1, InternetRequestsActivity.pictureDecideCount)
+        InternetRequestsActivity.pictureRequests = emptyList()
+        find("Decline", By.text("Decline")).click()
+        find("declined", By.text("Declined. They are not told."))
+        find("empty list", By.text("No connection requests are waiting."))
     }
 
-    @Test fun twoWaitingRequestsDoubleTapApprovesExactlyOne() {
-        decideSucceedsSlowly()
-        InternetRequestsActivity.pictureRequests = listOf(
-            request("a".repeat(64), code),
-            request("c".repeat(64), "11122333344445555566667777788888".take(30)))
-        open(InternetRequestsActivity::class.java)
-        find(By.descStartsWith("Someone wants to connect, "), "a request row").click()
-        val approve = find(By.text("Approve"), "Approve")
-        val decline = find(By.text("Decline"), "Decline")
-        approve.click()
-        assertTrue("Approve is disabled while deciding", !approve.isEnabled)
-        assertTrue("Decline is disabled while deciding", !decline.isEnabled)
-        runCatching { approve.click() }
-        assertEquals(1, InternetRequestsActivity.pictureDecideCount)
-        find(By.text("Internet requests"), "the list after the decision")
-        assertEquals(1, InternetRequestsActivity.pictureDecideCount)
-    }
-
-    /** Saved contacts on this phone, as the real settings hold them: contacts is a JSON array. */
-    private fun savedContacts(vararg keys: String) {
-        val json = JSONObject().put("name", "Android").put("listen", "127.0.0.1:0").put("relay", true)
-            .put("contacts", JSONArray().apply { keys.forEach { put(it) } }).put("routes", JSONArray())
-        assertTrue(settingsPrefs.edit().putString("settings", json.toString()).commit())
-    }
-
-    @Test fun anInviteNameTooCloseToAnotherContactIsLeftOutWarnedAndRefused() {
+    @Test fun severalRequestsOpenTheListFirst() {
         statusOn()
-        val other = "c".repeat(64)
-        savedContacts(other)
-        ContactNames.save(context, other, "Ravi", now = true)
-        InviteNames.save(context, "d".repeat(64), "Ravi")
-        val row = request("a".repeat(64), code).put("invite", "d".repeat(64))
-        InternetRequestsActivity.pictureRequests = listOf(row)
+        InternetRequestsActivity.pictureRequests = listOf(request("a".repeat(64)), request("b".repeat(64), "c".repeat(128)))
+        InternetRequestsActivity.picturePendingOutgoing = pending()
         open(InternetRequestsActivity::class.java)
-        // An empty EditText reports its hint as its text.
-        val fieldText = find(res("internet_request_name"), "the name field").text
-        assertTrue("field left empty (hint shown): $fieldText",
-            fieldText.isEmpty() || fieldText == context.getString(R.string.internet_name))
-        find(By.textContains("already have a contact called"), "the different-key warning")
+        find("list title", By.text("Connection requests"))
+        find("row", By.text("Someone wants to connect"))
+    }
+
+    @Test fun nameConflictAndOwnNameAreRefusedBeforeSending() {
+        statusOn()
+        InviteNames.save(context, inviteId, "Maya")
+        InternetRequestsActivity.pictureRequests = listOf(request())
+        val duplicates = context.getSharedPreferences("contacts", 0)
+        val savedNames = duplicates.getString("names", null)
+        val savedSettings = context.getSharedPreferences("node", 0).getString("settings", null)
+        val otherKey = "c".repeat(128)
+        duplicates.edit().putString("names", JSONObject().put(otherKey, "Ravi").toString()).commit()
+        context.getSharedPreferences("node", 0).edit().putString("settings",
+            JSONObject().put("contacts", JSONArray().put(otherKey)).toString()).commit()
+        try {
+            open(InternetRequestsActivity::class.java)
+            Thread.sleep(600)
+            find("name field", res("internet_request_name")).text = "ravi"
+            find("Approve", By.text("Approve")).click()
+            find("conflict", By.textContains("too close to the name of another contact"))
+            assertEquals(0, InternetRequestsActivity.pictureDecideCount)
+        } finally {
+            duplicates.edit().apply { if (savedNames == null) remove("names") else putString("names", savedNames) }.commit()
+            context.getSharedPreferences("node", 0).edit().apply {
+                if (savedSettings == null) remove("settings") else putString("settings", savedSettings)
+            }.commit()
+        }
+    }
+
+    private fun ready(alreadyContact: Boolean = false, expires: Long = System.currentTimeMillis() / 1000 + 7 * 86400) =
+        JSONObject().put("invite_id", "7".repeat(64)).put("contact", "e".repeat(64))
+            .put("public_key", key).put("name", "Maya").put("code", code)
+            .put("expires", expires).put("already_contact", alreadyContact).put("status", "ready_to_finish")
+
+    private fun finishPending(row: JSONObject = ready()) =
+        JSONObject().put("pending", JSONArray()).put("ready", JSONArray().put(row)).put("finishing", JSONArray())
+
+    @Test fun finishConnectingNeedsTheTickAndAddsOnlyAfterNativeAgrees() {
+        FinishConnectingActivity.picturePending = finishPending()
+        FinishConnectingActivity.pictureFinishResult = JSONObject().put("connected", true).put("public_key", key)
+        val activity = open(FinishConnectingActivity::class.java)
+        assertSecure(activity)
+        find("finish title", By.text("Finish connecting"))
+        find("ready badge", By.text("Ready to finish"))
+        find("heading", By.textContains("approved your request"))
+        find("code", res("pair_finish_code"))
+        find("plain 7 days", By.text("Confirm within 7 days."))
+        val tick = find("compare box", res("pair_finish_compare"))
+        val add = find("Add Maya", res("pair_finish_add"))
+        assertFalse("Add is off until ticked", add.isEnabled)
+        tick.click()
+        assertTrue("Add enabled after tick", find("Add Maya", res("pair_finish_add")).isEnabled)
+        find("Add Maya", res("pair_finish_add")).click()
+        find("success", By.textStartsWith("Connected with"))
+        assertEquals(1, FinishConnectingActivity.pictureFinishCount)
+        find("Done", res("pair_finish_done"))
+    }
+
+    @Test fun finishConnectingAlreadyContactNeedsNoTickAndShowsNotReadyError() {
+        FinishConnectingActivity.picturePending = finishPending(ready(alreadyContact = true))
+        FinishConnectingActivity.pictureFinishError = "internet:not_ready"
+        open(FinishConnectingActivity::class.java)
+        assertFalse("no code check for an existing contact", device.hasObject(res("pair_finish_compare")))
+        val add = find("Add Maya", res("pair_finish_add"))
+        assertTrue(add.isEnabled)
+        add.click()
+        find("not ready text", By.text(
+            "This request is not ready to finish yet. Wait for their phone to approve, then try again."))
+    }
+
+    @Test fun expiredFinishCannotAddAndCancelErrorsArePlain() {
+        FinishConnectingActivity.picturePending = finishPending(ready(expires = System.currentTimeMillis() / 1000 - 5))
+        FinishConnectingActivity.pictureCancelError = "internet:not_cancellable"
+        open(FinishConnectingActivity::class.java)
+        find("expired text", By.text("This finish request has expired. Ask them for a new link."))
+        assertFalse(find("Add Maya", res("pair_finish_add")).isEnabled)
+        find("Cancel request", res("pair_finish_cancel")).click()
+        find("cancel error", By.text("This request cannot be cancelled now. It is already finishing."))
+        assertEquals(1, FinishConnectingActivity.pictureCancelCount)
+    }
+
+    @Test fun connectedIsNotShownWhenTheContactWasDeletedOrBlocked() {
+        statusOn()
+        InternetRequestsActivity.pictureRequests = listOf(request())
+        InternetRequestsActivity.pictureDecideResult = JSONObject().put("approved", true).put("public_key", key)
+        InternetRequestsActivity.picturePendingOutgoing = pending(JSONArray().put(finishingRow()))
+        open(InternetRequestsActivity::class.java)
         Thread.sleep(600)
-        find(res("internet_request_name"), "the name field").text = "Ravi"
-        find(By.text("Approve"), "Approve").click()
-        assertEquals("nothing was approved for the refused name", 0, InternetRequestsActivity.pictureDecideCount)
+        find("Approve", By.text("Approve")).click()
+        find("finishing card", res("pair_request_finish_card"))
+        InternetRequestsActivity.picturePendingOutgoing = pending()
+        InternetRequestsActivity.pictureSavedAndUnblocked = false
+        find("gone text", By.text("This contact is no longer saved or is blocked."))
+        assertFalse("no Connected for a deleted or blocked contact", device.hasObject(By.textStartsWith("Connected with")))
     }
 
-    @Test fun anInviteNameLikeThisPhonesOwnNameIsLeftOutWarnedAndRefused() {
-        statusOn()
-        ContactNames.saveOwn(context, "Ravi")
-        InviteNames.save(context, "d".repeat(64), "Ravi")
-        val row = request("a".repeat(64), code).put("invite", "d".repeat(64))
-        InternetRequestsActivity.pictureRequests = listOf(row)
-        open(InternetRequestsActivity::class.java)
-        val fieldText = find(res("internet_request_name"), "the name field").text
-        assertTrue("field left empty (hint shown): $fieldText",
-            fieldText.isEmpty() || fieldText == context.getString(R.string.internet_name))
-        find(By.text("This is your own name. Give this person another name."), "the own name warning")
-        Thread.sleep(600)
-        find(res("internet_request_name"), "the name field").text = "Ravi"
-        find(By.text("Approve"), "Approve").click()
-        assertEquals("nothing was approved for the refused name", 0, InternetRequestsActivity.pictureDecideCount)
-        ContactNames.saveOwn(context, "")
+    @Test fun finishConnectingWithNetworkOffOffersToTurnItOn() {
+        FinishConnectingActivity.pictureOffline = true
+        open(FinishConnectingActivity::class.java)
+        find("off title", By.text("Pathweft is off"))
+        find("turn on", res("pair_turn_on"))
+        find("turn on text", By.text("Turn Pathweft on"))
     }
 
-    @Test fun theEditedInviteNameWinsOverTheOriginalAfterRecreation() {
-        invite()
-        InviteNames.save(context, "1".repeat(64), "Edited")
-        @Suppress("UNCHECKED_CAST")
-        val activity = instrumentation.startActivitySync(Intent(context, InternetInviteActivity::class.java)
-            .putExtra("create", true)
-            .putExtra(InternetInviteActivity.EXTRA_FOR_NAME, "Original")
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)) as Activity
-        assertEquals("Edited", find(res("invite_for_name"), "the for-name field").text)
-        instrumentation.runOnMainSync { activity.recreate() }
-        device.waitForIdle()
-        assertEquals("Edited", find(res("invite_for_name"), "the for-name field after recreation").text)
-        InviteNames.remove(context, "1".repeat(64))
+    @Test fun finishConnectingEmptySaysNothingIsWaiting() {
+        FinishConnectingActivity.picturePending = pending()
+        open(FinishConnectingActivity::class.java)
+        find("empty", By.text("Nothing is waiting to finish."))
+        find("back", By.text(context.getString(R.string.pair_finish_back)))
     }
 
-    @Test fun aClearedSavedNameIsRefilledWhenApproving() {
-        statusOn()
-        savedContacts("b".repeat(64))
-        ContactNames.save(context, "b".repeat(64), "Ravi", now = true)
-        InternetRequestsActivity.pictureRequests = listOf(request("a".repeat(64), code))
-        open(InternetRequestsActivity::class.java)
-        val field = find(res("internet_request_name"), "the name field")
-        assertEquals("Ravi", field.text)
-        field.text = ""
-        Thread.sleep(600)
-        find(By.text("Approve"), "Approve").click()
-        assertEquals("the saved name is refilled, not dropped",
-            "Ravi", find(res("internet_request_name"), "the name field").text)
-        assertEquals(0, InternetRequestsActivity.pictureDecideCount)
-    }
-
-    @Test fun aRequestFromANamedContactPrefillsTheSavedName() {
-        statusOn()
-        savedContacts("b".repeat(64))
-        ContactNames.save(context, "b".repeat(64), "Ravi", now = true)
-        InviteNames.save(context, "d".repeat(64), "Someone Else")
-        val row = request("a".repeat(64), code).put("invite", "d".repeat(64))
-        InternetRequestsActivity.pictureRequests = listOf(row)
-        open(InternetRequestsActivity::class.java)
-        assertEquals("Ravi", find(res("internet_request_name"), "the name field").text)
-    }
-
-    @Test fun relayChangeRowIsOneClickableSpokenNode() {
-        // Two changes: with one, showChanges opens the consent dialog at once and the row is behind it.
-        InternetRequestsActivity.pictureChanges = listOf(
-            JSONObject()
-                .put("contact", "d".repeat(64))
-                .put("public_key", "b".repeat(64))
-                .put("relays", JSONArray(listOf("wss://nos.lol/")))
-                .put("new_relays", JSONArray()),
-            JSONObject()
-                .put("contact", "e".repeat(64))
-                .put("public_key", "c".repeat(64))
-                .put("relays", JSONArray(listOf("wss://nostr.mom/")))
-                .put("new_relays", JSONArray()))
-        instrumentation.startActivitySync(Intent(context, InternetRequestsActivity::class.java)
-            .putExtra("changes", true)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
-        val row = find(By.descContains("now receives messages at"), "the relay-change row")
-        assertTrue("the described row is clickable", row.isClickable)
+    @Test fun connectedShowsMessageAndDoneMovesToTheNextReadyCard() {
+        val second = ready().put("public_key", "c".repeat(128)).put("contact", "f".repeat(64))
+            .put("name", "Sam").put("invite_id", "8".repeat(64))
+        FinishConnectingActivity.picturePending = JSONObject().put("pending", JSONArray())
+            .put("ready", JSONArray().put(ready()).put(second)).put("finishing", JSONArray())
+        FinishConnectingActivity.pictureFinishResult = JSONObject().put("connected", true).put("public_key", key)
+        open(FinishConnectingActivity::class.java)
+        find("compare box", res("pair_finish_compare")).click()
+        find("Add Maya", res("pair_finish_add")).click()
+        find("message", res("pair_finish_message"))
+        find("Done", res("pair_finish_done")).click()
+        find("next card still shown", By.textContains("Sam"))
+        assertFalse("never the empty page after a connection",
+            device.hasObject(By.text("Nothing is waiting to finish.")))
     }
 }

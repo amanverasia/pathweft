@@ -1375,7 +1375,12 @@ impl State {
                     .await
                     .context("group history unavailable")?;
                 if own_chat {
-                    arrivals = Some((page.last_arrived, page.earlier, page.return_gaps));
+                    arrivals = Some((
+                        page.last_arrived,
+                        page.earlier,
+                        page.return_gaps,
+                        page.incoming,
+                    ));
                 }
                 (page.rows, page.next)
             }
@@ -1449,7 +1454,7 @@ impl State {
             return rows.pop().context("message unavailable");
         }
         let mut reply = json!({"messages": rows, "next_start": next});
-        if let Some((last_arrived, earlier, gaps)) = arrivals {
+        if let Some((last_arrived, earlier, gaps, incoming)) = arrivals {
             if !gaps.is_empty() {
                 reply["return_gaps"] = json!(gaps);
             }
@@ -1461,6 +1466,11 @@ impl State {
                 // So that the chat can tell which of them it showed are still counted.
                 let ids: Vec<String> = ids.iter().map(hex::encode).collect();
                 reply["earlier_ids"] = json!(ids);
+            }
+            if let Some(ids) = incoming {
+                // D-141: built-in chat only, start == 0 only, from the same snapshot as `messages`.
+                let ids: Vec<String> = ids.iter().map(hex::encode).collect();
+                reply["incoming"] = json!(ids);
             }
         }
         Ok(reply)

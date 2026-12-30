@@ -921,6 +921,9 @@ pub(crate) struct LinkPool {
     /// neighbour itself opened (B4). Several neighbours can share one IP (a
     /// loopback demo), so this is a list, not one handle per IP (item 10).
     inbound_handles: Mutex<Vec<(IpAddr, OutboundHandle)>>,
+    /// Every accepted protected-link handle, even when Nearby is off, so pairing replies can
+    /// travel back over the link the request arrived on without changing Nearby's handle rule.
+    pair_handles: Mutex<Vec<OutboundHandle>>,
     dial_locks: Mutex<HashMap<PoolKey, Arc<tokio::sync::Mutex<()>>>>,
     adapters: Mutex<HashMap<String, OutboundHandle>>,
     next_id: AtomicU64,
@@ -953,6 +956,7 @@ impl LinkPool {
             dial_locks: Mutex::new(HashMap::new()),
             adapters: Mutex::new(HashMap::new()),
             inbound_handles: Mutex::new(Vec::new()),
+            pair_handles: Mutex::new(Vec::new()),
             next_id: AtomicU64::new(1),
             auth_failures: AtomicU64::new(0),
             aborted: AtomicU64::new(0),
@@ -1271,11 +1275,62 @@ impl LinkPool {
             .map(|(_, handle)| handle.clone())
     }
 
+    pub(crate) fn register_pair_handle(&self, handle: OutboundHandle) {
+        let mut held = self.pair_handles.lock().unwrap();
+        held.retain(|held| !held.is_closed());
+        held.push(handle);
+    }
+
     pub(crate) fn unregister_inbound(&self, id: u64) {
         self.inbound_handles
             .lock()
             .unwrap()
             .retain(|(_, handle)| handle.id() != id);
+        self.pair_handles
+            .lock()
+            .unwrap()
+            .retain(|handle| handle.id() != id);
+    }
+
+    /// The live handle of the exact protected link `ctx` belongs to (pairing replies).
+    pub(crate) fn reply_handle(&self, ctx: &LinkContext) -> Option<OutboundHandle> {
+        let binding = ctx.binding().as_bytes();
+        let matches = |handle: &OutboundHandle| {
+            !handle.is_closed() && handle.context().binding().as_bytes() == binding
+        };
+        if let Some(handle) = self
+            .pool
+            .lock()
+            .unwrap()
+            .values()
+            .find(|handle| matches(handle))
+            .cloned()
+        {
+            return Some(handle);
+        }
+        if let Some(handle) = self
+            .adapters
+            .lock()
+            .unwrap()
+            .values()
+            .find(|handle| matches(handle))
+            .cloned()
+        {
+            return Some(handle);
+        }
+        if let Some(handle) = self
+            .inbound_handles
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, handle)| matches(handle))
+            .map(|(_, handle)| handle.clone())
+        {
+            return Some(handle);
+        }
+        let mut pair = self.pair_handles.lock().unwrap();
+        pair.retain(|handle| !handle.is_closed());
+        pair.iter().find(|handle| matches(handle)).cloned()
     }
 
     pub(crate) async fn ensure_hop(

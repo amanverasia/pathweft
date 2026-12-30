@@ -11,21 +11,24 @@ import android.os.Bundle
  * over, and the invite page says so instead of showing a stale link.
  */
 internal object InviteLinkHandover {
-    internal data class Taken(val handed: Boolean, val link: InviteLink?)
+    internal data class Taken(val handed: Boolean, val link: InviteLink?, val fromClipboard: Boolean = false)
 
     private var handed = false
     private var link: InviteLink? = null
+    private var fromClipboard = false
 
-    fun hand(link: InviteLink?) {
+    fun hand(link: InviteLink?, fromClipboard: Boolean = false) {
         this.link = link
+        this.fromClipboard = fromClipboard
         handed = true
     }
 
     /** Take the handed-over link (null link with [Taken.handed] set means a refused link was handed). */
     fun take(): Taken {
-        val taken = Taken(handed, link)
+        val taken = Taken(handed, link, fromClipboard)
         handed = false
         link = null
+        fromClipboard = false
         return taken
     }
 }
@@ -42,7 +45,7 @@ internal object InviteLinkHandover {
 internal class InviteLinkEntryActivity : Activity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        InviteLinkHandover.hand(inviteOpenLink(intent.action, intent.data?.toString()))
+        InviteLinkHandover.hand(inviteOpenLink(intent.action, intent.data?.toString()), fromClipboard = false)
         startActivity(Intent(this, InviteOpenActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
         finish()

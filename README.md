@@ -12,15 +12,16 @@ Pathweft is an open-source network that brings every path between devices togeth
 
 Devices pass sealed messages on for each other and cannot read them. This is always on in the Android app and on by default on computers and relay devices.
 
-## Status (0.3.27)
+## Status (0.3.28)
 
 Pathweft is an active early-stage release for testing. Verified current capabilities are listed separately from future direction below.
 
-- **Android `0.3.27` (test version: by invitation on Google Play, or as an [app file on GitHub](https://github.com/amanverasia/pathweft/releases); needs no Google Play Services; [getting started](docs/getting-started.md)):**
-  - Settings is tidier: Mailbox, Feeds and Your ID moved to Developer & advanced, and the repeated buttons of the old raw page are gone.
-  - The app calls the feature Internet instead of Internet chat; the approved first-run and testing-data consent texts keep their wording.
-  - Slow Bluetooth links and a third Pathweft phone: texts should arrive faster, and a third phone in reach should no longer slow private texts to a minute. The slow-link improvement itself is measured in a simulation only (longest delay with a third phone: 133 s before, 33 s now); on two real phones typical time was 0.6 to 0.7 s before and under 0.6 s now, slowest 3.0 s before and 1.0 s now.
-  - Known fault: the unread counter of a one-to-one chat stops at 64; no message is lost; fixed in the next version.
+- **Android `0.3.28` (test version: by invitation on Google Play, or as an [app file on GitHub](https://github.com/amanverasia/pathweft/releases); needs no Google Play Services; [getting started](docs/getting-started.md)):**
+  - A new way of adding people: one screen shows your code, **Scan their code**, **Share link** and **Paste link or code**. Near each other, one scan and 6 digits connects both phones and sets up the internet path. Far apart, one tap each by link finishes the connection by itself, with an optional 30-digit safety code that can be marked checked on each phone.
+  - The unread counter of a one-to-one chat goes past 64; opening a chat on its newest message marks the whole chat read.
+  - Bluetooth tries again after it is switched off and on or when a start did not finish; slow links no longer send texts twice, and a third Pathweft phone in reach no longer slows private texts to a minute.
+  - From this version on, Pathweft tells you when an update is out (through Google Play, for apps installed from Play).
+  - Known limit: this is the new contact flow's first closed test. Older versions do not take part in the one-tap link flow; a request stored by an older version keeps the old **Finish connecting** card.
   - 1:1 and private group chat (up to 25 members locally, up to 8 over the internet), offline unread counts, mute, tappable links, private notifications (with optional names and Reply), message retraction, and search in all chats on the phone.
   - In chats with one person: replies with a quote, six reactions, and longer messages (up to 4,000 bytes, sent in parts).
   - Nearby: a public channel for short notes to the people around you, over Bluetooth and local Wi-Fi only, never over the internet. Anyone nearby can read the notes; phones drop them after 6 hours. On by default, and can be turned off.
@@ -36,7 +37,7 @@ Pathweft is an active early-stage release for testing. Verified current capabili
 
 ## Where Pathweft is heading
 
-*Planned direction — not yet built in `0.3.27`.*
+*Planned direction — not yet built in `0.3.28`.*
 
 - **Discover:** finding things and people nearby, building on Nearby.
 - **More apps on one network:** Pathweft stays the shared network service on the device, so that independent community apps (starting with Estudely) can build on it with their own look, larger messages and community rooms.

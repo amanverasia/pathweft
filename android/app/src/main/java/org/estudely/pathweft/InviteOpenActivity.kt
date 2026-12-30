@@ -92,8 +92,8 @@ internal fun inviteNameConflict(contacts: List<String>, names: Map<String, Strin
  * way, through the same memory hand-over as a tapped link. A null [link] is a refused invite
  * (a tapped `pathweft.com/i` address that [InviteLink.parse] refused): the page then says so.
  */
-internal fun android.app.Activity.openInviteLink(link: InviteLink?) {
-    InviteLinkHandover.hand(link)
+internal fun android.app.Activity.openInviteLink(link: InviteLink?, fromClipboard: Boolean = false) {
+    InviteLinkHandover.hand(link, fromClipboard = fromClipboard)
     startActivity(Intent(this, InviteOpenActivity::class.java)
         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
 }
@@ -109,6 +109,7 @@ internal fun android.app.Activity.openInviteLink(link: InviteLink?) {
  * page that shows an invite. Nothing is logged.
  */
 internal class InviteOpenActivity : InternetPage() {
+    private val pairTexts by lazy { PairResourceTexts(resources) }
     private val terms = TermsDialogs(this)
     private val startFlow = StartFlow(this) {}
     private var link: InviteLink? = null
@@ -128,6 +129,15 @@ internal class InviteOpenActivity : InternetPage() {
     private var lineErrorText: String? = null
     /** The name shown on the "Request sent" page, kept so recreation shows the same one. */
     private var sentName: String? = null
+    private var fromClipboard = false
+    private var sentKey: String? = null
+    private var approvedSeen = false
+    private var approvedShown = false
+    private var sentReading = false
+    private var approvedName: String? = null
+    private var connected = false
+    private var connectedContact: String? = null
+    private var connectedName: String? = null
     private var flightId = 0L
     private var pollStarted = false
 
@@ -138,7 +148,9 @@ internal class InviteOpenActivity : InternetPage() {
     private class Held(val link: InviteLink?, val preview: JSONObject?, val sent: Boolean,
         val errorText: String?, val typedName: String?, val begun: Boolean, val deciding: Boolean,
         val contactName: String?, val alreadyContact: Boolean, val sentName: String?, val flightId: Long,
-        val lineErrorText: String?, val modelData: JSONObject?, val titleText: String?)
+        val lineErrorText: String?, val modelData: JSONObject?, val titleText: String?,
+        val fromClipboard: Boolean, val sentKey: String?, val approvedSeen: Boolean,
+        val approvedName: String?, val connected: Boolean, val connectedContact: String?, val connectedName: String?)
 
     private var connectButton: TextView? = null
     private var offCard: LinearLayout? = null
@@ -152,8 +164,13 @@ internal class InviteOpenActivity : InternetPage() {
     private val statusPoll = object : Runnable {
         override fun run() {
             // Every early return leaves nothing posted, so pollStarted must go false with it.
-            if (preview == null || sent || isFinishing || isDestroyed) {
+            if (preview == null || isFinishing || isDestroyed) {
                 pollStarted = false
+                return
+            }
+            if (sent) {
+                if (front) readSent()
+                column.postDelayed(this, 1_000L)
                 return
             }
             // A Connect in flight on the previous instance publishes here: take its answer over.
@@ -186,7 +203,8 @@ internal class InviteOpenActivity : InternetPage() {
     override fun onRetainNonConfigurationInstance(): Any? =
         Held(link, preview, sent, errorText, nameField?.text?.toString(), begun, deciding,
             contactName, alreadyContact, sentName, flightId, lineErrorText, model.data,
-            head.title.text?.toString())
+            head.title.text?.toString(), fromClipboard, sentKey, approvedSeen, approvedName,
+            connected, connectedContact, connectedName)
 
     override fun onCreate(state: Bundle?) {
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -203,6 +221,14 @@ internal class InviteOpenActivity : InternetPage() {
             contactName = held.contactName
             alreadyContact = held.alreadyContact
             sentName = held.sentName
+            fromClipboard = held.fromClipboard
+            sentKey = held.sentKey
+            approvedSeen = held.approvedSeen
+            approvedShown = held.approvedSeen
+            approvedName = held.approvedName
+            connected = held.connected
+            connectedContact = held.connectedContact
+            connectedName = held.connectedName
             flightId = held.flightId
             lineErrorText = held.lineErrorText
             // The last known status comes back with the page, so Connect and the cards are right at
@@ -212,6 +238,8 @@ internal class InviteOpenActivity : InternetPage() {
             // Sent first: a page that already sent its request stays sent, preview or not. A page
             // that had not begun has passed no gate: it goes through gate() again, never to inspect.
             when {
+                held.sent && held.connected -> showConnected()
+                held.sent && held.approvedSeen -> showApproved()
                 held.sent -> showSent()
                 !held.begun -> gate()
                 held.errorText != null -> showError(held.errorText)
@@ -238,6 +266,7 @@ internal class InviteOpenActivity : InternetPage() {
             return
         }
         link = opened
+        fromClipboard = handed.fromClipboard
         TestingTelemetry.recordInviteLinkApp() // testing telemetry (D-118)
         head.title.text = titleText(opened.name)
         gate()
@@ -265,6 +294,15 @@ internal class InviteOpenActivity : InternetPage() {
         errorText = null
         lineErrorText = null
         sentName = null
+        fromClipboard = handed.fromClipboard
+        sentKey = null
+        approvedSeen = false
+        approvedShown = false
+        approvedName = null
+        connected = false
+        connectedContact = null
+        connectedName = null
+        sentReading = false
         flightId = 0L
         model = InternetModel()
         connectButton = null
@@ -320,6 +358,7 @@ internal class InviteOpenActivity : InternetPage() {
     override fun onResume() {
         super.onResume()
         front = true
+        visibleContact = preview?.optString("contact")?.takeIf { it.isNotEmpty() }
         if (awaitingGuide && Terms.agreed(this) && !Guide.shouldShow(true, Guide.seen(this))) {
             awaitingGuide = false
             if (!begun) {
@@ -327,11 +366,13 @@ internal class InviteOpenActivity : InternetPage() {
                 begin()
             }
         }
-        if (preview != null && !sent) startPollOnce()
+        if (preview != null) startPollOnce()
+        if (sent && connected) showConnected()
     }
 
     override fun onPause() {
         front = false
+        if (visibleContact != null) visibleContact = null
         column.removeCallbacks(statusPoll)
         pollStarted = false
         super.onPause()
@@ -466,6 +507,9 @@ internal class InviteOpenActivity : InternetPage() {
             orientation = LinearLayout.VERTICAL
             setPadding(look.px(20f), look.px(14f), look.px(20f), 0)
         }
+        addFromClipboardLine(body)
+        val shownContact = row.optString("contact").takeIf { it.isNotEmpty() }
+        if (shownContact != null) visibleContact = shownContact
         if (isContact) {
             val who = contactName
             body.addView(look.internetRunning(look.ink).apply {
@@ -491,18 +535,14 @@ internal class InviteOpenActivity : InternetPage() {
             // A claimed name with no readable form after the invisible marks are dropped is no name.
             val claimed = current.name?.takeIf { Contacts.hasLook(it) }
             body.addView(look.internetRunning(look.ink).apply {
-                text = if (claimed != null) getString(R.string.invite_open_named, FeedText.bidiWrap(claimed))
-                    else getString(R.string.invite_open_unnamed)
+                text = if (claimed != null) pairTexts.text(PairMsg.INVITE_INTRO_NAMED, FeedText.bidiWrap(claimed))
+                    else pairTexts.text(PairMsg.INVITE_INTRO)
                 setPadding(0, 0, 0, look.px(14f))
             })
             val groups = safetyCodeGroups(row.getString("code"))
-            val spoken = SpannableStringBuilder(getString(R.string.internet_code)).append(": ")
-            groups.forEachIndexed { index, digits ->
-                if (index > 0) spoken.append(", ")
-                spoken.append(digits, TtsSpan.DigitsBuilder(digits).build(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            }
+            val spoken = safetyCodeSpoken(this, groups)
             body.addView(look.label(15.5f, look.soft).apply {
-                text = getString(R.string.internet_safety_code)
+                text = pairTexts.text(PairMsg.INVITE_SAFETY_LABEL)
                 look.heading(this)
             })
             body.addView(PersonCodeGrid(this, look).apply {
@@ -514,8 +554,8 @@ internal class InviteOpenActivity : InternetPage() {
                 accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             body.addView(look.internetRunning(look.soft).apply {
-                text = if (claimed != null) getString(R.string.invite_open_compare_named, FeedText.bidiWrap(claimed))
-                    else getString(R.string.invite_open_compare)
+                text = if (claimed != null) pairTexts.text(PairMsg.INVITE_COMPARE_NAMED, FeedText.bidiWrap(claimed))
+                    else pairTexts.text(PairMsg.INVITE_COMPARE)
                 setPadding(0, 0, 0, look.px(14f))
             })
             // Like the contact card flow: a claimed name too close to another contact's stays out of
@@ -523,9 +563,14 @@ internal class InviteOpenActivity : InternetPage() {
             // claimed name too close to this phone's own name gets its own warning instead.
             val conflictKey = inviteNameConflict(savedKeys.toList(), names, key, claimed)
             val ownClash = conflictKey == null && inviteOwnNameClash(claimed, ContactNames.own(this))
+            body.addView(look.internetRunning(look.ink).apply {
+                text = pairTexts.text(PairMsg.INVITE_NAME)
+                look.heading(this)
+                setPadding(0, 0, 0, look.px(4f))
+            })
             val field = EditText(this).apply {
                 id = R.id.invite_open_name
-                setHint(R.string.internet_name)
+                setHint(R.string.contact_name_hint)
                 filters = arrayOf(InputFilter.LengthFilter(Contacts.MAX_NAME))
                 protectInput()
                 minimumHeight = look.px(52f)
@@ -634,7 +679,8 @@ internal class InviteOpenActivity : InternetPage() {
             })
         }
 
-        val connect = look.internetFilledButton(this, getString(R.string.internet_connect)) { connect() }.apply {
+        val connect = look.internetFilledButton(this, pairTexts.text(PairMsg.INVITE_SEND)) { connect() }.apply {
+            id = R.id.pair_invite_send
             filterTouchesWhenObscured = true
             isEnabled = false
         }
@@ -642,9 +688,25 @@ internal class InviteOpenActivity : InternetPage() {
         body.addView(connect, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
             topMargin = look.px(16f)
         })
+        val pendingNote = look.pairCard(this, look.bar)
+        pendingNote.addView(look.internetRunning(look.soft).apply {
+            text = pairTexts.text(PairMsg.INVITE_PENDING_NOTE)
+        })
+        body.addView(pendingNote, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+            topMargin = look.px(12f)
+        })
+        val left = timeLeftSeconds(row.getLong("expires"), System.currentTimeMillis() / 1000)
+        val whenText = pairTexts.time(left ?: TimeLeft.Unknown)
+        val relays = runCatching { row.hosts() }.getOrDefault("")
+        val expiryText = when {
+            left == TimeLeft.Ended -> getString(R.string.pair_invite_ended)
+            left == null -> if (relays.isNotEmpty()) getString(R.string.pair_invite_ends_unknown, relays)
+                else getString(R.string.pair_invite_ends_unknown_no_relays)
+            relays.isNotEmpty() -> pairTexts.text(PairMsg.INVITE_ENDS, whenText, relays)
+            else -> pairTexts.text(PairMsg.INVITE_ENDS_NO_RELAYS, whenText)
+        }
         body.addView(look.internetRunning(look.soft).apply {
-            text = listOf(getString(R.string.internet_theirs, row.hosts()),
-                getString(R.string.internet_expires, relative(row.getLong("expires")))).joinToString(" ")
+            text = expiryText
             setPadding(0, look.px(14f), 0, 0)
         })
         column.addView(body)
@@ -681,10 +743,13 @@ internal class InviteOpenActivity : InternetPage() {
      * The one title form for every place it is set: a name with no readable form counts as no name.
      * Callers pass the saved name for a contact (never the link's claim) or the claim for a stranger.
      */
+    // State comes from the native node; never save names, codes or links in saved instance state.
+    override fun onSaveInstanceState(outState: Bundle) {}
+
     private fun titleText(name: String?): String {
         val readable = name?.takeIf { Contacts.hasLook(it) }
-        return readable?.let { getString(R.string.invite_open_title_named, FeedText.bidiWrap(it)) }
-            ?: getString(R.string.invite_open_title)
+        return readable?.let { pairTexts.text(PairMsg.INVITE_TITLE_NAMED, FeedText.bidiWrap(it)) }
+            ?: pairTexts.text(PairMsg.INVITE_TITLE)
     }
 
     private fun showErrorLine(text: String) {
@@ -703,8 +768,8 @@ internal class InviteOpenActivity : InternetPage() {
         val current = link ?: return
         val row = preview!!
         val key = row.getString("public_key")
-        if (row.getLong("expires") <= System.currentTimeMillis() / 1000) {
-            showErrorLine(getString(R.string.internet_bad_invite))
+        if (row.getLong("expires") > 0 && row.getLong("expires") <= System.currentTimeMillis() / 1000) {
+            showErrorLine(getString(R.string.pair_error_expired))
             return
         }
         // The name is saved only now, on this tap and after the request is sent: never the claim alone.
@@ -746,12 +811,13 @@ internal class InviteOpenActivity : InternetPage() {
             // answer arrives, even if the page was closed or the link replaced in the meantime. Only
             // the page itself is guarded below.
             val savedKey = result.optString("public_key", key)
-            if (!typed.isNullOrEmpty()) ContactNames.save(applicationContext, savedKey, typed)
+            if (!typed.isNullOrEmpty()) ContactNames.save(applicationContext, savedKey, typed, now = true)
         }
         fun succeeded(result: JSONObject) {
             if (gen != generation) return
             deciding = false
             sent = true
+            sentKey = result.optString("public_key", key).ifEmpty { key }
             showSent()
         }
         fun failed(code: String) {
@@ -803,10 +869,20 @@ internal class InviteOpenActivity : InternetPage() {
         }
     }
 
+    private fun addFromClipboardLine(parent: LinearLayout) {
+        if (!fromClipboard) return
+        parent.addView(look.internetRunning(look.soft).apply {
+            id = R.id.invite_open_from_clipboard
+            text = getString(R.string.invite_open_from_clipboard)
+            setPadding(0, 0, 0, look.px(12f))
+        })
+    }
+
     private fun showSent() {
+        column.removeAllViews()
         column.removeCallbacks(statusPoll)
         pollStarted = false
-        column.removeAllViews()
+        approvedShown = false
         // The name the person typed here, or the name already saved for them; never the link's claim.
         // A recreated page reuses the name this page already showed.
         if (sentName == null) {
@@ -817,17 +893,141 @@ internal class InviteOpenActivity : InternetPage() {
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(look.px(20f), look.px(20f), look.px(20f), 0)
+            addFromClipboardLine(this)
             addView(look.internetTitle().apply {
-                text = getString(R.string.invite_open_request_sent)
+                text = pairTexts.text(PairMsg.INVITE_SENT_TITLE)
+                look.heading(this)
                 setPadding(0, 0, 0, look.px(8f))
             })
             addView(look.internetRunning(look.soft).apply {
-                text = if (name != null) getString(R.string.invite_open_sent_named, FeedText.bidiWrap(name))
-                    else getString(R.string.invite_open_sent)
+                text = if (name != null) pairTexts.text(PairMsg.INVITE_SENT_NAMED, FeedText.bidiWrap(name))
+                    else pairTexts.text(PairMsg.INVITE_SENT)
                 setPadding(0, 0, 0, look.px(16f))
             })
-            addView(look.internetFilledButton(context, getString(R.string.internet_done), plain = true) { finish() },
-                LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(look.pairButton(context, pairTexts.text(PairMsg.INVITE_SENT_DONE), primary = false) { finish() }.apply {
+                id = R.id.pair_invite_done
+            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        }
+        column.addView(body)
+        scroll.post { scroll.scrollTo(0, 0) }
+        if (preview != null) startPollOnce()
+    }
+
+    private fun readSent() {
+        if (sentReading || connected) return
+        val gen = generation
+        if (BuildConfig.DEBUG && picturePendingOutgoing != null) {
+            applySent(PendingOutgoing.parse(picturePendingOutgoing!!))
+            return
+        }
+        sentReading = true
+        NodeController.internetAsk("internet_pending_outgoing") { reply ->
+            ifOpen {
+                sentReading = false
+                if (gen != generation || !sent) return@ifOpen
+                if (reply.optBoolean("ok")) applySent(PendingOutgoing.parse(reply.getJSONObject("result")))
+            }
+        }
+    }
+
+    private fun applySent(pending: PendingOutgoing) {
+        val key = sentKey ?: preview?.optString("public_key")?.takeIf { it.isNotEmpty() }
+        val ready = when {
+            key != null -> pending.ready.firstOrNull { it.publicKey == key }
+            // Older already_connected state may lack a preview: show the first waiting ready row.
+            else -> pending.ready.firstOrNull()
+        }
+        if (ready != null) {
+            approvedSeen = true
+            approvedName = ready.name?.takeIf { it.isNotEmpty() } ?: sentName
+            if (!approvedShown && !connected) {
+                approvedShown = true
+                showApproved()
+            }
+            return
+        }
+        if (keysOfThisPersonSaved(key) && (approvedSeen || !alreadyContact)) {
+            connected = true
+            connectedContact = preview?.optString("contact")?.takeIf { it.isNotEmpty() } ?: key
+            connectedName = sentName ?: approvedName ?: contactName ?: preview?.optString("name")
+            visibleContact = connectedContact
+            showConnected()
+        }
+    }
+
+    private fun keysOfThisPersonSaved(key: String?): Boolean =
+        key != null && key in savedContactKeys()
+
+    private fun showApproved() {
+        column.removeAllViews()
+        column.removeCallbacks(statusPoll)
+        pollStarted = false
+        ChatNotifications.cancelPendingReady(this)
+        val name = approvedName ?: sentName ?: contactName
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(look.px(20f), look.px(20f), look.px(20f), 0)
+            addFromClipboardLine(this)
+            addView(look.internetTitle().apply {
+                id = R.id.invite_open_approved
+                text = if (name != null) pairTexts.text(PairMsg.FINISH_HEADING_NAMED, FeedText.bidiWrap(name))
+                    else pairTexts.text(PairMsg.FINISH_HEADING)
+                look.heading(this)
+                setPadding(0, 0, 0, look.px(12f))
+            })
+            addView(look.internetRunning(look.soft).apply {
+                text = pairTexts.text(PairMsg.INVITE_APPROVED_DETAIL)
+                setPadding(0, 0, 0, look.px(16f))
+            })
+            addView(look.pairButton(context, pairTexts.text(PairMsg.INVITE_CONFIRM_CODE)) {
+                startActivity(Intent(this@InviteOpenActivity, FinishConnectingActivity::class.java))
+            }.apply {
+                id = R.id.pair_invite_confirm_code
+                filterTouchesWhenObscured = true
+            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        }
+        column.addView(body)
+        scroll.post { scroll.scrollTo(0, 0) }
+        // Keep following the shared state: if finishing completes, the page shows Connected by itself.
+        startPollOnce()
+    }
+
+    private fun showConnected() {
+        column.removeAllViews()
+        column.removeCallbacks(statusPoll)
+        pollStarted = false
+        ChatNotifications.cancelPendingReady(this)
+        ChatNotifications.cancelPendingConnected(this)
+        val name = connectedName ?: sentName ?: approvedName ?: contactName
+        val contact = connectedContact ?: preview?.optString("contact") ?: ""
+        if (contact.isNotEmpty()) visibleContact = contact
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(look.px(20f), look.px(20f), look.px(20f), 0)
+            addFromClipboardLine(this)
+            addView(look.internetTitle().apply {
+                id = R.id.invite_open_connected
+                text = if (name != null) pairTexts.text(PairMsg.COMPLETED_TITLE, FeedText.bidiWrap(name))
+                    else pairTexts.text(PairMsg.COMPLETED_TITLE_UNNAMED)
+                look.heading(this)
+                setPadding(0, 0, 0, look.px(8f))
+            })
+            addView(look.internetRunning(look.soft).apply {
+                text = getString(R.string.pair_finish_done_text)
+                setPadding(0, 0, 0, look.px(16f))
+            })
+            addView(look.pairButton(context, if (name != null) pairTexts.text(PairMsg.MESSAGE, FeedText.bidiWrap(name))
+                else pairTexts.text(PairMsg.MESSAGE_UNNAMED)) {
+                if (contact.isNotEmpty()) startActivity(Intent(this@InviteOpenActivity, GroupChatActivity::class.java)
+                    .putExtra(GroupChatActivity.EXTRA_CONTACT, contact)
+                    .putExtra("name", name))
+            }.apply {
+                id = R.id.pair_invite_message
+                filterTouchesWhenObscured = true
+            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(look.pairButton(context, pairTexts.text(PairMsg.DONE), primary = false) { finish() }.apply {
+                id = R.id.pair_invite_done
+            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = look.px(8f) })
         }
         column.addView(body)
         scroll.post { scroll.scrollTo(0, 0) }
@@ -867,6 +1067,9 @@ internal class InviteOpenActivity : InternetPage() {
         @Volatile internal var pictureAcceptCount = 0
         @Volatile internal var pictureAcceptDelayMs = 0L
         @Volatile internal var pictureInspectError: String? = null
+        @Volatile internal var picturePendingOutgoing: JSONObject? = null
+        /** Contact whose invite page is in front, so the connected notice is skipped while the page changes itself. */
+        @Volatile internal var visibleContact: String? = null
         /** How often opening or using this page asked to start Pathweft (debug tests only). */
         @Volatile internal var pictureStartCount = 0
     }

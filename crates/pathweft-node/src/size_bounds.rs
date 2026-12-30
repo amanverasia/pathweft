@@ -17,6 +17,7 @@ use pathweft_core::{
     AppChannel, DEFAULT_HOPS, Envelope, Error, Identity, MAX_CIPHERTEXT_BYTES, MAX_PLAINTEXT_BYTES,
     MAX_TEXT_BYTES, Payload, VERSION, discovery::MAX_SEALED_HOP_BYTES,
 };
+use serde_json::json;
 use std::{fs, path::PathBuf};
 use uuid::Uuid;
 
@@ -1474,4 +1475,52 @@ fn group_messages_catchup_wire_sizes() {
             envelope.ciphertext.len(),
         );
     }
+}
+
+/// E-128: the owner's unpaged conversations answer carries incoming IDs for every contact so the
+/// app can count unread locally. With the most contacts allowed, every conversation at its full
+/// retained history and one chat also holding the live inbox, the JSON stays bounded. The JNI
+/// bridge has no reply limit (only requests are capped at 128 KiB); this ceiling keeps the
+/// answer well inside a few megabytes and catches any accidental growth in the per-chat list.
+#[test]
+fn the_worst_conversations_answer_stays_bounded_at_the_most_contacts() {
+    let contacts = crate::node::MAX_CONTACTS;
+    let bound = crate::node::personal_chat::INCOMING_IDS;
+    assert!(bound >= crate::history::KEEP + crate::inbox::CAPACITY);
+    let last = json!({
+        "author": "a".repeat(64),
+        "kind": "message",
+        "message_id": Uuid::new_v4(),
+        "received_at_ms": u64::MAX,
+        "text": "\u{1}".repeat(MAX_TEXT_BYTES),
+        "plain_after_secure": true,
+        "unconfirmed": true,
+    });
+    let mut rows = Vec::with_capacity(contacts);
+    let mut total_ids = 0usize;
+    for index in 0..contacts {
+        // One chat can hold both its history and the whole live inbox; the rest hold history only.
+        let count = if index == 0 {
+            crate::history::KEEP + crate::inbox::CAPACITY
+        } else {
+            crate::history::KEEP
+        };
+        total_ids += count;
+        let incoming: Vec<Uuid> = (0..count).map(|_| Uuid::new_v4()).collect();
+        rows.push(json!({
+            "contact": format!("{index:064x}"),
+            "last": last,
+            "incoming": incoming,
+        }));
+    }
+    let contact_ids: Vec<String> = (0..contacts).map(|index| format!("{index:064x}")).collect();
+    let answer = crate::Response::success(json!({"conversations": rows, "contacts": contact_ids}));
+    let bytes = serde_json::to_vec(&answer).unwrap().len();
+    eprintln!(
+        "worst conversations answer: {bytes} bytes for {contacts} contacts and {total_ids} incoming IDs"
+    );
+    assert!(
+        bytes <= 4 * 1024 * 1024,
+        "conversations answer {bytes} bytes exceeds 4 MiB"
+    );
 }

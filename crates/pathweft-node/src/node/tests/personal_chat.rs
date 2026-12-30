@@ -137,3 +137,83 @@ async fn an_absent_friend_gets_sixteen_waiting_messages() {
     chat.write(&node, "a new start").await;
     node.shutdown().await.unwrap();
 }
+
+/// E-128: the unread count must cover every retained received row of a chat, not the old 64.
+#[tokio::test]
+async fn incoming_ids_cover_every_retained_received_row() {
+    let chat = Chat::new();
+    let node = chat.start().await;
+    for n in 0..300 {
+        chat.receive(&node, &n.to_string());
+    }
+    let mut start = 0usize;
+    let mut retained = 0usize;
+    loop {
+        let page = node
+            .personal_messages(Some(chat.friend.id()), start)
+            .unwrap();
+        retained += page["messages"].as_array().unwrap().len();
+        let Some(next) = page["next_start"].as_u64() else {
+            break;
+        };
+        start = next as usize;
+    }
+    assert!(
+        retained > 64 && retained <= crate::node::personal_chat::INCOMING_IDS,
+        "retained {retained}, bound {}",
+        crate::node::personal_chat::INCOMING_IDS
+    );
+    let conversations = node.personal_messages(None, 0).unwrap();
+    let row = &conversations["conversations"][0];
+    assert_eq!(row["incoming"].as_array().unwrap().len(), retained);
+    assert_eq!(
+        row["incoming"].as_array().unwrap().len(),
+        row["incoming"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .collect::<HashSet<_>>()
+            .len()
+    );
+}
+
+/// D-141: the latest personal chat page (`start == 0`) carries the chat's incoming IDs of that
+/// exact snapshot so a message arriving afterwards stays unread; older pages and search pages
+/// omit `incoming`.
+#[tokio::test]
+async fn newest_personal_page_carries_its_own_incoming_snapshot_not_later_arrivals() {
+    let chat = Chat::new();
+    let node = chat.start().await;
+    for n in 0..100 {
+        chat.receive(&node, &n.to_string());
+    }
+    let latest = node.personal_messages(Some(chat.friend.id()), 0).unwrap();
+    let snapshot_incoming = latest["incoming"].as_array().unwrap();
+    assert_eq!(snapshot_incoming.len(), 100);
+    let conversations = node.personal_messages(None, 0).unwrap();
+    assert_eq!(
+        snapshot_incoming,
+        conversations["conversations"][0]["incoming"]
+            .as_array()
+            .unwrap()
+    );
+
+    // An older page (`start > 0`) and a search page omit `incoming`.
+    let older = node.personal_messages(Some(chat.friend.id()), 32).unwrap();
+    assert!(older.get("incoming").is_none(), "{older}");
+    let search = node
+        .personal_messages_page(chat.friend.id(), 0, 512)
+        .unwrap();
+    assert!(search.get("incoming").is_none(), "{search}");
+
+    // A message arriving after the page read is absent from the earlier page's `incoming` snapshot
+    // and appears only on a fresh read of the latest page.
+    chat.receive(&node, "arrived after page read");
+    let fresh = node.personal_messages(Some(chat.friend.id()), 0).unwrap();
+    let fresh_incoming = fresh["incoming"].as_array().unwrap();
+    assert_eq!(fresh_incoming.len(), 101);
+    let late = fresh["messages"].as_array().unwrap().last().unwrap()["message_id"].clone();
+    assert!(!snapshot_incoming.contains(&late));
+    assert!(fresh_incoming.contains(&late));
+    node.shutdown().await.unwrap();
+}

@@ -57,6 +57,10 @@ pub(super) struct Contact {
     /// the initial submission is still due, including on older stores.
     #[serde(default)]
     pub update_retry: Option<(u64, u64)>,
+    /// E-121: send one confirmation Update after internet_pending_finish without
+    /// leaving `updating` set (the peer's approval already named our descriptor).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_once: Option<u64>,
     /// Last out-of-band export of our descriptor.
     #[serde(default)]
     pub exported_at: u64,
@@ -194,6 +198,7 @@ impl Contact {
         self.updating = false;
         self.update_retry = None;
         self.seal = None;
+        self.confirm_once = None;
     }
     pub fn current(&self, now: u64) -> Result<(Descriptor, Descriptor)> {
         ensure!(self.authorized && !self.blocked, "inactive");
@@ -226,6 +231,7 @@ impl State {
         c.repair_candidates.clear();
         c.confirm_update();
         self.exchanges.retain(|e| e.pin != pin);
+        self.finishing_internet.retain(|f| f.public_key != pin);
         for i in &mut self.invites {
             i.requests.retain(|r| r.pin != pin);
         }
@@ -924,4 +930,114 @@ fn approve_held(
 }
 pub fn renewal_due(expires: u64, now: u64) -> bool {
     expires <= now.saturating_add(7 * 86400)
+}
+
+impl TransportStore {
+    /// E-121: our signed descriptor bytes for `pin` when it fits the 512-byte PWP1 slot.
+    /// Omitted (None) when internet setup is not ready or the encoded descriptor is too large.
+    pub async fn pair_descriptor_bytes(&self, pin: PublicKey, now: u64) -> Result<Option<Vec<u8>>> {
+        let policy = self.offer_policy();
+        if !policy.ready || policy.advertised.is_empty() {
+            return Ok(None);
+        }
+        let result = self
+            .transaction(now, true, move |s, st| {
+                let up_to_date = st
+                    .contacts
+                    .get(&pin)
+                    .and_then(|c| c.ours.as_ref())
+                    .and_then(|local| local.live(now).ok())
+                    .is_some_and(|d| {
+                        d.relays == policy.advertised && d.capabilities == s.capabilities()
+                    });
+                if !up_to_date {
+                    let in_flight = st
+                        .contacts
+                        .get(&pin)
+                        .is_some_and(|c| c.authorized && c.ours.is_some());
+                    let _ = st.issue(s, pin, policy.advertised.clone(), false, now)?;
+                    if in_flight {
+                        st.contacts.get_mut(&pin).unwrap().start_update(now);
+                    }
+                }
+                st.contacts.get_mut(&pin).unwrap().exported_at = now;
+                let d = st.contacts[&pin].ours.as_ref().unwrap().live(now)?;
+                Ok(d.sign(&s.id, now)?)
+            })
+            .await;
+        match result {
+            Ok(bytes) if bytes.len() <= 512 => Ok(Some(bytes)),
+            _ => Ok(None),
+        }
+    }
+
+    /// E-121: import a peer descriptor received inside PairRequest/PairConfirm under the
+    /// existing D-90 relay policy. Consent decisions stay held in the store.
+    pub async fn pair_import_descriptor_bytes(
+        &self,
+        pin: PublicKey,
+        bytes: Vec<u8>,
+        approve_relays: bool,
+        now: u64,
+    ) -> Result<bool> {
+        use super::offers::OfferDecision;
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let text = format!(
+            "pathweft:internet-descriptor/1/{}",
+            URL_SAFE_NO_PAD.encode(&bytes)
+        );
+        if approve_relays {
+            let record = text.clone();
+            return self
+                .transaction(now, true, move |s, st| {
+                    let d = Descriptor::import(&record, now)?;
+                    ensure!(
+                        d.identity == pin && d.target == s.id.id() && !st.busy(pin),
+                        "wrong endpoints or pending"
+                    );
+                    let c = st.contacts.get_mut(&pin).ok_or(anyhow!("unknown pin"))?;
+                    c.check(&d)?;
+                    c.accept(&d, bytes.clone())?;
+                    c.drop_repair_through(&d);
+                    c.proposed = None;
+                    if c.exported_at >= c.updating_since {
+                        c.confirm_update();
+                    }
+                    Ok(true)
+                })
+                .await;
+        }
+        let decision = self.offer_receive(pin, text, false, now).await?;
+        Ok(!matches!(decision, OfferDecision::Ignored))
+    }
+
+    /// E-121 M4: the user's explicit new "Also reach over the internet" ON decision clears
+    /// setup_stop and any queued offer for exactly this key before the descriptor import.
+    pub async fn pair_consent_on(&self, pin: PublicKey) -> Result<()> {
+        self.transaction(0, true, move |_, st| {
+            st.allowed(pin)?;
+            let c = st.contacts.entry(pin).or_default();
+            c.setup_stop = Some(false);
+            c.offer = None;
+            c.pending_offer = None;
+            Ok(())
+        })
+        .await?;
+        self.offer_policy
+            .lock()
+            .unwrap()
+            .stopped
+            .retain(|key| *key != pin);
+        Ok(())
+    }
+
+    /// E-121 (F4): record the per-contact D-95 revoke so automatic internet setup never turns
+    /// on for a contact paired with "Also reach over the internet" off.
+    pub async fn pair_decline_internet(&self, pin: PublicKey) -> Result<()> {
+        self.transaction(0, true, move |_, st| {
+            st.revoke(pin, false);
+            Ok(())
+        })
+        .await
+    }
 }

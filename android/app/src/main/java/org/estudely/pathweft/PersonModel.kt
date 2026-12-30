@@ -79,6 +79,13 @@ internal data class PersonInput(
     val deleteLabel: String? = null,
     /** The internet card under "Write to …" (D-95): null until the bridge was read, so nothing flashes. */
     val internet: InternetCardInput? = null,
+    /** One-sided until they scan you: an old-card add or pair_status.one_sided. */
+    val oneSided: Boolean = false,
+    /** Local Finishing… (Phone B until ack) or Waiting for X's phone (internet finishing). */
+    val finishing: Boolean = false,
+    val waitingForPhone: Boolean = false,
+    /** D-142 local safety-code mark; null for contacts from before this version (no row). */
+    val safetyCode: SafetyCodeMarks.State? = null,
 ) {
     /**
      * [state] is the bridge's per-contact state (`active`, `setting_up`, `waiting_for_contact`,
@@ -91,6 +98,17 @@ internal data class PersonInput(
     data class Known(val key: String?, val name: String?, val blocked: Boolean, val hasMailboxLabel: Boolean = false)
 }
 
+/**
+ * Blocked value to show right after a `contact_block`/`contact_unblock` reply before the page reads
+ * the real state again. A block error may still mean the block was saved, so never show the person
+ * as unblocked before that read; unblocking shows unblocked only when it succeeded.
+ */
+internal fun blockedAfterChange(operation: String, ok: Boolean): Boolean? = when {
+    operation == "contact_block" -> true
+    operation == "contact_unblock" && ok -> false
+    else -> null
+}
+
 internal enum class PersonTone { INK, SOFT, LIVE, ATTENTION }
 
 /** One stop on the way from this phone to the person. */
@@ -101,7 +119,7 @@ internal data class PersonLeg(val kind: Kind, val title: String, val link: Link?
 }
 
 internal enum class PersonAction { STOP_INTERNET, WRITE, ANSWER_RESTART, BLOCK, UNBLOCK, RENAME, MAILBOX, REPORT, DELETE,
-    INTERNET_SETUP, INTERNET_INVITE, INTERNET_REVIEW, INTERNET_TURN_ON }
+    INTERNET_SETUP, INTERNET_INVITE, INTERNET_REVIEW, INTERNET_TURN_ON, CHECK_SAFETY_CODE }
 
 internal sealed interface PersonItem {
     val key: String
@@ -124,6 +142,8 @@ internal sealed interface PersonItem {
     /** The internet card under "Write to …" (D-95): a plain row when [plain], otherwise a card with a small button. */
     data class InternetCard(override val key: String, val title: String, val text: String, val button: String?,
                             val action: PersonAction?, val plain: Boolean = false) : PersonItem
+    /** One quiet row for the local safety-code mark (D-142), with a Check button while unchecked. */
+    data class SafetyCodeMark(override val key: String, val text: String, val button: String?, val action: PersonAction?) : PersonItem
     /** The strict choice: whether new keys of the person wait for the owner's answer. [state] is what TalkBack says of it. */
     data class Strict(override val key: String, val title: String, val text: String, val on: Boolean, val state: String) : PersonItem
     data class Block(override val key: String, val label: String, val action: PersonAction) : PersonItem
@@ -150,13 +170,15 @@ internal enum class PersonMsg {
     MAYBE_DEVICES,
     WRITE_TO,
     CODE_TITLE, CODE_NOTE, CODE_LOOKING_UP, CODE_UNKNOWN, CODE_FAILED, CODE_DESCRIPTION,
+    SAFETY_UNCHECKED, SAFETY_CHECKED, SAFETY_CHECK, SAFETY_DIALOG_TITLE, SAFETY_DIALOG_TEXT,
+    SAFETY_CONFIRM,
     ENCRYPTION_TITLE, KEYS_CHANGE, KEYS_STARTING, KEYS_NEXT, KEYS_NOT_YET,
     STRICT_TITLE, STRICT_ON, STRICT_OFF, STRICT_STATE_ON, STRICT_STATE_OFF, NEED_RESTART, ANSWER, REQUEST_APPROVED, RESTART_PENDING, PEER_SILENT,
     RESTARTED, LOST, FALLBACK_NOTE, UNEXPECTED,
     APPS_TITLE, APPS_CHAT, APPS_BLOCKED, APPS_NONE, MAILBOX_ACTIVE, MAILBOX_REMOVING,
     BLOCK, UNBLOCK, MENU_RENAME, MENU_MAILBOX, MENU_REPORT,
     PEOPLE_BLOCKED, PEOPLE_BLOCKED_NOTE, PEOPLE_EMPTY, PEOPLE_ALL_BLOCKED, PEOPLE_NOT_CONTACT, PEOPLE_BLOCKED_DESCRIPTION,
-    PEOPLE_FAILED,
+    PEOPLE_FAILED, ONE_SIDED_BADGE, FINISHING_BADGE, WAITING_FOR_PHONE_NAMED, WAITING_FOR_PHONE_UNNAMED,
 }
 
 internal enum class PersonPlural { MESSAGES_WAITING, OTHER_DEVICES }
@@ -204,12 +226,29 @@ internal object PersonModel {
         // Nothing was read yet, and the last read failed: say so instead of an empty page. It is tried again.
         if (known == null && input.failed != null) items += status(texts.text(PersonMsg.PEOPLE_FAILED, input.failed), PersonTone.ATTENTION)
         if (known != null) items += path(input, reply, name, contact, blocked, clock, texts)
+        if (contact && input.oneSided) items += PersonItem.Note("one_sided", texts.text(PersonMsg.ONE_SIDED_BADGE), PersonTone.ATTENTION)
+        if (contact && input.finishing) items += PersonItem.Note("finishing", texts.text(PersonMsg.FINISHING_BADGE), PersonTone.ATTENTION)
+        if (contact && input.waitingForPhone) {
+            val saved = known?.name?.takeIf { it.isNotBlank() }
+            items += PersonItem.Note("waiting_for_phone",
+                if (saved != null) texts.text(PersonMsg.WAITING_FOR_PHONE_NAMED, FeedText.bidiWrap(saved))
+                else texts.text(PersonMsg.WAITING_FOR_PHONE_UNNAMED), PersonTone.ATTENTION)
+        }
         if (contact && !blocked) items += PersonItem.Write("write", texts.text(PersonMsg.WRITE_TO, name))
         // The one internet card, right under Write (D-95). Never for a blocked person or one who is no contact:
         // their card is not a contact's card, so nothing is set up for them.
         if (contact && !blocked) input.internet?.let { internetCard(it, name, texts)?.let { card -> items += card } }
         if (known != null) {
             items += code(input.code, name, contact, texts)
+            if (contact && !blocked) input.safetyCode?.let { mark ->
+                val checked = mark == SafetyCodeMarks.State.CHECKED
+                items += PersonItem.SafetyCodeMark(
+                    "safety_code_mark",
+                    if (checked) texts.text(PersonMsg.SAFETY_CHECKED) else texts.text(PersonMsg.SAFETY_UNCHECKED),
+                    if (checked) null else texts.text(PersonMsg.SAFETY_CHECK),
+                    if (checked) null else PersonAction.CHECK_SAFETY_CODE,
+                )
+            }
             if (contact && !blocked) items += keys(input, name, clock, texts)
             val apps = when {
                 !contact -> texts.text(PersonMsg.APPS_NONE)
@@ -409,7 +448,8 @@ internal object PersonModel {
 
     sealed interface PeopleItem {
         val key: String
-        data class Person(override val key: String, val id: String, val name: String, val text: String?, val description: String) : PeopleItem
+        data class Person(override val key: String, val id: String, val name: String, val text: String?,
+                          val description: String, val attention: Boolean = false) : PeopleItem
         data class Heading(override val key: String, val text: String) : PeopleItem
         data class Note(override val key: String, val text: String) : PeopleItem
     }
@@ -419,7 +459,13 @@ internal object PersonModel {
      * opens their page; nothing on the list blocks or unblocks. [problem] is a contact that cannot be used; [sections]
      * is null until something was read, and [failed] says why the last read failed.
      */
-    fun people(sections: ContactBlocks.Sections?, problem: String?, texts: PersonTexts, failed: String? = null): List<PeopleItem> {
+    fun people(
+        sections: ContactBlocks.Sections?,
+        problem: String?,
+        texts: PersonTexts,
+        failed: String? = null,
+        flow: (String?, String?) -> ContactFlowStatus = { _, _ -> ContactFlowStatus() },
+    ): List<PeopleItem> {
         val items = mutableListOf<PeopleItem>()
         // A read that failed is said above what was read before, which stays; it is tried again.
         failed?.let { items += PeopleItem.Note("failed", texts.text(PersonMsg.PEOPLE_FAILED, it)) }
@@ -427,18 +473,30 @@ internal object PersonModel {
         problem?.let { items += PeopleItem.Note("problem", it) }
         if (sections.active.isEmpty()) items += PeopleItem.Note("empty", texts.text(
             if (sections.blocked.any { it.key != null }) PersonMsg.PEOPLE_ALL_BLOCKED else PersonMsg.PEOPLE_EMPTY))
+        fun badges(status: ContactFlowStatus, savedName: String?): List<String> = buildList {
+            if (status.oneSided) add(texts.text(PersonMsg.ONE_SIDED_BADGE))
+            if (status.finishing) add(texts.text(PersonMsg.FINISHING_BADGE))
+            if (status.waitingForPhone) add(if (savedName != null) texts.text(PersonMsg.WAITING_FOR_PHONE_NAMED,
+                FeedText.bidiWrap(savedName)) else texts.text(PersonMsg.WAITING_FOR_PHONE_UNNAMED))
+        }
         for (entry in sections.active) {
             val name = name(entry.id, PersonInput.Known(entry.key, entry.name, false))
-            items += PeopleItem.Person("person:${entry.id}", entry.id, name, null, name)
+            val status = flow(entry.key, entry.id)
+            val marks = badges(status, entry.name)
+            val text = marks.joinToString(" · ").ifEmpty { null }
+            items += PeopleItem.Person("person:${entry.id}", entry.id, name, text,
+                listOfNotNull(name, text).joinToString(", "), marks.isNotEmpty())
         }
         if (sections.blocked.isNotEmpty()) {
             items += PeopleItem.Heading("blocked", texts.text(PersonMsg.PEOPLE_BLOCKED))
             items += PeopleItem.Note("blocked-note", texts.text(PersonMsg.PEOPLE_BLOCKED_NOTE))
             for (entry in sections.blocked) {
                 val name = name(entry.id, PersonInput.Known(entry.key, entry.name, true))
-                val text = if (entry.key == null) texts.text(PersonMsg.PEOPLE_NOT_CONTACT) + ". " + texts.text(PersonMsg.BLOCKED_MEMBER) else null
+                val marks = if (entry.key != null) badges(flow(entry.key, entry.id), entry.name) else emptyList()
+                val notContact = if (entry.key == null) texts.text(PersonMsg.PEOPLE_NOT_CONTACT) + ". " + texts.text(PersonMsg.BLOCKED_MEMBER) else null
+                val text = (listOfNotNull(notContact) + marks).joinToString(" · ").ifEmpty { null }
                 items += PeopleItem.Person("blocked:${entry.id}", entry.id, name, text,
-                    listOfNotNull(texts.text(PersonMsg.PEOPLE_BLOCKED_DESCRIPTION, name), text).joinToString(". "))
+                    listOfNotNull(texts.text(PersonMsg.PEOPLE_BLOCKED_DESCRIPTION, name), text).joinToString(". "), marks.isNotEmpty())
             }
         }
         return items

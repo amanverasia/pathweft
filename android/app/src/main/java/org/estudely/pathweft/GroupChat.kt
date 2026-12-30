@@ -262,6 +262,9 @@ internal object GroupChat {
         /** Personal only (0.3.23): "yes", "no" or "unknown" — whether the other phone takes replies and
          * reactions; null when the node does not say (an older node: the chat stays as it was). */
         val peerTakesReplies: String? = null,
+        /** D-141: on the latest page (`start == 0`), the chat's retained incoming IDs from this exact
+         * snapshot (oldest first for personal chats); null on older pages or from an older node. */
+        val incoming: List<String>? = null,
     )
 
     fun page(result: JSONObject, start: Int): Page {
@@ -297,7 +300,10 @@ internal object GroupChat {
         }.orEmpty()
         val peerTakes = result.optString("peer_takes_replies")
             .takeIf { result.has("peer_takes_replies") && it in setOf("yes", "no", "unknown") }
-        return Page(messages, older, lastArrived, earlier, earlierIds, gaps, peerTakes)
+        val incoming = if (result.has("incoming") && !result.isNull("incoming")) {
+            ChatInbox.orderedIds(result.optJSONArray("incoming"))
+        } else null
+        return Page(messages, older, lastArrived, earlier, earlierIds, gaps, peerTakes, incoming)
     }
 
     /**

@@ -1,4 +1,7 @@
 <resources xmlns:tools="http://schemas.android.com/tools">
+    <string name="chat_safety_code_unchecked">Safety code not checked yet</string>
+    <string name="chat_safety_code_check">Check</string>
+    <string name="chat_safety_code_close">Close</string>
     <!-- One chat (D-56, mine/chat-light.png). The name of each text is "chat_screen_" and the name of its entry in
          ChatModel.kt (ChatMsg, ChatPlural), in lower case. A few the chat shares with other screens keep their names
          (CHAT_SHARED_TEXTS). The last ones are written by the activity itself. -->

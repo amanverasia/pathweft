@@ -92,6 +92,13 @@ class PersonInternetUiTest {
         assertTrue(find(By.text("Turn on")).isEnabled)
     }
 
+    @Test fun sendInviteOpensUnifiedAddPerson() {
+        open(PersonInput.InternetCardInput("not_in_reach", enabled = true))
+        find(By.text("Send invite")).click()
+        find(By.text("Add a person"))
+        find(By.res(packageName, "pair_intro"))
+    }
+
     @Test fun waitingForContactNamesThePerson() {
         open(PersonInput.InternetCardInput("waiting_for_contact", enabled = true))
         find(By.text("Sets itself up when Anna turns on Internet and you are near each other. An older Pathweft needs an update first."))

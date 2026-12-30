@@ -802,7 +802,8 @@ class ChatModelTest {
             "chat_screen_busy", "chat_screen_options", "chat_screen_copy", "chat_screen_copy_label", "chat_screen_copied", "chat_screen_parts",
             "chat_screen_mute", "chat_screen_unmute", "chat_screen_muted_done", "chat_screen_unmuted_done",
             "chat_screen_near_limit", "chat_screen_too_long",
-            "chat_screen_saved_will_send", "chat_screen_sent_some_rest"),
+            "chat_screen_saved_will_send", "chat_screen_sent_some_rest",
+            "chat_safety_code_unchecked", "chat_safety_code_check", "chat_safety_code_close"),
             ChatXmlTexts.ownStrings - used.toSet())
     }
 

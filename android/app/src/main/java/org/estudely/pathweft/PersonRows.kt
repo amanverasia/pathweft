@@ -442,6 +442,43 @@ internal class PersonNoteRow(context: Context, private val look: Look) : LinearL
     }
 }
 
+/** D-142 quiet safety-code mark row: status text and a Check button while unchecked. */
+internal class PersonSafetyCodeRow(context: Context, look: Look, private val actions: PersonActions) : LinearLayout(context), PersonRowView {
+    private val text = look.personRunning(look.soft).apply { id = R.id.person_safety_code }
+    private val button = look.label(16f, look.wait, look.semibold).apply {
+        id = R.id.person_safety_check
+        letterSpacing = -0.008f
+        gravity = Gravity.CENTER_VERTICAL
+        minimumHeight = look.px(48f)
+        minWidth = look.px(48f)
+        setPadding(look.px(12f), 0, look.px(20f), 0)
+        background = look.personPressed(null)
+        isClickable = true
+        isFocusable = true
+    }
+    private var item: PersonItem.SafetyCodeMark? = null
+
+    init {
+        orientation = HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(look.px(20f), 0, 0, look.px(10f))
+        addView(text, LayoutParams(0, WRAP_CONTENT, 1f))
+        addView(button, LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        button.setOnClickListener { item?.action?.let { actions.run(it) } }
+    }
+
+    override fun accepts(item: PersonItem) = item is PersonItem.SafetyCodeMark
+
+    override fun bind(item: PersonItem) {
+        item as PersonItem.SafetyCodeMark
+        this.item = item
+        text.personPut(item.text)
+        button.personPut(item.button)
+        button.contentDescription = item.button
+        button.visibility = if (item.button == null) GONE else VISIBLE
+    }
+}
+
 /** Something that waits for the owner, as on the Network screen: one sentence and one button. */
 internal class PersonNeedRow(context: Context, look: Look, private val actions: PersonActions) : LinearLayout(context), PersonRowView {
     private val text = look.personRunning(look.ink)
@@ -662,6 +699,7 @@ internal class PersonRowList(private val container: ViewGroup, private val look:
         is PersonItem.Write -> PersonWriteRow(container.context, look, actions)
         is PersonItem.InternetCard -> PersonInternetRow(container.context, look, actions)
         is PersonItem.Code -> PersonCodeRow(container.context, look)
+        is PersonItem.SafetyCodeMark -> PersonSafetyCodeRow(container.context, look, actions)
         is PersonItem.Fact -> PersonFactRow(container.context, look)
         is PersonItem.Note -> PersonNoteRow(container.context, look)
         is PersonItem.Need -> PersonNeedRow(container.context, look, actions)
@@ -762,6 +800,8 @@ internal class PersonListRow(context: Context, private val look: Look, private v
         person = item.id
         name.personPut(item.name)
         text.personPut(item.text)
+        text.setTextColor(if (item.attention) look.wait else look.soft)
+        text.typeface = if (item.attention) look.semibold else look.text
         contentDescription = item.description
     }
 }

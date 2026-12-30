@@ -8,8 +8,9 @@ const PAGE: usize = 32;
 /// The most rows the owner's own search may take in one read (0.3.23): the owner's history per
 /// conversation is bounded, so one read can cover a whole personal chat.
 pub(crate) const TEXTS_PAGE: usize = 512;
-/// The newest incoming IDs given per conversation for the unread count.
-const INCOMING_IDS: usize = 64;
+/// The newest incoming IDs given per conversation for the unread count: every received row a
+/// single chat can keep — [`crate::history::KEEP`] older rows plus the live inbox's capacity.
+pub(crate) const INCOMING_IDS: usize = crate::history::KEEP + crate::inbox::CAPACITY;
 /// Far more than the IDs of every message that one conversation can have.
 const MAX_DELETION_BYTES: usize = 64 * 1024;
 
@@ -476,7 +477,20 @@ impl Node {
             let end = items.len().saturating_sub(start);
             let first = end.saturating_sub(limit);
             let rows = collect_rows(&items[first..end], open, big_page)?;
-            json!({"messages":rows, "next_start":(first > 0).then(|| start + limit)})
+            let mut page =
+                json!({"messages":rows, "next_start":(first > 0).then(|| start + limit)});
+            // D-141: the newest page carries the retained incoming IDs of this exact snapshot so
+            // seeing the newest message marks only what was already here, never a later arrival.
+            if start == 0 && !big_page {
+                let incoming: Vec<Uuid> = items
+                    .iter()
+                    .filter(|item| item.sent.is_none())
+                    .map(|item| item.id)
+                    .collect();
+                let newest = &incoming[incoming.len().saturating_sub(INCOMING_IDS)..];
+                page["incoming"] = json!(newest);
+            }
+            page
         } else {
             let mut threads = BTreeMap::new();
             for item in &items {

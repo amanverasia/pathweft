@@ -30,6 +30,9 @@ mod internet;
 mod internet_settings;
 #[cfg(test)]
 mod internet_tests;
+mod pair;
+#[cfg(test)]
+mod pair_tests;
 
 const EVENT_CAPACITY: usize = 64;
 /// The channel of the built-in chat, `AppAccessProtocol.CHAT_CHANNEL` in Kotlin.
@@ -249,6 +252,8 @@ struct Host {
     /// The start settings point the node at the mailbox key (a configured pickup or discovery
     /// route), so leaving a redeemed mailbox must keep the key file.
     settings_use_mailbox_key: bool,
+    /// Bridge-side pairing state: the on-screen internet code and its close clock.
+    pair: pair::PairTracker,
 }
 
 #[derive(Default)]
@@ -267,6 +272,9 @@ struct Bridge {
     /// Test only (T3): hand the node no runner at start at all.
     #[cfg(test)]
     direct_runner_absent: bool,
+    /// Test only: fixed wall clock in Unix milliseconds for pairing backoff/close tests.
+    #[cfg(test)]
+    pair_clock_ms: Option<u64>,
 }
 
 fn identity(directory: &Path) -> Result<Identity> {
@@ -324,7 +332,23 @@ impl Bridge {
             .unwrap()
     }
 
+    fn pair_now_ms(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(ms) = self.pair_clock_ms {
+            return ms;
+        }
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .try_into()
+            .unwrap_or(u64::MAX)
+    }
+
     fn dispatch(&mut self, directory: &Path, operation: &str, payload: &str) -> Result<Response> {
+        if operation.starts_with("pair_") {
+            return Ok(pair::dispatch(self, directory, operation, payload));
+        }
         if operation.starts_with("internet_") {
             let mut answer = internet::dispatch(self, directory, operation, payload);
             // iroh trial (D-97): only these three change the network, the
@@ -503,11 +527,12 @@ impl Bridge {
                 let queue = self.events.clone();
                 let settings_use_mailbox_key =
                     config.pickup.is_some() || config.mailbox_route.is_some();
+                let pair_tracker = pair::PairTracker::load(directory, self.pair_now_ms());
                 // delivery check (D-94): the start variant that takes the injected key.
                 let node = runtime.block_on(Node::start_with_history_and_check_device(
                     config,
                     Arc::new(move |value| {
-                        lock_events(&queue).push(value);
+                        lock_events(&queue).push(pair::sanitize_event(value));
                     }),
                     check_key,
                     check_device,
@@ -530,6 +555,7 @@ impl Bridge {
                     runtime,
                     node,
                     settings_use_mailbox_key,
+                    pair: pair_tracker,
                 });
                 // iroh trial (D-97): hand the runner over and push the
                 // current facts. Neither can fail the start.
@@ -766,6 +792,8 @@ impl Bridge {
                     }
                     Ok(result)
                 } else {
+                    pair::remove_pair_records_stopped(directory, request.contact)
+                        .map_err(|_| anyhow::anyhow!("could not remove pairing records"))?;
                     let own = identity(directory)?;
                     let control = directory.join("control.sock");
                     // Before the node's first start, the block list would otherwise be the only
@@ -5317,7 +5345,7 @@ mod tests {
             let list = invoke(&mut b, &bd, "personal_messages", json!({}));
             let row = &list["conversations"][0];
             assert_eq!(row["last"]["text"], texts[149].as_str());
-            assert_eq!(row["incoming"].as_array().unwrap().len(), 64);
+            assert_eq!(row["incoming"].as_array().unwrap().len(), 150);
             // Old messages do not take the places that new ones and group copies need.
             let status = invoke(&mut a, &ad, "request", json!({"command":"status"}));
             let outbox = &status["outbox"]["entries"];

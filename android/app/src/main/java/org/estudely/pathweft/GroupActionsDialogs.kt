@@ -69,7 +69,7 @@ internal class GroupActionsDialogs(private val activity: Activity) {
                 activity.ifOpen {
                     val ok = reply.optBoolean("ok")
                     Toast.makeText(activity, if (ok) texts.text(GroupActionsMsg.DELETE_CONTACT_DONE, name)
-                        else reply.optString("error", texts.text(GroupActionsMsg.BUSY)), Toast.LENGTH_LONG).show()
+                        else plainPairError(activity.resources, reply.optString("error", texts.text(GroupActionsMsg.BUSY))), Toast.LENGTH_LONG).show()
                     if (ok) deleted()
                 }
             }
@@ -90,7 +90,7 @@ internal class GroupActionsDialogs(private val activity: Activity) {
         val answer = { reply: JSONObject ->
             if (!reply.optBoolean("ok")) failed()
             activity.ifOpen {
-                val message = if (reply.optBoolean("ok")) said(reply) else reply.optString("error", texts.text(GroupActionsMsg.BUSY))
+                val message = if (reply.optBoolean("ok")) said(reply) else plainPairError(activity.resources, reply.optString("error", texts.text(GroupActionsMsg.BUSY)))
                 Toast.makeText(activity, message, Toast.LENGTH_LONG).show()
                 done()
             }

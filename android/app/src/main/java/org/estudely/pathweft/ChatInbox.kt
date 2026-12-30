@@ -9,6 +9,14 @@ internal data class ChatKey(val id: String, val group: Boolean) {
 }
 
 internal object ChatInbox {
+    /** The most retained received rows in one personal chat: history 256 plus the live inbox 64 (E-128). */
+    const val PERSONAL_READS = 320
+    /** A group keeps 256 messages and 256 stubs; its incoming text IDs stay inside that bound. */
+    const val GROUP_READS = 256
+    /** The old personal read-mark cap, needed once to migrate marks saved by an older app version. */
+    const val OLD_PERSONAL_READS = 64
+    private const val MIGRATED_PREFIX = "migrated:"
+
     /**
      * One conversation. [mine] says the last message is the owner's own; for a personal chat [state] is its delivery
      * state (`queued`, `in_flight`, `unconfirmed`, `delivered`, `expired`, `cancelled`), [left] says the node reported
@@ -33,21 +41,31 @@ internal object ChatInbox {
         val unread: Int get() = rows.filterNot { it.muted }.sumOf { it.unread }
     }
 
-    fun ids(array: JSONArray?): Set<String> = buildSet {
+    /** The IDs in their JSON order, oldest first for a conversation's `incoming` list. */
+    fun orderedIds(array: JSONArray?): List<String> = buildList {
         for (index in 0 until (array?.length() ?: 0)) {
             (array?.opt(index) as? String)?.takeIf(String::isNotEmpty)?.let { add(it) }
         }
     }
+
+    fun ids(array: JSONArray?): Set<String> = orderedIds(array).toSet()
 
     fun readIds(owner: String, storedOwner: String?, encoded: String?): Set<String> {
         if (owner.isEmpty() || owner != storedOwner || encoded == null) return emptySet()
         return ids(runCatching { JSONArray(encoded) }.getOrNull())
     }
 
+    fun readsCap(key: ChatKey): Int = if (key.group) GROUP_READS else PERSONAL_READS
+
+    /** Preference key that says this chat's old read marks were already migrated to the larger cap. */
+    fun migrationKey(key: ChatKey): String = MIGRATED_PREFIX + key.storageKey
+
+    fun encode(ids: Set<String>): String = JSONArray(ids).toString()
+
     /** When history rolls over, discard obsolete markers before any ID still in the
      * chat. Reading newest-first means insertion order alone cannot tell us that. */
     fun updatedReads(key: ChatKey, previous: Set<String>, viewed: Set<String>, retained: () -> Set<String>): String {
-        val cap = if (key.group) 256 else 64
+        val cap = readsCap(key)
         val next = previous + viewed
         if (next.size <= cap) return JSONArray(next).toString()
         // A viewed ID that is not retained is an older message, which is never counted as unread.
@@ -55,8 +73,115 @@ internal object ChatInbox {
         return JSONArray(next.sortedBy { if (it in live) 2 else if (it in viewed) 1 else 0 }.takeLast(cap)).toString()
     }
 
+    /** Decision of the one-time E-128 personal-chat migration from the old 64-mark cap. */
+    data class Migration(
+        /** Read marks to use (expanded with IDs older than the oldest saved mark when migrated). */
+        val reads: Set<String>,
+        /** True when [reads] gained IDs compared to the saved set and should be persisted. */
+        val readsChanged: Boolean,
+        /** True when [migrationKey] should now be saved as "1". */
+        val markMigrated: Boolean,
+    )
+
+    /**
+     * One-time E-128 migration decision used by snapshot, arrival check, mark, and notice actions:
+     * - Groups and already-migrated chats do nothing.
+     * - Fewer than 64 saved marks could not have been truncated by the old cap: mark migrated at once
+     *   so writing 64+ marks later (even offline) never triggers a false migration.
+     * - 64 or more saved marks without [incoming] (e.g. offline notice Mark as read or failed node
+     *   read): leave the marker unset so the next online read still migrates older read history.
+     * - 64 or more saved marks with [incoming] (oldest first): add every retained incoming ID older
+     *   than the oldest saved mark, capped at [PERSONAL_READS], and mark migrated.
+     */
+    fun migratePersonalReads(
+        key: ChatKey,
+        previous: Set<String>,
+        incoming: List<String>?,
+        migrated: Boolean,
+    ): Migration {
+        if (key.group || migrated) return Migration(previous, readsChanged = false, markMigrated = false)
+        if (previous.size < OLD_PERSONAL_READS) {
+            return Migration(previous, readsChanged = false, markMigrated = true)
+        }
+        if (incoming == null) {
+            return Migration(previous, readsChanged = false, markMigrated = false)
+        }
+        val oldest = incoming.indexOfFirst { it in previous }
+        if (oldest <= 0) {
+            return Migration(previous, readsChanged = false, markMigrated = true)
+        }
+        val added = incoming.subList(0, oldest).toSet()
+        val combined = LinkedHashSet<String>().apply {
+            addAll(previous)
+            addAll(added)
+        }
+        val cap = readsCap(key)
+        val next = if (combined.size <= cap) {
+            combined
+        } else {
+            val live = incoming.toSet()
+            combined.sortedBy { if (it in live) 2 else if (it in added) 1 else 0 }.takeLast(cap).toSet()
+        }
+        return Migration(next, readsChanged = next != previous, markMigrated = true)
+    }
+
+    /** Outcome of [planMark]: the encoded read set (when written), migration marker, and whether reads changed. */
+    data class MarkPlan(
+        val reads: String?,
+        val markMigrated: Boolean,
+        val changed: Boolean,
+    )
+
+    /**
+     * Pure mark-as-read + one-time E-128 migration step for [ChatCenter.mark]. Calls [retained] at
+     * most once, and zero times when [retainedIncoming] is already supplied (for example from the
+     * newest page reply) or when neither migration nor cap rollover needs it.
+     */
+    fun planMark(
+        key: ChatKey,
+        stored: Set<String>,
+        ids: Set<String>,
+        migrated: Boolean,
+        sameOwner: Boolean,
+        retainedIncoming: List<String>? = null,
+        retained: () -> List<String>?,
+    ): MarkPlan {
+        if (ids.isEmpty()) return MarkPlan(null, markMigrated = false, changed = false)
+        var cached = retainedIncoming
+        var fetched = retainedIncoming != null
+        fun live(): List<String>? {
+            if (!fetched) {
+                cached = retained()
+                fetched = true
+            }
+            return cached
+        }
+        val migration = if (!sameOwner) {
+            Migration(emptySet(), readsChanged = false, markMigrated = !key.group)
+        } else if (!key.group && !migrated) {
+            migratePersonalReads(
+                key,
+                stored,
+                if (stored.size >= OLD_PERSONAL_READS) live() else null,
+                migrated = false,
+            )
+        } else {
+            Migration(stored, readsChanged = false, markMigrated = false)
+        }
+        val previous = migration.reads
+        if (sameOwner && previous.containsAll(ids)) {
+            return MarkPlan(
+                reads = if (migration.readsChanged) encode(previous) else null,
+                markMigrated = migration.markMigrated,
+                changed = migration.readsChanged,
+            )
+        }
+        val next = updatedReads(key, previous, ids) { live().orEmpty().toSet() }
+        return MarkPlan(reads = next, markMigrated = migration.markMigrated, changed = true)
+    }
+
     fun row(key: ChatKey, name: String?, result: JSONObject, owner: String, seen: Set<String>, member: Boolean = true,
-            muted: Boolean = false): Row {
+            muted: Boolean = false, incoming: Set<String> = ids(result.optJSONArray("incoming"))): Row {
         val last = result.optJSONObject("last")
         val mine = last?.optString("author") == owner
         val preview = when {
@@ -76,7 +201,7 @@ internal object ChatInbox {
         val bottom = last?.optLong("received_at_ms") ?: 0
         val time = if (result.has("newest_ms") && !result.isNull("newest_ms")) maxOf(result.optLong("newest_ms"), bottom) else bottom
         return Row(key, name?.let { FeedText.clean(it, GroupsUse.NAME_CAP) }, preview,
-            time, ids(result.optJSONArray("incoming")).count { it !in seen },
+            time, incoming.count { it !in seen },
             mine = mine && last?.optString("kind") == "message",
             state = last?.optString("state")?.takeIf { mine && !key.group && it.isNotEmpty() && it != "null" },
             left = mine && !key.group && present("left"),

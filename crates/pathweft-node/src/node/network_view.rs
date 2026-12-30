@@ -515,15 +515,80 @@ impl State {
         if !found.is_empty() || !ended.is_empty() {
             self.view.paths_changed(&found, &ended);
         }
-        let flight_route_changed = {
-            let flights = self.ble_flights.lock().unwrap();
-            flights.flights.iter().any(|f| {
-                before.get(&f.destination).map(|route| route.0)
-                    != after.get(&f.destination).map(|route| route.0)
-            })
+        let (flight_route_changed, changed_queries) = {
+            let tracker = self.ble_flights.lock().unwrap();
+            let flight = tracker
+                .flights
+                .iter()
+                .any(|f| label(before, &f.destination) != label(after, &f.destination));
+            let queries: Vec<(Uuid, QueriedRoute)> = tracker
+                .queried_routes
+                .iter()
+                .filter(|(_, q)| label(before, &q.destination) != label(after, &q.destination))
+                .map(|(mid, q)| (*mid, *q))
+                .collect();
+            (flight, queries)
         };
         if flight_route_changed {
             self.outbox_wake.notify_one();
+        }
+        if !changed_queries.is_empty() {
+            let now = outbox::now_ms().unwrap_or(0);
+            let mut plans = Vec::new();
+            for (mid, q) in changed_queries {
+                let Some(new_link) = self.current_route_link(q.destination) else {
+                    continue;
+                };
+                if new_link == q.link {
+                    continue;
+                }
+                let adapter_id = match self.discovery.as_ref().and_then(|rt| rt.target(new_link)) {
+                    Some((DiscoveryTarget::Adapter { link_id, .. }, _)) => Some(link_id),
+                    _ => None,
+                };
+                plans.push((mid, adapter_id));
+            }
+            if !plans.is_empty() {
+                let mut to_promote = Vec::new();
+                {
+                    let mut tracker = self.ble_flights.lock().unwrap();
+                    let mut per_link: HashMap<u64, usize> = HashMap::new();
+                    for flight in &tracker.flights {
+                        *per_link.entry(flight.link_id).or_default() += 1;
+                    }
+                    for (mid, adapter_id) in plans {
+                        if tracker
+                            .last_route_resend_ms
+                            .get(&mid)
+                            .is_some_and(|at| now.saturating_sub(*at) < 10_000)
+                        {
+                            continue;
+                        }
+                        if let Some(id) = adapter_id {
+                            let used = per_link.get(&id).copied().unwrap_or(0);
+                            if used >= BLE_MAX_INFLIGHT_PER_LINK {
+                                continue;
+                            }
+                            *per_link.entry(id).or_default() += 1;
+                        }
+                        tracker.last_route_resend_ms.insert(mid, now);
+                        to_promote.push(mid);
+                    }
+                }
+                if !to_promote.is_empty() {
+                    let mut outbox = self.outbox.lock().unwrap();
+                    let mut promoted = 0usize;
+                    for mid in to_promote {
+                        if outbox.promote_after_route_change(mid, now).unwrap_or(false) {
+                            promoted += 1;
+                        }
+                    }
+                    drop(outbox);
+                    if promoted > 0 {
+                        self.outbox_wake.notify_one();
+                    }
+                }
+            }
         }
     }
 

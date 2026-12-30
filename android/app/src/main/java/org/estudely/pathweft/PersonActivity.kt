@@ -56,6 +56,8 @@ class PersonActivity : Activity() {
     private var front = false
     private var reply: PersonReply? = null
     private var code: PersonSafetyCode = PersonSafetyCode.Unknown
+    private var safetyCheckAfterCode = false
+    private var safetyPendingName = ""
     private var codeKey: String? = null
     private var apps: List<String>? = null
     private val appNames = HashMap<String, String>()
@@ -73,6 +75,9 @@ class PersonActivity : Activity() {
     /** The last tap on the internet card: a second tap inside a second does nothing. */
     private var internetTapAt = 0L
     private var slowAt = 0L
+    private var flowStatus: PairStatus? = null
+    private var oneSidedAt = 0L
+    private var oneSidedReading = false
     /** False once the node said that it does not know the field `contact` yet (before the engine part of step 2). */
     private var nodeKnowsContact = true
     /** Grows whenever the page comes to the front or leaves it; an answer that belongs to an earlier one is dropped. */
@@ -124,6 +129,8 @@ class PersonActivity : Activity() {
         askedAt = 0
         slowAt = 0
         internetAt = 0
+        oneSidedAt = 0
+        oneSidedReading = false
         // The restart rows of now, so that the strict choice and a waiting request are not those of 30 seconds ago.
         if (NodeController.running) try { NodeController.submit("sessions") { ifOpen { show() } } } catch (_: RejectedExecutionException) { }
         handler.post(tick)
@@ -134,6 +141,7 @@ class PersonActivity : Activity() {
         generation++
         front = false
         asking = false
+        oneSidedReading = false
         handler.removeCallbacks(tick)
         if (::menu.isInitialized) menu.dismiss()
         super.onPause()
@@ -170,6 +178,24 @@ class PersonActivity : Activity() {
         if (now - slowAt >= SLOW_MS) { slowAt = now; apps = readApps() }
         // The internet card: read again while the page is in front (the tick stops with onPause), never in the background.
         if (!internetReading && now - internetAt >= SLOW_MS) { internetAt = now; readInternet(seq) }
+        if (!oneSidedReading && now - oneSidedAt >= SLOW_MS) { oneSidedAt = now; readOneSided(seq) }
+    }
+
+    /** Native one-sided rows while the page is visible: joined with old-card marks for the same badge. */
+    private fun readOneSided(seq: Int) {
+        oneSidedReading = true
+        NodeController.pairAsk("pair_status", JSONObject().put("qr_visible", false)) { reply ->
+            ifOpen {
+                if (seq != generation) return@ifOpen
+                oneSidedReading = false
+                if (!reply.optBoolean("ok")) return@ifOpen
+                val parsed = reply.optJSONObject("result")?.let { PairStatus.parse(it) } ?: return@ifOpen
+                if (parsed != flowStatus) {
+                    flowStatus = parsed
+                    show()
+                }
+            }
+        }
     }
 
     /** One internet status read; an answer from before the page left or came back is dropped. */
@@ -251,6 +277,10 @@ class PersonActivity : Activity() {
                     code = if (answer.optBoolean("ok")) PersonSafetyCode.Shown(answer.optJSONObject("result")?.optString("code").orEmpty())
                     else PersonSafetyCode.Failed(answer.optString("error", "unavailable"))
                     show()
+                    if (safetyCheckAfterCode) {
+                        safetyCheckAfterCode = false
+                        showSafetyCodeCheck(safetyPendingName)
+                    }
                 }
             }
         } catch (_: RejectedExecutionException) { codeKey = null }
@@ -292,8 +322,12 @@ class PersonActivity : Activity() {
                 )
             },
             deleteLabel = getString(R.string.group_actions_delete_contact_menu),
+            safetyCode = SafetyCodeMarks.state(this, person),
         )
-        val screen = PersonModel.build(pictureInput?.invoke(read) ?: read, texts)
+        val flow = ContactFlow.status(known?.key, person, NodeController.legacyOneSidedMarks, flowStatus)
+        val screen = PersonModel.build(pictureInput?.invoke(read.copy(
+            oneSided = flow.oneSided, finishing = flow.finishing, waitingForPhone = flow.waitingForPhone)) ?: read.copy(
+            oneSided = flow.oneSided, finishing = flow.finishing, waitingForPhone = flow.waitingForPhone), texts)
         if (screen == shown) return
         shown = screen
         // Until the contacts are read, the name that came with the page stays.
@@ -347,12 +381,7 @@ class PersonActivity : Activity() {
             PersonAction.INTERNET_INVITE -> {
                 if (!internetTap()) return
                 if (current.key == null || current.blocked) return
-                // Only a real name saved on this phone fills the invite's name field: never the
-                // short ID a nameless contact is shown by.
-                val savedName = current.key?.let { ContactNames.read(this)[it] }
-                fun invite() = startActivity(Intent(this, InternetInviteActivity::class.java)
-                    .putExtra("create", true)
-                    .putExtra(InternetInviteActivity.EXTRA_FOR_NAME, savedName))
+                fun invite() = startActivity(Intent(this, AddPersonActivity::class.java))
                 if (internetModel?.enabled == true) invite()
                 else turnOnInternet { internetAt = 0; invite() }
             }
@@ -370,6 +399,14 @@ class PersonActivity : Activity() {
             PersonAction.WRITE -> startActivity(Intent(this, GroupChatActivity::class.java)
                 .putExtra(GroupChatActivity.EXTRA_CONTACT, person).putExtra("name", name))
             PersonAction.ANSWER_RESTART -> NodeController.sessions.row(person)?.takeIf { it.waitingForAnswer }?.let { sessionDialogs.showRequest(it) }
+            PersonAction.CHECK_SAFETY_CODE -> {
+                val key = known?.key
+                if (key != null && code !is PersonSafetyCode.Shown) {
+                    safetyCheckAfterCode = true
+                    safetyPendingName = name
+                    readCode(key)
+                } else showSafetyCodeCheck(name)
+            }
             PersonAction.BLOCK -> confirm(getString(R.string.person_block_title, name), ContactBlocks.blockConfirmMessage(entry(current)),
                 getString(R.string.contacts_block_action)) {
                 change("contact_block", JSONObject().put("contact", person).also { payload -> current.key?.let { payload.put("public_key", it) } })
@@ -381,6 +418,40 @@ class PersonActivity : Activity() {
             PersonAction.REPORT -> Unit // Above: it needs only the ID.
             // E-66: asks first; once the node deleted the contact, this page has nobody to show.
             PersonAction.DELETE -> GroupActionsDialogs(this).deleteContact(person, name) { finish() }
+        }
+    }
+
+    /** D-142 code page: compare the 30-digit code and locally mark it checked. */
+    private fun showSafetyCodeCheck(name: String) {
+        val shown = (code as? PersonSafetyCode.Shown)?.text?.takeIf { it.isNotEmpty() }
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(look.px(20f), look.px(8f), look.px(20f), 0)
+            if (shown == null) {
+                addView(look.internetRunning(look.ink).apply { text = getString(R.string.person_safety_code_unavailable) })
+            } else {
+                addView(look.internetRunning(look.soft).apply { text = getString(R.string.person_safety_dialog_text) })
+                addView(look.label(15.5f, look.soft).apply {
+                    text = getString(R.string.person_safety_dialog_title)
+                    look.heading(this)
+                    setPadding(0, look.px(12f), 0, look.px(4f))
+                })
+                addView(safetyCodeView(this@PersonActivity, look, safetyCodeGroups(shown), R.id.person_safety_code_grid),
+                    LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            }
+        }
+        val builder = AlertDialog.Builder(this)
+            .setTitle(getString(R.string.person_safety_dialog_title))
+            .setView(column)
+            .setNegativeButton(android.R.string.cancel, null)
+        if (shown != null) builder.setPositiveButton(getString(R.string.person_safety_confirm), null)
+        val dialog = builder.show()
+        if (shown != null) {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                SafetyCodeMarks.markChecked(this, person)
+                dialog.dismiss()
+                show()
+            }
         }
     }
 
@@ -399,13 +470,15 @@ class PersonActivity : Activity() {
             NodeController.submit(operation, payload) { response ->
                 ifOpen {
                     val ok = response.optBoolean("ok")
-                    Toast.makeText(this, if (ok) NodeController.lastMessage else response.optString("error", "Operation failed"), Toast.LENGTH_LONG).show()
-                    // The page shows the new state at once, and asks the node nothing until the person is read again.
-                    if (ok) known = known?.copy(blocked = operation == "contact_block")
+                    Toast.makeText(this, if (ok) NodeController.lastMessage else plainPairError(resources, response.optString("error", "failed")), Toast.LENGTH_LONG).show()
+                    // The page shows the safe state at once, then reads the real state again (also after
+                    // an error: the block may have been saved before the error).
+                    blockedAfterChange(operation, ok)?.let { blocked -> known = known?.copy(blocked = blocked) }
                     knownKey = null
                     reply = null
                     askedAt = 0
                     show()
+                    if (!ok) refresh()
                 }
             }
         } catch (_: RejectedExecutionException) {

@@ -12,6 +12,9 @@
     <item name="person_route" type="id" />
     <item name="person_write" type="id" />
     <item name="person_code" type="id" />
+    <item name="person_safety_code" type="id" />
+    <item name="person_safety_check" type="id" />
+    <item name="person_safety_code_grid" type="id" />
     <item name="person_keys" type="id" />
     <item name="person_strict" type="id" />
     <item name="person_restart_answer" type="id" />

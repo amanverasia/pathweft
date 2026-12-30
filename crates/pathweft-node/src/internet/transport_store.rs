@@ -2,7 +2,7 @@
 //! survives cancelled futures. No registry mutex is held during I/O or crypto.
 use super::{
     descriptors::Contact,
-    invites::{Exchange, Invitation},
+    invites::{CancelledInvite, Exchange, FinishingInternet, Invitation},
 };
 use anyhow::{Result, anyhow, ensure};
 use pathweft_core::{
@@ -26,6 +26,16 @@ use zeroize::Zeroizing;
 
 pub type Key = [u8; 32];
 pub type Random = fn() -> Secret;
+/// The transport store has never been enrolled: it holds no internet state at all.
+/// Matched by type so callers never confuse a missing enrollment with a broken store.
+#[derive(Debug)]
+pub(crate) struct NotEnrolled;
+impl std::fmt::Display for NotEnrolled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("internet state unavailable; enrollment required")
+    }
+}
+impl std::error::Error for NotEnrolled {}
 #[derive(Serialize)]
 pub(super) struct Sensitive(#[serde(serialize_with = "serialize_bytes")] pub Zeroizing<Vec<u8>>);
 fn serialize_bytes<S: serde::Serializer>(b: &[u8], s: S) -> Result<S::Ok, S::Error> {
@@ -66,6 +76,12 @@ pub(super) struct State {
     pub contacts: BTreeMap<PublicKey, Contact>,
     pub invites: Vec<Invitation>,
     pub exchanges: Vec<Exchange>,
+    /// E-121 far-apart: Maya's FinishingInternet rows (never expire automatically).
+    #[serde(default)]
+    pub finishing_internet: Vec<FinishingInternet>,
+    /// E-121: cancelled pending/ready invites, kept until the invite expires.
+    #[serde(default)]
+    pub cancelled_invites: Vec<CancelledInvite>,
     pub generations: BTreeMap<String, u64>,
     /// Highest generation in compacted contexts. Never reuse a key even
     /// when a revoked contact or an old invite id comes back.
@@ -132,6 +148,7 @@ pub struct TransportStore {
     queue: Arc<Queue>,
     pub(super) id: Arc<Identity>,
     pub(super) random: Random,
+    pub(super) pair_ledger: PathBuf,
     pub(super) internet_groups: bool,
     pub(super) offer_policy: Arc<Mutex<super::offers::OfferPolicy>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -160,12 +177,24 @@ impl TransportStore {
             queue,
             id,
             random,
+            pair_ledger: root.join("pair-invites.json"),
             internet_groups: true,
             offer_policy: Arc::new(Mutex::new(Default::default())),
             #[cfg(any(test, feature = "test-support"))]
             group_delay: None,
         }
     }
+    /// E-121: point internet invite consumption at the node's shared `<state>/pair-invites.json`
+    /// ledger (same path the node's local PWP1 pairing uses).
+    pub fn with_pair_ledger(mut self, path: PathBuf) -> Self {
+        self.pair_ledger = path;
+        self
+    }
+
+    pub fn pair_ledger_path(&self) -> &Path {
+        &self.pair_ledger
+    }
+
     /// D-87: the bit promises copies, membership and invitations together.
     /// On by default since 0.3.14; a lab node can still opt out.
     #[cfg(any(test, feature = "test-support"))]
@@ -184,6 +213,14 @@ impl TransportStore {
     }
     pub(crate) fn attach(&self, node: &Arc<crate::node::State>) {
         *self.queue.node.lock().unwrap() = Arc::downgrade(node);
+    }
+    pub(super) fn node_state(&self) -> Option<Arc<crate::node::State>> {
+        self.queue.node.lock().unwrap().upgrade()
+    }
+    /// True only when the store has never been enrolled (the authorization file is absent).
+    /// Any other failure (unreadable/invalid file, wrong owner, busy/closing) is not this.
+    pub(crate) fn is_not_enrolled(error: &anyhow::Error) -> bool {
+        error.chain().any(|cause| cause.is::<NotEnrolled>())
     }
     pub fn revision(&self) -> u64 {
         self.queue.version.load(Ordering::Acquire)
@@ -230,6 +267,8 @@ impl TransportStore {
                 contacts: Default::default(),
                 invites: vec![],
                 exchanges: vec![],
+                finishing_internet: vec![],
+                cancelled_invites: vec![],
                 generations: Default::default(),
                 generation_floor: 0,
                 // Microseconds: even an immediate re-enrollment lands above
@@ -282,10 +321,14 @@ impl TransportStore {
         Ok(())
     }
     pub(super) fn load(&self) -> Result<State> {
-        let raw = Zeroizing::new(
-            fs::read(self.dir.join("authorization"))
-                .map_err(|_| anyhow!("internet state unavailable; enrollment required"))?,
-        );
+        let path = self.dir.join("authorization");
+        let raw = Zeroizing::new(match fs::read(&path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(anyhow::Error::new(NotEnrolled));
+            }
+            Err(error) => return Err(error.into()),
+        });
         let mut state: State = serde_json::from_slice(&raw)?;
         ensure!(
             state.owner == self.id.public_key() && state.master.0.len() == 32,

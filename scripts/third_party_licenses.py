@@ -58,6 +58,38 @@ JAVA = {
         "Copyright 2005-2006 Dietmar Bürkle\nPortions of this software were contributed under section 5 of the\n"
         "Apache License. Contributors are listed under:\nhttp://barcode4j.sourceforge.net/contributors.html"),
 }
+# E-133: what com.google.android.play:app-update adds, directly (the Gradle line) and pulled in from its POMs.
+# Their notices are the Play Core SDK terms and the Android SDK licence, not an open-source licence.
+PLAY_JAVA = {
+    "com.google.android.play:app-update:2.1.0": (
+        "Google Play In-App Updates Library 2.1.0",
+        "Play Core Software Development Kit Terms of Service AND Android Software Development Kit License",
+        ["play-core-sdk-terms.txt", "android-sdk-license.txt"]),
+    "com.google.android.play:core-common:2.0.3": (
+        "Google Play Core Common Library 2.0.3",
+        "Play Core Software Development Kit Terms of Service",
+        ["play-core-sdk-terms.txt"]),
+    "com.google.android.gms:play-services-basement:18.1.0": (
+        "Google Play Services Basement 18.1.0",
+        "Android Software Development Kit License",
+        ["android-sdk-license.txt"]),
+    "com.google.android.gms:play-services-tasks:18.0.2": (
+        "Google Play Services Tasks 18.0.2",
+        "Android Software Development Kit License",
+        ["android-sdk-license.txt"]),
+}
+# Apache-2.0 libraries Gradle resolves from the Play update library's POMs (all use the Apache text at the end).
+PLAY_ANDROIDX = (
+    "AndroidX libraries pulled in by Google Play In-App Updates 2.1.0",
+    "Copyright (c) 2005-2011, The Android Open Source Project\n\n"
+    "annotation 1.1.0, arch.core core-common 2.0.0, arch.core core-runtime 2.0.0, "
+    "asynclayoutinflater 1.0.0, collection 1.0.0, coordinatorlayout 1.0.0, core 1.2.0, "
+    "cursoradapter 1.0.0, customview 1.0.0, documentfile 1.0.0, drawerlayout 1.0.0, fragment 1.0.0, "
+    "interpolator 1.0.0, legacy-support-core-ui 1.0.0, legacy-support-core-utils 1.0.0, "
+    "lifecycle-common 2.0.0, lifecycle-livedata 2.0.0, lifecycle-livedata-core 2.0.0, lifecycle-runtime 2.0.0, "
+    "lifecycle-viewmodel 2.0.0, loader 1.0.0, localbroadcastmanager 1.0.0, print 1.0.0, "
+    "slidingpanelayout 1.0.0, swiperefreshlayout 1.0.0, versionedparcelable 1.1.0, viewpager 1.0.0")
+
 
 
 # Crates whose package holds no licence file (step 3, section 7): the MIT
@@ -267,10 +299,15 @@ def components():
             yield "libsodium", "ISC", re.sub(r"^ ?[/*]+ ?/?", "", text, flags=re.M)
     yield from runtime(sysroot)
     libraries = set(re.findall(r'^\s*implementation\("([^"]+)"\)', GRADLE.read_text(), re.M))
-    if libraries != JAVA.keys() - {None}:
-        raise SystemExit(f"{GRADLE.relative_to(ROOT)} has other libraries than JAVA in this script: {sorted(libraries)}")
+    expected = (JAVA.keys() | {"com.google.android.play:app-update:2.1.0"}) - {None}
+    if libraries != expected:
+        raise SystemExit(f"{GRADLE.relative_to(ROOT)} has other libraries than JAVA and PLAY_JAVA in this script: "
+                         f"{sorted(libraries)}")
     for name, notice in JAVA.values():
         yield name, "Apache-2.0", f"{notice}\n\n{AT_THE_END}"
+    for name, licence, files in PLAY_JAVA.values():
+        yield name, licence, "\n\n".join((LICENCE_TEXTS / file).read_text().strip() for file in files)
+    yield PLAY_ANDROIDX[0], "Apache-2.0", f"{PLAY_ANDROIDX[1]}\n\n{AT_THE_END}"
     yield "DM Sans font", "OFL-1.1", FONT_NOTICE.read_text()
     yield "Apache License 2.0", "Apache-2.0", (sysroot / "share/doc/rust/licenses/Apache-2.0.txt").read_text()
 

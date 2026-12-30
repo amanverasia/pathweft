@@ -9,6 +9,7 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import org.json.JSONObject
 
 /**
  * The list of people (D-56): everybody the owner added, by name, and below them the blocked ones, which the Network
@@ -26,6 +27,14 @@ class ContactsActivity : Activity() {
     private var shown: List<PersonModel.PeopleItem>? = null
     /** The last read that worked: a later one that fails keeps it on the list, with the error above it. */
     private var lastRead: PersonListRead.Result.Read? = null
+    private var flowStatus: PairStatus? = null
+    private var oneSidedReading = false
+    private val oneSidedTick = object : Runnable {
+        override fun run() {
+            readOneSided(renderSeq)
+            handler.postDelayed(this, ONE_SIDED_MS)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -53,13 +62,41 @@ class ContactsActivity : Activity() {
     /** Read again each time: a person may have been blocked, unblocked or renamed on their page meanwhile. */
     override fun onResume() {
         super.onResume()
-        read(++renderSeq)
+        val seq = ++renderSeq
+        oneSidedReading = false
+        read(seq)
+        readOneSided(seq)
+        handler.removeCallbacks(oneSidedTick)
+        handler.postDelayed(oneSidedTick, ONE_SIDED_MS)
     }
 
     override fun onPause() {
         renderSeq++
+        oneSidedReading = false
         handler.removeCallbacksAndMessages(null)
         super.onPause()
+    }
+
+    private fun items(sections: ContactBlocks.Sections?, problem: String?, failed: String? = null): List<PersonModel.PeopleItem> =
+        PersonModel.people(sections, problem, texts, failed, flow = { key, id ->
+            ContactFlow.status(key, id, NodeController.legacyOneSidedMarks, flowStatus)
+        })
+
+    private fun readOneSided(seq: Int) {
+        if (oneSidedReading) return
+        oneSidedReading = true
+        NodeController.pairAsk("pair_status", JSONObject().put("qr_visible", false)) { reply ->
+            ifOpen {
+                if (seq != renderSeq) { oneSidedReading = false; return@ifOpen }
+                oneSidedReading = false
+                if (reply.optBoolean("ok")) {
+                    val parsed = reply.optJSONObject("result")?.let { PairStatus.parse(it) }
+                    if (parsed != null) flowStatus = parsed
+                }
+                // Re-render from the last read so old-card marks cleared meanwhile disappear too.
+                lastRead?.let { show(items(it.sections, it.problem)) }
+            }
+        }
     }
 
     /** A read that fails says so and is tried again a little later, while the list is in front. */
@@ -70,11 +107,11 @@ class ContactsActivity : Activity() {
                 show(when (result) {
                     is PersonListRead.Result.Read -> {
                         lastRead = result
-                        PersonModel.people(result.sections, result.problem, texts)
+                        items(result.sections, result.problem)
                     }
                     is PersonListRead.Result.Failed -> {
                         handler.postDelayed({ if (seq == renderSeq) read(seq) }, RETRY_MS)
-                        PersonModel.people(lastRead?.sections, lastRead?.problem, texts, failed = result.error)
+                        items(lastRead?.sections, lastRead?.problem, failed = result.error)
                     }
                 })
             }
@@ -105,5 +142,6 @@ class ContactsActivity : Activity() {
 
     private companion object {
         const val RETRY_MS = 2_000L
+        const val ONE_SIDED_MS = 2_000L
     }
 }

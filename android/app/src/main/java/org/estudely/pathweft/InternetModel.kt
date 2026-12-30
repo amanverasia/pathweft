@@ -3,6 +3,11 @@ package org.estudely.pathweft
 import org.json.JSONArray
 import org.json.JSONObject
 
+internal fun JSONObject.hosts(): String {
+    val urls = optJSONArray("relays") ?: return ""
+    return (0 until urls.length()).joinToString(", ") { java.net.URI(urls.optString(it)).host.orEmpty() }
+}
+
 internal fun JSONObject.rows(key: String): List<JSONObject> {
     val array = optJSONArray(key) ?: return emptyList()
     return List(array.length()) { array.getJSONObject(it) }

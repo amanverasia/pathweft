@@ -1140,13 +1140,12 @@ struct FirstNote {
 impl State {
     /// The contacts the check may involve: pinned one-to-one contacts, not blocked, not
     /// group-only senders. Sorted for a stable order.
-    fn check_contacts(&self) -> Vec<NodeId> {
-        let mut contacts: Vec<NodeId> = self
-            .contacts
-            .read()
-            .unwrap()
-            .keys()
-            .copied()
+    pub(crate) fn check_contacts(&self) -> Vec<NodeId> {
+        // Release the contacts read guard before calling `is_blocked` (blocks comes before
+        // contacts) or `is_scoped_sender` (which re-reads contacts).
+        let ids: Vec<NodeId> = self.contacts.read().unwrap().keys().copied().collect();
+        let mut contacts: Vec<NodeId> = ids
+            .into_iter()
             .filter(|id| {
                 *id != self.identity.id() && !self.is_blocked(id) && !self.is_scoped_sender(id)
             })

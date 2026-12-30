@@ -680,6 +680,9 @@ pub struct Discovery {
     /// Tests only: behave like a neighbour from before the rules for silent links.
     #[cfg(test)]
     before_silence_rules: bool,
+    /// Tests only: 0 = current, 27 = 0.3.27 rules, 26 = 0.3.26 rules.
+    #[cfg(test)]
+    legacy: u8,
 }
 
 /// A path to a contact, as far as we know it. Its length is an estimate from what it costs. Nobody
@@ -792,6 +795,8 @@ impl Discovery {
             nearby_enabled: false,
             #[cfg(test)]
             before_silence_rules: false,
+            #[cfg(test)]
+            legacy: 0,
         };
         for c in contacts {
             d.add_contact(c);
@@ -848,6 +853,9 @@ impl Discovery {
     }
     pub fn link_kind(&self, link: LinkId) -> Option<LinkKind> {
         self.links.get(&link).map(|l| l.kind)
+    }
+    pub fn link_heard_at(&self, link: LinkId) -> Option<u64> {
+        self.links.get(&link).map(|l| l.heard_at)
     }
     /// What we know about the path to a contact, if there is one.
     pub fn path(&self, destination: NodeId) -> Option<Path> {
@@ -998,6 +1006,7 @@ impl Discovery {
                 }
             }
         }
+        self.straighten_crossed(now);
         outs
     }
 
@@ -1136,16 +1145,23 @@ impl Discovery {
         self.drop_label(code, None, outs);
         true
     }
-    /// Of two old labels, keep the one the contact last sent on.
+    /// Of two old labels, keep the one the contact last sent on. A label never heard from the
+    /// contact is older than one it was just heard on: installing a spare must not close the
+    /// live shared route label the contact still sends on.
     fn keep_spare(&mut self, peer: NodeId, old: Code) {
-        let heard = |c: &Code| {
-            self.labels
-                .get(c)
-                .map(|l| l.heard_at.unwrap_or(l.installed_at))
-        };
-        let gone = match self.spares.get(&peer) {
-            Some(spare) if heard(spare) > heard(&old) => Some(old),
-            _ => self.spares.insert(peer, old),
+        #[cfg(test)]
+        let legacy = self.legacy;
+        #[cfg(not(test))]
+        let legacy = 0;
+        let gone = if legacy == 26 {
+            // 0.3.26: the old route replaces the spare; the earlier spare is closed.
+            self.spares.insert(peer, old)
+        } else {
+            let heard = |c: &Code| self.labels.get(c).and_then(|l| l.heard_at).unwrap_or(0);
+            match self.spares.get(&peer) {
+                Some(spare) if heard(spare) > heard(&old) => Some(old),
+                _ => self.spares.insert(peer, old),
+            }
         };
         if let Some(gone) = gone {
             self.labels.remove(&gone);
@@ -1174,6 +1190,122 @@ impl Discovery {
                 Some((label, link, dir))
             }
             _ => None,
+        }
+    }
+    /// The contact sent on our spare over another link than our route: follow it so the
+    /// return path does not stay on a dead link. A same-link crossed spare is left to
+    /// `straighten_crossed`.
+    fn follow_peer_label(&mut self, peer: NodeId, label: Code, spare_link: LinkId) {
+        if self.spares.get(&peer) != Some(&label) {
+            return;
+        }
+        let Some(&current) = self.routes.get(&peer) else {
+            return;
+        };
+        let Some(current_entry) = self.labels.get(&current) else {
+            return;
+        };
+        if current_entry.neighbour() == spare_link {
+            return;
+        }
+        if let Some(prev) = self.routes.insert(peer, label) {
+            self.spares.insert(peer, prev);
+        }
+    }
+    /// A live shared route may be kept instead of a more expensive answer only when its own
+    /// label was really heard within 10 s and later than the spare.
+    fn can_keep_route(&self, peer: NodeId, new_cost: u32, now: u64) -> bool {
+        #[cfg(test)]
+        if self.legacy == 26 {
+            return false;
+        }
+        let Some((label, _, _)) = self.endpoint_route(peer) else {
+            return false;
+        };
+        let Some(existing) = self.labels.get(&label) else {
+            return false;
+        };
+        let Some(heard) = existing.heard_at else {
+            return false;
+        };
+        if now.saturating_sub(heard) >= 10_000 || existing.cost.1 >= new_cost {
+            return false;
+        }
+        let spare_heard = self
+            .spares
+            .get(&peer)
+            .and_then(|spare| self.labels.get(spare))
+            .and_then(|entry| entry.heard_at);
+        spare_heard.is_none_or(|spare| heard > spare)
+    }
+    /// Two crossed labels on one link work, but each side can straighten them into the shared
+    /// label the contact already sends on. The smaller id moves after 2 s, the larger after 10 s.
+    fn straighten_crossed(&mut self, now: u64) {
+        #[cfg(test)]
+        if self.legacy != 0 {
+            return;
+        }
+        let peers: Vec<NodeId> = self.routes.keys().copied().collect();
+        for peer in peers {
+            if self
+                .attempts
+                .get(&peer)
+                .is_some_and(|a| a.inflight.is_some())
+                || self
+                    .pending
+                    .values()
+                    .any(|p| p.destination == peer && !p.over)
+            {
+                continue;
+            }
+            let Some((route_label, route_link, _)) = self.endpoint_route(peer) else {
+                continue;
+            };
+            let Some(route) = self.labels.get(&route_label) else {
+                continue;
+            };
+            let wait = if self.id < peer { 2_000 } else { 10_000 };
+            // The route must have been quiet for `wait`: since it was last heard, or since
+            // it was installed when nobody has sent on it yet.
+            let route_heard = route
+                .heard_at
+                .map_or(route.installed_at, |heard| heard.max(route.installed_at));
+            if now.saturating_sub(route_heard) < wait {
+                continue;
+            }
+            let Some(&spare) = self.spares.get(&peer) else {
+                continue;
+            };
+            let Some(spare_entry) = self.labels.get(&spare) else {
+                continue;
+            };
+            let Role::Endpoint {
+                link: spare_link,
+                peer: spare_peer,
+                ..
+            } = spare_entry.role
+            else {
+                continue;
+            };
+            if spare_peer != peer || spare_link != route_link {
+                continue;
+            }
+            let Some(heard) = spare_entry.heard_at else {
+                continue;
+            };
+            // The contact has sent on the spare since the route was last used, and within the
+            // last 2 s. Requiring fresh traffic on the spare keeps the larger side from crossing
+            // the pair back after the smaller side already straightened it and the pair went
+            // quiet.
+            if heard <= route_heard || now.saturating_sub(heard) >= 2_000 {
+                continue;
+            }
+            let route_cost = route.cost;
+            self.routes.insert(peer, spare);
+            self.spares.insert(peer, route_label);
+            if let Some(entry) = self.labels.get_mut(&spare) {
+                entry.cost = route_cost;
+            }
         }
     }
     fn allow_request(&mut self, now: u64, link: LinkId) -> bool {
@@ -1546,7 +1678,8 @@ impl Discovery {
                     let now = self.ran_at.unwrap_or(0);
                     // A RouteError raced ahead of a new label's reply falls back to the
                     // previous label of the same direction, still open as our spare.
-                    let spare = self.spares.remove(&peer).filter(|spare| {
+                    let candidate = self.spares.remove(&peer);
+                    let spare = candidate.filter(|spare| {
                         self.labels.get(spare).is_some_and(|entry| {
                             entry
                                 .heard_at
@@ -1560,6 +1693,9 @@ impl Discovery {
                     if let Some(spare) = spare {
                         self.routes.insert(peer, spare);
                     } else {
+                        if let Some(refused) = candidate {
+                            self.labels.remove(&refused);
+                        }
                         outs.push(Output::RouteInvalidated { destination: peer });
                     }
                 }
@@ -2246,7 +2382,20 @@ impl Discovery {
         {
             cost = known;
         }
-        self.install_path(now, peer, label, role, cost);
+        #[cfg(test)]
+        let legacy = self.legacy;
+        #[cfg(not(test))]
+        let legacy = 0;
+        if legacy == 0 && self.can_keep_route(peer, cost.0, now) {
+            if let Some(old_spare) = self.spares.insert(peer, label) {
+                self.labels.remove(&old_spare);
+            }
+            let mut entry = LabelEntry::new(role, now);
+            entry.cost = cost;
+            self.labels.insert(label, entry);
+        } else {
+            self.install_path(now, peer, label, role, cost);
+        }
         let cost = t.cost;
         self.send(outs, t.in_link, |link| Frame::RouteReply {
             req,
@@ -2281,28 +2430,24 @@ impl Discovery {
                 return;
             }
             let cost = cost.saturating_sub(start);
-            let keep_route = self
-                .endpoint_route(dest)
-                .and_then(|(current_label, _, _)| {
-                    let existing = self.labels.get(&current_label)?;
-                    let spare_heard = self
-                        .spares
-                        .get(&dest)
-                        .and_then(|spare| self.labels.get(spare))
-                        .map(|entry| entry.heard_at.unwrap_or(entry.installed_at));
-                    let fresh = existing
-                        .heard_at
-                        .is_some_and(|at| now.saturating_sub(at) < 10_000);
-                    Some(existing.cost.1 < cost && fresh && existing.heard_at > spare_heard)
-                })
-                .unwrap_or(false);
-            let keep_old_answer = self.endpoint_route(dest).and_then(|(old_label, _, dir)| {
-                let entry = self.labels.get(&old_label)?;
-                (dir == Direction::TowardRequester && entry.heard_at.is_none()).then_some(old_label)
-            });
+            #[cfg(test)]
+            let legacy = self.legacy;
+            #[cfg(not(test))]
+            let legacy = 0;
+            let keep_route = legacy != 26 && self.can_keep_route(dest, cost, now);
             if !self.make_room(from, Some(dest), outs) {
+                self.send(outs, from, |link| Frame::RouteError { link, label });
                 return;
             }
+            let keep_old_answer = (legacy != 26)
+                .then(|| {
+                    self.endpoint_route(dest).and_then(|(old_label, _, dir)| {
+                        let entry = self.labels.get(&old_label)?;
+                        (dir == Direction::TowardRequester && entry.heard_at.is_none())
+                            .then_some(old_label)
+                    })
+                })
+                .flatten();
             // The contact has left the labels of its earlier answers.
             self.pending
                 .retain(|_, p| p.destination != dest || p.counter > counter);
@@ -2317,7 +2462,10 @@ impl Discovery {
                 }
                 let mut entry = LabelEntry::new(role, now);
                 entry.cost = (cost, cost);
-                entry.heard_at = Some(now);
+                #[cfg(test)]
+                if legacy == 27 {
+                    entry.heard_at = Some(now);
+                }
                 self.labels.insert(label, entry);
             } else if let Some(old_label) = keep_old_answer {
                 self.routes.insert(dest, label);
@@ -2472,8 +2620,10 @@ impl Discovery {
                         return;
                     };
                     if !bytes.is_empty() && max_hops <= crate::DEFAULT_HOPS && left < max_hops {
+                        let spare_link = entry.neighbour();
                         entry.record_hop(now);
                         entry.heard_at = Some(now);
+                        self.follow_peer_label(peer, label, spare_link);
                         outs.push(Output::DeliverDatagram {
                             source: peer,
                             bytes: bytes.to_vec(),
@@ -2489,8 +2639,10 @@ impl Discovery {
                     return;
                 };
                 if envelope.validate().is_ok() && envelope.destination == self.id {
+                    let spare_link = entry.neighbour();
                     entry.record_hop(now);
                     entry.heard_at = Some(now);
+                    self.follow_peer_label(peer, label, spare_link);
                     outs.push(Output::Deliver { envelope });
                 }
             }

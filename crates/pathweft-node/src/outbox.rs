@@ -3952,6 +3952,23 @@ impl Outbox {
         Ok(true)
     }
 
+    /// A receipt query was sent on a link that is gone; once another way is found, make its
+    /// entry due at once for the single immediate second copy.
+    pub(crate) fn promote_after_route_change(&mut self, id: Uuid, now: u64) -> Result<bool> {
+        let mut next = self.document.clone();
+        let Some(entry) = next.entries.iter_mut().find(|e| {
+            e.names(id)
+                && e.state == DeliveryState::Unconfirmed
+                && e.redeliveries == 0
+                && now < e.expires_at_ms
+        }) else {
+            return Ok(false);
+        };
+        entry.next_attempt_ms = now;
+        self.commit(next)?;
+        Ok(true)
+    }
+
     pub fn redelivery_failed(&mut self, id: Uuid) -> Result<()> {
         let mut next = self.document.clone();
         if let Some(entry) = next

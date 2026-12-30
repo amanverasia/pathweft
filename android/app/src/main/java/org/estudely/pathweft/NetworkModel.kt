@@ -114,6 +114,8 @@ internal data class BluetoothInput(
     val listening: Boolean = false,
     /** The owner switched it on and Pathweft waits for it. */
     val wanted: Boolean = false,
+    /** E-129: a passing failure waits for the next try. */
+    val retrying: Boolean = false,
     val links: Int = 0,
     val maxLinks: Int = BleLinkLimits.SHIPPED.total,
     /** The app's own text about a problem. */
@@ -307,7 +309,7 @@ internal enum class Msg {
     LINK_INTERNET,
     SEE_MAP, STATUS_OFF, STARTING, STATUS_ON, STATUS_ON_SINCE, STATUS_NOBODY, STATUS_LOOKING, SWITCH_DESCRIPTION,
     BLUETOOTH, BLUETOOTH_OFF_TITLE, BLUETOOTH_OFF_TEXT, BLUETOOTH_TURN_ON, ALLOW, BLUETOOTH_NEEDS_PERMISSION,
-    BLUETOOTH_LINKS, BLUETOOTH_LOOKING, BLUETOOTH_FOUND_ONLY, BLUETOOTH_NO_SCAN, BLUETOOTH_IDLE, BLUETOOTH_START,
+    BLUETOOTH_LINKS, BLUETOOTH_LOOKING, BLUETOOTH_BUSY_TRYING, BLUETOOTH_FOUND_ONLY, BLUETOOTH_NO_SCAN, BLUETOOTH_IDLE, BLUETOOTH_START,
     BLUETOOTH_TOO_OLD, BLUETOOTH_MISSING, CONNECTION_OFF, WIFI, WIFI_CONNECTED, WIFI_NOT_CONNECTED, WIFI_LOOKING,
     WIFI_ROUTER_BLOCKED, WIFI_DIRECT_LOOKING_AWARE, WIFI_DIRECT_LOOKING_P2P, WIFI_DIRECT_LOOKING_BOTH,
     WIFI_DIRECT_NEEDS_PERMISSION, WIFI_DIRECT_TOO_OLD, WIFI_DIRECT_UNAVAILABLE, FIXED_ROUTE,
@@ -468,6 +470,7 @@ internal object NetworkModel {
                 Offer(texts.text(Msg.BLUETOOTH_TURN_ON), Action.TURN_ON_BLUETOOTH), texts.text(Msg.BLUETOOTH_OFF_TITLE))
             !bluetooth.listening && bluetooth.missingPermission -> row(texts.text(Msg.BLUETOOTH_NEEDS_PERMISSION), bad,
                 Offer(texts.text(Msg.ALLOW), Action.ALLOW_BLUETOOTH))
+            bluetooth.retrying -> row(texts.text(Msg.BLUETOOTH_BUSY_TRYING), idle)
             !bluetooth.error.isNullOrEmpty() -> row(bluetooth.error, bad)
             bluetooth.listening -> {
                 val text = when {

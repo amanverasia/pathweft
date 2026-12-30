@@ -141,24 +141,14 @@ class NetworkUiTest {
         launch()
         find(By.text("Nobody added yet. Meet in person and scan each other’s card."), "the sentence")
         find(res("network_my_card"), "My card").click()
-        // The card page, the same one as under Add a person; with no name yet it asks for one
-        // first, in a dialog over the page. UiAutomator only sees the dialog's window while it
-        // is up, so the page's own texts cannot be found until the name question is answered.
-        if (ContactNames.own(context) == null) {
-            find(By.text("Your name on the card"), "the first-time name question")
-            find(By.res("android", "button1"), "Show my card").click()
-            assertTrue(
-                "the name question closes",
-                device.wait(Until.gone(By.text("Your name on the card")), 5000),
-            )
-        }
-        find(By.text("Show this code to someone who wants to add you."), "the card page")
-        find(res("together_qr"), "the code")
+        // "My card" and "Add a person" open the same unified Add a person screen (E-121).
+        find(By.text("Add a person"), "the title")
+        find(By.text("Let them scan your code, or send your link. Works in person and far apart."), "the intro")
         device.pressBack()
         find(res("network_add_person"), "Add a person").click()
-        find(By.descStartsWith("We’re together, "), "the in-person action").also { assertTrue(it.isEnabled) }
-        find(By.descStartsWith("We’re far apart, "), "the invite action").also { assertTrue(it.isEnabled) }
-        find(By.text("Add a person"), "the page title")
+        find(By.text("Add a person"), "the title again")
+        find(res("pair_intro"), "the intro again")
+        find(res("pair_legacy_link"), "legacy fallback link")
         device.pressBack()
     }
 

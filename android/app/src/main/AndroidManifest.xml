@@ -52,8 +52,7 @@
         </activity>
         <activity android:name=".GuideActivity" android:theme="@style/PathweftNetworkTheme" android:exported="false" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
         <activity android:name=".AddPersonActivity" android:theme="@style/PathweftNetworkTheme" android:exported="false" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
-        <activity android:name=".TogetherActivity" android:theme="@style/PathweftNetworkTheme" android:exported="false" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
-        <activity android:name=".InternetInviteActivity" android:exported="false" android:theme="@style/PathweftNetworkTheme" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
+
         <!-- Invite links (step 3): the only exported entry besides the launcher is this NoDisplay
              trampoline. It hands the parsed link to InviteOpenActivity through process memory only
              (Android keeps the first intent of a task) and finishes at once: not in recents, no state.
@@ -77,6 +76,7 @@
             android:theme="@style/PathweftNetworkTheme" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
         <activity android:name=".InternetSettingsActivity" android:exported="false" android:theme="@style/PathweftNetworkTheme" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
         <activity android:name=".InternetRequestsActivity" android:exported="false" android:theme="@style/PathweftNetworkTheme" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
+        <activity android:name=".FinishConnectingActivity" android:exported="false" android:theme="@style/PathweftNetworkTheme" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
         <activity android:name=".SettingsPlaceActivity" android:exported="false" android:theme="@style/PathweftNetworkTheme"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
         <!-- delivery check (D-94) -->

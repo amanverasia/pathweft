@@ -93,6 +93,7 @@
     <string name="invite_link_copied">Link copied. It is cleared from the clipboard soon.</string>
     <string name="invite_link_share_named">%1$s invites you to chat on Pathweft.\n\n%2$s\n\nThe link works once and ends in 24 hours. No Pathweft yet? The page explains how to get it.</string>
     <string name="invite_link_share">You are invited to chat on Pathweft.\n\n%1$s\n\nThe link works once and ends in 24 hours. No Pathweft yet? The page explains how to get it.</string>
+    <string name="invite_open_from_clipboard">From the link you copied</string>
     <string name="invite_open_title_named">Invite from %1$s</string>
     <string name="invite_open_title">Invite</string>
     <string name="invite_open_named">%1$s asks to chat with you over the internet. The name comes from the link, so check the code.</string>

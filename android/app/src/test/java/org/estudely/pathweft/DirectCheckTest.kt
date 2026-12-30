@@ -72,7 +72,7 @@ private const val QUESTION_DELIVERY =
     "when each test message was due, left and arrived, a running number for each test message, which way " +
     "it went, how often it was tried and why it failed, whether you sent it with the button, and the test" +
     " numbers of both phones. Also your phone model, Android version, app version and time zone, when " +
-    "Pathweft started, and when internet chat could or could not use your connection, and why. Never your" +
+    "Pathweft started, and when Internet could or could not use your connection, and why. Never your" +
     " messages, names or keys. The results are encrypted so that only the team can read them. Cloudflare " +
     "stores them for us and sees your IP address. We keep them for 90 days."
 private const val PRIVACY_APP =

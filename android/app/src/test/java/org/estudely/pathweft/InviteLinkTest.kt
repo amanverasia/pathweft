@@ -179,13 +179,6 @@ class InviteLinkTest {
         assertNull(InviteFlight.take(0L))
     }
 
-    @Test fun requestIntroNamesTheInviteOnlyWhenThisPhoneNamedIt() {
-        assertEquals("Someone wants to connect", requestIntroText(null, "Someone wants to connect", "for %1\$s"))
-        assertEquals("Someone wants to connect", requestIntroText("", "Someone wants to connect", "for %1\$s"))
-        // The name sits in isolates so a right-to-left name cannot reorder the sentence.
-        assertEquals("for \u2068Ravi\u2069", requestIntroText("Ravi", "Someone wants to connect", "for %1\$s"))
-    }
-
     @Test fun aContactNeedsASavedKeyOrAnActiveBindingNeverANameAlone() {
         val key = "b".repeat(64)
         val other = "c".repeat(64)

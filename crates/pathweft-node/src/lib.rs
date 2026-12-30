@@ -74,6 +74,14 @@ pub struct ReplyTarget {
     pub mine: bool,
 }
 
+/// E-121: where a scanned/pasted code came from. Only a camera scan may start local PWP1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairSource {
+    Camera,
+    Paste,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
@@ -630,6 +638,69 @@ pub enum Request {
     NearbyBlocked,
     NearbyReportText {
         id: String,
+    },
+    /// E-121: set the person's own card name used for pairing codes, links, requests and
+    /// challenges. Kept in memory only; the app sets it after every node start and on change.
+    PairSetOwnName {
+        name: String,
+    },
+    /// E-121: create a fresh on-screen pairing QR. With `internet_invite`, register that signed
+    /// `InternetInvite` link as the on-screen invite; otherwise mint a nearby-only invite.
+    PairQrCreate {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        internet_invite: Option<String>,
+    },
+    /// E-121: scan/paste a person's code and start local PWP1 pairing (or classify a legacy one).
+    PairScan {
+        text: String,
+        source: PairSource,
+        /// `Some(true|false)` when the switch was shown and set; `None` (omitted/null) when a
+        /// repair/re-scan of a saved contact did not show it (leave internet settings unchanged).
+        #[serde(default)]
+        also_internet: Option<bool>,
+    },
+    /// E-121: current local pairing state (QR, challenge awaiting typed digits, outgoing pending,
+    /// Finishing records). `qr_visible` extends the QR foreground window only when true.
+    PairStatus {
+        #[serde(default)]
+        qr_visible: bool,
+    },
+    /// E-121: confirm Phone B's locked session with the typed 6 digits and internet switch state.
+    PairDecide {
+        session_id: String,
+        digits: String,
+        #[serde(default)]
+        also_internet: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// E-121: cancel one target: a session, a scanned invite, or `qr: true` to close the screen's QR.
+    PairCancel {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        invite_id: Option<String>,
+        #[serde(default)]
+        qr: bool,
+    },
+    /// E-121: owner saved/acknowledged all local records of exactly this key.
+    PairSaved {
+        public_key: PublicKey,
+    },
+    /// E-121 far-apart: mint a fresh remote-only 24 h share link (never accepted over PWP1).
+    PairShareLinkCreate {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    /// E-121 far-apart: list PendingInternetOut, ReadyToFinishInternet and FinishingInternet rows.
+    InternetPendingOutgoing,
+    /// E-121 far-apart: confirm the 30-digit comparison and finish ReadyToFinishInternet.
+    InternetPendingFinish {
+        public_key: PublicKey,
+    },
+    /// E-121 far-apart: cancel PendingInternetOut or ReadyToFinishInternet (tombstone).
+    InternetPendingCancel {
+        public_key: PublicKey,
     },
 }
 

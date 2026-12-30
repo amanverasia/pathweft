@@ -21,6 +21,7 @@
     <string name="network_bluetooth_needs_permission">Pathweft needs permission for Nearby devices to find devices nearby.</string>
     <string name="network_bluetooth_links" tools:ignore="PluralsCandidate">%1$d of %2$d links in use</string>
     <string name="network_bluetooth_looking">Looking for devices nearby</string>
+    <string name="network_bluetooth_busy_trying">Bluetooth is busy. Trying again.</string>
     <string name="network_bluetooth_found_only">Can be found, can’t look for others</string>
     <string name="network_bluetooth_no_scan">Can’t look for others without permission for Nearby devices.</string>
     <string name="network_bluetooth_idle">Not in use</string>

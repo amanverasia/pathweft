@@ -73,7 +73,21 @@ impl Node {
         let gift = nip59::wrap(&w.signer, &w.recipient, &w.body, written)?;
         let event = serde_json::from_str(gift.event_json()?)?;
         assert!(verifier.verify(event, now).await?.is_none());
-        self.store().receive(rx.try_recv()?, false, now).await
+        let mut reply = self.store().receive(rx.try_recv()?, false, now).await?;
+        // E-121 rule A: a verified Approval is stored as ReadyToFinishInternet until the
+        // explicit finish. Store-level E-90 tests act as Ravi confirming immediately, so
+        // finish the Ready row and return the queued confirmation Update as before.
+        if reply.is_none()
+            && let Body::Approval(bytes) = &w.body
+            && let Some(id) = bytes.get(1..33).and_then(|b| <[u8; 32]>::try_from(b).ok())
+        {
+            let rows = self.store().pending_outgoing(now).await?;
+            if let Some(row) = rows.ready.into_iter().find(|r| r.invite_id == id) {
+                self.store().finish_pending(row.public_key, now).await?;
+                reply = self.store().retries(now).await?.into_iter().next();
+            }
+        }
+        Ok(reply)
     }
     async fn data(&self, to: &Self) -> Value {
         let snap = self.store().snapshot(NOW).await.unwrap();

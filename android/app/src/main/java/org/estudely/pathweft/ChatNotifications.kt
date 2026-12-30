@@ -163,6 +163,71 @@ internal object ChatNotifications {
 
     fun request(context: Context) = post(context, invitation = false, request = true)
 
+    private const val PENDING_READY = 7
+
+    /** A far-apart request was approved and waits for Ravi's explicit code confirmation. No names, codes or keys. */
+    fun pendingReady(context: Context) {
+        if (!allowed(context)) return
+        val manager = context.getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(NotificationChannel("connection_ready",
+            context.getString(R.string.pair_ready_notice_title), NotificationManager.IMPORTANCE_DEFAULT))
+        val open = PendingIntent.getActivity(context, PENDING_READY, Intent(context, FinishConnectingActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val notice = Notification.Builder(context, "connection_ready")
+            .setSmallIcon(R.drawable.ic_pathweft)
+            .setContentTitle(context.getString(R.string.pair_ready_notice_title))
+            .setContentText(context.getString(R.string.pair_ready_notice_text))
+            .setVisibility(PRIVATE_VISIBILITY)
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .build()
+        try { manager.notify(PENDING_READY, notice) } catch (_: SecurityException) { /* Permission changed. */ }
+    }
+
+    fun cancelPendingReady(context: Context) {
+        context.getSystemService(NotificationManager::class.java).cancel(PENDING_READY)
+    }
+
+    private const val PENDING_CONNECTED = 8
+
+    /** D-142: link connection finished while the invite page is closed; opens the chat. */
+    fun connected(context: Context, contact: String, name: String?) {
+        if (!allowed(context) || contact.isEmpty()) return
+        cancelPendingReady(context)
+        val manager = context.getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(NotificationChannel("connection_ready",
+            context.getString(R.string.pair_ready_notice_title), NotificationManager.IMPORTANCE_DEFAULT))
+        val open = PendingIntent.getActivity(context, PENDING_CONNECTED,
+            Intent(context, GroupChatActivity::class.java)
+                .putExtra(GroupChatActivity.EXTRA_CONTACT, contact)
+                .also { if (!name.isNullOrBlank()) it.putExtra("name", name) },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val title = if (!name.isNullOrBlank()) context.getString(R.string.pair_connected_notice_named, name)
+            else context.getString(R.string.pair_connected_notice_unnamed)
+        val notice = Notification.Builder(context, "connection_ready")
+            .setSmallIcon(R.drawable.ic_pathweft)
+            .setContentTitle(title)
+            .setContentText(context.getString(R.string.pair_connected_notice_text))
+            .setVisibility(PRIVATE_VISIBILITY)
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .build()
+        try { manager.notify(PENDING_CONNECTED, notice) } catch (_: SecurityException) { /* Permission changed. */ }
+    }
+
+    fun cancelPendingConnected(context: Context) {
+        context.getSystemService(NotificationManager::class.java).cancel(PENDING_CONNECTED)
+    }
+
+    /** D-142: one connected notice, only when no page for that contact is in front. */
+    fun connectedNoticeWanted(
+        contact: String,
+        inviteVisible: String?,
+        requestsVisible: String?,
+        finishingVisible: Set<String>,
+    ): Boolean = contact.isNotEmpty() && inviteVisible != contact && requestsVisible != contact &&
+        contact !in finishingVisible
+
     // An action is optional. Failure to save its snapshot must never suppress the alert.
     fun postMessage(save: () -> SavedNotice?, discard: () -> Unit, notify: (SavedNotice?) -> Unit) {
         val saved = runCatching { save() }.getOrNull()

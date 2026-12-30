@@ -29,6 +29,7 @@ internal fun relative(seconds: Long) = DateUtils.getRelativeTimeSpanString(secon
     System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS)
 
 internal fun Activity.notice(id: Int) = Toast.makeText(this, id, Toast.LENGTH_LONG).show()
+internal fun Activity.notice(message: CharSequence) = Toast.makeText(this, message, Toast.LENGTH_LONG).show()
 
 internal fun Activity.internetCall(command: String, payload: JSONObject = JSONObject(), failed: () -> Unit = {},
     done: (JSONObject) -> Unit) {

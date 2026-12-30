@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.text.Editable
 import android.text.TextWatcher
 import android.text.format.DateFormat
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
@@ -90,6 +91,7 @@ class GroupChatActivity : Activity() {
     }
     private lateinit var rows: ChatRows
     private lateinit var write: ChatWriteBar
+    private var safetyBanner: LinearLayout? = null
     private lateinit var returnNote: TextView
     /** The one link sheet (or chooser) of this chat; dismissed on destroy and on retraction. */
     private val linkSheets by lazy { LinkSheets(look) }
@@ -104,6 +106,10 @@ class GroupChatActivity : Activity() {
     /** The received messages on the page that were not marked read yet, by the view of their text. */
     private var unreadViews = mutableMapOf<TextView, String>()
     private val marked = mutableSetOf<String>()
+    /** D-141: newest message ID for which the whole chat was already marked read. */
+    private var wholeMarkedFor: String? = null
+    /** Earlier group messages actually on screen; passed to E-72's note so a whole-chat mark cannot hide it. */
+    private var visibleEarlierIds: Set<String> = emptySet()
     private val previous = ArrayDeque<Int>()
     private var start = 0
     private var active = false
@@ -194,6 +200,7 @@ class GroupChatActivity : Activity() {
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, after: Int) {}
             override fun afterTextChanged(s: Editable?) {
                 val text = s.toString()
+                AppUpdateWork.writingMessage = text.isNotEmpty()
                 val size = GroupChat.utf8Bytes(text)
                 write.length(when (GroupChat.counterMode(size)) {
                     GroupChat.CounterMode.HIDDEN -> ""
@@ -223,6 +230,31 @@ class GroupChatActivity : Activity() {
                 LinearLayout.LayoutParams(MATCH_PARENT, look.px(1f).coerceAtLeast(1)))
             returnNote = look.pageNote(this@GroupChatActivity).apply { visibility = View.GONE }
             addView(returnNote)
+            val banner = LinearLayout(this@GroupChatActivity).apply {
+                id = R.id.chat_safety_banner
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = look.internetRounded(look.waitTint)
+                setPadding(look.px(16f), look.px(8f), look.px(8f), look.px(8f))
+                visibility = View.GONE
+                val words = look.internetRunning(look.ink).apply {
+                    text = getString(R.string.chat_safety_code_unchecked)
+                    isClickable = true
+                    setOnClickListener { openSafetyCode() }
+                }
+                val check = look.internetTextButton(this@GroupChatActivity, getString(R.string.chat_safety_code_check), look.wait) {
+                    openSafetyCode()
+                }.apply { id = R.id.chat_safety_check }
+                val close = look.internetTextButton(this@GroupChatActivity, getString(R.string.chat_safety_code_close), look.soft) {
+                    SafetyCodeMarks.dismissChat(this@GroupChatActivity, key.id)
+                    updateSafetyBanner()
+                }.apply { id = R.id.chat_safety_close }
+                addView(words, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(check, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+                addView(close, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+            }
+            safetyBanner = banner
+            addView(banner, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             searchPanel = ChatSearchPanel(this@GroupChatActivity, look,
                 scanChats = { listOf(SearchChat(key, ChatModel.name(key.id, title()))) },
                 nameChats = { emptyList() },
@@ -248,6 +280,7 @@ class GroupChatActivity : Activity() {
             addView(write, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
         setScreen(root, keyboard = true, bottomBar = { write.setBottomInset(it) })
+        updateSafetyBanner()
         if (Build.VERSION.SDK_INT >= 33) {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(
                 android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT) { if (!closeSearchIfOpen()) finish() }
@@ -309,9 +342,23 @@ class GroupChatActivity : Activity() {
         }
         active = true
         named = false
+        updateSafetyBanner()
         fillKeptReply()
         loadNames(thenRead = true)
         askReach()
+    }
+
+    private fun openSafetyCode() {
+        startActivity(Intent(this, PersonActivity::class.java)
+            .putExtra(PersonActivity.EXTRA_CONTACT, key.id)
+            .putExtra(PersonActivity.EXTRA_NAME, title()))
+    }
+
+    private fun updateSafetyBanner() {
+        val banner = safetyBanner ?: return
+        val show = SafetyCodeMarks.chatLineVisible(
+            SafetyCodeMarks.state(this, key.id), SafetyCodeMarks.chatDismissed(this, key.id), key.group)
+        banner.visibility = if (show) View.VISIBLE else View.GONE
     }
 
     override fun onDestroy() {
@@ -333,6 +380,7 @@ class GroupChatActivity : Activity() {
 
     override fun onPause() {
         NodeController.chatExtrasListener = null
+        AppUpdateWork.writingMessage = false
         active = false
         // The search results are dropped while this screen is away; the typed query stays for the return.
         if (::searchPanel.isInitialized) searchPanel.onHostPause()
@@ -344,6 +392,7 @@ class GroupChatActivity : Activity() {
         ++naming
         paging = false
         seeking = false
+        visibleEarlierIds = emptySet()
         if (ChatNotifications.focused == key) ChatNotifications.focused = null
         history.removeCallbacks(refresh)
         history.removeCallbacks(watch)
@@ -432,24 +481,61 @@ class GroupChatActivity : Activity() {
             if (sheetMessageGone(page, sheetFor)) linkSheets.dismiss()
         }
         unreadViews = rows.unread().filterValues { it !in marked }.toMutableMap()
+        updateSafetyBanner()
     }
 
-    /** Do not mark an entire page read just because it loaded, or suppress a new-message
-     * alert while the owner is reading older history, in a dialog or on the lock screen. */
+    private fun inView(view: View, visible: Rect): Boolean =
+        view.isShown && view.getLocalVisibleRect(visible) &&
+            visible.height() * 2 >= minOf(view.height, scroll.height)
+
+    private fun sayBody(view: View?): View? = view?.let { (it as? ChatSayRow)?.body ?: it }
+
+    /**
+     * D-141: do not mark an entire page read just because it loaded, or suppress a new-message
+     * alert while the owner is reading older history, in a dialog or on the lock screen.
+     * Seeing the newest message on the latest page marks every incoming ID of the chat as read;
+     * E-72's note about earlier messages above still follows what was actually on screen.
+     */
     private fun visibleMessages() {
         val looking = active && hasWindowFocus() && page != null
         if (looking && start == 0 && !scroll.canScrollVertically(1)) ChatNotifications.focused = key
         else if (ChatNotifications.focused == key) ChatNotifications.focused = null
-        if (!looking || unreadViews.isEmpty()) return
+        if (!looking) return
         val visible = Rect()
-        val viewed = unreadViews.filterKeys { body ->
-            body.isShown && body.getLocalVisibleRect(visible) && visible.height() * 2 >= minOf(body.height, scroll.height)
+        val current = page
+        val visibleEarlier = if (key.group && current != null) current.messages.filter { it.earlier && it.text != null }
+            .mapNotNull { message ->
+                val view = sayBody(rows.view("${message.author}:${message.id}"))
+                if (view != null && inView(view, visible)) message.id else null
+            } else emptyList()
+        visibleEarlierIds = visibleEarlier.toSet()
+        if (key.group && above.viewed(current, visibleEarlier)) render()
+        val newest = current?.messages?.lastOrNull()
+        val newestView = newest?.let { sayBody(rows.view("${it.author}:${it.id}")) }
+        val latestPage = start == 0 && !paging
+        val searchActive = (if (::searchPanel.isInitialized) searchPanel.isOpen() else false) || highlightId != null
+        val pageIncoming = current?.incoming
+        if (newest != null && newestView != null && pageIncoming != null && newest.id != wholeMarkedFor &&
+            ChatReadRule.marksWholeChat(active, hasWindowFocus(), latestPage, inView(newestView, visible), searchActive)) {
+            if (pageIncoming.isEmpty()) {
+                wholeMarkedFor = newest.id
+                marked += current.messages.map { it.id }
+                unreadViews.clear()
+                return
+            }
+            if (NodeController.markRead(key, pageIncoming.toSet(), retained = pageIncoming)) {
+                wholeMarkedFor = newest.id
+                marked += pageIncoming
+                marked += current.messages.map { it.id }
+                unreadViews.clear()
+            }
+            return
         }
+        if (unreadViews.isEmpty()) return
+        val viewed = unreadViews.filterKeys { body -> inView(body, visible) }
         if (viewed.isNotEmpty() && NodeController.markRead(key, viewed.values.toSet())) {
             marked += viewed.values
             unreadViews.keys.removeAll(viewed.keys)
-            // One of the earlier messages came on screen: the note says how many are left, or goes.
-            if (key.group && above.viewed(page, viewed.values)) render()
         }
     }
 
@@ -498,7 +584,7 @@ class GroupChatActivity : Activity() {
                     return@runOnUiThread
                 }
                 val next = GroupChat.page(reply.getJSONObject("result"), start)
-                if (key.group && !sinceRefused) above.read(next, marked)
+                if (key.group && !sinceRefused) above.read(next, visibleEarlierIds)
                 if (readFailed) {
                     readFailed = false
                     write.note("")
@@ -554,6 +640,7 @@ class GroupChatActivity : Activity() {
      * hand would leave them.
      */
     private fun jumpToPage(pageStart: Int) {
+        visibleEarlierIds = emptySet()
         previous.clear()
         var step = 0
         while (step < pageStart && previous.size < MOST_PAGES_BACK) {
@@ -624,6 +711,7 @@ class GroupChatActivity : Activity() {
         } else {
             start = previous.removeLastOrNull() ?: 0
         }
+        visibleEarlierIds = emptySet()
         paging = true
         opened.clear()
         render()

@@ -410,7 +410,7 @@ class ControlUiTest {
         }
     }
 
-    /** Name and show the own QR card, then add a contact from a pasted card after seeing its code, and rename it. */
+    /** Show the own QR card, copy a legacy card, add a contact from a pasted legacy card after seeing its code, and rename it. */
     @Test fun f_contactCardQrAndAddFromPastedCard() {
         val settings = NodeController.settings()
         val preferences = context.getSharedPreferences("contacts", 0)
@@ -423,58 +423,57 @@ class ControlUiTest {
             view("network_switch").click()
             assertRunning(true)
             val listener = NodeController.snapshot.getString("listen")
-            // My card moved from the raw page to Network → My card (same Together page).
             view("network_my_card").click()
+            settled(By.text(context.getString(R.string.network_add_person)), "Add a person")
+            settled(By.res(packageName, "pair_change"), "Change name").click()
             settled(By.res(packageName, "contact_name"), "own name").text = "Test Phone"
             settled(By.res("android", "button1"), "Show my card").click()
-            repeat(2) { time ->
-                if (time > 0) view("network_my_card").click() // The name is asked only once.
-                assertTrue(device.wait(Until.hasObject(By.res(packageName, "together_qr")), 5000))
-                val card = settled(By.res(packageName, "together_card_text"), "card text").text
-                assertTrue(card, card.startsWith("pathweft:contact/2/") && card.endsWith("/Test-Phone"))
-                if (time == 0) { // Turning the phone, for example to show the card, keeps the card.
-                    device.setOrientationLeft()
-                    await("phone turned") { device.displayWidth > device.displayHeight }
-                    settled(By.res(packageName, "together_qr"), "card after turning")
-                    device.setOrientationNatural()
-                    await("phone turned back") { device.displayWidth < device.displayHeight }
-                }
-                device.pressBack()
-                assertTrue(device.wait(Until.gone(By.res(packageName, "together_qr")), 5000))
-            }
+            assertTrue(device.wait(Until.hasObject(By.res(packageName, "pair_qr")), 10_000))
+            // Turning the phone keeps the page and its controls.
+            device.setOrientationLeft()
+            await("phone turned") { device.displayWidth > device.displayHeight }
+            settled(By.res(packageName, "pair_qr"), "QR after turning")
+            device.setOrientationNatural()
+            await("phone turned back") { device.displayWidth < device.displayHeight }
+            // The legacy card for older Pathweft: copy its text, marked sensitive.
+            settled(By.res(packageName, "pair_legacy_link"), "Older version? Show legacy card").click()
+            assertTrue(device.wait(Until.hasObject(By.res(packageName, "pair_legacy_card_qr")), 5000))
+            settled(By.res(packageName, "pair_legacy_card_copy"), "Copy card").click()
+            val clipboard = context.getSystemService(ClipboardManager::class.java)
+            var card: String? = null
+            instrumentation.runOnMainSync { card = clipboard.primaryClip?.getItemAt(0)?.text?.toString() }
+            assertTrue(card.orEmpty(), card.orEmpty().startsWith("pathweft:contact/2/") && card.orEmpty().endsWith("/Test-Phone"))
+            settled(By.res(packageName, "pair_legacy_card_close"), "Close").click()
+            device.pressBack()
+            assertTrue(device.wait(Until.gone(By.res(packageName, "pair_qr")), 5000))
 
-            // Add contact moved to Add a person → I got an invite → paste sheet (nothing usable in clipboard).
+            // Add a contact from a pasted legacy card; the sheet says it stays one-sided until they scan you.
             context.getSystemService(ClipboardManager::class.java)
-                .setPrimaryClip(ClipData.newPlainText("test", "not a card"))
+                .setPrimaryClip(ClipData.newPlainText("test", TEST_CONTACT_CARD))
             view("network_add_person").click()
-            settled(By.text(context.getString(R.string.network_add_person)), "Add a person")
-            settled(By.descStartsWith("I got an invite, "), "I got an invite").click()
-            settled(By.res(packageName, "contact_card_input"), "card input").text = TEST_CONTACT_CARD
-            settled(By.res("android", "button1"), "Check").click()
-            // The safety code is a grid of six groups, read out as one text.
-            val code = settled(By.res(packageName, "contact_code"), "verification code").contentDescription
+            settled(By.res(packageName, "pair_paste"), "Paste link or code").click()
+            val code = settled(By.res(packageName, "pair_legacy_code"), "verification code").contentDescription
             assertTrue(code, Regex("""Safety code: \d{5}(, \d{5}){5}""").matches(code))
-            val label = view("contact_name")
+            settled(By.text("One-sided until they scan you"), "one-sided badge")
+            val label = view("pair_legacy_name")
             assertEquals("the name on their card", "tester", label.text)
             label.text = "Tess"
-            settled(By.text("Add tester").clickable(true), "Add contact").click()
-            val deadline = SystemClock.elapsedRealtime() + 5000
+            settled(By.res(packageName, "pair_legacy_add"), "Add contact").click()
+            val deadline = SystemClock.elapsedRealtime() + 10000
             while (!JSONObject(NodeController.settings()).getJSONArray("contacts").toString().contains(TEST_CONTACT_KEY)) {
                 check(SystemClock.elapsedRealtime() < deadline) { "contact was not added" }
                 SystemClock.sleep(50)
             }
-            // Added live: the node kept running on the same listener (no restart).
             assertTrue(NodeController.running)
             assertEquals(listener, NodeController.snapshot.getString("listen"))
             await("name saved") { name() == "Tess" }
-            // The list of people moved from the raw page to Settings → Blocked people, then the person's page.
             launchMain()
             settled(By.res(packageName, "nav_settings"), "Settings tab").click()
             assertTrue(device.wait(Until.hasObject(By.res(packageName, "settings_list")), 5000))
             view("settings_blocked_people").click()
             assertTrue(device.wait(Until.hasObject(By.res(packageName, "contacts_screen_list")), 5000))
             view("person_list_row").click()
-            view("person_block") // The menu offers Rename once the person was read.
+            view("person_block")
             view("person_more").click()
             view("contact_rename").click()
             settled(By.res(packageName, "contact_name"), "new name").text = "Tessa"
@@ -490,42 +489,30 @@ class ControlUiTest {
     }
 
     /**
-     * Add contact -> Scan opens the camera scanner, and Back returns without adding anything.
+     * Scan on Add a person opens the camera scanner, and Back returns without adding anything.
      * With -e scan_expect true (emulator started with the test card's QR as its virtual-scene poster),
-     * waits for a real camera scan to reach the verification screen instead.
+     * waits for a real camera scan to reach the verification sheet instead.
      */
     @Test fun g_scanOpensCameraAndReturns() {
         instrumentation.uiAutomation.grantRuntimePermission(packageName, Manifest.permission.CAMERA)
         val expectScan = InstrumentationRegistry.getArguments().getString("scan_expect") == "true"
-        // Add contact is reached through Add a person → I got an invite → paste sheet (E-120).
-        context.getSystemService(ClipboardManager::class.java)
-            .setPrimaryClip(ClipData.newPlainText("test", "not a card"))
-        // The own name is not what this test sets up; keep it so TogetherActivity shows its scan button directly.
-        val savedOwn = ContactNames.own(context)
-        ContactNames.saveOwn(context, "Scan Tester")
-        try {
-            context.startActivity(Intent(context, AddPersonActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
-            settled(By.descStartsWith("I got an invite, "), "I got an invite").click()
-            settled(By.res("android", "button3"), "Scan button").click()
-            // "Scan" on Add a person opens TogetherActivity first; its button opens the camera scanner.
-            assertTrue("Together page did not open",
-                device.wait(Until.hasObject(By.res(packageName, "together_scan")), 5000))
-            settled(By.res(packageName, "together_scan"), "Scan their code").click()
-            assertTrue("scanner did not open", device.wait(Until.hasObject(By.res(packageName, "scanner_hint")), 5000))
-            if (expectScan) {
-                val code = device.wait(Until.findObject(By.res(packageName, "contact_code")), 60_000)
-                    ?: error("no card scanned within 60 s")
-                assertTrue(code.contentDescription, Regex("""Safety code: \d{5}(, \d{5}){5}""").matches(code.contentDescription))
-                settled(By.text("Cancel"), "Cancel").click()
-            } else {
-                device.pressBack()
-                assertTrue("scanner did not return to Together",
-                    device.wait(Until.hasObject(By.res(packageName, "together_scan")), 5000))
-                assertFalse(device.hasObject(By.res(packageName, "contact_code")))
-            }
-        } finally {
-            if (savedOwn == null) ContactNames.saveOwn(context, "") else ContactNames.saveOwn(context, savedOwn)
+        grantStartPermissions()
+        launchMain()
+        view("network_switch").click()
+        assertRunning(true)
+        view("network_add_person").click()
+        settled(By.res(packageName, "pair_scan"), "Scan their code").click()
+        assertTrue("scanner did not open", device.wait(Until.hasObject(By.res(packageName, "scanner_hint")), 5000))
+        if (expectScan) {
+            val code = device.wait(Until.findObject(By.res(packageName, "pair_legacy_code")), 60_000)
+                ?: error("no card scanned within 60 s")
+            assertTrue(code.contentDescription, Regex("""Safety code: \d{5}(, \d{5}){5}""").matches(code.contentDescription))
+            settled(By.text("Close"), "Close").click()
+        } else {
+            device.pressBack()
+            assertTrue("scanner did not return to Add a person",
+                device.wait(Until.hasObject(By.res(packageName, "pair_scan")), 5000))
+            assertFalse(device.hasObject(By.res(packageName, "pair_legacy_code")))
         }
     }
 

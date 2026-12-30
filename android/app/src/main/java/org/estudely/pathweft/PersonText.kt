@@ -64,6 +64,12 @@ internal val PERSON_STRINGS: Map<PersonMsg, Int> = mapOf(
     PersonMsg.CODE_UNKNOWN to R.string.person_code_unknown,
     PersonMsg.CODE_FAILED to R.string.person_code_failed,
     PersonMsg.CODE_DESCRIPTION to R.string.person_code_description,
+    PersonMsg.SAFETY_UNCHECKED to R.string.person_safety_unchecked,
+    PersonMsg.SAFETY_CHECKED to R.string.person_safety_checked,
+    PersonMsg.SAFETY_CHECK to R.string.person_safety_check,
+    PersonMsg.SAFETY_DIALOG_TITLE to R.string.person_safety_dialog_title,
+    PersonMsg.SAFETY_DIALOG_TEXT to R.string.person_safety_dialog_text,
+    PersonMsg.SAFETY_CONFIRM to R.string.person_safety_confirm,
     PersonMsg.ENCRYPTION_TITLE to R.string.person_encryption_title,
     PersonMsg.KEYS_CHANGE to R.string.person_keys_change,
     PersonMsg.KEYS_STARTING to R.string.person_keys_starting,
@@ -101,6 +107,10 @@ internal val PERSON_STRINGS: Map<PersonMsg, Int> = mapOf(
     PersonMsg.PEOPLE_NOT_CONTACT to R.string.person_people_not_contact,
     PersonMsg.PEOPLE_BLOCKED_DESCRIPTION to R.string.person_people_blocked_description,
     PersonMsg.PEOPLE_FAILED to R.string.person_people_failed,
+    PersonMsg.ONE_SIDED_BADGE to R.string.person_one_sided_badge,
+    PersonMsg.FINISHING_BADGE to R.string.person_finishing_badge,
+    PersonMsg.WAITING_FOR_PHONE_NAMED to R.string.person_waiting_for_phone_named,
+    PersonMsg.WAITING_FOR_PHONE_UNNAMED to R.string.person_waiting_for_phone_unnamed,
 )
 
 internal val PERSON_PLURALS: Map<PersonPlural, Int> = mapOf(

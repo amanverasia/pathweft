@@ -1,0 +1,4 @@
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- E-133: the quiet row on the main screen when a flexible update is downloaded and ready. -->
+    <string name="app_update_restart">Restart to finish the update</string>
+</resources>

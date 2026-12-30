@@ -18,6 +18,8 @@ internal fun bleStatusJson(
     central: BleCentralStatus?,
     dialled: Int,
     limits: BleLinkLimits = BleLinkLimits.SHIPPED,
+    /** E-129: a timer waits to try the start or the advertisement again. */
+    retrying: Boolean = false,
 ): JSONObject {
     val linkArray = JSONArray()
     for (link in links) {
@@ -50,6 +52,7 @@ internal fun bleStatusJson(
         .put("advertising", advertising)
         .put("psm", psm)
         .put("protected", protectedMode)
+        .put("retrying", retrying)
         .put("error", error ?: JSONObject.NULL)
         .put("links", linkArray)
         .put("max_links", limits.total)

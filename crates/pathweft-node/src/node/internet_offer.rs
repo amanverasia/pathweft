@@ -117,6 +117,7 @@ impl State {
         record: &str,
         was_answer: bool,
     ) -> Result<bool> {
+        self.pair_apply_declines().await;
         let Some(store) = self.offer_store() else {
             return Ok(false);
         };
@@ -139,6 +140,8 @@ impl State {
     /// service (and directly in tests); a no-op without an attached store
     /// or while internet chat is not ready here.
     pub(crate) async fn internet_offer_tick(&self, now: u64) -> Result<usize> {
+        // D2/H4: apply durable internet declines before any D-95 offer pass.
+        self.pair_apply_declines().await;
         let Some(store) = self.offer_store() else {
             return Ok(0);
         };

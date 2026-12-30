@@ -501,7 +501,8 @@ fn pair(lab: &Lab) -> (Phone, Phone) {
 fn pair_phones(a: Phone, b: Phone) -> (Phone, Phone) {
     pair_within(a, b, 50)
 }
-/// Start pairing two bridges: the invite exchange is done, not yet the active confirmation.
+/// Start pairing two bridges: the invite exchange is done. A valid Approval finishes a
+/// send-consent request by itself (D-142).
 fn pair_begin(a: Phone, b: Phone, secs: u64) -> (Phone, Phone) {
     pair_begin_limited(a, b, secs, &RunLimit::none(), AttemptCounts::default())
 }
@@ -543,6 +544,33 @@ fn pair_begin_limited(
         "internet_request_decide",
         json!({"id":req["id"],"approve":true}),
     );
+    // The app saves the approving phone's contact at once and calls pair_saved.
+    let saved = a.call("pair_saved", json!({"public_key": b.own["public_key"]}));
+    assert_eq!(saved["saved"], true, "approver pair_saved: {saved}");
+    // D-142: internet_invite_accept stored the person's send consent, so the valid Approval
+    // finishes by itself: the requester is pinned without internet_pending_finish.
+    wait_step_limited(
+        limit,
+        "the approval finishes the requester automatically",
+        secs,
+        || {
+            let active = is_active(&mut b, &a);
+            let count = if limit.counts() {
+                base.add(publication_count(&mut [&mut a, &mut b]))
+            } else {
+                AttemptCounts::default()
+            };
+            (active, count)
+        },
+    );
+    let ready = b.call("internet_pending_outgoing", json!({}))["ready"].clone();
+    assert!(
+        ready.as_array().is_some_and(|rows| rows.is_empty()),
+        "automatic finish leaves no ready row: {ready}"
+    );
+    // The app saves the requester's contact after finishing and calls pair_saved.
+    let saved = b.call("pair_saved", json!({"public_key": a.own["public_key"]}));
+    assert_eq!(saved["saved"], true, "requester pair_saved: {saved}");
     (a, b)
 }
 /// Pair two bridges, waiting at most `secs` for each step.
@@ -1385,19 +1413,10 @@ fn sender_restart_with_queued_message_delivers_once() {
     assert_eq!(settled(&mut b, &a), vec!["queued before restart"]);
 }
 
-fn assert_no_pin(phone: &mut Phone, peer: &Phone) {
-    let result = phone
-        .b
-        .dispatch(
-            &phone.dir,
-            "request",
-            &json!({
-                "command":"queue","to":peer.own["id"],"message":"hello","ttl_ms":300000
-            })
-            .to_string(),
-        )
-        .unwrap();
-    assert!(!result.ok);
+fn assert_no_pin(phone: &mut Phone, _peer: &Phone) {
+    // E-121: approving an internet request pins the person as a contact until the
+    // owner deletes them, so a block, forget or expiry only withdraws the internet
+    // binding (no bindings, subscriptions or pending import).
     let host = phone.b.host.as_ref().unwrap();
     let snap = host
         .runtime
@@ -1543,7 +1562,9 @@ fn future_snapshot_preserves_live_pin() {
     let host = a.b.host.as_ref().unwrap();
     let store = &host.internet.as_ref().unwrap().store;
     host.runtime.block_on(store.refresh_pins(expires)).unwrap();
-    assert!(!queue(&mut a));
+    // E-121: Maya's approval pinned the contact itself until deletion, so the
+    // expired internet binding does not unpin the person.
+    assert!(queue(&mut a));
 }
 
 #[test]

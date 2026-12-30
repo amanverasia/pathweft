@@ -32,6 +32,7 @@ use pathweft_core::{
         CounterState, Discovery, Frame, Handshake, Input, LinkId, LinkKind, NetworkFrame, Output,
         SodiumRandom, parse_network_frame,
     },
+    pair::{PWP1_MAGIC, Pwp1Frame},
     random_secret,
     ratchet::{self, Header, Init},
 };
@@ -66,7 +67,8 @@ mod lan;
 mod long_text;
 mod nearby;
 mod network_view;
-mod personal_chat;
+pub(crate) mod pair;
+pub(crate) mod personal_chat;
 mod reactions;
 mod scoped;
 mod scoped_routes;
@@ -1148,11 +1150,19 @@ struct BleFlight {
     wait_start_ms: u64,
 }
 
+#[derive(Clone, Copy)]
+struct QueriedRoute {
+    destination: NodeId,
+    label: pathweft_core::discovery::Code,
+    link: LinkId,
+}
+
 #[derive(Default)]
 struct BleFlightTracker {
     next_seq: u64,
     flights: Vec<BleFlight>,
-    queried_routes: HashMap<Uuid, (NodeId, pathweft_core::discovery::Code)>,
+    queried_routes: HashMap<Uuid, QueriedRoute>,
+    last_route_resend_ms: HashMap<Uuid, u64>,
 }
 
 struct BleOutboxSchedule {
@@ -1297,6 +1307,8 @@ pub(crate) struct State {
     feeds: Option<Arc<FeedRuntime>>,
     /// Nearby public channel state; `None` unless the `nearby` switch is on.
     nearby: Option<Arc<nearby::NearbyRuntime>>,
+    /// E-121 local pairing state and shared invite ledger (`<control>.pair-*.json`).
+    pair: pair::PairRuntime,
     /// Host UTC offset override for Nearby day keys (B9); `i32::MIN` = unset, fall
     /// back to the delivery check's reported offset.
     utc_offset: std::sync::atomic::AtomicI32,
@@ -1613,6 +1625,7 @@ impl State {
             &config.control_socket,
             owner,
         ));
+        let pair_runtime = pair::PairRuntime::new(&config.control_socket, identity.public_key())?;
         Ok(Self {
             name: config.name.clone(),
             group_network: groupnet::Network::open(
@@ -1700,6 +1713,7 @@ impl State {
             mailbox_route_contacts: RwLock::new(mailbox_route_contacts),
             feeds,
             nearby: nearby_rt,
+            pair: pair_runtime,
             utc_offset: std::sync::atomic::AtomicI32::new(i32::MIN),
             sessions,
             disabled_session_store,
@@ -1850,12 +1864,9 @@ impl State {
     /// revoked: it moves to the pending removals at once, one try is made now, and the background
     /// worker retries until the relay answers. A revoked label is never reused (D-9).
     async fn contact_block(&self, contact: NodeId) -> Result<Value> {
-        // Blocks before outbox, as for queue saves. The worker and a repeated block must
-        // not see this block until the command that added it has counted its sweep (E-47).
-        if let Some(features) = self.groupmsg.peer_features() {
-            features.forget_contact(contact);
-        }
-        self.groupmsg.forget_contact_support(contact);
+        // Block FIRST (durably saved) before any cleanup. If a pair decision commits concurrently
+        // it either saw the block and refused, or committed before this write and the cleanup
+        // below removes its record; startup never pins a blocked/forgotten key.
         let (added, cancel) = {
             let mut blocks = self.blocks.lock().unwrap();
             let mut outbox = self.outbox.lock().unwrap();
@@ -1863,6 +1874,17 @@ impl State {
             let cancel = outbox.cancel_waiting_for_contact(contact, outbox::now_ms().unwrap_or(0));
             (added, cancel)
         };
+        let mut first_error: Option<anyhow::Error> = None;
+        if let Err(error) = self.pair_mark_forgotten(contact) {
+            first_error.get_or_insert(error);
+        }
+        if let Err(error) = self.pair_forget_node(contact).await {
+            first_error.get_or_insert(error);
+        }
+        if let Some(features) = self.groupmsg.peer_features() {
+            features.forget_contact(contact);
+        }
+        self.groupmsg.forget_contact_support(contact);
         self.direct.wake.notify_one(); // iroh trial (D-97): settle any run (H4)
         let key = self.contact(&contact);
         let is_mailbox_route = self
@@ -1876,9 +1898,9 @@ impl State {
         if let (Some(key), false, Some(rt)) = (key, is_mailbox_route, &self.discovery) {
             rt.engine.lock().unwrap().remove_contact(key);
         }
-        // The block is saved even if cancellation failed. Run the remaining cleanup and
-        // return the first failure. Startup also sweeps blocks made while stopped (D-18).
-        let mut first_error = self.internet_revoke(contact, Some(true)).await.err();
+        if let Err(error) = self.internet_revoke(contact, Some(true)).await {
+            first_error.get_or_insert(error);
+        }
         let cancelled = match cancel {
             Ok(cancelled) => {
                 if cancelled > 0 {
@@ -1890,7 +1912,7 @@ impl State {
                 cancelled
             }
             Err(error) => {
-                first_error = Some(error.context(
+                first_error.get_or_insert(error.context(
                     "the contact is blocked and the block itself was saved, but their waiting messages could not be cancelled",
                 ));
                 0
@@ -1903,7 +1925,6 @@ impl State {
                 )
             });
         }
-        // A blocked group-only peer loses its routes and group sessions too.
         self.sweep_scopes().await;
         let queued = self
             .mailbox_client
@@ -1929,6 +1950,8 @@ impl State {
         if let Some(error) = first_error {
             return Err(error);
         }
+        // Remove the crash marker only after every cleanup step (including internet_revoke) succeeded.
+        let _ = self.pair_clear_forgotten(contact);
         let mut result = json!({
             "contact": contact,
             "blocked": true,
@@ -2059,54 +2082,103 @@ impl State {
             contact != self.identity.id(),
             "cannot delete your own identity"
         );
+        let mut first_error: Option<anyhow::Error> = None;
+        if let Err(error) = self.pair_mark_forgotten(contact) {
+            first_error.get_or_insert(error);
+        }
+        if let Err(error) = self.pair_forget_node(contact).await {
+            first_error.get_or_insert(error);
+        }
         if let Some(features) = self.groupmsg.peer_features() {
             features.forget_contact(contact);
         }
         self.groupmsg.forget_contact_support(contact);
-        self.internet_revoke(contact, Some(false)).await?;
+        if let Err(error) = self.internet_revoke(contact, Some(false)).await {
+            first_error.get_or_insert(error);
+        }
         let now = outbox::now_ms().unwrap_or(0);
-        let cancelled = self
+        let cancelled = match self
             .outbox
             .lock()
             .unwrap()
-            .cancel_all_for_contact(contact, now)?;
-        if cancelled > 0 {
-            self.emit(
-                "contact_outbox_cancelled",
-                json!({"contact": contact, "count": cancelled}),
-            );
-        }
+            .cancel_all_for_contact(contact, now)
+        {
+            Ok(cancelled) => {
+                if cancelled > 0 {
+                    self.emit(
+                        "contact_outbox_cancelled",
+                        json!({"contact": contact, "count": cancelled}),
+                    );
+                }
+                cancelled
+            }
+            Err(error) => {
+                first_error.get_or_insert(error);
+                0
+            }
+        };
         self.outbox_wake.notify_one();
         self.direct.wake.notify_one(); // iroh trial (D-97): settle any run (H4)
-        let invitations = self.close_invitations_with(contact).await?;
+        let invitations = match self.close_invitations_with(contact).await {
+            Ok(invitations) => invitations,
+            Err(error) => {
+                first_error.get_or_insert(error);
+                0
+            }
+        };
         let mut result = json!({
             "contact": contact,
             "cancelled_messages": cancelled,
             "closed_invitations": invitations,
         });
-        if self.contact(&contact).is_some() {
-            return Ok(result);
+        if self.contact(&contact).is_none() {
+            let queued = match self
+                .mailbox_client
+                .lock()
+                .unwrap()
+                .queue_label_removal(contact)
+            {
+                Ok(queued) => queued,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    None
+                }
+            };
+            if let Some(label) = queued {
+                self.label_removal_wake.notify_one();
+                let removed = timeout(IO_TIMEOUT, self.remove_pending_labels())
+                    .await
+                    .is_ok_and(|outcome| outcome.is_ok_and(|failed| failed == 0));
+                result["mailbox_label"] = json!(label);
+                result["mailbox_label_removed"] = json!(removed);
+                result["mailbox_label_pending"] = json!(!removed);
+            }
         }
-        let queued = self
-            .mailbox_client
-            .lock()
-            .unwrap()
-            .queue_label_removal(contact)?;
-        if let Some(label) = queued {
-            self.label_removal_wake.notify_one();
-            let removed = timeout(IO_TIMEOUT, self.remove_pending_labels())
-                .await
-                .is_ok_and(|outcome| outcome.is_ok_and(|failed| failed == 0));
-            result["mailbox_label"] = json!(label);
-            result["mailbox_label_removed"] = json!(removed);
-            result["mailbox_label_pending"] = json!(!removed);
+        if let Some(error) = first_error {
+            return Err(error);
         }
+        // Remove the crash marker only after every cleanup step (including internet_revoke) succeeded.
+        let _ = self.pair_clear_forgotten(contact);
         Ok(result)
     }
 
     /// Pin a new endpoint key while running. Idempotent for an existing key; a key can never
     /// replace another because each key has its own node ID. Not written to the config file.
     fn add_contact(&self, key: PublicKey) -> Result<Value> {
+        let id = key.node_id();
+        let (added, blocked) = {
+            let blocks = self.blocks.lock().unwrap();
+            let blocked = blocks.contains(&id);
+            let added = self.add_contact_insert_locked(key)?;
+            (added, blocked)
+        };
+        self.add_contact_finish(key, added, blocked);
+        Ok(json!({"id":id, "public_key":key, "added":added}))
+    }
+
+    /// Insert a contact while the caller holds `self.blocks` for the block check + insertion
+    /// only. Never touches `discovery.engine`, files or `emit` while `blocks` is held.
+    fn add_contact_insert_locked(&self, key: PublicKey) -> Result<bool> {
         self.ensure_not_personal("pin a contact")?;
         let id = key.node_id();
         ensure!(
@@ -2117,7 +2189,7 @@ impl State {
         temporary.remove(&id);
         let mut contacts = self.contacts.write().unwrap();
         if contacts.contains_key(&id) {
-            return Ok(json!({"id":id, "public_key":key, "added":false}));
+            return Ok(false);
         }
         if contacts.len() >= MAX_CONTACTS {
             ensure!(
@@ -2127,18 +2199,34 @@ impl State {
             bail!("too many contacts");
         }
         contacts.insert(id, key);
-        drop(contacts);
-        if !self.is_blocked(&id) {
-            if let Some(rt) = &self.discovery {
-                rt.engine.lock().unwrap().add_contact(key);
-            }
-            if self.sessions.is_some() {
-                // Only a wake-up: the hello driver does the work, never this synchronous function.
-                self.hello_wake.notify_one();
+        Ok(true)
+    }
+
+    /// Post-insertion work done AFTER `self.blocks` (and any pair locks) have been dropped.
+    /// Closes the concurrent `contact_block` race without holding `blocks` across file I/O,
+    /// `discovery.engine` or `emit`.
+    fn add_contact_finish(&self, key: PublicKey, added: bool, blocked: bool) {
+        let id = key.node_id();
+        if !blocked {
+            let _ = self.pair_clear_forgotten_if_unblocked(id);
+            if added {
+                if let Some(rt) = &self.discovery
+                    && !self.is_blocked(&id)
+                {
+                    rt.engine.lock().unwrap().add_contact(key);
+                    if self.is_blocked(&id) {
+                        rt.engine.lock().unwrap().remove_contact(key);
+                    }
+                }
+                if self.sessions.is_some() && !self.is_blocked(&id) {
+                    // Only a wake-up: the hello driver does the work, never this synchronous function.
+                    self.hello_wake.notify_one();
+                }
             }
         }
-        self.emit("contact_added", json!({"id":id}));
-        Ok(json!({"id":id, "public_key":key, "added":true}))
+        if added {
+            self.emit("contact_added", json!({"id":id}));
+        }
     }
 
     /// E-19 (decision D-8): a node running with `public_relay` must stay a dedicated relay, so a
@@ -2193,6 +2281,14 @@ impl State {
         tcp: Option<DiscoveryTcpArrival>,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
         Box::pin(async move {
+            // E-121 PWP1 pairing frames are binary and discriminated before JSON parsing.
+            // They are never forwarded; malformed frames are dropped without closing the link.
+            if bytes.starts_with(PWP1_MAGIC) {
+                if let Some(ctx) = link {
+                    let _ = self.pair_ingress_frame(bytes, ctx, tcp).await;
+                }
+                return Ok(());
+            }
             // Nearby frames (`PWNK` proof, `PWN1` spread) are told apart before JSON is
             // parsed, like the group probe. They only ever travel on a bound discovery
             // link; anything else carrying the magic is dropped here.
@@ -2618,13 +2714,33 @@ impl State {
         }
     }
 
+    fn current_route_info(
+        &self,
+        destination: NodeId,
+    ) -> Option<(pathweft_core::discovery::Code, LinkId)> {
+        let rt = self.discovery.as_ref()?;
+        let engine = rt.engine.lock().unwrap();
+        Some((
+            engine.route_label(destination)?,
+            engine.first_link(destination)?,
+        ))
+    }
     fn current_route_label(&self, destination: NodeId) -> Option<pathweft_core::discovery::Code> {
-        self.discovery
-            .as_ref()?
-            .engine
+        self.current_route_info(destination).map(|(label, _)| label)
+    }
+    fn current_route_link(&self, destination: NodeId) -> Option<LinkId> {
+        self.current_route_info(destination).map(|(_, link)| link)
+    }
+    fn route_link_quiet(&self, link: LinkId) -> bool {
+        let Some(rt) = &self.discovery else {
+            return false;
+        };
+        let now = rt.now();
+        rt.engine
             .lock()
             .unwrap()
-            .route_label(destination)
+            .link_heard_at(link)
+            .is_some_and(|at| now.saturating_sub(at) >= 10_000)
     }
 
     fn is_live_ble_prepared(&self, prepared: &Prepared) -> Option<u64> {
@@ -2662,9 +2778,9 @@ impl State {
                     }
                 }
                 if let Some(label) = route_label {
-                    tracker
-                        .queried_routes
-                        .retain(|_, (dest, queried)| !(*dest == source && *queried == label));
+                    tracker.queried_routes.retain(|_, queried| {
+                        !(queried.destination == source && queried.label == label)
+                    });
                 }
             }
             !removed.is_empty()
@@ -2710,6 +2826,9 @@ impl State {
                 .retain(|f| snapshot.in_flight.contains(&f.envelope_id));
             tracker
                 .queried_routes
+                .retain(|mid, _| snapshot.waiting_msgs.contains(mid));
+            tracker
+                .last_route_resend_ms
                 .retain(|mid, _| snapshot.waiting_msgs.contains(mid));
             let mut per_link: HashMap<u64, usize> = HashMap::new();
             let mut wait_starts: HashMap<Uuid, u64> = HashMap::new();
@@ -3911,13 +4030,15 @@ impl State {
     /// message from the same contact was accepted: it is stored and receipted all the same (it is
     /// authenticated by the outer envelope and may be an older plain outbox entry of the peer),
     /// but the record, the app event and the counters say so.
+    /// `(handled, is_new)`: a duplicate is still handled (receipted again) but is not new
+    /// authenticated traffic for E-121 pairing completion (M6).
     fn save_text(
         &self,
         key: PublicKey,
         packet: &Envelope,
         redelivery_id: Option<Uuid>,
         plain_after_secure: bool,
-    ) -> Result<bool> {
+    ) -> Result<(bool, bool)> {
         self.expire_app_messages();
         let now = outbox::now_ms()?;
         // The inbox lock is released before a refusal is reported (the event sink may call back).
@@ -3936,8 +4057,10 @@ impl State {
                 json!({"message_id":packet.id,"redelivery_id":redelivery_id}),
             );
         }
+        let mut is_new = false;
         match accepted {
             Acceptance::New { legacy_text } => {
+                is_new = true;
                 self.counters.delivered.fetch_add(1, Ordering::Relaxed);
                 if plain_after_secure {
                     self.counters
@@ -3968,10 +4091,10 @@ impl State {
             Acceptance::Forgotten => {
                 self.counters.duplicates.fetch_add(1, Ordering::Relaxed);
                 // delivery check (D-94): answer redelivered check messages whose receipt was lost.
-                return Ok(self.check_was_received(packet.source, packet.id));
+                return Ok((self.check_was_received(packet.source, packet.id), false));
             }
         }
-        Ok(true)
+        Ok((true, is_new))
     }
 
     /// True when a `Secure` message from `contact` was accepted before (always false with the
@@ -3988,12 +4111,16 @@ impl State {
         key: PublicKey,
         packet: &Envelope,
         redelivery_id: Option<Uuid>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let flagged = self.plain_after_secure(packet.source).await?;
-        if self.save_text(key, packet, redelivery_id, flagged)? {
+        let (accepted, is_new) = self.save_text(key, packet, redelivery_id, flagged)?;
+        if accepted {
+            if is_new {
+                self.pair_real_contact_traffic(key, "text").await;
+            }
             self.issue_receipt(key, packet.id).await?;
         }
-        Ok(())
+        Ok(is_new)
     }
 
     fn save_contact_mailbox(
@@ -4325,7 +4452,9 @@ impl State {
                         Payload::ScopedGroup(_) | Payload::GroupInvitation(_) => {
                             bail!("scoped group exchange requires a checked direct link")
                         }
-                        _ => self.accept_text(key, &original, Some(packet.id)).await?,
+                        _ => {
+                            self.accept_text(key, &original, Some(packet.id)).await?;
+                        }
                     }
                     self.router.lock().unwrap().confirm_delivery(packet.id);
                 }
@@ -4354,6 +4483,7 @@ impl State {
                     }
                     if self.router.lock().unwrap().confirm_delivery(packet.id) {
                         self.accept_receipt_over(message_id, packet.source, packet.id, arrival)?;
+                        self.pair_real_contact_traffic(key, "receipt").await;
                     } else {
                         self.dropped(&packet, DropReason::Duplicate)?;
                     }
@@ -4426,7 +4556,7 @@ impl State {
         redelivery_id: Option<Uuid>,
         id: u64,
         hk_public: [u8; 32],
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.router.lock().unwrap().confirm_delivery(packet.id);
         if let Some(redelivery_id) = redelivery_id {
             self.emit(
@@ -4434,6 +4564,7 @@ impl State {
                 json!({"message_id":packet.id,"redelivery_id":redelivery_id}),
             );
         }
+        let mut accepted_new = false;
         if let Some(sessions) = &self.sessions {
             let (changed, floor, reoffer) = {
                 let guard = sessions.lock(packet.source).await?;
@@ -4449,6 +4580,10 @@ impl State {
                 let reoffer = !was_speaking && sessions.view(packet.source).reoffer_hello;
                 (changed, floor, reoffer)
             };
+            accepted_new = changed;
+            if accepted_new {
+                self.pair_real_contact_traffic(key, "hello").await;
+            }
             if reoffer {
                 self.hello_wake.notify_one();
             }
@@ -4470,7 +4605,8 @@ impl State {
             self.counters.hello_ignored.fetch_add(1, Ordering::Relaxed);
             self.emit("hello_ignored", json!({"contact":packet.source,"id":id}));
         }
-        self.issue_receipt(key, packet.id).await
+        self.issue_receipt(key, packet.id).await?;
+        Ok(accepted_new)
     }
 
     // ----- forward secrecy: SessionReset (slice 4a) -----
@@ -5777,6 +5913,7 @@ impl State {
                         self.counters
                             .secure_receipts_received
                             .fetch_add(1, Ordering::Relaxed);
+                        self.pair_real_contact_traffic(key, "secure_receipt").await;
                         Ok(SecureOutcome::Done {
                             answer: None,
                             group: None,
@@ -5896,6 +6033,7 @@ impl State {
                             }
                             Seen::No => {}
                         }
+                        self.pair_real_contact_traffic(key, "secure_text").await;
                         self.counters.delivered.fetch_add(1, Ordering::Relaxed);
                         self.counters
                             .secure_received
@@ -8007,6 +8145,41 @@ impl State {
             Request::NearbyUnblock { author } => self.nearby_block_saved(&author, false).await,
             Request::NearbyBlocked => self.nearby_blocked(),
             Request::NearbyReportText { id } => self.nearby_report_text(&id),
+            Request::PairSetOwnName { name } => self.pair_set_own_name(&name),
+            Request::PairQrCreate { internet_invite } => {
+                self.pair_qr_create(internet_invite.as_deref()).await
+            }
+            Request::PairScan {
+                text,
+                source,
+                also_internet,
+            } => self.pair_scan(&text, source, also_internet).await,
+            Request::PairStatus { qr_visible } => self.pair_status(qr_visible).await,
+            Request::PairDecide {
+                session_id,
+                digits,
+                also_internet,
+                name,
+            } => {
+                self.pair_decide(&session_id, &digits, also_internet, name.as_deref())
+                    .await
+            }
+            Request::PairCancel {
+                session_id,
+                invite_id,
+                qr,
+            } => self.pair_cancel(session_id.as_deref(), invite_id.as_deref(), qr),
+            Request::PairSaved { public_key } => self.pair_saved(public_key),
+            Request::PairShareLinkCreate { note } => {
+                self.pair_share_link_create(note.as_deref()).await
+            }
+            Request::InternetPendingOutgoing => self.internet_pending_outgoing().await,
+            Request::InternetPendingFinish { public_key } => {
+                self.internet_pending_finish(public_key).await
+            }
+            Request::InternetPendingCancel { public_key } => {
+                self.internet_pending_cancel(public_key).await
+            }
             Request::Status => Ok(self.status()),
             Request::Network {
                 after,
@@ -10120,7 +10293,7 @@ impl State {
             return Ok(true);
         }
         let flagged = self.plain_after_secure(packet.source).await?;
-        if self.save_text(key, &packet, None, flagged)? {
+        if self.save_text(key, &packet, None, flagged)?.0 {
             let released = page.acknowledge().await;
             let _ = self.issue_receipt(key, packet.id).await;
             released?;
@@ -10348,14 +10521,14 @@ impl State {
                 )?;
                 return Ok(());
             }
-            let (ble_pause, route_label) = match &opened {
+            let (ble_pause, route_info) = match &opened {
                 Opened::Ready(prepared) => (
                     if self.is_live_ble_prepared(prepared).is_some() {
                         self.outbox.lock().unwrap().receipt_wait_ms() / 2
                     } else {
                         0
                     },
-                    self.current_route_label(recipient),
+                    self.current_route_info(recipient),
                 ),
                 _ => (0, None),
             };
@@ -10372,12 +10545,21 @@ impl State {
                 _ => false,
             };
             if sent {
-                if let Some(label) = route_label {
-                    self.ble_flights
-                        .lock()
-                        .unwrap()
-                        .queried_routes
-                        .insert(message_id, (recipient, label));
+                if let Some((label, link)) = route_info {
+                    self.ble_flights.lock().unwrap().queried_routes.insert(
+                        message_id,
+                        QueriedRoute {
+                            destination: recipient,
+                            label,
+                            link,
+                        },
+                    );
+                    if group.is_none() && self.route_link_quiet(link) {
+                        self.discover(Input::Look {
+                            destination: recipient,
+                        })
+                        .await;
+                    }
                 }
                 self.emit(
                     "receipt_request_sent",
@@ -10861,11 +11043,14 @@ impl State {
                     .unwrap()
                     .queried_routes
                     .remove(&message_id);
-                if let Some((dest, label)) = queried
-                    && dest == entry.packet.destination
-                    && self.current_route_label(dest) == Some(label)
+                if let Some(queried) = queried
+                    && queried.destination == entry.packet.destination
+                    && self.current_route_label(queried.destination) == Some(queried.label)
                 {
-                    self.discover(Input::Invalidate { destination: dest }).await;
+                    self.discover(Input::Invalidate {
+                        destination: queried.destination,
+                    })
+                    .await;
                 }
             }
             return self
@@ -11547,6 +11732,11 @@ impl Node {
         }
         state.check_startup_cleanup();
         state.links.bind_state(Arc::downgrade(&state));
+        if let Err(error) = state.open_pair().await {
+            state.emit("pair_state_error", json!({"error":format!("{error:#}")}));
+        }
+        #[cfg(not(test))]
+        state.spawn_pair_worker();
         // Resolve kept group logs on a blocking worker before the receive and outbox tasks
         // start. Their authorization checks need the current introductions on the first packet.
         state.groups.warm(state.identity.id()).await?;
@@ -12166,7 +12356,9 @@ async fn handle_protected_tcp(
         }
     };
 
-    if lifetime.is_some() && !matches!(parse_network_frame(&first), Ok(NetworkFrame::Discovery(_)))
+    if lifetime.is_some()
+        && !first.starts_with(PWP1_MAGIC)
+        && !matches!(parse_network_frame(&first), Ok(NetworkFrame::Discovery(_)))
     {
         return;
     }
@@ -12255,26 +12447,44 @@ async fn handle_protected_tcp(
         return;
     }
 
+    // LOW: bytes that only start with PWP1 magic but do not parse get no held slot.
+    if first.starts_with(PWP1_MAGIC) && Pwp1Frame::decode(&first).is_err() {
+        let context = link.context();
+        state.register_link(&context);
+        let _ = state
+            .dispatch_network_frame_from(
+                &first,
+                Some(&context),
+                peer_ip.map(DiscoveryTcpArrival::Accepted),
+            )
+            .await;
+        return;
+    }
+    let first_is_pwp1 = first.starts_with(PWP1_MAGIC);
     // A stranger's link earns a held slot only with a valid Pathweft frame (security review,
     // inbound gap after SR-2/SR-3): anything else is closed at once and holds nothing.
-    if let Err(error) = parse_network_frame(&first) {
+    // PWP1 pairing frames are binary and handled before JSON parsing; malformed ones are
+    // dropped by the pairing handler and never close the link.
+    if !first_is_pwp1 && let Err(error) = parse_network_frame(&first) {
         link.close_gracefully().await;
         state.record_rejected(&anyhow::Error::new(error).context("invalid first protected frame"));
         return;
     }
-    // A valid first frame is always processed, so a one-shot sender (for example a contact's
-    // receipt) gets through even when no slot is free; the link is then closed.
     let context = link.context();
     state.register_link(&context);
-    if let Err(error) = state
-        .dispatch_network_frame_from(
-            &first,
-            Some(&context),
-            peer_ip.map(DiscoveryTcpArrival::Accepted),
-        )
-        .await
-    {
-        state.record_rejected(&error);
+    if !first_is_pwp1 {
+        // A valid first frame is always processed, so a one-shot sender (for example a contact's
+        // receipt) gets through even when no slot is free; the link is then closed.
+        if let Err(error) = state
+            .dispatch_network_frame_from(
+                &first,
+                Some(&context),
+                peer_ip.map(DiscoveryTcpArrival::Accepted),
+            )
+            .await
+        {
+            state.record_rejected(&error);
+        }
     }
     let held = peer_ip
         .map_or(Ok(None), |ip| state.links.try_acquire_inbound_ip(ip))
@@ -12293,40 +12503,29 @@ async fn handle_protected_tcp(
         }
     };
     let (stream, session) = link.into_parts();
-    // With Nearby on, an accepted protected link also gets a real handle with a low
-    // queue (B4), so a neighbour that only ever dials in can be sent Nearby frames on
-    // the connection it opened, overtaken by private frames as usual. With Nearby off
-    // nothing is ever sent on it: the queue of 1 is only kept open.
-    let places = if state.nearby.is_some() {
-        LINK_SEND_QUEUE
-    } else {
-        1
-    };
-    let (tx, rx) = mpsc::channel(places);
-    let (mut inbound_handle, mut low_rx, mut tx_keepalive) = (None, None, None);
-    if state.nearby.is_some() {
-        let (low_tx, receiver) = mpsc::channel(LINK_LOW_SEND_QUEUE);
-        low_rx = Some(receiver);
-        let handle = OutboundHandle::new_with_low(
-            state.links.next_link_id(),
-            None,
-            tx,
-            low_tx,
-            TCP_HANDSHAKE_TIMEOUT,
-            context.clone(),
-        );
-        if let Some(ip) = peer_ip {
-            state.links.register_inbound(ip, handle.clone());
-        }
-        inbound_handle = Some(handle);
-    } else {
-        tx_keepalive = Some(tx);
+    let (tx, rx) = mpsc::channel(LINK_SEND_QUEUE);
+    let (low_tx, low_rx) = mpsc::channel(LINK_LOW_SEND_QUEUE);
+    let handle = OutboundHandle::new_with_low(
+        state.links.next_link_id(),
+        None,
+        tx,
+        low_tx,
+        TCP_HANDSHAKE_TIMEOUT,
+        context.clone(),
+    );
+    state.links.register_pair_handle(handle.clone());
+    if state.nearby.is_some()
+        && let Some(ip) = peer_ip
+    {
+        state.links.register_inbound(ip, handle.clone());
     }
+    let inbound_handle = Some(handle);
     let state_for_task = state.clone();
+    let task_context = context.clone();
+    let low_rx = Some(low_rx);
     let task = tokio::spawn(async move {
         let _permit = est_permit;
         let _ip_slot = ip_slot;
-        let _tx_keepalive = tx_keepalive;
         let inbound_id = inbound_handle.as_ref().map(OutboundHandle::id);
         // Holds the queue open for as long as the link lasts.
         let _inbound_handle = inbound_handle;
@@ -12341,9 +12540,10 @@ async fn handle_protected_tcp(
             state_for_task.links.shutdown_receiver(),
             move |frame| {
                 let s = state_reader.clone();
-                let context = context.clone();
+                let context = task_context.clone();
                 Box::pin(async move {
                     if lan_only
+                        && !frame.starts_with(PWP1_MAGIC)
                         && !matches!(parse_network_frame(&frame), Ok(NetworkFrame::Discovery(_)))
                     {
                         return;
@@ -12381,6 +12581,19 @@ async fn handle_protected_tcp(
         }
     });
     state.links.track_task(task);
+    if first_is_pwp1 {
+        // The writer task is already running, so B's first reply does not wait 2 s.
+        if let Err(error) = state
+            .dispatch_network_frame_from(
+                &first,
+                Some(&context),
+                peer_ip.map(DiscoveryTcpArrival::Accepted),
+            )
+            .await
+        {
+            state.record_rejected(&error);
+        }
+    }
 }
 
 async fn handle_adapter_conn(
@@ -13039,6 +13252,7 @@ mod tests {
     mod internet_group_membership;
     mod internet_group_pacing;
     mod mailbox_ordering_start;
+    mod pair;
     mod slow_link_repro;
     use super::*;
     use tokio::net::UnixStream;

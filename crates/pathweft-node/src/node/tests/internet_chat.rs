@@ -926,11 +926,27 @@ async fn invite_to_first_receipt_without_local_route() {
     assert!(a.node().state.internet_peer(b.id).is_none());
     assert!(b.node().state.internet_peer(a.id).is_none());
 
-    // A approves; the approval and B's confirmation travel over the relays and
-    // both nodes pin each other from their active bindings.
+    // A approves; the Approval first reaches B as a stored ReadyToFinishInternet row
+    // (rule A: nothing is pinned or bound on B before the explicit finish).
     sa.request_decide(request.id, Some(urls.clone()), now())
         .await
         .unwrap();
+    pump!(
+        sb.pending_outgoing(now())
+            .await
+            .unwrap()
+            .ready
+            .iter()
+            .any(|r| r.public_key == a.key)
+    );
+    assert!(b.node().state.internet_peer(a.id).is_none());
+    assert!(sb.snapshot(now()).await.unwrap().bindings.is_empty());
+    // B finishes through the real call; its confirmation Update travels over the relays,
+    // and both nodes pin each other from their active bindings.
+    sb.finish_pending(a.key, now()).await.unwrap();
+    for work in sb.retries(now()).await.unwrap() {
+        ib.submit_control_work(&work, now() + 3600).unwrap();
+    }
     pump!(
         a.node().state.internet_peer(b.id) == Some(b.key)
             && b.node().state.internet_peer(a.id) == Some(a.key)
@@ -1062,6 +1078,23 @@ async fn connected_while_off_then_both_on_then_a_group_message_arrives() {
     sa.request_decide(request.id, Some(urls.clone()), now())
         .await
         .unwrap();
+    // Rule A: the Approval is only stored as ready on B until B finishes.
+    pump!(
+        ia,
+        ib,
+        sb.pending_outgoing(now())
+            .await
+            .unwrap()
+            .ready
+            .iter()
+            .any(|r| r.public_key == a.key)
+    );
+    assert!(b.node().state.internet_peer(a.id).is_none());
+    assert!(sb.snapshot(now()).await.unwrap().bindings.is_empty());
+    sb.finish_pending(a.key, now()).await.unwrap();
+    for work in sb.retries(now()).await.unwrap() {
+        ib.submit_control_work(&work, now() + 3600).unwrap();
+    }
     pump!(
         ia,
         ib,

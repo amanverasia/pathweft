@@ -269,6 +269,14 @@ async fn wait_quiet(pipe: &SlowPipe, quiet_for: Duration, max_wait: Duration) {
     }
 }
 
+/// Send one text and wait for its receipt, so both sides have used the route before the test.
+async fn prime_route(a: &Peer, b: &Peer) {
+    let id = queue_text_sized(a, b.id, "prime".into())
+        .await
+        .expect("prime queued");
+    wait_delivered(a, id, Duration::from_secs(15)).await;
+}
+
 async fn setup_pair(slot: &str, with_trace: bool) -> (Peer, Peer, SlowPipe) {
     let (mut a, mut b) = (Peer::new("A_slow"), Peer::new("B_slow"));
     start_ble_peer(&mut b, &[&a]).await;
@@ -283,8 +291,7 @@ async fn setup_pair(slot: &str, with_trace: bool) -> (Peer, Peer, SlowPipe) {
     })
     .await
     .expect("hellos exchanged");
-    let prime = a.send(&b, "prime", 8_000).await;
-    assert!(prime.ok, "{:?}", prime.error);
+    prime_route(&a, &b).await;
     wait_quiet(&pipe, Duration::from_millis(500), Duration::from_secs(5)).await;
     (a, b, pipe)
 }
@@ -849,8 +856,7 @@ async fn setup_triangle() -> (Peer, Peer, Peer, SlowPipe, SlowPipe, SlowPipe) {
     })
     .await
     .expect("A-B hellos");
-    let prime = a.send(&b, "prime", 8_000).await;
-    assert!(prime.ok, "{:?}", prime.error);
+    prime_route(&a, &b).await;
 
     let ac = slow_ble_pipe(&a, &c, "ble:ac", false).await;
     let bc = slow_ble_pipe(&b, &c, "ble:bc", false).await;
@@ -1011,8 +1017,7 @@ async fn run_case_b2(label: &'static str, direct_look: bool) {
     })
     .await
     .expect("A-B hellos");
-    let prime = a.send(&b, "prime", 8_000).await;
-    assert!(prime.ok, "{:?}", prime.error);
+    prime_route(&a, &b).await;
     wait_quiet(&ab, Duration::from_millis(400), Duration::from_secs(4)).await;
 
     let base_ab = ab.total_bytes();
@@ -1351,7 +1356,7 @@ async fn e126_triangle_keeps_direct_route_and_never_relays_through_c() {
     ac.set_rate(80_000);
     bc.set_rate(80_000);
 
-    let start = Instant::now();
+    let mut target_at = Instant::now();
     let mut queued: Vec<(usize, Uuid, Instant)> = Vec::new();
     let mut delivered_ms: HashMap<Uuid, u64> = HashMap::new();
     let mut refused = 0usize;
@@ -1379,7 +1384,6 @@ async fn e126_triangle_keeps_direct_route_and_never_relays_through_c() {
             ac.set_rate(30_000);
             bc.set_rate(30_000);
         }
-        let target_at = start + Duration::from_millis(100 * i as u64);
         while Instant::now() < target_at {
             poll_delivered(&a, &queued, &mut delivered_ms);
             sleep(Duration::from_millis(10)).await;
@@ -1388,6 +1392,9 @@ async fn e126_triangle_keeps_direct_route_and_never_relays_through_c() {
             Ok(id) => queued.push((i, id, Instant::now())),
             Err(_) => refused += 1,
         }
+        // Never catch up after a stall faster than the 100 ms interval.
+        let interval = Duration::from_millis(100);
+        target_at = (target_at + interval).max(Instant::now() + interval);
         poll_delivered(&a, &queued, &mut delivered_ms);
     }
     timeout(Duration::from_secs(15), async {
@@ -1523,19 +1530,14 @@ async fn look_during_traffic(
     assert_eq!(end_ev.b_duplicates - base_ev.b_duplicates, 0);
     let bytes_ac = ac.total_bytes() - base_ac;
     let bytes_bc = bc.total_bytes() - base_bc;
-    // One transient reply over C may carry a few packets, never a relay flood.
+    // Only a few discovery/control frames may cross C; texts and receipts stay direct.
     assert!(
-        end_ev.c_forwarded - base_ev.c_forwarded <= 35,
-        "no relay flood through C"
+        end_ev.c_forwarded - base_ev.c_forwarded <= 2,
+        "only a few frames through C: {}",
+        end_ev.c_forwarded - base_ev.c_forwarded
     );
-    assert!(
-        bytes_ac < 150_000,
-        "no relay flood on A-C: {bytes_ac} bytes"
-    );
-    assert!(
-        bytes_bc < 150_000,
-        "no relay flood on B-C: {bytes_bc} bytes"
-    );
+    assert!(bytes_ac < 8_000, "few bytes on A-C: {bytes_ac} bytes");
+    assert!(bytes_bc < 8_000, "few bytes on B-C: {bytes_bc} bytes");
     assert_eq!(route_summary(&a, b.id), "ble:ab hops=(1,1)");
     ab.abort();
     ac.abort();
@@ -1725,6 +1727,137 @@ async fn dropped_ble_link_recovers_in_flight_and_queued_texts_in_order() {
     b.stop().await;
 }
 
+/// E-127: a node pair that starts crossed (usual after link-up) straightens within 10 s and
+/// texts both ways during the swap arrive once without redelivery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crossed_ble_pair_texts_during_swap_arrive_once() {
+    let (mut a, mut b, pipe) = setup_pair("ble:cross", false).await;
+    // Both sides search at once: two crossed answers while the shared direct route works.
+    let a_look = a.node().state.discover(Input::Look { destination: b.id });
+    let b_look = b.node().state.discover(Input::Look { destination: a.id });
+    let _ = tokio::join!(a_look, b_look);
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let crossed = {
+                let ra = a.node().state.discovery.as_ref().unwrap();
+                let engine_a = ra.engine.lock().unwrap();
+                let a_route = engine_a.route_label(b.id);
+                let a_spare = engine_a.spare_labels().get(&b.id).copied();
+                drop(engine_a);
+                let rb = b.node().state.discovery.as_ref().unwrap();
+                let engine_b = rb.engine.lock().unwrap();
+                let b_route = engine_b.route_label(a.id);
+                let b_spare = engine_b.spare_labels().get(&a.id).copied();
+                matches!((a_route, b_route, a_spare, b_spare), (Some(ar), Some(br), Some(as_), Some(bs)) if ar != br && as_ == br && bs == ar)
+            };
+            if crossed {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("pair starts crossed");
+
+    let base_redel_a = a.events_named("redelivery_sent").len();
+    let base_redel_b = b.events_named("redelivery_sent").len();
+    let base_query_a = a.events_named("receipt_request_sent").len();
+    let base_query_b = b.events_named("receipt_request_sent").len();
+    let mut a_ids = Vec::new();
+    let mut b_ids = Vec::new();
+    let mut a_texts = Vec::new();
+    let mut b_texts = Vec::new();
+    let start = Instant::now();
+    for i in 0..8 {
+        let target_at = start + Duration::from_millis(400 * i as u64);
+        while Instant::now() < target_at {
+            sleep(Duration::from_millis(10)).await;
+        }
+        if i % 2 == 0 {
+            let text = format!("cross-a-{i:02}");
+            a_ids.push(queue_text_sized(&a, b.id, text.clone()).await.unwrap());
+            a_texts.push(text);
+        } else {
+            let text = format!("cross-b-{i:02}");
+            b_ids.push(queue_text_sized(&b, a.id, text.clone()).await.unwrap());
+            b_texts.push(text);
+        }
+    }
+    timeout(Duration::from_secs(10), async {
+        for id in &a_ids {
+            wait_delivered(&a, *id, Duration::from_secs(10)).await;
+        }
+        for id in &b_ids {
+            wait_delivered(&b, *id, Duration::from_secs(10)).await;
+        }
+    })
+    .await
+    .expect("all texts delivered during swap");
+    assert_eq!(
+        a.events_named("redelivery_sent").len() - base_redel_a,
+        0,
+        "no redelivery A"
+    );
+    assert_eq!(
+        b.events_named("redelivery_sent").len() - base_redel_b,
+        0,
+        "no redelivery B"
+    );
+    assert_eq!(
+        a.events_named("receipt_request_sent").len() - base_query_a,
+        0
+    );
+    assert_eq!(
+        b.events_named("receipt_request_sent").len() - base_query_b,
+        0
+    );
+    let received_on_b: Vec<String> = text_order_on(&b)
+        .into_iter()
+        .filter(|t| t.starts_with("cross-a-"))
+        .collect();
+    let received_on_a: Vec<String> = text_order_on(&a)
+        .into_iter()
+        .filter(|t| t.starts_with("cross-b-"))
+        .collect();
+    assert_eq!(received_on_b, a_texts);
+    assert_eq!(received_on_a, b_texts);
+    assert_eq!(a.node().status()["duplicates"], 0);
+    assert_eq!(b.node().status()["duplicates"], 0);
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let ra = a
+                .node()
+                .state
+                .discovery
+                .as_ref()
+                .unwrap()
+                .engine
+                .lock()
+                .unwrap()
+                .route_label(b.id);
+            let rb = b
+                .node()
+                .state
+                .discovery
+                .as_ref()
+                .unwrap()
+                .engine
+                .lock()
+                .unwrap()
+                .route_label(a.id);
+            if ra == rb && ra.is_some() {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the pair ends shared");
+    pipe.abort();
+    a.stop().await;
+    b.stop().await;
+}
+
 /// A silent blackhole on the direct link (socket open, bytes gone): the first text tries
 /// a receipt query, then fails over to the healthy path through C and delivers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1768,6 +1901,57 @@ async fn silent_blackhole_direct_link_fails_over_through_third_phone() {
         end_ev.c_forwarded - base_ev.c_forwarded >= 1,
         "C forwarded the text"
     );
+    assert!(
+        route_summary(&a, b.id).starts_with("ble:ac hops=(2,2)"),
+        "route ended through C: {}",
+        route_summary(&a, b.id)
+    );
+    ab.abort();
+    ac.abort();
+    bc.abort();
+    a.stop().await;
+    b.stop().await;
+    c.stop().await;
+}
+
+/// E-127 failover: after 10 s of silence on the direct BLE link, the receipt query also
+/// sends a Look and the text goes again at once on the new link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silent_blackhole_failover_sends_look_with_query() {
+    let (mut a, mut b, mut c, ab, ac, bc) = setup_triangle().await;
+    a.node()
+        .state
+        .outbox
+        .lock()
+        .unwrap()
+        .set_receipt_wait_ms(10_000);
+    let base_ev = EventSnap::take(&a, &b, Some(&c));
+    let base_rx = b.events_named("text_received").len();
+    ab.set_rate(1);
+    let start = Instant::now();
+    let id = queue_text_sized(&a, b.id, "failover-look".into())
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(16), async {
+        wait_delivered(&a, id, Duration::from_secs(16)).await;
+    })
+    .await
+    .expect("text delivered after failover");
+    let elapsed = start.elapsed();
+    let end_ev = EventSnap::take(&a, &b, Some(&c));
+    assert!(
+        elapsed < Duration::from_secs(13),
+        "failover with Look+query took {elapsed:?}"
+    );
+    assert!(
+        end_ev.receipt_request_sent - base_ev.receipt_request_sent >= 1,
+        "sent a receipt query"
+    );
+    assert!(
+        end_ev.redelivery_sent - base_ev.redelivery_sent >= 1,
+        "sent the second copy on the new link"
+    );
+    assert_eq!(b.events_named("text_received").len() - base_rx, 1);
     assert!(
         route_summary(&a, b.id).starts_with("ble:ac hops=(2,2)"),
         "route ended through C: {}",
@@ -2076,6 +2260,7 @@ async fn receipt_without_ble_flight_keeps_queried_route() {
         .state
         .current_route_label(b.id)
         .expect("route label");
+    let link = a.node().state.current_route_link(b.id).expect("route link");
     let waiting = Uuid::new_v4();
     a.node()
         .state
@@ -2083,7 +2268,14 @@ async fn receipt_without_ble_flight_keeps_queried_route() {
         .lock()
         .unwrap()
         .queried_routes
-        .insert(waiting, (b.id, label));
+        .insert(
+            waiting,
+            QueriedRoute {
+                destination: b.id,
+                label,
+                link,
+            },
+        );
     let now = outbox::now_ms().unwrap();
     a.node()
         .state
@@ -2129,8 +2321,7 @@ async fn setup_kind_triangle(
     })
     .await
     .expect("A-B hellos");
-    let prime = a.send(&b, "prime", 8_000).await;
-    assert!(prime.ok, "{:?}", prime.error);
+    prime_route(&a, &b).await;
     let ac = slow_kind_pipe(&a, &c, "kind:ac", kind, false).await;
     let bc = slow_kind_pipe(&b, &c, "kind:bc", kind, false).await;
     a.wait_bound(2).await;
@@ -2208,8 +2399,7 @@ async fn measure_b2b_every_60s() {
     })
     .await
     .expect("A-B hellos");
-    let prime = a.send(&b, "prime", 8_000).await;
-    assert!(prime.ok, "{:?}", prime.error);
+    prime_route(&a, &b).await;
     wait_quiet(&ab, Duration::from_millis(400), Duration::from_secs(4)).await;
 
     let base_ev = EventSnap::take(&a, &b, Some(&c));

@@ -342,10 +342,12 @@ class ChatsModelTest {
     }
 
     @Test fun manyUnreadAreCappedInTheBadgeButSaidInFull() {
-        val shown = screen(input(snapshot(rows = listOf(row(ravi, "x", "2026-12-16T12:00:00Z", unread = 140)))))
-        assertEquals("99+", shown.chat(ravi).unread)
-        assertTrue(shown.chat(ravi).description.endsWith("140 unread."))
-        assertEquals(140, shown.unread)
+        for (count in listOf(100, 140, 180, 300)) {
+            val shown = screen(input(snapshot(rows = listOf(row(ravi, "x", "2026-12-16T12:00:00Z", unread = count)))))
+            assertEquals("99+", shown.chat(ravi).unread)
+            assertTrue(shown.chat(ravi).description.endsWith("$count unread."))
+            assertEquals(count, shown.unread)
+        }
     }
 
     @Test fun aGroupSaysWhoWroteItsLastMessageWhenThatPersonHasAName() {

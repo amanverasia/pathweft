@@ -15,7 +15,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const CAPACITY: usize = 64;
+pub(crate) const CAPACITY: usize = 64;
 /// Each app channel's share of the inbox (app-interface decision 8, D-7, E-15): at most this many
 /// messages and this many bytes (the saved size of its records, checked when a message arrives).
 pub(crate) const APP_SHARE_MESSAGES: usize = 16;

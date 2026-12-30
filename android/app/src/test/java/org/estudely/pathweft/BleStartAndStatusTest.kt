@@ -22,6 +22,7 @@ class BleStartAndStatusTest {
         )
         assertFalse(status.getBoolean("listening"))
         assertFalse(status.getBoolean("advertising"))
+        assertFalse(status.getBoolean("retrying"))
         assertEquals(0, status.getJSONArray("links").length())
         val central = status.getJSONObject("central")
         assertFalse(central.getBoolean("running"))
@@ -60,5 +61,16 @@ class BleStartAndStatusTest {
         assertEquals(3, out.getInt("paused_advertisers"))
         assertEquals(4500L, out.getLong("backoff_remaining_ms"))
         assertEquals("Bluetooth scan failed (1)", out.getString("error"))
+    }
+
+    @Test fun statusReportsARetryWaitWithoutAnErrorNumber() {
+        val status = bleStatusJson(
+            listening = true, advertising = false, psm = 130, protectedMode = true,
+            error = null, links = emptyList(), central = null, dialled = 0, retrying = true,
+        )
+        assertTrue(status.getBoolean("listening"))
+        assertFalse(status.getBoolean("advertising"))
+        assertTrue(status.getBoolean("retrying"))
+        assertTrue(status.isNull("error"))
     }
 }

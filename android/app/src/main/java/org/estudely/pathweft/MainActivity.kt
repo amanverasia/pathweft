@@ -12,6 +12,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.text.format.DateFormat
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.ImageView
@@ -40,6 +41,8 @@ class MainActivity : Activity() {
     private lateinit var scroll: ScrollView
     private lateinit var rows: RowList
     private lateinit var nav: NavBar
+    private lateinit var updateRestart: TextView
+    private lateinit var updates: UpdatePrompt
     private var shownScreen: NetworkScreen? = null
     private var lineColor = 0
 
@@ -109,10 +112,30 @@ class MainActivity : Activity() {
         scroll = ScrollView(this).apply { id = R.id.network_scroll; addView(list) }
         nav = NavBar(this, look, NavBar.Place.NETWORK) { open(it) }
         rows = RowList(list, look, actions)
+        updateRestart = look.label(15.5f, look.ink, look.semibold).apply {
+            id = R.id.update_restart
+            setText(R.string.app_update_restart)
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = look.px(48f)
+            setPadding(look.px(20f), 0, look.px(20f), 0)
+            background = look.ripple(null)
+            isClickable = true
+            isFocusable = true
+            visibility = View.GONE
+            setOnClickListener { updates.restartTapped() }
+        }
+        updates = AppUpdate.prompt(this)
+        AppUpdate.setActivity(this)
+        updates.onRestartReady = { show ->
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) updateRestart.visibility = if (show) View.VISIBLE else View.GONE
+            }
+        }
         val root = LinearLayout(this).apply {
             id = R.id.network_screen
             orientation = LinearLayout.VERTICAL
             addView(title)
+            addView(updateRestart, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
             addView(nav, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
@@ -148,15 +171,20 @@ class MainActivity : Activity() {
         contactsKey = null
         networkAt = 0; inboxAt = 0; slowAt = 0
         handler.post(tick)
+        updates.onMainResumed()
     }
 
     override fun onDestroy() {
         terms.close()
+        AppUpdate.setActivity(null)
+        updates.onRestartReady = {}
+        updates.onMainPaused()
         super.onDestroy()
     }
 
     /** Nothing is asked of the node while the screen is away, so it stops looking for people without a path by itself. */
     override fun onPause() {
+        updates.onMainPaused()
         generation++
         asking = false
         loadingInbox = false
@@ -250,6 +278,7 @@ class MainActivity : Activity() {
             lookingNeedsPermission = canLook && !granted(BlePermissions.SCAN),
             listening = ble.optBoolean("listening"),
             wanted = ble.optBoolean("wanted"),
+            retrying = ble.optBoolean("retrying"),
             links = ble.optJSONArray("links")?.length() ?: 0,
             maxLinks = ble.optInt("max_links", BleLinkLimits.SHIPPED.total),
             error = ble.optString("error").takeIf { it != "null" && it.isNotEmpty() },
@@ -338,7 +367,7 @@ class MainActivity : Activity() {
         override fun addPerson() = startActivity(Intent(this@MainActivity, AddPersonActivity::class.java))
 
         override fun showMyCard() =
-            startActivity(Intent(this@MainActivity, TogetherActivity::class.java).putExtra(TogetherActivity.OWN_CARD, true))
+            startActivity(Intent(this@MainActivity, AddPersonActivity::class.java))
     }
 
     /** Android asks the owner itself; the phone needs the permission for Nearby devices to be allowed to ask. */

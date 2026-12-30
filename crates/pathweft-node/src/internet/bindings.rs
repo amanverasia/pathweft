@@ -130,6 +130,9 @@ impl TransportStore {
         };
         let offer_policy = self.offer_policy();
         for i in &st.invites {
+            if i.closed {
+                continue;
+            }
             let (secret, key) = st.derive(Purpose::Invite(i.id), i.generation)?;
             ensure!(key == i.inbox, "invalid enrollment");
             let invite =
@@ -179,13 +182,17 @@ impl TransportStore {
             ensure!(key == d.receiving_key, "invalid enrollment");
             let local_live = d.expires > now;
             if let Some(e) = st.exchanges.iter().find(|e| e.pin == pin) {
-                out.valid_until = out.valid_until.min(e.expires);
+                out.valid_until = out.valid_until.min(e.ready_expires.unwrap_or(e.expires));
                 if local_live && matches!(e.phase, Phase::Reply { .. }) {
                     out.confirming.push(pin)
                 }
                 // Only an unanswered import listens for an approval from a
                 // not-yet-bound signer. Duplicates after activation use the pair route.
-                if let Phase::Import { invite, .. } = &e.phase {
+                // A deferred Ready Approval (ready_expires set) already arrived and stays
+                // without any binding, peer route or subscription until finish_pending.
+                if e.ready_expires.is_none()
+                    && let Phase::Import { invite, .. } = &e.phase
+                {
                     // With a parked rotated descriptor the approval inbox is
                     // the pending key (even if the older live descriptor has
                     // already expired); otherwise it requires a live `c.ours`.

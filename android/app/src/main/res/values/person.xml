@@ -57,6 +57,13 @@
     <string name="person_code_unknown">There is none, because %1$s is not among your contacts.</string>
     <string name="person_code_failed">It could not be read: %1$s</string>
     <string name="person_code_description">Safety code: %1$s</string>
+    <string name="person_safety_unchecked">Safety code not checked yet</string>
+    <string name="person_safety_checked">Safety code checked</string>
+    <string name="person_safety_check">Check</string>
+    <string name="person_safety_dialog_title">Compare the safety code</string>
+    <string name="person_safety_dialog_text">Compare it with them on a call or in person. If it differs, someone may have swapped the link: delete the contact.</string>
+    <string name="person_safety_confirm">I compared it, it matches</string>
+    <string name="person_safety_code_unavailable">The safety code could not be loaded.</string>
 
     <string name="person_encryption_title">Encryption</string>
     <string name="person_keys_change">Keys change as you write (experimental)</string>
@@ -91,6 +98,10 @@
     <string name="person_menu_mailbox">Mailbox drop-off</string>
     <string name="person_menu_report">Report</string>
 
+    <string name="person_one_sided_badge">One-sided until they scan you</string>
+    <string name="person_finishing_badge">Finishing…</string>
+    <string name="person_waiting_for_phone_named">Waiting for %1$s’s phone</string>
+    <string name="person_waiting_for_phone_unnamed">Waiting for their phone</string>
     <string name="person_people_blocked">Blocked</string>
     <string name="person_people_blocked_note">Messages from blocked contacts are dropped before any app sees them, with no receipt.</string>
     <string name="person_people_empty">Nobody added yet. Meet in person and scan each other’s card.</string>

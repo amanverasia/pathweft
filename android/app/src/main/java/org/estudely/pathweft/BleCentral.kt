@@ -12,7 +12,7 @@ internal interface BleScheduler {
     fun schedule(delayMs: Long, task: () -> Unit): Closeable
 }
 
-/** One daemon timer thread, created for each Bluetooth start and closed by BleTransport.stop(). */
+/** One daemon timer thread: the transport keeps one for retries (E-129); the central gets one per Bluetooth start. */
 internal class BleThreadScheduler : BleScheduler {
     private val closed = AtomicBoolean(false)
     private val executor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { task ->

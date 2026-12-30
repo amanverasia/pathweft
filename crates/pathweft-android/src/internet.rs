@@ -16,7 +16,7 @@ use pathweft_node::internet::{
     transport_store::TransportStore,
     url_policy::ApprovedRelay,
 };
-use pathweft_node::{DirectNetKind, DirectNetworkFacts, DirectOperator};
+use pathweft_node::{DirectNetKind, DirectNetworkFacts, DirectOperator, Request};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
@@ -161,6 +161,31 @@ impl NetworkFacts {
         "ok"
     }
 }
+/// Invite ids the shared pair ledger marks as `on_screen` (made for the Add-a-person screen
+/// by `pair_qr_create` or a refresh). Shared links and older links have no such entry.
+fn on_screen_invite_ids(path: &Path) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let Ok(bytes) = std::fs::read(path) else {
+        return out;
+    };
+    if bytes.len() > 256 * 1024 {
+        return out;
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+        return out;
+    };
+    if let Some(entries) = value.get("entries").and_then(Value::as_array) {
+        for entry in entries {
+            if entry.get("kind").and_then(Value::as_str) == Some("on_screen")
+                && let Some(id) = entry.get("invite_id").and_then(Value::as_str)
+            {
+                out.insert(id.to_owned());
+            }
+        }
+    }
+    out
+}
+
 #[derive(Default)]
 struct Summary {
     needed: std::collections::BTreeSet<String>,
@@ -231,8 +256,12 @@ async fn summary(store: &TransportStore, at: u64) -> anyhow::Result<Summary> {
     }
     for i in store.invites(at).await? {
         out.requests += i.requests;
-        out.invites
-            .push(json!({"id":hex(&i.id),"requests":i.requests,"expires":i.expires}));
+        out.invites.push(json!({
+            "id": hex(&i.id),
+            "requests": i.requests,
+            "expires": i.expires,
+            "on_screen": i.on_screen,
+        }));
     }
     out.changes = store.relay_updates(at).await?.len();
     Ok(out)
@@ -529,7 +558,8 @@ pub(super) fn stopped_change(
     id: pathweft_core::NodeId,
     block: bool,
 ) -> anyhow::Result<bool> {
-    let store = TransportStore::new(&dir.join("internet/auth"), Arc::new(identity(dir)?));
+    let store = TransportStore::new(&dir.join("internet/auth"), Arc::new(identity(dir)?))
+        .with_pair_ledger(dir.join("control.sock.pair-invites.json"));
     Builder::new_current_thread().build()?.block_on(async {
         // Also finish a block interrupted before the old binding was withdrawn.
         let known = store.contact_change(id, Some(true)).await?;
@@ -582,7 +612,8 @@ impl InternetHost {
         let journal = Store::new(&root.join("journal"), *own.id().as_bytes());
         #[cfg(test)]
         let test_journal = journal.clone();
-        let store = TransportStore::new(&root.join("auth"), Arc::new(own));
+        let store = TransportStore::new(&root.join("auth"), Arc::new(own))
+            .with_pair_ledger(dir.join("control.sock.pair-invites.json"));
         #[cfg(test)]
         let store = store.with_internet_groups(groups).with_group_delay(0);
         #[cfg(not(test))]
@@ -1074,6 +1105,168 @@ fn message_status(status: &MessageStatus) -> &'static str {
 fn parse<T: DeserializeOwned>(s: &str) -> Outcome<T> {
     serde_json::from_str(s).map_err(|_| FAILED)
 }
+
+fn parse_strict<T: DeserializeOwned>(s: &str) -> Outcome<T> {
+    let value: Value = serde_json::from_str(s).map_err(|_| "bad_payload")?;
+    if !value.is_object() {
+        return Err("bad_payload");
+    }
+    serde_json::from_value(value).map_err(|_| "bad_payload")
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingKey {
+    public_key: PublicKey,
+}
+
+fn pending_error(op: &str, error: &str) -> &'static str {
+    let token = error.trim();
+    match op {
+        "internet_pending_outgoing" => match token {
+            "bad_payload" => "bad_payload",
+            "failed" => "failed",
+            _ => "failed",
+        },
+        "internet_pending_finish" => match token {
+            "not_on" => "not_on",
+            "store_unavailable" => "store_unavailable",
+            "bad_payload" => "bad_payload",
+            "unknown_pending" => "unknown_pending",
+            "not_ready" => "not_ready",
+            "expired" => "expired",
+            "blocked_or_conflict" => "blocked_or_conflict",
+            "too_many_contacts" => "too_many_contacts",
+            _ => "failed",
+        },
+        "internet_pending_cancel" => match token {
+            "not_on" => "not_on",
+            "store_unavailable" => "store_unavailable",
+            "bad_payload" => "bad_payload",
+            "unknown_pending" => "unknown_pending",
+            "not_cancellable" => "not_cancellable",
+            _ => "failed",
+        },
+        _ => "failed",
+    }
+}
+
+#[cfg(test)]
+pub(super) fn pending_error_for_test(op: &str, error: &str) -> &'static str {
+    pending_error(op, error)
+}
+
+fn pending_command(bridge: &mut Bridge, op: &str, payload: &str) -> Outcome<Value> {
+    let request = match op {
+        "internet_pending_outgoing" => {
+            let _: Empty = parse_strict(payload)?;
+            Request::InternetPendingOutgoing
+        }
+        "internet_pending_finish" => {
+            let PendingKey { public_key } = parse_strict(payload)?;
+            Request::InternetPendingFinish { public_key }
+        }
+        "internet_pending_cancel" => {
+            let PendingKey { public_key } = parse_strict(payload)?;
+            Request::InternetPendingCancel { public_key }
+        }
+        _ => return Err(FAILED),
+    };
+    let host = bridge.host.as_ref().ok_or("not_running")?;
+    let response = host.runtime.block_on(host.node.request(request));
+    if response.ok {
+        Ok(response.result.unwrap_or(json!({})))
+    } else {
+        Err(pending_error(op, response.error.as_deref().unwrap_or("")))
+    }
+}
+
+/// Accept the unified `https://pathweft.com/i#...` link form for the existing
+/// internet invite inspect/accept commands by extracting its verified token body.
+fn normalize_invite_text(text: &str) -> Outcome<String> {
+    if text.starts_with(pathweft_core::pair::INVITE_LINK_PREFIX) {
+        let (body, _) = pathweft_core::pair::extract_invite_link_parts(text).ok_or("bad_invite")?;
+        return Ok(format!("pathweft:internet-invite/1/{body}"));
+    }
+    Ok(text.to_owned())
+}
+
+/// The advertised relay list while Internet is switched on and usable for a
+/// new pairing invite (contract `on` state). `None` for off, not enrolled,
+/// no eligible relay, network not ok or the service not running yet.
+pub(super) fn pair_relays_on(bridge: &super::Bridge, dir: &Path) -> Option<Vec<String>> {
+    let host = bridge.host.as_ref()?.internet.as_ref()?;
+    let p = Policy::load(&dir.join("internet")).ok()?;
+    if !p.enabled || !p.enrolled {
+        return None;
+    }
+    let facts = bridge.network.clone().unwrap_or_default();
+    if facts.reason() != "ok" {
+        return None;
+    }
+    let cache = host.shared.cache.lock().unwrap();
+    if cache.invalid || p.eligible().is_empty() {
+        return None;
+    }
+    if !(cache.service.enabled
+        && cache.service.generation == p.revision
+        && cache.network == facts.handle)
+    {
+        return None;
+    }
+    let relays = p.advertised();
+    (!relays.is_empty()).then_some(relays)
+}
+
+/// Create a fresh 24 h signed internet invite with its dedicated inbox key and
+/// non-zero secret, returning `(token text, invite id, expires)`.
+pub(super) fn create_pair_invite(
+    runtime: &Runtime,
+    host: &InternetHost,
+    relays: Vec<String>,
+    ttl: u64,
+) -> Result<(String, [u8; 32], u64), &'static str> {
+    let created = runtime
+        .block_on(host.store.invite_create(relays, ttl, now()))
+        .map_err(|_| "store_failed")?;
+    {
+        let mut input = host.shared.inputs.blocking_lock();
+        input.refresh_routes = true;
+        input.changed = true;
+    }
+    host.shared.wake.notify_one();
+    Ok((created.text.to_string(), created.id, created.expires))
+}
+
+/// Wake the internet worker after a pairing command changed an internet invite (for
+/// example a new share link created by the node), so it refreshes routes and listens now.
+pub(super) fn wake_pair_change(host: &InternetHost) {
+    let mut input = host.shared.inputs.blocking_lock();
+    input.refresh_routes = true;
+    input.changed = true;
+    drop(input);
+    host.shared.wake.notify_one();
+}
+
+/// Close one on-screen invite's relay inbox and wake the internet worker so it
+/// is unsubscribed on the next pass. Already-received requests stay approvable (D5).
+pub(super) fn close_pair_invite(
+    runtime: &Runtime,
+    host: &InternetHost,
+    invite_id: [u8; 32],
+) -> Outcome<()> {
+    runtime
+        .block_on(host.store.close_invite_inboxes(&[invite_id], now()))
+        .map_err(code)?;
+    {
+        let mut input = host.shared.inputs.blocking_lock();
+        input.refresh_routes = true;
+        input.changed = true;
+    }
+    host.shared.wake.notify_one();
+    Ok(())
+}
+
 macro_rules! request{
     ($name:ident { $($field:ident:$kind:ty),* })=>{
         #[derive(Deserialize)]
@@ -1119,6 +1312,8 @@ fn code(e: anyhow::Error) -> &'static str {
     match e.to_string().as_str() {
         "own invite" => "own_invite",
         "pin conflict or blocked" => "blocked_or_conflict",
+        "blocked_or_conflict" | "blocked or conflict" => "blocked_or_conflict",
+        "too_many_contacts" => "too_many_contacts",
         "pin conflict or existing exchange" | "existing exchange" => "already_connected",
         "unknown request" => "unknown_request",
         "unknown pin" | "no relay change" => "no_relay_change",
@@ -1169,7 +1364,8 @@ fn command(bridge: &mut Bridge, dir: &Path, op: &str, payload: &str) -> Outcome<
             let store = TransportStore::new(
                 &root.join("auth"),
                 Arc::new(identity(dir).map_err(|_| FAILED)?),
-            );
+            )
+            .with_pair_ledger(dir.join("control.sock.pair-invites.json"));
             let temp;
             let rt = if let Some(h) = &bridge.host {
                 &h.runtime
@@ -1208,6 +1404,12 @@ fn command(bridge: &mut Bridge, dir: &Path, op: &str, payload: &str) -> Outcome<
         }
         return result;
     }
+    if matches!(
+        op,
+        "internet_pending_outgoing" | "internet_pending_finish" | "internet_pending_cancel"
+    ) {
+        return pending_command(bridge, op, payload);
+    }
     let host = bridge.host.as_ref().and_then(|h| h.internet.as_ref());
     let fallback = Shared::default();
     let shared = host.map_or(&fallback, |h| h.shared.as_ref());
@@ -1227,12 +1429,16 @@ fn command(bridge: &mut Bridge, dir: &Path, op: &str, payload: &str) -> Outcome<
         "internet_status" => {
             parse::<Empty>(payload)?;
             let cache = shared.cache.lock().unwrap();
-            return Ok(status(
-                &p,
-                bridge.network.as_ref(),
-                host.map(|_| &*cache),
-                &input,
-            ));
+            let mut answer = status(&p, bridge.network.as_ref(), host.map(|_| &*cache), &input);
+            drop(cache);
+            let on_screen = on_screen_invite_ids(&dir.join("control.sock.pair-invites.json"));
+            if let Some(rows) = answer.get_mut("invites").and_then(Value::as_array_mut) {
+                for row in rows {
+                    let id = row.get("id").and_then(Value::as_str).unwrap_or("");
+                    row["on_screen"] = json!(on_screen.contains(id));
+                }
+            }
+            return Ok(answer);
         }
         "internet_network" => {
             let report: NetworkFacts = parse(payload)?;
@@ -1304,7 +1510,8 @@ fn command(bridge: &mut Bridge, dir: &Path, op: &str, payload: &str) -> Outcome<
             TransportStore::new(
                 &root.join("auth"),
                 Arc::new(identity(dir).map_err(|_| FAILED)?),
-            ),
+            )
+            .with_pair_ledger(dir.join("control.sock.pair-invites.json")),
         )
     };
     if op == "internet_configure" {
@@ -1382,8 +1589,15 @@ fn command(bridge: &mut Bridge, dir: &Path, op: &str, payload: &str) -> Outcome<
     }
     let at = now();
     let inspect = |text: &str| {
-        if host.is_none() || !p.enrolled && !p.enabled {
-            let i = pathweft_core::internet::records::InternetInvite::import(text, at)
+        let offline = host.is_none() || !p.enrolled && !p.enabled;
+        let normalized = if offline {
+            Some(normalize_invite_text(text)?)
+        } else {
+            None
+        };
+        let core_text = normalized.as_deref().unwrap_or(text);
+        if offline {
+            let i = pathweft_core::internet::records::InternetInvite::import(core_text, at)
                 .map_err(|_| "bad_invite")?;
             let owner = identity(dir).map_err(|_| FAILED)?;
             if super::BlockList::open(&dir.join("control.sock"), owner.id())
@@ -1394,7 +1608,7 @@ fn command(bridge: &mut Bridge, dir: &Path, op: &str, payload: &str) -> Outcome<
             }
         }
         if !p.enrolled && !p.enabled {
-            let i = pathweft_core::internet::records::InternetInvite::import(text, at)
+            let i = pathweft_core::internet::records::InternetInvite::import(core_text, at)
                 .map_err(|_| "bad_invite")?;
             let owner = identity(dir).map_err(|_| FAILED)?.public_key();
             if owner == i.identity {
@@ -1445,8 +1659,13 @@ fn command(bridge: &mut Bridge, dir: &Path, op: &str, payload: &str) -> Outcome<
             added = add_unknown(&mut p, &v)?;
             work = Some((
                 public_key,
-                rt.block_on(store.invite_accept(&text, public_key, p.advertised(), at))
-                    .map_err(code)?,
+                rt.block_on(store.invite_accept_with_consent(
+                    &text,
+                    public_key,
+                    p.advertised(),
+                    at,
+                ))
+                .map_err(code)?,
             ));
             clear_stopped(&root, &mut input, &store, public_key);
             json!({"contact":public_key.node_id(),"public_key":public_key,"added_relays":added})
@@ -1649,8 +1868,16 @@ fn summary_needed_includes_candidate_relays() {
             .await
             .unwrap()
             .unwrap();
-        let confirm = deliver(&sb, &approval, NOW).await.unwrap();
-        deliver(&sa, &confirm, NOW).await;
+        // Rule A (D-142): the verified Approval only stores ReadyToFinishInternet; a send-consent
+        // request finishes automatically, while an old request waits for the explicit finish; nothing is
+        // pinned or bound until the explicit finish call.
+        assert!(deliver(&sb, &approval, NOW).await.is_none());
+        assert!(sb.snapshot(NOW).await.unwrap().bindings.is_empty());
+        assert_eq!(sb.pending_outgoing(NOW).await.unwrap().ready.len(), 1);
+        sb.finish_pending(apin, NOW).await.unwrap();
+        let confirm = sb.retries(NOW).await.unwrap();
+        assert_eq!(confirm.len(), 1, "one confirmation after finish");
+        deliver(&sa, &confirm[0], NOW).await;
         // Second invite: B advertises a candidate-only relay; approved, never delivered.
         let invite2 = sa.invite_create(relays.clone(), 60, NOW).await.unwrap();
         let intro2 = sb

@@ -46,6 +46,23 @@ object NodeController {
     private lateinit var wifiDirect: WifiDirectTransport
     private var nativeFailure: String? = null
     private val history = EventHistory()
+    /** Old 0.3.26 card adds: public key to contact node ID, until first authenticated traffic or deletion. */
+    private val legacyMarks by lazy {
+        LegacyOneSidedStore(object : KeyValueStore {
+            private val prefs get() = app.getSharedPreferences("legacy_one_sided", 0)
+            override fun getString(key: String, default: String?): String? = prefs.getString(key, default)
+            @android.annotation.SuppressLint("ApplySharedPref")
+            override fun putString(key: String, value: String): Boolean = prefs.edit().putString(key, value).commit()
+            @android.annotation.SuppressLint("ApplySharedPref")
+            override fun putStrings(entries: Map<String, String>): Boolean =
+                prefs.edit().apply { entries.forEach { (k, v) -> putString(k, v) } }.commit()
+        })
+    }
+    @Volatile internal var legacyOneSidedMarks: Map<String, String> = emptyMap()
+        private set
+    /** Completed local pairings kept in memory until Done or until the screen is left; never on disk. */
+    @Volatile internal var recentCompleted: List<RecentCompleted> = emptyList()
+        private set
     /** Spent reply tokens in memory only: tells a double broadcast from a reply typed into a leftover notice. */
     private val spentReplies = NoticeReply.SpentReplies()
 
@@ -113,6 +130,7 @@ object NodeController {
         )
         GroupActionsNames.load(app)
         CheckPrefs.init(app)
+        legacyOneSidedMarks = legacyMarks.load()
         worker.submit {
             val prefs = securePrefs()
             // Until E-1 the app kept the ids of unconfirmed messages itself; the node's inbox row has the flag now.
@@ -454,10 +472,63 @@ object NodeController {
         if (response.optBoolean("ok")) {
             val events = response.getJSONObject("result").optJSONArray("events")
             synchronized(history) { history.addAll(events) }
+            var needPairSave = false
+            var completedKey: String? = null
             for (index in 0 until (events?.length() ?: 0)) {
                 val event = events?.optJSONObject(index) ?: continue
                 if (SecureSessions.triggersRefresh(event)) sessionsDirty = true
+                val details = event.optJSONObject("details") ?: JSONObject()
+                val name = event.optString("event")
+                // After every pairing event, save every row with contact_saved false and ack it.
+                if (name.startsWith("pair_") || name == "internet_pending_ready") needPairSave = true
+                when (name) {
+                    "pair_completed" -> {
+                        pairRevision++
+                        recentCompleted = CompletedPairs.add(recentCompleted, details)
+                        val key = details.optString("public_key")
+                        val contact = details.optString("contact")
+                        when (details.optString("kind")) {
+                            "internet_finished" -> {
+                                SafetyCodeMarks.markUncheckedIfAbsent(app, contact)
+                                val saved = ContactNames.read(app)[key]?.takeIf { it.isNotBlank() }
+                                val name = saved ?: details.optString("name").takeIf { it.isNotBlank() }
+                                if (ChatNotifications.connectedNoticeWanted(
+                                        contact, InviteOpenActivity.visibleContact,
+                                        InternetRequestsActivity.visibleContact,
+                                        FinishConnectingActivity.visibleContacts)) {
+                                    runCatching { ChatNotifications.connected(app, contact, name) }
+                                }
+                            }
+                            "local" -> SafetyCodeMarks.markChecked(app, contact)
+                            "local_finished" -> Unit // the repair path skips the 6 digits
+                            else -> Unit
+                        }
+                        if (key.isNotEmpty() && completedKey == null) {
+                            completedKey = key
+                        }
+                    }
+                    "pair_request_received", "pair_challenge_ready" -> pairRevision++
+                    "pair_two_phones_collision" -> {
+                        pairRevision++
+                        pairCollisionNewCode = pairEventHasNewInvite(details)
+                        pairCollisionSeq++
+                    }
+                    "pair_code_rotated" -> {
+                        pairRevision++
+                        pairRotatedNewCode = pairEventHasNewInvite(details)
+                        pairRotatedSeq++
+                    }
+                    "internet_pending_ready" -> {
+                        pairRevision++
+                        runCatching { ChatNotifications.pendingReady(app) }
+                    }
+                }
             }
+            if (needPairSave) {
+                val extra = completedKey?.let { ContactSaveRow(it, null, contactSaved = false) }
+                runCatching { runPairSavingPass(extra) }
+            }
+            runCatching { clearLegacyOneSidedForEvents(events) }
             // Notification work is best-effort. Never turn a successful network call into an error.
             if (running && events != null && events.length() > 0) {
                 val extras = runCatching { chats.onEvents(publicIdentity.getString("id"), events) }
@@ -511,6 +582,177 @@ object NodeController {
                 done(runCatching { native(command, payload) }.getOrDefault(failure))
             }
         } catch (_: RejectedExecutionException) { done(failure) }
+    }
+
+    /** The pairing commands of E-121 (`pair_*` contract), always off the main thread. */
+    internal fun pairAsk(command: String, payload: JSONObject = JSONObject(), done: (JSONObject) -> Unit) {
+        require(command.startsWith("pair_"))
+        val failure = JSONObject().put("ok", false).put("error", "failed")
+        try {
+            worker().execute {
+                done(runCatching { native(command, payload) }.getOrDefault(failure))
+            }
+        } catch (_: RejectedExecutionException) { done(failure) }
+    }
+
+    /**
+     * The pairing card name is the app's own name, never the general node name ("Android").
+     * Called synchronously on the worker right after every node start and before any code is made.
+     */
+    private fun pairSetOwnNameNow() {
+        if (!running) return
+        native("pair_set_own_name", JSONObject().put("name", ContactNames.own(app).orEmpty()))
+    }
+
+    /** Set the node's pairing card name off the main thread and answer on the main thread. */
+    internal fun pairSetOwnName(name: String? = ContactNames.own(app), done: () -> Unit = {}) {
+        val value = name.orEmpty()
+        val finish = { android.os.Handler(android.os.Looper.getMainLooper()).post { done() }; Unit }
+        try {
+            worker().execute {
+                if (running) native("pair_set_own_name", JSONObject().put("name", value))
+                finish()
+            }
+        } catch (_: RejectedExecutionException) { finish() }
+    }
+
+    /** Bumped when a pairing event or a saved-contact change may change a visible card. */
+    @Volatile var pairRevision = 0L
+        private set
+    /** Bumped on `pair_two_phones_collision` / `pair_code_rotated`, for a one-time notice. */
+    @Volatile var pairCollisionSeq = 0L
+        private set
+    @Volatile var pairRotatedSeq = 0L
+        private set
+    /** False when the event carried `new_invite_id: null`: no code was refreshed. */
+    @Volatile var pairCollisionNewCode = false
+        private set
+    @Volatile var pairRotatedNewCode = false
+        private set
+
+    private var pairSaveQueue: List<ContactSaveRow> = emptyList()
+    private var lastPairSaveAttempt = 0L
+
+    /** The app's own durable save of a paired contact, before `pair_saved`. Fails closed. */
+    private val pairContactStore = object : PairContactStore {
+        override fun save(publicKey: String, name: String?): Boolean {
+            if (publicKey.isEmpty()) return false
+            // Fail closed: if the node cannot say who is blocked, or cannot resolve this key, do not save.
+            val blocks = native("contact_blocks")
+            if (!blocks.optBoolean("ok")) return false
+            val blocked = ContactBlocks.parseBlockedIds(blocks)
+            val id = resolveKeys(JSONArray().put(publicKey)).firstOrNull()?.id ?: return false
+            if (id in blocked) return false
+            // The same path as addContact: validation, live pin, saved settings and mailbox labels.
+            val added = addContact(publicKey)
+            if (!added.optBoolean("ok")) return false
+            val savedArray = JSONObject(settings()).optJSONArray("contacts") ?: return false
+            val saved = (0 until savedArray.length()).mapNotNull { index ->
+                savedArray.optString(index, "").takeIf { it.isNotEmpty() }
+            }
+            if (publicKey !in saved) return false
+            // Only a name the person typed or saw and confirmed in the field is ever saved.
+            if (!name.isNullOrBlank()) {
+                val safe = PairNames.safeNameToSave(name, publicKey, saved,
+                    ContactNames.read(app), ContactNames.own(app))
+                if (safe != null && !ContactNames.save(app, publicKey, safe, now = true)) return false
+            }
+            return true
+        }
+
+        override fun acknowledge(publicKey: String): Boolean {
+            val reply = native("pair_saved", JSONObject().put("public_key", publicKey))
+            return reply.optBoolean("ok")
+        }
+    }
+
+    private fun markLegacyOneSidedNow(publicKey: String, contact: String, alreadyContact: Boolean) {
+        if (publicKey.isEmpty()) return
+        val events = synchronized(history) { history.all() }
+        val next = OneSidedMarks.withMark(legacyOneSidedMarks, publicKey, contact, alreadyContact, events)
+        if (next == legacyOneSidedMarks) return
+        if (legacyMarks.write(next)) {
+            legacyOneSidedMarks = next
+            pairRevision++
+        }
+    }
+
+    private fun clearLegacyOneSidedForEvents(events: JSONArray?) {
+        val current = legacyOneSidedMarks
+        if (current.isEmpty() || events == null || events.length() == 0) return
+        val next = OneSidedMarks.clearedBy(current, events)
+        if (next == current) return
+        if (legacyMarks.write(next)) {
+            legacyOneSidedMarks = next
+            pairRevision++
+        }
+    }
+
+    private fun clearLegacyOneSided(publicKey: String? = null, contact: String? = null) {
+        val current = legacyOneSidedMarks
+        val next = OneSidedMarks.remove(current,
+            publicKeys = setOfNotNull(publicKey?.takeIf { it.isNotEmpty() }),
+            contacts = setOfNotNull(contact?.takeIf { it.isNotEmpty() }))
+        if (next.size == current.size) return
+        if (legacyMarks.write(next)) {
+            legacyOneSidedMarks = next
+            pairRevision++
+        }
+    }
+
+    /**
+     * Saves every finishing/completed local row with `contact_saved:false` and then calls
+     * `pair_saved` for it. Runs on the worker. Never calls `pair_saved` before a save succeeded;
+     * repeating is safe. Returns the outcome and keeps a retry flag when anything failed.
+     */
+    private fun runPairSavingPass(extra: ContactSaveRow? = null, statusJson: JSONObject? = null,
+                                  retry: Boolean = false): SaveOutcome {
+        val reply = statusJson?.let { JSONObject().put("ok", true).put("result", it) }
+            ?: native("pair_status", JSONObject().put("qr_visible", false))
+        lastPairSaveAttempt = android.os.SystemClock.elapsedRealtime()
+        if (!reply.optBoolean("ok")) { pairSaveQueue = emptyList(); return SaveOutcome(0, 0, 0, 0) }
+        val status = reply.optJSONObject("result")?.let(PairStatus::parse) ?: PairStatus.EMPTY
+        val rows = if (retry) PairSaveRetry.rowsToRetry(status, pairSaveQueue)
+            else (ContactSaveRow.from(status) + listOfNotNull(extra))
+                .filter { it.publicKey.isNotEmpty() && !it.contactSaved }
+                .distinctBy { it.publicKey }
+        val outcome = PairContactSaver(pairContactStore).savePending(rows)
+        // A failed save retries later from fresh pair_status rows, so a deleted or blocked person is never saved.
+        pairSaveQueue = if (outcome.ok) emptyList() else rows
+        if (outcome.acknowledged > 0 || outcome.failed > 0) pairRevision++
+        return outcome
+    }
+
+    /**
+     * Save one contact in the app's own storage and then call `pair_saved`. [explicitName] is a
+     * name the person chose here (Confirm & add, Invite name) and replaces any earlier name;
+     * otherwise an existing saved name stays and the row's name fills only an empty one.
+     */
+    internal fun savePairedContact(publicKey: String, name: String?, explicitName: Boolean,
+                                   done: (Boolean) -> Unit = {}) {
+        if (publicKey.isEmpty()) { done(false); return }
+        try {
+            worker().execute {
+                val row = ContactSaveRow(publicKey, if (explicitName) name else null, false)
+                val outcome = PairContactSaver(pairContactStore).savePending(listOf(row))
+                if (!outcome.ok) pairSaveQueue = listOf(row)
+                if (outcome.acknowledged > 0 || outcome.failed > 0) pairRevision++
+                done(outcome.ok && outcome.acknowledged == 1)
+            }
+        } catch (_: RejectedExecutionException) { done(false) }
+    }
+
+    internal fun dismissRecentCompleted(publicKey: String) {
+        val next = CompletedPairs.dismiss(recentCompleted, publicKey)
+        if (next == recentCompleted) return
+        recentCompleted = next
+        pairRevision++
+    }
+
+    internal fun clearRecentCompleted() {
+        if (recentCompleted.isEmpty()) return
+        recentCompleted = emptyList()
+        pairRevision++
     }
 
     // delivery check (D-94)
@@ -662,6 +904,11 @@ object NodeController {
         TestingTelemetry.recordLanPeers(LanInput.parse(next).links) // testing telemetry (D-118)
         snapshot = next
         collectEvents()
+        // A save that failed earlier (disk full, killed process) is tried again later without a status poll.
+        if (running && pairSaveQueue.isNotEmpty() &&
+            android.os.SystemClock.elapsedRealtime() - lastPairSaveAttempt >= 5_000L) {
+            runCatching { runPairSavingPass(retry = true) }
+        }
         refreshSessions()
     }
 
@@ -884,11 +1131,12 @@ object NodeController {
         return synchronized(pending) { !pending.callbackDone }
     }
 
-    internal fun markRead(key: ChatKey, ids: Set<String>): Boolean {
+    internal fun markRead(key: ChatKey, ids: Set<String>, retained: List<String>? = null): Boolean {
         val owner = publicIdentity.optString("id")
+        if (owner.isEmpty()) return false
         return try {
             worker().execute {
-                if (owner == publicIdentity.optString("id")) chats.mark(owner, key, ids)
+                if (owner == publicIdentity.optString("id")) chats.mark(owner, key, ids, retained)
             }
             true
         } catch (_: RejectedExecutionException) { false }
@@ -1293,6 +1541,8 @@ object NodeController {
         val forget = JSONObject().put("command", "contact_forget").put("contact", id)
         val cancelled = native("request", forget)
         if (!cancelled.optBoolean("ok")) return cancelled
+        SafetyCodeMarks.remove(app, id)
+        ChatNotifications.cancelPendingConnected(app)
         val chat = native("personal_forget", JSONObject().put("contact", id))
         if (!chat.optBoolean("ok")) return chat
         val next = GroupActionsModel.settingsWithoutContact(JSONObject(settings()), key, id)
@@ -1327,6 +1577,9 @@ object NodeController {
      * ends when all of it was done.
      */
     private fun finishDeletion(id: String, key: String, node: Boolean = true): DeletionEnd {
+        clearLegacyOneSided(publicKey = key, contact = id)
+        SafetyCodeMarks.remove(app, id)
+        ChatNotifications.cancelPendingConnected(app)
         val apps = try { AppAccess.removeContact(app, id) } catch (_: Exception) { -1 }
         ContactNames.save(app, key, null, now = true)
         saveRestartState(restartState.answered(id), now = true)
@@ -1388,7 +1641,9 @@ object NodeController {
             }
         }
         else if (wasRunning) { running = native("start", old).optBoolean("ok") }
+        if (running) pairSetOwnNameNow()
         if (running) startInternet()
+        if (running) runCatching { runPairSavingPass() }
         if (running && bluetoothWanted) runCatching { listenAgain() }
         return result
     }
@@ -1481,7 +1736,9 @@ object NodeController {
                         if (running) asked?.let(wish::networkStarted)
                         if (running) { synchronized(history) { history.clear() }; sessionsDirty = true }
                         // Apps uninstalled while the network was stopped (or before the process started).
-                        if (running) { startInternet(); applyRemovedApps(); handOverLegacyLabelMap(); runCatching { finishDeletions() } }
+                        if (running) { pairSetOwnNameNow(); startInternet(); applyRemovedApps(); handOverLegacyLabelMap(); runCatching { finishDeletions() } }
+                        // E-121: after every node start, save and acknowledge any pairing rows the app never saved.
+                        if (running) runCatching { runPairSavingPass() }
                         // A start gives refused internet contact saves another try (review D-78 L2).
                         if (running) internetSave.clear()
                     }).also { if (running) asked?.let(::comeBack) }
@@ -1587,7 +1844,15 @@ object NodeController {
                         ?: error("Configure or redeem a mailbox relay first")
                     native("request", JSONObject(payload.toString()).put("command", operation).put("relay", relay))
                 }
-                "add_contact" -> addContact(payload.getString("public_key"))
+                "add_contact" -> {
+                    val key = payload.getString("public_key")
+                    addContact(key).also { response ->
+                        if (response.optBoolean("ok") && payload.optBoolean("legacy_one_sided")) {
+                            val added = response.optJSONObject("result")?.optBoolean("added", true) != false
+                            markLegacyOneSidedNow(key, payload.optString("contact"), alreadyContact = !added)
+                        }
+                    }
+                }
                 // Owner, 20 Dec 2026 (D-78): a contact connected over the internet is saved once active. Checked again here,
                 // after any delete or block queued before it, so a withdrawn binding is never saved back.
                 "save_internet_contact" -> saveInternetContact(payload.getString("public_key"))

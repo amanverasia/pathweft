@@ -713,12 +713,126 @@ impl State {
             .cloned()
             .collect()
     }
+    /// D-93 exception: this exact 64-byte key is an already SAVED contact (not an
+    /// internet_only temporary pin) and is not blocked.
+    pub(crate) fn internet_saved_contact(&self, key: PublicKey) -> bool {
+        let id = key.node_id();
+        if self.is_blocked(&id) {
+            return false;
+        }
+        let temporary = self.internet_only.lock().unwrap();
+        !temporary.contains(&id) && self.contact(&id) == Some(key)
+    }
+
+    /// D-142: may this key be pinned now? Stable codes let the app explain a full contact list
+    /// and keep the request/approval ready for a person to decide.
+    pub(crate) fn internet_pin_check(&self, key: PublicKey) -> Result<()> {
+        let id = key.node_id();
+        if self.contact(&id) == Some(key) {
+            return Ok(());
+        }
+        if self.public_relay {
+            bail!("blocked_or_conflict");
+        }
+        let blocks = self.blocks.lock().unwrap();
+        if blocks.contains(&id) {
+            bail!("blocked_or_conflict");
+        }
+        let contacts = self.contacts.read().unwrap();
+        if let Some(existing) = contacts.get(&id) {
+            if *existing == key {
+                return Ok(());
+            }
+            bail!("blocked_or_conflict");
+        }
+        if self.is_identity_conflict(key, &contacts) {
+            bail!("blocked_or_conflict");
+        }
+        if contacts.len() >= MAX_CONTACTS {
+            bail!("too_many_contacts");
+        }
+        Ok(())
+    }
+
+    /// Maya's side of a far-apart Approve: pin the requester immediately and enter
+    /// FinishingInternet (cleared only by Ravi's first real authenticated traffic or deletion).
+    pub(crate) fn internet_pair_finishing(&self, key: PublicKey) -> Result<()> {
+        let id = key.node_id();
+        if self.contact(&id) == Some(key) {
+            return Ok(());
+        }
+        if self.public_relay {
+            bail!("blocked or conflict");
+        }
+        {
+            let blocks = self.blocks.lock().unwrap();
+            if blocks.contains(&id) {
+                bail!("blocked or conflict");
+            }
+            let mut temporary = self.internet_only.lock().unwrap();
+            let mut contacts = self.contacts.write().unwrap();
+            if let Some(existing) = contacts.get(&id) {
+                if *existing == key {
+                    return Ok(());
+                }
+                bail!("blocked or conflict");
+            }
+            if self.is_identity_conflict(key, &contacts) {
+                bail!("blocked or conflict");
+            }
+            if contacts.len() >= MAX_CONTACTS {
+                bail!("too_many_contacts");
+            }
+            contacts.insert(id, key);
+            temporary.insert(id);
+        }
+        let _ = self.pair_clear_forgotten_if_unblocked(id);
+        if let Some(rt) = &self.discovery
+            && !self.is_blocked(&id)
+        {
+            rt.engine.lock().unwrap().add_contact(key);
+            if self.is_blocked(&id) {
+                rt.engine.lock().unwrap().remove_contact(key);
+            }
+        }
+        if self.sessions.is_some() && !self.is_blocked(&id) {
+            self.hello_wake.notify_one();
+        }
+        Ok(())
+    }
+
+    /// Ravi's phone verified and stored Maya's Approval: ReadyToFinishInternet exists now.
+    pub(crate) fn emit_internet_pending_ready(
+        &self,
+        pin: PublicKey,
+        invite_id: [u8; 32],
+        name: &str,
+    ) {
+        self.emit(
+            "internet_pending_ready",
+            json!({
+                "contact": pin.node_id(),
+                "public_key": pin,
+                "name": name,
+                "invite_id": hex::encode(invite_id),
+            }),
+        );
+    }
+
     pub(crate) fn attach_internet(
         self: &Arc<Self>,
         store: crate::internet::transport_store::TransportStore,
     ) {
         store.attach(self);
         *self.internet_store.lock().unwrap() = Some(store);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let state = self.clone();
+            handle.spawn(async move {
+                state.pair_sweep_forgotten_internet().await;
+                state.pair_apply_declines().await;
+                state.pair_auto_finish_ready().await;
+            });
+        }
     }
 
     pub(super) async fn internet_revoke(&self, id: NodeId, block: Option<bool>) -> Result<()> {
@@ -775,6 +889,16 @@ impl State {
 
     // Serialized with explicit adds. Only remove pins installed by this service.
     pub(crate) fn replace_internet_pins(&self, keys: Vec<PublicKey>) {
+        // Leave out blocked and forgotten keys before touching `internet_only` / `contacts`
+        // so lock order stays `blocks` / `forgotten` before `internet_only` -> `contacts`.
+        let forgotten = self.pair_forgotten_set();
+        let keys: Vec<PublicKey> = keys
+            .into_iter()
+            .filter(|k| {
+                let id = k.node_id();
+                !self.is_blocked(&id) && !forgotten.contains(&id)
+            })
+            .collect();
         let mut temporary = self.internet_only.lock().unwrap();
         let ids: HashSet<_> = keys.iter().map(|p| p.node_id()).collect();
         // Route maintenance may repeat. Skip the write lock when nothing changes.
@@ -813,6 +937,7 @@ impl State {
             }
         }
         drop(contacts);
+        drop(temporary);
         if let Some(rt) = &self.discovery {
             for key in removed {
                 if !self
@@ -881,6 +1006,23 @@ impl State {
                     .internet_log_rows()
                     .any(|e| e.message_id() == id && e.packet.destination == source))
     }
+    /// LOW f: a far-apart finish receipt carries the deterministic id of the invite whose
+    /// `FinishingInternet` row it clears, so it is not dropped for having no outbox target.
+    async fn pair_finish_receipt_matches(&self, source: NodeId, message_id: Uuid) -> bool {
+        let store = self.internet_store.lock().unwrap().clone();
+        let Some(store) = store else {
+            return false;
+        };
+        let now = crate::outbox::now_ms().map(|ms| ms / 1000).unwrap_or(0);
+        match store.finishing_internet_rows(now).await {
+            Ok(rows) => rows.iter().any(|row| {
+                row.public_key.node_id() == source
+                    && crate::node::pair::finish_receipt_id(row.invite_id) == message_id
+            }),
+            Err(_) => false,
+        }
+    }
+
     pub(super) fn internet_known(&self, source: NodeId, id: Uuid) -> Result<bool> {
         Ok(self
             .inbox
@@ -1035,15 +1177,21 @@ impl State {
                     Ok(())
                 }
             }
-            Payload::Text { .. } => self.accept_text(key, &packet, retry).await,
+            Payload::Text { .. } => {
+                self.accept_text(key, &packet, retry).await?;
+                Ok(())
+            }
             // delivery check (D-94): reserved-channel check texts before a session exists.
             Payload::AppText { ref channel, .. }
                 if self.check.hook2_allows() && check::is_check_channel(channel) =>
             {
-                self.accept_text(key, &packet, retry).await
+                self.accept_text(key, &packet, retry).await?;
+                Ok(())
             }
             Payload::Hello { id, hk_public } => {
-                self.accept_hello(key, &packet, retry, id, hk_public).await
+                self.accept_hello(key, &packet, retry, id, hk_public)
+                    .await?;
+                Ok(())
             }
             Payload::Secure { .. } => {
                 self.accept_secure_link(key, &packet, &body, retry, None)
@@ -1057,15 +1205,19 @@ impl State {
                 self.accept_reset(key, &packet, retry, failed_ratchet_pub, reason, hello_floor)
                     .await
             }
-            Payload::Receipt { message_id }
-                if retry.is_none() && self.internet_receipt_target(source, message_id) =>
-            {
-                self.accept_receipt_over(
-                    message_id,
-                    source,
-                    packet.id,
-                    Some(network_view::MoveOver::Internet),
-                )
+            Payload::Receipt { message_id } if retry.is_none() => {
+                if self.internet_receipt_target(source, message_id) {
+                    self.accept_receipt_over(
+                        message_id,
+                        source,
+                        packet.id,
+                        Some(network_view::MoveOver::Internet),
+                    )?;
+                    self.pair_real_contact_traffic(key, "receipt").await;
+                } else if self.pair_finish_receipt_matches(source, message_id).await {
+                    self.pair_real_contact_traffic(key, "receipt").await;
+                }
+                Ok(())
             }
             Payload::ReceiptRequest { message_id }
                 if retry.is_none()

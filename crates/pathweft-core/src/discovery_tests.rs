@@ -960,12 +960,587 @@ fn drop_label_does_not_revive_a_stale_heard_spare() {
     net.look(0, 1);
     net.advance(1_000);
     let current = net.nodes[0].d.routes[&destination];
+    // Heard on the current route, so the crossed-state swap must not touch it.
+    let fresh = net.send(1, 0);
+    assert_eq!(net.nodes[0].delivered.last(), Some(&fresh));
     net.advance(11_000);
     route_error_from(&mut net, 0, direct_a, current);
     assert!(
         !net.nodes[0].d.has_route(destination),
         "a stale spare is not revived by RouteError"
     );
+}
+
+/// Every label a node sends on must be open on the other side of that contact.
+fn assert_sending_labels_open(net: &Net, ids: &[NodeId; 2]) {
+    for (from, to) in [(0, 1), (1, 0)] {
+        let label = net.nodes[from]
+            .d
+            .routes
+            .get(&ids[to])
+            .unwrap_or_else(|| panic!("node {from} has no route to {to}"));
+        assert!(
+            net.nodes[to].d.labels.contains_key(label),
+            "node {from} sends on a label closed by {to}"
+        );
+    }
+}
+
+/// E-127: a crossed pair (each sends on a label the other only has as spare) straightens into
+/// one shared label within 10 s, for both node-id orders; traffic keeps working.
+#[test]
+fn crossed_pair_straightens_within_ten_seconds_both_id_orders() {
+    let (mut saw_smaller_0, mut saw_smaller_1) = (false, false);
+    for _ in 0..64 {
+        let mut net = Net::simple(2);
+        net.pin(0, 1);
+        net.connect(0, 1, LinkKind::Ble);
+        let ids = [net.nodes[0].id, net.nodes[1].id];
+        for n in [0, 1] {
+            net.input(
+                n,
+                Input::Want {
+                    destination: ids[1 - n],
+                },
+            );
+        }
+        net.drain();
+        net.advance(1_000);
+        assert_ne!(
+            net.nodes[0].d.routes[&ids[1]], net.nodes[1].d.routes[&ids[0]],
+            "setup must be crossed"
+        );
+        for (from, to) in [(0, 1), (1, 0)] {
+            let envelope = net.send(from, to);
+            assert_eq!(net.nodes[to].delivered.last(), Some(&envelope));
+        }
+        // The smaller id swaps after 2 s; traffic after that is on the shared label.
+        net.advance(3_000);
+        for (from, to) in [(0, 1), (1, 0)] {
+            let envelope = net.send(from, to);
+            assert_eq!(net.nodes[to].delivered.last(), Some(&envelope));
+        }
+        assert_eq!(
+            net.nodes[0].d.routes[&ids[1]], net.nodes[1].d.routes[&ids[0]],
+            "both phones share one label after the swap"
+        );
+        assert_eq!(
+            net.nodes[0].d.spares[&ids[1]],
+            net.nodes[1].d.spares[&ids[0]]
+        );
+        assert_sending_labels_open(&net, &ids);
+        if ids[0] < ids[1] {
+            saw_smaller_0 = true;
+        } else {
+            saw_smaller_1 = true;
+        }
+        if saw_smaller_0 && saw_smaller_1 {
+            break;
+        }
+    }
+    assert!(
+        saw_smaller_0 && saw_smaller_1,
+        "both node-id orders must be exercised"
+    );
+}
+
+/// E-127: once the smaller side straightens a crossed pair, the larger side must not cross it
+/// back after its 10 s wait when no traffic arrived in between.
+#[test]
+fn crossed_pair_that_straightened_stays_shared_when_quiet() {
+    let mut net = Net::simple(2);
+    net.pin(0, 1);
+    net.connect(0, 1, LinkKind::Ble);
+    let ids = [net.nodes[0].id, net.nodes[1].id];
+    for n in [0, 1] {
+        net.input(
+            n,
+            Input::Want {
+                destination: ids[1 - n],
+            },
+        );
+    }
+    net.drain();
+    net.advance(1_000);
+    assert_ne!(
+        net.nodes[0].d.routes[&ids[1]], net.nodes[1].d.routes[&ids[0]],
+        "setup must be crossed"
+    );
+    for (from, to) in [(0, 1), (1, 0)] {
+        let envelope = net.send(from, to);
+        assert_eq!(net.nodes[to].delivered.last(), Some(&envelope));
+    }
+    net.advance(3_000);
+    assert_eq!(
+        net.nodes[0].d.routes[&ids[1]], net.nodes[1].d.routes[&ids[0]],
+        "smaller side straightens after 2 s"
+    );
+    net.advance(8_000);
+    assert_eq!(
+        net.nodes[0].d.routes[&ids[1]], net.nodes[1].d.routes[&ids[0]],
+        "quiet pair stays shared after the larger side's 10 s wait"
+    );
+    assert_sending_labels_open(&net, &ids);
+}
+
+/// E-127: a crossed route label that was heard once and then went quiet still straightens.
+#[test]
+fn crossed_pair_straightens_after_a_stale_heard_route() {
+    let (mut saw_smaller, mut saw_larger) = (false, false);
+    for _ in 0..64 {
+        let mut net = Net::simple(2);
+        net.pin(0, 1);
+        net.connect(0, 1, LinkKind::Ble);
+        let ids = [net.nodes[0].id, net.nodes[1].id];
+        for n in [0, 1] {
+            net.input(
+                n,
+                Input::Want {
+                    destination: ids[1 - n],
+                },
+            );
+        }
+        net.drain();
+        net.advance(1_000);
+        let smaller = if ids[0] < ids[1] { 0 } else { 1 };
+        let larger = 1 - smaller;
+        let route = net.nodes[smaller].d.routes[&ids[larger]];
+        net.nodes[smaller]
+            .d
+            .labels
+            .get_mut(&route)
+            .unwrap()
+            .heard_at = Some(net.now);
+        // The route goes quiet while the spare is heard only later, from the contact.
+        net.advance(11_000);
+        let envelope = net.send(larger, smaller);
+        assert_eq!(net.nodes[smaller].delivered.last(), Some(&envelope));
+        net.advance(100);
+        assert_eq!(
+            net.nodes[0].d.routes[&ids[1]], net.nodes[1].d.routes[&ids[0]],
+            "a route heard once long ago still straightens"
+        );
+        assert_sending_labels_open(&net, &ids);
+        if smaller == 0 {
+            saw_smaller = true;
+        } else {
+            saw_larger = true;
+        }
+        if saw_smaller && saw_larger {
+            break;
+        }
+    }
+    assert!(
+        saw_smaller && saw_larger,
+        "both node-id orders must be exercised"
+    );
+}
+
+/// E-127: the responder to a relay Look on a live shared direct route keeps its route and
+/// stores the new answer as spare; both continue direct.
+#[test]
+fn shared_relay_look_keeps_reply_as_target_route() {
+    let mut net = Net::simple(3);
+    net.pin(0, 1);
+    let (direct_a, _) = net.connect(0, 1, LinkKind::Ble);
+    net.discover(0, 1);
+    let ids = [net.nodes[0].id, net.nodes[1].id];
+    let direct_label = net.nodes[0].d.routes[&ids[1]];
+    assert_eq!(net.nodes[1].d.routes[&ids[0]], direct_label);
+    let a_to_b = net.send(0, 1);
+    assert_eq!(net.nodes[1].delivered.last(), Some(&a_to_b));
+    let b_to_a = net.send(1, 0);
+    assert_eq!(net.nodes[0].delivered.last(), Some(&b_to_a));
+
+    net.connect(0, 2, LinkKind::Ble);
+    net.connect(2, 1, LinkKind::Ble);
+    net.advance(1_000);
+    net.mute.insert((0, direct_a));
+    net.look(0, 1);
+    net.advance(1_000);
+
+    assert_eq!(
+        net.nodes[1].d.routes[&ids[0]], direct_label,
+        "responder keeps the live shared route"
+    );
+    assert_eq!(
+        net.nodes[0].d.routes[&ids[1]], direct_label,
+        "requester keeps the live shared route"
+    );
+    assert_sending_labels_open(&net, &ids);
+    net.mute.remove(&(0, direct_a));
+    for (from, to) in [(0, 1), (1, 0)] {
+        let envelope = net.send(from, to);
+        assert_eq!(net.nodes[to].delivered.last(), Some(&envelope));
+    }
+}
+
+/// E-127 (3): a spare refused after a RouteError must not stay open.
+#[test]
+fn drop_label_refused_spare_closes_its_label() {
+    let mut net = Net::simple(2);
+    net.pin(0, 1);
+    let (direct_a, _) = net.connect(0, 1, LinkKind::Ble);
+    net.discover(0, 1);
+    let destination = net.nodes[1].id;
+    let old = net.nodes[0].d.routes[&destination];
+    let to_a = net.send(1, 0);
+    assert_eq!(net.nodes[0].delivered.last(), Some(&to_a));
+    net.look(0, 1);
+    net.advance(1_000);
+    let current = net.nodes[0].d.routes[&destination];
+    assert_ne!(current, old);
+    // Let the old label's heard time go stale, then RouteError on the current route.
+    net.advance(11_000);
+    route_error_from(&mut net, 0, direct_a, current);
+    assert!(!net.nodes[0].d.has_route(destination));
+    assert!(
+        !net.nodes[0].d.labels.contains_key(&old),
+        "the refused spare label must be closed"
+    );
+}
+
+/// E-127: a Look in the first 2 s of a crossed pair still loses nothing in either direction.
+#[test]
+fn look_in_first_two_seconds_of_crossed_pair_loses_nothing() {
+    let mut net = Net::simple(2);
+    net.pin(0, 1);
+    net.connect(0, 1, LinkKind::Ble);
+    let ids = [net.nodes[0].id, net.nodes[1].id];
+    for n in [0, 1] {
+        net.input(
+            n,
+            Input::Want {
+                destination: ids[1 - n],
+            },
+        );
+    }
+    net.drain();
+    net.advance(1_000);
+    for (from, to) in [(0, 1), (1, 0)] {
+        let envelope = net.send(from, to);
+        assert_eq!(net.nodes[to].delivered.last(), Some(&envelope));
+    }
+    net.advance(500);
+    net.look(0, 1);
+    net.advance(1_000);
+    assert_sending_labels_open(&net, &ids);
+    for (from, to) in [(0, 1), (1, 0)] {
+        let envelope = net.send(from, to);
+        assert_eq!(net.nodes[to].delivered.last(), Some(&envelope));
+    }
+}
+
+/// E-127: with an old peer (0.3.27 or 0.3.26 rule flags) the new phone straightens the crossed
+/// pair within 10 s, whichever side has the smaller id.
+#[test]
+fn crossed_pair_straightens_with_old_peer_both_id_orders() {
+    for legacy in [27_u8, 26_u8] {
+        let (mut saw_smaller, mut saw_larger) = (false, false);
+        for _ in 0..64 {
+            let mut net = Net::simple(2);
+            net.pin(0, 1);
+            net.connect(0, 1, LinkKind::Ble);
+            let ids = [net.nodes[0].id, net.nodes[1].id];
+            let new_node = if (saw_smaller && !saw_larger) || (!saw_smaller && saw_larger && false)
+            {
+                1
+            } else {
+                0
+            };
+            let old_node = 1 - new_node;
+            net.nodes[old_node].d.legacy = legacy;
+            for n in [0, 1] {
+                net.input(
+                    n,
+                    Input::Want {
+                        destination: ids[1 - n],
+                    },
+                );
+            }
+            net.drain();
+            net.advance(1_000);
+            for (from, to) in [(0, 1), (1, 0)] {
+                let envelope = net.send(from, to);
+                assert_eq!(net.nodes[to].delivered.last(), Some(&envelope));
+            }
+            // Keep the pair active while the larger side waits out its 10 s.
+            net.advance(8_000);
+            for (from, to) in [(0, 1), (1, 0)] {
+                let envelope = net.send(from, to);
+                assert_eq!(net.nodes[to].delivered.last(), Some(&envelope));
+            }
+            net.advance(2_000);
+            assert_eq!(
+                net.nodes[0].d.routes[&ids[1]], net.nodes[1].d.routes[&ids[0]],
+                "new phone straightened with old {legacy}"
+            );
+            assert_sending_labels_open(&net, &ids);
+            for (from, to) in [(0, 1), (1, 0)] {
+                let envelope = net.send(from, to);
+                assert_eq!(
+                    net.nodes[to].delivered.last(),
+                    Some(&envelope),
+                    "traffic after straighten old {legacy}"
+                );
+            }
+            if ids[new_node] < ids[old_node] {
+                saw_smaller = true;
+            } else {
+                saw_larger = true;
+            }
+            if saw_smaller && saw_larger {
+                break;
+            }
+        }
+        assert!(
+            saw_smaller && saw_larger,
+            "old {legacy}: both id orders must be exercised"
+        );
+    }
+}
+
+/// E-127 table check: for every N/27/26 pair, shared and crossed, after every Look and send a
+/// side never sends on a label the other side has closed.
+#[test]
+fn mixed_version_look_table_labels_stay_open() {
+    for a_legacy in [0_u8, 27, 26] {
+        for b_legacy in [0_u8, 27, 26] {
+            for crossed in [false, true] {
+                let mut net = Net::simple(3);
+                net.nodes[0].d.legacy = a_legacy;
+                net.nodes[1].d.legacy = b_legacy;
+                net.pin(0, 1);
+                let (direct_a, _) = net.connect(0, 1, LinkKind::Ble);
+                let ids = [net.nodes[0].id, net.nodes[1].id];
+                if crossed {
+                    for n in [0, 1] {
+                        net.input(
+                            n,
+                            Input::Want {
+                                destination: ids[1 - n],
+                            },
+                        );
+                    }
+                    net.drain();
+                    net.advance(1_000);
+                } else {
+                    net.discover(0, 1);
+                }
+                for (from, to) in [(0, 1), (1, 0)] {
+                    let envelope = net.send(from, to);
+                    assert_eq!(net.nodes[to].delivered.last(), Some(&envelope));
+                    assert_sending_labels_open(&net, &ids);
+                }
+                net.connect(0, 2, LinkKind::Ble);
+                net.connect(2, 1, LinkKind::Ble);
+                net.advance(1_000);
+                assert_sending_labels_open(&net, &ids);
+                net.mute.insert((0, direct_a));
+                net.look(0, 1);
+                net.advance(1_000);
+                assert_sending_labels_open(&net, &ids);
+                net.mute.remove(&(0, direct_a));
+                for (from, to) in [(0, 1), (1, 0)] {
+                    let envelope = net.send(from, to);
+                    assert_eq!(
+                        net.nodes[to].delivered.last(),
+                        Some(&envelope),
+                        "after Look A{a_legacy} B{b_legacy} crossed={crossed} from {from} to {to}"
+                    );
+                    assert_sending_labels_open(&net, &ids);
+                }
+                for (from, to) in [(0, 1), (1, 0)] {
+                    let envelope = net.send(from, to);
+                    assert_eq!(
+                        net.nodes[to].delivered.last(),
+                        Some(&envelope),
+                        "after direct restore A{a_legacy} B{b_legacy} crossed={crossed} from {from} to {to}"
+                    );
+                    assert_sending_labels_open(&net, &ids);
+                }
+            }
+        }
+    }
+}
+
+/// E-127: swap waits while a search or pending answer for that contact is running.
+#[test]
+fn crossed_swap_waits_for_running_search() {
+    let mut net = Net::simple(2);
+    net.pin(0, 1);
+    let (direct_a, _) = net.connect(0, 1, LinkKind::Ble);
+    let ids = [net.nodes[0].id, net.nodes[1].id];
+    for n in [0, 1] {
+        net.input(
+            n,
+            Input::Want {
+                destination: ids[1 - n],
+            },
+        );
+    }
+    net.drain();
+    net.advance(1_000);
+    for (from, to) in [(0, 1), (1, 0)] {
+        let envelope = net.send(from, to);
+        assert_eq!(net.nodes[to].delivered.last(), Some(&envelope));
+    }
+    let before = (
+        net.nodes[0].d.routes[&ids[1]],
+        net.nodes[1].d.routes[&ids[0]],
+    );
+    net.mute.insert((0, direct_a));
+    net.mute.insert((1, direct_a));
+    net.look(0, 1);
+    net.advance(2_000);
+    assert!(
+        net.nodes[0].d.is_searching(ids[1]),
+        "the search must still be running"
+    );
+    assert_eq!(
+        net.nodes[0].d.routes[&ids[1]], before.0,
+        "the searching node does not swap while its search runs"
+    );
+}
+
+/// E-127: a link that closes during the first 2 s leaves no route and no swap.
+#[test]
+fn link_gone_during_crossed_wait_makes_no_route() {
+    let mut net = Net::simple(2);
+    net.pin(0, 1);
+    let (direct_a, _) = net.connect(0, 1, LinkKind::Ble);
+    let ids = [net.nodes[0].id, net.nodes[1].id];
+    for n in [0, 1] {
+        net.input(
+            n,
+            Input::Want {
+                destination: ids[1 - n],
+            },
+        );
+    }
+    net.drain();
+    net.advance(1_000);
+    for (from, to) in [(0, 1), (1, 0)] {
+        let envelope = net.send(from, to);
+        assert_eq!(net.nodes[to].delivered.last(), Some(&envelope));
+    }
+    net.advance(500);
+    net.disconnect(0, direct_a);
+    net.advance(3_000);
+    assert!(!net.nodes[0].d.has_route(ids[1]));
+    assert!(!net.nodes[1].d.has_route(ids[0]));
+}
+
+/// E-127: the crossed swap only uses a spare on the same link as the route.
+#[test]
+fn crossed_swap_requires_spare_on_the_same_link() {
+    let mut net = Net::simple(2);
+    net.pin(0, 1);
+    let _ = net.connect(0, 1, LinkKind::Ble);
+    let ids = [net.nodes[0].id, net.nodes[1].id];
+    for n in [0, 1] {
+        net.input(
+            n,
+            Input::Want {
+                destination: ids[1 - n],
+            },
+        );
+    }
+    net.drain();
+    net.advance(1_000);
+    for (from, to) in [(0, 1), (1, 0)] {
+        let envelope = net.send(from, to);
+        assert_eq!(net.nodes[to].delivered.last(), Some(&envelope));
+    }
+    let spare = net.nodes[0].d.spares[&ids[1]];
+    let entry = net.nodes[0].d.labels.get_mut(&spare).unwrap();
+    if let Role::Endpoint { link, .. } = &mut entry.role {
+        *link = LinkId(999);
+    }
+    let before = net.nodes[0].d.routes[&ids[1]];
+    net.advance(3_000);
+    assert_eq!(
+        net.nodes[0].d.routes[&ids[1]], before,
+        "a spare on another link must not be swapped in"
+    );
+}
+
+/// E-127 (4): when make_room drops the old answer, on_reply must not enter it as a spare.
+#[test]
+fn on_reply_does_not_keep_a_make_room_dropped_old_answer() {
+    let mut net = Net::simple(2);
+    net.pin(0, 1);
+    let (link, _) = net.connect(0, 1, LinkKind::Ble);
+    let ids = [net.nodes[0].id, net.nodes[1].id];
+    // Only node 1 looks first, so node 0's route is its own answer (TowardRequester, unheard).
+    net.discover(1, 0);
+    let old = net.nodes[0].d.routes[&ids[1]];
+    assert!(net.nodes[0].d.labels[&old].heard_at.is_none());
+    // Fill node 0's local table; make_room can only give way with the old answer label.
+    let d = &mut net.nodes[0].d;
+    let mut n = 0_u128;
+    while d.labels.len() - 1 < MAX_LABELS_PER_NEIGHBOUR - 1 {
+        let role = Role::Relay {
+            toward_requester: LinkId(99),
+            toward_target: link,
+        };
+        let code = Code((n + 1).to_be_bytes());
+        n += 1;
+        if d.labels.contains_key(&code) {
+            continue;
+        }
+        d.labels.insert(code, LabelEntry::new(role, net.now));
+    }
+    net.look(0, 1);
+    net.advance(1_000);
+    let spare = net.nodes[0].d.spares.get(&ids[1]).copied();
+    assert!(
+        spare.is_none_or(|s| net.nodes[0].d.labels.contains_key(&s)),
+        "spare must stay open or not be kept: {spare:?}"
+    );
+}
+
+/// E-127: a route change during a Look must not close a label the contact still sends on.
+/// The old route label was heard from the contact a moment ago; a newer, never-heard spare
+/// must not cause it to be closed and answered with RouteError.
+#[test]
+fn look_route_change_keeps_a_recently_heard_old_route_label_open() {
+    let mut net = Net::simple(2);
+    net.pin(0, 1);
+    let _ = net.connect(0, 1, LinkKind::Ble);
+    let ids = [net.nodes[0].id, net.nodes[1].id];
+    net.discover(0, 1);
+    let old = net.nodes[0].d.routes[&ids[1]];
+    assert_eq!(net.nodes[1].d.routes[&ids[0]], old, "shared direct route");
+    let envelope = net.send(0, 1);
+    assert_eq!(net.nodes[1].delivered.last(), Some(&envelope));
+    assert!(net.nodes[1].d.labels[&old].heard_at.is_some());
+    // A newer old spare (never heard since install), then a new answer replaces node 1's route.
+    net.advance(100);
+    let spare = Code([0x5a; 16]);
+    let (link, peer, dir) = match &net.nodes[1].d.labels[&old].role {
+        Role::Endpoint { link, peer, dir } => (*link, *peer, *dir),
+        _ => panic!("endpoint role"),
+    };
+    let mut spare_entry = LabelEntry::new(Role::Endpoint { link, peer, dir }, net.now);
+    spare_entry.heard_at = None;
+    net.nodes[1].d.labels.insert(spare, spare_entry);
+    net.nodes[1].d.spares.insert(ids[0], spare);
+    let new_label = Code([0x77; 16]);
+    net.nodes[1].d.install_path(
+        net.now,
+        ids[0],
+        new_label,
+        Role::Endpoint { link, peer, dir },
+        (1, 1),
+    );
+    assert!(
+        net.nodes[1].d.labels.contains_key(&old),
+        "a recently heard route label stays open for the contact's traffic"
+    );
+    // Node 0 still sends on the old label until it learns the new one.
+    let envelope = net.send(0, 1);
+    assert_eq!(net.nodes[1].delivered.last(), Some(&envelope));
 }
 
 fn behind_one_neighbour(contacts: std::ops::Range<usize>) -> Net {

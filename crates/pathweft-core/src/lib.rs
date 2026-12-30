@@ -13,6 +13,7 @@ pub mod link;
 pub mod mailbox_invite;
 pub mod nearby;
 pub mod nearby_ask;
+pub mod pair;
 pub mod ratchet;
 mod router;
 mod secret_json;
@@ -95,6 +96,8 @@ pub enum Error {
     InvalidFeed(&'static str),
     #[error("invalid mailbox invite: {0}")]
     InvalidInvite(&'static str),
+    #[error("invalid pairing data: {0}")]
+    InvalidPair(&'static str),
     #[error("invalid payload: {0}")]
     Json(#[from] serde_json::Error),
 }

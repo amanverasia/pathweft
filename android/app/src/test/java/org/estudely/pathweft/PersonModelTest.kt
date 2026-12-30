@@ -65,8 +65,10 @@ class PersonModelTest {
                       starting: Boolean = false, code: PersonSafetyCode = PersonSafetyCode.Shown("66537 40946 69018 36066 19702 37685"),
                       sessions: SessionsView = SessionsView.DISABLED, apps: List<String>? = listOf("Weather Notes"),
                       times: NetworkTimes = this.times,
-                      internet: PersonInput.InternetCardInput? = null) =
-        PersonInput(anna, known, running, starting, reply, code, sessions, apps, now, times, internet = internet)
+                      internet: PersonInput.InternetCardInput? = null,
+                      safetyCode: SafetyCodeMarks.State? = null) =
+        PersonInput(anna, known, running, starting, reply, code, sessions, apps, now, times, internet = internet,
+            safetyCode = safetyCode)
 
     private fun screen(input: PersonInput) = PersonModel.build(input, PersonXmlTexts)
     private inline fun <reified T : PersonItem> PersonScreen.all() = items.filterIsInstance<T>()
@@ -611,8 +613,40 @@ class PersonModelTest {
         for (id in PersonPlural.values()) assertTrue(id.name, PersonXmlTexts.has("person_" + id.name.lowercase()))
         // Nothing in the file is left without a use, except what the activities write themselves.
         val used = PersonMsg.values().map { "person_" + it.name.lowercase() } + PersonPlural.values().map { "person_" + it.name.lowercase() }
-        assertEquals(setOf("person_back", "person_more", "person_people_title", "person_block_title", "person_unblock_title"),
+        assertEquals(setOf("person_back", "person_more", "person_people_title", "person_block_title", "person_unblock_title",
+            "person_safety_code_unavailable"),
             PersonXmlTexts.names() - used.toSet())
+    }
+
+    @Test fun blockErrorDoesNotShowThePersonAsUnblockedAndReadsTheRealStateAgain() {
+        assertTrue(blockedAfterChange("contact_block", true)!!)
+        // A block can be saved and still return an error: show blocked until the real state is read.
+        assertTrue(blockedAfterChange("contact_block", false)!!)
+        assertFalse(blockedAfterChange("contact_unblock", true)!!)
+        assertNull(blockedAfterChange("contact_unblock", false))
+        assertNull(blockedAfterChange("contact_rename", false))
+        val page = File("src/main/java/org/estudely/pathweft/PersonActivity.kt").readText()
+        assertTrue(page.contains("blockedAfterChange(operation, ok)"))
+        assertTrue(page.contains("if (!ok) refresh()"))
+    }
+
+    @Test fun safetyCodeMarkRowIsQuietAndOptionalAndAbsentForOlderContacts() {
+        val unchecked = screen(input(safetyCode = SafetyCodeMarks.State.UNCHECKED))
+        val row = unchecked.one<PersonItem.SafetyCodeMark>()
+        assertEquals("Safety code not checked yet", row.text)
+        assertEquals("Check", row.button)
+        assertEquals(PersonAction.CHECK_SAFETY_CODE, row.action)
+        val checked = screen(input(safetyCode = SafetyCodeMarks.State.CHECKED))
+        val done = checked.one<PersonItem.SafetyCodeMark>()
+        assertEquals("Safety code checked", done.text)
+        assertNull(done.button)
+        assertNull(done.action)
+        val older = screen(input(safetyCode = null))
+        assertTrue(older.all<PersonItem.SafetyCodeMark>().isEmpty())
+        // A blocked person shows no mark row either.
+        val blocked = screen(input(known = PersonInput.Known(key, "Anna", blocked = true, hasMailboxLabel = false),
+            safetyCode = SafetyCodeMarks.State.UNCHECKED))
+        assertTrue(blocked.all<PersonItem.SafetyCodeMark>().isEmpty())
     }
 
     @Test fun noTextGuessesWhetherThePersonIsAManOrAWoman() {

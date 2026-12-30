@@ -41,13 +41,19 @@ internal class MessageNotice(val token: String = UUID.randomUUID().toString()) {
         const val PREF = "message_notice"
 
         // Null values remove preferences. Consume the token in the same edit as the reads.
-        fun changes(saved: Map<String, *>, token: String, retained: (ChatKey) -> Set<String>?): Map<String, String?> {
+        fun changes(saved: Map<String, *>, token: String, retained: (ChatKey) -> Collection<String>?): Map<String, String?> {
             val covered = covered(saved[PREF] as? String, token) ?: return emptyMap()
             return buildMap {
                 put(PREF, null)
                 for ((key, ids) in covered) {
+                    val marker = ChatInbox.migrationKey(key)
+                    val already = saved[marker] == "1"
                     val previous = ChatInbox.ids(JSONArray(saved[key.storageKey] as? String ?: "[]"))
-                    put(key.storageKey, ChatInbox.updatedReads(key, previous, ids) { retained(key) ?: ids })
+                    val live = retained(key)
+                    val migration = ChatInbox.migratePersonalReads(key, previous, live?.toList(), already)
+                    if (migration.markMigrated) put(marker, "1")
+                    val kept = live?.toSet() ?: ids
+                    put(key.storageKey, ChatInbox.updatedReads(key, migration.reads, ids) { kept })
                 }
             }
         }
