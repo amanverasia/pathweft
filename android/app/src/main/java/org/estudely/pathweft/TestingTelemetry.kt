@@ -294,11 +294,6 @@ internal object TestingTelemetry {
         var p2pOk = 0
         var p2pFail = 0
         val wifiErrors = LinkedHashMap<String, Int>()
-        var relayConnects = 0
-        var relayDisconnects = 0
-        var relay429 = 0
-        var relayPubFail = 0
-        val relayQualify = LinkedHashMap<String, Int>()
 
         private fun incMap(map: LinkedHashMap<String, Int>, rawKey: String, delta: Int = 1) {
             val key = sanitizeKey(rawKey).ifEmpty { return }
@@ -374,12 +369,6 @@ internal object TestingTelemetry {
             incMap(wifiErrors, code)
         }
 
-        fun recordRelayConnect() = synchronized(lock) { relayConnects++ }
-        fun recordRelayDisconnect() = synchronized(lock) { relayDisconnects++ }
-        fun recordRelay429() = synchronized(lock) { relay429++ }
-        fun recordRelayPubFail() = synchronized(lock) { relayPubFail++ }
-        fun recordRelayQualify(code: String) = synchronized(lock) { incMap(relayQualify, code) }
-
         data class Snapshot(
             val bleAccepted: Int,
             val bleDialled: Int,
@@ -393,18 +382,12 @@ internal object TestingTelemetry {
             val p2pOk: Int,
             val p2pFail: Int,
             val wifiErrors: Map<String, Int>,
-            val relayConnects: Int,
-            val relayDisconnects: Int,
-            val relay429: Int,
-            val relayPubFail: Int,
-            val relayQualify: Map<String, Int>,
         ) {
             fun isEmpty(): Boolean =
                 bleAccepted == 0 && bleDialled == 0 && bleDialFail == 0 && bleShortDrop == 0 &&
                     blePeakLinks == 0 && bleErrors.isEmpty() && lanPeers == 0 &&
                     awareOk == 0 && awareFail == 0 && p2pOk == 0 && p2pFail == 0 &&
-                    wifiErrors.isEmpty() && relayConnects == 0 && relayDisconnects == 0 &&
-                    relay429 == 0 && relayPubFail == 0 && relayQualify.isEmpty()
+                    wifiErrors.isEmpty()
 
             fun toJson(): JSONObject = JSONObject()
                 .put("ble_accepted", bleAccepted)
@@ -419,11 +402,6 @@ internal object TestingTelemetry {
                 .put("p2p_ok", p2pOk)
                 .put("p2p_fail", p2pFail)
                 .put("wifi_errors", JSONObject().apply { wifiErrors.forEach { (k, v) -> put(k, v) } })
-                .put("relay_connects", relayConnects)
-                .put("relay_disconnects", relayDisconnects)
-                .put("relay_429", relay429)
-                .put("relay_pub_fail", relayPubFail)
-                .put("relay_qualify", JSONObject().apply { relayQualify.forEach { (k, v) -> put(k, v) } })
         }
 
         fun snapshot(): Snapshot = synchronized(lock) {
@@ -442,11 +420,6 @@ internal object TestingTelemetry {
                 p2pOk = p2pOk,
                 p2pFail = p2pFail,
                 wifiErrors = HashMap(wifiErrors),
-                relayConnects = relayConnects,
-                relayDisconnects = relayDisconnects,
-                relay429 = relay429,
-                relayPubFail = relayPubFail,
-                relayQualify = HashMap(relayQualify),
             )
         }
 
@@ -479,11 +452,6 @@ internal object TestingTelemetry {
             p2pOk = (p2pOk - sent.p2pOk).coerceAtLeast(0)
             p2pFail = (p2pFail - sent.p2pFail).coerceAtLeast(0)
             subMap(wifiErrors, sent.wifiErrors)
-            relayConnects = (relayConnects - sent.relayConnects).coerceAtLeast(0)
-            relayDisconnects = (relayDisconnects - sent.relayDisconnects).coerceAtLeast(0)
-            relay429 = (relay429 - sent.relay429).coerceAtLeast(0)
-            relayPubFail = (relayPubFail - sent.relayPubFail).coerceAtLeast(0)
-            subMap(relayQualify, sent.relayQualify)
         }
 
         fun resetAll() = synchronized(lock) {
@@ -503,11 +471,6 @@ internal object TestingTelemetry {
             p2pOk = 0
             p2pFail = 0
             wifiErrors.clear()
-            relayConnects = 0
-            relayDisconnects = 0
-            relay429 = 0
-            relayPubFail = 0
-            relayQualify.clear()
         }
     }
 
@@ -607,11 +570,6 @@ internal object TestingTelemetry {
     fun recordP2pOk() = radios.recordP2pOk()
     fun recordP2pFail(code: String? = null) = radios.recordP2pFail(code)
     fun recordWifiError(code: String) = radios.recordWifiError(code)
-    fun recordRelayConnect() = radios.recordRelayConnect()
-    fun recordRelayDisconnect() = radios.recordRelayDisconnect()
-    fun recordRelay429() = radios.recordRelay429()
-    fun recordRelayPubFail() = radios.recordRelayPubFail()
-    fun recordRelayQualify(code: String) = radios.recordRelayQualify(code)
 
     fun recordDozeEntry() { pendingDozeEntries.incrementAndGet() }
     fun recordBootRestore() { pendingBootRestores.incrementAndGet() }

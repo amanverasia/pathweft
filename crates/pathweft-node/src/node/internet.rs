@@ -115,14 +115,28 @@ impl Node {
 }
 
 impl State {
-    pub(crate) fn note_internet_move_out(&self, message_id: Uuid, contact: NodeId, test: bool) {
+    pub(crate) fn note_internet_move_out(
+        &self,
+        message_id: Uuid,
+        contact: NodeId,
+        envelope_id: Uuid,
+        test: bool,
+    ) {
+        let at_ms = outbox::now_ms().unwrap_or(0);
         self.view.moved_out(
             message_id,
             contact,
-            outbox::now_ms().unwrap_or(0),
+            at_ms,
             Some(network_view::MoveOver::Internet),
             test,
         );
+        // testing telemetry (E-131): remember the first way on the outbox row itself so a
+        // later receipt counts the delivery as internet, also after a restart.
+        let _ =
+            self.outbox
+                .lock()
+                .unwrap()
+                .note_internet_left(message_id, contact, envelope_id, at_ms);
     }
 
     pub(crate) fn install_group_endpoint(
@@ -668,12 +682,14 @@ impl State {
         if !self.group_due(row) {
             return Ok(false);
         }
+        let at_ms = outbox::now_ms().unwrap_or(0);
         self.with_boxes(|b| {
             b.internet_started(
                 row.group,
                 &row.message,
                 row.packet.destination,
                 row.packet.id,
+                at_ms,
             )
         })
     }

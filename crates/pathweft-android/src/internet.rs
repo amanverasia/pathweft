@@ -649,7 +649,15 @@ impl InternetHost {
         shared.inputs.get_mut().stopped_setup = stopped;
         shared.inputs.get_mut().stopped_loaded = true;
         let shared = Arc::new(shared);
-        let task = runtime.spawn(run(shared.clone(), service, store.clone(), root, limits));
+        let telemetry = node.telemetry_handle();
+        let task = runtime.spawn(run(
+            shared.clone(),
+            service,
+            store.clone(),
+            root,
+            limits,
+            telemetry,
+        ));
         Self {
             store,
             #[cfg(test)]
@@ -754,6 +762,7 @@ async fn run(
     store: TransportStore,
     root: PathBuf,
     limits: Arc<Mutex<Limits>>,
+    telemetry: pathweft_node::TelemetryHandle,
 ) {
     let mut checks = JoinSet::new();
 
@@ -977,10 +986,12 @@ async fn run(
                     let relay = relay.lab_connection();
                     let pool =
                         RelayPool::new(ConnectorMode::Direct, p.revision, facts.handle.clone());
+                    let telemetry = telemetry.clone();
                     checks.spawn(async move {
                         let result = qualify(&relay, pool.token(), Default::default(), at)
                             .await
                             .ok();
+                        telemetry.record_relay_qualification(result.as_ref());
                         drop(pool);
                         (url, p.revision, result)
                     });

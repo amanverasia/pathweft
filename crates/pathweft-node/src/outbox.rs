@@ -165,6 +165,8 @@ pub(crate) enum Over {
     Fixed,
     /// Left at the contact's mailbox on a relay.
     Mailbox,
+    /// Left over the internet relays (direct internet chat or a group copy).
+    Internet,
 }
 
 impl Left {
@@ -195,10 +197,18 @@ impl Left {
         }
     }
 
+    pub(crate) fn internet(at_ms: u64) -> Self {
+        Self {
+            at_ms,
+            over: Over::Internet,
+            hops: None,
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         match (self.over, self.hops) {
-            (Over::Fixed | Over::Mailbox, Some(_)) => {
-                bail!("a route set by hand or a mailbox has no hops")
+            (Over::Fixed | Over::Mailbox | Over::Internet, Some(_)) => {
+                bail!("a route set by hand, a mailbox or the internet has no hops")
             }
             (_, Some([fewest, most])) => ensure!(
                 fewest >= 1 && fewest <= most,
@@ -2856,13 +2866,13 @@ impl Outbox {
                 .is_none_or(|c| c.as_str() != crate::node::check::CHECK_CHANNEL))
         .then(|| {
             (
-                entry.left.map(|l| l.over),
+                entry.left,
                 (entry.created_at_ms > 0).then(|| now.saturating_sub(entry.created_at_ms)),
             )
         });
         self.commit(next)?;
-        if let (Some(telemetry), Some((over, latency))) = (&self.telemetry, dm_tel) {
-            telemetry.record_dm_delivered(over, latency);
+        if let (Some(telemetry), Some((left, latency))) = (&self.telemetry, dm_tel) {
+            telemetry.record_dm_delivered(left, latency);
         }
         Ok(true)
     }
@@ -3352,6 +3362,34 @@ impl Outbox {
         Ok((true, left_move))
     }
 
+    /// testing telemetry (E-131): an internet publication of this entry was accepted, so mark
+    /// how it first left this device (`internet`). Only the first way is kept.
+    pub(crate) fn note_internet_left(
+        &mut self,
+        message_id: Uuid,
+        contact: NodeId,
+        envelope_id: Uuid,
+        at_ms: u64,
+    ) -> Result<bool> {
+        let mut next = self.document.clone();
+        let Some(entry) = next.entries.iter_mut().find(|entry| {
+            entry.kind == EntryKind::Message
+                && entry.group_scope.is_none()
+                && entry.packet.id == envelope_id
+                && entry.message_id() == message_id
+                && entry.packet.destination == contact
+        }) else {
+            return Ok(false);
+        };
+        let before = entry.left;
+        entry.leaves(Some(Left::internet(at_ms)));
+        if entry.left == before {
+            return Ok(false);
+        }
+        self.commit(next)?;
+        Ok(true)
+    }
+
     /// A send that began (`begin_transmission`) but failed before a single byte was written goes
     /// back to the queue with the reason, so it is tried again as if it had not started. Use it
     /// only when nothing can have left the node; otherwise use [`Outbox::unconfirmed`].
@@ -3473,13 +3511,13 @@ impl Outbox {
                 .is_none_or(|c| c.as_str() != crate::node::check::CHECK_CHANNEL))
         .then(|| {
             (
-                entry.left.map(|l| l.over),
+                entry.left,
                 (entry.created_at_ms > 0).then(|| now.saturating_sub(entry.created_at_ms)),
             )
         });
         self.commit(next)?;
-        if let (Some(telemetry), Some((over, latency))) = (&self.telemetry, dm_tel) {
-            telemetry.record_dm_delivered(over, latency);
+        if let (Some(telemetry), Some((left, latency))) = (&self.telemetry, dm_tel) {
+            telemetry.record_dm_delivered(left, latency);
         }
         Ok(true)
     }
@@ -3494,13 +3532,26 @@ impl Outbox {
             return Ok(false);
         }
         let now = now_ms().ok();
-        history.change(source, |rows| {
+        let mut telemetry_row = None;
+        let changed = history.change(source, |rows| {
             for row in rows.iter_mut().filter(|row| row.message_id == id) {
                 row.state = DeliveryState::Delivered;
                 row.confirmed_ms = now;
+                telemetry_row = Some((
+                    row.left,
+                    now.and_then(|n| {
+                        (row.created_at_ms > 0).then(|| n.saturating_sub(row.created_at_ms))
+                    }),
+                ));
             }
             Ok(true)
-        })
+        })?;
+        if changed
+            && let (Some(telemetry), Some((left, latency))) = (&self.telemetry, telemetry_row)
+        {
+            telemetry.record_dm_delivered(left, latency);
+        }
+        Ok(changed)
     }
 
     pub fn query_attempt(&mut self, id: Uuid, now: u64, error: Option<Failure>) -> Result<bool> {

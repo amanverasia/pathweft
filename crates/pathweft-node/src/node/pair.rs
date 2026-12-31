@@ -51,6 +51,9 @@ const FALLBACK_OFFER_MS: u64 = 5_000;
 const DIGITS_VISIBLE_MS: u64 = 120_000;
 const CHALLENGE_TIMEOUT_MS: u64 = 120_000;
 const RETRY_INTERVAL_MS: u64 = 10_000;
+const AUTO_FINISH_BACKOFF_START_MS: u64 = 10_000;
+const AUTO_FINISH_BACKOFF_MAX_MS: u64 = 3_600_000;
+const AUTO_FINISH_SHORT_DUE_MS: u64 = 60_000;
 const RATE_WINDOW_MS: u64 = 60_000;
 const RATE_MAX_FRAMES: usize = 12;
 const INVITE_LIFETIME_MS: u64 = 86_400_000;
@@ -1105,6 +1108,12 @@ struct PairCounters {
     rotations: u64,
 }
 
+#[derive(Clone, Copy)]
+struct AutoFinishBackoff {
+    next_ms: u64,
+    delay_ms: u64,
+}
+
 struct PairInner {
     qr: Option<QrSession>,
     incoming: Option<IncomingSession>,
@@ -1138,6 +1147,11 @@ pub(crate) struct PairRuntime {
     #[cfg(test)]
     fail_next_pin: std::sync::atomic::AtomicBool,
     wall_skew_ms: AtomicI64,
+    auto_finish_backoff: Mutex<HashMap<NodeId, AutoFinishBackoff>>,
+    #[cfg(test)]
+    finish_attempts: AtomicU64,
+    #[cfg(test)]
+    delete_after_finish_commit: std::sync::atomic::AtomicBool,
     declines_lock: Mutex<()>,
     internet_apply: tokio::sync::Mutex<()>,
     op: Mutex<()>,
@@ -1206,7 +1220,12 @@ impl PairRuntime {
             fail_next_qr_rotate: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_next_pin: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            finish_attempts: AtomicU64::new(0),
+            #[cfg(test)]
+            delete_after_finish_commit: std::sync::atomic::AtomicBool::new(false),
             wall_skew_ms: AtomicI64::new(0),
+            auto_finish_backoff: Mutex::new(HashMap::new()),
             declines_lock: Mutex::new(()),
             internet_apply: tokio::sync::Mutex::new(()),
             op: Mutex::new(()),
@@ -2942,6 +2961,107 @@ impl State {
         }))
     }
 
+    /// One node tick for automatic finishes: retries every send-consent Approval that is still
+    /// stored as ready, without waiting for a screen or a status poll. Returns true while at least
+    /// one row still needs a retry. With `notify`, announces the fallback card once (startup).
+    async fn pair_finish_auto_pins(
+        self: &Arc<Self>,
+        store: &crate::internet::transport_store::TransportStore,
+        now: u64,
+        notify: bool,
+    ) -> bool {
+        let Ok(pins) = store.auto_ready_pins(now).await else {
+            return false;
+        };
+        let now_mono = self.pair.mono_ms();
+        let pin_ids: HashSet<NodeId> = pins.iter().map(|pin| pin.node_id()).collect();
+        self.pair
+            .auto_finish_backoff
+            .lock()
+            .unwrap()
+            .retain(|id, _| pin_ids.contains(id));
+        let forgotten = self.pair_forgotten_set();
+        let mut retry_soon = false;
+        for pin in pins {
+            let id = pin.node_id();
+            if let Some(next) = self.auto_finish_backoff_next(id)
+                && now_mono < next
+            {
+                retry_soon |= next.saturating_sub(now_mono) <= AUTO_FINISH_SHORT_DUE_MS;
+                continue;
+            }
+            match self.internet_pending_finish(pin).await {
+                Ok(_) => {
+                    self.auto_finish_backoff_clear(id);
+                }
+                Err(error) => {
+                    // Still ready: keep retrying a transient failure; a person must decide
+                    // (blocked, forgotten, full contact list, expired/unknown) does not.
+                    if self.internet_blocked(id) || forgotten.contains(&id) {
+                        self.auto_finish_backoff_clear(id);
+                        continue;
+                    }
+                    let Ok((invite_id, name, _)) = store.ready_info(pin, now).await else {
+                        self.auto_finish_backoff_clear(id);
+                        continue;
+                    };
+                    let permanent = matches!(
+                        error.to_string().as_str(),
+                        "blocked_or_conflict"
+                            | "too_many_contacts"
+                            | "not_on"
+                            | "expired"
+                            | "unknown_pending"
+                    );
+                    if permanent {
+                        self.auto_finish_backoff_clear(id);
+                    } else {
+                        let next = self.auto_finish_backoff_failed(id, now_mono);
+                        retry_soon |= next.saturating_sub(now_mono) <= AUTO_FINISH_SHORT_DUE_MS;
+                    }
+                    if notify {
+                        self.emit_internet_pending_ready(pin, invite_id, &name);
+                    }
+                }
+            }
+        }
+        retry_soon
+    }
+
+    fn auto_finish_backoff_next(&self, id: NodeId) -> Option<u64> {
+        self.pair
+            .auto_finish_backoff
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|entry| entry.next_ms)
+    }
+
+    fn auto_finish_backoff_failed(&self, id: NodeId, now_mono: u64) -> u64 {
+        let mut map = self.pair.auto_finish_backoff.lock().unwrap();
+        let delay = match map.get(&id) {
+            Some(entry) if now_mono >= entry.next_ms => entry
+                .delay_ms
+                .saturating_mul(2)
+                .min(AUTO_FINISH_BACKOFF_MAX_MS),
+            Some(entry) => entry.delay_ms,
+            None => AUTO_FINISH_BACKOFF_START_MS,
+        };
+        let next_ms = now_mono.saturating_add(delay);
+        map.insert(
+            id,
+            AutoFinishBackoff {
+                next_ms,
+                delay_ms: delay,
+            },
+        );
+        next_ms
+    }
+
+    fn auto_finish_backoff_clear(&self, id: NodeId) {
+        self.pair.auto_finish_backoff.lock().unwrap().remove(&id);
+    }
+
     /// D-142: finish approved requests that carry the person's send consent without another tap.
     /// Reuses internet_pending_finish (same pin, durable completed row, store transaction, event).
     /// Also repairs a crash after the internet store committed the finish but before the pin and
@@ -2951,22 +3071,8 @@ impl State {
             return;
         };
         let now = crate::outbox::now_ms().map(|ms| ms / 1000).unwrap_or(0);
-        let Ok(pins) = store.auto_ready_pins(now).await else {
-            return;
-        };
+        self.pair_finish_auto_pins(&store, now, true).await;
         let forgotten = self.pair_forgotten_set();
-        for pin in pins {
-            if self.internet_pending_finish(pin).await.is_err() {
-                // Leave the verified Approval ready for the old Finish connecting card.
-                let id = pin.node_id();
-                if !self.internet_blocked(id)
-                    && !forgotten.contains(&id)
-                    && let Ok((invite_id, name, _)) = store.ready_info(pin, now).await
-                {
-                    self.emit_internet_pending_ready(pin, invite_id, &name);
-                }
-            }
-        }
         // Crash repair: a finish already committed to the internet store (phase Accepted) but
         // whose in-memory pin/event may have been lost. Only unsaved durable completed rows count.
         let far_rows: Vec<(PublicKey, [u8; 32], String)> = {
@@ -3020,6 +3126,21 @@ impl State {
         }
     }
 
+    /// Retry an automatic finish whose Approval is already stored (for example after a transient
+    /// store failure). Driven by the pairing worker, never by an open page.
+    pub(crate) async fn pair_retry_auto_finish(self: &Arc<Self>) -> bool {
+        let Some(store) = self.pair_store() else {
+            return false;
+        };
+        let now = crate::outbox::now_ms().map(|ms| ms / 1000).unwrap_or(0);
+        self.pair_finish_auto_pins(&store, now, false).await
+    }
+
+    /// Wake the pairing worker so a failed automatic finish is tried again promptly.
+    pub(crate) fn wake_pair_auto_finish(&self) {
+        self.pair.wake.notify_one();
+    }
+
     fn emit_internet_finished(&self, public_key: PublicKey, invite_id: [u8; 32], name: &str) {
         self.emit(
             "pair_completed",
@@ -3066,11 +3187,16 @@ impl State {
         self: &Arc<Self>,
         public_key: PublicKey,
     ) -> Result<Value> {
+        #[cfg(test)]
+        self.pair.finish_attempts.fetch_add(1, Ordering::Relaxed);
         let Some(store) = self.pair_store() else {
             bail!("not_on");
         };
         let id = public_key.node_id();
-        if self.is_blocked(&id) || self.pair_forgotten_set().contains(&id) {
+        let forgotten = self
+            .pair_forgotten_set_checked()
+            .map_err(|_| anyhow!("store_failed"))?;
+        if self.is_blocked(&id) || forgotten.contains(&id) {
             bail!("blocked_or_conflict");
         }
         self.internet_pin_check(public_key)?;
@@ -3104,8 +3230,31 @@ impl State {
                 return Err(map_finish_error(error));
             }
         };
+        #[cfg(test)]
+        if self
+            .pair
+            .delete_after_finish_commit
+            .swap(false, Ordering::Relaxed)
+        {
+            let _ = self.contact_forget(id).await;
+        }
+        let bound = match store.snapshot(now).await {
+            Ok(snap) => snap
+                .bindings
+                .iter()
+                .any(|binding| binding.remote.identity == public_key),
+            // The finish is already committed; returning here would leave the person missing until a restart.
+            Err(_) => true,
+        };
+        if !bound {
+            if row_created {
+                let _ = self.pair_internet_completed_remove(public_key, invite_id);
+            }
+            bail!("blocked_or_conflict");
+        }
         self.internet_pair_finishing(public_key)
             .map_err(|error| anyhow!("{}", error))?;
+        self.auto_finish_backoff_clear(id);
         self.emit_internet_finished(public_key, invite_id, &name);
         self.queue_finish_receipt(public_key, invite_id);
         Ok(json!({
@@ -3124,6 +3273,7 @@ impl State {
         match store.cancel_pending(public_key, now).await {
             Ok(invite_id) => {
                 let _ = self.pair_internet_completed_remove(public_key, invite_id);
+                self.auto_finish_backoff_clear(id);
                 Ok(json!({
                     "cancelled": true,
                     "contact": id,
@@ -3213,6 +3363,7 @@ impl State {
     }
 
     pub(crate) fn pair_mark_forgotten(&self, id: NodeId) -> Result<()> {
+        self.auto_finish_backoff_clear(id);
         forgotten_add(&self.pair.forgotten_path, self.pair.owner, id)
     }
 
@@ -3231,11 +3382,14 @@ impl State {
         Ok(())
     }
 
-    pub(crate) fn pair_forgotten_set(&self) -> HashSet<NodeId> {
-        forgotten_list(&self.pair.forgotten_path, self.pair.owner)
-            .unwrap_or_default()
+    pub(crate) fn pair_forgotten_set_checked(&self) -> Result<HashSet<NodeId>> {
+        Ok(forgotten_list(&self.pair.forgotten_path, self.pair.owner)?
             .into_iter()
-            .collect()
+            .collect())
+    }
+
+    pub(crate) fn pair_forgotten_set(&self) -> HashSet<NodeId> {
+        self.pair_forgotten_set_checked().unwrap_or_default()
     }
 
     /// Finish any interrupted block/delete cleanup once the internet store attaches.
@@ -3255,6 +3409,7 @@ impl State {
     }
 
     pub(crate) async fn pair_forget_node(&self, id: NodeId) -> Result<()> {
+        self.auto_finish_backoff_clear(id);
         // Try every cleanup step even when one fails; return the first error.
         // Callers (contact_block/contact_forget) clear the forgotten marker only after every
         // cleanup step — including internet_revoke — has succeeded.
@@ -4783,7 +4938,8 @@ impl State {
 }
 
 impl State {
-    pub(crate) async fn pair_tick(&self) -> bool {
+    pub(crate) async fn pair_tick(self: &Arc<Self>) -> bool {
+        let retry_auto = self.pair_retry_auto_finish().await;
         self.pair_close_revoked_inboxes().await;
         if self
             .pair
@@ -4800,7 +4956,7 @@ impl State {
             .pair_tick_prepare(now_mono, now_wall, now_ms)
             .unwrap_or(false);
         if !has_work {
-            return false;
+            return retry_auto;
         }
         // M8: dial only when a send is due; first try already-live links.
         let live = self.pair_live_links_now();
@@ -5380,6 +5536,23 @@ impl State {
     }
 
     #[cfg(test)]
+    pub(crate) fn bump_forwarded_for_test(&self) {
+        self.counters.forwarded.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pair_finish_attempts_for_test(&self) -> u64 {
+        self.pair.finish_attempts.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pair_delete_after_finish_commit_for_test(&self) {
+        self.pair
+            .delete_after_finish_commit
+            .store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
     pub(crate) fn pair_pass_time(&self, ms: u64) {
         self.pair.mono_skew_ms.fetch_add(ms, Ordering::Relaxed);
         self.pair
@@ -5393,7 +5566,7 @@ impl State {
     }
 
     #[cfg(test)]
-    pub(crate) async fn pair_tick_now(&self) {
+    pub(crate) async fn pair_tick_now(self: &Arc<Self>) {
         self.pair_tick().await;
     }
 

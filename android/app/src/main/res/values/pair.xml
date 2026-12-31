@@ -102,8 +102,8 @@
     <string name="pair_ready_detail_unnamed">Your request was approved. Confirm the safety code to finish.</string>
     <string name="pair_ready_already_contact">This is already your contact. No code check is needed.</string>
 
-    <string name="pair_finishing_internet_detail">Approval sent. Completes once %1$s confirms the code and their phone replies.</string>
-    <string name="pair_finishing_internet_detail_unnamed">Approval sent. Completes once they confirm the code and their phone replies.</string>
+    <string name="pair_finishing_internet_detail">Approval sent. Completes once %1$s’s phone replies.</string>
+    <string name="pair_finishing_internet_detail_unnamed">Approval sent. Completes once their phone replies.</string>
 
     <string name="pair_share_title">Share link</string>
     <string name="pair_share_who">Who is this for? Only you see this.</string>
@@ -178,7 +178,7 @@
     <string name="pair_invite_compare">You can compare this with the person who sent it on a call or in person. If it differs, do not connect.</string>
     <string name="pair_invite_name">Name</string>
     <string name="pair_invite_send">Send connection request</string>
-    <string name="pair_invite_pending_note">Stays pending until both phones confirm.</string>
+    <string name="pair_invite_pending_note">They need to approve before you are connected.</string>
     <string name="pair_invite_ends">Ends in %1$s · Relays: %2$s</string>
     <string name="pair_invite_ends_no_relays">Ends in %1$s</string>
     <string name="pair_invite_ended">This invite has ended.</string>
@@ -186,8 +186,8 @@
     <string name="pair_invite_ends_unknown_no_relays">Expiry time not known.</string>
     <string name="pair_invite_sending">Sending connection request…</string>
     <string name="pair_invite_sent_title">Request sent</string>
-    <string name="pair_invite_sent_named">Waiting for %1$s to approve. They appear in your people when you both confirm.</string>
-    <string name="pair_invite_sent">Waiting for them to approve. They appear in your people when you both confirm.</string>
+    <string name="pair_invite_sent_named">Waiting for %1$s to approve. They are added to your people when they approve.</string>
+    <string name="pair_invite_sent">Waiting for them to approve. They are added to your people when they approve.</string>
     <string name="pair_invite_pending_cancel">Cancel request</string>
     <string name="pair_invite_sent_done">Done</string>
     <string name="pair_invite_confirm_code">Confirm the safety code</string>
@@ -203,14 +203,14 @@
     <string name="pair_request_approve">Approve</string>
     <string name="pair_request_finishing_title">Finishing · Waiting for %1$s’s phone</string>
     <string name="pair_request_finishing_title_unnamed">Finishing · Waiting for their phone</string>
-    <string name="pair_request_finishing_detail">Approval sent. Completes once %1$s confirms the code and their phone replies.</string>
-    <string name="pair_request_finishing_detail_unnamed">Approval sent. Completes once they confirm the code and their phone replies.</string>
-    <string name="pair_request_step_received">Request received &amp; code verified</string>
-    <string name="pair_request_step_waiting">Waiting for %1$s’s final confirmation</string>
-    <string name="pair_request_step_waiting_unnamed">Waiting for their final confirmation</string>
+    <string name="pair_request_finishing_detail">Approval sent. Completes once %1$s’s phone replies.</string>
+    <string name="pair_request_finishing_detail_unnamed">Approval sent. Completes once their phone replies.</string>
+    <string name="pair_request_step_received">Request received</string>
+    <string name="pair_request_step_waiting">Waiting for %1$s’s phone to reply</string>
+    <string name="pair_request_step_waiting_unnamed">Waiting for their phone to reply</string>
     <string name="pair_request_step_ready">Both phones connected &amp; ready</string>
-    <string name="pair_request_saved_waiting">%1$s is saved and shows “Waiting for their phone” until they finish.</string>
-    <string name="pair_request_saved_waiting_unnamed">They are saved and show “Waiting for their phone” until they finish.</string>
+    <string name="pair_request_saved_waiting">%1$s is saved and shows “Waiting for their phone” until their phone replies.</string>
+    <string name="pair_request_saved_waiting_unnamed">They are saved and show “Waiting for their phone” until their phone replies.</string>
     <string name="pair_request_approved">Approved. Waiting for %1$s’s phone.</string>
     <string name="pair_request_approved_unnamed">Approved. Waiting for their phone.</string>
     <string name="pair_request_declined">Declined. They are not told.</string>

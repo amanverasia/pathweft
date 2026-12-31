@@ -12296,6 +12296,7 @@ impl Node {
         // was in progress during the first stop cannot leave a runner call
         // running past shutdown (Low).
         self.state.direct_stop_all();
+        self.state.flush_telemetry_pending(); // testing telemetry (D-118, E-131)
         self.state.save_reached();
         self.state.nearby_save_at_stop().await;
         Ok(())

@@ -1318,6 +1318,51 @@ async fn group_internet_bidirectional_no_probe_and_duplicate() {
     sb.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_and_group_internet_deliveries_count_as_internet_way() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (a, b) = peers().await;
+    let relays = [Mock::new().await];
+    let (mut sender, mut receiver) = services(&a, &b, &relays, now);
+    sender
+        .enable(settings(&relays, Default::default()))
+        .await
+        .unwrap();
+    let id = queue_text(a.node(), b.id).await;
+    sender.sync().await.unwrap();
+    receiver
+        .enable(settings(&relays, Default::default()))
+        .await
+        .unwrap();
+    wait_for(|| owner_state(a.node(), id) == "delivered").await;
+    sender.sync().await.unwrap();
+    {
+        let telemetry = &a.node().state.check.telemetry;
+        assert_eq!(telemetry.dm_delivered.load(Relaxed), 1);
+        assert_eq!(telemetry.dm_by_path[3].load(Relaxed), 1); // internet
+        assert_eq!(telemetry.dm_by_path[4].load(Relaxed), 0); // other
+    }
+
+    hold_starts(&[&a, &b]);
+    let group = offline_group(&a, &[&b]).await;
+    wait_for(|| a.node().state.internet_group(group, b.id)).await;
+    let group_id = gm::send(&a, group, "over the internet").await;
+    wait_for(|| {
+        gm::delivery_states(&gm::futures_free_outbox(&a, group), &group_id)
+            .iter()
+            .any(|(_, state)| state == "delivered")
+    })
+    .await;
+    {
+        let telemetry = &a.node().state.check.telemetry;
+        assert_eq!(telemetry.grp_delivered.load(Relaxed), 1);
+        assert_eq!(telemetry.grp_by_path[3].load(Relaxed), 1); // internet
+        assert_eq!(telemetry.grp_by_path[4].load(Relaxed), 0); // other
+    }
+    receiver.stop().await;
+    sender.stop().await;
+}
+
 #[tokio::test]
 async fn group_internet_nine_members_stay_local() {
     let mut a = Peer::new("owner");

@@ -153,6 +153,8 @@ pub struct TransportStore {
     pub(super) offer_policy: Arc<Mutex<super::offers::OfferPolicy>>,
     #[cfg(any(test, feature = "test-support"))]
     pub(super) group_delay: Option<u64>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) descriptor_mode: Arc<std::sync::atomic::AtomicU8>,
 }
 impl TransportStore {
     /// Root must be private and dedicated to internet state (including journal).
@@ -182,6 +184,8 @@ impl TransportStore {
             offer_policy: Arc::new(Mutex::new(Default::default())),
             #[cfg(any(test, feature = "test-support"))]
             group_delay: None,
+            #[cfg(any(test, feature = "test-support"))]
+            descriptor_mode: Arc::new(std::sync::atomic::AtomicU8::new(1)),
         }
     }
     /// E-121: point internet invite consumption at the node's shared `<state>/pair-invites.json`
@@ -210,6 +214,21 @@ impl TransportStore {
     }
     pub(super) fn capabilities(&self) -> u16 {
         if self.internet_groups { 3 } else { 1 }
+    }
+    pub(super) fn descriptor_mode(&self) -> u8 {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.descriptor_mode.load(Ordering::Relaxed)
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        {
+            1
+        }
+    }
+    /// Test only: issue descriptors with another mode (for the mode-2 refusal test).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_descriptor_mode_for_test(&self, mode: u8) {
+        self.descriptor_mode.store(mode, Ordering::Relaxed);
     }
     pub(crate) fn attach(&self, node: &Arc<crate::node::State>) {
         *self.queue.node.lock().unwrap() = Arc::downgrade(node);

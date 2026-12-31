@@ -5505,7 +5505,14 @@ fn telemetry_empty_report_omits_telemetry_key() {
     let store = TelemetryStore::default();
     let counters = TelemetryCounters::default();
     let engine = EngineSnapshot::default();
-    let (value, _) = build_telemetry_report(&store, &counters, &engine, 0, "2026-12-25");
+    let (value, _) = build_telemetry_report(
+        &store,
+        &counters,
+        &engine,
+        0,
+        "2026-12-25",
+        &TelemetrySnapshot::default(),
+    );
     assert!(value.is_none());
 }
 
@@ -5542,7 +5549,14 @@ fn telemetry_16kib_trimming_order_marks_exits_crashes() {
     }
     let counters = TelemetryCounters::default();
     let engine = EngineSnapshot::default();
-    let (value, _) = build_telemetry_report(&store, &counters, &engine, 0, "2026-12-25");
+    let (value, _) = build_telemetry_report(
+        &store,
+        &counters,
+        &engine,
+        0,
+        "2026-12-25",
+        &TelemetrySnapshot::default(),
+    );
     let value = value.unwrap();
     let bytes = serde_json::to_vec(&value).unwrap();
     assert!(
@@ -5730,4 +5744,360 @@ async fn telemetry_check_channel_excluded_from_message_counters() {
     );
     a.stop().await;
     b.stop().await;
+}
+
+// --- E-131: persistent message/relay counters and way mapping --------------------------------
+
+fn test_left(over: crate::outbox::Over, hops: Option<[u8; 2]>) -> crate::outbox::Left {
+    crate::outbox::Left {
+        at_ms: 1,
+        over,
+        hops,
+    }
+}
+
+fn open_put_report(next: &Value) -> Value {
+    use base64::Engine as _;
+    let sealed = base64::engine::general_purpose::STANDARD
+        .decode(next["bytes_base64"].as_str().unwrap())
+        .unwrap();
+    let plain = Identity::from_seed(OWNER_SEED)
+        .unwrap()
+        .open_anonymous(&sealed)
+        .unwrap();
+    serde_json::from_slice(&plain).unwrap()
+}
+
+#[test]
+fn telemetry_way_latency_hops_and_relay_counters_in_report() {
+    use crate::internet::qualify::Qualification;
+    use crate::outbox::Over;
+    use std::sync::atomic::Ordering::Relaxed;
+    let counters = Arc::new(TelemetryCounters::default());
+    let handle = TelemetryHandle::new(Arc::clone(&counters));
+    counters.record_dm_sent();
+    counters.record_dm_sent();
+    // Nearby Bluetooth (one hop), local Wi-Fi (multi-hop), internet, and other (fixed route).
+    counters.record_dm_delivered(Some(test_left(Over::Bluetooth, Some([1, 1]))), Some(1_000));
+    counters.record_dm_delivered(Some(test_left(Over::Lan, Some([1, 3]))), Some(6_000));
+    counters.record_dm_delivered(Some(test_left(Over::Internet, None)), Some(31_000));
+    counters.record_dm_delivered(Some(test_left(Over::Fixed, None)), Some(400_000));
+    counters.record_dm_expired(Some("no_route"));
+    counters.record_grp_sent(3);
+    counters.record_grp_delivered(Some(test_left(Over::Bluetooth, Some([1, 1]))), Some(2_000));
+    counters.record_grp_expired(Some("receipt_timeout"));
+    handle.record_relay_connect();
+    handle.record_relay_connect();
+    handle.record_relay_disconnect();
+    handle.record_relay_429();
+    handle.record_relay_pub_fail();
+    handle.record_relay_qualification(Some(&Qualification::Open));
+    handle.record_relay_qualification(Some(&Qualification::AuthOneKey));
+    handle.record_relay_qualification(Some(&Qualification::Refused(
+        "wss://secret-relay.example/ blocked".into(),
+    )));
+    handle.record_relay_qualification(Some(&Qualification::Unreadable(
+        "restricted wss://secret-relay.example/".into(),
+    )));
+    handle.record_relay_qualification(Some(&Qualification::NotStored));
+    handle.record_relay_qualification(None);
+
+    let snapshot = counters.take_live();
+    let store = TelemetryStore::default();
+    let engine = EngineSnapshot::default();
+    let (value, _) = build_telemetry_report(&store, &counters, &engine, 0, "2026-12-25", &snapshot);
+    let value = value.unwrap();
+    let messages = &value["messages"];
+    assert_eq!(messages["dm_sent"], json!(2));
+    assert_eq!(messages["dm_delivered"], json!(4));
+    assert_eq!(messages["dm_expired"], json!(1));
+    assert_eq!(messages["dm_fail"]["no_route"], json!(1));
+    assert_eq!(
+        messages["dm_by_path"],
+        json!({"bluetooth": 1, "lan": 1, "direct_wifi": 0, "internet": 1, "other": 1})
+    );
+    assert_eq!(
+        messages["dm_latency"],
+        json!({"lt5s": 1, "5_30s": 1, "30s_5m": 1, "5_60m": 1, "gt1h": 0})
+    );
+    assert_eq!(messages["dm_hops"], json!({"one": 1, "multi": 3}));
+    assert_eq!(messages["grp_sent"], json!(3));
+    assert_eq!(messages["grp_delivered"], json!(1));
+    assert_eq!(messages["grp_expired"], json!(1));
+    assert_eq!(messages["grp_by_path"]["bluetooth"], json!(1));
+    assert_eq!(messages["grp_latency"]["lt5s"], json!(1));
+    assert_eq!(messages["grp_fail"]["receipt_timeout"], json!(1));
+    let radios = &value["radios"];
+    assert_eq!(radios["relay_connects"], json!(2));
+    assert_eq!(radios["relay_disconnects"], json!(1));
+    assert_eq!(radios["relay_429"], json!(1));
+    assert_eq!(radios["relay_pub_fail"], json!(1));
+    // Only fixed outcome codes; no relay address or free reason text becomes a key.
+    assert_eq!(
+        radios["relay_qualify"],
+        json!({
+            "open": 1,
+            "auth_one_key": 1,
+            "refused": 1,
+            "unreadable": 1,
+            "not_stored": 1,
+            "error": 1
+        })
+    );
+    let serialized = value.to_string();
+    assert!(!serialized.contains("secret-relay"), "{serialized}");
+    assert!(!serialized.contains("blocked"), "{serialized}");
+    assert!(!serialized.contains("restricted"), "{serialized}");
+    // Taking the live snapshot cleared the live counters; the report is the only holder.
+    assert_eq!(counters.dm_sent.load(Relaxed), 0);
+    assert_eq!(counters.relay_connects.load(Relaxed), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn telemetry_switch_on_sends_no_engine_counts_from_while_off() {
+    let mut a = TestNode::new("A");
+    a.start(&[]).await;
+    a.set_now_today(3_600);
+    for _ in 0..5 {
+        a.state().bump_forwarded_for_test();
+    }
+    a.set_on(true).await;
+    a.drain_reports().await;
+    for _ in 0..2 {
+        a.state().bump_forwarded_for_test();
+    }
+    a.state().check.telemetry.record_dm_sent();
+    assert_eq!(a.send_now_outcome().await, "made");
+    let next = a.node().check_next_upload().await;
+    let report = open_put_report(&next);
+    assert_eq!(report["telemetry"]["engine"]["forwarded"], json!(2));
+    assert_eq!(report["telemetry"]["messages"]["dm_sent"], json!(1));
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn telemetry_counters_survive_a_node_restart_and_report_takes_them_once() {
+    use crate::outbox::Over;
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut a = TestNode::new("A");
+    a.start(&[]).await;
+    a.set_now_today(3_600);
+    a.set_on(true).await;
+    a.drain_reports().await;
+    {
+        let telemetry = &a.state().check.telemetry;
+        telemetry.record_dm_sent();
+        telemetry.record_dm_delivered(Some(test_left(Over::Mailbox, None)), Some(6_000));
+        telemetry.record_dm_expired(Some("no_route"));
+        telemetry.record_grp_sent(2);
+        telemetry.record_grp_delivered(Some(test_left(Over::Lan, Some([1, 1]))), Some(1_000));
+        a.state().telemetry_handle().record_relay_connect();
+        a.state()
+            .telemetry_handle()
+            .record_relay_qualification(Some(&crate::internet::qualify::Qualification::Open));
+    }
+    a.pass().await; // the 5 s check pass moves live counters into the saved snapshot
+    {
+        let inner = a.state().check.inner.lock().unwrap();
+        let unreported = &inner.stored.telemetry.unreported;
+        assert_eq!(unreported.dm_sent, 1);
+        assert_eq!(unreported.dm_delivered, 1);
+        assert_eq!(unreported.dm_by_path[3], 1); // internet (mailbox)
+        assert_eq!(unreported.dm_latency[1], 1); // 5_30s
+        assert_eq!(unreported.relay_connects, 1);
+        assert_eq!(unreported.relay_qualify.get("open"), Some(&1));
+    }
+    a.stop().await;
+    // A restart keeps the saved unreported counters without clearing or doubling them.
+    a.start(&[]).await;
+    a.set_now_today(3_600);
+    let telemetry = &a.state().check.telemetry;
+    assert_eq!(telemetry.dm_sent.load(Relaxed), 0);
+    assert_eq!(telemetry.relay_connects.load(Relaxed), 0);
+    {
+        let inner = a.state().check.inner.lock().unwrap();
+        let unreported = &inner.stored.telemetry.unreported;
+        assert_eq!(unreported.dm_sent, 1);
+        assert_eq!(unreported.dm_delivered, 1);
+        assert_eq!(unreported.dm_expired, 1);
+        assert_eq!(unreported.dm_by_path[3], 1);
+        assert_eq!(unreported.dm_latency[1], 1);
+        assert_eq!(unreported.grp_sent, 2);
+        assert_eq!(unreported.grp_delivered, 1);
+        assert_eq!(unreported.grp_by_path[1], 1);
+        assert_eq!(unreported.relay_connects, 1);
+        assert_eq!(unreported.relay_qualify.get("open"), Some(&1));
+    }
+    assert_eq!(a.send_now_outcome().await, "made");
+    // The report now holds the counts; unreported is zero in the same state save.
+    {
+        let inner = a.state().check.inner.lock().unwrap();
+        assert!(inner.stored.telemetry.unreported.is_zero());
+        assert_eq!(inner.stored.reports.len(), 1);
+    }
+    let next = a.node().check_next_upload().await;
+    let report = open_put_report(&next);
+    assert_eq!(report["telemetry"]["messages"]["dm_sent"], json!(1));
+    assert_eq!(
+        report["telemetry"]["messages"]["dm_by_path"]["internet"],
+        json!(1)
+    );
+    assert_eq!(
+        report["telemetry"]["messages"]["dm_latency"]["5_30s"],
+        json!(1)
+    );
+    assert_eq!(report["telemetry"]["radios"]["relay_connects"], json!(1));
+    assert_eq!(
+        report["telemetry"]["radios"]["relay_qualify"]["open"],
+        json!(1)
+    );
+    // Accepting it leaves nothing to report again.
+    a.node()
+        .check_uploaded(Some(next["id"].as_str().unwrap().to_owned()), false, true)
+        .unwrap();
+    assert!(a.report_ids().is_empty());
+    assert_eq!(telemetry.dm_sent.load(Relaxed), 0);
+    assert_eq!(a.send_now_outcome().await, "nothing_new");
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn telemetry_failed_upload_keeps_counts_and_accepted_upload_clears_them_once() {
+    use crate::outbox::Over;
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut a = TestNode::new("A");
+    a.start(&[]).await;
+    a.set_now_today(3_600);
+    a.set_on(true).await;
+    a.drain_reports().await;
+    a.state().check.telemetry.record_dm_sent();
+    a.state()
+        .check
+        .telemetry
+        .record_dm_delivered(Some(test_left(Over::Bluetooth, Some([1, 1]))), Some(1_000));
+    assert_eq!(a.send_now_outcome().await, "made");
+    let next = a.node().check_next_upload().await;
+    let id = next["id"].as_str().unwrap().to_owned();
+    let report = open_put_report(&next);
+    assert_eq!(report["telemetry"]["messages"]["dm_sent"], json!(1));
+    assert_eq!(report["telemetry"]["messages"]["dm_delivered"], json!(1));
+    {
+        let inner = a.state().check.inner.lock().unwrap();
+        assert!(inner.stored.telemetry.unreported.is_zero());
+        assert_eq!(inner.stored.reports.len(), 1);
+    }
+    // A failed upload keeps the same report and its counts for a retry, without counting again.
+    a.node()
+        .check_uploaded(Some(id.clone()), false, false)
+        .unwrap();
+    assert_eq!(a.report_ids(), std::slice::from_ref(&id));
+    a.stop().await;
+    a.start(&[]).await;
+    a.set_now_today(3_600);
+    let next = a.node().check_next_upload().await;
+    assert_eq!(next["id"].as_str(), Some(id.as_str()));
+    let report = open_put_report(&next);
+    assert_eq!(report["telemetry"]["messages"]["dm_sent"], json!(1));
+    assert_eq!(report["telemetry"]["messages"]["dm_delivered"], json!(1));
+    // Accepting the upload drops the report; the counts were already cleared at build time.
+    a.node().check_uploaded(Some(id), false, true).unwrap();
+    assert!(a.report_ids().is_empty());
+    assert_eq!(a.state().check.telemetry.dm_sent.load(Relaxed), 0);
+    {
+        let inner = a.state().check.inner.lock().unwrap();
+        assert!(inner.stored.telemetry.unreported.is_zero());
+    }
+    match a.send_now_outcome().await.as_str() {
+        "nothing_new" => {}
+        "made" => {
+            // Any later report has none of the accepted counts.
+            let next = a.node().check_next_upload().await;
+            let report = open_put_report(&next);
+            assert!(report["telemetry"].get("messages").is_none(), "{report}");
+            assert!(report["telemetry"].get("radios").is_none(), "{report}");
+            a.node()
+                .check_uploaded(Some(next["id"].as_str().unwrap().to_owned()), false, true)
+                .unwrap();
+        }
+        outcome => panic!("unexpected outcome {outcome}"),
+    }
+
+    // Two reports built before either is accepted never carry the same count twice.
+    a.state().check.telemetry.record_dm_sent();
+    assert_eq!(a.send_now_outcome().await, "made");
+    a.state().check.telemetry.record_dm_sent();
+    assert_eq!(a.send_now_outcome().await, "made");
+    let ids = a.report_ids();
+    assert_eq!(ids.len(), 2);
+    let mut seen = Vec::new();
+    for id in &ids {
+        let next = a.node().check_next_upload().await;
+        assert_eq!(next["id"].as_str(), Some(id.as_str()));
+        let report = open_put_report(&next);
+        seen.push(report["telemetry"]["messages"]["dm_sent"].as_u64().unwrap());
+        a.node()
+            .check_uploaded(Some(id.clone()), false, true)
+            .unwrap();
+    }
+    assert_eq!(seen, [1, 1]);
+    assert!(a.report_ids().is_empty());
+    {
+        let inner = a.state().check.inner.lock().unwrap();
+        assert!(inner.stored.telemetry.unreported.is_zero());
+    }
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn telemetry_build_failure_keeps_counters() {
+    use crate::outbox::Over;
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut a = TestNode::new("A");
+    a.start(&[]).await;
+    a.set_now_today(3_600);
+    a.set_on(true).await;
+    a.drain_reports().await;
+    a.state().check.telemetry.record_dm_sent();
+    a.state()
+        .check
+        .telemetry
+        .record_dm_delivered(Some(test_left(Over::Internet, None)), Some(1_000));
+    a.pass().await;
+    let credentials = a
+        .state()
+        .check
+        .inner
+        .lock()
+        .unwrap()
+        .stored
+        .credentials
+        .take();
+    assert!(credentials.is_some());
+    // New live counts move into `unreported` on the pass; the failed build keeps them all.
+    a.state().check.telemetry.record_dm_sent();
+    assert_eq!(a.send_now_outcome().await, "unavailable");
+    {
+        let inner = a.state().check.inner.lock().unwrap();
+        let unreported = &inner.stored.telemetry.unreported;
+        assert_eq!(unreported.dm_sent, 2);
+        assert_eq!(unreported.dm_delivered, 1);
+        assert_eq!(unreported.dm_by_path[3], 1);
+    }
+    assert_eq!(a.state().check.telemetry.dm_sent.load(Relaxed), 0);
+    // When the build works again, both counts are in the report; nothing was lost or doubled.
+    a.state().check.inner.lock().unwrap().stored.credentials = credentials;
+    assert_eq!(a.send_now_outcome().await, "made");
+    let next = a.node().check_next_upload().await;
+    let report = open_put_report(&next);
+    assert_eq!(report["telemetry"]["messages"]["dm_sent"], json!(2));
+    assert_eq!(report["telemetry"]["messages"]["dm_delivered"], json!(1));
+    assert_eq!(
+        report["telemetry"]["messages"]["dm_by_path"],
+        json!({"bluetooth": 0, "lan": 0, "direct_wifi": 0, "internet": 1, "other": 0})
+    );
+    {
+        let inner = a.state().check.inner.lock().unwrap();
+        assert!(inner.stored.telemetry.unreported.is_zero());
+    }
+    a.stop().await;
 }

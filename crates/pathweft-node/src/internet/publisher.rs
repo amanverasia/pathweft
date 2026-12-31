@@ -462,7 +462,7 @@ struct Publication<'a> {
     body: Body,
     expires: u64,
     guard: Arc<dyn Fn() -> bool + Send + Sync>,
-    move_out: Option<(Uuid, NodeId, bool)>,
+    move_out: Option<(Uuid, NodeId, Uuid, bool)>,
 }
 
 impl Worker {
@@ -614,6 +614,7 @@ impl Worker {
                             }
                         };
                         connected = true;
+                        self.endpoint.node.telemetry_handle().record_relay_connect();
                         remaining.refusals = 0;
                         (Session::new(connection), None)
                     }
@@ -710,6 +711,7 @@ impl Worker {
                             }
                         };
                         connected = true;
+                        self.endpoint.node.telemetry_handle().record_relay_connect();
                         remaining.refusals = 0;
                         #[cfg(any(test, feature = "test-support"))]
                         {
@@ -789,8 +791,19 @@ impl Worker {
                 }
                 Err(_) => Outcome::Transient { retry_after: 0 },
             };
+            let telemetry = self.endpoint.node.telemetry_handle();
+            if refusal.is_some_and(|r| r.status == 429) {
+                telemetry.record_relay_429();
+            }
+            if matches!(result, Outcome::Transient { .. } | Outcome::Permanent) {
+                telemetry.record_relay_pub_fail();
+            }
+            let kept_session = kept.is_some();
             if let Some((session, total)) = kept {
                 self.keep_session(&op, signer.pubkey(), session, total);
+            }
+            if connected && !kept_session {
+                telemetry.record_relay_disconnect();
             }
             if !connected && refusal.is_none() {
                 book.failed_connections.insert(op.clone());
@@ -873,7 +886,7 @@ impl Worker {
             let was_accepted = schedule.any_accepted();
             schedule.result(&op, &event_id, generation, now, result, jitter());
             let first_accepted = !was_accepted && schedule.any_accepted();
-            if first_accepted && let Some((msg_id, contact, test)) = move_out {
+            if first_accepted && let Some((msg_id, contact, envelope_id, test)) = move_out {
                 if test {
                     // delivery check (D-101): noted here, before the save below, because a
                     // receipt can come at once and the row would end with its way unknown.
@@ -881,7 +894,7 @@ impl Worker {
                 }
                 self.endpoint
                     .node
-                    .note_internet_move_out(msg_id, contact, test);
+                    .note_internet_move_out(msg_id, contact, envelope_id, test);
             }
             #[cfg(any(test, feature = "test-support"))]
             book.transitions.push(recorded);
@@ -1251,6 +1264,7 @@ impl Worker {
             (
                 row.message_id(),
                 row.packet.destination,
+                row.packet.id,
                 class == crate::outbox::MoveClass::Check,
             )
         });

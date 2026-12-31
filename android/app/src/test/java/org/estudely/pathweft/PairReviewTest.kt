@@ -434,6 +434,8 @@ class PairReviewTest {
         assertTrue(node.contains("name.startsWith(\"pair_\")"))
         assertTrue(node.contains("name == \"internet_pending_ready\""))
         assertTrue(node.contains("if (name.startsWith(\"pair_\") || name == \"internet_pending_ready\") needPairSave = true"))
+        // Review 0.3.31: idle passes every 60 s; every 5 s only while a save waits or a pairing screen is open.
+        assertTrue(node.contains("if (pairSaveQueue.isNotEmpty() || pairingOpen) 5_000L else 60_000L"))
         assertTrue(node.contains("saveConnected(model)"))
         assertTrue(node.contains("if (!ok) refresh()") || source("PersonActivity.kt").contains("if (!ok) refresh()"))
         val person = source("PersonActivity.kt")

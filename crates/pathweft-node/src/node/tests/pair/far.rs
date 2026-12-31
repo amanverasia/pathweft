@@ -1501,6 +1501,227 @@ async fn d142_approval_finishes_automatically_and_replay_cancel_block_are_safe()
     r.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d142_transient_auto_finish_failure_retries_on_pair_tick_without_page() {
+    use std::os::unix::fs::PermissionsExt;
+    let (mut m, mut r, ms, rs) = far_peers(("D142T_M", "D142T_R")).await;
+    let now = now_secs();
+    let link = pair(&m, Request::PairShareLinkCreate { note: None }).await;
+    let text = link["text"].as_str().unwrap();
+    let intro = rs
+        .invite_accept_with_consent(text, m.key, vec![RELAY.to_owned()], now)
+        .await
+        .unwrap();
+    deliver_control(&ms, &intro, now).await;
+    let req = ms.requests(now).await.unwrap().remove(0);
+    let approval = ms.request_approve(req.id, now).await.unwrap();
+    // The Approval is stored in the internet store, but the durable completed row in the
+    // pairing folder cannot be written: the first automatic finish fails transiently.
+    let dir = r.dir.0.clone();
+    let old = std::fs::metadata(&dir).unwrap().permissions();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let delivered = deliver_control_try(&rs, &approval, now).await;
+    std::fs::set_permissions(&dir, old).unwrap();
+    assert!(delivered.is_ok(), "Approval stored");
+    wait_for(
+        "Approval stays ready after a transient finish failure",
+        || async {
+            !pair(&r, Request::InternetPendingOutgoing).await["ready"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        },
+    )
+    .await;
+    assert_eq!(r.node().state.contact(&m.id), None);
+    assert!(r.events_named("pair_completed").is_empty());
+    // Node-driven retry: no page, no internet_pending_outgoing/finish/tick request from the app.
+    r.node().state.pair_tick_now().await;
+    wait_for("the pairing tick finishes the approved request", || async {
+        r.node().state.contact(&m.id) == Some(m.key)
+            && r.events_named("pair_completed")
+                .iter()
+                .any(|e| e["details"]["kind"] == "internet_finished")
+    })
+    .await;
+    assert!(
+        pair(&r, Request::InternetPendingOutgoing).await["ready"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    pair(&r, Request::PairSaved { public_key: m.key }).await;
+    m.stop().await;
+    r.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mode2_approval_is_refused_and_never_stored_as_ready() {
+    let (mut m, mut r, ms, rs) = far_peers(("M2_M", "M2_R")).await;
+    let now = now_secs();
+    let link = pair(&m, Request::PairShareLinkCreate { note: None }).await;
+    let intro = rs
+        .invite_accept_with_consent(
+            link["text"].as_str().unwrap(),
+            m.key,
+            vec![RELAY.to_owned()],
+            now,
+        )
+        .await
+        .unwrap();
+    deliver_control(&ms, &intro, now).await;
+    let req = ms.requests(now).await.unwrap().remove(0);
+    ms.set_descriptor_mode_for_test(2);
+    let approval = ms.request_approve(req.id, now).await.unwrap();
+    ms.set_descriptor_mode_for_test(1);
+    let err = match deliver_control_try(&rs, &approval, now).await {
+        Err(err) => err,
+        Ok(_) => panic!("a mode-2 Approval must be refused"),
+    };
+    assert!(err.contains("contact policy"), "{err}");
+    let rows = pair(&r, Request::InternetPendingOutgoing).await;
+    assert!(rows["ready"].as_array().unwrap().is_empty());
+    assert_eq!(r.node().state.contact(&m.id), None);
+    assert!(r.events_named("internet_pending_ready").is_empty());
+    assert!(rs.snapshot(now).await.unwrap().bindings.is_empty());
+    m.stop().await;
+    r.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn auto_finish_backoff_doubles_to_one_hour_and_success_clears_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let (mut m, mut r, ms, rs) = far_peers(("BK_M", "BK_R")).await;
+    let now = now_secs();
+    let link = pair(&m, Request::PairShareLinkCreate { note: None }).await;
+    let intro = rs
+        .invite_accept_with_consent(
+            link["text"].as_str().unwrap(),
+            m.key,
+            vec![RELAY.to_owned()],
+            now,
+        )
+        .await
+        .unwrap();
+    deliver_control(&ms, &intro, now).await;
+    let req = ms.requests(now).await.unwrap().remove(0);
+    let approval = ms.request_approve(req.id, now).await.unwrap();
+    let dir = r.dir.0.clone();
+    let old = std::fs::metadata(&dir).unwrap().permissions();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let delivered = deliver_control_try(&rs, &approval, now).await;
+    assert!(delivered.is_ok(), "Approval stored");
+    wait_for(
+        "Approval stays ready after a transient finish failure",
+        || async {
+            !pair(&r, Request::InternetPendingOutgoing).await["ready"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        },
+    )
+    .await;
+    let a0 = r.node().state.pair_finish_attempts_for_test();
+    // First worker tick retries at once, fails, and schedules the first 10 s backoff.
+    assert!(r.node().state.pair_tick().await);
+    let mut expected = a0 + 1;
+    assert_eq!(r.node().state.pair_finish_attempts_for_test(), expected);
+    // Not due yet: no attempt, but the short interval is asked for (due in 10 s).
+    assert!(r.node().state.pair_tick().await);
+    assert_eq!(r.node().state.pair_finish_attempts_for_test(), expected);
+    let mut delay = 10_000u64;
+    for step in 0..12 {
+        // Before due: skipped, no attempt, short interval asked (under a minute left).
+        let early = delay.saturating_sub(2_000).max(1);
+        r.node().state.pair_pass_time(early);
+        assert!(r.node().state.pair_tick().await);
+        assert_eq!(
+            r.node().state.pair_finish_attempts_for_test(),
+            expected,
+            "early attempt at step {step}"
+        );
+        // Due: one attempt, fails, next delay doubles up to one hour.
+        r.node().state.pair_pass_time(delay - early);
+        expected += 1;
+        let short = r.node().state.pair_tick().await;
+        assert_eq!(
+            r.node().state.pair_finish_attempts_for_test(),
+            expected,
+            "missing attempt at step {step}"
+        );
+        let next_delay = delay.saturating_mul(2).min(3_600_000);
+        assert_eq!(
+            short,
+            next_delay <= 60_000,
+            "short-interval answer at step {step} with next delay {next_delay}"
+        );
+        if next_delay > 60_000 {
+            // Far in the future: an idle tick asks for no short interval and makes no attempt.
+            assert!(!r.node().state.pair_tick().await);
+            assert_eq!(r.node().state.pair_finish_attempts_for_test(), expected);
+        }
+        delay = next_delay;
+    }
+    assert_eq!(delay, 3_600_000);
+    // With the folder writable again the next due tick succeeds and clears the backoff.
+    std::fs::set_permissions(&dir, old).unwrap();
+    r.node().state.pair_pass_time(delay);
+    r.node().state.pair_tick().await;
+    expected += 1;
+    assert_eq!(r.node().state.pair_finish_attempts_for_test(), expected);
+    assert_eq!(r.node().state.contact(&m.id), Some(m.key));
+    assert!(
+        r.events_named("pair_completed")
+            .iter()
+            .any(|e| e["details"]["kind"] == "internet_finished")
+    );
+    r.node().state.pair_tick().await;
+    assert_eq!(r.node().state.pair_finish_attempts_for_test(), expected);
+    m.stop().await;
+    r.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unreadable_forgotten_list_does_not_finish() {
+    let (mut m, mut r, ms, rs) = far_peers(("UF_M", "UF_R")).await;
+    let now = now_secs();
+    let approval = prepare_approval(&m, &r, &ms, &rs, now).await;
+    deliver_control(&rs, &approval, now).await;
+    assert_eq!(
+        pair(&r, Request::InternetPendingOutgoing).await["ready"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let path = pair_file(&r, ".pair-forgotten.json");
+    std::fs::write(&path, b"not json").unwrap();
+    let err = pair_err(&r, Request::InternetPendingFinish { public_key: m.key }).await;
+    assert!(err.contains("store_failed"), "{err}");
+    assert_eq!(r.node().state.contact(&m.id), None);
+    assert!(r.events_named("pair_completed").is_empty());
+    std::fs::remove_file(&path).unwrap();
+    m.stop().await;
+    r.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_between_finish_commit_and_pin_adds_nobody() {
+    let (mut m, mut r, ms, rs) = far_peers(("DP_M", "DP_R")).await;
+    let now = now_secs();
+    let approval = prepare_approval(&m, &r, &ms, &rs, now).await;
+    deliver_control(&rs, &approval, now).await;
+    r.node().state.pair_delete_after_finish_commit_for_test();
+    let err = pair_err(&r, Request::InternetPendingFinish { public_key: m.key }).await;
+    assert!(err.contains("blocked_or_conflict"), "{err}");
+    assert_eq!(r.node().state.contact(&m.id), None);
+    assert!(!r.node().state.internet_only.lock().unwrap().contains(&m.id));
+    assert!(r.events_named("pair_completed").is_empty());
+    assert!(rs.snapshot(now).await.unwrap().bindings.is_empty());
+    m.stop().await;
+    r.stop().await;
+}
+
 fn strip_send_consent(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(map) => {

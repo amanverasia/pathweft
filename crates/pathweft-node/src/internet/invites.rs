@@ -521,7 +521,7 @@ impl TransportStore {
                 let d = Descriptor {
                     identity: st.owner,
                     target: pin.node_id(),
-                    mode: 1,
+                    mode: s.descriptor_mode(),
                     generation,
                     sequence: 1,
                     receiving_key,
@@ -1733,6 +1733,10 @@ impl TransportStore {
                                     // Rule A (D-142): store the fully verified Approval only; a
                                     // send-consent request then finishes through
                                     // internet_pending_finish below, and an old request waits for it.
+                                    // The same contact policy check as finish_pending runs before
+                                    // storing: a mode-2 or non-advancing descriptor is refused
+                                    // here instead of retrying as a temporary store failure.
+                                    c.check(&d)?;
                                     let e = &mut st.exchanges[idx];
                                     let invite_key = e.invite_id.unwrap_or(i.invite_id);
                                     e.invite_id = Some(invite_key);
@@ -1917,13 +1921,15 @@ impl TransportStore {
             if auto {
                 if node.internet_pending_finish(pin).await.is_err() {
                     // A refusal a person must decide (for example contact list full):
-                    // keep the verified Approval ready and fall back to the old card.
+                    // keep the verified Approval ready and fall back to the old card. A
+                    // transient failure retries on the node's pairing worker.
                     let id = pin.node_id();
                     if !node.internet_blocked(id)
                         && !node.pair_forgotten_set().contains(&id)
                         && self.ready_info(pin, now).await.is_ok()
                     {
                         node.emit_internet_pending_ready(pin, invite_id, &name);
+                        node.wake_pair_auto_finish();
                     }
                 }
             } else {

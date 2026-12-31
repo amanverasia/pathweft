@@ -320,7 +320,7 @@ impl State {
         let d = Descriptor {
             identity: self.owner,
             target: pin.node_id(),
-            mode: 1,
+            mode: s.descriptor_mode(),
             generation,
             sequence,
             receiving_key,

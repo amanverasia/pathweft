@@ -306,13 +306,13 @@ internal enum class ChatMsg {
     LINK_BLUETOOTH, LINK_SAME_WIFI, LINK_WIFI_AWARE, LINK_WIFI_DIRECT, LINK_DIRECT_WIFI, LINK_OTHER,
     STATUS_WAITING, STATUS_ON_ITS_WAY, STATUS_DELIVERED, STATUS_DELIVERED_SOME, STATUS_NOT_DELIVERED, STATUS_NOT_CONFIRMED, STATUS_CANCELLED,
     STATUS_SAVED_HERE, TIME_AND_STATUS, DAY_TIME, DAY_TODAY, DAY_YESTERDAY, SENT_ARRIVED,
-    SENT, SENT_BLUETOOTH, SENT_WIFI, SENT_OTHER, SENT_FIXED, SENT_MAILBOX,
+    SENT, SENT_BLUETOOTH, SENT_WIFI, SENT_OTHER, SENT_FIXED, SENT_MAILBOX, SENT_INTERNET,
     THROUGH_DIRECT, THROUGH_ONE, THROUGH_MANY, THROUGH_OTHERS, THROUGH_UNKNOWN,
     CONFIRMED, NOT_CONFIRMED, WAITS_FOR_PATH, ABOUT_TO_GO_OUT, EXPIRED, GAVE_UP, CANCELLED, STATE_UNKNOWN,
     MEMBER_ON_ITS_WAY, MEMBER_WAITING, MEMBER_WAITING_RECIPIENT, MEMBER_INTERNET_NONE, MEMBER_INTERNET_SIZE,
     MEMBER_EXPIRED, MEMBER_CANCELLED, MEMBER_REMOVED, MEMBER_SKIPPED, MEMBER_UNKNOWN,
     DETAIL_SENT, DETAIL_SENT_AT, DETAIL_MAILBOX, DETAIL_MAILBOX_AT, DETAIL_THROUGH, DETAIL_CONFIRMED,
-    OVER_BLUETOOTH, OVER_WIFI, OVER_OTHER, OVER_FIXED,
+    OVER_BLUETOOTH, OVER_WIFI, OVER_OTHER, OVER_FIXED, OVER_INTERNET,
     SEALED, SEALED_UNKNOWN, CONFIRMED_AFTER, GOES_OUT_BY_ITSELF, RECEIVED, HISTORY_UNAVAILABLE, SAVED_HERE_ONLY,
     RECEIPTS, RETRACTED, YOU, EMPTY, NO_PEERS, RETURN_GAP, OLDER, NEWER, HINT, HOLD_HINT, HOLD_HINT_REPLY,
     DESC_SAY, TAP_OPEN, TAP_CLOSE, TAP_OPEN_RECEIVED, TAP_CLOSE_RECEIVED, TAP_OPEN_LINK,
@@ -830,6 +830,7 @@ internal object ChatModel {
         "other" -> ChatMsg.SENT_OTHER
         "fixed" -> ChatMsg.SENT_FIXED
         "mailbox" -> ChatMsg.SENT_MAILBOX
+        "internet" -> ChatMsg.SENT_INTERNET
         else -> ChatMsg.SENT
     })
 
@@ -840,7 +841,7 @@ internal object ChatModel {
      * route and a mailbox, which say no hops.
      */
     private fun through(left: GroupChat.Left, texts: ChatTexts): Pair<Boolean, String>? {
-        if (left.over == "fixed" || left.over == "mailbox") return null
+        if (left.over == "fixed" || left.over == "mailbox" || left.over == "internet") return null
         val (fewest, most) = hops(left.fewest, left.most) ?: return false to texts.text(ChatMsg.THROUGH_UNKNOWN)
         return when {
             fewest == 1 && most == 1 -> false to texts.text(ChatMsg.THROUGH_DIRECT)
@@ -889,6 +890,7 @@ internal object ChatModel {
                     "lan", "direct_wifi" -> texts.text(ChatMsg.OVER_WIFI)
                     "other" -> texts.text(ChatMsg.OVER_OTHER)
                     "fixed" -> texts.text(ChatMsg.OVER_FIXED)
+                    "internet" -> texts.text(ChatMsg.OVER_INTERNET)
                     else -> null
                 }
                 listOfNotNull(if (at == null) texts.text(ChatMsg.DETAIL_SENT) else texts.text(ChatMsg.DETAIL_SENT_AT, at), over).joinToString(" ")

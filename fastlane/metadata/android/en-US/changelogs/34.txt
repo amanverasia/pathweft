@@ -1,0 +1,1 @@
+Adding someone by link is more reliable: if the last step fails for a moment, Pathweft tries again by itself. The help page now uses the right button names. Message details show when a message went over the internet. Your chats and contacts stay.

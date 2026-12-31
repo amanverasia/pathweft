@@ -1014,6 +1014,13 @@ impl Worker {
                         entry.refusals = 0;
                     }
                     Err(failure) => {
+                        if failure.error.chain().any(|e| {
+                            e.downcast_ref::<HandshakeRefused>()
+                                .is_some_and(|r| r.status == 429)
+                                || e.to_string() == "read rate limited"
+                        }) {
+                            self.endpoint.node.telemetry_handle().record_relay_429();
+                        }
                         let backoff = read_backoff(
                             entry.failures,
                             entry.refusals,
@@ -1061,6 +1068,7 @@ impl Worker {
                 error,
                 connected: false,
             })?;
+        self.endpoint.node.telemetry_handle().record_relay_connect();
         // Anything after this point had a connection, even if it fails later.
         let result: Result<()> = async {
             let mut session = Session::new(connection);
@@ -1119,6 +1127,10 @@ impl Worker {
             Ok(())
         }
         .await;
+        self.endpoint
+            .node
+            .telemetry_handle()
+            .record_relay_disconnect();
         result.map_err(|error| ReadFailure {
             error,
             connected: true,

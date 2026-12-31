@@ -775,6 +775,10 @@ pub(crate) struct CheckState {
     internet_bindings: Mutex<BTreeSet<NodeId>>,
     /// testing telemetry (D-118): lock-free counters for engine, radios and message buckets.
     pub(crate) telemetry: Arc<TelemetryCounters>,
+    /// testing telemetry (D-118, E-131): wall time of the last state save that included the
+    /// counters, and whether moved counters still wait for a save (at most once a minute).
+    telemetry_saved_ms: std::sync::atomic::AtomicU64,
+    telemetry_unsaved: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(crate) sent_counts: Mutex<BTreeMap<NodeId, usize>>,
     #[cfg(test)]
@@ -846,6 +850,8 @@ impl CheckState {
             receipted: Mutex::new(VecDeque::new()),
             internet_bindings: Mutex::new(BTreeSet::new()),
             telemetry: Arc::new(TelemetryCounters::default()), // testing telemetry (D-118)
+            telemetry_saved_ms: std::sync::atomic::AtomicU64::new(0),
+            telemetry_unsaved: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             sent_counts: Mutex::new(BTreeMap::new()),
             #[cfg(test)]
@@ -855,6 +861,27 @@ impl CheckState {
             #[cfg(any(test, feature = "test-support"))]
             hook2_off: AtomicBool::new(false),
         })
+    }
+
+    /// testing telemetry (D-118, E-131): move the live counters into the saved `unreported`
+    /// snapshot. The caller holds the inner lock; returns true when anything moved.
+    fn drain_live_into(&self, stored: &mut Stored) -> bool {
+        let taken = self.telemetry.take_live();
+        if taken.is_zero() {
+            return false;
+        }
+        stored.telemetry.unreported.add_from(&taken);
+        self.telemetry_unsaved
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
+    /// Save the moved counters alone at most once a minute (the check state can be large).
+    fn telemetry_save_due(&self, now: u64) -> bool {
+        let last = self
+            .telemetry_saved_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        last == 0 || now.saturating_sub(last) >= 60_000
     }
 
     fn load(path: &Path, owner: NodeId, identity: &Identity) -> Result<Option<Stored>> {
@@ -891,10 +918,24 @@ impl CheckState {
         if inner.damaged {
             return;
         }
-        inner.stored.prune(self.now());
+        // testing telemetry (D-118, E-131): whenever the state is saved anyway, include the
+        // live counters waiting to be reported.
+        if inner.stored.on {
+            let taken = self.telemetry.take_live();
+            if !taken.is_zero() {
+                inner.stored.telemetry.unreported.add_from(&taken);
+            }
+        }
+        let now = self.now();
+        inner.stored.prune(now);
         if self.save_inner(identity, &inner.stored).is_err() {
             inner.damaged = true;
             inner.stored.on = false;
+        } else if inner.stored.on {
+            self.telemetry_unsaved
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            self.telemetry_saved_ms
+                .store(now, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -1012,6 +1053,7 @@ fn over_name(over: crate::outbox::Over) -> &'static str {
     match over {
         crate::outbox::Over::Bluetooth => "bluetooth",
         crate::outbox::Over::Lan => "lan",
+        crate::outbox::Over::Internet => "internet",
         crate::outbox::Over::Other | crate::outbox::Over::Fixed | crate::outbox::Over::Mailbox => {
             "other"
         }
@@ -1512,6 +1554,22 @@ impl State {
             let mut inner = self.check.inner.lock().unwrap();
             if inner.damaged {
                 return;
+            }
+            // testing telemetry (D-118, E-131): move live counters into the saved snapshot on
+            // the pass; save for that reason alone at most once a minute.
+            if inner.stored.on {
+                self.check.drain_live_into(&mut inner.stored);
+                if self
+                    .check
+                    .telemetry_unsaved
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    && self.check.telemetry_save_due(now)
+                {
+                    self.check.save_locked(&self.identity, &mut inner);
+                    if inner.damaged {
+                        return;
+                    }
+                }
             }
             let stored = &mut inner.stored;
             // Settle waiting `off` notes first: they share the answers' places.
@@ -2471,6 +2529,12 @@ impl State {
         let direct_waits = fits < direct_part.len();
         direct_part.truncate(fits);
         let report_id = format!("{}-{}", today, count);
+        // testing telemetry (D-118, E-131): move the live counters into `unreported` and take
+        // everything not yet in a report. If the build fails they stay in `unreported`; when
+        // the sealed report is stored, `unreported` is zeroed in the same state save. The
+        // report itself is retried until accepted, so nothing is counted twice.
+        check.drain_live_into(stored);
+        let counts = stored.telemetry.unreported.clone();
         // testing telemetry (D-118): build optional telemetry section (omitted when empty).
         let (telemetry_value, telemetry_commit) = build_telemetry_report(
             &stored.telemetry,
@@ -2478,6 +2542,7 @@ impl State {
             &engine_now,
             offset,
             today,
+            &counts,
         );
         let build = |sent: &[(usize, Value, u64)],
                      got: &[(usize, Value, u64)],
@@ -2539,6 +2604,9 @@ impl State {
                 let Ok(sealed) = seal_anonymous(public, &bytes) else {
                     return false;
                 };
+                // testing telemetry (D-118, E-131): the report now carries these counts, so
+                // clear `unreported` in the same save that stores it.
+                stored.telemetry.unreported = TelemetrySnapshot::default();
                 for (i, _, _) in &sent {
                     stored.sent[*i].reported = true;
                 }
@@ -2902,6 +2970,9 @@ impl State {
         // M4: serialize with check passes so turning off cannot race an in-flight probe/on send.
         let _guard = self.check.pass_lock.lock().await;
         let now = self.check.now();
+        // Snapshot before taking the check lock: counters from while testing was off must
+        // never appear as a delta in the first report after switching on.
+        let engine_now = self.engine_snapshot();
         let mut was_on = false;
         let mut cancel_off_rows: Vec<Uuid> = Vec::new();
         {
@@ -2936,6 +3007,8 @@ impl State {
                     stored.last_report = None;
                     stored.last_report_day = None;
                     stored.telemetry = TelemetryStore::default(); // testing telemetry (D-118)
+                    self.check.telemetry.reset_all();
+                    *self.check.telemetry.last_engine.lock().unwrap() = engine_now;
                     stored.last_upload_ms = None;
                     stored.off_sends.clear();
                     stored.later_button.clear();
@@ -2973,6 +3046,8 @@ impl State {
                 stored.last_report = None;
                 stored.last_report_day = None;
                 stored.telemetry = TelemetryStore::default(); // testing telemetry (D-118)
+                self.check.telemetry.reset_all();
+                *self.check.telemetry.last_engine.lock().unwrap() = engine_now;
                 for to in taking {
                     stored.off_sends.retain(|o| o.to != to);
                     if stored.off_sends.len() < 256 {
@@ -3266,14 +3341,25 @@ impl State {
                 }
             } else if let Some(id) = id {
                 let active_tester = inner.stored.credentials.as_ref().map(|c| c.tester.clone());
-                let before = inner.stored.reports.len();
-                inner.stored.reports.retain(|report| {
-                    !(report.id == id
-                        && active_tester
-                            .as_deref()
-                            .is_none_or(|tester| report.tester == tester))
-                });
-                if inner.stored.reports.len() != before {
+                let uploaded: Vec<String> = inner
+                    .stored
+                    .reports
+                    .iter()
+                    .filter(|report| {
+                        report.id == id
+                            && active_tester
+                                .as_deref()
+                                .is_none_or(|tester| report.tester == tester)
+                    })
+                    .map(|report| report.id.clone())
+                    .collect();
+                if !uploaded.is_empty() {
+                    // testing telemetry (D-118, E-131): the report is accepted; its counts
+                    // were already cleared when it was built. Drop the report from the state.
+                    inner
+                        .stored
+                        .reports
+                        .retain(|report| !uploaded.contains(&report.id));
                     inner.stored.last_upload_ms = Some(now);
                     dirty = true;
                 }
@@ -3291,6 +3377,11 @@ impl super::Node {
     /// Delivery check status for the settings screen (delivery check (D-94)).
     pub fn check_status(&self) -> Value {
         self.state.check_status()
+    }
+
+    /// testing telemetry (D-118, E-131): handle for relay code outside this crate.
+    pub fn telemetry_handle(&self) -> TelemetryHandle {
+        self.state.telemetry_handle()
     }
 
     /// Switch the delivery check on or off (delivery check (D-94)).
@@ -3559,11 +3650,28 @@ fn groups_bucket(count: usize) -> &'static str {
     }
 }
 
-fn path_index(over: Option<crate::outbox::Over>) -> usize {
-    match over {
-        Some(crate::outbox::Over::Bluetooth) => 0,
-        Some(crate::outbox::Over::Lan) => 1,
+fn path_index(left: Option<&crate::outbox::Left>) -> usize {
+    use crate::outbox::Over;
+    match left.map(|left| left.over) {
+        Some(Over::Bluetooth) => 0,
+        Some(Over::Lan) => 1,
+        Some(Over::Internet | Over::Mailbox) => 3,
         _ => 4,
+    }
+}
+
+fn hops_index(left: Option<&crate::outbox::Left>) -> usize {
+    use crate::outbox::Over;
+    match left {
+        Some(left) => match left.hops {
+            Some([1, 1]) => 0,
+            Some(_) => 1,
+            None => match left.over {
+                Over::Bluetooth | Over::Lan => 0,
+                _ => 1,
+            },
+        },
+        None => 1,
     }
 }
 
@@ -3975,6 +4083,10 @@ struct TelemetryStore {
     exits: Vec<TelemetryExit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     marks: Vec<TelemetryMark>,
+    /// testing telemetry (D-118, E-131): aggregate message and relay counters not yet in a
+    /// sealed report. Saved with this store; omitted when zero so old stores read unchanged.
+    #[serde(default, skip_serializing_if = "TelemetrySnapshot::is_zero")]
+    unreported: TelemetrySnapshot,
     dirty: bool,
 }
 
@@ -3986,11 +4098,13 @@ impl TelemetryStore {
             && self.crashes.is_empty()
             && self.exits.is_empty()
             && self.marks.is_empty()
+            && self.unreported.is_zero()
             && !self.dirty
     }
 
     fn has_unreported(&self) -> bool {
         self.dirty
+            || !self.unreported.is_zero()
             || self.crashes.iter().any(|c| !c.reported)
             || self.exits.iter().any(|e| !e.reported)
             || self.marks.iter().any(|m| !m.reported)
@@ -4297,7 +4411,119 @@ pub(crate) struct EngineSnapshot {
     pub groups_count: usize,
 }
 
-/// Lock-free counters updated from hot paths (node, outbox, group outbox, LAN).
+/// testing telemetry (D-118, E-131): the message and relay counters that survive a restart and
+/// wait for an accepted report. Only aggregate counts; no ids, times or text.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct TelemetrySnapshot {
+    #[serde(default)]
+    dm_sent: u64,
+    #[serde(default)]
+    dm_delivered: u64,
+    #[serde(default)]
+    dm_expired: u64,
+    #[serde(default)]
+    dm_by_path: [u64; 5],
+    #[serde(default)]
+    dm_latency: [u64; 5],
+    #[serde(default)]
+    dm_hops: [u64; 2],
+    #[serde(default)]
+    dm_fail: BTreeMap<String, u32>,
+    #[serde(default)]
+    grp_sent: u64,
+    #[serde(default)]
+    grp_delivered: u64,
+    #[serde(default)]
+    grp_expired: u64,
+    #[serde(default)]
+    grp_by_path: [u64; 5],
+    #[serde(default)]
+    grp_latency: [u64; 5],
+    #[serde(default)]
+    grp_fail: BTreeMap<String, u32>,
+    #[serde(default)]
+    relay_connects: u64,
+    #[serde(default)]
+    relay_disconnects: u64,
+    #[serde(default)]
+    relay_429: u64,
+    #[serde(default)]
+    relay_pub_fail: u64,
+    #[serde(default)]
+    relay_qualify: BTreeMap<String, u32>,
+}
+
+impl TelemetrySnapshot {
+    fn is_zero(&self) -> bool {
+        self.dm_sent == 0
+            && self.dm_delivered == 0
+            && self.dm_expired == 0
+            && self.dm_by_path.iter().all(|&v| v == 0)
+            && self.dm_latency.iter().all(|&v| v == 0)
+            && self.dm_hops.iter().all(|&v| v == 0)
+            && self.dm_fail.is_empty()
+            && self.grp_sent == 0
+            && self.grp_delivered == 0
+            && self.grp_expired == 0
+            && self.grp_by_path.iter().all(|&v| v == 0)
+            && self.grp_latency.iter().all(|&v| v == 0)
+            && self.grp_fail.is_empty()
+            && self.relay_connects == 0
+            && self.relay_disconnects == 0
+            && self.relay_429 == 0
+            && self.relay_pub_fail == 0
+            && self.relay_qualify.is_empty()
+    }
+
+    fn add_from(&mut self, other: &Self) {
+        self.dm_sent = self.dm_sent.saturating_add(other.dm_sent);
+        self.dm_delivered = self.dm_delivered.saturating_add(other.dm_delivered);
+        self.dm_expired = self.dm_expired.saturating_add(other.dm_expired);
+        for (a, b) in self.dm_by_path.iter_mut().zip(other.dm_by_path) {
+            *a = a.saturating_add(b);
+        }
+        for (a, b) in self.dm_latency.iter_mut().zip(other.dm_latency) {
+            *a = a.saturating_add(b);
+        }
+        for (a, b) in self.dm_hops.iter_mut().zip(other.dm_hops) {
+            *a = a.saturating_add(b);
+        }
+        add_count_map(&mut self.dm_fail, &other.dm_fail);
+        self.grp_sent = self.grp_sent.saturating_add(other.grp_sent);
+        self.grp_delivered = self.grp_delivered.saturating_add(other.grp_delivered);
+        self.grp_expired = self.grp_expired.saturating_add(other.grp_expired);
+        for (a, b) in self.grp_by_path.iter_mut().zip(other.grp_by_path) {
+            *a = a.saturating_add(b);
+        }
+        for (a, b) in self.grp_latency.iter_mut().zip(other.grp_latency) {
+            *a = a.saturating_add(b);
+        }
+        add_count_map(&mut self.grp_fail, &other.grp_fail);
+        self.relay_connects = self.relay_connects.saturating_add(other.relay_connects);
+        self.relay_disconnects = self
+            .relay_disconnects
+            .saturating_add(other.relay_disconnects);
+        self.relay_429 = self.relay_429.saturating_add(other.relay_429);
+        self.relay_pub_fail = self.relay_pub_fail.saturating_add(other.relay_pub_fail);
+        add_count_map(&mut self.relay_qualify, &other.relay_qualify);
+    }
+}
+
+fn add_count_map(dst: &mut BTreeMap<String, u32>, src: &BTreeMap<String, u32>) {
+    for (key, &count) in src {
+        if count == 0 {
+            continue;
+        }
+        if let Some(existing) = dst.get_mut(key) {
+            *existing = existing.saturating_add(count);
+        } else if dst.len() < MAX_TELEMETRY_MAP_KEYS {
+            dst.insert(key.clone(), count);
+        }
+    }
+}
+
+/// Lock-free counters updated from hot paths (node, outbox, group outbox, LAN, internet).
 pub(crate) struct TelemetryCounters {
     pub ble_silent_closed: std::sync::atomic::AtomicU64,
     pub lan_unreachable: std::sync::atomic::AtomicU64,
@@ -4317,6 +4543,12 @@ pub(crate) struct TelemetryCounters {
     pub grp_by_path: [std::sync::atomic::AtomicU64; 5],
     pub grp_latency: [std::sync::atomic::AtomicU64; 5],
     pub grp_fail: Mutex<BTreeMap<String, u32>>,
+    // Internet relay aggregates (E-131)
+    pub relay_connects: std::sync::atomic::AtomicU64,
+    pub relay_disconnects: std::sync::atomic::AtomicU64,
+    pub relay_429: std::sync::atomic::AtomicU64,
+    pub relay_pub_fail: std::sync::atomic::AtomicU64,
+    pub relay_qualify: Mutex<BTreeMap<String, u32>>,
     // Last reported engine baseline (memory-only)
     last_engine: Mutex<EngineSnapshot>,
 }
@@ -4340,6 +4572,11 @@ impl Default for TelemetryCounters {
             grp_by_path: Default::default(),
             grp_latency: Default::default(),
             grp_fail: Mutex::new(BTreeMap::new()),
+            relay_connects: std::sync::atomic::AtomicU64::new(0),
+            relay_disconnects: std::sync::atomic::AtomicU64::new(0),
+            relay_429: std::sync::atomic::AtomicU64::new(0),
+            relay_pub_fail: std::sync::atomic::AtomicU64::new(0),
+            relay_qualify: Mutex::new(BTreeMap::new()),
             last_engine: Mutex::new(EngineSnapshot::default()),
         }
     }
@@ -4363,6 +4600,32 @@ impl TelemetryCounters {
         }
     }
 
+    pub(crate) fn record_relay_connect(&self) {
+        self.relay_connects
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_relay_disconnect(&self) {
+        self.relay_disconnects
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_relay_429(&self) {
+        self.relay_429
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_relay_pub_fail(&self) {
+        self.relay_pub_fail
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_relay_qualify(&self, code: &str) {
+        if let Ok(mut map) = self.relay_qualify.lock() {
+            merge_fail_map(&mut map, code);
+        }
+    }
+
     pub(crate) fn record_dm_sent(&self) {
         self.dm_sent
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4370,20 +4633,16 @@ impl TelemetryCounters {
 
     pub(crate) fn record_dm_delivered(
         &self,
-        over: Option<crate::outbox::Over>,
+        left: Option<crate::outbox::Left>,
         latency_ms: Option<u64>,
     ) {
         use std::sync::atomic::Ordering::Relaxed;
         self.dm_delivered.fetch_add(1, Relaxed);
-        self.dm_by_path[path_index(over)].fetch_add(1, Relaxed);
+        self.dm_by_path[path_index(left.as_ref())].fetch_add(1, Relaxed);
         if let Some(ms) = latency_ms {
             self.dm_latency[latency_index(ms)].fetch_add(1, Relaxed);
         }
-        let multi = !matches!(
-            over,
-            Some(crate::outbox::Over::Bluetooth | crate::outbox::Over::Lan)
-        );
-        self.dm_hops[usize::from(multi)].fetch_add(1, Relaxed);
+        self.dm_hops[hops_index(left.as_ref())].fetch_add(1, Relaxed);
     }
 
     pub(crate) fn record_dm_expired(&self, reason: Option<&str>) {
@@ -4405,12 +4664,12 @@ impl TelemetryCounters {
 
     pub(crate) fn record_grp_delivered(
         &self,
-        over: Option<crate::outbox::Over>,
+        left: Option<crate::outbox::Left>,
         latency_ms: Option<u64>,
     ) {
         use std::sync::atomic::Ordering::Relaxed;
         self.grp_delivered.fetch_add(1, Relaxed);
-        self.grp_by_path[path_index(over)].fetch_add(1, Relaxed);
+        self.grp_by_path[path_index(left.as_ref())].fetch_add(1, Relaxed);
         if let Some(ms) = latency_ms {
             self.grp_latency[latency_index(ms)].fetch_add(1, Relaxed);
         }
@@ -4426,6 +4685,43 @@ impl TelemetryCounters {
         }
     }
 
+    /// Move the live counters into one snapshot; concurrent new counts stay live.
+    fn take_live(&self) -> TelemetrySnapshot {
+        use std::sync::atomic::Ordering::Relaxed;
+        let take = |a: &[std::sync::atomic::AtomicU64; 5]| {
+            [
+                a[0].swap(0, Relaxed),
+                a[1].swap(0, Relaxed),
+                a[2].swap(0, Relaxed),
+                a[3].swap(0, Relaxed),
+                a[4].swap(0, Relaxed),
+            ]
+        };
+        TelemetrySnapshot {
+            dm_sent: self.dm_sent.swap(0, Relaxed),
+            dm_delivered: self.dm_delivered.swap(0, Relaxed),
+            dm_expired: self.dm_expired.swap(0, Relaxed),
+            dm_by_path: take(&self.dm_by_path),
+            dm_latency: take(&self.dm_latency),
+            dm_hops: [
+                self.dm_hops[0].swap(0, Relaxed),
+                self.dm_hops[1].swap(0, Relaxed),
+            ],
+            dm_fail: std::mem::take(&mut *self.dm_fail.lock().unwrap()),
+            grp_sent: self.grp_sent.swap(0, Relaxed),
+            grp_delivered: self.grp_delivered.swap(0, Relaxed),
+            grp_expired: self.grp_expired.swap(0, Relaxed),
+            grp_by_path: take(&self.grp_by_path),
+            grp_latency: take(&self.grp_latency),
+            grp_fail: std::mem::take(&mut *self.grp_fail.lock().unwrap()),
+            relay_connects: self.relay_connects.swap(0, Relaxed),
+            relay_disconnects: self.relay_disconnects.swap(0, Relaxed),
+            relay_429: self.relay_429.swap(0, Relaxed),
+            relay_pub_fail: self.relay_pub_fail.swap(0, Relaxed),
+            relay_qualify: std::mem::take(&mut *self.relay_qualify.lock().unwrap()),
+        }
+    }
+
     fn has_unreported(&self, _engine_now: &EngineSnapshot) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         self.ble_silent_closed.load(Relaxed) > 0
@@ -4434,9 +4730,92 @@ impl TelemetryCounters {
             || self.dm_sent.load(Relaxed) > 0
             || self.dm_delivered.load(Relaxed) > 0
             || self.dm_expired.load(Relaxed) > 0
+            || !self.dm_fail.lock().unwrap().is_empty()
             || self.grp_sent.load(Relaxed) > 0
             || self.grp_delivered.load(Relaxed) > 0
             || self.grp_expired.load(Relaxed) > 0
+            || !self.grp_fail.lock().unwrap().is_empty()
+            || self.relay_connects.load(Relaxed) > 0
+            || self.relay_disconnects.load(Relaxed) > 0
+            || self.relay_429.load(Relaxed) > 0
+            || self.relay_pub_fail.load(Relaxed) > 0
+            || !self.relay_qualify.lock().unwrap().is_empty()
+    }
+
+    fn reset_all(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.ble_silent_closed.store(0, Relaxed);
+        self.lan_unreachable.store(0, Relaxed);
+        self.peak_outbox.store(0, Relaxed);
+        self.dm_sent.store(0, Relaxed);
+        self.dm_delivered.store(0, Relaxed);
+        self.dm_expired.store(0, Relaxed);
+        for a in &self.dm_by_path {
+            a.store(0, Relaxed);
+        }
+        for a in &self.dm_latency {
+            a.store(0, Relaxed);
+        }
+        for a in &self.dm_hops {
+            a.store(0, Relaxed);
+        }
+        self.dm_fail.lock().unwrap().clear();
+        self.grp_sent.store(0, Relaxed);
+        self.grp_delivered.store(0, Relaxed);
+        self.grp_expired.store(0, Relaxed);
+        for a in &self.grp_by_path {
+            a.store(0, Relaxed);
+        }
+        for a in &self.grp_latency {
+            a.store(0, Relaxed);
+        }
+        self.grp_fail.lock().unwrap().clear();
+        self.relay_connects.store(0, Relaxed);
+        self.relay_disconnects.store(0, Relaxed);
+        self.relay_429.store(0, Relaxed);
+        self.relay_pub_fail.store(0, Relaxed);
+        self.relay_qualify.lock().unwrap().clear();
+        *self.last_engine.lock().unwrap() = EngineSnapshot::default();
+    }
+}
+
+/// A cheap handle for the relay code to count internet relay results in the node's telemetry.
+#[derive(Clone)]
+pub struct TelemetryHandle {
+    counters: Arc<TelemetryCounters>,
+}
+
+impl TelemetryHandle {
+    pub(crate) fn new(counters: Arc<TelemetryCounters>) -> Self {
+        Self { counters }
+    }
+    pub fn record_relay_connect(&self) {
+        self.counters.record_relay_connect();
+    }
+    pub fn record_relay_disconnect(&self) {
+        self.counters.record_relay_disconnect();
+    }
+    pub fn record_relay_429(&self) {
+        self.counters.record_relay_429();
+    }
+    pub fn record_relay_pub_fail(&self) {
+        self.counters.record_relay_pub_fail();
+    }
+    /// Fixed outcome codes only; never a relay address, key, event id or relay reason text.
+    pub fn record_relay_qualification(
+        &self,
+        result: Option<&crate::internet::qualify::Qualification>,
+    ) {
+        use crate::internet::qualify::Qualification;
+        let code = match result {
+            Some(Qualification::Open) => "open",
+            Some(Qualification::AuthOneKey) => "auth_one_key",
+            Some(Qualification::NotStored) => "not_stored",
+            Some(Qualification::Refused(_)) => "refused",
+            Some(Qualification::Unreadable(_)) => "unreadable",
+            None => "error",
+        };
+        self.counters.record_relay_qualify(code);
     }
 }
 
@@ -4447,28 +4826,25 @@ struct TelemetryCommit {
     had_health: bool,
     had_radios: bool,
     had_engine: bool,
-    had_messages: bool,
 }
 
-fn path_map(arr: &[std::sync::atomic::AtomicU64; 5]) -> Value {
-    use std::sync::atomic::Ordering::Relaxed;
+fn path_map(arr: &[u64; 5]) -> Value {
     json!({
-        "bluetooth": arr[0].load(Relaxed),
-        "lan": arr[1].load(Relaxed),
-        "direct_wifi": arr[2].load(Relaxed),
-        "internet": arr[3].load(Relaxed),
-        "other": arr[4].load(Relaxed),
+        "bluetooth": arr[0],
+        "lan": arr[1],
+        "direct_wifi": arr[2],
+        "internet": arr[3],
+        "other": arr[4],
     })
 }
 
-fn latency_map(arr: &[std::sync::atomic::AtomicU64; 5]) -> Value {
-    use std::sync::atomic::Ordering::Relaxed;
+fn latency_map(arr: &[u64; 5]) -> Value {
     json!({
-        "lt5s": arr[0].load(Relaxed),
-        "5_30s": arr[1].load(Relaxed),
-        "30s_5m": arr[2].load(Relaxed),
-        "5_60m": arr[3].load(Relaxed),
-        "gt1h": arr[4].load(Relaxed),
+        "lt5s": arr[0],
+        "5_30s": arr[1],
+        "30s_5m": arr[2],
+        "5_60m": arr[3],
+        "gt1h": arr[4],
     })
 }
 
@@ -4478,6 +4854,7 @@ fn build_telemetry_report(
     engine_now: &EngineSnapshot,
     offset: i32,
     _today: &str,
+    counts: &TelemetrySnapshot,
 ) -> (Option<Value>, TelemetryCommit) {
     use std::sync::atomic::Ordering::Relaxed;
     let mut obj = serde_json::Map::new();
@@ -4494,9 +4871,20 @@ fn build_telemetry_report(
     }
     let ble_silent_closed = counters.ble_silent_closed.load(Relaxed);
     let lan_unreachable = counters.lan_unreachable.load(Relaxed);
-    let had_radios = !store.radios.is_empty() || ble_silent_closed > 0 || lan_unreachable > 0;
+    let mut radios = store.radios.clone();
+    radios.relay_connects = radios.relay_connects.saturating_add(counts.relay_connects);
+    radios.relay_disconnects = radios
+        .relay_disconnects
+        .saturating_add(counts.relay_disconnects);
+    radios.relay_429 = radios.relay_429.saturating_add(counts.relay_429);
+    radios.relay_pub_fail = radios.relay_pub_fail.saturating_add(counts.relay_pub_fail);
+    for (key, &count) in &counts.relay_qualify {
+        let entry = radios.relay_qualify.entry(key.clone()).or_insert(0);
+        *entry = entry.saturating_add(u64::from(count));
+    }
+    let had_radios = !radios.is_empty() || ble_silent_closed > 0 || lan_unreachable > 0;
     if had_radios {
-        let mut rad = serde_json::to_value(&store.radios)
+        let mut rad = serde_json::to_value(&radios)
             .ok()
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default();
@@ -4522,18 +4910,25 @@ fn build_telemetry_report(
         .saturating_sub(last.resets_received);
     let session_full = engine_now.session_full.saturating_sub(last.session_full);
     let slow_saves = engine_now.slow_saves.saturating_sub(last.slow_saves);
-    let dm_sent = counters.dm_sent.load(Relaxed);
-    let dm_delivered = counters.dm_delivered.load(Relaxed);
-    let dm_expired = counters.dm_expired.load(Relaxed);
-    let grp_sent = counters.grp_sent.load(Relaxed);
-    let grp_delivered = counters.grp_delivered.load(Relaxed);
-    let grp_expired = counters.grp_expired.load(Relaxed);
+    let dm_sent = counts.dm_sent;
+    let dm_delivered = counts.dm_delivered;
+    let dm_expired = counts.dm_expired;
+    let grp_sent = counts.grp_sent;
+    let grp_delivered = counts.grp_delivered;
+    let grp_expired = counts.grp_expired;
     let had_messages = dm_sent > 0
         || dm_delivered > 0
         || dm_expired > 0
+        || !counts.dm_fail.is_empty()
+        || counts.dm_by_path.iter().any(|&v| v > 0)
+        || counts.dm_latency.iter().any(|&v| v > 0)
+        || counts.dm_hops.iter().any(|&v| v > 0)
         || grp_sent > 0
         || grp_delivered > 0
-        || grp_expired > 0;
+        || grp_expired > 0
+        || !counts.grp_fail.is_empty()
+        || counts.grp_by_path.iter().any(|&v| v > 0)
+        || counts.grp_latency.iter().any(|&v| v > 0);
     let peak_outbox = counters.peak_outbox.load(Relaxed);
     let had_engine = !store.is_empty() || had_messages || had_radios || peak_outbox > 0;
     if had_engine {
@@ -4556,27 +4951,25 @@ fn build_telemetry_report(
         );
     }
     if had_messages {
-        let dm_fail = counters.dm_fail.lock().unwrap().clone();
-        let grp_fail = counters.grp_fail.lock().unwrap().clone();
         obj.insert(
             "messages".into(),
             json!({
                 "dm_sent": dm_sent,
                 "dm_delivered": dm_delivered,
                 "dm_expired": dm_expired,
-                "dm_fail": dm_fail,
-                "dm_by_path": path_map(&counters.dm_by_path),
-                "dm_latency": latency_map(&counters.dm_latency),
+                "dm_fail": counts.dm_fail,
+                "dm_by_path": path_map(&counts.dm_by_path),
+                "dm_latency": latency_map(&counts.dm_latency),
                 "dm_hops": {
-                    "one": counters.dm_hops[0].load(Relaxed),
-                    "multi": counters.dm_hops[1].load(Relaxed),
+                    "one": counts.dm_hops[0],
+                    "multi": counts.dm_hops[1],
                 },
                 "grp_sent": grp_sent,
                 "grp_delivered": grp_delivered,
                 "grp_expired": grp_expired,
-                "grp_fail": grp_fail,
-                "grp_by_path": path_map(&counters.grp_by_path),
-                "grp_latency": latency_map(&counters.grp_latency),
+                "grp_fail": counts.grp_fail,
+                "grp_by_path": path_map(&counts.grp_by_path),
+                "grp_latency": latency_map(&counts.grp_latency),
             }),
         );
     }
@@ -4646,7 +5039,6 @@ fn build_telemetry_report(
         had_health,
         had_radios,
         had_engine,
-        had_messages,
     };
     if obj.is_empty() {
         return (None, commit);
@@ -4750,31 +5142,6 @@ fn commit_telemetry_report(
         *counters.last_engine.lock().unwrap() = *engine_now;
         counters.peak_outbox.store(0, Relaxed);
     }
-    if commit.had_messages {
-        counters.dm_sent.store(0, Relaxed);
-        counters.dm_delivered.store(0, Relaxed);
-        counters.dm_expired.store(0, Relaxed);
-        for c in &counters.dm_by_path {
-            c.store(0, Relaxed);
-        }
-        for c in &counters.dm_latency {
-            c.store(0, Relaxed);
-        }
-        for c in &counters.dm_hops {
-            c.store(0, Relaxed);
-        }
-        counters.dm_fail.lock().unwrap().clear();
-        counters.grp_sent.store(0, Relaxed);
-        counters.grp_delivered.store(0, Relaxed);
-        counters.grp_expired.store(0, Relaxed);
-        for c in &counters.grp_by_path {
-            c.store(0, Relaxed);
-        }
-        for c in &counters.grp_latency {
-            c.store(0, Relaxed);
-        }
-        counters.grp_fail.lock().unwrap().clear();
-    }
 }
 
 impl State {
@@ -4851,6 +5218,28 @@ impl State {
             self.direct.save_after_report(&self.identity);
         }
         Ok(json!({"accepted": true, "urgent_ready": urgent_ready}))
+    }
+
+    /// testing telemetry (D-118, E-131): handle for the node's internet code to count relays.
+    pub(crate) fn telemetry_handle(&self) -> TelemetryHandle {
+        TelemetryHandle::new(Arc::clone(&self.check.telemetry))
+    }
+
+    /// testing telemetry (D-118, E-131): move the live counters into the saved snapshot and
+    /// save them when the node shuts down.
+    pub(crate) fn flush_telemetry_pending(&self) {
+        let mut inner = self.check.inner.lock().unwrap();
+        if inner.damaged || !inner.stored.on {
+            return;
+        }
+        self.check.drain_live_into(&mut inner.stored);
+        if self
+            .check
+            .telemetry_unsaved
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.check.save_locked(&self.identity, &mut inner);
+        }
     }
 
     /// Record a native panic op name without blocking or panicking (called from catch_unwind).

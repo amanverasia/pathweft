@@ -182,8 +182,9 @@ internal object GroupChat {
     /**
      * When and how an own message was first sent (D-56): `left` of a personal row or of one entry of `deliveries`. It
      * is the first send that may have happened; the copy that arrived may have left later and another way (a first
-     * write that failed, a text sealed again). [over] is "bluetooth", "lan", "other", "fixed" or "mailbox"; [fewest]
-     * and [most] are the hops of that path, an estimate, and missing for a fixed route and a mailbox. Every part can be
+     * write that failed, a text sealed again). [over] is "bluetooth", "lan", "internet", "other", "fixed" or "mailbox";
+     * [fewest] and [most] are the hops of that path, an estimate, and missing for a fixed route,
+     * the internet relays and a mailbox. Every part can be
      * missing: missing means "not known".
      */
     data class Left(val atMs: Long?, val over: String?, val fewest: Int?, val most: Int?)

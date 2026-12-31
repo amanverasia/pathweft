@@ -131,11 +131,6 @@ class TestingTelemetryTest {
         counters.recordAwareFail("aware_timeout")
         counters.recordP2pOk()
         counters.recordP2pFail("p2p_busy")
-        counters.recordRelayConnect()
-        counters.recordRelayDisconnect()
-        counters.recordRelay429()
-        counters.recordRelayPubFail()
-        counters.recordRelayQualify("ok")
 
         repeat(25) { i -> counters.recordBleError("err_$i") }
         val snap = counters.snapshot()
@@ -147,8 +142,7 @@ class TestingTelemetryTest {
         val expectedKeys = setOf(
             "ble_accepted", "ble_dialled", "ble_dial_fail", "ble_short_drop",
             "ble_peak_links", "ble_errors", "lan_peers", "aware_ok", "aware_fail",
-            "p2p_ok", "p2p_fail", "wifi_errors", "relay_connects",
-            "relay_disconnects", "relay_429", "relay_pub_fail", "relay_qualify",
+            "p2p_ok", "p2p_fail", "wifi_errors",
         )
         assertEquals(expectedKeys, json.keys().asSequence().toSet())
 

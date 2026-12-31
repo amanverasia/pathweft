@@ -67,6 +67,7 @@
     <string name="chat_screen_sent_other">First sent over another connection</string>
     <string name="chat_screen_sent_fixed">First sent over a fixed route</string>
     <string name="chat_screen_sent_mailbox">First left at a mailbox</string>
+    <string name="chat_screen_sent_internet">First sent over the internet</string>
     <string name="chat_screen_through_direct">Direct</string>
     <string name="chat_screen_through_one">Through another device</string>
     <string name="chat_screen_through_many" tools:ignore="PluralsCandidate">Through %1$d other devices</string>
@@ -100,6 +101,7 @@
     <string name="chat_screen_over_wifi">over Wi-Fi</string>
     <string name="chat_screen_over_other">over another connection</string>
     <string name="chat_screen_over_fixed">over a fixed route</string>
+    <string name="chat_screen_over_internet">over the internet</string>
     <string name="chat_screen_sealed">Sealed %1$s</string>
     <string name="chat_screen_sealed_unknown">Sealed at a time that is not known</string>
     <string name="chat_screen_confirmed_after">Confirmed %1$s after it was first sent</string>

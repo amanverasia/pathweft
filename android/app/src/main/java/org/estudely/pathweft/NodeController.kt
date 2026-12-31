@@ -827,10 +827,16 @@ object NodeController {
         TestingTelemetry.recordLanPeers(LanInput.parse(next).links) // testing telemetry (D-118)
         snapshot = next
         collectEvents()
-        // A save that failed earlier (disk full, killed process) is tried again later without a status poll.
-        if (running && pairSaveQueue.isNotEmpty() &&
-            android.os.SystemClock.elapsedRealtime() - lastPairSaveAttempt >= 5_000L) {
-            runCatching { runPairSavingPass(retry = true) }
+        // The node's durable pairing rows drive the app's save, also when an event or page was missed:
+        // every 5 s while a save waits or a pairing screen is open, otherwise only every 60 s.
+        val pairingOpen = AppUpdateWork.addingPerson ||
+            InviteOpenActivity.visibleContact != null ||
+            InternetRequestsActivity.visibleContact != null ||
+            FinishConnectingActivity.visibleContacts.isNotEmpty()
+        val pairSaveInterval = if (pairSaveQueue.isNotEmpty() || pairingOpen) 5_000L else 60_000L
+        if (running &&
+            android.os.SystemClock.elapsedRealtime() - lastPairSaveAttempt >= pairSaveInterval) {
+            runCatching { runPairSavingPass(retry = pairSaveQueue.isNotEmpty()) }
         }
         refreshSessions()
         runCatching { refreshNearbyAsks() }

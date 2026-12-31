@@ -96,7 +96,7 @@ class InviteOpenUiTest {
         find("the spoken safety code", By.desc(spokenCode))
         assertEquals("Maya", find("the name field", res("invite_open_name")).text)
         find("the send button", res("pair_invite_send"))
-        find("the pending note", By.text("Stays pending until both phones confirm."))
+        find("the pending note", By.text("They need to approve before you are connected."))
         find("plain expiry and relays", By.text("Ends in 1 h · Relays: relay.damus.io, nos.lol"))
         val send = find("Send connection request", By.text("Send connection request"))
         assertTrue(send.isEnabled)
@@ -202,7 +202,7 @@ class InviteOpenUiTest {
         InviteOpenActivity.pictureInspectError = "internet:already_connected"
         openLink()
         find("Request sent", By.text("Request sent"))
-        find("waiting", By.text("Waiting for them to approve. They appear in your people when you both confirm."))
+        find("waiting", By.text("Waiting for them to approve. They are added to your people when they approve."))
     }
 
     @Test fun aSavedNameAloneNeverHidesTheSafetyCode() {

@@ -1523,9 +1523,10 @@ impl GroupOutboxes {
         message: &[u8; 32],
         peer: NodeId,
         packet: Uuid,
+        at_ms: u64,
     ) -> Result<bool> {
         Ok(self
-            .with_row(group, message, peer, |row, _| {
+            .with_row(group, message, peer, |row, record| {
                 if row.state.terminal()
                     || row.writing
                     || row.packet.as_ref().map(|p| p.id) != Some(packet)
@@ -1534,6 +1535,11 @@ impl GroupOutboxes {
                 }
                 row.written = true;
                 row.state = State::Unconfirmed;
+                // testing telemetry (E-131): a group copy written over the internet keeps
+                // that first way so its receipt counts the delivery as internet (D-56).
+                if record.kind == Kind::Message {
+                    row.left.get_or_insert(Left::internet(at_ms));
+                }
                 Ok(Some(()))
             })?
             .is_some())
@@ -1703,15 +1709,15 @@ impl GroupOutboxes {
                     let latency = now.and_then(|n| {
                         (record.created_at_ms > 0).then(|| n.saturating_sub(record.created_at_ms))
                     });
-                    Some((row.left.map(|l| l.over), latency))
+                    Some((row.left, latency))
                 } else {
                     None
                 };
                 Ok(Some(delivered_tel))
             })?
             .inspect(|delivered_tel| {
-                if let (Some(telemetry), Some((over, latency))) = (&self.telemetry, delivered_tel) {
-                    telemetry.record_grp_delivered(*over, *latency); // testing telemetry (D-118)
+                if let (Some(telemetry), Some((left, latency))) = (&self.telemetry, delivered_tel) {
+                    telemetry.record_grp_delivered(*left, *latency); // testing telemetry (D-118)
                 }
             })
             .is_some())
