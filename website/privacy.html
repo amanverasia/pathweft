@@ -48,12 +48,12 @@
 
   <main id="text">
     <h1>Privacy <em>policy</em></h1>
-    <p class="when">For the Android app Pathweft (com.pathweft.app) and the website pathweft.com.<br>Last changed on 30 December 2026.</p>
+    <p class="when">For the Android app Pathweft (com.pathweft.app) and the website pathweft.com.<br>Last changed on 31 December 2026.</p>
 
     <section class="short" aria-labelledby="short">
       <h2 id="short">In short</h2>
       <ul>
-        <li>Your messages and photos are encrypted from sender to recipient. We do not run a messaging server.</li>
+        <li>Your messages and photos are encrypted from sender to recipient. We do not run a messaging server. We only run a small store that holds encrypted photos for a short time.</li>
         <li>Pathweft has no account, no ads and no analytics companies, and it does not use your location. Test versions send sealed technical diagnostics to us. This is required, and you agree to it before you start.</li>
         <li>Your chat history and secret keys stay out of Android backups. Internet relays, used by internet chat, can store encrypted copies and see connection details. Internet chat is on after you agree, and you can turn it off.</li>
         <li>People nearby can notice that a phone with Pathweft is there. They cannot read what you write. Notes you write in Nearby are different: they are public, so anyone around you with Pathweft can read them.</li>
@@ -84,7 +84,7 @@
       <h2 id="leaves">What leaves your phone, and who gets it</h2>
       <dl>
         <dt>The people you write to</dt>
-        <dd>They get your message or photo. Your phone also tells the sender of each message that it has arrived, but not whether you read it. The other person can keep, copy and pass on what you send. Pathweft shrinks a photo and removes its location and other details before it leaves your phone. Photos go only to phones near you, also through phones in between. They do not use internet chat or mailboxes. If you enter the address of another device yourself, photos can use that connection too.</dd>
+        <dd>They get your message or photo. Your phone also tells the sender of each message that it has arrived, but not whether you read it. The other person can keep, copy and pass on what you send. Pathweft shrinks a photo and removes its location and other details before it leaves your phone. Photos go to phones near you, also through phones in between. If the other person is not near, a photo can go over the internet (see "Photos over the internet"). If you enter the address of another device yourself, photos can use that connection too.</dd>
         <dt>Whoever gets your contact card</dt>
         <dd>The card holds your public keys and the name you chose for it. Whoever has it can write to you only after you have added them too.</dd>
         <dt>Your contacts</dt>
@@ -143,6 +143,13 @@
       <p><b>What they can see.</b> The connection to each relay is encrypted. The operator sees the IP address you connect from, when you connect, the times and sizes of transfers and the public inbox keys you send to or check. Pathweft uses separate keys for different contacts. A relay can link several keys on one connection and compare addresses and timing to infer who talks to whom. A relay may guess from several copies sent close together that they belong to a group, and roughly how big it is. It cannot see the group’s name, its member list or its messages. Other people can also read inbox labels and copy encrypted packets from open relays. They cannot read the messages inside.</p>
       <p><b>Keep invites private.</b> An invite contains your public identity key, a temporary inbox key, relay addresses, an expiry time and a secret for requesting a connection. Anyone with a copy, including an app you share it through, can see these details. An invite can also be sent as a pathweft.com link. The invite is in the part after “#”, which browsers do not send to our website. If Pathweft is not installed, the link opens a page on pathweft.com; our host sees that the page was opened, as with any web page, but not the invite. An invite lasts up to 24 hours. Compare the code with the other person before approving a request.</p>
       <p><b>What remains.</b> Your phone saves relay settings, keys and connection records. Turn off “Internet chat” to stop it. “Forget internet setup”, under Advanced, removes its keys and connections from your phone. Nearby chats remain. Each operator decides how long to keep encrypted packets and logs. The mailbox limit of 7 days does not apply to these servers. Deleting a chat, switching off or uninstalling cannot recall copies already sent.</p>
+    </section>
+
+    <section aria-labelledby="photos-over-the-internet">
+      <h2 id="photos-over-the-internet">Photos over the internet</h2>
+      <p>If the other person is not near and Internet is on, your phone puts an encrypted copy of the photo in our store, store.pathweft.com. In a group, it puts one copy there for each member who is not near. The other phone collects the copy, and then it is deleted. A copy that nobody collects is deleted after 7 days.</p>
+      <p>We cannot open the copy. Our server and Cloudflare, which carries the connection, can see your internet address, the time and the size, but not who the photo is for. Our server does not save internet addresses.</p>
+      <p>To keep photos nearby only, turn off Internet in Settings. While roaming, photos never use the internet.</p>
     </section>
 
     <section aria-labelledby="permissions">
