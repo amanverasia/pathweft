@@ -185,8 +185,8 @@ fn texts_of(peer: &Peer) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn personal_photo_arrives_and_reads_back() {
     let (mut a, mut b) = (Peer::new("IA"), Peer::new("IB"));
-    a.start_direct_protected(&[&b], true).await;
-    b.start_direct_protected(&[&a], true).await;
+    a.start_direct(&[&b], true).await;
+    b.start_direct(&[&a], true).await;
     let id = ok_send(&a, Some(b.id), None, 20_000).await;
     let row = wait_incoming(&b, a.id).await;
     let incoming_id: Uuid = row["id"].as_str().unwrap().parse().unwrap();
@@ -195,6 +195,12 @@ async fn personal_photo_arrives_and_reads_back() {
     assert_eq!(read_all(&b, incoming_id, "thumbnail").await, thumbnail);
     let own = wait_row_state(&a, Some(b.id), None, id, "sent").await;
     assert_eq!(own["own"], true);
+    // Photos carry their sending time like texts, shown on both sides.
+    let sent_at = own["sent_at_ms"]
+        .as_u64()
+        .expect("own photo has sent_at_ms");
+    assert_eq!(row["sent_at_ms"].as_u64(), Some(sent_at));
+    assert!(row["created_ms"].as_u64().unwrap() >= sent_at);
     assert_eq!(own["size"], 20_000 + 512);
     assert_eq!(read_all(&a, id, "data").await, data);
     let arrived = b.events_named("item_received");
@@ -210,10 +216,49 @@ async fn personal_photo_arrives_and_reads_back() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn photo_sent_time_outside_limits_is_stored_but_hidden() {
+    let (mut a, mut b) = (Peer::new("SA"), Peer::new("SB"));
+    a.start_direct(&[&b], true).await;
+    b.start_direct(&[&a], true).await;
+    let now = outbox::now_ms().unwrap();
+    for bad in [crate::storage::SENT_AT_FLOOR_MS - 1, now + 600_000] {
+        let item = jpeg(4_000);
+        let wire = Uuid::new_v4();
+        let mut inner = offer(wire, &item, pathweft_core::item_hash(&item), 1);
+        if let Inner::ItemOffer { sent_at_ms, .. } = &mut inner {
+            *sent_at_ms = bad;
+        }
+        deliver(&a, &b, inner).await;
+        timeout(Duration::from_secs(20), async {
+            loop {
+                let list = list_of(&b, Some(a.id), None).await;
+                if let Some(row) = find_row(&list, wire)
+                    && row["state"] == "receiving"
+                {
+                    assert!(row.get("sent_at_ms").is_none(), "{row}");
+                    return;
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("offer with bad clock {bad} was not listed"));
+        let stored = incoming_rows(&b)
+            .await
+            .into_iter()
+            .find(|row| row.item_id == wire)
+            .expect("incoming row");
+        assert_eq!(stored.sent_at_ms, bad, "the raw sender time stays stored");
+    }
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn receiver_restart_resumes_and_sender_restart_keeps_keys() {
     let (mut a, mut b) = (Peer::new("RA"), Peer::new("RB"));
-    a.start_direct_protected(&[&b], true).await;
-    b.start_direct_protected(&[&a], true).await;
+    a.start_direct(&[&b], true).await;
+    b.start_direct(&[&a], true).await;
     // Receiver restart: pieces B already wrote survive and the transfer resumes.
     let id = ok_send(&a, Some(b.id), None, 40_000).await;
     timeout(Duration::from_secs(30), async {
@@ -236,7 +281,7 @@ async fn receiver_restart_resumes_and_sender_restart_keeps_keys() {
     .await
     .unwrap();
     b.stop().await;
-    b.start_direct_protected(&[&a], true).await;
+    b.start_direct(&[&a], true).await;
     let row = wait_incoming(&b, a.id).await;
     let incoming_id: Uuid = row["id"].as_str().unwrap().parse().unwrap();
     let (_, _, _, data) = photo(40_000);
@@ -247,8 +292,8 @@ async fn receiver_restart_resumes_and_sender_restart_keeps_keys() {
     let second = ok_send(&a, Some(b.id), None, 9_000).await;
     b.stop().await;
     a.stop().await;
-    a.start_direct_protected(&[&b], true).await;
-    b.start_direct_protected(&[&a], true).await;
+    a.start_direct(&[&b], true).await;
+    b.start_direct(&[&a], true).await;
     wait_row_state(&a, Some(b.id), None, second, "sent").await;
     a.stop().await;
     b.stop().await;
@@ -257,8 +302,8 @@ async fn receiver_restart_resumes_and_sender_restart_keeps_keys() {
 #[tokio::test(flavor = "multi_thread")]
 async fn receiver_row_pauses_when_sender_goes_away() {
     let (mut a, mut b) = (Peer::new("PA"), Peer::new("PB"));
-    a.start_direct_protected(&[&b], true).await;
-    b.start_direct_protected(&[&a], true).await;
+    a.start_direct(&[&b], true).await;
+    b.start_direct(&[&a], true).await;
     let _id = ok_send(&a, Some(b.id), None, 60_000).await;
     // Wait until B holds a receiving row, then take A away: B pauses the row.
     timeout(Duration::from_secs(30), async {
@@ -294,7 +339,7 @@ async fn receiver_row_pauses_when_sender_goes_away() {
     })
     .await
     .unwrap();
-    a.start_direct_protected(&[&b], true).await;
+    a.start_direct(&[&b], true).await;
     wait_incoming(&b, a.id).await;
     a.stop().await;
     b.stop().await;
@@ -310,7 +355,6 @@ async fn relayed_photo_keeps_texts_flowing() {
     );
     start_peer_config(&mut b, |cfg| {
         cfg.public_relay = true;
-        cfg.protected_links = true;
         cfg.forward_secrecy = true;
         cfg.routes = vec![
             Route {
@@ -328,7 +372,6 @@ async fn relayed_photo_keeps_texts_flowing() {
     .await;
     start_peer_config(&mut a, |cfg| {
         cfg.contacts = vec![c_ref.1];
-        cfg.protected_links = true;
         cfg.forward_secrecy = true;
         cfg.routes = vec![Route {
             destination: c_ref.0,
@@ -339,7 +382,6 @@ async fn relayed_photo_keeps_texts_flowing() {
     .await;
     start_peer_config(&mut c, |cfg| {
         cfg.contacts = vec![a_ref.1];
-        cfg.protected_links = true;
         cfg.forward_secrecy = true;
         cfg.routes = vec![Route {
             destination: a_ref.0,
@@ -381,7 +423,6 @@ async fn recipient_without_a_nearby_route_waits() {
     let b_ref = (b.id, b.key);
     start_peer_config(&mut a, |cfg| {
         cfg.contacts = vec![b_ref.1];
-        cfg.protected_links = true;
         cfg.forward_secrecy = true;
     })
     .await;
@@ -405,8 +446,8 @@ async fn recipient_without_a_nearby_route_waits() {
 #[tokio::test(flavor = "multi_thread")]
 async fn blocked_sender_gets_no_answer_and_no_row() {
     let (mut a, mut b) = (Peer::new("BA"), Peer::new("BB"));
-    a.start_direct_protected(&[&b], true).await;
-    b.start_direct_protected(&[&a], true).await;
+    a.start_direct(&[&b], true).await;
+    b.start_direct(&[&a], true).await;
     req_ok(&b, Request::ContactBlock { contact: a.id }).await;
     let id = ok_send(&a, Some(b.id), None, 8_000).await;
     sleep(Duration::from_secs(2)).await;
@@ -426,50 +467,11 @@ async fn blocked_sender_gets_no_answer_and_no_row() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn known_old_app_peer_is_refused_at_send() {
-    let (mut a, ghost) = (Peer::new("OA"), Peer::new("OG"));
-    start_peer_config(&mut a, |cfg| {
-        cfg.contacts = vec![ghost.key];
-        cfg.protected_links = true;
-        cfg.forward_secrecy = true;
-    })
-    .await;
-    a.node()
-        .state
-        .groupmsg
-        .peer_features()
-        .unwrap()
-        .raise_contact(ghost.id, 2);
-    a.node()
-        .state
-        .groupmsg
-        .set_live_contact_version_for_test(ghost.id, 2);
-    let can = req_ok(
-        &a,
-        Request::ItemCanSend {
-            contact: Some(ghost.id),
-            group: None,
-            kind: "photo".into(),
-        },
-    )
-    .await;
-    assert_eq!(can["peer"], "no", "{can}");
-    let (response, _) = send_photo(&a, Some(ghost.id), None, 8_000).await;
-    assert!(!response.ok);
-    assert!(
-        response.error.clone().unwrap().starts_with("item_old_app"),
-        "{:?}",
-        response.error
-    );
-    a.stop().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn group_photo_reaches_members_and_recipients_report() {
     let (mut a, mut b, mut c) = (Peer::new("GA"), Peer::new("GB"), Peer::new("GC"));
-    a.start_direct_protected(&[&b, &c], true).await;
-    b.start_direct_protected(&[&a, &c], true).await;
-    c.start_direct_protected(&[&a, &b], true).await;
+    a.start_direct(&[&b, &c], true).await;
+    b.start_direct(&[&a, &c], true).await;
+    c.start_direct(&[&a, &b], true).await;
     let group = group_of(&a, &[&b, &c]).await;
     let id = ok_send(&a, None, Some(group), 25_000).await;
     for peer in [&b, &c] {
@@ -510,9 +512,9 @@ async fn group_photo_reaches_members_and_recipients_report() {
 #[tokio::test(flavor = "multi_thread")]
 async fn member_removed_mid_transfer_stops_their_row() {
     let (mut a, mut b, mut c) = (Peer::new("MA"), Peer::new("MB"), Peer::new("MC"));
-    a.start_direct_protected(&[&b, &c], true).await;
-    b.start_direct_protected(&[&a, &c], true).await;
-    c.start_direct_protected(&[&a, &b], true).await;
+    a.start_direct(&[&b, &c], true).await;
+    b.start_direct(&[&a, &c], true).await;
+    c.start_direct(&[&a, &b], true).await;
     let group = group_of(&a, &[&b, &c]).await;
     c.stop().await;
     let id = ok_send(&a, None, Some(group), 40_000).await;
@@ -564,9 +566,9 @@ async fn member_removed_mid_transfer_stops_their_row() {
 #[tokio::test(flavor = "multi_thread")]
 async fn hostile_pieces_are_dropped_and_the_photo_still_lands() {
     let (mut a, mut b, mut c) = (Peer::new("HA"), Peer::new("HB"), Peer::new("HC"));
-    a.start_direct_protected(&[&b], true).await;
-    b.start_direct_protected(&[&a], true).await;
-    c.start_direct_protected(&[&b], true).await;
+    a.start_direct(&[&b], true).await;
+    b.start_direct(&[&a], true).await;
+    c.start_direct(&[&b], true).await;
     let id = ok_send(&a, Some(b.id), None, 30_000).await;
     // B holds a receiving row; note its transfer id.
     timeout(Duration::from_secs(30), async {
@@ -624,8 +626,8 @@ async fn hostile_pieces_are_dropped_and_the_photo_still_lands() {
 #[tokio::test(flavor = "multi_thread")]
 async fn third_offer_from_one_sender_waits_for_a_place() {
     let (mut a, mut b) = (Peer::new("FA"), Peer::new("FB"));
-    a.start_direct_protected(&[&b], true).await;
-    b.start_direct_protected(&[&a], true).await;
+    a.start_direct(&[&b], true).await;
+    b.start_direct(&[&a], true).await;
     // Wait until A's session to B speaks, then craft three offers by hand:
     // the store keeps at most two incomplete rows per sender.
     timeout(Duration::from_secs(30), async {
@@ -658,6 +660,7 @@ async fn third_offer_from_one_sender_waits_for_a_place() {
             piece_count: item.len().div_ceil(pathweft_core::ITEM_PIECE_BYTES) as u16,
             hash: pathweft_core::item_hash(&item),
             expiry_ms: outbox::now_ms().unwrap() + 24 * 60 * 60 * 1000,
+            sent_at_ms: outbox::now_ms().unwrap(),
             key: [7_u8; 32],
             photo: Some(pathweft_core::PhotoMeta {
                 thumbnail_len: thumbnail.len() as u32,
@@ -710,8 +713,8 @@ async fn third_offer_from_one_sender_waits_for_a_place() {
 #[tokio::test(flavor = "multi_thread")]
 async fn contract_shapes_and_error_prefixes() {
     let (mut a, mut b) = (Peer::new("CA"), Peer::new("CB"));
-    a.start_direct_protected(&[&b], true).await;
-    b.start_direct_protected(&[&a], true).await;
+    a.start_direct(&[&b], true).await;
+    b.start_direct(&[&a], true).await;
     // item_space: exact keys, and answering changes nothing (same revision).
     let space1 = req_ok(&a, Request::ItemSpace).await;
     let keys: Vec<&str> = space1
@@ -896,7 +899,6 @@ async fn start_adapter(peer: &mut Peer, contacts: &[&Peer]) {
         "contacts": keys,
         "discovery": true,
         "forward_secrecy": true,
-        "protected_links": true,
     }))
     .unwrap();
     let events = peer.events.clone();
@@ -1034,8 +1036,8 @@ const RADIO_RATE: u64 = 64 * 1024;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_photos_over_a_slow_radio_do_not_slow_texts_receipts_or_group_texts() {
     let (mut a, mut b) = (Peer::new("SA"), Peer::new("SB"));
-    a.start_direct_protected(&[&b], true).await;
-    b.start_direct_protected(&[&a], true).await;
+    a.start_direct(&[&b], true).await;
+    b.start_direct(&[&a], true).await;
     let group = group_of(&a, &[&b]).await;
     a.stop().await;
     b.stop().await;
@@ -1045,7 +1047,7 @@ async fn two_photos_over_a_slow_radio_do_not_slow_texts_receipts_or_group_texts(
     let link = radio(&a, &b, rate).await;
     a.wait_bound(1).await;
     b.wait_bound(1).await;
-    // Warm up sessions and probes, then measure with nothing else on the link.
+    // Warm up sessions, then measure with nothing else on the link.
     for (from, to) in [(&a, b.id), (&b, a.id)] {
         text_ok(from, to, "warm").await;
     }
@@ -1200,7 +1202,7 @@ async fn wait_row_state_any(peer: &Peer, contact: NodeId, state: &str) {
     .unwrap_or_else(|_| panic!("{state} never reached on {}", peer.name))
 }
 
-// ----- old apps -----
+// ----- helpers -----
 
 async fn incoming_rows(peer: &Peer) -> Vec<crate::items::IncomingRow> {
     peer.node()
@@ -1217,45 +1219,6 @@ async fn incoming_rows(peer: &Peer) -> Vec<crate::items::IncomingRow> {
         })
         .collect()
 }
-
-#[tokio::test(flavor = "multi_thread")]
-async fn an_old_app_answers_the_probe_and_never_gets_an_item() {
-    let (mut a, mut b) = (Peer::new("VA"), Peer::new("VB"));
-    a.start_direct_protected(&[&b], true).await;
-    b.start_direct_protected(&[&a], true).await;
-    // B answers probes as 0.3.24 does (version 3).
-    b.node().state.groupmsg.set_announced_version_test(3);
-    let id = ok_send(&a, Some(b.id), None, 8_000).await;
-    let row = wait_row_state(&a, Some(b.id), None, id, "failed").await;
-    assert_eq!(row["reason"], "old_app");
-    assert_eq!(row["retry"], false);
-    assert!(incoming_rows(&b).await.is_empty());
-    a.stop().await;
-    b.stop().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn nothing_of_an_item_is_sent_before_the_probe_is_answered() {
-    let (mut a, mut b) = (Peer::new("NA"), Peer::new("NB"));
-    a.start_direct_protected(&[&b], true).await;
-    b.start_direct_protected(&[&a], true).await;
-    b.node().state.groupmsg.mute.store(true, Ordering::Relaxed);
-    let sent_before = a.node().state.counters.secure_sent.load(Ordering::Relaxed);
-    let id = ok_send(&a, Some(b.id), None, 8_000).await;
-    sleep(Duration::from_secs(3)).await;
-    assert_eq!(
-        a.node().state.counters.secure_sent.load(Ordering::Relaxed),
-        sent_before,
-        "a ratchet message went to a peer of unknown version"
-    );
-    let list = list_of(&a, Some(b.id), None).await;
-    assert_eq!(find_row(&list, id).unwrap()["state"], "waiting");
-    assert!(incoming_rows(&b).await.is_empty());
-    a.stop().await;
-    b.stop().await;
-}
-
-// ----- hostile offers, wants and pieces -----
 
 /// Build one hand-made ratchet message from `a` to `b`.
 async fn sealed_message(a: &Peer, b: &Peer, inner: Inner) -> pathweft_core::Envelope {
@@ -1283,14 +1246,11 @@ async fn deliver(a: &Peer, b: &Peer, inner: Inner) {
     let _ = b.node().state.received(packet).await;
 }
 
-/// Rule: photos go only over Bluetooth and Wi-Fi, never over the internet. An
-/// offer or piece that arrived from the internet relay endpoint is ignored:
-/// no row, no piece written, nothing answered.
 #[tokio::test(flavor = "multi_thread")]
 async fn photos_never_cross_the_internet() {
     let (mut a, mut b) = (Peer::new("NIA"), Peer::new("NIB"));
-    a.start_direct_protected(&[&b], true).await;
-    b.start_direct_protected(&[&a], true).await;
+    a.start_direct(&[&b], true).await;
+    b.start_direct(&[&a], true).await;
     let item = jpeg(4_000);
     let hash = pathweft_core::item_hash(&item);
     let pieces = item.len().div_ceil(pathweft_core::ITEM_PIECE_BYTES) as u16;
@@ -1353,12 +1313,8 @@ async fn photos_never_cross_the_internet() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_disk_fault_on_send_is_reported_and_leaves_no_row() {
     let (mut a, mut b) = (Peer::new("DFA"), Peer::new("DFB"));
-    a.start_direct_protected(&[&b], true).await;
-    b.start_direct_protected(&[&a], true).await;
-    a.node()
-        .state
-        .groupmsg
-        .set_live_contact_version_for_test(b.id, 4);
+    a.start_direct(&[&b], true).await;
+    b.start_direct(&[&a], true).await;
     let items = a.dir.0.join("control.sock.items");
     fs::set_permissions(&items, fs::Permissions::from_mode(0o500)).unwrap();
     let (response, _) = send_photo(&a, Some(b.id), None, 8_000).await;
@@ -1381,10 +1337,10 @@ async fn only_contacts_and_group_members_can_send_photos() {
         Peer::new("SCC"),
         Peer::new("SCD"),
     );
-    a.start_direct_protected(&[&b], true).await;
-    b.start_direct_protected(&[&a, &nonmember], true).await;
-    stranger.start_direct_protected(&[&b], true).await;
-    nonmember.start_direct_protected(&[&b], true).await;
+    a.start_direct(&[&b], true).await;
+    b.start_direct(&[&a, &nonmember], true).await;
+    stranger.start_direct(&[&b], true).await;
+    nonmember.start_direct(&[&b], true).await;
     let group = group_of(&a, &[&b]).await;
     let item = jpeg(4_000);
     let hash = pathweft_core::item_hash(&item);
@@ -1422,6 +1378,7 @@ fn offer(wire: Uuid, item: &[u8], hash: [u8; 32], expires_in_days: u64) -> Inner
         piece_count: item.len().div_ceil(pathweft_core::ITEM_PIECE_BYTES) as u16,
         hash,
         expiry_ms: outbox::now_ms().unwrap() + expires_in_days * 24 * 60 * 60 * 1000,
+        sent_at_ms: outbox::now_ms().unwrap(),
         key: [7_u8; 32],
         photo: Some(pathweft_core::PhotoMeta {
             thumbnail_len: 512,
@@ -1437,8 +1394,8 @@ fn offer(wire: Uuid, item: &[u8], hash: [u8; 32], expires_in_days: u64) -> Inner
 #[tokio::test(flavor = "multi_thread")]
 async fn voice_offers_are_refused_quietly_with_no_row_or_notice() {
     let (mut a, mut b) = (Peer::new("OUA"), Peer::new("OUB"));
-    a.start_direct_protected(&[&b], true).await;
-    b.start_direct_protected(&[&a], true).await;
+    a.start_direct(&[&b], true).await;
+    b.start_direct(&[&a], true).await;
     let item = vec![0x5A_u8; 4_000];
     let wire = Uuid::new_v4();
     let mut voice = offer(wire, &item, pathweft_core::item_hash(&item), 1);
@@ -1475,8 +1432,8 @@ async fn voice_offers_are_refused_quietly_with_no_row_or_notice() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_voice_offer_flood_from_one_contact_cannot_block_another_contacts_done() {
     let (mut a, mut b, mut c) = (Peer::new("FA"), Peer::new("FB"), Peer::new("FC"));
-    a.start_direct_protected(&[&b], true).await;
-    c.start_direct_protected(&[&b], true).await;
+    a.start_direct(&[&b], true).await;
+    c.start_direct(&[&b], true).await;
     // B knows A but has no route back to A: answers to A stay waiting.
     let (c_ref, a_key) = ((c.id, c.addr), a.key);
     start_peer_config(&mut b, |cfg| {
@@ -1487,7 +1444,6 @@ async fn a_voice_offer_flood_from_one_contact_cannot_block_another_contacts_done
             expected_peer: None,
         }];
         cfg.forward_secrecy = true;
-        cfg.protected_links = true;
     })
     .await;
     let item = vec![0x5A_u8; 4_000];
@@ -1533,8 +1489,8 @@ async fn a_voice_offer_flood_from_one_contact_cannot_block_another_contacts_done
 #[tokio::test(flavor = "multi_thread")]
 async fn endless_offers_stop_writing_and_far_expiries_and_bad_bytes_are_refused() {
     let (mut a, mut b) = (Peer::new("EA"), Peer::new("EB"));
-    a.start_direct_protected(&[&b], true).await;
-    b.start_direct_protected(&[&a], true).await;
+    a.start_direct(&[&b], true).await;
+    b.start_direct(&[&a], true).await;
     let item = jpeg(4_000);
     let hash = pathweft_core::item_hash(&item);
     // Longer than 7 days (plus the store's one day of clock grace): no row.
@@ -1651,14 +1607,10 @@ async fn outgoing_rows(peer: &Peer) -> Vec<crate::items::OutgoingRow> {
 #[tokio::test(flavor = "multi_thread")]
 async fn wants_from_strangers_are_ignored_and_endless_wants_end_the_row() {
     let (mut a, mut b) = (Peer::new("QA"), Peer::new("QB"));
-    a.start_direct_protected(&[&b], true).await;
-    b.start_direct_protected(&[&a], true).await;
+    a.start_direct(&[&b], true).await;
+    b.start_direct(&[&a], true).await;
     // B never answers the offers itself: the wants below are the only ones.
     req_ok(&b, Request::ContactBlock { contact: a.id }).await;
-    a.node()
-        .state
-        .groupmsg
-        .set_live_contact_version_for_test(b.id, 4);
     let id = ok_send(&a, Some(b.id), None, 8_000).await;
     let row = outgoing_rows(&a).await.remove(0);
     let want = |status, ranges| crate::node::items::ItemWantMsg {
@@ -1761,8 +1713,8 @@ async fn fill(peer: &Peer) {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_full_store_on_either_side_says_so_and_retry_works_after_room() {
     let (mut a, mut b) = (Peer::new("UA"), Peer::new("UB"));
-    a.start_direct_protected(&[&b], true).await;
-    b.start_direct_protected(&[&a], true).await;
+    a.start_direct(&[&b], true).await;
+    b.start_direct(&[&a], true).await;
     fill(&b).await;
     let id = ok_send(&a, Some(b.id), None, 100_000).await;
     let row = wait_row_state(&a, Some(b.id), None, id, "failed").await;
@@ -1777,16 +1729,6 @@ async fn a_full_store_on_either_side_says_so_and_retry_works_after_room() {
     fill(&a).await;
     let (response, _) = send_photo(&a, Some(b.id), None, 100_000).await;
     assert!(response.error.unwrap().starts_with("item_space_full"));
-    let can = req_ok(
-        &a,
-        Request::ItemCanSend {
-            contact: Some(b.id),
-            group: None,
-            kind: "photo".into(),
-        },
-    )
-    .await;
-    assert_eq!(can["peer"], "yes");
     // Room again on B: retry delivers under a new transfer id.
     let old_wire = outgoing_rows(&a)
         .await
@@ -1818,7 +1760,6 @@ async fn twenty_waiting_items_fill_the_queue_and_they_expire_with_a_retry() {
     let b_key = b.key;
     start_peer_config(&mut a, |cfg| {
         cfg.contacts = vec![b_key];
-        cfg.protected_links = true;
         cfg.forward_secrecy = true;
     })
     .await;
@@ -1853,9 +1794,9 @@ async fn twenty_waiting_items_fill_the_queue_and_they_expire_with_a_retry() {
 #[tokio::test(flavor = "multi_thread")]
 async fn blocked_group_member_gets_no_row_and_retry_leaves_them_out() {
     let (mut a, mut b, mut c) = (Peer::new("BA"), Peer::new("BB"), Peer::new("BC"));
-    a.start_direct_protected(&[&b, &c], true).await;
-    b.start_direct_protected(&[&a, &c], true).await;
-    c.start_direct_protected(&[&a, &b], true).await;
+    a.start_direct(&[&b, &c], true).await;
+    b.start_direct(&[&a, &c], true).await;
+    c.start_direct(&[&a, &b], true).await;
     let group = group_of(&a, &[&b, &c]).await;
     req_ok(&a, Request::ContactBlock { contact: b.id }).await;
     let id = ok_send(&a, None, Some(group), 3_000).await;
@@ -1894,10 +1835,6 @@ async fn blocked_group_member_gets_no_row_and_retry_leaves_them_out() {
         "photo sent while blocked reached the member after unblocking"
     );
     // A failed personal row cannot be re-armed while that contact is blocked.
-    a.node()
-        .state
-        .groupmsg
-        .set_live_contact_version_for_test(b.id, 4);
     let personal = ok_send(&a, Some(b.id), None, 3_000).await;
     wait_row_state(&a, Some(b.id), None, personal, "sent").await;
     let store = Arc::clone(&a.node().state.items);
@@ -1941,8 +1878,8 @@ async fn blocked_group_member_gets_no_row_and_retry_leaves_them_out() {
 #[tokio::test(flavor = "multi_thread")]
 async fn blocking_and_deleting_a_chat_remove_items_and_group_items_stay() {
     let (mut a, mut b) = (Peer::new("KA"), Peer::new("KB"));
-    a.start_direct_protected(&[&b], true).await;
-    b.start_direct_protected(&[&a], true).await;
+    a.start_direct(&[&b], true).await;
+    b.start_direct(&[&a], true).await;
     let group = group_of(&a, &[&b]).await;
     let personal = ok_send(&a, Some(b.id), None, 3_000).await;
     let grouped = ok_send(&a, None, Some(group), 3_000).await;
@@ -1958,10 +1895,6 @@ async fn blocking_and_deleting_a_chat_remove_items_and_group_items_stay() {
     );
     assert_eq!(list_of(&a, None, Some(group)).await["total"], 1);
     // A block during a transfer removes the unfinished rows on both ends of it.
-    a.node()
-        .state
-        .groupmsg
-        .set_live_contact_version_for_test(b.id, 4);
     ok_send(&a, Some(b.id), None, 200_000).await;
     wait_row_state_any(&b, a.id, "receiving").await;
     req_ok(&b, Request::ContactBlock { contact: a.id }).await;
@@ -1985,8 +1918,8 @@ async fn blocking_and_deleting_a_chat_remove_items_and_group_items_stay() {
 #[tokio::test(flavor = "multi_thread")]
 async fn startup_removes_items_of_groups_no_longer_held() {
     let (mut a, mut b) = (Peer::new("FGA"), Peer::new("FGB"));
-    a.start_direct_protected(&[&b], true).await;
-    b.start_direct_protected(&[&a], true).await;
+    a.start_direct(&[&b], true).await;
+    b.start_direct(&[&a], true).await;
     let group = group_of(&a, &[&b]).await;
     let personal = ok_send(&a, Some(b.id), None, 3_000).await;
     let grouped = ok_send(&a, None, Some(group), 3_000).await;
@@ -2002,7 +1935,7 @@ async fn startup_removes_items_of_groups_no_longer_held() {
         .await
         .unwrap();
     a.stop().await;
-    a.start_direct_protected(&[&b], true).await;
+    a.start_direct(&[&b], true).await;
     let snap = a.node().state.items.snapshot_async().await.unwrap();
     assert!(
         snap.rows.iter().all(|row| match row {
@@ -2063,88 +1996,11 @@ async fn a_group_only_member_gets_a_group_photo_and_sends_one_back() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn group_only_member_is_probed_old_app_reported_and_new_app_gets_the_photo() {
-    let t = secured_trio().await;
-    t.b.node().state.quiet_catchup_for_test();
-    t.c.node().state.quiet_catchup_for_test();
-    t.b.node()
-        .state
-        .groupmsg
-        .forget_scoped_support(t.group, t.c.id);
-    t.c.node().state.groupmsg.set_announced_version_test(3);
-    let old_id = ok_send(&t.b, None, Some(t.group), 9_000).await;
-    let row = timeout(Duration::from_secs(20), async {
-        loop {
-            let recipients = req_ok(&t.b, Request::ItemRecipients { id: old_id }).await;
-            if let Some(row) = recipients["recipients"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|row| row["member"] == json!(t.c.id) && row["state"] == "failed")
-            {
-                return row.clone();
-            }
-            sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("group-only old app was never reported as failed"));
-    assert_eq!(row["reason"], "old_app", "{row}");
-    // The same member after updating (version 4) gets a later group photo.
-    t.c.node().state.groupmsg.set_announced_version_test(4);
-    t.b.node()
-        .state
-        .groupmsg
-        .forget_scoped_support(t.group, t.c.id);
-    t.c.node()
-        .state
-        .groupmsg
-        .forget_scoped_support(t.group, t.b.id);
-    let _new_id = ok_send(&t.b, None, Some(t.group), 9_000).await;
-    timeout(Duration::from_secs(45), async {
-        loop {
-            let list = list_of(&t.c, None, Some(t.group)).await;
-            if list["items"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|row| row["own"] == false && row["state"] == "received")
-            {
-                return;
-            }
-            sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("group-only new app never got the photo"));
-}
-
-#[test]
-fn only_a_plain_jpeg_passes_the_marker_scan() {
-    let ok = jpeg(100);
-    assert!(crate::node::items::jpeg_markers_ok(&ok));
-    for (at, extra) in [
-        (2, &[0xFF, 0xE1, 0x00, 0x02][..]), // APP1 before the scan
-        (2, &[0xFF, 0xFE, 0x00, 0x02]),     // a comment
-        (50, &[0xFF, 0xE1, 0x00, 0x02]),    // APP1 hidden after the scan data
-        (50, &[0xFF, 0xD9]),                // an early end, then more bytes
-        (50, &[0xFF, 0xD8]),                // a second picture
-    ] {
-        let mut bad = ok.clone();
-        bad.splice(at..at, extra.iter().copied());
-        assert!(!crate::node::items::jpeg_markers_ok(&bad), "{at} {extra:?}");
-    }
-    let mut stuffed = ok.clone();
-    stuffed.splice(50..50, [0xFF, 0x00, 0xFF, 0xD3]);
-    assert!(crate::node::items::jpeg_markers_ok(&stuffed));
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_preview_that_is_not_a_plain_jpeg_is_not_handed_out() {
     let a = Peer::new("QA");
     let mut b = Peer::new("QB");
-    b.start_direct_protected(&[&a], true).await;
+    b.start_direct(&[&a], true).await;
     let mut thumbnail = jpeg(512);
     thumbnail[2..6].copy_from_slice(&[0xFF, 0xE1, 0x00, 0x02]);
     let mut item = thumbnail.clone();
@@ -2172,6 +2028,7 @@ async fn a_preview_that_is_not_a_plain_jpeg_is_not_handed_out() {
             expiry_ms: now + 24 * 60 * 60 * 1000,
             key: [7; 32],
             created_ms: now,
+            sent_at_ms: now,
         })
         .await
         .unwrap();
@@ -2238,8 +2095,8 @@ enum Restart {
 /// The time from "both phones are up again" until the sender's row says sent.
 async fn resume_time(case: Restart) -> Duration {
     let (mut a, mut b) = (Peer::new("ZA"), Peer::new("ZB"));
-    a.start_direct_protected(&[&b], true).await;
-    b.start_direct_protected(&[&a], true).await;
+    a.start_direct(&[&b], true).await;
+    b.start_direct(&[&a], true).await;
     if case == Restart::LostDone {
         b.node().state.items_rt.lock().unwrap().lose_done = true;
     }
@@ -2257,10 +2114,10 @@ async fn resume_time(case: Restart) -> Duration {
     }
     if sender {
         a.stop().await;
-        a.start_direct_protected(&[&b], true).await;
+        a.start_direct(&[&b], true).await;
     }
     if receiver {
-        b.start_direct_protected(&[&a], true).await;
+        b.start_direct(&[&a], true).await;
     }
     let back = tokio::time::Instant::now();
     wait_row_state(&a, Some(b.id), None, id, "sent").await;
@@ -2302,14 +2159,10 @@ async fn a_lost_done_is_repeated_at_once_after_a_restart() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_flapping_link_cannot_make_offers_pour_out() {
     let (mut a, mut b) = (Peer::new("FA"), Peer::new("FB"));
-    a.start_direct_protected(&[&b], true).await;
-    b.start_direct_protected(&[&a], true).await;
+    a.start_direct(&[&b], true).await;
+    b.start_direct(&[&a], true).await;
     // B never answers, so the row stays open.
     req_ok(&b, Request::ContactBlock { contact: a.id }).await;
-    a.node()
-        .state
-        .groupmsg
-        .set_live_contact_version_for_test(b.id, 4);
     ok_send(&a, Some(b.id), None, 8_000).await;
     sleep(Duration::from_secs(1)).await;
     let sent = || a.node().state.counters.secure_sent.load(Ordering::Relaxed);
@@ -2335,8 +2188,8 @@ async fn a_flapping_link_cannot_make_offers_pour_out() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_transfer_saves_the_index_every_few_pieces_not_every_piece() {
     let (mut a, mut b) = (Peer::new("WA"), Peer::new("WB"));
-    a.start_direct_protected(&[&b], true).await;
-    b.start_direct_protected(&[&a], true).await;
+    a.start_direct(&[&b], true).await;
+    b.start_direct(&[&a], true).await;
     let saves = |peer: &Peer| {
         let store = Arc::clone(&peer.node().state.items);
         async move {
@@ -2358,8 +2211,8 @@ async fn a_transfer_saves_the_index_every_few_pieces_not_every_piece() {
 /// restarts and the sender offers again: it must not come back.
 async fn a_deleted_photo_stays_deleted(whole_chat: bool) {
     let (mut a, mut b) = (Peer::new("GA"), Peer::new("GB"));
-    a.start_direct_protected(&[&b], true).await;
-    b.start_direct_protected(&[&a], true).await;
+    a.start_direct(&[&b], true).await;
+    b.start_direct(&[&a], true).await;
     b.node().state.items_rt.lock().unwrap().lose_done = true;
     let id = ok_send(&a, Some(b.id), None, 9_000).await;
     let row = wait_incoming(&b, a.id).await;
@@ -2370,7 +2223,7 @@ async fn a_deleted_photo_stays_deleted(whole_chat: bool) {
         req_ok(&b, Request::ItemDelete { id: incoming }).await;
     }
     b.stop().await;
-    b.start_direct_protected(&[&a], true).await;
+    b.start_direct(&[&a], true).await;
     wait_row_state(&a, Some(b.id), None, id, "sent").await;
     assert!(incoming_rows(&b).await.is_empty(), "the photo came back");
     assert_eq!(b.events_named("item_received").len(), 1);
@@ -2402,8 +2255,8 @@ async fn ticks_over(peer: &Peer, window: Duration) -> (u32, Option<Duration>) {
 #[tokio::test(flavor = "multi_thread")]
 async fn without_photos_the_tick_only_waits_to_be_woken() {
     let (mut a, mut b) = (Peer::new("TA"), Peer::new("TB"));
-    a.start_direct_protected(&[&b], true).await;
-    b.start_direct_protected(&[&a], true).await;
+    a.start_direct(&[&b], true).await;
+    b.start_direct(&[&a], true).await;
     text_ok(&a, b.id, "a text is no reason to tick").await;
     sleep(Duration::from_secs(1)).await;
     let (ticks, asked) = ticks_over(&a, Duration::from_secs(5)).await;
@@ -2416,7 +2269,7 @@ async fn without_photos_the_tick_only_waits_to_be_woken() {
 async fn a_photo_waiting_for_a_phone_that_is_away_ticks_once_a_minute_at_most() {
     let (mut a, b) = (Peer::new("IA"), Peer::new("IB"));
     // B has a route set but is not running.
-    a.start_direct_protected(&[&b], true).await;
+    a.start_direct(&[&b], true).await;
     ok_send(&a, Some(b.id), None, 9_000).await;
     // The two quick looks after a link is lost are over after 16 s.
     sleep(Duration::from_secs(19)).await;
@@ -2430,9 +2283,9 @@ async fn a_photo_waiting_for_a_phone_that_is_away_ticks_once_a_minute_at_most() 
 }
 
 /// Two phones that have never exchanged anything: a photo sent at once waits
-/// only for the version to be learned, a matter of seconds. `late`: the other
-/// person adds this one a little afterwards, as two people do by hand (nearby
-/// only: a contact added by hand has no address for a direct link).
+/// only for a link, a matter of seconds. `late`: the other person adds this
+/// one a little afterwards, as two people do by hand (nearby only: a contact
+/// added by hand has no address for a direct link).
 async fn brand_new_contact(nearby: bool, late: bool) {
     let (mut a, mut b) = (Peer::new("BN"), Peer::new("BO"));
     let mut link = None;
@@ -2442,8 +2295,8 @@ async fn brand_new_contact(nearby: bool, late: bool) {
         start_adapter(&mut a, &[&b]).await;
         link = Some(radio(&a, &b, Arc::new(AtomicU64::new(0))).await);
     } else {
-        b.start_direct_protected(known, true).await;
-        a.start_direct_protected(&[&b], true).await;
+        b.start_direct(known, true).await;
+        a.start_direct(&[&b], true).await;
     }
     let mut began = tokio::time::Instant::now();
     let id = ok_send(&a, Some(b.id), None, 20_000).await;

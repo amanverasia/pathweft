@@ -479,6 +479,7 @@ async fn medium6_one_sided_saved_before_traffic_clears() {
         .seal(
             b.key,
             Payload::Text {
+                sent_at_ms: 0,
                 text: "hello".into(),
                 reply: None,
             },

@@ -18,6 +18,19 @@ class MessageNoticeTest {
         assertEquals(mapOf(group to setOf("first", "second")), MessageNotice.covered(notice.encode(), notice.token))
     }
 
+    @Test fun savedNoticeKeepsTheLatestSendingTimeAndDropsItWithItsChat() {
+        val notice = MessageNotice()
+        assertNull(notice.latestSent())
+        assertTrue(notice.include(personal, setOf("p1"), emptySet(), sentAtMs = 1_000))
+        assertTrue(notice.include(group, setOf("g1"), emptySet(), sentAtMs = 2_000))
+        val saved = notice.encode()
+        assertEquals(2_000L, notice.latestSent())
+        assertEquals(2_000L, MessageNotice.latestSent(saved))
+        val withoutGroup = MessageNotice.removeChat(saved, group)
+        assertEquals(1_000L, MessageNotice.latestSent(withoutGroup))
+        assertNull(MessageNotice.latestSent(MessageNotice.removeChat(withoutGroup!!, personal)))
+    }
+
     @Test fun onlyMessagesAtPostTimeBecomeRead() {
         val incoming = mutableSetOf("first")
         val notice = MessageNotice()
@@ -194,76 +207,6 @@ class MessageNoticeTest {
         assertNull(MessageNotice.removeChat(null, group))
         assertNull(MessageNotice.removeChat("garbage", group))
     }
-    @Test fun oldPersonalReadsAreMigratedOnceWhenANoticeIsMarkedRead() {
-        val incoming = (1..181).map { "m$it" }
-        val oldSeen = (117..180).map { "m$it" }.toSet()
-        val notice = MessageNotice()
-        notice.include(personal, incoming.toSet(), oldSeen)
-        val prefs = mapOf(MessageNotice.PREF to notice.encode(), "owner" to "me",
-            personal.storageKey to JSONArray(oldSeen).toString())
-        val changes = MessageNotice.changes(prefs, notice.token) { incoming }
-        assertEquals(incoming.toSet(), ChatInbox.ids(JSONArray(changes.getValue(personal.storageKey))))
-        assertEquals("1", changes[ChatInbox.migrationKey(personal)])
-        // The saved marker makes the migration one-time: even with exactly 64 saved marks, a later
-        // notice covering only a newer arrival does not mark unread older messages as read.
-        val sixtyFour = (117..180).map { "m$it" }.toSet()
-        val laterIncoming = incoming + "m182"
-        val laterNotice = MessageNotice()
-        laterNotice.include(personal, setOf("m182"), emptySet())
-        val laterPrefs = mapOf(
-            MessageNotice.PREF to laterNotice.encode(),
-            "owner" to "me",
-            ChatInbox.migrationKey(personal) to "1",
-            personal.storageKey to JSONArray(sixtyFour).toString(),
-        )
-        val later = MessageNotice.changes(laterPrefs, laterNotice.token) { laterIncoming }
-        val readLater = ChatInbox.ids(JSONArray(later.getValue(personal.storageKey)))
-        assertEquals(sixtyFour + "m182", readLater)
-        assertNull(later[ChatInbox.migrationKey(personal)])
-    }
-
-    @Test fun updateWhileStoppedDefersOldCapMigrationUntilRetainedIsAvailable() {
-        // Finding 2 Sequence A: pre-update chat with 64 marks (m127..m190) and a pre-update notice
-        // holding only the old 64-ID incoming list (m137..m200). User updates while stopped and
-        // taps "Mark as read" before starting the network (retained() returns null).
-        val fullIncoming = (1..200).map { "m$it" }
-        val oldSeen = (127..190).map { "m$it" }.toSet()
-        val oldNoticeIds = (137..200).map { "m$it" }.toSet()
-        val notice = MessageNotice()
-        notice.include(personal, oldNoticeIds, oldSeen)
-        val prefs = mapOf(
-            MessageNotice.PREF to notice.encode(),
-            "owner" to "me",
-            personal.storageKey to JSONArray(oldSeen).toString(),
-        )
-        val offline = MessageNotice.changes(prefs, notice.token) { null }
-        assertNull(offline[ChatInbox.migrationKey(personal)])
-        val saved74 = ChatInbox.ids(JSONArray(offline.getValue(personal.storageKey)))
-        assertEquals((127..200).map { "m$it" }.toSet(), saved74)
-        // Once the network starts and full incoming arrives, migration runs and m1..m126 stay read.
-        val online = ChatInbox.migratePersonalReads(personal, saved74, fullIncoming, migrated = false)
-        assertTrue(online.markMigrated)
-        assertEquals(fullIncoming.toSet(), online.reads)
-
-        // Contrast: a chat with fewer than 64 saved marks before the update sets the marker even
-        // while stopped, so growing past 64 marks offline never falsely marks older unread IDs read.
-        val shortSeen = (51..60).map { "m$it" }.toSet()
-        val shortNoticeIds = (61..120).map { "m$it" }.toSet()
-        val shortNotice = MessageNotice()
-        shortNotice.include(personal, shortNoticeIds, shortSeen)
-        val shortPrefs = mapOf(
-            MessageNotice.PREF to shortNotice.encode(),
-            "owner" to "me",
-            personal.storageKey to JSONArray(shortSeen).toString(),
-        )
-        val shortOffline = MessageNotice.changes(shortPrefs, shortNotice.token) { null }
-        assertEquals("1", shortOffline[ChatInbox.migrationKey(personal)])
-        val saved70 = ChatInbox.ids(JSONArray(shortOffline.getValue(personal.storageKey)))
-        assertEquals((51..120).map { "m$it" }.toSet(), saved70)
-        val afterStart = ChatInbox.migratePersonalReads(personal, saved70, fullIncoming, migrated = true)
-        assertEquals(saved70, afterStart.reads)
-    }
-
     @Test fun largePersonalReadSetsFitTheSavedNoticeAndPreferences() {
         val ids = (1..320).map { UUID.randomUUID().toString() }
         val notice = MessageNotice()

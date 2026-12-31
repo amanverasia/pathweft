@@ -14,8 +14,10 @@ mod tests;
 
 pub(crate) use protocol::PREFIX;
 
+use crate::EventSink;
 use crate::feeds::{self, FeedPublisher, NodeFollows, encode_hex};
-use crate::{EventSink, wire};
+#[cfg(test)]
+use crate::wire;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use limits::TokenBucket;
 use pathweft_core::{
@@ -37,8 +39,9 @@ use std::{
     },
     time::Duration,
 };
+#[cfg(test)]
+use tokio::io::AsyncWrite;
 use tokio::{
-    io::AsyncWrite,
     net::TcpStream,
     sync::{OwnedSemaphorePermit, Semaphore, mpsc},
     task::{AbortHandle, JoinSet},
@@ -263,7 +266,7 @@ pub(crate) struct FeedRuntime {
     forward_slots: Arc<Semaphore>,
     sync_tx: mpsc::Sender<SocketAddr>,
     queues: Mutex<Option<Queues>>,
-    protected: OnceLock<ProtectedFeedClient>,
+    protected: ProtectedFeedClient,
     counters: Counters,
 }
 
@@ -271,7 +274,13 @@ impl FeedRuntime {
     /// Open the node's feed state. Takes the node-lifetime lock, loads the follow
     /// list, opens the publisher if a feed key exists, and applies the restart rule:
     /// a device without a trusted clock discards every held item.
-    pub(crate) fn open(settings: &FeedsConfig, name: &str, events: EventSink) -> Result<Arc<Self>> {
+    pub(crate) fn open(
+        settings: &FeedsConfig,
+        identity: Arc<Identity>,
+        public_relay: bool,
+        name: &str,
+        events: EventSink,
+    ) -> Result<Arc<Self>> {
         settings.validate()?;
         let dir = settings.dir.as_path();
         let node_lock = feeds::hold_node_lock(dir)?;
@@ -343,16 +352,12 @@ impl FeedRuntime {
                 forward: forward_rx,
                 sync: sync_rx,
             })),
-            protected: OnceLock::new(),
+            protected: ProtectedFeedClient {
+                identity,
+                public_relay,
+            },
             counters: Counters::default(),
         }))
-    }
-
-    pub(crate) fn enable_protected_links(&self, identity: Arc<Identity>, public_relay: bool) {
-        let _ = self.protected.set(ProtectedFeedClient {
-            identity,
-            public_relay,
-        });
     }
 
     /// Start the forwarding, catch-up and maintenance tasks. They are aborted with the node's other background work.
@@ -463,6 +468,7 @@ impl FeedRuntime {
     /// concurrency bound apply before any parsing, verification or storage. A slow
     /// reader has the exchange timeout (8 seconds) to take the reply, as long as the
     /// requester is willing to wait for it, and holds one exchange slot meanwhile.
+    #[cfg(test)]
     pub(crate) async fn serve_frame<S: AsyncWrite + Unpin>(
         &self,
         stream: &mut S,
@@ -640,35 +646,29 @@ impl FeedRuntime {
         let mut body = PREFIX.to_vec();
         body.extend(serde_json::to_vec(request)?);
         let outcome = timeout(EXCHANGE_TIMEOUT, async {
-            if let Some(cfg) = self.protected.get() {
-                let stream = TcpStream::connect(address)
-                    .await
-                    .context("connect to protected feed neighbour")?;
-                let auth = LinkAuthConfig {
-                    identity: cfg.public_relay.then_some(cfg.identity.as_ref()),
-                    public_relay: cfg.public_relay,
-                    expected_peer: None,
-                };
-                let mut link = crate::protected::ProtectedStream::connect_initiator(stream, auth)
-                    .await
-                    .context("protected feed link handshake failed")?;
-                link.send_data(&body).await?;
-                let reply_bytes = link
-                    .recv_data()
-                    .await?
-                    .context("protected feed neighbour closed before reply")?;
-                link.close_gracefully().await;
-                let reply: Reply =
-                    serde_json::from_slice(&reply_bytes).context("invalid protected feed reply")?;
-                Ok::<Reply, anyhow::Error>(reply)
-            } else {
-                let mut stream = TcpStream::connect(address)
-                    .await
-                    .context("connect to feed neighbour")?;
-                wire::write_bytes(&mut stream, &body).await?;
-                let reply: Reply = wire::read(&mut stream).await?;
-                Ok::<Reply, anyhow::Error>(reply)
-            }
+            let stream = TcpStream::connect(address)
+                .await
+                .context("connect to protected feed neighbour")?;
+            let auth = LinkAuthConfig {
+                identity: self
+                    .protected
+                    .public_relay
+                    .then_some(self.protected.identity.as_ref()),
+                public_relay: self.protected.public_relay,
+                expected_peer: None,
+            };
+            let mut link = crate::protected::ProtectedStream::connect_initiator(stream, auth)
+                .await
+                .context("protected feed link handshake failed")?;
+            link.send_data(&body).await?;
+            let reply_bytes = link
+                .recv_data()
+                .await?
+                .context("protected feed neighbour closed before reply")?;
+            link.close_gracefully().await;
+            let reply: Reply =
+                serde_json::from_slice(&reply_bytes).context("invalid protected feed reply")?;
+            Ok::<Reply, anyhow::Error>(reply)
         })
         .await;
         match outcome {

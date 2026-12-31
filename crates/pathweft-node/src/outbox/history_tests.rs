@@ -51,7 +51,11 @@ impl Fixture {
     fn queue(&mut self, to: &Identity, text: &str) -> Uuid {
         self.make_room(1);
         let text = text.to_owned();
-        let payload = Payload::Text { reply: None, text };
+        let payload = Payload::Text {
+            sent_at_ms: 0,
+            reply: None,
+            text,
+        };
         let packet = self.owner.seal(to.public_key(), payload).unwrap();
         let id = packet.id;
         self.outbox.enqueue(packet, HOUR, 1).unwrap();
@@ -141,6 +145,7 @@ fn only_finished_texts_of_the_person_move() {
     for _ in 0..APP_OUTBOX_PER_APP {
         let text = "for an app".into();
         let payload = Payload::AppText {
+            sent_at_ms: 0,
             channel: channel.clone(),
             text,
         };
@@ -231,6 +236,7 @@ fn an_absent_contact_takes_only_some_of_the_places() {
     let channel: AppChannel = "org.example.app".parse().unwrap();
     let text = "for an app".into();
     let payload = Payload::AppText {
+        sent_at_ms: 0,
         channel: channel.clone(),
         text,
     };

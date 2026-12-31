@@ -1,7 +1,6 @@
 //! Experimental Bluetooth LE link adapter for Pathweft.
 //!
 //! The adapter runs beside a node and carries bytes over LE L2CAP:
-//! * Legacy loopback mode: forwards length-prefixed frames to/from `--local` and `--node`.
 //! * Protected raw-pipe mode (`--adapter-socket`): attaches to `pathweft-node`'s
 //!   private `0600` Unix domain socket with an `AdapterAttach` v1 header and copies
 //!   raw L2CAP stream bytes bidirectionally with zero cryptographic code here.

@@ -2,7 +2,7 @@
 //! "Neighbours on the local network").
 //!
 //! The host names its Wi-Fi or Ethernet network: this device's IPv4 address there and the prefix.
-//! While discovery and Protected Links are on, the node then sends a small anonymous announcement
+//! While discovery is on, the node then sends a small anonymous announcement
 //! to an IPv4 multicast group on that network every 20 seconds: "a Pathweft node listens on this
 //! port". It carries no name, key or ID. A node that hears one from its own subnet lists the sender
 //! as a `lan` discovery link, so the Protected Links handshake and the discovery protocol's link
@@ -657,10 +657,6 @@ impl State {
             .discovery
             .as_ref()
             .context("discovery is not enabled on this node")?;
-        ensure!(
-            self.protected_links,
-            "finding neighbours on the local network needs protected_links: true"
-        );
         let setting = match interface {
             None => None,
             Some(text) => {
@@ -771,7 +767,7 @@ impl State {
     }
 
     /// The task that announces this node and listens for others, for as long as the node runs.
-    /// Only started with discovery and Protected Links on.
+    /// Only started with discovery on.
     pub(super) async fn run_lan(self: Arc<Self>, incoming: Incoming) {
         let Some(rt) = &self.discovery else {
             return std::future::pending().await;

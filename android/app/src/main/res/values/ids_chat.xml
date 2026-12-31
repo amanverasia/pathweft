@@ -16,7 +16,6 @@
     <item name="chat_reply_bar" type="id" />
     <item name="chat_reply_title" type="id" />
     <item name="chat_reply_preview" type="id" />
-    <item name="chat_reply_note" type="id" />
     <item name="chat_reply_close" type="id" />
     <item name="chat_quote" type="id" />
     <item name="chat_quote_author" type="id" />

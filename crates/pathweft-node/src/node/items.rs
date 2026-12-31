@@ -18,8 +18,9 @@
 //!   behind it); after a crash the unsaved ones are asked for again;
 //!   `done` goes out only after `complete_incoming` returned, and the expiry
 //!   sweep runs with the raw clock;
-//! - an offer goes only to a peer whose probe answered version 4 or higher,
-//!   and a ratchet message is sealed only while a link to the peer is up;
+//! - an offer goes only to a pinned contact or a current group member (everybody
+//!   on the current format takes items), and a ratchet message is sealed only
+//!   while a link to the peer is up;
 //! - the receiver pulls: at most `WINDOWED_PIECES` pieces are on their way from
 //!   one sender at any time (one from a direct neighbour), so a text is never
 //!   stuck behind more than those.
@@ -45,8 +46,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tokio::time::Instant;
 
-/// Probe version that means "takes item envelopes" (design section 3).
-pub(crate) const ITEM_FEATURE_VERSION: u8 = 4;
 /// Kinds this build sends and receives. Voice joins when its sender lands;
 /// the format and store already carry both kinds.
 pub(crate) const ITEM_KINDS: [&str; 1] = ["photo"];
@@ -330,9 +329,28 @@ impl ItemKeys {
         let path = storage::state_path(control, ".item-keys.json")
             .unwrap_or_else(|_| control.with_extension("item-keys.json"));
         let mut keys = HashMap::new();
-        if let Ok(Some(stored)) =
-            storage::read_private_json::<StoredKeys>(&path, ITEM_KEYS_MAX_BYTES)
-            && stored.version == 1
+        let raw: Option<serde_json::Value> = storage::read_private_json(&path, ITEM_KEYS_MAX_BYTES)
+            .ok()
+            .flatten();
+        let stored: Option<StoredKeys> = match raw {
+            Some(raw)
+                if raw
+                    .get("version")
+                    .and_then(serde_json::Value::as_u64)
+                    .is_some()
+                    && !storage::is_present_version(
+                        &raw,
+                        u64::from(storage::version::ITEM_KEYS),
+                    ) =>
+            {
+                storage::set_aside_old_state(&path);
+                None
+            }
+            Some(raw) => storage::from_state_value(raw).ok(),
+            None => None,
+        };
+        if let Some(stored) = stored
+            && stored.version == storage::version::ITEM_KEYS
             && stored.owner == owner
         {
             for (id_hex, sealed_hex) in stored.keys {
@@ -411,7 +429,7 @@ impl ItemKeys {
                 sealed_map.insert(id.to_string(), hex::encode(sealed));
             }
             StoredKeys {
-                version: 1,
+                version: storage::version::ITEM_KEYS,
                 owner: self.owner,
                 keys: sealed_map,
             }
@@ -583,7 +601,6 @@ fn outgoing_state(row: &OutgoingRow) -> (&'static str, Option<&'static str>) {
         OutgoingState::Waiting => ("waiting", None),
         OutgoingState::Sending => ("sending", None),
         OutgoingState::Sent => ("sent", None),
-        OutgoingState::Failed(OutgoingFailReason::OldApp) => ("failed", Some("old_app")),
         OutgoingState::Failed(OutgoingFailReason::NoRoom) => ("failed", Some("no_room")),
         OutgoingState::Failed(OutgoingFailReason::Expired) => ("failed", Some("expired")),
         OutgoingState::Failed(OutgoingFailReason::Refused) => ("failed", Some("refused")),
@@ -683,46 +700,6 @@ impl State {
         Ok(list)
     }
 
-    /// The probe version that governs item sends to one peer: the saved value
-    /// reads back after a restart, the live probe answer beats it. For a
-    /// pinned contact the contact path, for a group-only member the scoped
-    /// path of that group.
-    pub(super) fn item_peer_version(&self, peer: NodeId, group: Option<NodeId>) -> u8 {
-        // A live probe answer counts as-is. The saved value counts only at
-        // version 4+: every contact is seeded on disk with the version-2
-        // floor, which is not an answer and must read as "unknown" (send is
-        // allowed; the tick fails the row old_app if the probe then says 2).
-        let (live, saved) = if self.contact(&peer).is_some() {
-            (
-                self.groupmsg.live_contact_version(peer),
-                self.groupmsg
-                    .peer_features()
-                    .map_or(0, |features| features.contact_version(peer)),
-            )
-        } else if let Some(group) = group {
-            (
-                self.groupmsg.live_scoped_version(group, peer),
-                self.groupmsg
-                    .peer_features()
-                    .map_or(0, |features| features.scoped_version(group, peer)),
-            )
-        } else {
-            (
-                self.groupmsg.live_contact_version(peer),
-                self.groupmsg
-                    .peer_features()
-                    .map_or(0, |features| features.contact_version(peer)),
-            )
-        };
-        if live > 0 {
-            live
-        } else if saved >= ITEM_FEATURE_VERSION {
-            saved
-        } else {
-            0
-        }
-    }
-
     fn item_wake(&self) {
         self.items_wake.notify_one();
     }
@@ -755,34 +732,14 @@ impl State {
         match chat {
             ChatRef::Contact(peer) => {
                 self.item_contact_pin(peer)?;
-                let version = self.item_peer_version(peer, None);
-                out["peer"] = json!(if version >= ITEM_FEATURE_VERSION {
-                    "yes"
-                } else if version == 0 {
-                    "unknown"
-                } else {
-                    "no"
-                });
                 out["nearby"] = json!(self.item_nearby(peer, None));
             }
             ChatRef::Group(group) => {
-                let (mut yes, mut no, mut unknown, mut nearby) = (0, 0, 0, 0);
-                for member in self.item_group_members(group)? {
-                    let version = self.item_peer_version(member, Some(group));
-                    if version >= ITEM_FEATURE_VERSION {
-                        yes += 1;
-                    } else if version == 0 {
-                        unknown += 1;
-                    } else {
-                        no += 1;
-                    }
-                    if self.item_nearby(member, Some(group)) {
-                        nearby += 1;
-                    }
-                }
-                out["members_yes"] = json!(yes);
-                out["members_no"] = json!(no);
-                out["members_unknown"] = json!(unknown);
+                let nearby = self
+                    .item_group_members(group)?
+                    .into_iter()
+                    .filter(|member| self.item_nearby(*member, Some(group)))
+                    .count();
                 out["members_nearby"] = json!(nearby);
             }
         }
@@ -833,6 +790,9 @@ impl State {
         if state == "sending" {
             out["progress"] = json!(progress_of(row.pieces_sent, u32::from(row.piece_count)));
         }
+        if let Some(sent) = storage::visible_sent_at_ms(row.created_ms, row.created_ms) {
+            out["sent_at_ms"] = json!(sent);
+        }
         out["retry"] = json!(state == "failed" && self.item_retryable(row));
         if state != "sent" {
             out["expires_ms"] = json!(row.expiry_ms);
@@ -844,13 +804,7 @@ impl State {
         if self.is_blocked(&row.recipient) {
             return false;
         }
-        match row.state {
-            OutgoingState::Failed(OutgoingFailReason::OldApp) => {
-                self.item_peer_version(row.recipient, row.group_id) >= ITEM_FEATURE_VERSION
-            }
-            OutgoingState::Failed(_) => true,
-            _ => false,
-        }
+        matches!(row.state, OutgoingState::Failed(_))
     }
 
     fn incoming_row_json(&self, row: &IncomingRow) -> Value {
@@ -866,6 +820,9 @@ impl State {
             "thumbnail_ready": thumbnail_ready(row),
         });
         meta_fields(row.meta, out.as_object_mut().unwrap());
+        if let Some(sent) = storage::visible_sent_at_ms(row.sent_at_ms, row.created_ms) {
+            out["sent_at_ms"] = json!(sent);
+        }
         if let Some(reason) = reason {
             out["reason"] = json!(reason);
         }
@@ -930,6 +887,9 @@ impl State {
             "recipients_failed": failed_rows.len(),
         });
         meta_fields(first.meta, out.as_object_mut().unwrap());
+        if let Some(sent) = storage::visible_sent_at_ms(first.created_ms, first.created_ms) {
+            out["sent_at_ms"] = json!(sent);
+        }
         if let Some(reason) = reason {
             out["reason"] = json!(reason);
         }
@@ -1279,7 +1239,7 @@ impl State {
         if let Some(group) = self.item_scoped(peer, group) {
             return self.has_scoped_route(group, peer) && self.scoped_proven(group, peer);
         }
-        if (self.protected_links && self.links.group_adapter(peer).is_some())
+        if self.links.group_adapter(peer).is_some()
             || self
                 .item_path_hops(peer)
                 .is_some_and(|hops| hops <= MAX_ITEM_HOPS)
@@ -1288,11 +1248,10 @@ impl State {
         }
         let hop = self.router.lock().unwrap().next_hop(&peer);
         match hop {
-            Some(hop) if self.protected_links => {
+            Some(hop) => {
                 self.links.live_tcp(hop.via, hop.expected_peer).is_some()
                     || self.links.live_hop(hop.via).is_some()
             }
-            Some(_) => true,
             None => false,
         }
     }
@@ -1316,7 +1275,7 @@ impl State {
                 }
                 due
             };
-            if due && self.protected_links {
+            if due {
                 let links = Arc::clone(&self.links);
                 let wake = Arc::clone(&self.items_wake);
                 tokio::spawn(async move {
@@ -1375,9 +1334,7 @@ impl State {
             packet.remaining_hops = 0;
             return Self::item_queue_on(&handle, serde_json::to_vec(&packet)?, bulk).await;
         }
-        if self.protected_links
-            && let Some((_, handle)) = self.links.group_adapter(dest)
-        {
+        if let Some((_, handle)) = self.links.group_adapter(dest) {
             let bytes = serde_json::to_vec(packet)?;
             return Self::item_queue_on(&handle, bytes, bulk).await;
         }
@@ -1394,16 +1351,8 @@ impl State {
                         ..
                     } = *prepared;
                     let bytes = frame.to_bytes().context("discovery frame")?;
-                    let written = match stream {
-                        PreparedStream::Protected(handle) => {
-                            Self::item_queue_on(&handle, bytes, bulk).await
-                        }
-                        PreparedStream::Legacy(mut stream) => {
-                            timeout(IO_TIMEOUT, wire::write_bytes(&mut stream, &bytes))
-                                .await
-                                .context("link write timed out")?
-                        }
-                    };
+                    let PreparedStream::Protected(handle) = stream;
+                    let written = Self::item_queue_on(&handle, bytes, bulk).await;
                     if written.as_ref().is_err_and(|error| !item_link_busy(error)) {
                         self.discover(Input::ForwardFailed { link, frame }).await;
                     }
@@ -1418,23 +1367,14 @@ impl State {
             routed.remaining_hops = routed.remaining_hops.min(MAX_ITEM_HOPS as u8);
             let action = self.router.lock().unwrap().resume_local(&mut routed)?;
             if let Action::Forward(hop) = action {
-                if self.protected_links {
-                    let handle = timeout(
-                        IO_TIMEOUT,
-                        self.links.ensure_hop(hop.via, hop.expected_peer),
-                    )
-                    .await
-                    .map_err(|_| anyhow::anyhow!("item route connect timed out"))??;
-                    let bytes = serde_json::to_vec(&routed)?;
-                    return Self::item_queue_on(&handle, bytes, bulk).await;
-                }
-                let mut stream = timeout(IO_TIMEOUT, TcpStream::connect(hop.via))
-                    .await
-                    .map_err(|_| anyhow::anyhow!("item route connect timed out"))??;
-                timeout(IO_TIMEOUT, wire::write(&mut stream, &routed))
-                    .await
-                    .context("link write timed out")??;
-                return Ok(());
+                let handle = timeout(
+                    IO_TIMEOUT,
+                    self.links.ensure_hop(hop.via, hop.expected_peer),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("item route connect timed out"))??;
+                let bytes = serde_json::to_vec(&routed)?;
+                return Self::item_queue_on(&handle, bytes, bulk).await;
             }
         }
         bail!("no nearby route to the item peer")
@@ -1451,11 +1391,6 @@ impl State {
         inner: Inner,
     ) -> Result<()> {
         ensure!(!self.is_blocked(&peer), "item peer is blocked");
-        ensure!(
-            !matches!(inner, Inner::ItemOffer { .. })
-                || self.item_peer_version(peer, group) >= ITEM_FEATURE_VERSION,
-            "item peer is not known to take items"
-        );
         let plaintext = inner.to_bytes()?;
         let Some(sessions) = &self.sessions else {
             bail!("no session to the item peer");
@@ -1546,24 +1481,9 @@ impl State {
         let (recipients, group_id) = match chat {
             ChatRef::Contact(peer) => {
                 self.item_contact_pin(peer)?;
-                let version = self.item_peer_version(peer, None);
-                ensure!(
-                    version == 0 || version >= ITEM_FEATURE_VERSION,
-                    "item_old_app: that app cannot take photos yet"
-                );
                 (vec![peer], None)
             }
-            ChatRef::Group(group) => {
-                let members = self.item_group_members(group)?;
-                ensure!(
-                    members.iter().any(|member| {
-                        let version = self.item_peer_version(*member, Some(group));
-                        version == 0 || version >= ITEM_FEATURE_VERSION
-                    }),
-                    "item_old_app: no member app can take photos yet"
-                );
-                (members, Some(group))
-            }
+            ChatRef::Group(group) => (self.item_group_members(group)?, Some(group)),
         };
         let now = item_now_ms();
         let expiry = now
@@ -1614,26 +1534,6 @@ impl State {
                 return Err(error);
             }
         };
-        // Group members whose apps are known too old never get an offer:
-        // their row is failed before the first tick sees it.
-        if let Some(group) = group_id {
-            for recipient in &recipients {
-                let version = self.item_peer_version(*recipient, Some(group));
-                if version > 0 && version < ITEM_FEATURE_VERSION {
-                    let recipient = *recipient;
-                    let _ = self
-                        .items_call(move |store| {
-                            store.mark_outgoing(
-                                logical_id,
-                                recipient,
-                                OutgoingState::Failed(OutgoingFailReason::OldApp),
-                                None,
-                            )
-                        })
-                        .await;
-                }
-            }
-        }
         self.item_wake();
         Ok(json!({"id": logical_id, "revision": revision}))
     }
@@ -1687,6 +1587,7 @@ pub(super) struct ItemOfferMsg {
     pub(super) piece_count: u16,
     pub(super) hash: [u8; 32],
     pub(super) expiry_ms: u64,
+    pub(super) sent_at_ms: u64,
     pub(super) key: [u8; 32],
     pub(super) photo: Option<pathweft_core::PhotoMeta>,
     pub(super) voice: Option<pathweft_core::VoiceMeta>,
@@ -2266,29 +2167,20 @@ impl State {
             }
             let mut rows = Vec::new();
             for row in by_recipient.remove(&recipient).unwrap_or_default() {
-                // A member removed mid-transfer gets nothing more (design 4.4);
-                // an app known to be too old never gets an offer.
-                let failed = if row
+                // A member removed mid-transfer gets nothing more (design 4.4).
+                if row
                     .group_id
                     .is_some_and(|group| !self.item_in_group(group, recipient))
                 {
-                    Some(OutgoingFailReason::Refused)
+                    self.item_end_outgoing(
+                        row.logical_id,
+                        recipient,
+                        row.wire_item_id,
+                        OutgoingState::Failed(OutgoingFailReason::Refused),
+                    )
+                    .await;
                 } else {
-                    let version = self.item_peer_version(recipient, row.group_id);
-                    (version > 0 && version < ITEM_FEATURE_VERSION)
-                        .then_some(OutgoingFailReason::OldApp)
-                };
-                match failed {
-                    Some(reason) => {
-                        self.item_end_outgoing(
-                            row.logical_id,
-                            recipient,
-                            row.wire_item_id,
-                            OutgoingState::Failed(reason),
-                        )
-                        .await;
-                    }
-                    None => rows.push(row),
+                    rows.push(row);
                 }
             }
             // One item at a time per recipient: the one they are asking for,
@@ -2318,20 +2210,6 @@ impl State {
             row.wire_item_id,
             row.group_id,
         );
-        if self.item_peer_version(recipient, group) < ITEM_FEATURE_VERSION {
-            // Unknown: ask what their app can do; nothing of an item goes out yet.
-            if !self.item_live(recipient, group) {
-                self.item_seek(recipient, group).await;
-            }
-            if let Some(scoped) = self.item_scoped(recipient, group) {
-                if self.item_live(recipient, Some(scoped)) {
-                    self.send_scoped_probe(scoped, recipient).await;
-                }
-            } else if let Some(key) = self.contact(&recipient) {
-                self.send_capability_probe(key, recipient).await;
-            }
-            return;
-        }
         if !self.item_live(recipient, group) {
             if row.state == OutgoingState::Sending {
                 let _ = self
@@ -2415,6 +2293,7 @@ impl State {
                 piece_count: row.piece_count,
                 hash: row.hash,
                 expiry_ms: row.expiry_ms,
+                sent_at_ms: row.created_ms,
                 key,
                 photo,
                 voice,
@@ -2631,6 +2510,7 @@ impl State {
                     expiry_ms: offer.expiry_ms,
                     key: offer.key,
                     created_ms: now,
+                    sent_at_ms: offer.sent_at_ms,
                 })
                 .await;
             match accepted {

@@ -14,8 +14,7 @@ class QrFrameDecoder(private val prefixes: List<String>) {
     constructor(prefix: String = CARD_PREFIX) : this(listOf(prefix))
 
     private fun maxChars(prefix: String) = when (prefix) {
-        INTERNET_INVITE_PREFIX -> MAX_INTERNET_INVITE_CHARS
-        INVITE_LINK_PREFIX -> MAX_PASTED_CHARS
+        INVITE_LINK_PREFIX, OLD_INVITE_PREFIX -> MAX_INTERNET_INVITE_CHARS
         CONTACT_INVITE_PREFIX -> MAX_CONTACT_INVITE_CHARS
         FEED_PREFIX -> MAX_FEED_CARD_CHARS
         INVITE_PREFIX -> MAX_INVITE_CARD_CHARS
@@ -49,7 +48,8 @@ class QrFrameDecoder(private val prefixes: List<String>) {
     internal fun kindOf(text: String): String? {
         val prefix = prefixes.firstOrNull { text.startsWith(it) && text.length <= maxChars(it) } ?: return null
         return when (prefix) {
-            INTERNET_INVITE_PREFIX, INVITE_LINK_PREFIX -> ScannerActivity.KIND_INTERNET_INVITE
+            INVITE_LINK_PREFIX -> ScannerActivity.KIND_INTERNET_INVITE
+            OLD_INVITE_PREFIX -> ScannerActivity.KIND_CONTACT
             FEED_PREFIX -> ScannerActivity.KIND_FEED
             INVITE_PREFIX -> ScannerActivity.KIND_MAILBOX_INVITE
             GROUP_INVITE_PREFIX -> ScannerActivity.KIND_GROUP_INVITE
@@ -59,15 +59,16 @@ class QrFrameDecoder(private val prefixes: List<String>) {
     }
 
     companion object {
-        internal fun person() = QrFrameDecoder(listOf(CARD_PREFIX, INTERNET_INVITE_PREFIX, INVITE_LINK_PREFIX, CONTACT_INVITE_PREFIX))
+        internal fun person() = QrFrameDecoder(listOf(CARD_PREFIX, OLD_INVITE_PREFIX, INVITE_LINK_PREFIX, CONTACT_INVITE_PREFIX))
 
-        /** An invite scan: the old invite text, or an invite link shown as a QR code by another app. */
-        internal fun invite() = QrFrameDecoder(listOf(INTERNET_INVITE_PREFIX, INVITE_LINK_PREFIX))
+        /** An invite scan: the invite link shown as a QR code by another app. */
+        internal fun invite() = QrFrameDecoder(listOf(INVITE_LINK_PREFIX))
 
         const val MAX_INTERNET_INVITE_CHARS = 4096
-        const val INTERNET_INVITE_PREFIX = "pathweft:internet-invite/1/"
         /** The opened end of an invite link (see InviteLink); the full form is checked there, not here. */
         const val INVITE_LINK_PREFIX = "https://pathweft.com/i#"
+        /** The old 0.3.26 internet invite token form; recognised only to show the update sentence. */
+        const val OLD_INVITE_PREFIX = "pathweft:internet-invite/1/"
         const val CARD_PREFIX = "pathweft:contact/"
         /** Nearby-only invite (E-121). */
         const val CONTACT_INVITE_PREFIX = "pathweft:contact-invite/1/"

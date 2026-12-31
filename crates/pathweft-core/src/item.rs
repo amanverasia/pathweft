@@ -1100,6 +1100,7 @@ mod tests {
             piece_count: count,
             hash,
             expiry_ms: 1_800_000_000_000,
+            sent_at_ms: 0,
             key,
             photo: Some(PhotoMeta {
                 thumbnail_len: 10,
@@ -1113,6 +1114,24 @@ mod tests {
         let bytes = offer.to_bytes().unwrap();
         assert!(bytes.len() <= crate::MAX_INNER_BYTES);
         assert_eq!(Inner::from_bytes(&bytes).unwrap(), offer);
+        // Item offers and wants carry the one shared FORMAT inside the authenticated content.
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["version"], serde_json::json!(crate::FORMAT));
+        let mut newer = value.clone();
+        newer["version"] = serde_json::json!(crate::FORMAT + 1);
+        assert!(matches!(
+            Inner::from_bytes(&serde_json::to_vec(&newer).unwrap()),
+            Err(crate::Error::FormatMismatch(v)) if v == crate::FORMAT + 1
+        ));
+        let want = Inner::ItemWant {
+            item_id,
+            status: ItemWantStatus::Done,
+            ranges: Vec::new(),
+            reason: None,
+        };
+        let want_json: serde_json::Value =
+            serde_json::from_slice(&want.to_bytes().unwrap()).unwrap();
+        assert_eq!(want_json["version"], serde_json::json!(crate::FORMAT));
         // A voice offer needs no photo fields on the wire.
         let mut voice = offer.clone();
         if let Inner::ItemOffer {

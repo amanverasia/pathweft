@@ -21,6 +21,7 @@
     <string name="chat_screen_header_members_internet" tools:ignore="PluralsCandidate">%1$d of %2$d in reach · %3$d by internet</string>
     <string name="chat_screen_header_alone">No other members yet</string>
     <string name="chat_screen_yesterday">yesterday</string>
+    <string name="chat_screen_sent_arrived">%1$s, arrived %2$s</string>
 
     <!-- What TalkBack says for the top. -->
     <string name="chat_screen_desc_in_reach_path">%1$s, in reach, %2$s</string>
@@ -131,6 +132,8 @@
     </plurals>
 
     <string name="chat_screen_hint">Message %1$s</string>
+    <string name="chat_screen_format_older">%1$s has an older Pathweft and needs to update.</string>
+    <string name="chat_screen_format_newer">Update Pathweft to reach %1$s.</string>
     <string name="chat_screen_desc_say">%1$s: %2$s</string>
     <string name="chat_screen_tap_open">Show what happened to it</string>
     <string name="chat_screen_tap_close">Hide what happened to it</string>
@@ -154,7 +157,6 @@
     <!-- Holding also replies and reacts where the other phone takes it (0.3.23); the old line above stays
          for chats where those are not offered. -->
     <string name="chat_screen_hold_hint_reply">Hold a message to reply, react, copy or report.</string>
-    <string name="chat_screen_hold_hint_no_react">Hold a message to reply, copy or report.</string>
     <string name="chat_screen_copy">Copy</string>
     <!-- The label of the copied text on the clipboard; Android shows it only to apps that read the clipboard. -->
     <string name="chat_screen_copy_label">Message</string>
@@ -180,8 +182,6 @@
     <string name="chat_screen_reply">Reply</string>
     <string name="chat_screen_replying_to">Replying to %1$s</string>
     <string name="chat_screen_cancel_reply">Cancel reply</string>
-    <string name="chat_screen_reply_old_app">%1$s sees your answer without the quote. %1$s’s app is older or not checked yet.</string>
-    <string name="chat_screen_reactions_old_app">%1$s can’t get reactions yet. %1$s’s app is older or not checked yet.</string>
     <string name="chat_screen_original_missing">Original message not available</string>
     <string name="chat_screen_go_to_original">Go to original message</string>
     <string name="chat_screen_reply_desc">Reply to %1$s: %2$s</string>

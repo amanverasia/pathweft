@@ -81,7 +81,7 @@ impl DeliveryBudget {
     }
 }
 
-const VERSION: u8 = 1;
+const VERSION: u8 = storage::version::GROUP_OUTBOX;
 /// The first step of the recovery backoff (as the personal outbox: 1, 2, 4, 8, 16, 30 s).
 const RECOVERY_STEP_MS: u64 = 1000;
 const RECOVERY_CAP_MS: u64 = 30_000;
@@ -181,7 +181,7 @@ pub(crate) enum Reason {
     SessionFull,
     Refused,
     // ---- group-only members (step 3b) ----
-    /// A group-only copy needs Protected Links and forward secrecy on this node.
+    /// A group-only copy needs forward secrecy on this node.
     ScopedUnavailable,
     /// The member has not proven the group on a link to this node.
     NoProof,
@@ -228,9 +228,7 @@ impl Reason {
             Self::KeyNotApproved => "the member's key change is not approved",
             Self::SessionFull => "the ratchet session is full until the member writes back",
             Self::Refused => "the copy could not be sealed or kept",
-            Self::ScopedUnavailable => {
-                "group-only delivery needs Protected Links and forward secrecy"
-            }
+            Self::ScopedUnavailable => "group-only delivery needs forward secrecy",
             Self::NoProof => "the member has not proven the group on a link to this node",
             Self::NoHello => "waiting for the member's scoped Hello",
             Self::SessionStoreFull => "the session store is full or the scoped session was evicted",
@@ -277,8 +275,6 @@ pub(crate) enum Skip {
     /// A group-only member, and this node runs with forward secrecy off: the copy would have to
     /// go in a scoped ratchet.
     NeedsForwardSecrecy,
-    /// A group-only member, and this node runs with Protected Links off.
-    NeedsProtectedLinks,
 }
 
 impl Skip {
@@ -289,7 +285,6 @@ impl Skip {
             }
             Self::KeyNotApproved => "the member's key change is not approved",
             Self::NeedsForwardSecrecy => "needs forward secrecy (scoped ratchet)",
-            Self::NeedsProtectedLinks => "needs Protected Links (group-only exchange)",
         }
     }
 }
@@ -1451,6 +1446,7 @@ impl GroupOutboxes {
     /// only while the window is full and another row is due to seal, so a reseal is spent only
     /// under pressure (5A re-check B N1). A copy that never waited for the internet just backs off,
     /// as before 5A (5B-1 review B M2).
+    #[cfg(test)]
     pub(crate) fn wait_without_support(
         &mut self,
         group: NodeId,
@@ -3065,7 +3061,7 @@ mod tests {
             );
         }
         let file = std::fs::read_to_string(boxes.path(group)).unwrap();
-        assert!(file.contains("\"version\":1"));
+        assert!(file.contains(&format!("\"version\":{}", storage::version::GROUP_OUTBOX)));
         assert!(file.contains("\"left\":{\"at_ms\":2000,\"over\":\"fixed\"}"));
         assert_eq!(file.matches("\"confirmed_ms\"").count(), 1);
     }

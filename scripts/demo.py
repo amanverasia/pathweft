@@ -26,6 +26,122 @@ def exact(stream, length):
     return bytes(data)
 
 
+class ProtectedStream:
+    """Tiny Protected Links v1 stream for demos and fake endpoints (scripts/link_reference.py)."""
+
+    def __init__(self, sock, send_key, recv_key, send_dir, recv_dir):
+        self.sock = sock
+        self.send_key = send_key
+        self.recv_key = recv_key
+        self.send_dir = send_dir
+        self.recv_dir = recv_dir
+        self.send_epoch = self.recv_epoch = 0
+        self.send_counter = self.recv_counter = 0
+
+    @staticmethod
+    def _secret():
+        import os
+        while True:
+            value = os.urandom(32)
+            if value != b"\x00" * 32:
+                return value
+
+    @classmethod
+    def accept_responder(cls, sock):
+        import link_reference as lr
+        sock.settimeout(6)
+        msg1 = exact(sock, 34)
+        assert msg1[:2] == bytes([lr.LINK_VERSION, 0x00])
+        e_i = msg1[2:34]
+        sk_r = cls._secret()
+        e_r = lr.x25519_public(sk_r)
+        dh = lr._dh(sk_r, e_i)
+        h1 = lr._sha256(lr.H1_DOMAIN + b"\x00" + msg1 + bytes([lr.LINK_VERSION]) + e_r)
+        hs_r = lr.hkdf(h1, dh, lr.HS_R_INFO, 56)
+        enc_auth_r = lr.xchacha20poly1305_encrypt(
+            hs_r[:32], hs_r[32:56], h1, b"\x00" + lr.ZERO128
+        )
+        sock.sendall(bytes([lr.LINK_VERSION]) + e_r + enc_auth_r)
+        h2 = lr._sha256(lr.H2_DOMAIN + b"\x00" + h1 + enc_auth_r)
+        hs_i = lr.hkdf(h2, dh, lr.HS_I_INFO, 56)
+        msg3 = exact(sock, 145)
+        auth_i = lr.xchacha20poly1305_decrypt(hs_i[:32], hs_i[32:56], h2, msg3)
+        assert auth_i is not None
+        h3 = lr._sha256(lr.H3_DOMAIN + b"\x00" + h2 + msg3)
+        okm = lr.hkdf(h3, dh, lr.KEYS_INFO, 64)
+        return cls(sock, okm[32:64], okm[:32], lr.DIR_R2I, lr.DIR_I2R)
+
+    @classmethod
+    def connect_initiator(cls, sock):
+        import link_reference as lr
+        sock.settimeout(6)
+        sk_i = cls._secret()
+        msg1 = bytes([lr.LINK_VERSION, 0x00]) + lr.x25519_public(sk_i)
+        sock.sendall(msg1)
+        msg2 = exact(sock, 178)
+        assert msg2[0] == lr.LINK_VERSION
+        e_r = msg2[1:33]
+        enc_auth_r = msg2[33:178]
+        dh = lr._dh(sk_i, e_r)
+        h1 = lr._sha256(lr.H1_DOMAIN + b"\x00" + msg1 + bytes([lr.LINK_VERSION]) + e_r)
+        hs_r = lr.hkdf(h1, dh, lr.HS_R_INFO, 56)
+        auth_r = lr.xchacha20poly1305_decrypt(hs_r[:32], hs_r[32:56], h1, enc_auth_r)
+        assert auth_r is not None
+        h2 = lr._sha256(lr.H2_DOMAIN + b"\x00" + h1 + enc_auth_r)
+        hs_i = lr.hkdf(h2, dh, lr.HS_I_INFO, 56)
+        msg3 = lr.xchacha20poly1305_encrypt(
+            hs_i[:32], hs_i[32:56], h2, b"\x00" + lr.ZERO128
+        )
+        sock.sendall(msg3)
+        h3 = lr._sha256(lr.H3_DOMAIN + b"\x00" + h2 + msg3)
+        okm = lr.hkdf(h3, dh, lr.KEYS_INFO, 64)
+        return cls(sock, okm[:32], okm[32:64], lr.DIR_I2R, lr.DIR_R2I)
+
+    def send(self, payload):
+        import link_reference as lr
+        if isinstance(payload, str):
+            payload = payload.encode()
+        assert 0 < len(payload) <= 32768
+        wire = lr._seal_record(
+            self.send_key, self.send_dir, self.send_epoch, self.send_counter, lr.RECORD_DATA, payload
+        )
+        self.send_counter += 1
+        self.sock.sendall(wire)
+
+    def recv(self):
+        import link_reference as lr
+        while True:
+            hdr = exact(self.sock, 2)
+            size = struct.unpack(">H", hdr)[0]
+            wire = hdr + exact(self.sock, size)
+            kind, payload = lr._open_record(
+                self.recv_key, self.recv_dir, self.recv_epoch, self.recv_counter, wire
+            )
+            self.recv_counter += 1
+            if kind == lr.RECORD_DATA:
+                return payload
+            if kind == lr.RECORD_REKEY:
+                self.recv_key = lr._rekey_step(self.recv_key)
+                self.recv_epoch += 1
+                self.recv_counter = 0
+            elif kind == lr.RECORD_CLOSE:
+                return None
+
+    def close(self):
+        import link_reference as lr
+        try:
+            wire = lr._seal_record(
+                self.send_key, self.send_dir, self.send_epoch, self.send_counter, lr.RECORD_CLOSE, b""
+            )
+            self.sock.sendall(wire)
+        except OSError:
+            pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
 def write_frame(stream, value):
     data = json.dumps(value).encode()
     assert len(data) <= MAX_FRAME
@@ -43,7 +159,7 @@ class Network:
                 self.identities[name] = self.cli("identity", "new", "--out", self.root / f"{name}.key")
             for name in "ABC":
                 config = {"name": name, "identity": f"{name}.key", "control_socket": f"{name}.sock",
-                          "listen": "127.0.0.1:0", "protected_links": False, "forward_secrecy": False, "contacts": [self.identities[n]["public_key"] for n in "ABC" if n != name]}
+                          "listen": "127.0.0.1:0", "forward_secrecy": False, "contacts": [self.identities[n]["public_key"] for n in "ABC" if n != name]}
                 if name == "B":
                     config["relay"] = relay
                 path = self.root / f"{name}.json"
@@ -112,6 +228,13 @@ class Network:
             else:
                 write_frame(stream, packet)
 
+    def inject_protected(self, name, packet):
+        host, port = self.addresses[name].rsplit(":", 1)
+        with socket.create_connection((host, int(port)), timeout=2) as stream:
+            link = ProtectedStream.connect_initiator(stream)
+            link.send(json.dumps(packet).encode())
+            time.sleep(.1)
+
     def log_text(self, name):
         self.logs[name].flush()
         return (self.root / f"{name}.log").read_text()
@@ -159,18 +282,20 @@ def demonstrate(binary):
         print("PASS: A -> B -> C delivered text; C's encrypted receipt returned via B.")
         print("PASS: B's logs contain forwarding metadata and no private message text.")
 
-        # A valid-sized but unauthenticated packet must not become an application message.
+        # Plain unauthenticated frames (including an oversized one) are refused at the
+        # protected handshake and never become an application message.
         invalid = {"version": 1, "id": str(uuid.uuid4()), "source": network.identities["A"]["id"],
                    "destination": network.identities["C"]["id"], "remaining_hops": 8,
                    "nonce": [0] * 24, "ciphertext": [0] * 16}
+        base = network.request("B", {"command": "status"})["rejected"]
         network.inject("B", invalid)
-        network.wait_for("C", lambda s: s["rejected"] >= 1)
+        network.wait_for("B", lambda s: s["rejected"] >= base + 1)
         network.inject("B", invalid)
-        network.wait_for("B", lambda s: s["duplicates"] >= 1)
+        network.wait_for("B", lambda s: s["rejected"] >= base + 2)
         network.inject("B", oversized=True)
-        network.wait_for("B", lambda s: s["rejected"] >= 1)
+        network.wait_for("B", lambda s: s["rejected"] >= base + 3)
         assert network.request("C", {"command": "status"})["delivered_texts"] == 1
-        print("PASS: invalid ciphertext, duplicate packets, and oversized frames were rejected.")
+        print("PASS: plaintext and oversized frames were refused without becoming messages.")
 
         network.stop("B")
         assert not (network.root / "B.sock").exists(), "B left its control socket behind"

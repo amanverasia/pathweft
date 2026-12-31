@@ -9,7 +9,7 @@
 //!
 //! Everything here is behind the one `nearby` config switch. With it off no runtime is
 //! opened, no greeting carries the Nearby sign (core `Discovery`), and no Nearby frame
-//! is sent or accepted. Nearby never travels on a plain link.
+//! is sent or accepted. Nearby travels only on protected links.
 
 use super::*;
 use pathweft_core::discovery::{Code, LinkId, LinkKind, SodiumRandom};
@@ -30,7 +30,8 @@ use std::sync::Weak;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
-const NEARBY_FILE_VERSION: u8 = 1;
+const NEARBY_FILE_VERSION: u8 = storage::version::NEARBY_FILE;
+const NEARBY_PLAIN_VERSION: u8 = storage::version::NEARBY_PLAIN;
 const NEARBY_STATE_LIMIT: usize = 2 * 1024 * 1024;
 /// A save at most every 5 minutes (and at stop); never on an async worker (E-45).
 const SAVE_INTERVAL_MS: u64 = 300_000;
@@ -146,10 +147,8 @@ pub(super) struct BlockedAuthor {
     pub(super) name: Option<String>,
     pub(super) signs: Option<String>,
     /// Older blocks have the smaller number: the first to make room in a full list.
-    #[serde(default)]
     pub(super) order: u64,
     /// Seconds counted since this author was last heard from (`age_blocks`).
-    #[serde(default)]
     pub(super) quiet_secs: u64,
 }
 
@@ -181,13 +180,10 @@ pub(super) struct PlainState {
     messages: Vec<PlainMessage>,
     seen: Vec<String>,
     blocked: Vec<BlockedAuthor>,
-    #[serde(default, with = "storage::base64_bytes")]
+    #[serde(with = "storage::base64_bytes")]
     pub(super) ask_state: Vec<u8>,
-    #[serde(default)]
     pub(super) ask_revision: u64,
-    #[serde(default)]
     pub(super) ask_peer_day_ends: Vec<nearby_ask::PlainPeerDayEnd>,
-    #[serde(default)]
     pub(super) ask_carried: Vec<nearby_ask::PlainAskCarried>,
 }
 
@@ -472,7 +468,10 @@ impl NearbyRuntime {
             .open_at_rest(STATE_LABEL, &file.sealed)
             .map_err(|_| anyhow::anyhow!("saved nearby state failed authentication"))?;
         let plain: PlainState = serde_json::from_slice(&opened)?;
-        ensure!(plain.version == 1, "unsupported nearby state version");
+        ensure!(
+            plain.version == NEARBY_PLAIN_VERSION,
+            "unsupported nearby state version"
+        );
         Ok(Some(plain))
     }
 
@@ -753,7 +752,7 @@ impl NearbyRuntime {
             .and_then(|plain| {
                 nearby_ask::unsaved_agreed_only(identity, &plain.ask_state, forget).map(
                     |ask_state| PlainState {
-                        version: 1,
+                        version: NEARBY_PLAIN_VERSION,
                         saved_at_ms: None,
                         next_seq: 1,
                         read_seq: 0,
@@ -1029,7 +1028,7 @@ impl NearbyRuntime {
             wall_secs,
         };
         let plain = PlainState {
-            version: 1,
+            version: NEARBY_PLAIN_VERSION,
             saved_at_ms,
             next_seq: inner.next_seq,
             read_seq: inner.read_seq,
@@ -1221,9 +1220,6 @@ impl State {
     /// An already-open protected handle for a discovery link, if one is live. Nearby
     /// never dials (`ensure_hop` is not used): a link that is not open carries nothing.
     fn nearby_handle_for(&self, rt: &DiscoveryRuntime, link: LinkId) -> Option<OutboundHandle> {
-        if !self.protected_links {
-            return None;
-        }
         let entry = rt.link_entry(link)?;
         match entry.target {
             DiscoveryTarget::Adapter { slot, .. } => {
@@ -1477,10 +1473,6 @@ impl State {
         for link in self.nearby_rotate_link_key(&runtime) {
             self.nearby_input(Input::NeighbourDown { link });
             self.nearby_ask_on_neighbour_down(&runtime, link);
-        }
-        if !self.protected_links {
-            self.nearby_down_all();
-            return;
         }
         let Some(rt) = &self.discovery else {
             self.nearby_down_all();
@@ -1969,9 +1961,6 @@ impl State {
         let Some(rt) = &self.discovery else {
             return (0, 0);
         };
-        if !self.protected_links {
-            return (0, 0);
-        }
         let engine = rt.engine.lock().unwrap();
         let mut carrying = 0;
         let mut old = 0;
@@ -2470,7 +2459,7 @@ mod tests {
             feeds: None,
             forward_secrecy: false,
             strict_contacts: Vec::new(),
-            protected_links: true,
+
             public_relay: false,
             adapter_socket: None,
             nearby: true,
@@ -2510,7 +2499,7 @@ mod tests {
         };
         let author = Identity::generate().unwrap().public_key().to_string();
         let plain = PlainState {
-            version: 1,
+            version: NEARBY_PLAIN_VERSION,
             saved_at_ms: Some((THREE_AM + 2 * HOUR) * 1000),
             next_seq: 3,
             read_seq: 1,

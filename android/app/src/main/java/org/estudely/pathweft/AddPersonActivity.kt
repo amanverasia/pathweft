@@ -17,12 +17,11 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONObject
-import java.util.concurrent.RejectedExecutionException
 
 /**
  * One "Add a person" screen (E-121, picture 1): own one-time code, scan, share link, paste,
- * active invite links, legacy card, and the cards for waiting requests, pairing, finishing and
- * finish connecting. State comes from the native node; nothing sensitive is logged or saved.
+ * active invite links, and the cards for waiting requests, pairing, finishing and finish
+ * connecting. State comes from the native node; nothing sensitive is logged or saved.
  */
 internal class AddPersonActivity : InternetPage() {
     private val texts by lazy { PairResourceTexts(resources) }
@@ -65,7 +64,6 @@ internal class AddPersonActivity : InternetPage() {
     private var outgoingActing = false
     private var pendingActing = false
     private var completingActing = false
-    private var addingLegacy = false
     private var shown: PairScreen? = null
     private var incomingDialog: android.app.Dialog? = null
     private var sheetModel: IncomingSheetModel? = null
@@ -111,7 +109,6 @@ internal class AddPersonActivity : InternetPage() {
     private lateinit var activeLinksRow: LinearLayout
     private lateinit var activeLinksTitle: TextView
     private lateinit var activeLinksDetail: TextView
-    private lateinit var legacyLink: TextView
     private var qrVisible = false
     private var refreshHandled = false
 
@@ -390,14 +387,6 @@ internal class AddPersonActivity : InternetPage() {
         contentBox.addView(activeLinksRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
             setMargins(look.px(20f), look.px(8f), look.px(20f), look.px(4f))
         })
-
-        legacyLink = look.internetTextButton(this, getString(R.string.pair_legacy_link), look.live) {
-            actionNotice = null
-            showLegacyCard()
-        }.apply { id = R.id.pair_legacy_link }
-        contentBox.addView(legacyLink, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
-            setMargins(look.px(20f), look.px(8f), look.px(20f), 0)
-        })
         column.addView(contentBox, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
     }
 
@@ -408,11 +397,6 @@ internal class AddPersonActivity : InternetPage() {
             resources.configuration.fontScale,
         ))
         return minOf(target, cardWidth)
-    }
-
-    private fun legacyQrSlotPx(): Int {
-        val available = (resources.displayMetrics.widthPixels - look.px(40f)).coerceAtLeast(1)
-        return minOf(look.px(LEGACY_QR_TARGET_DP), available)
     }
 
     // ---- State -------------------------------------------------------------
@@ -505,8 +489,7 @@ internal class AddPersonActivity : InternetPage() {
             .map { ActiveInviteSummary(it.id, it.expires) }
         val fake = fakeMode()
         val baseStatus = pairStatus
-        val legacyMarks = if (fake) emptyMap() else NodeController.legacyOneSidedMarks
-        val mergedOneSided = OneSidedMarks.merge(legacyMarks, baseStatus?.oneSided.orEmpty(), ContactNames.read(this))
+        val mergedOneSided = baseStatus?.oneSided.orEmpty()
         val recentCompleted = if (fake) emptyList() else NodeController.recentCompleted
         val mergedCompleted = CompletedPairs.merge(baseStatus, recentCompleted, hiddenCompleted)
         val statusForScreen = when {
@@ -981,7 +964,6 @@ internal class AddPersonActivity : InternetPage() {
         shareHint.text = screen.shareHint
         shareHint.setTextColor(if (screen.shareEnabled) look.soft else look.wait)
         pasteButton.text = screen.pasteLabel
-        legacyLink.text = screen.legacyLinkLabel
         screen.activeInvites?.let { row ->
             activeLinksRow.visibility = View.VISIBLE
             activeLinksTitle.text = row.title
@@ -1261,18 +1243,12 @@ internal class AddPersonActivity : InternetPage() {
             val view = look.pairCard(this, look.waitTint, R.id.pair_card_one_sided)
             val badge = look.pairPill(this, first.badge, look.ground, look.wait)
             val detail = cardText(first.detail).apply { setPadding(0, look.px(8f), 0, 0) }
-            val show = look.pairButton(this, first.actionLabel, primary = false) {
-                actionNotice = null
-                showLegacyCard()
-            }.apply { id = R.id.pair_show_my_card }
             view.addView(badge)
             view.addView(detail)
-            view.addView(show, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = look.px(10f) })
             bindRemember(view, first) { card ->
                 if (card !is PairCard.OneSided) return@bindRemember
                 badge.text = card.badge
                 detail.text = card.detail
-                show.text = card.actionLabel
             }
         }
         is PairCard.Pending -> {
@@ -1363,7 +1339,7 @@ internal class AddPersonActivity : InternetPage() {
         pictureStatus != null || pictureQr != null || pictureInternet != null ||
             picturePendingOutgoing != null || pictureRequests != null ||
             pictureScanResult != null || pictureScanError != null ||
-            pictureLegacyInfo != null || pictureLegacyCard != null || pictureShareResult != null)
+            pictureShareResult != null)
 
     private fun applyFake() {
         if (!fakeMode()) return
@@ -1461,10 +1437,10 @@ internal class AddPersonActivity : InternetPage() {
 
     private fun usableClipboard(text: String): Boolean {
         if (text.isEmpty()) return false
-        if (InviteLink.inMessage(text) != null || inviteToken(text) != null || InviteLink.looksLike(text)) return true
+        if (InviteLink.inMessage(text) != null || InviteLink.looksLike(text)) return true
         return text.split(' ', '\n', '\r', '\t').any {
             val token = it.trim('"', '\'', '<', '>', '(', ')', '[', ']', '.', ',', ';', '!', '?', '“', '”')
-            token.startsWith(QrFrameDecoder.CARD_PREFIX) || token.startsWith(QrFrameDecoder.CONTACT_INVITE_PREFIX)
+            token.startsWith(QrFrameDecoder.CONTACT_INVITE_PREFIX) || isOldPersonCode(token)
         }
     }
 
@@ -1477,6 +1453,7 @@ internal class AddPersonActivity : InternetPage() {
                 actionNotice = getString(when (route.reason) {
                     RouteRefusal.EMPTY, RouteRefusal.BAD_LINK -> R.string.invite_link_bad
                     RouteRefusal.TOO_LARGE -> R.string.pair_error_too_large
+                    RouteRefusal.OLD_CARD -> R.string.pair_error_old_card
                 })
                 renderCurrent()
             }
@@ -1531,7 +1508,6 @@ internal class AddPersonActivity : InternetPage() {
                 renderCurrent()
                 refresh()
             }
-            is PairScanResult.LegacyCard -> openLegacyCard(result)
             is PairScanResult.Invite -> openInvite(text)
             PairScanResult.Unknown -> {
                 actionNotice = pairErrorText(resources, "failed")
@@ -1653,8 +1629,7 @@ internal class AddPersonActivity : InternetPage() {
         val inviteId = result.optString("invite_id")
         val expires = result.optLong("expires")
         val raw = result.optString("text")
-        val link = if (raw.startsWith(InviteLink.PREFIX)) raw
-            else InviteLink.build(ContactNames.own(this), raw) ?: raw
+        val link = InviteLink.parse(raw)?.inviteText ?: raw
         val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         column.addView(look.label(20f, look.ink, look.semibold).apply {
             text = getString(R.string.pair_share_title)
@@ -1702,267 +1677,6 @@ internal class AddPersonActivity : InternetPage() {
         column.addView(buttonRow(shareButton to 1f, copyButton to 1f))
         column.addView(look.internetTextButton(this, getString(R.string.pair_share_close), look.live) { dialog.dismiss() },
             LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        dialog.show()
-    }
-
-    // ---- Legacy card -------------------------------------------------------
-
-    private fun showLegacyCard() {
-        if (!active) return
-        if (BuildConfig.DEBUG && pictureLegacyCard != null) {
-            showLegacyCardSheet(pictureLegacyCard!!)
-            return
-        }
-        dialogs.requestMyCard(done = { if (active) showLegacyCard() }) { card -> ifOpen { showLegacyCardSheet(card) } }
-    }
-
-    private fun showLegacyCardSheet(card: JSONObject) {
-        val rows = card.optJSONArray("qr") ?: return
-        val rowStrings = List(rows.length()) { rows.optString(it) }
-        val cardText = card.optString("card")
-        val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        column.addView(look.label(20f, look.ink, look.semibold).apply {
-            text = getString(R.string.pair_legacy_title)
-            look.heading(this)
-        })
-        column.addView(look.internetRunning(look.soft).apply {
-            text = getString(R.string.pair_legacy_intro)
-            setPadding(0, look.px(6f), 0, look.px(10f))
-        })
-        val target = legacyQrSlotPx()
-        val radius = qrCornerRadiusPx(rowStrings.size, target, look.px(12f))
-        val bitmap = pairQrBitmap(rowStrings, target, radius)
-        val qr = qrView(this).apply {
-            id = R.id.pair_legacy_card_qr
-            contentDescription = getString(R.string.pair_legacy_title)
-            if (bitmap != null) setImageBitmap(bitmap)
-        }
-        column.addView(qr, LinearLayout.LayoutParams(target, target).apply {
-            gravity = Gravity.CENTER_HORIZONTAL
-        })
-        val dialog = pairSheetDialog(this, look, getString(R.string.pair_legacy_title), column)
-        val copy = look.pairButton(this, getString(R.string.pair_legacy_copy)) {
-            copySensitive(this@AddPersonActivity, getString(R.string.pair_legacy_copy), cardText)
-            Toast.makeText(this@AddPersonActivity, R.string.pair_legacy_copied, Toast.LENGTH_SHORT).show()
-        }.apply { id = R.id.pair_legacy_card_copy }
-        val close = look.pairButton(this, getString(R.string.pair_legacy_close), primary = false) { dialog.dismiss() }.apply {
-            id = R.id.pair_legacy_card_close
-        }
-        column.addView(buttonRow(copy to 1f, close to 1f))
-        dialog.show()
-    }
-
-    private fun openLegacyCard(card: PairScanResult.LegacyCard) {
-        if (BuildConfig.DEBUG && pictureLegacyInfo != null) {
-            val info = LegacyCardInfo.parse(pictureLegacyInfo!!, card.name)
-            val already = savedContactKeysOf(this).contains(card.publicKey)
-            showLegacyAddSheet(info, already, internet?.enabled == true)
-            return
-        }
-        NodeController.submit("verification_code", JSONObject().put("peer", card.publicKey)) { reply ->
-            ifOpen {
-                if (!reply.optBoolean("ok")) {
-                    actionNotice = plainError(reply.optString("error"))
-                    renderCurrent()
-                    return@ifOpen
-                }
-                val info = LegacyCardInfo.parse(reply.getJSONObject("result"), card.name)
-                val already = savedContactKeysOf(this).contains(card.publicKey)
-                NodeController.internetAsk("internet_status") { status ->
-                    ifOpen {
-                        val enabled = if (status.optBoolean("ok")) InternetModel(status.getJSONObject("result")).enabled
-                            else internet?.enabled == true
-                        showLegacyAddSheet(info, already, enabled)
-                    }
-                }
-            }
-        }
-    }
-
-    private fun showLegacyAddSheet(info: LegacyCardInfo, already: Boolean, internetEnabled: Boolean) {
-        val screenModel = LegacyCardModel.build(info, already, texts)
-        val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        column.addView(look.label(20f, look.ink, look.semibold).apply {
-            text = screenModel.title
-            look.heading(this)
-        })
-        column.addView(look.pairPill(this, screenModel.badge, look.waitTint, look.wait).apply {
-            layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = look.px(8f) }
-        })
-        column.addView(look.internetRunning(look.ink).apply {
-            text = screenModel.message
-            setPadding(0, look.px(10f), 0, look.px(8f))
-        })
-        column.addView(look.label(15.5f, look.soft).apply {
-            text = screenModel.safetyLabel
-            look.heading(this)
-        })
-        column.addView(safetyCodeView(this, look, screenModel.codeGroups, R.id.pair_legacy_code),
-            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        column.addView(look.internetRunning(look.soft).apply {
-            text = screenModel.safetyNote
-            setPadding(0, 0, 0, look.px(10f))
-        })
-        val dialog = pairSheetDialog(this, look, screenModel.title, column)
-        var field: EditText? = null
-        var conflictLine: TextView? = null
-        if (!already) {
-            val key = info.publicKey
-            val settingsKeys = savedContactKeysOf(this).toList()
-            val names = ContactNames.read(this)
-            val claimed = info.name
-            val conflictKey = inviteNameConflict(settingsKeys, names, key, claimed)
-            val ownClash = conflictKey == null && inviteOwnNameClash(claimed, ContactNames.own(this))
-            val input = EditText(this).apply {
-                id = R.id.pair_legacy_name
-                setHint(R.string.contact_name_hint)
-                filters = arrayOf(InputFilter.LengthFilter(Contacts.MAX_NAME))
-                protectInput()
-                minimumHeight = look.px(52f)
-                setText(if (conflictKey == null && !ownClash) claimed.orEmpty() else "")
-            }
-            field = input
-            column.addView(look.internetRunning(look.soft).apply { text = getString(R.string.contact_name_note) })
-            column.addView(input, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-            val conflict = look.internetRunning(look.wait).apply {
-                visibility = View.GONE
-                setPadding(0, look.px(8f), 0, 0)
-                accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-                if (conflictKey != null) {
-                    text = getString(R.string.invite_name_conflict, FeedText.bidiWrap(names[conflictKey].orEmpty()),
-                        SavedMessages.shortId(conflictKey))
-                    visibility = View.VISIBLE
-                } else if (ownClash) {
-                    text = getString(R.string.invite_own_name_warning)
-                    visibility = View.VISIBLE
-                }
-            }
-            conflictLine = conflict
-            column.addView(conflict)
-
-            // The internet switch from 0.3.26, kept on the older-version card sheet.
-            val state = AddInternetSwitch(internetEnabled)
-            val switchRow = look.internetDynamicSwitchRow(this).apply { id = R.id.pair_legacy_also }
-            fun bindSwitch() {
-                switchRow.bind(getString(R.string.pair_sheet_also_title),
-                    getString(if (state.textKind == AddInternetSwitch.TextKind.ON) R.string.pair_sheet_also_text_on
-                        else R.string.pair_sheet_also_text_off), state.on)
-            }
-            switchRow.onToggle = { requested ->
-                when (state.toggle(requested)) {
-                    AddInternetSwitch.Toggle.APPLIED -> bindSwitch()
-                    AddInternetSwitch.Toggle.NEEDS_TURN_ON -> turnOnInternet { state.turnedOn(); bindSwitch() }
-                }
-            }
-            bindSwitch()
-            column.addView(switchRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = look.px(8f) })
-
-            val add = look.pairButton(this, screenModel.addLabel) {}.apply {
-                id = R.id.pair_legacy_add
-                filterTouchesWhenObscured = true
-            }
-            add.setOnClickListener {
-                if (addingLegacy) return@setOnClickListener
-                val label = Contacts.label(input.text.toString())
-                val currentNames = ContactNames.read(applicationContext)
-                val savedNow = savedContactKeysOf(applicationContext)
-                val taken = label?.let { Contacts.similar(savedNow, currentNames, key, it) }
-                if (taken != null) {
-                    input.error = getString(R.string.contact_name_taken, FeedText.bidiWrap(currentNames[taken].orEmpty()))
-                    return@setOnClickListener
-                }
-                if (inviteOwnNameClash(label, ContactNames.own(applicationContext))) {
-                    input.error = getString(R.string.invite_own_name_warning)
-                    return@setOnClickListener
-                }
-                val safeLabel = PairNames.safeNameToSave(label, key, savedNow, currentNames, ContactNames.own(applicationContext))
-                addingLegacy = true
-                add.isEnabled = false
-                if (BuildConfig.DEBUG && (pictureAddContactOk != null || pictureAddContactError != null)) {
-                    pictureAddContactCount++
-                    val response = if (pictureAddContactError != null) JSONObject().put("ok", false).put("error", pictureAddContactError)
-                        else JSONObject().put("ok", pictureAddContactOk == true)
-                    column.post {
-                        addingLegacy = false
-                        add.isEnabled = true
-                        if (response.optBoolean("ok")) {
-                            if (safeLabel != null) ContactNames.save(applicationContext, key, safeLabel)
-                            actionNotice = getString(R.string.pair_legacy_added)
-                            dialog.dismiss()
-                            renderCurrent()
-                        } else {
-                            val message = plainError(response.optString("error", "failed"))
-                            input.error = message
-                            actionNotice = message
-                            renderCurrent()
-                        }
-                    }
-                    return@setOnClickListener
-                }
-                val revoke = state.afterAdd() == AddInternetSwitch.AfterAdd.REVOKE_AFTER_ADD
-                val setup = !revoke && state.on
-                fun submitAdd() {
-                    try {
-                        NodeController.submit("add_contact", JSONObject().put("public_key", key)
-                            .put("legacy_one_sided", true).put("contact", info.contact)) { response ->
-                            runOnUiThread {
-                                addingLegacy = false
-                                add.isEnabled = true
-                                if (response.optBoolean("ok")) {
-                                    if (safeLabel != null) ContactNames.save(applicationContext, key, safeLabel)
-                                    if (setup) {
-                                        clearPendingInternetRevoke(this@AddPersonActivity, key)
-                                        NodeController.internetAsk("internet_contact_setup", JSONObject().put("public_key", key)) {}
-                                    }
-                                    Toast.makeText(this@AddPersonActivity, R.string.pair_legacy_added, Toast.LENGTH_LONG).show()
-                                    actionNotice = getString(R.string.pair_legacy_added)
-                                    dialog.dismiss()
-                                    renderCurrent()
-                                } else {
-                                    if (revoke) clearPendingInternetRevoke(this@AddPersonActivity, key)
-                                    val message = plainError(response.optString("error", "failed"))
-                                    input.error = message
-                                    actionNotice = message
-                                    renderCurrent()
-                                }
-                            }
-                        }
-                    } catch (_: RejectedExecutionException) {
-                        if (revoke) clearPendingInternetRevoke(this@AddPersonActivity, key)
-                        addingLegacy = false
-                        add.isEnabled = true
-                        input.error = getString(R.string.pair_error_failed)
-                    }
-                }
-                if (revoke) {
-                    queuePendingInternetRevoke(this@AddPersonActivity, key)
-                    NodeController.internetAsk("internet_contact_revoke",
-                        JSONObject().put("public_key", key).put("block", false)) { reply ->
-                        ifOpen {
-                            if (reply.optBoolean("ok")) {
-                                clearPendingInternetRevoke(this@AddPersonActivity, key)
-                                submitAdd()
-                            } else {
-                                clearPendingInternetRevoke(this@AddPersonActivity, key)
-                                addingLegacy = false
-                                add.isEnabled = true
-                                val message = plainError(reply.optString("error", "failed"))
-                                input.error = message
-                                actionNotice = message
-                                renderCurrent()
-                            }
-                        }
-                    }
-                } else submitAdd()
-            }
-            column.addView(add, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = look.px(12f) })
-        }
-        val showCard = look.pairButton(this, screenModel.showMyCardLabel, primary = false) {
-            showLegacyCard()
-        }.apply { id = R.id.pair_legacy_show_card }
-        val close = look.internetTextButton(this, screenModel.closeLabel, look.wait) { dialog.dismiss() }
-        column.addView(showCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = look.px(8f) })
-        column.addView(close, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         dialog.show()
     }
 
@@ -2017,14 +1731,9 @@ internal class AddPersonActivity : InternetPage() {
         @Volatile internal var pictureCancelError: String? = null
         @Volatile internal var pictureShareResult: JSONObject? = null
         @Volatile internal var pictureShareError: String? = null
-        @Volatile internal var pictureLegacyInfo: JSONObject? = null
-        @Volatile internal var pictureLegacyCard: JSONObject? = null
-        @Volatile internal var pictureAddContactOk: Boolean? = null
-        @Volatile internal var pictureAddContactError: String? = null
         @Volatile internal var pictureScanCount = 0
         @Volatile internal var pictureDecideCount = 0
         @Volatile internal var pictureCancelCount = 0
         @Volatile internal var pictureShareCount = 0
-        @Volatile internal var pictureAddContactCount = 0
     }
 }

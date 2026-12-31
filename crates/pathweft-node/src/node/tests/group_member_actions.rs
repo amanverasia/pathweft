@@ -10,19 +10,12 @@ const CHANNEL: &str = "test.groups";
 
 /// Catch-up runs over Protected Links whose authenticated peer key is the source (D-52).
 async fn start(peer: &mut Peer, contacts: &[&Peer]) {
-    peer.start_direct_protected(contacts, false).await;
+    peer.start_direct(contacts, false).await;
 }
 
 pub(super) fn speed_up(peers: &[&Peer]) {
     for peer in peers {
         peer.node().state.speed_up_catchup();
-    }
-    for from in peers {
-        for to in peers {
-            if from.id != to.id && from.node().state.contact(&to.id).is_some() {
-                from.node().state.groupmsg.set_support_version(to.id, 2);
-            }
-        }
     }
 }
 

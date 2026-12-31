@@ -11,16 +11,19 @@ class QrFrameDecoderTest {
     @Test fun personReportsTheKindFoundInEachFrame() {
         val decoder = QrFrameDecoder.person()
         val contact = QrFrameDecoder.CARD_PREFIX + "2/test"
-        val invite = QrFrameDecoder.INTERNET_INVITE_PREFIX + "a".repeat(500)
+        val invite = QrFrameDecoder.INVITE_LINK_PREFIX + "a".repeat(500)
+        val oldInvite = QrFrameDecoder.OLD_INVITE_PREFIX + "a".repeat(500)
         fun scan(text: String) = decoder.decodeCard(frame(text), 640, 480, 704)?.let(decoder::kindOf)
         assertEquals(ScannerActivity.KIND_CONTACT, scan(contact))
         assertEquals(ScannerActivity.KIND_INTERNET_INVITE, scan(invite))
+        // An old invite is scanned only so the app can show the update sentence.
+        assertEquals(ScannerActivity.KIND_CONTACT, scan(oldInvite))
     }
 
     @Test fun personKeepsSeparateLengthLimits() {
         val decoder = QrFrameDecoder.person()
         val contact = QrFrameDecoder.CARD_PREFIX.padEnd(224, 'x')
-        val invite = QrFrameDecoder.INTERNET_INVITE_PREFIX.padEnd(4096, 'x')
+        val invite = QrFrameDecoder.INVITE_LINK_PREFIX.padEnd(4096, 'x')
         assertTrue(decoder.accepts(contact))
         assertFalse(decoder.accepts(contact + "x"))
         assertTrue(decoder.accepts(invite))
@@ -35,12 +38,13 @@ class QrFrameDecoderTest {
     }
 
     @Test fun internetInvite() {
-        val decoder = QrFrameDecoder(QrFrameDecoder.INTERNET_INVITE_PREFIX)
-        val value = QrFrameDecoder.INTERNET_INVITE_PREFIX + "a".repeat(500)
+        val decoder = QrFrameDecoder.invite()
+        val value = QrFrameDecoder.INVITE_LINK_PREFIX + "a".repeat(500)
         assertEquals(value, decoder.decodeCard(frame(value), 640, 480, 704))
         assertTrue(decoder.accepts(value.padEnd(4096)))
         assertFalse(decoder.accepts(value.padEnd(4097)))
         assertFalse(decoder.accepts(card))
+        assertFalse(decoder.accepts(QrFrameDecoder.OLD_INVITE_PREFIX + "AQJk"))
     }
 
     // Cards from real two-key identities (identity v2), checked with `pathweft contact parse`.

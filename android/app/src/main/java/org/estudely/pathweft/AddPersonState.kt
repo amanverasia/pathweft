@@ -133,7 +133,6 @@ internal sealed interface PairCard {
         override val key: String,
         val badge: String,
         val detail: String,
-        val actionLabel: String,
     ) : PairCard {
         override fun toString(): String = "OneSided(redacted)"
     }
@@ -204,7 +203,6 @@ internal data class PairScreen(
     val shareLabel: String,
     val pasteLabel: String,
     val changeNameLabel: String,
-    val legacyLinkLabel: String,
     val activeLinksLabel: String,
     val qrDescription: String,
     val networkOffTitle: String,
@@ -427,7 +425,6 @@ internal object PairScreenModel {
                 badge = texts.text(PairMsg.ONE_SIDED_BADGE),
                 detail = if (name != null) texts.text(PairMsg.ONE_SIDED_DETAIL, name)
                     else texts.text(PairMsg.ONE_SIDED_DETAIL_UNNAMED),
-                actionLabel = texts.text(PairMsg.ONE_SIDED_ACTION),
             )
         }
 
@@ -502,7 +499,6 @@ internal object PairScreenModel {
             shareLabel = texts.text(PairMsg.SHARE),
             pasteLabel = texts.text(PairMsg.PASTE),
             changeNameLabel = texts.text(PairMsg.CHANGE_NAME),
-            legacyLinkLabel = texts.text(PairMsg.LEGACY_LINK),
             activeLinksLabel = texts.text(PairMsg.ACTIVE_LINKS),
             qrDescription = texts.text(PairMsg.QR_DESCRIPTION),
             networkOffTitle = texts.text(PairMsg.NETWORK_OFF_TITLE),
@@ -510,47 +506,6 @@ internal object PairScreenModel {
             turnOnLabel = texts.text(PairMsg.TURN_ON),
             startingLabel = texts.text(PairMsg.STARTING),
             loadingLabel = texts.text(PairMsg.LOADING_QR),
-        )
-    }
-}
-
-// ---- Legacy 0.3.26 card ----------------------------------------------------
-
-internal data class LegacyCardScreen(
-    val title: String,
-    val message: String,
-    val badge: String,
-    val safetyLabel: String,
-    val codeGroups: List<String>,
-    val safetyNote: String,
-    val addLabel: String,
-    val showMyCardLabel: String,
-    val closeLabel: String,
-    val alreadyContact: Boolean,
-    val info: LegacyCardInfo?,
-) {
-    override fun toString(): String =
-        "LegacyCardScreen(alreadyContact=$alreadyContact, codeGroups=${codeGroups.size}, redacted)"
-}
-
-internal object LegacyCardModel {
-    fun build(info: LegacyCardInfo, alreadyContact: Boolean, texts: PairTexts): LegacyCardScreen {
-        val name = info.name?.let { FeedText.bidiWrap(it) }
-        return LegacyCardScreen(
-            title = if (name != null) texts.text(PairMsg.LEGACY_ADD_TITLE, name)
-                else texts.text(PairMsg.LEGACY_ADD_TITLE_UNNAMED),
-            message = if (alreadyContact) texts.text(PairMsg.LEGACY_ALREADY)
-                else texts.text(PairMsg.LEGACY_ADD_TEXT),
-            badge = texts.text(PairMsg.ONE_SIDED_BADGE),
-            safetyLabel = texts.text(PairMsg.LEGACY_SAFETY_LABEL),
-            codeGroups = safetyCodeGroups(info.code),
-            safetyNote = texts.text(PairMsg.LEGACY_SAFETY_NOTE),
-            addLabel = if (name != null) texts.text(PairMsg.LEGACY_ADD_BUTTON, name)
-                else texts.text(PairMsg.LEGACY_ADD_BUTTON_UNNAMED),
-            showMyCardLabel = texts.text(PairMsg.LEGACY_SHOW_MY_CARD),
-            closeLabel = texts.text(PairMsg.LEGACY_CLOSE),
-            alreadyContact = alreadyContact,
-            info = info,
         )
     }
 }

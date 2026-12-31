@@ -858,8 +858,8 @@ impl Groups {
     /// that get a delivery row and the members that are skipped with a reason (a group-only
     /// member needs a scoped session, step 3b; a pinned contact whose replacement key is
     /// pending or rejected gets no copy). A member who is not a pinned contact is a recipient only
-    /// when `group_only` is `Ok` (Protected Links and forward secrecy are both on); otherwise it is
-    /// skipped with that reason. `None` when the owner is not a current member or the
+    /// when `group_only` is `Ok` (forward secrecy is on); otherwise it is skipped with that reason.
+    /// `None` when the owner is not a current member or the
     /// group is unknown. Blocked members are included: the blocker's own copies still go to them
     /// (D-6, D-42). Memory only: no file or store lock is taken.
     pub(crate) fn send_snapshot(
@@ -891,9 +891,9 @@ impl Groups {
             } else if !contacts.contains_key(peer)
                 && let Err(reason) = group_only
             {
-                // A group-only member needs Protected Links and forward secrecy (the scoped
-                // ratchet): without them its copy could only travel in the clear, which is never
-                // allowed, so it is skipped now with the reason.
+                // A group-only member needs forward secrecy (the scoped ratchet): without it its
+                // copy could only travel without end-to-end forward secrecy, so it is skipped now
+                // with the reason.
                 skipped.push(message_outbox::Skipped {
                     recipient: *peer,
                     reason,

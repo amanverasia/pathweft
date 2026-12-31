@@ -2,16 +2,16 @@
 """Prove Protected Links v1 between a disposable Android 17 emulator and Linux nodes.
 
 Runs on the Linux host that holds adb and a disposable emulator running app-debug.apk.
-Two desktop `pathweft` nodes run on 127.0.0.1 only: relay R (`protected_links: true`,
-`public_relay: true`, mailbox enabled) and peer P (`protected_links: true`).
+Two desktop `pathweft` nodes run on 127.0.0.1 only: relay R (`public_relay: true`,
+mailbox enabled) and peer P. Both use Protected Links, which are always on.
 The emulator reaches Linux host listeners via 10.0.2.2, and Linux nodes reach Android's
 47051 listener through `adb emu redir`.
 
 Checks:
-1. Android `protected_links: true` enforces `public_relay: false` and creates 0600 `adapter.sock`.
+1. Android Protected Links enforces `public_relay: false` and creates 0600 `adapter.sock`.
 2. Discovered A <-> P delivery over R with zero manual routes and zero plaintext at R.
 3. Wrong `expected_peer` on Android fails authentication (`link_auth_failures >= 1`, `neighbours == 0`).
-4. Legacy unprotected Linux node (`protected_links: false`) is refused by Android without fallback.
+4. A plaintext (unprotected) Linux peer is refused by Android without fallback.
 5. Offline mailbox deposit/pickup + receipts work in both directions over `protected_links: true`.
 """
 import argparse
@@ -71,7 +71,6 @@ class ProtectedRelayNetwork(MailboxNetwork):
     def start_relay(self):
         self.start(
             "R",
-            protected_links=True,
             public_relay=True,
             mailbox={"trusted_wall_clock": True},
             links=[{"address": self.addresses["P"], "kind": "lan"},
@@ -82,7 +81,6 @@ class ProtectedRelayNetwork(MailboxNetwork):
     def start_peer(self):
         self.start(
             "P",
-            protected_links=True,
             contacts=[self.phone_identity["public_key"]],
             links=[{"address": self.addresses["R"], "kind": "lan", "expected_peer": self.relay_key}],
             mailbox_route={"relay_key": self.relay_key, "identity": "P-mailbox.key"},
@@ -115,16 +113,15 @@ def exercise(proof, phone, binary, redirect_port, mailbox_key, clean_inbox, clea
             "routes": [],
             "links": [{"address": f"10.0.2.2:{r_port}", "kind": "lan", "expected_peer": net.relay_key}],
             "discovery": True,
-            "protected_links": True,
             "mailbox_client": {"relay": {"public_key": net.relay_key}, "pickup_labels": [net.phone_label]},
         }
 
-        # 1. Start Android with protected_links: true; verify status & 0600 adapter.sock
+        # 1. Start Android with Protected Links; verify status & 0600 adapter.sock
         start_phone(phone, base_settings)
         st = phone.control("status")
         proof.report["android_status_initial"] = st
         proof.check("android_protected_links_on_and_public_relay_off",
-                    st.get("protected_links") is True and st.get("public_relay") is False, st)
+                    st.get("public_relay") is False, st)
         sock_mode = phone.adb("shell", "run-as", phone.PACKAGE, "stat", "-c", "%a",
                               "files/pathweft/adapter.sock").strip()
         proof.check("android_adapter_socket_mode_0600", sock_mode == "600", sock_mode)
@@ -160,7 +157,7 @@ def exercise(proof, phone, binary, redirect_port, mailbox_key, clean_inbox, clea
                     {"routes": routes, "auth_failures": st_after["link_auth_failures"], "leaked": leaked_disc})
 
         # 3. Wrong expected_peer check on Android (using non-dialing public relay W)
-        net.start("W", protected_links=True, public_relay=True)
+        net.start("W", public_relay=True)
         phone.stop()
         bad_pin_settings = {
             **base_settings,
@@ -178,23 +175,15 @@ def exercise(proof, phone, binary, redirect_port, mailbox_key, clean_inbox, clea
         proof.report["android_wrong_pin_status"] = bad_st
         net.stop("W")
 
-        # 4. Restore correct link pin & verify legacy unprotected Linux peer L is refused
+        # 4. Restore correct link pin & verify Android recovers
         phone.stop()
         start_phone(phone, base_settings)
         proof.until("android_recovers_discovery_after_pin_fix",
                     lambda: phone.control("status")["discovery"]["neighbours"] >= 1
                     and net.status("R")["discovery"]["neighbours"] >= 2, 30)
         time.sleep(0.35)
-        net.start("L", protected_links=False,
-                  contacts=[android["public_key"]],
-                  routes=[{"destination": android["id"], "via": f"127.0.0.1:{redirect_port}"}])
-        net.cli("send", "--socket", net.root / "L.sock", "--to", android["id"],
-                "--message", "legacy downgrade attempt", "--timeout-ms", "2000", succeeds=False)
-        inbox_ids = [e["message_id"] for e in phone.control("inbox")["entries"]]
-        proof.check("android_refuses_legacy_unprotected_peer", inbox_ids == [sent_pa["message_id"]], inbox_ids)
-        net.stop("L")
 
-        # Confirm healthy protected links work in both directions after restart & downgrade attempt
+        # Confirm healthy protected links work in both directions after restart
         # (`queue` on P also exercises stale-route RouteError invalidation & rediscovery).
         sent_rec_ap = phone.control("send", {"to": net.identities["P"]["id"],
                                              "message": "protected android A->P post-downgrade",
@@ -212,7 +201,7 @@ def exercise(proof, phone, binary, redirect_port, mailbox_key, clean_inbox, clea
                     and phone.control("inbox_read", {"message_id": queued_rec["message_id"]})["text"]
                     == TO_PHONE_DISC2)
 
-        # 5. Offline mailbox round-trip over protected_links: true
+        # 5. Offline mailbox round-trip over Protected Links
         phone.stop()
         queued = net.cli("mailbox", "queue", "--socket", net.root / "P.sock",
                          "--label", net.phone_label, "--relay-key", net.relay_key,

@@ -30,10 +30,10 @@ class ChatRepliesTest {
         reply = reply, reactions = reactions)
 
     private fun screen(
-        vararg messages: GroupChat.Message, peerTakes: String? = "yes", groupChat: Boolean = false,
+        vararg messages: GroupChat.Message, groupChat: Boolean = false,
         replyTarget: ReplyTarget? = null, holdHint: Boolean = false,
     ): ChatScreen {
-        val page = GroupChat.Page(messages.toList(), null, peerTakesReplies = peerTakes)
+        val page = GroupChat.Page(messages.toList(), null)
         return ChatModel.build(ChatInput(
             id = if (groupChat) group else anna, group = groupChat,
             name = if (groupChat) "Lake trip" else "Anna", me = me, names = mapOf(anna to "Anna"),
@@ -85,28 +85,16 @@ class ChatRepliesTest {
         // The other phone takes them: on a received message, and on an own delivered one.
         assertTrue(screen(message("t")).say("t").reacts)
         assertTrue(screen(message("m", author = me, state = "delivered")).say("m").reacts)
-        assertNull(screen(message("t")).say("t").reactionNote)
-        // An own message without a receipt yet: no emoji row, and no older-phone note either.
+        // An own message without a receipt yet: no emoji row.
         for (state in listOf("queued", "in_flight", "unconfirmed", "expired", "cancelled")) {
             val own = screen(message("m", author = me, state = state)).say("m")
             assertFalse("state $state", own.reacts)
-            assertNull("state $state", own.reactionNote)
             assertTrue("replying is still offered ($state)", own.canReply)
         }
         assertFalse(screen(message("m", author = me, state = "unconfirmed", gaveUp = true)).say("m").reacts)
         // Retracted: nothing.
         val retracted = screen(message("r", text = null)).say("r")
         assertFalse(retracted.reacts)
-        assertNull(retracted.reactionNote)
-    }
-
-    @Test fun anOlderOrUnknownPhoneReplacesTheEmojiRowWithOneLine() {
-        for (peer in listOf("no", "unknown")) {
-            val say = screen(message("t"), peerTakes = peer).say("t")
-            assertFalse("$peer reacts", say.reacts)
-            assertEquals("⁨Anna⁩ can’t get reactions yet. ⁨Anna⁩’s app is older or not checked yet.", say.reactionNote)
-            assertTrue("$peer still offers Reply", ChatOption.REPLY in say.options)
-        }
     }
 
     @Test fun inGroupsNothingChanges() {
@@ -117,7 +105,6 @@ class ChatRepliesTest {
         val say = screen(GroupChat.page(page, 0).messages.single(), groupChat = true).say("t")
         assertFalse(say.canReply)
         assertFalse(say.reacts)
-        assertNull(say.reactionNote)
         assertNull(say.quote)
         assertTrue(say.chips.isEmpty())
         assertEquals(0, say.ownReaction)
@@ -165,7 +152,7 @@ class ChatRepliesTest {
     }
 
     @Test fun quoteAndReactionsAreReadBehindTheNodesWords() {
-        val result = JSONObject("""{"peer_takes_replies":"no","messages":[
+        val result = JSONObject("""{"messages":[
             {"kind":"message","message_id":"a","author":"$anna","text":"one",
              "reply":{"to":"x","mine":false,"state":"present","author_own":true,"text":"first\nsecond"},
              "reactions":{"own":9,"peer":2,"own_waiting":true}},
@@ -173,7 +160,6 @@ class ChatRepliesTest {
              "reply":{"to":"y","mine":true,"state":"something-new","author_own":false},
              "reactions":{"own":7,"peer":0}}]}""")
         val page = GroupChat.page(result, 0)
-        assertEquals("no", page.peerTakesReplies)
         // Emoji outside 0–6 count as no reaction; the peer's 2 stands.
         assertEquals(GroupChat.Reactions(0, 2, true), page.messages[0].reactions)
         assertEquals("present", page.messages[0].reply!!.state)
@@ -183,8 +169,6 @@ class ChatRepliesTest {
         assertEquals("missing", page.messages[1].reply!!.state)
         assertNull(page.messages[1].reply!!.text)
         assertNull(page.messages[1].reactions)
-        // A word the node does not use means the node does not say.
-        assertNull(GroupChat.page(JSONObject("""{"peer_takes_replies":"soon","messages":[]}"""), 0).peerTakesReplies)
     }
 
     // Chips and their words.
@@ -246,26 +230,25 @@ class ChatRepliesTest {
     }
 
     @Test fun reactionRefusalsAreSaidPlainly() {
-        assertEquals(ChatMsg.REACTIONS_OLD_APP, ChatModel.reactionError("reaction_old_app: no"))
+        assertNull(ChatModel.reactionError("reaction_old_app: no"))
         assertEquals(ChatMsg.REACTION_NOT_DELIVERED, ChatModel.reactionError("reaction_not_delivered"))
         assertEquals(ChatMsg.MESSAGE_GONE, ChatModel.reactionError("message_gone"))
         assertEquals(ChatMsg.REPLY_NOT_HERE, ChatModel.reactionError("reply_bad_target"))
         assertNull(ChatModel.reactionError("Pathweft is busy. Try again."))
         // A refused reply link gets the same plain words, never the node's code.
         assertEquals("That message is not in this chat.",
-            ChatModel.reactionErrorText("reply_bad_target", "Anna", ChatXmlTexts))
+            ChatModel.reactionErrorText("reply_bad_target", ChatXmlTexts))
         assertEquals("That message is not available any more.",
-            ChatModel.reactionErrorText("message_gone", "Anna", ChatXmlTexts))
-        assertEquals("⁨Anna⁩ can’t get reactions yet. ⁨Anna⁩’s app is older or not checked yet.",
-            ChatModel.reactionErrorText("reaction_old_app", "Anna", ChatXmlTexts))
-        assertNull(ChatModel.reactionErrorText("outbox full", "Anna", ChatXmlTexts))
+            ChatModel.reactionErrorText("message_gone", ChatXmlTexts))
+        assertNull(ChatModel.reactionErrorText("reaction_old_app", ChatXmlTexts))
+        assertNull(ChatModel.reactionErrorText("outbox full", ChatXmlTexts))
     }
 
     @Test fun aRefusalWithoutPlainWordsGetsAGeneralSentence() {
         assertEquals("Your reaction was not sent. Try again.",
-            ChatModel.reactionRefused("database is locked", "Anna", ChatXmlTexts))
+            ChatModel.reactionRefused("database is locked", ChatXmlTexts))
         assertEquals("That message is not available any more.",
-            ChatModel.reactionRefused("message_gone", "Anna", ChatXmlTexts))
+            ChatModel.reactionRefused("message_gone", ChatXmlTexts))
     }
 
     @Test fun aRowActsOnItsOwnMessageWhenBothSidesShareAnId() {
@@ -289,27 +272,12 @@ class ChatRepliesTest {
 
     @Test fun theComposerBarNamesTheAuthorAndTheFirstLine() {
         val target = ReplyTarget("x", false, "Anna", "first line\nsecond line")
-        val bar = screen(peerTakes = "yes", replyTarget = target).replyBar!!
+        val bar = screen(replyTarget = target).replyBar!!
         assertEquals("Replying to ⁨Anna⁩", bar.title)
         assertEquals("⁨first line⁩", bar.preview)
-        assertNull(bar.note)
-    }
-
-    @Test fun theComposerBarTellsAboutAnOlderOrUnknownPhone() {
-        val target = ReplyTarget("x", false, "Anna", "first line")
-        for (peer in listOf("no", "unknown")) {
-            val bar = screen(peerTakes = peer, replyTarget = target).replyBar!!
-            assertEquals("⁨Anna⁩ sees your answer without the quote. ⁨Anna⁩’s app is older or not checked yet.", bar.note)
-        }
-        // An older node says nothing about the other phone: no note, as today.
-        // Answering an own text: the note is still about Anna's phone, not the author's.
-        val ownTarget = ReplyTarget("x", true, "You", "mine")
-        assertEquals("⁨Anna⁩ sees your answer without the quote. ⁨Anna⁩’s app is older or not checked yet.",
-            screen(peerTakes = "no", replyTarget = ownTarget).replyBar!!.note)
-        assertNull(screen(peerTakes = null, replyTarget = target).replyBar!!.note)
         // Replying is a one-to-one thing.
-        assertNull(screen(groupChat = true, peerTakes = "yes", replyTarget = target).replyBar)
-        assertNull(screen(peerTakes = "yes").replyBar)
+        assertNull(screen(groupChat = true, replyTarget = target).replyBar)
+        assertNull(screen().replyBar)
     }
 
     @Test fun namesAndQuotedStartsAreDirectionIsolatedWhereTheyStand() {
@@ -355,23 +323,22 @@ class ChatRepliesTest {
 
     // An answer without the new fields: the chat exactly as today.
 
-    @Test fun anAnswerWithoutTheNewFieldsShowsTheChatExactlyAsToday() {
+    @Test fun aPageWithoutQuoteOrReactionFieldsIsStillAWorkingPersonalChat() {
         val result = JSONObject("""{"messages":[
             {"kind":"message","message_id":"t","author":"$anna","text":"Bring the lamp"},
             {"kind":"message","message_id":"m","author":"$me","text":"On my way","state":"delivered"}]}""")
         val page = GroupChat.page(result, 0)
-        assertNull(page.peerTakesReplies)
-        val built = screen(page.messages[0], page.messages[1], peerTakes = null)
+        assertNull(page.format)
+        val built = screen(page.messages[0], page.messages[1])
         val received = built.say("t")
-        assertEquals(listOf(ChatOption.COPY, ChatOption.REPORT), received.options)
-        assertFalse(received.reacts)
-        assertFalse(received.canReply)
-        assertNull(received.reactionNote)
+        assertEquals(listOf(ChatOption.REPLY, ChatOption.COPY, ChatOption.REPORT), received.options)
+        assertTrue(received.reacts)
+        assertTrue(received.canReply)
         assertNull(received.quote)
         assertTrue(received.chips.isEmpty())
         val ownSay = built.say("m")
-        assertTrue(ownSay.reacts == false)
-        assertEquals(listOf(ChatOption.COPY), ownSay.options)
+        assertTrue(ownSay.reacts)
+        assertEquals(listOf(ChatOption.REPLY, ChatOption.COPY), ownSay.options)
         assertFalse(received.description.contains("Reactions"))
         assertFalse(received.description.contains("Reply to"))
     }
@@ -381,12 +348,6 @@ class ChatRepliesTest {
             .singleOrNull { it.key == "hold" }?.text
         assertEquals("Hold a message to reply, react, copy or report.",
             hint(screen(message("t"), holdHint = true)))
-        // The other phone takes no reactions: Reply is offered, so it is named, and "react" is not.
-        for (peer in listOf("no", "unknown")) assertEquals("Hold a message to reply, copy or report.",
-            hint(screen(message("t"), peerTakes = peer, holdHint = true)))
-        // An older node offers neither: the old words stay.
-        assertEquals("Hold a message to copy it or to report it.",
-            hint(screen(message("t"), peerTakes = null, holdHint = true)))
         // And in a group, as today.
         assertEquals("Hold a message to copy it or to report it.",
             hint(screen(message("t"), groupChat = true, holdHint = true)))

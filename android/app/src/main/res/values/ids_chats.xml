@@ -25,4 +25,5 @@
     <item name="chat_search_capped" type="id" />
     <item name="chat_search_capped_chats" type="id" />
     <item name="inbox_nearby_asks" type="id" />
+    <item name="inbox_fresh_dismiss" type="id" />
 </resources>

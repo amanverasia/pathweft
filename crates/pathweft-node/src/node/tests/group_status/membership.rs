@@ -205,7 +205,7 @@ async fn group_add_rechecks_the_group_before_reserving_an_invitation() {
 }
 
 async fn paired(peer: &mut Peer, other: &Peer) {
-    start_manual_peer(
+    start_identity_peer(
         peer,
         &[other],
         vec![Route {

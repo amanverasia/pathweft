@@ -103,8 +103,8 @@ struct MailboxAccount {
     invite_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     note: Option<String>,
-    /// Store time of the last use (E-22). Missing in files from before E-22; set at open.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Store time of the last use (E-22).
+    #[serde(skip_serializing_if = "Option::is_none")]
     last_use_ms: Option<u64>,
     /// Idle time from earlier runs whose time base was not kept (a relay without a trusted clock,
     /// or a clock that went back). Downtime is never added.
@@ -159,17 +159,6 @@ struct Document {
     trusted_wall_clock: bool,
     mailboxes: HashMap<PublicKey, MailboxAccount>,
     invites: Vec<InviteRecord>,
-    labels: HashMap<Uuid, PublicKey>,
-    records: Vec<Record>,
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DocumentV1 {
-    version: u8,
-    owner: NodeId,
-    written_at_ms: u64,
-    trusted_wall_clock: bool,
     labels: HashMap<Uuid, PublicKey>,
     records: Vec<Record>,
 }
@@ -391,61 +380,26 @@ impl Store {
 
     fn open_at(path: PathBuf, owner: NodeId, settings: MailboxConfig, now: u64) -> Result<Self> {
         let raw: Option<Value> = storage::read_private_json(&path, MAX_FILE_BYTES)?;
-        let (document, migrated) = match raw {
-            None => (
-                Document {
-                    version: 2,
-                    owner,
-                    written_at_ms: now,
-                    trusted_wall_clock: settings.trusted_wall_clock,
-                    mailboxes: HashMap::new(),
-                    invites: Vec::new(),
-                    labels: HashMap::new(),
-                    records: Vec::new(),
-                },
-                false,
-            ),
-            Some(value) => match value.get("version").and_then(Value::as_u64) {
-                Some(2) => (decode_private_doc::<Document>(value)?, false),
-                Some(1) => {
-                    let v1: DocumentV1 = decode_private_doc(value)?;
-                    ensure!(v1.version == 1, "mailbox state version mismatch");
-                    ensure!(v1.owner == owner, "{}", storage::OLDER_IDENTITY);
-                    let counts = label_counts(&v1.labels);
-                    let mailboxes = counts
-                        .into_iter()
-                        .map(|(key, count)| {
-                            (
-                                key,
-                                MailboxAccount {
-                                    max_labels: count
-                                        .clamp(DEFAULT_INVITE_LABELS as usize, MAX_LABELS)
-                                        as u8,
-                                    max_wait_ms: None,
-                                    invite_id: None,
-                                    note: None,
-                                    last_use_ms: None,
-                                    idle_carried_ms: 0,
-                                },
-                            )
-                        })
-                        .collect();
-                    (
-                        Document {
-                            version: 2,
-                            owner: v1.owner,
-                            written_at_ms: v1.written_at_ms,
-                            trusted_wall_clock: v1.trusted_wall_clock,
-                            mailboxes,
-                            invites: Vec::new(),
-                            labels: v1.labels,
-                            records: v1.records,
-                        },
-                        true,
-                    )
-                }
-                _ => bail!("mailbox state version mismatch"),
-            },
+        let fresh = || Document {
+            version: storage::version::MAILBOX,
+            owner,
+            written_at_ms: now,
+            trusted_wall_clock: settings.trusted_wall_clock,
+            mailboxes: HashMap::new(),
+            invites: Vec::new(),
+            labels: HashMap::new(),
+            records: Vec::new(),
+        };
+        let document = match raw {
+            None => fresh(),
+            Some(value) => {
+                ensure!(
+                    value.get("version").and_then(Value::as_u64)
+                        == Some(u64::from(storage::version::MAILBOX)),
+                    "mailbox state version mismatch"
+                );
+                decode_private_doc::<Document>(value)?
+            }
         };
         Self::validate(&document, owner)?;
         storage::discard_private_temporary(&path, owner, MAX_FILE_BYTES)?;
@@ -470,7 +424,7 @@ impl Store {
                 .iter()
                 .any(|inv| inv.expires_at_ms.is_some());
             let has_mailboxes = !store.document.mailboxes.is_empty();
-            if migrated || has_records || has_timed_invites || has_mailboxes {
+            if has_records || has_timed_invites || has_mailboxes {
                 // With unknown downtime assume the full local hold elapsed and
                 // expire all timed unused invites; preserve --no-expiry invites.
                 // Idle time is the opposite: downtime is assumed to be zero, so the idle time
@@ -492,24 +446,7 @@ impl Store {
                 store.commit(next, now)?;
             }
         } else {
-            let committed = store.reap_at_report_changed(now)?;
-            if migrated && !committed {
-                let next = store.document.clone();
-                store.commit(next, now)?;
-            }
-        }
-        if store
-            .document
-            .mailboxes
-            .values()
-            .any(|account| account.last_use_ms.is_none())
-        {
-            // Mailboxes from before E-22 count as used at the first start that knows about use.
-            let mut next = store.document.clone();
-            for account in next.mailboxes.values_mut() {
-                account.last_use_ms.get_or_insert(now);
-            }
-            store.commit(next, now)?;
+            let _ = store.reap_at_report_changed(now)?;
         }
         Ok(store)
     }
@@ -529,7 +466,10 @@ impl Store {
     }
 
     fn validate(document: &Document, owner: NodeId) -> Result<()> {
-        ensure!(document.version == 2, "mailbox state version mismatch");
+        ensure!(
+            document.version == storage::version::MAILBOX,
+            "mailbox state version mismatch"
+        );
         ensure!(document.owner == owner, "{}", storage::OLDER_IDENTITY);
         ensure!(
             document.labels.len() <= MAX_LABELS
@@ -1714,70 +1654,6 @@ mod tests {
     }
 
     #[test]
-    fn v1_store_migrates_automatically_preserving_labels_and_copies() {
-        let directory =
-            Directory(std::env::temp_dir().join(format!("pw-mailbox-v1-{}", Uuid::new_v4())));
-        storage::private_directory(&directory.0).unwrap();
-        let path = directory.0.join("store.json");
-        let owner = Identity::generate().unwrap().id();
-        let key_many = Identity::generate().unwrap().public_key();
-        let key_one = Identity::generate().unwrap().public_key();
-        let mut v1_labels = HashMap::new();
-        let mut first_label = None;
-        for _ in 0..18 {
-            let l = Uuid::new_v4();
-            first_label.get_or_insert(l);
-            v1_labels.insert(l, key_many);
-        }
-        let solo_label = Uuid::new_v4();
-        v1_labels.insert(solo_label, key_one);
-        let stored_copy = copy();
-        let v1_doc = json!({
-            "version": 1,
-            "owner": owner,
-            "written_at_ms": 1000,
-            "trusted_wall_clock": true,
-            "labels": v1_labels,
-            "records": [{
-                "label": first_label.unwrap(),
-                "id": stored_copy.id,
-                "digest": digest(&stored_copy),
-                "hold_until_ms": 20_000,
-                "forget_at_ms": 50_000,
-                "copy": stored_copy,
-            }],
-        });
-        storage::write_private_state(
-            &path,
-            owner,
-            &serde_json::to_vec(&v1_doc).unwrap(),
-            MAX_FILE_BYTES,
-        )
-        .unwrap();
-
-        let settings = MailboxConfig {
-            max_wait_ms: 60_000,
-            trusted_wall_clock: true,
-            idle_removal_ms: crate::DEFAULT_IDLE_REMOVAL_MS,
-        };
-        let mut store = Store::open_at(path.clone(), owner, settings, 2000).unwrap();
-        assert_eq!(store.document.version, 2);
-        assert_eq!(store.document.mailboxes.len(), 2);
-        assert_eq!(store.document.mailboxes[&key_many].max_labels, 18);
-        assert_eq!(store.document.mailboxes[&key_one].max_labels, 16);
-        assert_eq!(store.key(solo_label).unwrap(), key_one);
-        let picked = store
-            .pickup_at(first_label.unwrap(), None, 2000)
-            .unwrap()
-            .unwrap();
-        assert_eq!(picked.0.id, stored_copy.id);
-
-        // Disk file was committed as version 2.
-        let disk: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(disk["version"], 2);
-    }
-
-    #[test]
     fn clockless_and_trusted_restart_invite_expiry_behave_as_specified() {
         let dir = Directory(std::env::temp_dir().join(format!("pw-inv-exp-{}", Uuid::new_v4())));
         let owner = Identity::generate().unwrap().id();
@@ -2261,7 +2137,7 @@ mod tests {
         let owner = Identity::generate().unwrap().id();
         let written = 10_000_000_000_000_000_000;
         let mut document = Document {
-            version: 2,
+            version: storage::version::MAILBOX,
             owner,
             written_at_ms: written,
             trusted_wall_clock: true,
@@ -2537,38 +2413,6 @@ mod tests {
         let removed = store.remove_idle_at(PERIOD + 1, 0).unwrap();
         assert_eq!(removed.len(), 1);
         assert_eq!(removed[0].account.public_key, key);
-    }
-
-    #[test]
-    fn e22_mailboxes_from_before_e22_count_as_used_at_the_first_start() {
-        let dir = Directory(std::env::temp_dir().join(format!("pw-e22-c-{}", Uuid::new_v4())));
-        let owner = Identity::generate().unwrap().id();
-        let path = dir.0.join("old.json");
-        let settings = idle_settings(true, PERIOD);
-        let mut store = Store::open_at(path.clone(), owner, settings, WALL).unwrap();
-        let (key, _) = redeemed(&mut store, WALL);
-        drop(store);
-        // Write the file as a build from before E-22 would have: no use time.
-        let mut raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        for account in raw["mailboxes"].as_object_mut().unwrap().values_mut() {
-            assert!(
-                account
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("last_use_ms")
-                    .is_some()
-            );
-        }
-        fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
-
-        let later = WALL + 200 * DAY;
-        let mut store = Store::open_at(path.clone(), owner, settings, later).unwrap();
-        assert_eq!(last_use(&store, key), Some(later));
-        assert!(store.remove_idle_at(later + PERIOD, 0).unwrap().is_empty());
-        assert_eq!(
-            store.remove_idle_at(later + PERIOD + 1, 0).unwrap().len(),
-            1
-        );
     }
 
     #[test]

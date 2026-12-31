@@ -17,7 +17,7 @@ use uuid::Uuid;
 /// The newest rows kept per contact, the number of messages a group keeps.
 pub(crate) const KEEP: usize = 256;
 pub(crate) const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
-const VERSION: u8 = 1;
+const VERSION: u8 = storage::version::HISTORY;
 
 pub(crate) trait Row: Clone + Serialize + DeserializeOwned {
     fn id(&self) -> Uuid;
@@ -269,7 +269,6 @@ mod tests {
         let saved = fs::read_to_string(&file).unwrap();
         let twice = serde_json::to_string(&row).unwrap();
         for broken in [
-            saved.replace("\"version\":1", "\"version\":2"),
             saved.replace(&twice, &format!("{twice},{twice}")),
             saved.replace("\"text\"", "\"x\""),
             saved.replace(&contact.id().to_string(), &owner.id().to_string()),

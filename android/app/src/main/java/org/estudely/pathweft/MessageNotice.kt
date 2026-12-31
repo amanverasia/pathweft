@@ -13,6 +13,7 @@ internal class MessageNotice(val token: String = UUID.randomUUID().toString()) {
     private val rows = JSONObject()
     // The saved name of a covered chat, only while "Show names in notifications" is on. Private to this phone.
     private val names = JSONObject()
+    private val sent = JSONObject()
 
     val empty get() = rows.length() == 0
 
@@ -24,18 +25,22 @@ internal class MessageNotice(val token: String = UUID.randomUUID().toString()) {
     // can discard obsolete markers first when a chat has reached its storage cap.
     // True when the chat's row was added (its name may then be included too).
     fun include(key: ChatKey, incoming: Set<String>, seen: Set<String>, focused: ChatKey? = null,
-                muted: Boolean = false): Boolean {
+                muted: Boolean = false, sentAtMs: Long? = null): Boolean {
         // A muted chat is never covered: it is not named, not counted, not marked read and never offered Reply.
         if (key == focused || muted) return false
         if (incoming.any { it !in seen }) {
             rows.put(key.storageKey, JSONArray(incoming))
+            if (sentAtMs != null && sentAtMs > 0) sent.put(key.storageKey, sentAtMs)
             return true
         }
         return false
     }
 
+    fun latestSent(): Long? = sent.keys().asSequence().mapNotNull { sent.optLong(it).takeIf { v -> v > 0 } }.maxOrNull()
+
     fun encode(): String = JSONObject().put("token", token).put("rows", rows)
-        .also { if (names.length() > 0) it.put("names", names) }.toString()
+        .also { if (names.length() > 0) it.put("names", names) }
+        .also { if (sent.length() > 0) it.put("sent", sent) }.toString()
 
     companion object {
         const val PREF = "message_notice"
@@ -46,17 +51,19 @@ internal class MessageNotice(val token: String = UUID.randomUUID().toString()) {
             return buildMap {
                 put(PREF, null)
                 for ((key, ids) in covered) {
-                    val marker = ChatInbox.migrationKey(key)
-                    val already = saved[marker] == "1"
                     val previous = ChatInbox.ids(JSONArray(saved[key.storageKey] as? String ?: "[]"))
                     val live = retained(key)
-                    val migration = ChatInbox.migratePersonalReads(key, previous, live?.toList(), already)
-                    if (migration.markMigrated) put(marker, "1")
                     val kept = live?.toSet() ?: ids
-                    put(key.storageKey, ChatInbox.updatedReads(key, migration.reads, ids) { kept })
+                    put(key.storageKey, ChatInbox.updatedReads(key, previous, ids) { kept })
                 }
             }
         }
+
+        /** The latest sending time saved in a snapshot, or null. */
+        fun latestSent(encoded: String?): Long? = runCatching {
+            val saved = encoded?.let { JSONObject(it).optJSONObject("sent") } ?: return null
+            saved.keys().asSequence().mapNotNull { saved.optLong(it).takeIf { v -> v > 0 } }.maxOrNull()
+        }.getOrNull()
 
         /** The saved names in a snapshot, by chat; empty for a snapshot taken with names off (or none saved). */
         fun savedNames(encoded: String?): Map<ChatKey, String> = runCatching {
@@ -80,6 +87,7 @@ internal class MessageNotice(val token: String = UUID.randomUUID().toString()) {
             val rows = saved.getJSONObject("rows")
             rows.remove(key.storageKey)
             saved.optJSONObject("names")?.remove(key.storageKey)
+            saved.optJSONObject("sent")?.remove(key.storageKey)
             if (rows.length() == 0) null else saved.toString()
         }.getOrNull()
 

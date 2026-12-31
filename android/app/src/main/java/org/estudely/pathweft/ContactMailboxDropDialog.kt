@@ -146,7 +146,7 @@ internal class ContactMailboxDropDialog(
     ) {
         NodeController.submit(command, payload.put("contact", entry.id)) { response ->
             val running = NodeController.running
-            val protectedLinks = NodeController.snapshot.opt("protected_links") as? Boolean
+            val protectedLinks: Boolean? = true
             activity.runOnUiThread {
                 if (!activity.isFinishing && !activity.isDestroyed && dialog.isShowing) {
                     complete(response, running, protectedLinks)

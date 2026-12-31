@@ -58,21 +58,8 @@ use zeroize::Zeroizing;
 /// Largest contact file. Measured worst case (docs/sessions.md, "Size of the file"): four sessions
 /// with 2000 stored skipped keys each, full label logs, 128 first-flight keys and 64 hello keys.
 pub(crate) const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
-/// Version 4 adds slice 4b fields (`pending`, `retired_ms`, `ack_due`, `restart_log`,
-/// `next_restart_seq`, `refused_eks`, `strict_restart`, `restart_request`). Written as 4 only
-/// while at least one 4b field is present, else as 3.
-const VERSION_4B: u8 = 4;
-/// Version 5 stores each record's ratchet session as a JSON object, no longer as an escaped JSON
-/// string: un-escaping copied the secrets through serde_json's scratch buffer, freed unwiped
-/// (review K-1, part 2, PENDING S-18). Written whenever the file holds a session; older files load
-/// and are rewritten in the new form on the next save.
-const VERSION_RATCHET_OBJECT: u8 = 5;
-const VERSION_GROUP_SCOPES: u8 = 6;
-/// Baseline version when no 4b field is present (slice 4a: `recent_send_pubs`).
-const VERSION: u8 = 3;
-/// Sessions without `recent_send_pubs` (slices 3a and 3b): accepted, upgraded on the next save.
-const VERSION_SESSIONS: u8 = 2;
-const VERSION_HELLO_ONLY: u8 = 1;
+/// The one saved format this store knows (clean break, E-132).
+const VERSION: u8 = storage::version::SESSIONS;
 /// At most this many unused hello keys per contact; at the cap no further hello is issued.
 pub(crate) const MAX_UNUSED_KEYS: usize = 64;
 /// Envelope ids remembered per key (queueings) and per contact (accepted hellos).
@@ -112,7 +99,7 @@ pub(crate) const RECEIPT_SEND_LIMIT: u32 = 800;
 /// Active-record sends without a receive before `peer_silent` is flagged (slice 4b-2).
 pub(crate) const PEER_SILENT_AFTER: u32 = 20;
 /// Version and size bound of the separate fail-closed `strict_contacts.json` file (D14).
-const STRICT_CONTACTS_VERSION: u8 = 1;
+const STRICT_CONTACTS_VERSION: u8 = storage::version::STRICT_CONTACTS;
 const MAX_STRICT_CONTACTS_BYTES: usize = 64 * 1024;
 type PlaintextFilter<'a> = dyn Fn(&[u8]) -> bool + 'a;
 /// Refusal when approve or reject names a restart request that a newer one has replaced.
@@ -220,21 +207,18 @@ impl<'de> Deserialize<'de> for HelloSecret {
 }
 
 /// A record's ratchet session. Secret: redacted in `Debug`, zeroised on drop, never shown by any
-/// summary. Written as the library's JSON object (version 5). A file from before version 5 holds
-/// it as an escaped JSON string (`escaped`), which still loads. The session is boxed, so the
-/// records list holds a pointer: growing or shifting that list never moves chain keys and frees
-/// the old copy unwiped (S-22).
+/// summary. Written as the library's JSON object. The session is boxed, so the records list holds
+/// a pointer: growing or shifting that list never moves chain keys and frees the old copy unwiped
+/// (S-22).
 #[derive(Clone)]
 struct RatchetBlob {
     session: Box<Session>,
-    escaped: bool,
 }
 
 impl RatchetBlob {
     fn from_session(session: &Session) -> Self {
         Self {
             session: Box::new(session.clone()),
-            escaped: false,
         }
     }
 
@@ -257,10 +241,8 @@ impl Serialize for RatchetBlob {
 
 impl<'de> Deserialize<'de> for RatchetBlob {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let (session, escaped) = pathweft_core::ratchet::deserialize_stored(deserializer)?;
         Ok(Self {
-            session: Box::new(session),
-            escaped,
+            session: Box::new(Session::deserialize(deserializer)?),
         })
     }
 }
@@ -493,10 +475,6 @@ fn is_zero_u8(value: &u8) -> bool {
     *value == 0
 }
 
-fn first_session_id() -> u32 {
-    1
-}
-
 fn first_restart_seq() -> u32 {
     1
 }
@@ -611,18 +589,13 @@ struct SessionFile {
     reoffer_hello: bool,
     /// True once a `Secure` message from this contact was accepted (not merely: a session
     /// exists).
-    #[serde(default)]
     peer_secure_seen: bool,
-    #[serde(default = "first_session_id")]
     next_session_id: u32,
     /// At most four, ordered by id.
-    #[serde(default)]
     sessions: Vec<SessionRecord>,
     /// The record id used for sending; never a retired or pending record.
-    #[serde(default)]
     active: Option<u32>,
     /// Ephemeral keys of first flights we accepted (the replay guard), oldest first, at most 128.
-    #[serde(default)]
     seen_eks: Vec<Key32>,
     /// Slice 4b: durable history of active-session replacements (confirmed promotions and lost
     /// sessions from resets), at most 8, oldest dropped first.
@@ -647,10 +620,6 @@ struct SessionFile {
     group_scopes: BTreeMap<NodeId, SessionFile>,
     #[serde(default, skip_serializing_if = "GroupWindowOrder::is_empty")]
     group_window_order: GroupWindowOrder,
-    /// In memory only: the file was read with its ratchets in the escaped string form of
-    /// versions 1 to 4, so the next locked load rewrites it as version 5 (S-18 part 2).
-    #[serde(skip)]
-    loaded_old_form: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -686,7 +655,6 @@ impl SessionFile {
             restart_request: None,
             group_scopes: BTreeMap::new(),
             group_window_order: GroupWindowOrder::default(),
-            loaded_old_form: false,
         }
     }
 
@@ -700,18 +668,9 @@ impl SessionFile {
             || self.peer_hello_floor != 0
     }
 
-    /// The version this file is written as: 5 while it holds a session, else 4 while a slice 4b
-    /// field is present, else 3.
+    /// The one version this store writes.
     fn current_version(&self) -> u8 {
-        if !self.group_scopes.is_empty() {
-            VERSION_GROUP_SCOPES
-        } else if !self.sessions.is_empty() {
-            VERSION_RATCHET_OBJECT
-        } else if self.uses_v4() {
-            VERSION_4B
-        } else {
-            VERSION
-        }
+        VERSION
     }
 
     fn validate(&self, owner: NodeId, contact: NodeId) -> Result<()> {
@@ -719,34 +678,21 @@ impl SessionFile {
     }
 
     fn validate_partition(&self, owner: NodeId, contact: NodeId, personal: bool) -> Result<()> {
-        ensure!(
-            matches!(
-                self.version,
-                VERSION_GROUP_SCOPES
-                    | VERSION_RATCHET_OBJECT
-                    | VERSION_4B
-                    | VERSION
-                    | VERSION_SESSIONS
-                    | VERSION_HELLO_ONLY
-            ),
-            "unsupported session file version"
-        );
+        ensure!(self.version == VERSION, "unsupported session file version");
         ensure!(self.owner == owner, "{}", storage::OLDER_IDENTITY);
         ensure!(
             self.contact == contact,
             "session file belongs to a different contact"
         );
-        ensure!(
-            (self.version == VERSION_GROUP_SCOPES) == !self.group_scopes.is_empty(),
-            "group session scopes do not match session file version"
-        );
-        if self.version != VERSION_GROUP_SCOPES {
+        if !personal {
+            ensure!(self.group_scopes.is_empty(), "nested group session scope");
+        }
+        if self.group_scopes.is_empty() {
             ensure!(
                 self.group_window_order.is_empty(),
                 "unscoped group window order"
             );
-        }
-        if self.version == VERSION_GROUP_SCOPES {
+        } else {
             self.validate_group_scopes(owner, contact)?;
         }
         ensure!(self.next_hello_id >= 1, "invalid session hello counter");
@@ -772,39 +718,6 @@ impl SessionFile {
             ensure!(
                 peer.id >= 1 && peer.hk_public != [0; 32],
                 "invalid peer hello"
-            );
-        }
-        if self.version == VERSION_HELLO_ONLY {
-            ensure!(
-                self.sessions.is_empty()
-                    && self.active.is_none()
-                    && self.seen_eks.is_empty()
-                    && !self.peer_secure_seen
-                    && self.next_session_id == 1,
-                "session state in a version 1 file"
-            );
-        }
-        if self.version < VERSION {
-            ensure!(
-                self.sessions
-                    .iter()
-                    .all(|record| record.recent_send_pubs.is_empty()),
-                "sending keys in a version {} file",
-                self.version
-            );
-        }
-        ensure!(
-            self.sessions
-                .iter()
-                .all(|record| record.ratchet.escaped == (self.version < VERSION_RATCHET_OBJECT)),
-            "ratchet form does not match session file version {}",
-            self.version
-        );
-        if self.version < VERSION_4B {
-            ensure!(
-                !self.uses_v4(),
-                "slice 4b fields in a version {} file",
-                self.version
             );
         }
         ensure!(self.next_session_id >= 1, "invalid session counter");
@@ -886,7 +799,7 @@ impl SessionFile {
             // A scope that lost its last session can still retain hello or replay state.
             ensure!(
                 scope.group_scopes.is_empty()
-                    && (VERSION..=VERSION_RATCHET_OBJECT).contains(&scope.version)
+                    && scope.version == VERSION
                     && scope.has_scope_state(),
                 "invalid nested group session scope"
             );
@@ -2127,23 +2040,16 @@ impl SessionStore {
         self.revision(contact)
     }
 
-    /// Load a contact's file exactly as stored; `None` when it does not exist. Caller holds the
-    /// contact lock. Version 1, 2, 3, and 4 files are validated against their on-disk version;
-    /// normalized to 4 when 4b fields are present else 3 on the next save.
+    /// Load a contact's file; `None` when it does not exist. Caller holds the contact lock.
+    /// Only the present version is accepted; any other version or damaged file is refused.
     fn load_raw(&self, contact: NodeId) -> Result<Option<SessionFile>> {
         let path = self.path(contact);
         storage::discard_private_temporary(&path, self.owner, self.max_file_bytes)?;
-        let file = storage::read_private_json::<SessionFile>(&path, self.max_file_bytes)?;
-        let Some(mut file) = file else {
+        let file: Option<SessionFile> = storage::read_private_json(&path, self.max_file_bytes)?;
+        let Some(file) = file else {
             return Ok(None);
         };
         file.validate(self.owner, contact)?;
-        // Every ratchet was checked as it was read. In memory the file is in the current form.
-        file.loaded_old_form = file.sessions.iter().any(|record| record.ratchet.escaped);
-        for record in &mut file.sessions {
-            record.ratchet.escaped = false;
-        }
-        file.version = file.current_version();
         self.refresh_group_views(&file);
         self.views.lock().unwrap().insert(contact, file.view());
         Ok(Some(file))
@@ -2156,11 +2062,8 @@ impl SessionStore {
         let Some(mut file) = self.load_raw(contact)? else {
             return Ok(None);
         };
-        // A file in the old ratchet form is rewritten at once, so its secrets do not pass through
-        // the parser's un-escape buffer on every later load.
-        if file.finish_hello_deletions() || file.loaded_old_form {
+        if file.finish_hello_deletions() {
             self.save(&file)?;
-            file.loaded_old_form = false;
         }
         Ok(Some(file))
     }
@@ -3086,6 +2989,19 @@ impl SessionStore {
             return Ok(Some(id));
         }
         Ok(file.active)
+    }
+
+    /// Whether `record_id` is an unretired pending responder record (a peer restarted on a
+    /// first flight we accepted but have not yet confirmed).
+    pub fn pending_responder_locked(&self, guard: &ContactGuard, record_id: u32) -> Result<bool> {
+        Ok(self.load_scope(guard, true)?.is_some_and(|file| {
+            file.sessions.iter().any(|record| {
+                record.id == record_id
+                    && record.role == Role::Responder
+                    && record.pending
+                    && !record.retired
+            })
+        }))
     }
 
     /// Resolve which live record owns any of `labels` (for a plain `ReceiptRequest` that carries
@@ -4148,7 +4064,7 @@ mod tests {
         let path = contact_file(&dir, contact);
         let good = fs::read_to_string(&path).unwrap();
         for bad in [
-            good.replace("\"version\":3", "\"version\":6"),
+            good.replace(&format!("\"version\":{VERSION}"), "\"version\":99"),
             good.replace("\"acked\":false", "\"acked\":false,\"extra\":1"),
             "{".to_string(),
             good.replace("\"next_hello_id\"", "\"next_hello_ids\""),

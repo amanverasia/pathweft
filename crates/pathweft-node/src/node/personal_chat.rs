@@ -66,7 +66,10 @@ impl State {
         else {
             return Ok(0);
         };
-        ensure!(deletion.version == 1, "chat deletion version mismatch");
+        ensure!(
+            deletion.version == storage::version::CHAT_DELETION,
+            "chat deletion version mismatch"
+        );
         ensure!(deletion.owner == owner, "{}", storage::OLDER_IDENTITY);
         let (contact, messages) = (deletion.contact, &deletion.messages);
         let mut outbox = self.outbox.lock().unwrap();
@@ -140,6 +143,7 @@ impl State {
         channel: Option<AppChannel>,
         reply: Option<ReplyTarget>,
     ) -> Result<Payload> {
+        let sent_at_ms = outbox::now_ms()?;
         match (channel, reply) {
             (Some(_), Some(_)) => bail!("a reply link is only for a personal text"),
             (None, Some(reply)) => {
@@ -150,9 +154,10 @@ impl State {
                         to: reply.to,
                         mine: reply.mine,
                     }),
+                    sent_at_ms,
                 })
             }
-            (channel, None) => Ok(Payload::text(message, channel)),
+            (channel, None) => Ok(Payload::text(message, channel, sent_at_ms)),
         }
     }
 
@@ -195,7 +200,6 @@ impl State {
         message_id: Uuid,
         reply: pathweft_core::ReplyRef,
     ) {
-        self.features_raise(contact, super::features::FEATURES_VERSION);
         if self.own_sent_contains(contact, message_id) {
             return;
         }
@@ -358,7 +362,7 @@ impl Node {
         }
         let owner = state.identity.id();
         let deletion = serde_json::to_vec(&Deletion {
-            version: 1,
+            version: storage::version::CHAT_DELETION,
             owner,
             contact,
             messages,
@@ -443,14 +447,16 @@ impl Node {
         items.sort_by_key(|item| item.at);
         let open = |item: &Item| -> Result<Value> {
             let mut row = if let Some(status) = item.sent {
-                let text =
-                    state
-                        .outbox
-                        .lock()
-                        .unwrap()
-                        .personal_text(owner, pins[&item.peer], item.id)?;
+                let (text, sent_at) = state.outbox.lock().unwrap().personal_text_at(
+                    owner,
+                    pins[&item.peer],
+                    item.id,
+                )?;
                 let mut row = json!({"author":owner.id(), "state":status, "message_id":item.id,
                        "received_at_ms":item.at, "text":text});
+                if let Some(sent) = storage::visible_sent_at_ms(sent_at, item.at) {
+                    row["sent_at_ms"] = json!(sent);
+                }
                 if let Some(left) = item.left {
                     row["left"] = json!(left);
                 }
@@ -515,8 +521,10 @@ impl Node {
             "Contacts changed; refresh the inbox"
         );
         let mut result = result;
-        if let Some(peer) = contact {
-            result["peer_takes_replies"] = json!(state.peer_takes_replies(peer));
+        if let Some(peer) = contact
+            && let Some(note) = state.format_note(peer)
+        {
+            result["format"] = json!(note);
         }
         Ok(result)
     }
@@ -587,13 +595,16 @@ impl Node {
         let mut rows = Vec::new();
         for item in &items[first..end] {
             let mut row = if let Some(status) = item.sent {
-                let text = state
+                let (text, sent_at) = state
                     .outbox
                     .lock()
                     .unwrap()
-                    .personal_text(owner, key, item.id)?;
+                    .personal_text_at(owner, key, item.id)?;
                 let mut row = json!({"author":owner.id(), "state":status, "message_id":item.id,
                        "received_at_ms":item.at, "text":text});
+                if let Some(sent) = storage::visible_sent_at_ms(sent_at, item.at) {
+                    row["sent_at_ms"] = json!(sent);
+                }
                 if let Some(left) = item.left {
                     row["left"] = json!(left);
                 }
@@ -618,13 +629,16 @@ impl Node {
             state.enrich_personal_row(contact, item.id, item.sent.is_some(), &mut row);
             rows.push(row);
         }
-        Ok(json!({
+        let mut result = json!({
             "contact": contact,
             "messages": rows,
             "next_start": (first > 0).then(|| start + PAGE),
             "start": start,
-            "peer_takes_replies": state.peer_takes_replies(contact),
-        }))
+        });
+        if let Some(note) = state.format_note(contact) {
+            result["format"] = json!(note);
+        }
+        Ok(result)
     }
 }
 

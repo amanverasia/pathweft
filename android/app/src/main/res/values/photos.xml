@@ -1,15 +1,12 @@
 <resources xmlns:tools="http://schemas.android.com/tools">
     <!-- Photos in chats (design sections 4 and 7). Short plain words, in the style of chat_screen.xml. -->
     <string name="photo_add">Add photo</string>
-    <string name="photo_peer_needs_update">%1$s’s app needs an update for photos.</string>
-    <string name="photo_group_needs_update">The other members’ apps need an update for photos.</string>
     <string name="photo_sending" tools:ignore="PluralsCandidate">Sending %1$d%%</string>
     <string name="photo_waits_near_you">Waits until you are near %1$s</string>
     <string name="photo_waits_near_each_other">Waits until you are near each other</string>
     <string name="photo_sent">Sent</string>
     <string name="photo_sent_to_n_of_m" tools:ignore="PluralsCandidate">Sent to %1$d of %2$d</string>
     <string name="photo_not_sent">Not sent</string>
-    <string name="photo_not_sent_older">Not sent: older app</string>
     <string name="photo_not_sent_no_room">Not sent: no room on %1$s’s phone</string>
     <string name="photo_not_sent_room_full_for_you">A photo from %1$s was not taken: photo space full. Delete photos in Settings.</string>
     <string name="photo_not_sent_after_7_days">Not sent after 7 days</string>

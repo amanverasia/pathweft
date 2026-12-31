@@ -386,7 +386,10 @@ struct Document {
 
 impl Document {
     fn validate(&self, owner: NodeId) -> Result<()> {
-        ensure!(self.version == 1, "app registry version mismatch");
+        ensure!(
+            self.version == storage::version::APPS,
+            "app registry version mismatch"
+        );
         ensure!(self.owner == owner, "{}", storage::OLDER_IDENTITY);
         ensure!(self.apps.len() <= MAX_APPS, "app registry is full");
         let mut ids = HashSet::new();
@@ -436,7 +439,7 @@ impl Registry {
     pub fn open(control: &Path, owner: NodeId) -> Result<Self> {
         let path = storage::state_path(control, ".apps.json")?;
         let document = storage::read_private_json(&path, MAX_REGISTRY_BYTES)?.unwrap_or(Document {
-            version: 1,
+            version: storage::version::APPS,
             owner,
             apps: Vec::new(),
         });

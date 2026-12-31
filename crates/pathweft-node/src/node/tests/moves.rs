@@ -7,6 +7,7 @@ use super::*;
 use crate::internet::publisher::MessageStatus;
 use crate::internet::service::chat_relay::{Mock, settings};
 use crate::node::network_view::MoveOver;
+use pathweft_core::link::LinkAuthConfig;
 
 async fn network_view(peer: &Peer) -> Value {
     let reply = peer
@@ -409,7 +410,11 @@ async fn repeated_send_and_duplicate_receipt_do_not_add_second_row() {
     let accept_task = tokio::spawn(async move {
         let mut held = Vec::new();
         while let Ok((stream, _)) = sink.accept().await {
-            held.push(stream);
+            if let Ok(link) =
+                ProtectedStream::accept_responder(stream, LinkAuthConfig::anonymous(None)).await
+            {
+                held.push(link);
+            }
         }
     });
     start(&mut a, &[&b]).await;
@@ -787,7 +792,11 @@ async fn restart_with_unconfirmed_test_message_records_no_false_out() {
     let accept_task = tokio::spawn(async move {
         let mut held = Vec::new();
         while let Ok((stream, _)) = sink.accept().await {
-            held.push(stream);
+            if let Ok(link) =
+                ProtectedStream::accept_responder(stream, LinkAuthConfig::anonymous(None)).await
+            {
+                held.push(link);
+            }
         }
     });
     a.start_custom(
@@ -986,6 +995,7 @@ async fn internet_restart_with_half_published_text_records_no_second_out() {
 async fn mailbox_moves_work_in_both_directions() {
     let (mut relay, mut a, mut b) = (Peer::new("R_mb"), Peer::new("A_mb"), Peer::new("B_mb"));
     start_peer_config(&mut relay, |cfg| {
+        cfg.public_relay = true;
         cfg.mailbox = Some(MailboxConfig {
             max_wait_ms: 120_000,
             trusted_wall_clock: true,
@@ -1175,7 +1185,9 @@ async fn failed_write_after_good_connection_still_records_out_once() {
                 )
             };
             assert_eq!(rc, 0, "setsockopt SO_LINGER failed");
-            drop(stream);
+            let link =
+                ProtectedStream::accept_responder(stream, LinkAuthConfig::anonymous(None)).await;
+            drop(link);
         }
     });
     start(&mut a, &[&b]).await;
@@ -1238,13 +1250,11 @@ async fn protected_discovery_without_known_link_omits_over_and_out_after_in_is_s
     start_peer_config(&mut a, |cfg| {
         cfg.contacts = vec![b_key];
         cfg.discovery = true;
-        cfg.protected_links = true;
     })
     .await;
     start_peer_config(&mut b, |cfg| {
         cfg.contacts = vec![a_key];
         cfg.discovery = true;
-        cfg.protected_links = true;
     })
     .await;
     link_with_kind(&a, &b, DiscoveryLinkKind::Ble).await;

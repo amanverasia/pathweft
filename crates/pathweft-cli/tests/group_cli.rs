@@ -23,6 +23,7 @@ impl Directory {
     fn config(&self, identity: &Identity, contact: PublicKey) -> Value {
         let path = self.0.join(Uuid::new_v4().to_string());
         storage::save_identity(&path, identity).unwrap();
+        storage::start_fresh_node_stores(&self.0.join("control"), identity.id()).unwrap();
         json!({
             "name": "test",
             "identity": path,
@@ -492,7 +493,6 @@ async fn group_list_and_invitation_rows_carry_the_name_add_event_and_refused_cou
                 "via": peer_addr,
                 "expected_peer": peer.public_key(),
             }],
-            "protected_links": false,
             "forward_secrecy": false,
         })
     };
@@ -519,8 +519,9 @@ async fn group_list_and_invitation_rows_carry_the_name_add_event_and_refused_cou
         .as_millis() as u64
         + 2 * 24 * 60 * 60 * 1000;
     let store_path = recipient_dir.0.join("control.groupstate.json");
+    storage::start_fresh_node_stores(&recipient_socket, recipient.id()).unwrap();
     let store = serde_json::to_vec(&json!({
-        "version": 2,
+        "version": 3,
         "owner": recipient.id(),
         "reservations": {},
         "decisions": [],

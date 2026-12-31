@@ -10,6 +10,7 @@ use crate::text_split;
 
 impl State {
     /// Split `text` (already known to be over 512 bytes) and queue every part, or none.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn queue_long_text(
         &self,
         to: NodeId,
@@ -18,6 +19,7 @@ impl State {
         hops: u8,
         target: Option<(MailboxRelay, Uuid)>,
         reply: Option<pathweft_core::ReplyRef>,
+        sent_at_ms: u64,
     ) -> Result<(Value, Option<Value>)> {
         self.refuse_blocked(&to)?;
         let key = self
@@ -42,6 +44,7 @@ impl State {
             let payload = Payload::Text {
                 text: part.clone(),
                 reply: if index == 0 { reply } else { None },
+                sent_at_ms,
             };
             let id = Uuid::new_v4();
             let inner =
@@ -60,7 +63,7 @@ impl State {
         // One lock for every part: the guard is held until all parts are saved, as for a single
         // queue (E-26), so no reset or promotion can slip between the parts.
         let (mut prepared, held) = self
-            .prepare_parts(to, key, parts, &destination, reply)
+            .prepare_parts(to, key, parts, &destination, reply, sent_at_ms)
             .await?;
         for done in &mut prepared {
             done.packet.remaining_hops = hops;
@@ -128,6 +131,7 @@ impl State {
         parts: Vec<String>,
         destination: &Destination,
         reply: Option<pathweft_core::ReplyRef>,
+        sent_at_ms: u64,
     ) -> Result<(Vec<PreparedText>, Option<ContactGuard>)> {
         self.refuse_blocked(&to)?;
         if let Some(sessions) = &self.sessions {
@@ -149,6 +153,7 @@ impl State {
                         Payload::Text {
                             text: part,
                             reply: if index == 0 { reply } else { None },
+                            sent_at_ms,
                         },
                         destination,
                     )?;
@@ -181,6 +186,7 @@ impl State {
                     Payload::Text {
                         text: part,
                         reply: None,
+                        sent_at_ms,
                     },
                 )?,
                 inner: None,

@@ -536,27 +536,18 @@ impl Invitations {
     }
 }
 
-enum InvitationLink<'a> {
-    Protected(&'a mut ProtectedStream<TcpStream>),
-    Direct(&'a mut TcpStream),
-}
+struct InvitationLink<'a>(&'a mut ProtectedStream<TcpStream>);
 
 impl InvitationLink<'_> {
     async fn send(&mut self, bytes: &[u8]) -> Result<()> {
-        match self {
-            Self::Protected(link) => link.send_data(bytes).await,
-            Self::Direct(stream) => wire::write_bytes(*stream, bytes).await,
-        }
+        self.0.send_data(bytes).await
     }
 
     async fn receive(&mut self) -> Result<Vec<u8>> {
-        match self {
-            Self::Protected(link) => link
-                .recv_data()
-                .await?
-                .context("invitation connection closed"),
-            Self::Direct(stream) => wire::read_bytes(*stream).await,
-        }
+        self.0
+            .recv_data()
+            .await?
+            .context("invitation connection closed")
     }
 }
 
@@ -945,7 +936,9 @@ impl State {
         let stage = storage::read_private_json::<Stage>(path, STAGE_BYTES)?;
         if let Some(stage) = &stage {
             ensure!(
-                stage.version == 2 && stage.group() == group && stage.proof.len() < MAX_EVENTS,
+                stage.version == storage::version::GROUP_INVITE_STAGE
+                    && stage.group() == group
+                    && stage.proof.len() < MAX_EVENTS,
                 "invalid invitation staging file"
             );
             ensure!(
@@ -994,8 +987,7 @@ impl State {
     /// A saved nearby offer or decision must not hold Android's one control worker while
     /// waiting for a radio link, a peer's response or an earlier exchange to time out.
     async fn start_invitation_exchange(&self, stage: &Stage) {
-        if self.protected_links
-            && self.discovery.is_some()
+        if self.discovery.is_some()
             && (stage.outbound || stage.unsolicited)
             && self.pinned_invite_route(stage.peer).is_none()
         {
@@ -1037,10 +1029,6 @@ impl State {
             (None, Some(card)) => (pathweft_core::ContactCard::parse(&card)?.key, true),
             _ => bail!("provide exactly one contact or recipient card"),
         };
-        ensure!(
-            !stranger || self.protected_links,
-            "a stranger invitation requires Protected Links"
-        );
         ensure!(
             peer.node_id() != self.identity.id() && !self.is_blocked(&peer.node_id()),
             "recipient is unavailable"
@@ -1095,7 +1083,7 @@ impl State {
             route: via.or_else(|| (!self.listen.ip().is_unspecified()).then_some(self.listen)),
         };
         let mut stage = Stage {
-            version: 2,
+            version: storage::version::GROUP_INVITE_STAGE,
             reference,
             peer,
             outbound: true,
@@ -1205,11 +1193,6 @@ impl State {
     ) -> Result<Value> {
         self.invite_guard()?;
         let mut reference = InvitationReference::decode(reference)?;
-        ensure!(
-            self.protected_links
-                || self.contact(&reference.inviter.node_id()) == Some(reference.inviter),
-            "a stranger invitation requires Protected Links"
-        );
         reference.route = via.or(reference.route);
         ensure!(
             reference.inviter.node_id() != self.identity.id()
@@ -1225,7 +1208,7 @@ impl State {
             "inviter is unavailable"
         );
         let stage = Stage {
-            version: 2,
+            version: storage::version::GROUP_INVITE_STAGE,
             peer: reference.inviter,
             reference,
             phase: Phase::Collecting,
@@ -1380,9 +1363,10 @@ impl State {
             packet.remaining_hops == 0,
             "invitation used a forwarding hop"
         );
-        match self.identity.open_authenticated(key, &packet)? {
-            Payload::GroupInvitation(invite) => Ok(invite),
-            _ => bail!("expected an invitation packet"),
+        match self.open_incoming(key, &packet)? {
+            Some(Payload::GroupInvitation(invite)) => Ok(invite),
+            Some(_) => bail!("expected an invitation packet"),
+            None => bail!("invitation content has another format"),
         }
     }
 
@@ -1430,30 +1414,9 @@ impl State {
         self.invite_guard()?;
         let context = link.context();
         self.serve_invite_exchange(
-            InvitationLink::Protected(link),
+            InvitationLink(link),
             initial,
             InvitationBinding::Protected(context.binding()),
-        )
-        .await
-    }
-
-    pub(super) async fn serve_direct_contact_invitation(
-        &self,
-        stream: &mut TcpStream,
-        initial: &[u8],
-    ) -> Result<()> {
-        self.invite_guard()?;
-        let client: [u8; 32] = initial.try_into().context("invalid invitation challenge")?;
-        let server = *pathweft_core::random_secret();
-        wire::write_bytes(stream, &server).await?;
-        let mut challenges = [0; 64];
-        challenges[..32].copy_from_slice(&client);
-        challenges[32..].copy_from_slice(&server);
-        let initial = wire::read_bytes(stream).await?;
-        self.serve_invite_exchange(
-            InvitationLink::Direct(stream),
-            &initial,
-            InvitationBinding::DirectContact(&challenges),
         )
         .await
     }
@@ -1483,10 +1446,6 @@ impl State {
         let peer = envelope.source;
         ensure!(!self.is_blocked(&peer), "invitation peer is blocked");
         let pinned = self.contact(&peer);
-        ensure!(
-            !matches!(binding, InvitationBinding::DirectContact(_)) || pinned.is_some(),
-            "direct contact invitation requires a pinned contact"
-        );
         let key = pinned
             .or_else(|| {
                 self.invitations
@@ -1643,47 +1602,21 @@ impl State {
             "invitation peer is blocked"
         );
         timeout(IO_TIMEOUT, async {
-            if self.protected_links {
-                let _permit = self.links.try_acquire_established(LinkClass::OutboundTcp)?;
-                let handshake = self.links.try_acquire_handshake(LinkClass::OutboundTcp)?;
-                let stream = TcpStream::connect(route).await?;
-                let mut link =
-                    ProtectedStream::connect_initiator(stream, self.links.auth_config(None))
-                        .await?;
-                drop(handshake);
-                let context = link.context();
-                self.run_invite_exchange(
-                    InvitationLink::Protected(&mut link),
-                    stage,
-                    request,
-                    InvitationBinding::Protected(context.binding()),
-                )
-                .await
-            } else {
-                ensure!(
-                    self.contact(&stage.peer.node_id()) == Some(stage.peer),
-                    "direct contact invitation requires a pinned contact"
-                );
-                let mut stream = TcpStream::connect(route).await?;
-                let client = *pathweft_core::random_secret();
-                let mut first = PREFIX.to_vec();
-                first.extend_from_slice(&client);
-                wire::write_bytes(&mut stream, &first).await?;
-                let server: [u8; 32] = wire::read_bytes(&mut stream)
-                    .await?
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("invalid invitation challenge"))?;
-                let mut challenges = [0; 64];
-                challenges[..32].copy_from_slice(&client);
-                challenges[32..].copy_from_slice(&server);
-                self.run_invite_exchange(
-                    InvitationLink::Direct(&mut stream),
-                    stage,
-                    request,
-                    InvitationBinding::DirectContact(&challenges),
-                )
-                .await
-            }
+            let _permit = self.links.try_acquire_established(LinkClass::OutboundTcp)?;
+            let handshake = self.links.try_acquire_handshake(LinkClass::OutboundTcp)?;
+            let stream = TcpStream::connect(route).await?;
+            let mut link =
+                ProtectedStream::connect_initiator(stream, self.links.auth_config_outbound(None))
+                    .await?;
+            drop(handshake);
+            let context = link.context();
+            self.run_invite_exchange(
+                InvitationLink(&mut link),
+                stage,
+                request,
+                InvitationBinding::Protected(context.binding()),
+            )
+            .await
         })
         .await?
     }
@@ -1695,11 +1628,7 @@ impl State {
         request: Invitation,
         binding: InvitationBinding<'_>,
     ) -> Result<Vec<Invitation>> {
-        let mut first = if matches!(binding, InvitationBinding::Protected(_)) {
-            PREFIX.to_vec()
-        } else {
-            Vec::new()
-        };
+        let mut first = PREFIX.to_vec();
         first.extend(self.make_invite_proof(stage.group(), stage.offer(), stage.peer, binding)?);
         link.send(&first).await?;
         let reply_count = reply_count(request.packet_kind)?;
@@ -1772,7 +1701,7 @@ impl State {
             self.require_live(expires_ms, now)?;
             self.reserve_stage(
                 Stage {
-                    version: 2,
+                    version: storage::version::GROUP_INVITE_STAGE,
                     reference: InvitationReference {
                         inviter: peer,
                         group: request.group,
@@ -1968,9 +1897,6 @@ impl State {
             return Ok(());
         }
         let pinned = self.contact(&stage.peer.node_id()) == Some(stage.peer);
-        if !self.protected_links && !pinned {
-            return Ok(());
-        }
         let route = if pinned {
             self.pinned_invite_route(stage.peer).or_else(|| {
                 (!stage.outbound && !stage.unsolicited)
@@ -2006,14 +1932,10 @@ impl State {
             pace(&self.invitations.outbound_rate, peer)?;
             self.exchange_invite(&stage, route, request).await?
         } else {
-            if pinned && self.protected_links {
+            if pinned {
                 self.seek_group_adapter(peer).await;
             }
-            match self
-                .links
-                .group_adapter(peer)
-                .filter(|_| pinned && self.protected_links)
-            {
+            match self.links.group_adapter(peer).filter(|_| pinned) {
                 Some((_, handle)) => {
                     pace(&self.invitations.outbound_rate, peer)?;
                     self.exchange_adapter_invite(handle, &stage, request)
@@ -2514,13 +2436,20 @@ mod tests {
             .unwrap()
     }
 
+    /// The saved group state without the rate-limit history, which is transport bookkeeping
+    /// (batch times) and changes with delivery timing; the log, waiting and owed entries are kept.
     fn group_bytes(peer: &Peer, group: NodeId) -> Vec<u8> {
-        fs::read(
+        let raw = fs::read(
             storage::state_path(&peer.node().state.control_socket, ".groups")
                 .unwrap()
                 .join(format!("{group}.json")),
         )
-        .unwrap()
+        .unwrap();
+        let mut value: Value = serde_json::from_slice(&raw).unwrap();
+        if let Some(object) = value.as_object_mut() {
+            object.remove("rates");
+        }
+        serde_json::to_vec(&value).unwrap()
     }
 
     async fn reinvite(departure: Departure) {
@@ -2901,9 +2830,25 @@ mod tests {
         )
         .await;
         start(&mut r, &[&a], false).await;
-        let before = group_bytes(&r, g);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        let before = loop {
+            let events =
+                owner(r.node(), Request::GroupExport { group: g, start: 0 }).await["events"]
+                    .clone();
+            if events.as_array().unwrap().len() >= 3 || tokio::time::Instant::now() >= deadline {
+                break events;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert_eq!(
+            before.as_array().unwrap().len(),
+            3,
+            "the missed removal arrived"
+        );
         let incoming = offer_again(&a, &r, g, false).await;
-        assert_eq!(before, group_bytes(&r, g));
+        let after =
+            owner(r.node(), Request::GroupExport { group: g, start: 0 }).await["events"].clone();
+        assert_eq!(before, after, "an offer alone changes no group events");
         accept_offer(&a, &r, g, incoming.offer()).await;
         let exported = owner(r.node(), Request::GroupExport { group: g, start: 0 }).await;
         assert_eq!(exported["events"].as_array().unwrap().len(), 4);
@@ -4161,7 +4106,7 @@ mod tests {
         let group = identity.id();
         let offer = Uuid::new_v4();
         let stage = Stage {
-            version: 2,
+            version: storage::version::GROUP_INVITE_STAGE,
             reference: InvitationReference {
                 inviter: identity.public_key(),
                 group,

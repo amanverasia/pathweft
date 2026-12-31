@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const BLOCKS_VERSION: u8 = 1;
+const BLOCKS_VERSION: u8 = storage::version::BLOCKS;
 const MAX_BLOCKS_FILE_BYTES: usize = 64 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -328,20 +328,20 @@ mod tests {
         assert!(BlockList::open(&control, owner).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"{not-json");
 
-        // Wrong version.
-        let bad_version = serde_json::to_vec(&serde_json::json!({
-            "version": 2,
+        // Another version is refused and preserved untouched.
+        let other_version = serde_json::to_vec(&serde_json::json!({
+            "version": 99,
             "owner": owner,
             "blocked": []
         }))
         .unwrap();
-        write_raw(&bad_version);
+        write_raw(&other_version);
         assert!(BlockList::open(&control, owner).is_err());
-        assert_eq!(fs::read(&path).unwrap(), bad_version);
+        assert_eq!(fs::read(&path).unwrap(), other_version);
 
         // Wrong owner (must report older identity and preserve bytes).
         let wrong_owner = serde_json::to_vec(&serde_json::json!({
-            "version": 1,
+            "version": 2,
             "owner": other,
             "blocked": [peer]
         }))
@@ -353,7 +353,7 @@ mod tests {
 
         // Duplicate entries.
         let dup = serde_json::to_vec(&serde_json::json!({
-            "version": 1,
+            "version": 2,
             "owner": owner,
             "blocked": [peer, peer]
         }))
@@ -364,7 +364,7 @@ mod tests {
 
         // Own ID in file.
         let self_in_file = serde_json::to_vec(&serde_json::json!({
-            "version": 1,
+            "version": 2,
             "owner": owner,
             "blocked": [owner]
         }))
@@ -375,7 +375,7 @@ mod tests {
 
         // Valid file with overly permissive mode 0644.
         let valid = serde_json::to_vec(&serde_json::json!({
-            "version": 1,
+            "version": 2,
             "owner": owner,
             "blocked": [peer]
         }))

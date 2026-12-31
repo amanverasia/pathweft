@@ -85,43 +85,8 @@ pub(crate) const CONTROL_RESEND_CAP_AFTER_MS: u64 = 3_600_000;
 /// `CONTROL_RESEND_CAP_AFTER_MS` with no receipt. Bound approved as D-51 (15 December 2026).
 // D-51: owner approved this bound.
 pub(crate) const CONTROL_RESEND_SLOW_MS: u64 = 600_000;
-/// Versions 1 to 3 predate mailbox deposits; version 4 added them.
-const VERSION_MAILBOX: u8 = 4;
-/// May also hold entries that carry `inner`, the payload sealed with the identity's at-rest key
-/// (so a lost session can re-encrypt it). Written only when such an entry exists.
-const VERSION_INNER: u8 = 5;
-/// May also hold entries of kind `hello` (a forward-secrecy hello key offer, not a message).
-/// Written only while such an entry exists.
-const VERSION_HELLO: u8 = 6;
-/// May also hold the `Secure` receipt request minted for a `Secure` entry's recovery (`query`).
-/// Written only while such an entry exists.
-const VERSION_QUERY: u8 = 7;
-/// May also hold an entry with a `message_id` that differs from its envelope's id (forward
-/// secrecy, slice 4a: the inner id is the message id; a re-encryption travels under a new envelope
-/// id). Written only while such an entry exists.
-const VERSION_MESSAGE_ID: u8 = 8;
-/// May also hold entries of kind `reset` (a forward-secrecy `SessionReset`, not a message).
-/// Written only while such an entry exists.
-const VERSION_RESET: u8 = 9;
-/// May also hold app-queued entries: `channel`, `remaining_hops` in `1..=DEFAULT_HOPS`, and
-/// non-mailbox lifetimes up to `MAX_WAIT_MS` (E-16). Written only while such an entry exists.
-const VERSION_APP: u8 = 10;
-/// May also hold an owner message with a lifetime above 24 hours and no mailbox deposit (the
-/// owner's `queue` takes up to 7 days since the 4 Dec 2026 follow-ups), and an app entry that
-/// carries a mailbox deposit the node attached by itself (automatic drop-off). Written only while
-/// such an entry exists, so an older binary refuses the file by its version.
-///
-/// Version 11 exists only on the development branch (it was never released), so there is no
-/// migration for a version 11 file that holds an automatic deposit without `drop_off_ms`: such an
-/// entry keeps its deposit until the relay answers and is not given up by the 24-hour fallback.
-const VERSION_REACH: u8 = 11;
-/// May also hold `drop_off_ms`: the time the node attached a mailbox deposit to the entry by
-/// itself (automatic drop-off). It stays on the entry after the deposit was given up, so the node
-/// never drops the same entry off twice. Written only while such an entry exists (D-18).
-const VERSION_DROP: u8 = 12;
-const VERSION_GROUP_LOG: u8 = 13;
-const VERSION_CONTACT_MAILBOX: u8 = 14;
-const VERSION_GROUP_SCOPES: u8 = 15;
+/// The one saved format this store knows (clean break, E-132).
+const VERSION: u8 = storage::version::OUTBOX;
 pub(crate) const GROUP_LIVE_PER_PEER: usize = 4;
 /// A deposit the relay has not accepted this long after it was attached is dropped from the entry
 /// and direct retries resume until the entry's lifetime ends (D-18).
@@ -289,13 +254,9 @@ pub(crate) struct Entry {
     next_attempt_ms: u64,
     last_error: Option<Failure>,
     receipt_id: Option<Uuid>,
-    #[serde(default)]
     receipt_queries: u32,
-    #[serde(default)]
     last_query_error: Option<Failure>,
-    #[serde(default)]
     redeliveries: u32,
-    #[serde(default)]
     last_redelivery_error: Option<Failure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mailbox: Option<Deposit>,
@@ -463,17 +424,6 @@ impl Entry {
             "redeliveries":self.redeliveries,"last_redelivery_error":self.last_redelivery_error})
     }
 
-    /// True when only a version 11 file may hold this entry: an app entry with a mailbox deposit,
-    /// or an owner message with no deposit whose lifetime is above 24 hours.
-    fn needs_reach(&self) -> bool {
-        if self.channel.is_some() {
-            return self.mailbox.is_some();
-        }
-        self.kind == EntryKind::Message
-            && self.mailbox.is_none()
-            && self.expires_at_ms.saturating_sub(self.created_at_ms) > MAX_TTL_MS
-    }
-
     /// True when the node attached a deposit to this entry by itself and the relay accepted it.
     fn accepted_automatic_deposit(&self) -> bool {
         self.drop_off_ms.is_some()
@@ -481,11 +431,6 @@ impl Entry {
                 .mailbox
                 .as_ref()
                 .is_some_and(|deposit| deposit.result.is_some())
-    }
-
-    /// True when only a version 12 file may hold this entry: the node attached a deposit to it.
-    fn needs_drop_stamp(&self) -> bool {
-        self.drop_off_ms.is_some()
     }
 
     /// True when direct delivery of this message has been tried to the end of the retry backoff
@@ -1115,42 +1060,16 @@ impl Outbox {
         storage::temporary_path(&self.path, self.document.owner)
     }
 
-    /// E-43: drop a saved resend start that does not fit the row (wrong kind or scope, never
-    /// attempted, or outside `[created_at_ms, expires_at_ms)` after a clock correction), so an
-    /// old file always loads instead of being refused.
-    fn normalise_control_resend_starts(document: &mut Document) -> bool {
-        let mut changed = false;
-        for entry in &mut document.entries {
-            let Some(started) = entry.control_resend_started_ms else {
-                continue;
-            };
-            let valid = entry.is_contact_group_control()
-                && entry.attempts > 0
-                && entry.last_attempt_ms.is_some()
-                && entry.created_at_ms <= started
-                && started < entry.expires_at_ms;
-            if !valid {
-                entry.control_resend_started_ms = None;
-                changed = true;
-            }
-        }
-        changed
-    }
-
     pub fn open(path: PathBuf, owner: NodeId, now: u64) -> Result<Self> {
         let raw: Option<Value> = storage::read_private_json(&path, MAX_FILE_BYTES)?;
-        let mut document = match raw {
-            Some(raw) => {
-                Self::check_field_names(&raw)?;
-                storage::from_state_value(raw)?
-            }
+        let document = match raw {
+            Some(raw) => storage::from_state_value(raw)?,
             None => Document {
-                version: VERSION_MAILBOX,
+                version: VERSION,
                 owner,
                 entries: vec![],
             },
         };
-        let normalised = Self::normalise_control_resend_starts(&mut document);
         Self::validate(&document, owner)?;
         storage::discard_private_temporary(&path, owner, MAX_FILE_BYTES)?;
         let mut outbox = Self {
@@ -1167,7 +1086,7 @@ impl Outbox {
             telemetry: None, // testing telemetry (D-118)
         };
         let mut next = outbox.document.clone();
-        let mut changed = normalised;
+        let mut changed = false;
         for entry in &mut next.entries {
             if entry.state == DeliveryState::InFlight {
                 entry.state = DeliveryState::Unconfirmed;
@@ -1277,26 +1196,6 @@ impl Outbox {
         result
     }
 
-    /// Refuse a field name that only a newer version has, even when its value is empty (`null`):
-    /// an older build rejects the unknown name, so a file of an older version that carries it is
-    /// not a file that build wrote. Checked on the raw file, where `Option` and `serde(default)`
-    /// cannot tell an absent field from a `null` one (D-18 review).
-    fn check_field_names(raw: &Value) -> Result<()> {
-        let version = raw.get("version").and_then(Value::as_u64).unwrap_or(0);
-        let entries = raw.get("entries").and_then(Value::as_array);
-        for entry in entries.into_iter().flatten() {
-            ensure!(
-                version >= u64::from(VERSION_APP) || entry.get("finished_at_ms").is_none(),
-                "invalid outbox finish time"
-            );
-            ensure!(
-                version >= u64::from(VERSION_DROP) || entry.get("drop_off_ms").is_none(),
-                "invalid outbox drop-off time"
-            );
-        }
-        Ok(())
-    }
-
     /// D-16 cleanup of app entries. Does nothing while the clock is not set (`now` before
     /// `CLOCK_SET_MS`). A finished app entry without a finish time (finished before the field
     /// existed, or while the clock was not set) is stamped `now` the first time a pass sees it; one
@@ -1343,24 +1242,13 @@ impl Outbox {
     }
 
     fn validate(document: &Document, owner: NodeId) -> Result<()> {
-        ensure!(
-            (1..=VERSION_GROUP_SCOPES).contains(&document.version),
-            "outbox version mismatch"
-        );
+        ensure!(document.version == VERSION, "outbox version mismatch");
         ensure!(document.owner == owner, "{}", storage::OLDER_IDENTITY);
         ensure!(
             document.entries.len() <= CAPACITY,
             "outbox entry limit exceeded"
         );
         let mut ids = HashSet::new();
-        ensure!(
-            (document.version == VERSION_GROUP_SCOPES)
-                == document
-                    .entries
-                    .iter()
-                    .any(|entry| entry.group_scope.is_some()),
-            "outbox scope does not match file version"
-        );
         for entry in &document.entries {
             entry.packet.validate()?;
             let hops_ok = if entry.channel.is_some() {
@@ -1374,27 +1262,20 @@ impl Outbox {
             );
             ensure!(ids.insert(entry.packet.id), "duplicate outbox message id");
             if entry.channel.is_some() {
-                ensure!(
-                    document.version >= VERSION_APP
-                        && entry.kind == EntryKind::Message
-                        && (entry.mailbox.is_none() || document.version >= VERSION_REACH),
-                    "invalid outbox app entry"
-                );
+                ensure!(entry.kind == EntryKind::Message, "invalid outbox app entry");
             }
             if entry.finished_at_ms.is_some() {
                 // Only an app entry that is finished (or unconfirmed: its lifetime ended, see
                 // `is_done`) carries a finish time, and only in version 10.
                 ensure!(
-                    document.version >= VERSION_APP
-                        && entry.channel.is_some()
+                    entry.channel.is_some()
                         && (entry.is_finished() || entry.state == DeliveryState::Unconfirmed),
                     "invalid outbox finish time"
                 );
             }
             if let Some(message_id) = entry.message_id {
                 ensure!(
-                    document.version >= VERSION_MESSAGE_ID
-                        && entry.inner.is_some()
+                    entry.inner.is_some()
                         && entry.kind.carries_message()
                         && !message_id.is_nil()
                         && message_id != entry.packet.id
@@ -1403,17 +1284,11 @@ impl Outbox {
                 );
             }
             if let Some(inner) = &entry.inner {
-                ensure!(
-                    document.version >= VERSION_INNER,
-                    "outbox version {} cannot hold saved inner payloads",
-                    document.version
-                );
                 storage::check_inner_size(inner)?;
             }
             if let Some(query) = &entry.query {
                 ensure!(
-                    document.version >= VERSION_QUERY
-                        && entry.inner.is_some()
+                    entry.inner.is_some()
                         && entry.kind.carries_message()
                         && matches!(query, Payload::Secure { .. }),
                     "invalid outbox receipt query"
@@ -1422,16 +1297,13 @@ impl Outbox {
             }
             if entry.kind == EntryKind::Hello {
                 ensure!(
-                    document.version >= VERSION_HELLO
-                        && entry.mailbox.is_none()
-                        && entry.inner.is_none(),
+                    entry.mailbox.is_none() && entry.inner.is_none(),
                     "invalid outbox hello entry"
                 );
             }
             if entry.kind == EntryKind::Reset {
                 ensure!(
-                    document.version >= VERSION_RESET
-                        && entry.mailbox.is_none()
+                    entry.mailbox.is_none()
                         && entry.inner.is_none()
                         && entry.query.is_none()
                         && entry.message_id.is_none(),
@@ -1440,9 +1312,7 @@ impl Outbox {
             }
             if entry.kind == EntryKind::GroupLog {
                 ensure!(
-                    document.version >= VERSION_GROUP_LOG
-                        && entry.mailbox.is_none()
-                        && entry.channel.is_none(),
+                    entry.mailbox.is_none() && entry.channel.is_none(),
                     "invalid group log entry"
                 );
             }
@@ -1459,22 +1329,19 @@ impl Outbox {
             }
             if entry.kind == EntryKind::ContactMailbox {
                 ensure!(
-                    document.version >= VERSION_CONTACT_MAILBOX
-                        && entry.mailbox.is_none()
-                        && entry.channel.is_none(),
+                    entry.mailbox.is_none() && entry.channel.is_none(),
                     "invalid contact mailbox entry"
                 );
             }
             if entry.drop_off_ms.is_some() {
                 ensure!(
-                    document.version >= VERSION_DROP && entry.kind == EntryKind::Message,
+                    entry.kind == EntryKind::Message,
                     "invalid outbox drop-off time"
                 );
             }
             let max_ttl = if let Some(mailbox) = &entry.mailbox {
                 ensure!(
-                    document.version >= VERSION_MAILBOX
-                        && !mailbox.label.is_nil()
+                    !mailbox.label.is_nil()
                         && entry.packet.remaining_hops.checked_sub(1)
                             == Some(mailbox.copy.hops_after_deposit)
                         && mailbox.result != Some(DepositResult::Full),
@@ -1492,13 +1359,6 @@ impl Outbox {
                 entry.expires_at_ms > entry.created_at_ms
                     && entry.expires_at_ms - entry.created_at_ms <= max_ttl,
                 "invalid outbox expiry"
-            );
-            ensure!(
-                document.version >= VERSION_REACH
-                    || entry.expires_at_ms - entry.created_at_ms <= MAX_TTL_MS
-                    || entry.mailbox.is_some()
-                    || entry.channel.is_some(),
-                "an owner lifetime above 24 hours needs a version 11 file"
             );
             if let Some(left) = &entry.left {
                 ensure!(
@@ -1545,43 +1405,9 @@ impl Outbox {
             !self.failed,
             "outbox storage failed; restart before further changes"
         );
-        // Old binaries keep reading the file until an entry that needs a newer version exists.
-        next.version = if next.entries.iter().any(|entry| entry.group_scope.is_some()) {
-            VERSION_GROUP_SCOPES
-        } else if next
-            .entries
-            .iter()
-            .any(|entry| entry.kind == EntryKind::ContactMailbox)
-        {
-            VERSION_CONTACT_MAILBOX
-        } else if next
-            .entries
-            .iter()
-            .any(|entry| entry.kind == EntryKind::GroupLog)
-        {
-            VERSION_GROUP_LOG
-        } else if next.entries.iter().any(Entry::needs_drop_stamp) {
-            VERSION_DROP
-        } else if next.entries.iter().any(Entry::needs_reach) {
-            VERSION_REACH
-        } else if next.entries.iter().any(|e| e.channel.is_some()) {
-            VERSION_APP
-        } else if next.entries.iter().any(|e| e.kind == EntryKind::Reset) {
-            VERSION_RESET
-        } else if next.entries.iter().any(|e| e.message_id.is_some()) {
-            VERSION_MESSAGE_ID
-        } else if next.entries.iter().any(|e| e.query.is_some()) {
-            VERSION_QUERY
-        } else if next.entries.iter().any(|e| e.kind == EntryKind::Hello) {
-            VERSION_HELLO
-        } else if next.entries.iter().any(|e| e.inner.is_some()) {
-            VERSION_INNER
-        } else {
-            VERSION_MAILBOX
-        };
+        next.version = VERSION;
         Self::validate(&next, self.document.owner)?;
-        let bytes = serde_json::to_vec(&next)?;
-        // Capacity rejection is not an I/O failure; callers may still forget history.
+        let bytes = pathweft_core::to_zeroizing_json(&next)?;
         ensure!(bytes.len() <= MAX_FILE_BYTES, "outbox exceeds size limit");
         let result =
             storage::write_private_state(&self.path, self.document.owner, &bytes, MAX_FILE_BYTES);
@@ -1864,6 +1690,16 @@ impl Outbox {
         peer: PublicKey,
         id: Uuid,
     ) -> Result<String> {
+        Ok(self.personal_text_at(owner, peer, id)?.0)
+    }
+
+    /// The saved text and the sending time the sender signed.
+    pub(crate) fn personal_text_at(
+        &self,
+        owner: &Identity,
+        peer: PublicKey,
+        id: Uuid,
+    ) -> Result<(String, u64)> {
         ensure!(
             !self.failed,
             "outbox storage failed; restart before reading saved messages"
@@ -1881,10 +1717,13 @@ impl Outbox {
             (None, Some(older)) => storage::open_inner(owner, STORE_KIND, id, &older.inner)?,
             (None, None) => bail!("unknown personal message"),
         };
-        let Payload::Text { text, .. } = payload else {
+        let Payload::Text {
+            text, sent_at_ms, ..
+        } = payload
+        else {
             bail!("not a personal message");
         };
-        Ok(text)
+        Ok((text, sent_at_ms))
     }
 
     /// Test only: the payload saved in history for one message, so a test can check the exact
@@ -2509,6 +2348,7 @@ impl Outbox {
 
     /// How many messages of the person wait for each contact.
     /// A text to this contact that has not been tried yet, or is being written now.
+    #[cfg(test)]
     pub(crate) fn text_leaving(&self, contact: NodeId) -> bool {
         self.document.entries.iter().any(|entry| {
             entry.packet.destination == contact
@@ -4165,6 +4005,7 @@ mod tests {
             .seal(
                 peer.public_key(),
                 Payload::Text {
+                    sent_at_ms: 0,
                     reply: None,
                     text: "private durable marker".into(),
                 },
@@ -4412,31 +4253,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn version_one_records_upgrade_without_losing_pending_text() {
-        let (_directory, owner, peer, mut outbox) = fixture();
-        let p = packet(&owner, &peer);
-        let id = p.id;
-        outbox.enqueue(p, 60_000, 1000).unwrap();
-        let mut old: Value = serde_json::from_slice(&fs::read(&outbox.path).unwrap()).unwrap();
-        old["version"] = json!(1);
-        let row = old["entries"][0].as_object_mut().unwrap();
-        row.remove("receipt_queries");
-        row.remove("last_query_error");
-        row.remove("redeliveries");
-        row.remove("last_redelivery_error");
-        fs::write(&outbox.path, serde_json::to_vec(&old).unwrap()).unwrap();
-        let mut resumed = Outbox::open(outbox.path.clone(), owner.id(), 2000).unwrap();
-        assert_eq!(resumed.ready(2000).unwrap().unwrap().packet.id, id);
-        assert_eq!(resumed.list()["entries"][0]["receipt_queries"], 0);
-        assert_eq!(resumed.list()["entries"][0]["redeliveries"], 0);
-        resumed.cancel(id).unwrap();
-        let updated: Value = serde_json::from_slice(&fs::read(&outbox.path).unwrap()).unwrap();
-        assert_eq!(updated["version"], 4);
-    }
-
     fn inner_payload(text: &str) -> Payload {
         Payload::AppText {
+            sent_at_ms: 0,
             channel: "org.example.chat".parse().unwrap(),
             text: text.into(),
         }
@@ -4469,7 +4288,7 @@ mod tests {
                 .as_u64()
                 .unwrap()
         };
-        assert_eq!(version(&outbox), 4, "no inner entry: still the old format");
+        assert_eq!(version(&outbox), u64::from(VERSION));
 
         // The sealed original carries a different payload than the saved inner one.
         let sealed_original = packet(&owner, &peer);
@@ -4478,7 +4297,7 @@ mod tests {
         outbox
             .enqueue_inner(&owner, sealed_original, &payload, 60_000, 1000, None)
             .unwrap();
-        assert_eq!(version(&outbox), 5);
+        assert_eq!(version(&outbox), u64::from(VERSION));
         let raw = fs::read_to_string(&outbox.path).unwrap();
         assert!(!raw.contains("inner outgoing"));
 
@@ -4494,7 +4313,7 @@ mod tests {
         let mut reopened = reopened;
         reopened.cancel(inner_id).unwrap();
         reopened.forget(inner_id).unwrap();
-        assert_eq!(version(&reopened), 4);
+        assert_eq!(version(&reopened), u64::from(VERSION));
         let again = Outbox::open(reopened.path.clone(), owner.id(), 3000).unwrap();
         assert_eq!(again.list()["entries"].as_array().unwrap().len(), 1);
     }
@@ -4585,14 +4404,6 @@ mod tests {
         assert!(moved.read_inner(first_id, &owner).is_err());
         fs::write(&outbox.path, &pristine).unwrap();
 
-        // Unknown versions, and a version that predates the field, are refused.
-        for version in [0, 15, 255] {
-            rewrite(&outbox, |d| d["version"] = json!(version));
-            assert!(Outbox::open(outbox.path.clone(), owner.id(), 2000).is_err());
-        }
-        rewrite(&outbox, |d| d["version"] = json!(4));
-        assert!(Outbox::open(outbox.path.clone(), owner.id(), 2000).is_err());
-        fs::write(&outbox.path, &pristine).unwrap();
         assert!(Outbox::open(outbox.path.clone(), owner.id(), 2000).is_ok());
     }
 
@@ -4634,34 +4445,6 @@ mod tests {
                 .is_err()
         );
         assert!(outbox.list()["entries"].as_array().unwrap().is_empty());
-    }
-
-    #[test]
-    fn unknown_versions_are_rejected_even_without_inner_entries() {
-        let (_directory, owner, peer, mut outbox) = fixture();
-        outbox.enqueue(packet(&owner, &peer), 60_000, 1000).unwrap();
-        for version in [0, 16, 255] {
-            rewrite(&outbox, |d| d["version"] = json!(version));
-            let error = Outbox::open(outbox.path.clone(), owner.id(), 2000)
-                .err()
-                .unwrap()
-                .to_string();
-            assert!(error.contains("outbox version mismatch"), "{error}");
-        }
-        // Every known version loads a file whose entries predate the field.
-        for version in 1..=VERSION_CONTACT_MAILBOX {
-            rewrite(&outbox, |d| d["version"] = json!(version));
-            assert!(Outbox::open(outbox.path.clone(), owner.id(), 2000).is_ok());
-        }
-        rewrite(&outbox, |d| d["version"] = json!(VERSION_GROUP_SCOPES));
-        let error = Outbox::open(outbox.path.clone(), owner.id(), 2000)
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(
-            error.contains("outbox scope does not match file version"),
-            "{error}"
-        );
     }
 
     #[test]
@@ -4714,9 +4497,8 @@ mod tests {
             .unwrap();
         let mut next = outbox.document.clone();
         next.entries[0].group_scope = Some(group);
-        assert!(Outbox::validate(&next, owner.id()).is_err());
         outbox.commit(next).unwrap();
-        assert_eq!(file_version(&outbox), u64::from(VERSION_GROUP_SCOPES));
+        assert_eq!(file_version(&outbox), u64::from(VERSION));
         let mut reopened = Outbox::open(outbox.path.clone(), owner.id(), 1001).unwrap();
         assert_eq!(reopened.document.entries[0].group_scope, Some(group));
         assert_eq!(
@@ -4738,12 +4520,16 @@ mod tests {
         let (_directory, owner, peer, mut outbox) = fixture();
         let message = outbox.enqueue(packet(&owner, &peer), 60_000, 1000).unwrap();
         assert_eq!(message["kind"], "message");
-        assert_eq!(file_version(&outbox), 4, "an ordinary file keeps version 4");
+        assert_eq!(
+            file_version(&outbox),
+            u64::from(VERSION),
+            "an ordinary file keeps version 4"
+        );
         let hello = packet(&owner, &peer);
         let id = hello.id;
         let queued = outbox.enqueue_hello(hello, MAX_TTL_MS, 1000, 16).unwrap();
         assert_eq!(queued["kind"], "hello");
-        assert_eq!(file_version(&outbox), 6);
+        assert_eq!(file_version(&outbox), u64::from(VERSION));
         let list = outbox.list();
         assert_eq!(list["entries"][0]["kind"], "message");
         assert_eq!(list["entries"][1]["kind"], "hello");
@@ -4763,7 +4549,7 @@ mod tests {
         reopened.cancel(id).unwrap();
         assert!(!reopened.hello_entries(2000)[0].live);
         reopened.forget(id).unwrap();
-        assert_eq!(file_version(&reopened), 4);
+        assert_eq!(file_version(&reopened), u64::from(VERSION));
         assert!(reopened.hello_entries(2000).is_empty());
     }
 
@@ -4773,13 +4559,6 @@ mod tests {
         outbox
             .enqueue_hello(packet(&owner, &peer), MAX_TTL_MS, 1000, 0)
             .unwrap();
-        rewrite(&outbox, |d| d["version"] = json!(5));
-        let error = Outbox::open(outbox.path.clone(), owner.id(), 2000)
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(error.contains("invalid outbox hello entry"), "{error}");
-        rewrite(&outbox, |d| d["version"] = json!(6));
         rewrite(&outbox, |d| d["entries"][0]["kind"] = json!("other"));
         assert!(Outbox::open(outbox.path.clone(), owner.id(), 2000).is_err());
     }
@@ -4889,7 +4668,7 @@ mod tests {
             assert!(!outbox.preempt_hello(*id, 1000).unwrap(), "already gone");
         }
         assert_eq!(outbox.list()["entries"].as_array().unwrap().len(), 1);
-        assert_eq!(file_version(&outbox), 4);
+        assert_eq!(file_version(&outbox), u64::from(VERSION));
         // The worker may still hold any of those ids: no call errors or changes anything.
         for id in &ids {
             outbox.attempt(*id, 2000, Some(Failure::NoRoute)).unwrap();
@@ -4960,7 +4739,7 @@ mod tests {
                 .is_err(),
             "only a Secure payload is kept"
         );
-        assert_eq!(file_version(&outbox), 5);
+        assert_eq!(file_version(&outbox), u64::from(VERSION));
         // Unconfirmed makes it eligible; the first stored query wins.
         outbox.attempt(secure_id, 1000, None).unwrap();
         outbox.begin_transmission(secure_id, 1000).unwrap();
@@ -4968,7 +4747,7 @@ mod tests {
         let plan = outbox.query_plan(secure_id, 2000).unwrap();
         assert!(plan.eligible && plan.minted.is_none());
         assert!(outbox.store_query(secure_id, secure_query()).unwrap());
-        assert_eq!(file_version(&outbox), 7);
+        assert_eq!(file_version(&outbox), u64::from(VERSION));
         let bytes = fs::read(&outbox.path).unwrap();
         let other = Payload::secure(
             &pathweft_core::ratchet::Header {
@@ -4994,12 +4773,7 @@ mod tests {
                 .unwrap()
                 .eligible
         );
-        // An older version, or a query on an entry without an inner payload, is refused.
-        for version in [1, 4, 5, 6] {
-            rewrite(&restarted, |d| d["version"] = json!(version));
-            assert!(Outbox::open(restarted.path.clone(), owner.id(), 3000).is_err());
-            fs::write(&restarted.path, &bytes).unwrap();
-        }
+        // A query on an entry without an inner payload is refused.
         rewrite(&restarted, |d| {
             d["entries"][1].as_object_mut().unwrap().remove("inner");
         });
@@ -5032,7 +4806,7 @@ mod tests {
     fn an_entry_with_a_message_id_is_named_by_either_id_and_makes_a_version_eight_file() {
         let (_directory, owner, peer, mut outbox) = fixture();
         let (packet_id, message_id) = enqueue_as(&mut outbox, &owner, &peer);
-        assert_eq!(file_version(&outbox), 8);
+        assert_eq!(file_version(&outbox), u64::from(VERSION));
         assert_eq!(outbox.list()["entries"][0]["message_id"], json!(message_id));
         let raw: Value = serde_json::from_slice(&fs::read(&outbox.path).unwrap()).unwrap();
         assert_eq!(raw["entries"][0]["message_id"], json!(message_id));
@@ -5056,7 +4830,7 @@ mod tests {
         assert!(outbox.store_query(message_id, secure_query()).unwrap());
         assert_eq!(
             file_version(&outbox),
-            8,
+            u64::from(VERSION),
             "the message id wins over the query"
         );
         assert!(outbox.query_attempt(message_id, 2000, None).unwrap());
@@ -5099,7 +4873,7 @@ mod tests {
         );
         // Forgetting by the message id removes it, and the file goes back to an older version.
         restarted.forget(message_id).unwrap();
-        assert_eq!(file_version(&restarted), 4);
+        assert_eq!(file_version(&restarted), u64::from(VERSION));
     }
 
     #[test]
@@ -5147,7 +4921,11 @@ mod tests {
         outbox
             .enqueue_inner(&owner, p, &inner_payload("same id"), 60_000, 1000, None)
             .unwrap();
-        assert_eq!(file_version(&outbox), 5, "no message_id, no bump");
+        assert_eq!(
+            file_version(&outbox),
+            u64::from(VERSION),
+            "no message_id, no bump"
+        );
         let raw = fs::read_to_string(&outbox.path).unwrap();
         assert!(!raw.contains("message_id"));
         assert_eq!(outbox.list()["entries"][0]["message_id"], json!(id));
@@ -5165,7 +4943,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert_eq!(file_version(&outbox), 5);
+        assert_eq!(file_version(&outbox), u64::from(VERSION));
         assert!(
             !fs::read_to_string(&outbox.path)
                 .unwrap()
@@ -5182,17 +4960,6 @@ mod tests {
         let second_id = second.id;
         outbox.enqueue(second, 60_000, 1000).unwrap();
         let pristine = fs::read(&outbox.path).unwrap();
-        for version in [1, 4, 5, 6, 7] {
-            rewrite(&outbox, |d| d["version"] = json!(version));
-            let error = Outbox::open(outbox.path.clone(), owner.id(), 2000)
-                .err()
-                .unwrap();
-            assert!(
-                error.to_string().contains("invalid outbox message id"),
-                "version {version}: {error}"
-            );
-            fs::write(&outbox.path, &pristine).unwrap();
-        }
         for bad in [
             json!(Uuid::nil()),
             json!(packet_id),
@@ -5237,12 +5004,13 @@ mod tests {
         outbox
             .enqueue_hello(packet(&owner, &peer), MAX_TTL_MS, 1000, 0)
             .unwrap();
-        assert_eq!(file_version(&outbox), 6);
+        assert_eq!(file_version(&outbox), u64::from(VERSION));
 
         let mut app_pkt = owner
             .seal(
                 peer.public_key(),
                 Payload::AppText {
+                    sent_at_ms: 0,
                     channel: chat.clone(),
                     text: "queued app text".into(),
                 },
@@ -5253,7 +5021,7 @@ mod tests {
         let (owner_summary, app_summary) = outbox
             .enqueue_app(app_pkt.clone(), chat.clone(), MAX_WAIT_MS, 1000)
             .unwrap();
-        assert_eq!(file_version(&outbox), 10);
+        assert_eq!(file_version(&outbox), u64::from(VERSION));
         assert_eq!(owner_summary["channel"], json!(chat));
         assert_eq!(owner_summary["hops"], 3);
         assert_eq!(app_summary["message_id"], json!(app_id));
@@ -5270,6 +5038,7 @@ mod tests {
             .seal(
                 peer.public_key(),
                 Payload::AppText {
+                    sent_at_ms: 0,
                     channel: notes.clone(),
                     text: "other app".into(),
                 },
@@ -5284,6 +5053,7 @@ mod tests {
             .seal(
                 other_peer.public_key(),
                 Payload::AppText {
+                    sent_at_ms: 0,
                     channel: chat.clone(),
                     text: "ungranted contact".into(),
                 },
@@ -5322,10 +5092,10 @@ mod tests {
             reopened.cancel(id).unwrap();
             reopened.forget(id).unwrap();
         }
-        assert_eq!(file_version(&reopened), 6);
+        assert_eq!(file_version(&reopened), u64::from(VERSION));
         reopened.cancel(owner_pkt.id).unwrap();
         reopened.forget(owner_pkt.id).unwrap();
-        assert_eq!(file_version(&reopened), 6);
+        assert_eq!(file_version(&reopened), u64::from(VERSION));
 
         // Out-of-bounds lifetimes and hops are rejected.
         let mut zero_hops = packet(&owner, &peer);
@@ -5363,11 +5133,10 @@ mod tests {
     #[test]
     fn an_owner_message_may_live_seven_days_and_a_hello_may_not() {
         let (_directory, owner, peer, mut outbox) = fixture();
-        // A 24-hour owner message keeps the old file version.
         outbox
             .enqueue(packet(&owner, &peer), MAX_TTL_MS, 1000)
             .unwrap();
-        assert_eq!(file_version(&outbox), 4);
+        assert_eq!(file_version(&outbox), u64::from(VERSION));
         // Up to 7 days is accepted, one millisecond more is refused, and so is less than a second.
         let long = packet(&owner, &peer);
         let long_id = long.id;
@@ -5388,9 +5157,7 @@ mod tests {
         );
         assert!(outbox.check_room(MAX_WAIT_MS, None, None).is_ok());
         assert!(outbox.check_room(MAX_WAIT_MS + 1, None, None).is_err());
-        // Only a version 11 file may hold it, so an older binary refuses the file instead of
-        // failing on the expiry.
-        assert_eq!(file_version(&outbox), 11);
+        assert_eq!(file_version(&outbox), u64::from(VERSION));
         let reopened = Outbox::open(outbox.path.clone(), owner.id(), 2000).unwrap();
         assert!(
             reopened
@@ -5399,17 +5166,10 @@ mod tests {
                 .iter()
                 .any(|e| e.packet.id == long_id)
         );
-        let pristine = fs::read(&outbox.path).unwrap();
-        for version in [4, 10] {
-            rewrite(&outbox, |d| d["version"] = json!(version));
-            assert!(Outbox::open(outbox.path.clone(), owner.id(), 2000).is_err());
-            fs::write(&outbox.path, &pristine).unwrap();
-        }
-        // Forgetting the long entry returns the file to version 4.
         let mut reopened = reopened;
         reopened.cancel(long_id).unwrap();
         reopened.forget(long_id).unwrap();
-        assert_eq!(file_version(&reopened), 4);
+        assert_eq!(file_version(&reopened), u64::from(VERSION));
         // A forward-secrecy hello is still limited to 24 hours.
         assert!(
             reopened
@@ -5431,7 +5191,7 @@ mod tests {
             .enqueue_contact_mailbox(&owner, update.clone(), None, now, reserve)
             .unwrap();
         assert_eq!(outbox.free_slots(), reserve);
-        assert_eq!(file_version(&outbox), u64::from(VERSION_CONTACT_MAILBOX));
+        assert_eq!(file_version(&outbox), u64::from(VERSION));
         assert!(
             outbox
                 .enqueue_contact_mailbox(&owner, packet(&owner, &peer), None, now, reserve)
@@ -5563,7 +5323,7 @@ mod tests {
 
         // Only a version 12 file may hold an entry the node dropped off (it carries the drop-off
         // time).
-        assert_eq!(file_version(&outbox), 12);
+        assert_eq!(file_version(&outbox), u64::from(VERSION));
         let mut reopened = Outbox::open(outbox.path.clone(), owner.id(), 2000).unwrap();
         let list = reopened.list();
         let app_row = list["entries"]
@@ -5585,12 +5345,6 @@ mod tests {
         let app_view = reopened.app_list(&chat, &[peer.id()]).to_string();
         assert!(app_view.contains(&app_id.to_string()));
         assert!(!app_view.contains("mailbox") && !app_view.contains("dropped_off"));
-        let pristine = fs::read(&outbox.path).unwrap();
-        for version in [4, 10, 11] {
-            rewrite(&outbox, |d| d["version"] = json!(version));
-            assert!(Outbox::open(outbox.path.clone(), owner.id(), 2000).is_err());
-            fs::write(&outbox.path, &pristine).unwrap();
-        }
         // The worker now takes the entry to the mailbox rather than retrying direct delivery.
         let ready = reopened.ready(2000 + 60_000_000).unwrap().unwrap();
         assert!(ready.mailbox.is_some());
@@ -5643,9 +5397,7 @@ mod tests {
                 outbox.attempt(id, 2000, Some(Failure::NoRoute)).unwrap();
             }
         }
-        // An older file has no drop-off stamp, so the file stays at its old version until one exists.
-        let before = file_version(&outbox);
-        assert!(before < 12);
+        assert_eq!(file_version(&outbox), u64::from(VERSION));
         for (id, p) in [
             (owner_id, &owner_packet),
             (app_id, &app_packet),
@@ -5657,7 +5409,7 @@ mod tests {
                     .unwrap()
             );
         }
-        assert_eq!(file_version(&outbox), 12);
+        assert_eq!(file_version(&outbox), u64::from(VERSION));
         // The relay accepted one deposit: it is kept for good.
         outbox.begin_mailbox_attempt(accepted_id, 10_000).unwrap();
         outbox
@@ -5705,15 +5457,9 @@ mod tests {
                 )
                 .unwrap()
         );
-        // The stamp survives a restart; an older version number is refused.
+        // The stamp survives a restart.
         let reopened = Outbox::open(outbox.path.clone(), owner.id(), 10_000 + day).unwrap();
         assert!(!reopened.direct_gave_up(owner_id, 10_000 + day));
-        let pristine = fs::read(&outbox.path).unwrap();
-        for version in [4, 10, 11] {
-            rewrite(&outbox, |d| d["version"] = json!(version));
-            assert!(Outbox::open(outbox.path.clone(), owner.id(), 2000).is_err());
-            fs::write(&outbox.path, &pristine).unwrap();
-        }
         // Not once the entry has expired.
         let (_d2, owner2, peer2, mut second) = fixture();
         let p = packet(&owner2, &peer2);
@@ -5887,7 +5633,7 @@ mod tests {
                 .is_empty()
         );
         let raw: Value = serde_json::from_slice(&fs::read(&outbox.path).unwrap()).unwrap();
-        assert_eq!(raw["version"], VERSION_DROP);
+        assert_eq!(raw["version"], VERSION);
         assert_eq!(raw["entries"][0]["drop_off_ms"], 2000);
         assert!(raw["entries"][0].get("mailbox").is_none());
     }
@@ -5911,12 +5657,6 @@ mod tests {
             .unwrap();
         let pristine = fs::read(&outbox.path).unwrap();
 
-        // Older versions cannot carry channel entries.
-        for version in [1, 4, 5, 6, 7, 8, 9] {
-            rewrite(&outbox, |d| d["version"] = json!(version));
-            assert!(Outbox::open(outbox.path.clone(), owner.id(), 2000).is_err());
-            fs::write(&outbox.path, &pristine).unwrap();
-        }
         // Non-app entry cannot carry non-default hops or >24h lifetime without mailbox/channel.
         rewrite(&outbox, |d| {
             d["entries"][0].as_object_mut().unwrap().remove("channel");
@@ -5955,7 +5695,7 @@ mod tests {
         let listed = loaded.app_list(&chat, &[peer.id()]);
         assert_eq!(listed["entries"][0]["message_id"], json!(id));
         assert_eq!(listed["entries"][0]["hops"], 2);
-        assert_eq!(file_version(&loaded), 10);
+        assert_eq!(file_version(&loaded), u64::from(VERSION));
         // Inner payload stays readable by either id.
         assert_eq!(
             loaded.read_inner(new_env_id, &owner).unwrap(),
@@ -6192,7 +5932,7 @@ mod tests {
             DeliveryState::Expired
         );
         assert_eq!(finish(&outbox, expired), Some(T0 + 100));
-        assert_eq!(file_version(&outbox), 10);
+        assert_eq!(file_version(&outbox), u64::from(VERSION));
         let saved = fs::read_to_string(&outbox.path).unwrap();
         assert!(saved.contains("finished_at_ms"), "{saved}");
 
@@ -6227,7 +5967,7 @@ mod tests {
         outbox.cancel_app(&chat, waiting, T0 + 11 * DAY).unwrap();
         let reopened = Outbox::open(outbox.path.clone(), owner.id(), T0 + 11 * DAY + DAY).unwrap();
         assert!(entry_of(&reopened, waiting).is_none());
-        assert_eq!(file_version(&reopened), 4);
+        assert_eq!(file_version(&reopened), u64::from(VERSION));
         assert_eq!(reopened.document.entries.len(), 1);
     }
 
@@ -6278,92 +6018,6 @@ mod tests {
         legacy.cancel_app(&chat, id, 7_000).unwrap();
         let restarted = Outbox::open(legacy.path.clone(), owner.id(), 9_000).unwrap();
         assert!(entry_of(&restarted, id).is_some());
-    }
-
-    #[test]
-    fn a_finish_time_is_refused_on_an_owner_entry_in_an_old_version_or_while_waiting() {
-        let (_directory, owner, peer, mut outbox) = fixture();
-        let chat = channel("org.example.chat");
-        let app_id = queue_app(&mut outbox, &owner, &peer, &chat);
-        outbox.cancel_app(&chat, app_id, T0).unwrap();
-        outbox.enqueue(packet(&owner, &peer), 60_000, T0).unwrap();
-        let pristine = fs::read(&outbox.path).unwrap();
-        // The pristine file loads and carries the finish time on the app entry only.
-        Outbox::open(outbox.path.clone(), owner.id(), T0).unwrap();
-        let loaded: Value = serde_json::from_slice(&pristine).unwrap();
-        assert_eq!(loaded["entries"][0]["finished_at_ms"], json!(T0));
-        assert!(loaded["entries"][1].get("finished_at_ms").is_none());
-
-        // On an owner entry (it also is not finished).
-        rewrite(&outbox, |d| d["entries"][1]["finished_at_ms"] = json!(T0));
-        let error = Outbox::open(outbox.path.clone(), owner.id(), T0)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("finish time"), "{error}");
-        // On a finished owner entry (an expired one), too.
-        rewrite(&outbox, |d| d["entries"][1]["state"] = json!("expired"));
-        let error = Outbox::open(outbox.path.clone(), owner.id(), T0)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("finish time"), "{error}");
-        fs::write(&outbox.path, &pristine).unwrap();
-
-        // In a version below 10 (the entry's channel is refused there too, so both are named).
-        for version in [4, 9] {
-            rewrite(&outbox, |d| d["version"] = json!(version));
-            assert!(Outbox::open(outbox.path.clone(), owner.id(), T0).is_err());
-            fs::write(&outbox.path, &pristine).unwrap();
-        }
-        // On an app entry that is still waiting.
-        rewrite(&outbox, |d| d["entries"][0]["state"] = json!("queued"));
-        let error = Outbox::open(outbox.path.clone(), owner.id(), T0)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("finish time"), "{error}");
-        fs::write(&outbox.path, &pristine).unwrap();
-        // A file written before the field existed (an app entry without it) still loads.
-        rewrite(&outbox, |d| {
-            d["entries"][0]
-                .as_object_mut()
-                .unwrap()
-                .remove("finished_at_ms");
-        });
-        Outbox::open(outbox.path.clone(), owner.id(), 1000).unwrap();
-    }
-
-    #[test]
-    fn a_field_only_a_newer_version_has_is_refused_in_an_older_file_even_when_null() {
-        let (_directory, owner, peer, mut outbox) = fixture();
-        outbox.enqueue(packet(&owner, &peer), 60_000, T0).unwrap();
-        let pristine = fs::read(&outbox.path).unwrap();
-        // `drop_off_ms` (version 12) in a version 11 file, and below.
-        for version in [4, 11] {
-            rewrite(&outbox, |d| {
-                d["version"] = json!(version);
-                d["entries"][0]["drop_off_ms"] = Value::Null;
-            });
-            let error = Outbox::open(outbox.path.clone(), owner.id(), T0)
-                .err()
-                .unwrap();
-            assert!(error.to_string().contains("drop-off time"), "{error}");
-            fs::write(&outbox.path, &pristine).unwrap();
-        }
-        // `finished_at_ms` (version 10) in a version 9 file.
-        rewrite(&outbox, |d| {
-            d["version"] = json!(9);
-            d["entries"][0]["finished_at_ms"] = Value::Null;
-        });
-        let error = Outbox::open(outbox.path.clone(), owner.id(), T0)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("finish time"), "{error}");
-        fs::write(&outbox.path, &pristine).unwrap();
-        // An empty field in the version that has it is read as before.
-        rewrite(&outbox, |d| {
-            d["version"] = json!(12);
-            d["entries"][0]["drop_off_ms"] = Value::Null;
-        });
-        Outbox::open(outbox.path.clone(), owner.id(), T0).unwrap();
     }
 
     #[test]
@@ -7149,7 +6803,7 @@ mod tests {
         }
         let next_due = now + RESEAL_PAUSES_MS[3];
         let raw: Value = serde_json::from_slice(&fs::read(&outbox.path).unwrap()).unwrap();
-        assert_eq!(raw["version"], VERSION_GROUP_SCOPES);
+        assert_eq!(raw["version"], VERSION);
         assert_eq!(raw["entries"][0]["scoped_rounds"], 3);
         let mut restarted = Outbox::open(outbox.path.clone(), owner.id(), now + 10).unwrap();
         assert_eq!(restarted.document.entries[0].scoped_rounds, 3);
@@ -7181,7 +6835,7 @@ mod tests {
         let id = unconfirmed_scoped(&mut outbox, &owner, &peer);
         let raw: Value = serde_json::from_slice(&fs::read(&outbox.path).unwrap()).unwrap();
         assert!(raw["entries"][0].get("scoped_rounds").is_none());
-        assert_eq!(raw["version"], VERSION_GROUP_SCOPES);
+        assert_eq!(raw["version"], VERSION);
         // A row that had rounds before, with the field removed by hand, loads with none.
         run_round(&mut outbox, id, 2000);
         rewrite(&outbox, |document| {
@@ -7442,7 +7096,7 @@ mod tests {
         outbox.attempt(id, 1000, None).unwrap();
         assert!(outbox.begin_transmission(id, 1000).unwrap());
         let raw: Value = serde_json::from_slice(&fs::read(&outbox.path).unwrap()).unwrap();
-        assert_eq!(raw["version"], VERSION_GROUP_LOG);
+        assert_eq!(raw["version"], VERSION);
         assert!(raw["entries"][0].get("control_resend_started_ms").is_none());
         let mut loaded = Outbox::open(outbox.path.clone(), owner.id(), 1500).unwrap();
         assert_eq!(loaded.document.entries[0].control_resend_started_ms, None);
@@ -7450,7 +7104,7 @@ mod tests {
         assert_eq!(due.packet.id, id);
         assert!(loaded.query_attempt(id, 1500, None).unwrap());
         let raw: Value = serde_json::from_slice(&fs::read(&outbox.path).unwrap()).unwrap();
-        assert_eq!(raw["version"], VERSION_GROUP_LOG);
+        assert_eq!(raw["version"], VERSION);
         assert_eq!(raw["entries"][0]["control_resend_started_ms"], 1500);
         rewrite(&loaded, |document| {
             document["entries"][0]
@@ -7522,52 +7176,6 @@ mod tests {
 
     /// E-43 review: an old file saved after a clock correction may carry a resend start before
     /// the row's creation time. It loads, and the field is dropped so the row is in the fast phase.
-    #[test]
-    fn an_old_control_resend_start_before_creation_loads() {
-        let (_directory, owner, peer, mut outbox) = fixture();
-        let queued = packet(&owner, &peer);
-        let id = queued.id;
-        let t0 = 1000;
-        outbox.enqueue_group(&owner, queued, None, t0, 0).unwrap();
-        let now = t0 + CONTROL_RESEND_CAP_AFTER_MS + 1;
-        outbox.force_contact_control_slow(id, now);
-        rewrite(&outbox, |document| {
-            document["entries"][0]["control_resend_started_ms"] = json!(t0 - 1);
-        });
-        let loaded = Outbox::open(outbox.path.clone(), owner.id(), now).unwrap();
-        assert_eq!(loaded.document.entries[0].control_resend_started_ms, None);
-        let raw: Value = serde_json::from_slice(&fs::read(&outbox.path).unwrap()).unwrap();
-        assert!(raw["entries"][0].get("control_resend_started_ms").is_none());
-    }
-
-    /// E-43 review: a saved resend start at expiry, or on a row never attempted, is dropped on
-    /// load instead of refusing the file; the row then validates normally.
-    #[test]
-    fn other_invalid_control_resend_starts_are_dropped_on_load() {
-        let (_directory, owner, peer, mut outbox) = fixture();
-        let queued = packet(&owner, &peer);
-        let id = queued.id;
-        let t0 = 1000;
-        outbox.enqueue_group(&owner, queued, None, t0, 0).unwrap();
-        let now = t0 + CONTROL_RESEND_CAP_AFTER_MS + 1;
-        outbox.force_contact_control_slow(id, now);
-        let expires = outbox.document.entries[0].expires_at_ms;
-        for (field, value) in [("control_resend_started_ms", expires), ("attempts", 0)] {
-            rewrite(&outbox, |document| {
-                document["entries"][0][field] = json!(value);
-                if field == "attempts" {
-                    document["entries"][0]["state"] = json!("queued");
-                    document["entries"][0]["control_resend_started_ms"] = json!(t0);
-                    document["entries"][0]["last_attempt_ms"] = Value::Null;
-                }
-            });
-            let loaded = Outbox::open(outbox.path.clone(), owner.id(), now).unwrap();
-            assert_eq!(loaded.document.entries[0].control_resend_started_ms, None);
-        }
-    }
-
-    /// E-43 review: a recovery attempt with the clock behind the row's creation still commits;
-    /// the resend start is clamped to the creation time.
     #[test]
     fn recovery_with_the_clock_behind_creation_commits() {
         let (_directory, owner, peer, mut outbox) = fixture();

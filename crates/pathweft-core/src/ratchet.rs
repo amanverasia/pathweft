@@ -18,7 +18,7 @@ pub const MAX_SKIP: u32 = 1000;
 /// Most skipped message keys a session stores; the oldest are dropped first.
 pub const MAX_STORED_SKIPPED: usize = 2000;
 /// Version written into (and required from) the serialised session.
-pub const SESSION_VERSION: u32 = 1;
+pub const SESSION_VERSION: u32 = 2;
 /// Length of the associated data: two full 64-byte public identities.
 pub const AD_BYTES: usize = 128;
 
@@ -1036,47 +1036,6 @@ impl<'de> Deserialize<'de> for Session {
         let json = SessionJson::deserialize(deserializer)?;
         Session::from_parts(&json).map_err(|_| serde::de::Error::custom("invalid ratchet session"))
     }
-}
-
-/// Largest session accepted in the old string form (the measured worst case is about 360 KB).
-const MAX_STORED_JSON_BYTES: usize = 512 * 1024;
-
-/// Reads a session stored inside a larger document: the JSON object written by [`Session`]'s
-/// `Serialize`, or, in files written before review K-1 part 2 (PENDING S-18), [`Session::to_json`]
-/// output as an escaped string. Returns the session and whether it was the old string form. The
-/// old form's un-escaped copy passes through the parser's scratch buffer, which is freed unwiped;
-/// the object form is read in place.
-pub fn deserialize_stored<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<(Session, bool), D::Error> {
-    struct Stored;
-    impl<'de> serde::de::Visitor<'de> for Stored {
-        type Value = (Session, bool);
-
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("a ratchet session object, or its JSON as a string")
-        }
-
-        fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
-            let session = Session::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
-            Ok((session, false))
-        }
-
-        fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Self::Value, E> {
-            if text.len() > MAX_STORED_JSON_BYTES {
-                return Err(E::custom("ratchet state too large"));
-            }
-            let session = Session::from_json(text)
-                .map_err(|_| E::custom("invalid stored ratchet session"))?;
-            Ok((session, true))
-        }
-
-        fn visit_string<E: serde::de::Error>(self, text: String) -> Result<Self::Value, E> {
-            let text = Zeroizing::new(text);
-            self.visit_str(&text)
-        }
-    }
-    deserializer.deserialize_any(Stored)
 }
 
 #[cfg(test)]

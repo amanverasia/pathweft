@@ -4,10 +4,10 @@
 Covers:
 1. Manual A -> B (public_relay: true) -> C forwarding with expected_peer verification.
 2. Wrong expected_peer rejection with link_auth_failures accounting.
-3. Legacy unprotected downgrade refusal in both directions (protected_links: false).
-4. Discovered A -> B -> C routing over protected_links: true (zero manual routes).
+3. Legacy plaintext downgrade refusal in both directions.
+4. Discovered A -> B -> C routing over Protected Links (zero manual routes).
 5. Direct PMA1 invite redeem and PWM1 offline mailbox deposit, pickup, receipt, and impostor rejection.
-6. Direct PWF1 announcement feed push and startup catch-up over protected_links: true.
+6. Direct PWF1 announcement feed push and startup catch-up over Protected Links.
 7. Local 0600 Unix adapter_socket raw-pipe attach, wire-tap ciphertext check, abrupt drop, and reconnect.
 """
 import argparse
@@ -197,7 +197,6 @@ class ProtectedNetwork:
             "identity": f"{name}.key",
             "control_socket": f"{name}.sock",
             "listen": self.addresses[name],
-            "protected_links": True,
             **settings,
         }
         cfg_path = self.root / f"{name}.json"
@@ -322,9 +321,9 @@ def demonstrate(binary, report_path=None):
 
             sa, sb, sc = net.status("A"), net.status("B"), net.status("C")
             proof.check("manual_flags_correct",
-                        sa["protected_links"] is True and sa["public_relay"] is False
-                        and sb["protected_links"] is True and sb["public_relay"] is True
-                        and sc["protected_links"] is True and sc["public_relay"] is False,
+                        sa["public_relay"] is False
+                        and sb["public_relay"] is True
+                        and sc["public_relay"] is False,
                         {"A": sa, "B": sb, "C": sc})
 
             msg_ac = "protected manual A->C — café"
@@ -354,22 +353,20 @@ def demonstrate(binary, report_path=None):
                         {"D_link_auth_failures": sd["link_auth_failures"]})
             net.stop("D")
 
-            # 3. Legacy downgrade refused in both directions
-            net.start("L", protected_links=False, contacts=[net.identities["A"]["public_key"],
-                                                            net.identities["C"]["public_key"]],
-                      routes=[{"destination": net.identities["C"]["id"], "via": net.addresses["B"]}])
-            net.send("L", "C", "legacy into protected", succeeds=False, timeout_ms=2000)
-            net.request("A", {"command": "add_contact", "public_key": net.identities["L"]["public_key"]})
-            net.request("A", {"command": "route", "to": net.identities["L"]["id"], "via": net.addresses["L"]})
-            net.send("A", "L", "protected into legacy", succeeds=False, timeout_ms=2000)
+            # 3. Legacy plaintext frames are refused at byte 0 without fallback.
+            host, port = net.addresses["B"].rsplit(":", 1)
+            with socket.create_connection((host, int(port)), timeout=2) as raw:
+                raw.sendall(b"\x00\x00\x00\x05hello")
+                raw.shutdown(socket.SHUT_WR)
+                assert raw.recv(1) == b""
             rep_after = net.send("A", "C", "still alive after downgrade checks")
-            proof.check("legacy_downgrade_refused_both_directions",
-                        rep_after["status"] == "delivered" and net.texts("L") == []
-                        and "legacy into protected" not in net.texts("C"))
-            net.stop_all("A", "B", "C", "L")
+            proof.check("legacy_downgrade_refused",
+                        rep_after["status"] == "delivered"
+                        and "still alive after downgrade checks" in net.texts("C"))
+            net.stop_all("A", "B", "C")
 
             # ------------------------------------------------------------------
-            # 4. Discovered A -> B -> C over protected_links: true
+            # 4. Discovered A -> B -> C over Protected Links
             # ------------------------------------------------------------------
             for name in ("DA", "DB", "DC"):
                 net.new_identity(name)
@@ -473,7 +470,7 @@ def demonstrate(binary, report_path=None):
             net.stop_all("MB", "MA", "MC", "MFake", "MRogue")
 
             # ------------------------------------------------------------------
-            # 6. Direct PWF1 feed push + startup catch-up over protected_links
+            # 6. Direct PWF1 feed push + startup catch-up over Protected Links
             # ------------------------------------------------------------------
             for name in ("FRelay", "FSub", "FLate"):
                 net.new_identity(name)

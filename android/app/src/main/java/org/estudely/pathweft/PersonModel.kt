@@ -20,7 +20,8 @@ import java.time.format.TextStyle
 internal data class PersonReply(val nowMs: Long?, val row: Row?) {
     /** [over] is "bluetooth", "lan", "direct_wifi", "other" or "fixed"; a fixed route has no hops. [sinceMs]: when the path was found. */
     data class Path(val over: String, val fewest: Int?, val most: Int?, val sinceMs: Long?, val transport: String? = null)
-    data class Row(val path: Path?, val looking: Boolean, val reachedMs: Long?, val waiting: Int)
+    data class Row(val path: Path?, val looking: Boolean, val reachedMs: Long?, val waiting: Int,
+                   val format: String? = null)
 
     companion object {
         fun parse(json: JSONObject, contact: String): PersonReply {
@@ -34,7 +35,8 @@ internal data class PersonReply(val nowMs: Long?, val row: Row?) {
                     val transport = open.optNonEmptyString("transport")
                     Path(open.optString("over").ifEmpty { "other" }, hop(0), hop(1), long(open, "since_ms"), transport)
                 }
-                Row(path, row.optBoolean("looking"), long(row, "reached_ms"), row.optInt("waiting"))
+                Row(path, row.optBoolean("looking"), long(row, "reached_ms"), row.optInt("waiting"),
+                    row.optString("format").takeIf { it == "older" || it == "newer" })
             })
         }
 
@@ -169,7 +171,7 @@ internal enum class PersonMsg {
     FOUND_AND_ANSWER, FOUND, LAST_ANSWER, LAST_REACHED, NOT_REACHED_YET, LOOKING, WAITING_GO_OUT, YESTERDAY,
     THIS_PHONE, LINK_BLUETOOTH, LINK_WIFI, LINK_WIFI_AWARE, LINK_WIFI_DIRECT, LINK_DIRECT_WIFI, LINK_OTHER, LINK_FIXED, ANOTHER_DEVICE, SOME_DEVICES, DEVICE_NOTE, DEVICES_NOTE,
     MAYBE_DEVICES,
-    WRITE_TO,
+    WRITE_TO, FORMAT_OLDER, FORMAT_NEWER,
     CODE_TITLE, CODE_NOTE, CODE_LOOKING_UP, CODE_UNKNOWN, CODE_FAILED, CODE_DESCRIPTION, CODE_MET_IN_NEARBY,
     SAFETY_UNCHECKED, SAFETY_CHECKED, SAFETY_CHECK, SAFETY_DIALOG_TITLE, SAFETY_DIALOG_TEXT,
     SAFETY_CONFIRM,
@@ -234,6 +236,14 @@ internal object PersonModel {
             items += PersonItem.Note("waiting_for_phone",
                 if (saved != null) texts.text(PersonMsg.WAITING_FOR_PHONE_NAMED, FeedText.bidiWrap(saved))
                 else texts.text(PersonMsg.WAITING_FOR_PHONE_UNNAMED), PersonTone.ATTENTION)
+        }
+        val format = reply?.row?.format
+        if (contact && !blocked && format != null) {
+            val text = when (format) {
+                "older" -> texts.text(PersonMsg.FORMAT_OLDER, FeedText.bidiWrap(name))
+                else -> texts.text(PersonMsg.FORMAT_NEWER, FeedText.bidiWrap(name))
+            }
+            items += PersonItem.Note("format", text, PersonTone.ATTENTION)
         }
         if (contact && !blocked) items += PersonItem.Write("write", texts.text(PersonMsg.WRITE_TO, name))
         // The one internet card, right under Write (D-95). Never for a blocked person or one who is no contact:

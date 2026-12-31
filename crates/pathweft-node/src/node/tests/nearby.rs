@@ -17,7 +17,7 @@ async fn start_nearby(peer: &mut Peer, links: &[&Peer], nearby: bool) {
         .collect();
     start_peer_config(peer, |config| {
         config.nearby = nearby;
-        config.protected_links = true;
+
         config.links = link_list;
     })
     .await;
@@ -312,7 +312,7 @@ async fn nearby_never_carries_over_other_links() {
     let (a_addr, b_addr) = (a.addr, b.addr);
     start_peer_config(&mut a, |config| {
         config.nearby = true;
-        config.protected_links = true;
+
         config.links = vec![DiscoveryLink {
             address: b_addr,
             kind: DiscoveryLinkKind::Other,
@@ -322,7 +322,7 @@ async fn nearby_never_carries_over_other_links() {
     .await;
     start_peer_config(&mut b, |config| {
         config.nearby = true;
-        config.protected_links = true;
+
         config.links = vec![DiscoveryLink {
             address: a_addr,
             kind: DiscoveryLinkKind::Other,
@@ -582,7 +582,7 @@ async fn nearby_private_message_is_not_delayed_by_a_busy_channel() {
     let (a_addr, b_addr) = (a.addr, b.addr);
     start_peer_config(&mut b, |config| {
         config.nearby = true;
-        config.protected_links = true;
+
         config.discovery = true;
         config.contacts = vec![a.key];
         config.routes = vec![Route {
@@ -599,7 +599,7 @@ async fn nearby_private_message_is_not_delayed_by_a_busy_channel() {
     .await;
     start_peer_config(&mut a, |config| {
         config.nearby = true;
-        config.protected_links = true;
+
         config.discovery = true;
         config.contacts = vec![b.key];
         config.routes = vec![Route {
@@ -649,49 +649,6 @@ async fn nearby_private_message_is_not_delayed_by_a_busy_channel() {
         "private send took {busy_elapsed:?} under a busy channel (baseline {baseline:?})"
     );
 
-    a.stop().await;
-    b.stop().await;
-}
-
-/// A2 (review fix): with Protected Links off, Nearby has no neighbours and carries
-/// nothing, while `nearby_status` still answers.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn nearby_without_protected_links_has_no_neighbours() {
-    let (mut a, mut b) = (Peer::new("NB_U_A"), Peer::new("NB_U_B"));
-    let (a_addr, b_addr) = (a.addr, b.addr);
-    start_peer_config(&mut a, |config| {
-        config.nearby = true;
-        config.protected_links = false;
-        config.links = vec![DiscoveryLink {
-            address: b_addr,
-            kind: DiscoveryLinkKind::Lan,
-            expected_peer: None,
-        }];
-    })
-    .await;
-    start_peer_config(&mut b, |config| {
-        config.nearby = true;
-        config.protected_links = false;
-        config.links = vec![DiscoveryLink {
-            address: a_addr,
-            kind: DiscoveryLinkKind::Lan,
-            expected_peer: None,
-        }];
-    })
-    .await;
-    a.wait_bound(1).await;
-    b.wait_bound(1).await;
-    let status = nearby_status(&a).await;
-    assert!(status["on"].as_bool().unwrap_or(false));
-    set_name_and_send(&a, "Kite", "plain links must not carry this").await;
-    sleep(Duration::from_secs(3)).await;
-    assert!(
-        read_messages(&b)
-            .await
-            .iter()
-            .all(|m| m["text"] != "plain links must not carry this"),
-        "Nearby spread over a plain link"
-    );
     a.stop().await;
     b.stop().await;
 }
@@ -1052,7 +1009,7 @@ async fn nearby_renews_writer_and_proof_for_a_replaced_connection() {
     let mut a = Peer::new("NB_RH_A");
     start_peer_config(&mut a, |config| {
         config.nearby = true;
-        config.protected_links = true;
+
         config.discovery = true;
     })
     .await;
@@ -1143,7 +1100,6 @@ async fn nearby_renews_writer_and_proof_for_a_replaced_connection() {
 async fn start_up_leaves_a_link_that_is_already_up() {
     let mut a = Peer::new("NB_SU_A");
     start_peer_config(&mut a, |config| {
-        config.protected_links = true;
         config.discovery = true;
     })
     .await;
@@ -1177,7 +1133,6 @@ async fn start_up_leaves_a_link_that_is_already_up() {
 async fn nearby_off_counts_its_frames_as_rejected() {
     let mut a = Peer::new("NB_OFF_R");
     start_peer_config(&mut a, |config| {
-        config.protected_links = true;
         config.discovery = true;
     })
     .await;
@@ -1225,7 +1180,7 @@ async fn nearby_lock_does_not_hold_up_a_received_private_frame() {
     let mut a = Peer::new("NB_LK_A");
     start_peer_config(&mut a, |config| {
         config.nearby = true;
-        config.protected_links = true;
+
         config.discovery = true;
     })
     .await;
@@ -1550,7 +1505,7 @@ async fn nearby_a_stalled_writer_does_not_delay_tick_status_or_private_mail() {
     let (a_addr, c_addr) = (a.addr, c.addr);
     start_peer_config(&mut c, |config| {
         config.nearby = true;
-        config.protected_links = true;
+
         config.discovery = true;
         config.contacts = vec![a.key];
         config.routes = vec![Route {
@@ -1567,7 +1522,7 @@ async fn nearby_a_stalled_writer_does_not_delay_tick_status_or_private_mail() {
     .await;
     start_peer_config(&mut a, |config| {
         config.nearby = true;
-        config.protected_links = true;
+
         config.discovery = true;
         config.contacts = vec![c.key];
         config.routes = vec![Route {
@@ -1684,7 +1639,7 @@ async fn nearby_proof_checks_are_spaced_per_link() {
     let mut a = Peer::new("NB_P5_A");
     start_peer_config(&mut a, |config| {
         config.nearby = true;
-        config.protected_links = true;
+
         config.discovery = true;
     })
     .await;
@@ -1780,7 +1735,7 @@ async fn nearby_frames_before_bound_and_capable_are_dropped_not_buffered() {
     let mut a = Peer::new("NB_P6_A");
     start_peer_config(&mut a, |config| {
         config.nearby = true;
-        config.protected_links = true;
+
         config.discovery = true;
     })
     .await;
@@ -1885,7 +1840,7 @@ async fn nearby_waits_after_our_own_private_send_on_the_link() {
     let mut c = Peer::new("NB_V5_C");
     start_peer_config(&mut a, |config| {
         config.nearby = true;
-        config.protected_links = true;
+
         config.discovery = true;
         config.contacts = vec![c.key];
         config.routes = vec![Route {
@@ -2413,7 +2368,7 @@ async fn nearby_a_block_that_cannot_be_saved_says_so_and_is_tried_again() {
 async fn start_nearby_alone(peer: &mut Peer, discovery: bool) {
     start_peer_config(peer, |config| {
         config.nearby = true;
-        config.protected_links = true;
+
         config.discovery = discovery;
     })
     .await;
@@ -2593,7 +2548,7 @@ async fn nearby_starts_between_contacts_over_a_radio_link() {
     let mut a = Peer::new("NB_CT_A");
     start_peer_config(&mut a, |config| {
         config.nearby = true;
-        config.protected_links = true;
+
         config.discovery = true;
         config.contacts = vec![contact.public_key()];
     })

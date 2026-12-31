@@ -2,10 +2,10 @@
 //! Linux and macOS: `serve` (advertise/accept) or `connect` (scan/dial).
 //! macOS must run from an app bundle with Bluetooth permission.
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 use pathweft_ble::bridge::{AdapterRole, Events, LinkTarget, RawPipeConfig, ServeTargets};
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -18,15 +18,9 @@ struct Cli {
 enum Command {
     /// Advertise and accept LE L2CAP links, bridging them to the local node.
     Serve {
-        /// Loopback port a node's route uses to reach the BLE neighbour. Exists only while the link is up.
+        /// Private Unix domain socket of the local node for protected raw-pipe mode.
         #[arg(long)]
-        local: Vec<SocketAddr>,
-        /// The local node's TCP listener (loopback), where inbound frames are delivered.
-        #[arg(long)]
-        node: Option<SocketAddr>,
-        /// Private Unix domain socket of a `protected_links: true` node for raw-pipe mode.
-        #[arg(long)]
-        adapter_socket: Option<PathBuf>,
+        adapter_socket: PathBuf,
         /// Logical slot name(s) in raw-pipe mode (up to 2, defaults to `ble-0`).
         #[arg(long)]
         slot: Vec<String>,
@@ -36,13 +30,9 @@ enum Command {
     },
     /// Find a Pathweft advertiser, keep one LE L2CAP link to it, and bridge it to the local node.
     Connect {
+        /// Private Unix domain socket of the local node for protected raw-pipe mode.
         #[arg(long)]
-        local: Option<SocketAddr>,
-        #[arg(long)]
-        node: Option<SocketAddr>,
-        /// Private Unix domain socket of a `protected_links: true` node for raw-pipe mode.
-        #[arg(long)]
-        adapter_socket: Option<PathBuf>,
+        adapter_socket: PathBuf,
         /// Logical slot name in raw-pipe mode (defaults to `ble-0`).
         #[arg(long)]
         slot: Option<String>,
@@ -67,94 +57,36 @@ enum Action {
 fn resolve_command(command: Command) -> Result<Action> {
     match command {
         Command::Serve {
-            local,
-            node,
             adapter_socket,
             slot,
             expected_peer,
         } => {
-            let targets = if let Some(socket) = adapter_socket {
-                ensure!(
-                    local.is_empty(),
-                    "--local cannot be combined with --adapter-socket"
-                );
-                ensure!(
-                    node.is_none(),
-                    "--node cannot be combined with --adapter-socket"
-                );
-                let slots = if slot.is_empty() {
-                    vec!["ble-0".to_owned()]
-                } else {
-                    slot
-                };
-                ServeTargets::RawPipe {
-                    socket,
-                    slots,
-                    expected_peer,
-                }
+            let slots = if slot.is_empty() {
+                vec!["ble-0".to_owned()]
             } else {
-                ensure!(slot.is_empty(), "--slot requires --adapter-socket");
-                ensure!(
-                    expected_peer.is_none(),
-                    "--expected-peer requires --adapter-socket"
-                );
-                ensure!(
-                    !local.is_empty(),
-                    "provide --local (or --adapter-socket for protected raw-pipe mode)"
-                );
-                let node = node.ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "provide --node (or --adapter-socket for protected raw-pipe mode)"
-                    )
-                })?;
-                ServeTargets::Legacy {
-                    locals: local,
-                    node,
-                }
+                slot
+            };
+            let targets = ServeTargets {
+                socket: adapter_socket,
+                slots,
+                expected_peer,
             };
             targets.validate()?;
             Ok(Action::Serve(targets))
         }
         Command::Connect {
-            local,
-            node,
             adapter_socket,
             slot,
             expected_peer,
             peer,
         } => {
-            let target = if let Some(socket) = adapter_socket {
-                ensure!(
-                    local.is_none(),
-                    "--local cannot be combined with --adapter-socket"
-                );
-                ensure!(
-                    node.is_none(),
-                    "--node cannot be combined with --adapter-socket"
-                );
-                LinkTarget::RawPipe(RawPipeConfig {
-                    socket,
+            let target = LinkTarget {
+                config: RawPipeConfig {
+                    socket: adapter_socket,
                     role: AdapterRole::Initiator,
                     slot: slot.unwrap_or_else(|| "ble-0".to_owned()),
                     expected_peer,
-                })
-            } else {
-                ensure!(slot.is_none(), "--slot requires --adapter-socket");
-                ensure!(
-                    expected_peer.is_none(),
-                    "--expected-peer requires --adapter-socket"
-                );
-                let local = local.ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "provide --local (or --adapter-socket for protected raw-pipe mode)"
-                    )
-                })?;
-                let node = node.ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "provide --node (or --adapter-socket for protected raw-pipe mode)"
-                    )
-                })?;
-                LinkTarget::Legacy { local, node }
+                },
             };
             target.validate()?;
             Ok(Action::Connect { target, peer })
@@ -234,53 +166,6 @@ mod tests {
     }
 
     #[test]
-    fn resolves_legacy_serve_and_connect_modes() {
-        let cli = Cli::try_parse_from([
-            "pathweft-ble",
-            "serve",
-            "--local",
-            "127.0.0.1:41001",
-            "--local",
-            "127.0.0.1:41002",
-            "--node",
-            "127.0.0.1:42000",
-        ])
-        .unwrap();
-        assert_eq!(
-            resolve_command(cli.command).unwrap(),
-            Action::Serve(ServeTargets::Legacy {
-                locals: vec![
-                    "127.0.0.1:41001".parse().unwrap(),
-                    "127.0.0.1:41002".parse().unwrap(),
-                ],
-                node: "127.0.0.1:42000".parse().unwrap(),
-            })
-        );
-
-        let cli = Cli::try_parse_from([
-            "pathweft-ble",
-            "connect",
-            "--local",
-            "127.0.0.1:41003",
-            "--node",
-            "127.0.0.1:42001",
-            "--peer",
-            "AA:BB:CC:DD:EE:FF",
-        ])
-        .unwrap();
-        assert_eq!(
-            resolve_command(cli.command).unwrap(),
-            Action::Connect {
-                target: LinkTarget::Legacy {
-                    local: "127.0.0.1:41003".parse().unwrap(),
-                    node: "127.0.0.1:42001".parse().unwrap(),
-                },
-                peer: Some("AA:BB:CC:DD:EE:FF".into()),
-            }
-        );
-    }
-
-    #[test]
     fn resolves_raw_pipe_serve_and_connect_modes() {
         let cli = Cli::try_parse_from([
             "pathweft-ble",
@@ -291,7 +176,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             resolve_command(cli.command).unwrap(),
-            Action::Serve(ServeTargets::RawPipe {
+            Action::Serve(ServeTargets {
                 socket: PathBuf::from("/tmp/node/adapter.sock"),
                 slots: vec!["ble-0".into()],
                 expected_peer: None,
@@ -314,7 +199,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             resolve_command(cli.command).unwrap(),
-            Action::Serve(ServeTargets::RawPipe {
+            Action::Serve(ServeTargets {
                 socket: PathBuf::from("/tmp/node/adapter.sock"),
                 slots: vec!["ble-a".into(), "ble-b".into()],
                 expected_peer: Some(peer_hex.clone()),
@@ -331,12 +216,14 @@ mod tests {
         assert_eq!(
             resolve_command(cli.command).unwrap(),
             Action::Connect {
-                target: LinkTarget::RawPipe(RawPipeConfig {
-                    socket: PathBuf::from("/tmp/node/adapter.sock"),
-                    role: AdapterRole::Initiator,
-                    slot: "ble-0".into(),
-                    expected_peer: None,
-                }),
+                target: LinkTarget {
+                    config: RawPipeConfig {
+                        socket: PathBuf::from("/tmp/node/adapter.sock"),
+                        role: AdapterRole::Initiator,
+                        slot: "ble-0".into(),
+                        expected_peer: None,
+                    },
+                },
                 peer: None,
             }
         );
@@ -357,89 +244,71 @@ mod tests {
         assert_eq!(
             resolve_command(cli.command).unwrap(),
             Action::Connect {
-                target: LinkTarget::RawPipe(RawPipeConfig {
-                    socket: PathBuf::from("/tmp/node/adapter.sock"),
-                    role: AdapterRole::Initiator,
-                    slot: "127.0.0.1:47101".into(),
-                    expected_peer: Some(peer_hex),
-                }),
+                target: LinkTarget {
+                    config: RawPipeConfig {
+                        socket: PathBuf::from("/tmp/node/adapter.sock"),
+                        role: AdapterRole::Initiator,
+                        slot: "127.0.0.1:47101".into(),
+                        expected_peer: Some(peer_hex),
+                    },
+                },
                 peer: Some("11:22:33:44:55:66".into()),
             }
         );
     }
 
     #[test]
-    fn rejects_invalid_or_mixed_cli_arguments() {
+    fn old_unprotected_cli_options_are_gone() {
+        for argv in [
+            vec!["pathweft-ble", "serve"],
+            vec!["pathweft-ble", "connect"],
+            vec!["pathweft-ble", "serve", "--slot", "ble-0"],
+            vec![
+                "pathweft-ble",
+                "serve",
+                "--local",
+                "127.0.0.1:41001",
+                "--node",
+                "127.0.0.1:42000",
+            ],
+            vec![
+                "pathweft-ble",
+                "serve",
+                "--adapter-socket",
+                "/tmp/a.sock",
+                "--local",
+                "127.0.0.1:41001",
+            ],
+            vec![
+                "pathweft-ble",
+                "connect",
+                "--local",
+                "127.0.0.1:41001",
+                "--node",
+                "127.0.0.1:42000",
+            ],
+            vec![
+                "pathweft-ble",
+                "connect",
+                "--adapter-socket",
+                "/tmp/a.sock",
+                "--node",
+                "127.0.0.1:42000",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(&argv).is_err(),
+                "old option accepted for {:?}",
+                argv
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_cli_arguments() {
         let upper = "A".repeat(128);
         let zeros = "0".repeat(128);
         let invalid_invocations: Vec<Vec<&str>> = vec![
-            // Mixing --adapter-socket with legacy --local or --node
-            vec![
-                "pathweft-ble",
-                "serve",
-                "--adapter-socket",
-                "/tmp/a.sock",
-                "--local",
-                "127.0.0.1:41001",
-            ],
-            vec![
-                "pathweft-ble",
-                "serve",
-                "--adapter-socket",
-                "/tmp/a.sock",
-                "--node",
-                "127.0.0.1:42000",
-            ],
-            vec![
-                "pathweft-ble",
-                "connect",
-                "--adapter-socket",
-                "/tmp/a.sock",
-                "--local",
-                "127.0.0.1:41001",
-            ],
-            vec![
-                "pathweft-ble",
-                "connect",
-                "--adapter-socket",
-                "/tmp/a.sock",
-                "--node",
-                "127.0.0.1:42000",
-            ],
-            // Using --slot or --expected-peer without --adapter-socket
-            vec![
-                "pathweft-ble",
-                "serve",
-                "--local",
-                "127.0.0.1:41001",
-                "--node",
-                "127.0.0.1:42000",
-                "--slot",
-                "ble-0",
-            ],
-            vec![
-                "pathweft-ble",
-                "connect",
-                "--local",
-                "127.0.0.1:41001",
-                "--node",
-                "127.0.0.1:42000",
-                "--slot",
-                "ble-0",
-            ],
-            vec![
-                "pathweft-ble",
-                "connect",
-                "--local",
-                "127.0.0.1:41001",
-                "--node",
-                "127.0.0.1:42000",
-                "--expected-peer",
-                "11",
-            ],
-            // Missing --node or --local in legacy mode
-            vec!["pathweft-ble", "serve", "--local", "127.0.0.1:41001"],
-            vec!["pathweft-ble", "connect", "--local", "127.0.0.1:41001"],
             // Duplicate or too many slots in serve
             vec![
                 "pathweft-ble",

@@ -26,8 +26,8 @@ use crate::{EventSink, ReplyTarget, Request, Response, storage, wire};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use internet::internet_origin;
 use pathweft_core::{
-    Action, AppChannel, ContactMailbox, DropReason, Envelope, Identity, Inner, NodeId, Origin,
-    Payload, PublicKey, ResetReason, Router, check_inner_id,
+    Action, AppChannel, ContactMailbox, DropReason, Envelope, Error as CoreError, FORMAT, Identity,
+    Inner, NodeId, Origin, Payload, PublicKey, ResetReason, Router, check_inner_id,
     discovery::{
         CounterState, Discovery, Frame, Handshake, Input, LinkId, LinkKind, NetworkFrame, Output,
         SodiumRandom, parse_network_frame,
@@ -58,7 +58,6 @@ use tokio::{
 };
 use uuid::Uuid;
 
-mod features;
 mod group_adapter;
 mod groupmsg;
 mod groupnet;
@@ -143,6 +142,8 @@ const RESET_RESERVE_SLOTS: usize = 16;
 const RESET_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// Bound of the in-memory reset rate-limit table.
 const RESET_MEMORY: usize = 1024;
+/// The least time between two pending-session confirmations for one contact (memory only).
+const PENDING_CONFIRM_INTERVAL: Duration = Duration::from_secs(3);
 /// How long leaving a mailbox may spend removing its labels at the relay (S-25).
 const MAILBOX_LEAVE_DEADLINE: Duration = Duration::from_secs(10);
 /// Rolling window and per-contact caps for accepted restarts and automatic re-encryption starts.
@@ -170,7 +171,7 @@ fn default_relay() -> bool {
 fn default_powered() -> bool {
     true
 }
-/// E-41/E-42: Protected Links and forward secrecy are on unless the config says `false`.
+/// E-42: forward secrecy and discovery are on unless the config says `false`.
 fn default_true() -> bool {
     true
 }
@@ -232,14 +233,10 @@ pub struct Config {
     /// unioned with the node's durable `strict_contacts.json`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub strict_contacts: Vec<NodeId>,
-    /// Require Protected Links v1 on all inbound/outbound links; refuse unprotected peers. On when
-    /// the field is absent (E-41); an explicit `false` is kept. Always written.
-    #[serde(default = "default_true")]
-    pub protected_links: bool,
     /// Prove this node's Identity v2 key during link handshakes (explicit infrastructure relay mode).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub public_relay: bool,
-    /// Private 0600 Unix socket where local raw-pipe BLE adapters attach when `protected_links` is true.
+    /// Private 0600 Unix socket where local raw-pipe BLE adapters attach.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter_socket: Option<PathBuf>,
     /// The Nearby public channel (docs/nearby-design.md). One switch for the whole feature:
@@ -404,7 +401,13 @@ fn reply_candidate_of(payload: &Payload) -> Option<pathweft_core::ReplyRef> {
 /// A payload with any reply candidate left out (step R4 plain side).
 fn strip_reply_candidate(payload: Payload) -> Payload {
     match payload {
-        Payload::Text { text, .. } => Payload::Text { text, reply: None },
+        Payload::Text {
+            text, sent_at_ms, ..
+        } => Payload::Text {
+            text,
+            reply: None,
+            sent_at_ms,
+        },
         other => other,
     }
 }
@@ -529,13 +532,30 @@ enum ResetOutcome {
     Suppressed,
 }
 
+/// Which way an authenticated sender's format version differs from [`FORMAT`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FormatNote {
+    Older,
+    Newer,
+}
+
+impl FormatNote {
+    fn name(self) -> &'static str {
+        match self {
+            FormatNote::Older => "older",
+            FormatNote::Newer => "newer",
+        }
+    }
+}
+
 /// What a committed `Secure` message was.
 enum Body {
     /// A text (or app text): its INNER id, which is the message id (the outer envelope id is
-    /// transport only), and its content when it is shown now.
+    /// transport only), its content when it is shown now, and the sender's time of sending.
     Text {
         id: Uuid,
         text: Option<(String, Option<AppChannel>)>,
+        sent_at_ms: Option<u64>,
     },
     /// A delivery confirmation, already applied (before the session commit).
     Receipt,
@@ -557,9 +577,6 @@ enum Body {
         receipt: Option<Uuid>,
         changed: bool,
     },
-    /// A `Features` message (step R2): the version was raised and an answer is owed. Never
-    /// receipted.
-    Features,
     Group {
         group: NodeId,
         answer: Option<Uuid>,
@@ -620,6 +637,8 @@ enum SecureStep {
     /// the same sealed copy can be read again once the limit allows it (E-65).
     GroupLimited,
     IgnoredMailboxCopy,
+    /// Authenticated content carried another format version: dropped with nothing changed.
+    FormatMismatch,
     /// The label was consumed before: nothing was decrypted. `answer` is the id of the retained
     /// message that carries the label (its receipt is sent again), if the inbox still holds it;
     /// `via` is the session record whose `seen_labels` owns the label, if still present.
@@ -651,7 +670,6 @@ enum SecureStep {
 }
 
 enum PreparedStream {
-    Legacy(TcpStream),
     Protected(OutboundHandle),
 }
 
@@ -758,7 +776,10 @@ impl DiscoveryRuntime {
         let counters =
             match storage::read_private_json::<CounterFile>(&path, DISCOVERY_STATE_LIMIT)? {
                 Some(file) => {
-                    ensure!(file.version == 1, "unsupported discovery state version");
+                    ensure!(
+                        file.version == storage::version::DISCOVERY,
+                        "unsupported discovery state version"
+                    );
                     ensure!(file.owner == owner, "{}", storage::OLDER_IDENTITY);
                     file.counters
                 }
@@ -924,7 +945,7 @@ impl DiscoveryRuntime {
 
     fn persist(&self, counters: &CounterState) -> Result<()> {
         let bytes = serde_json::to_vec(&CounterFile {
-            version: 1,
+            version: storage::version::DISCOVERY,
             owner: self.owner,
             counters: counters.clone(),
         })?;
@@ -936,15 +957,6 @@ fn mark_written(written: Option<&AtomicBool>) {
     if let Some(written) = written {
         written.store(true, Ordering::SeqCst);
     }
-}
-
-async fn send_bytes(addr: SocketAddr, bytes: &[u8]) -> Result<()> {
-    timeout(IO_TIMEOUT, async {
-        let mut stream = TcpStream::connect(addr).await.context("connect to link")?;
-        wire::write_bytes(&mut stream, bytes).await
-    })
-    .await
-    .context("link connection/write timed out")?
 }
 
 type ResetKey = (NodeId, Option<NodeId>, [u8; 32]);
@@ -966,7 +978,6 @@ enum DropUnavailableReason {
     ManualClearPaused,
     Withdrawn,
     RouteNeeded,
-    ProtectedLinksOff,
     AddressNotDirect,
 }
 
@@ -981,7 +992,6 @@ impl DropUnavailableReason {
             Self::ManualClearPaused => "manual_clear_paused",
             Self::Withdrawn => "withdrawn",
             Self::RouteNeeded => "route_needed",
-            Self::ProtectedLinksOff => "protected_links_off",
             Self::AddressNotDirect => "address_not_direct",
         }
     }
@@ -1049,21 +1059,15 @@ enum LearnedDrop {
 }
 
 /// The learned-target dial policy, shared by the target and reason decisions. A configured route
-/// whose key matches is usable even with Protected Links off; otherwise a missing address needs a
-/// route first, then Protected Links, then an ordinary direct address.
-fn decide_learned_drop(
-    candidate: DropTarget,
-    route_key: Option<PublicKey>,
-    protected_links: bool,
-) -> LearnedDrop {
+/// whose key matches is usable; otherwise a missing address needs a route first, then an
+/// ordinary direct address.
+fn decide_learned_drop(candidate: DropTarget, route_key: Option<PublicKey>) -> LearnedDrop {
     if route_key == Some(candidate.relay.public_key) {
         let mut target = candidate;
         target.relay.address = None;
         LearnedDrop::Usable(target)
     } else if candidate.relay.address.is_none() {
         LearnedDrop::Unusable(DropUnavailableReason::RouteNeeded)
-    } else if !protected_links {
-        LearnedDrop::Unusable(DropUnavailableReason::ProtectedLinksOff)
     } else if !candidate
         .relay
         .address
@@ -1080,13 +1084,12 @@ fn decide_learned_drop(
 fn decide_drop(
     inputs: &DropInputs,
     route_key: Option<PublicKey>,
-    protected_links: bool,
     full_status: bool,
 ) -> DropDecision {
     let learned = if inputs.source == "learned" && !inputs.contact_manual_only {
         inputs
             .saved_target
-            .map(|candidate| decide_learned_drop(candidate, route_key, protected_links))
+            .map(|candidate| decide_learned_drop(candidate, route_key))
     } else {
         None
     };
@@ -1230,7 +1233,6 @@ pub(crate) struct State {
     scoped_received: AtomicU64,
     scoped_proofs: AtomicU64,
     listen: SocketAddr,
-    protected_links: bool,
     public_relay: bool,
     links: Arc<LinkPool>,
     router: Mutex<Router<RouteHop>>,
@@ -1285,6 +1287,9 @@ pub(crate) struct State {
     /// Per-chat reply links, reactions and unconfirmed sends (0.3.23 step R3). A damaged
     /// chat file opens empty inside it and never stops the node.
     chat_extras: Arc<crate::chat_extras::ChatExtras>,
+    /// The last format version note from an authenticated sender, in memory only: older or newer
+    /// than [`FORMAT`]. Equal content clears it.
+    format_notes: Mutex<HashMap<NodeId, FormatNote>>,
     /// The item store (photos and later kinds, steps P3/P4): rows and files live on its
     /// own blocking storage thread; this handle is only ever called async or off-thread.
     pub(super) items: Arc<crate::items::ItemStore>,
@@ -1295,12 +1300,6 @@ pub(crate) struct State {
     pub(super) items_rt: Mutex<items::ItemRuntime>,
     /// Wakes the item transfer tick (a want arrived, a piece was written, a send saved).
     pub(super) items_wake: Arc<Notify>,
-    /// `Features` throttle and version-proof times (0.3.23 step R2), saved across restarts.
-    features: Arc<features::FeaturesThrottle>,
-    /// Wakes the `features.rs` job: something there is due now.
-    features_wake: Notify,
-    /// One `features_tick` at a time.
-    features_pass: tokio::sync::Mutex<()>,
     /// Owner reaction intents waiting out their 2 s of rest (step R5): (emoji, generation)
     /// per (contact, message). Memory only; a restart drops an unsent intent.
     reaction_intents: Mutex<HashMap<(NodeId, Uuid), (u8, u64)>>,
@@ -1368,6 +1367,8 @@ pub(crate) struct State {
     hello_reached_bypass: Mutex<HashSet<NodeId>>,
     /// Resets sent in the last 10 minutes, keyed by peer, scope and failed ratchet key.
     reset_sent: Mutex<HashMap<ResetKey, SentReset>>,
+    /// The last pending-session confirmation sent to each contact, for its rate limit.
+    pending_confirmations: Mutex<HashMap<NodeId, std::time::Instant>>,
     /// Accepted restart first flights per contact in the last rolling hour (max 4, memory only).
     restart_accepted: Mutex<HashMap<NodeId, VecDeque<std::time::Instant>>>,
     /// App channels already reported full (E-15), so a sender's retries do not repeat the event.
@@ -1587,10 +1588,19 @@ impl State {
         } else {
             None
         };
+        let identity = Arc::new(identity);
         let feeds = config
             .feeds
             .as_ref()
-            .map(|settings| FeedRuntime::open(settings, &config.name, events.clone()))
+            .map(|settings| {
+                FeedRuntime::open(
+                    settings,
+                    identity.clone(),
+                    config.public_relay,
+                    &config.name,
+                    events.clone(),
+                )
+            })
             .transpose()?;
         let nearby_file = storage::state_path(&config.control_socket, ".nearby.json")?;
         let nearby_rt = if config.nearby {
@@ -1607,15 +1617,10 @@ impl State {
             let _ = nearby::NearbyRuntime::discard_saved_at(&nearby_file, &identity, None);
             None
         };
-        let identity = Arc::new(identity);
-        if let Some(feeds) = &feeds
-            && config.protected_links
-        {
-            feeds.enable_protected_links(identity.clone(), config.public_relay);
-        }
         let links = LinkPool::new(
             identity.clone(),
             config.public_relay,
+            config.mailbox.is_some(),
             events.clone(),
             config.name.clone(),
         );
@@ -1668,13 +1673,6 @@ impl State {
             .set_telemetry(Arc::clone(&check.telemetry));
         // iroh trial (D-97): own sealed store; off unless its own switch says on.
         let direct = direct_check::DirectState::open(&config.control_socket, owner, &identity);
-        // What peers can do, remembered on disk (T3): seed the probe state from it. A damaged
-        // or newer file starts empty inside `open`; it never stops the node.
-        let groupmsg = groupmsg::Runtime::new(Arc::clone(&groups.message_outboxes));
-        groupmsg.seed_peer_features(crate::peer_features::PeerFeatures::open(
-            &config.control_socket,
-            owner,
-        ));
         let chat_extras = crate::chat_extras::ChatExtras::open(
             crate::chat_extras::ChatExtras::directory_for(&config.control_socket)?,
             owner,
@@ -1690,13 +1688,7 @@ impl State {
         // chat-deletion record covers them, and a contact missing from a desktop config
         // keeps their messages and extras.
         chat_extras.reconcile(&groups.held_groups().into_iter().collect());
-        // What peers can do, remembered on disk (T3): seed the probe state from it. A damaged
-        // or newer file starts empty inside `open`; it never stops the node.
         let groupmsg = groupmsg::Runtime::new(Arc::clone(&groups.message_outboxes));
-        groupmsg.seed_peer_features(crate::peer_features::PeerFeatures::open(
-            &config.control_socket,
-            owner,
-        ));
         let pair_runtime = pair::PairRuntime::new(&config.control_socket, identity.public_key())?;
         Ok(Self {
             name: config.name.clone(),
@@ -1716,7 +1708,6 @@ impl State {
             invitations: invitations::Invitations::new(),
             groups,
             listen,
-            protected_links: config.protected_links,
             public_relay: config.public_relay,
             links,
             router: Mutex::new(router),
@@ -1754,13 +1745,11 @@ impl State {
             direct,
             chat_deletion: Mutex::new(()),
             chat_extras,
+            format_notes: Mutex::new(HashMap::new()),
             items,
             item_keys,
             items_rt: Mutex::new(items::ItemRuntime::default()),
             items_wake: Arc::default(),
-            features: features::FeaturesThrottle::open(&config.control_socket, owner),
-            features_wake: Notify::new(),
-            features_pass: tokio::sync::Mutex::new(()),
             reaction_intents: Mutex::new(HashMap::new()),
             reaction_out_times: Mutex::new(std::collections::VecDeque::new()),
             reaction_in_times: Mutex::new(HashMap::new()),
@@ -1803,6 +1792,7 @@ impl State {
             hello_preempted: Mutex::new(HashSet::new()),
             hello_reached_bypass: Mutex::new(HashSet::new()),
             reset_sent: Mutex::new(HashMap::new()),
+            pending_confirmations: Mutex::new(HashMap::new()),
             restart_accepted: Mutex::new(HashMap::new()),
             share_full_reported: Mutex::new(HashSet::new()),
             restart_deferred_notified: Mutex::new(HashMap::new()),
@@ -1940,6 +1930,44 @@ impl State {
         self.emit("blocked_text_dropped", json!({"source": source}));
     }
 
+    /// Remember the format version an authenticated sender used. Equal clears the note.
+    fn note_format(&self, sender: NodeId, supplied: u8) {
+        let mut notes = self.format_notes.lock().unwrap();
+        if supplied == FORMAT {
+            notes.remove(&sender);
+        } else {
+            notes.insert(
+                sender,
+                if supplied < FORMAT {
+                    FormatNote::Older
+                } else {
+                    FormatNote::Newer
+                },
+            );
+        }
+    }
+
+    pub(crate) fn format_note(&self, sender: NodeId) -> Option<&'static str> {
+        self.format_notes
+            .lock()
+            .unwrap()
+            .get(&sender)
+            .map(|n| n.name())
+    }
+
+    /// Open an authenticated outer box for an incoming packet. A different format version is
+    /// dropped with no other effect, after remembering older or newer for the sender.
+    fn open_incoming(&self, key: PublicKey, packet: &Envelope) -> Result<Option<Payload>> {
+        match self.identity.open_authenticated(key, packet) {
+            Ok(payload) => Ok(Some(payload)),
+            Err(CoreError::FormatMismatch(supplied)) => {
+                self.note_format(packet.source, supplied);
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Block `contact`. Their deposit label on this node's own relay mailbox (mapping M1) is
     /// revoked: it moves to the pending removals at once, one try is made now, and the background
     /// worker retries until the relay answers. A revoked label is never reused (D-9).
@@ -1961,10 +1989,6 @@ impl State {
         if let Err(error) = self.pair_forget_node(contact).await {
             first_error.get_or_insert(error);
         }
-        if let Some(features) = self.groupmsg.peer_features() {
-            features.forget_contact(contact);
-        }
-        self.groupmsg.forget_contact_support(contact);
         self.direct.wake.notify_one(); // iroh trial (D-97): settle any run (H4)
         let key = self.contact(&contact);
         let is_mailbox_route = self
@@ -2172,10 +2196,6 @@ impl State {
         if let Err(error) = self.pair_forget_node(contact).await {
             first_error.get_or_insert(error);
         }
-        if let Some(features) = self.groupmsg.peer_features() {
-            features.forget_contact(contact);
-        }
-        self.groupmsg.forget_contact_support(contact);
         if let Err(error) = self.nearby_ask_forget_contact(contact).await {
             first_error.get_or_insert(error);
         }
@@ -2345,15 +2365,8 @@ impl State {
         self.emit("rejected", json!({"error":format!("{error:#}")}));
     }
 
-    pub(crate) fn dispatch_network_frame<'a>(
-        &'a self,
-        bytes: &'a [u8],
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
-        self.dispatch_network_frame_on(bytes, None)
-    }
-
-    /// `link` is the Protected Link the frame arrived on. A frame from a plain TCP connection has
-    /// none, and so can never carry group-scoped traffic.
+    /// `link` is the Protected Link the frame arrived on. Only a protected link carries
+    /// group-scoped traffic.
     pub(crate) fn dispatch_network_frame_on<'a>(
         &'a self,
         bytes: &'a [u8],
@@ -2530,7 +2543,6 @@ impl State {
             blocked,
             direct,
             scoped,
-            protected_links: self.protected_links,
             invitations,
         }
     }
@@ -2588,7 +2600,6 @@ impl State {
             "ignored_receipts":self.counters.ignored_receipts.load(Ordering::Relaxed),
             "connect_retries":self.counters.connect_retries.load(Ordering::Relaxed),
             "forward_secrecy":self.sessions.is_some(),
-            "protected_links":self.protected_links,
             "public_relay":self.public_relay,
             "active_protected_links":self.links.tcp_pool_count(),
             "adapter_links":self.links.adapter_count(),
@@ -2691,10 +2702,6 @@ impl State {
             .context("discovery is not enabled on this node")?;
         ensure!(address.port() != 0, "discovery link port must not be zero");
         if expected_peer.is_some() {
-            ensure!(
-                self.protected_links,
-                "discovery link expected_peer requires protected_links: true"
-            );
             ensure!(
                 expected_peer != Some(self.identity.public_key()),
                 "expected_peer must not match this node's own identity"
@@ -2989,35 +2996,20 @@ impl State {
     }
 
     async fn transmit(&self, packet: &Envelope, hop: RouteHop, relay: bool) -> Result<()> {
-        if self.protected_links {
-            let bytes = serde_json::to_vec(packet)?;
-            self.nearby_private_addr(hop.via);
-            self.links
-                .send_hop(hop.via, hop.expected_peer, bytes)
-                .await?;
-            if relay {
-                self.counters.forwarded.fetch_add(1, Ordering::Relaxed);
-            }
-            self.emit(
-                if relay { "forwarded" } else { "originated" },
-                json!({"message_id":packet.id,"source":packet.source,"destination":packet.destination,
-                    "remaining_hops":packet.remaining_hops,"via":hop.via}),
-            );
-            return Ok(());
+        let bytes = serde_json::to_vec(packet)?;
+        self.nearby_private_addr(hop.via);
+        self.links
+            .send_hop(hop.via, hop.expected_peer, bytes)
+            .await?;
+        if relay {
+            self.counters.forwarded.fetch_add(1, Ordering::Relaxed);
         }
-        let sent = timeout(IO_TIMEOUT, async {
-            let stream = TcpStream::connect(hop.via)
-                .await
-                .context("connect to next hop")?;
-            self.transmit_connected(packet, hop.via, relay, stream)
-                .await
-        })
-        .await
-        .context("next-hop connection/write timed out")?;
-        if sent.is_ok() {
-            self.nearby_private_addr(hop.via);
-        }
-        sent
+        self.emit(
+            if relay { "forwarded" } else { "originated" },
+            json!({"message_id":packet.id,"source":packet.source,"destination":packet.destination,
+                "remaining_hops":packet.remaining_hops,"via":hop.via}),
+        );
+        Ok(())
     }
 
     async fn transmit_protected_handle(
@@ -3087,67 +3079,6 @@ impl State {
         .context("next hop unavailable before send deadline")?
     }
 
-    async fn transmit_connected(
-        &self,
-        packet: &Envelope,
-        via: SocketAddr,
-        relay: bool,
-        stream: TcpStream,
-    ) -> Result<()> {
-        self.transmit_connected_as(packet, via, relay, stream, false)
-            .await
-    }
-
-    /// As `transmit_protected_handle_as`, for a plain TCP hop.
-    async fn transmit_connected_as(
-        &self,
-        packet: &Envelope,
-        via: SocketAddr,
-        relay: bool,
-        mut stream: TcpStream,
-        block_exempt: bool,
-    ) -> Result<()> {
-        if !relay && !block_exempt {
-            self.refuse_blocked(&packet.destination)?;
-        }
-        timeout(IO_TIMEOUT, wire::write(&mut stream, packet))
-            .await
-            .context("next-hop write timed out")??;
-        if relay {
-            self.counters.forwarded.fetch_add(1, Ordering::Relaxed);
-        }
-        self.emit(
-            if relay { "forwarded" } else { "originated" },
-            json!({"message_id":packet.id,"source":packet.source,"destination":packet.destination,
-                "remaining_hops":packet.remaining_hops,"via":via}),
-        );
-        Ok(())
-    }
-
-    async fn connect_for_send(
-        &self,
-        via: SocketAddr,
-        message_id: Uuid,
-        deadline: Instant,
-    ) -> Result<TcpStream> {
-        // Retry only before any packet bytes can be written. Once connected,
-        // write/receipt failures are ambiguous and must not cause a resend.
-        timeout_at(deadline, async {
-            loop {
-                if let Ok(Ok(stream)) = timeout(IO_TIMEOUT, TcpStream::connect(via)).await {
-                    return stream;
-                }
-                sleep(CONNECT_RETRY_DELAY).await;
-                self.counters
-                    .connect_retries
-                    .fetch_add(1, Ordering::Relaxed);
-                self.emit("connect_retry", json!({"message_id":message_id,"via":via}));
-            }
-        })
-        .await
-        .context("next hop unavailable before send deadline")
-    }
-
     /// True when this node uses discovery for a destination that has no manual route.
     fn discovery_applies(&self, action: &Action<RouteHop>, destination: &NodeId) -> bool {
         self.discovery.is_some()
@@ -3205,25 +3136,13 @@ impl State {
         };
         match action {
             Action::Forward(hop) => {
-                if self.protected_links {
-                    if let Some(deadline) = deadline {
-                        let handle = self
-                            .connect_protected_for_send(hop, packet.id, deadline)
-                            .await?;
-                        mark_written(written);
-                        note_fixed();
-                        self.transmit_protected_handle(&packet, hop.via, false, handle)
-                            .await?;
-                    } else {
-                        mark_written(written);
-                        note_fixed();
-                        self.transmit(&packet, hop, false).await?;
-                    }
-                } else if let Some(deadline) = deadline {
-                    let stream = self.connect_for_send(hop.via, packet.id, deadline).await?;
+                if let Some(deadline) = deadline {
+                    let handle = self
+                        .connect_protected_for_send(hop, packet.id, deadline)
+                        .await?;
                     mark_written(written);
                     note_fixed();
-                    self.transmit_connected(&packet, hop.via, false, stream)
+                    self.transmit_protected_handle(&packet, hop.via, false, handle)
                         .await?;
                 } else {
                     mark_written(written);
@@ -3578,7 +3497,7 @@ impl State {
             DiscoveryTarget::Tcp {
                 address,
                 expected_peer,
-            } if self.protected_links => match links.live_tcp(address, expected_peer) {
+            } => match links.live_tcp(address, expected_peer) {
                 Some(handle) => {
                     let written = handle.queue_relay_frame(bytes);
                     Box::pin(async move { written.await.is_ok() })
@@ -3598,9 +3517,6 @@ impl State {
                     sent.is_ok()
                 }),
             },
-            DiscoveryTarget::Tcp { address, .. } => {
-                Box::pin(async move { send_bytes(address, &bytes).await.is_ok() })
-            }
         };
         Some(Sending {
             link,
@@ -3645,8 +3561,7 @@ impl State {
                     summary.found.push(destination);
                     self.emit("route_found", json!({"destination":destination}));
                     rt.changed.notify_waiters();
-                    if self.protected_links
-                        && self.links.adapter_count() > 0
+                    if self.links.adapter_count() > 0
                         && (self.invitations.needs_contact(destination)
                             || self.groups.shares_group(self.identity.id(), destination))
                     {
@@ -3753,62 +3668,44 @@ impl State {
             target, lan_dial, ..
         } = rt.link_entry(link).context("unknown discovery link")?;
         let addr_label = target.label();
-        if self.protected_links {
-            let opened = match target {
-                DiscoveryTarget::Tcp {
-                    address,
-                    expected_peer,
-                } => {
-                    let open = async {
-                        if let Some(dial) = lan_dial {
-                            let bound = rt
-                                .engine
-                                .lock()
-                                .unwrap()
-                                .bound_links(rt.now())
-                                .contains(&link);
-                            let key = PoolKey {
-                                addr: address,
-                                expected_peer,
-                            };
-                            dial.open(&self.links, key, bound).await
-                        } else {
-                            self.links.ensure_hop(address, expected_peer).await
-                        }
-                    };
-                    timeout(IO_TIMEOUT, open).await.ok().and_then(Result::ok)
-                }
-                DiscoveryTarget::Adapter { slot, .. } => {
-                    self.links.lookup_adapter(&slot, None).ok().flatten()
-                }
-            };
-            if let Some(handle) = opened {
-                return Ok(Opened::Ready(Box::new(Prepared {
-                    link,
-                    frame,
-                    stream: PreparedStream::Protected(handle),
-                    addr: addr_label,
-                })));
+        let opened = match target {
+            DiscoveryTarget::Tcp {
+                address,
+                expected_peer,
+            } => {
+                let open = async {
+                    if let Some(dial) = lan_dial {
+                        let bound = rt
+                            .engine
+                            .lock()
+                            .unwrap()
+                            .bound_links(rt.now())
+                            .contains(&link);
+                        let key = PoolKey {
+                            addr: address,
+                            expected_peer,
+                        };
+                        dial.open(&self.links, key, bound).await
+                    } else {
+                        self.links.ensure_hop(address, expected_peer).await
+                    }
+                };
+                timeout(IO_TIMEOUT, open).await.ok().and_then(Result::ok)
             }
-            self.discover(Input::ForwardFailed { link, frame }).await;
-            return Ok(Opened::ConnectFailed);
-        }
-        let DiscoveryTarget::Tcp { address, .. } = target else {
-            self.discover(Input::ForwardFailed { link, frame }).await;
-            return Ok(Opened::ConnectFailed);
+            DiscoveryTarget::Adapter { slot, .. } => {
+                self.links.lookup_adapter(&slot, None).ok().flatten()
+            }
         };
-        match timeout(IO_TIMEOUT, TcpStream::connect(address)).await {
-            Ok(Ok(stream)) => Ok(Opened::Ready(Box::new(Prepared {
+        if let Some(handle) = opened {
+            return Ok(Opened::Ready(Box::new(Prepared {
                 link,
                 frame,
-                stream: PreparedStream::Legacy(stream),
+                stream: PreparedStream::Protected(handle),
                 addr: addr_label,
-            }))),
-            _ => {
-                self.discover(Input::ForwardFailed { link, frame }).await;
-                Ok(Opened::ConnectFailed)
-            }
+            })));
         }
+        self.discover(Input::ForwardFailed { link, frame }).await;
+        Ok(Opened::ConnectFailed)
     }
 
     async fn finish_discovered(&self, packet: &Envelope, prepared: Box<Prepared>) -> Result<()> {
@@ -3833,11 +3730,6 @@ impl State {
         let written = async {
             let bytes = frame.to_bytes()?;
             match stream {
-                PreparedStream::Legacy(mut stream) => {
-                    timeout(IO_TIMEOUT, wire::write_bytes(&mut stream, &bytes))
-                        .await
-                        .context("link write timed out")?
-                }
                 PreparedStream::Protected(handle) => handle.send_frame(bytes).await,
             }
         }
@@ -3856,24 +3748,11 @@ impl State {
 
     fn discovery_arrival_over(&self, link: Option<LinkId>) -> Option<network_view::MoveOver> {
         let rt = self.discovery.as_ref()?;
-        let now = rt.now();
         let engine = rt.engine.lock().unwrap();
-        if let Some(id) = link {
-            return engine
-                .link_kind(id)
-                .map(network_view::MoveOver::from_link_kind);
-        }
-        if self.protected_links {
-            return None;
-        }
-        let mut kinds = engine
-            .bound_links(now)
-            .into_iter()
-            .filter_map(|id| engine.link_kind(id));
-        let first = kinds.next()?;
-        kinds
-            .all(|kind| kind == first)
-            .then_some(network_view::MoveOver::from_link_kind(first))
+        let id = link?;
+        engine
+            .link_kind(id)
+            .map(network_view::MoveOver::from_link_kind)
     }
 
     fn legacy_arrival_over(
@@ -3968,27 +3847,23 @@ impl State {
         relay: MailboxRelay,
     ) -> Result<mailbox::protocol::Transport<'_>> {
         if let Some(address) = relay.address {
-            if self.protected_links {
-                let auth_cfg = self.links.auth_config(Some(relay.public_key));
-                let link_res = timeout(TCP_HANDSHAKE_TIMEOUT, async {
-                    let stream = TcpStream::connect(address).await?;
-                    ProtectedStream::connect_initiator(stream, auth_cfg).await
-                })
-                .await;
-                let link = match link_res {
-                    Ok(Ok(link)) => link,
-                    Ok(Err(err)) => {
-                        if err.is_auth_failure() {
-                            self.links.record_auth_failure(&address.to_string(), &err);
-                        }
-                        return Err(anyhow::Error::new(err));
+            let auth_cfg = self.links.auth_config_outbound(Some(relay.public_key));
+            let link_res = timeout(TCP_HANDSHAKE_TIMEOUT, async {
+                let stream = TcpStream::connect(address).await?;
+                ProtectedStream::connect_initiator(stream, auth_cfg).await
+            })
+            .await;
+            let link = match link_res {
+                Ok(Ok(link)) => link,
+                Ok(Err(err)) => {
+                    if err.is_auth_failure() {
+                        self.links.record_auth_failure(&address.to_string(), &err);
                     }
-                    Err(_) => bail!("protected mailbox connection/handshake timed out"),
-                };
-                return Ok(mailbox::protocol::Transport::Protected(Box::new(link)));
-            }
-            let stream = timeout(IO_TIMEOUT, TcpStream::connect(address)).await??;
-            return Ok(mailbox::protocol::Transport::Direct(stream));
+                    return Err(anyhow::Error::new(err));
+                }
+                Err(_) => bail!("protected mailbox connection/handshake timed out"),
+            };
+            return Ok(mailbox::protocol::Transport::Protected(Box::new(link)));
         }
         ensure!(
             self.mailbox_route_key == Some(relay.public_key),
@@ -4149,7 +4024,10 @@ impl State {
         }
         let mut is_new = false;
         match accepted {
-            Acceptance::New { legacy_text } => {
+            Acceptance::New {
+                legacy_text,
+                sent_at_ms,
+            } => {
                 is_new = true;
                 self.counters.delivered.fetch_add(1, Ordering::Relaxed);
                 if plain_after_secure {
@@ -4162,6 +4040,9 @@ impl State {
                     );
                 }
                 let mut details = json!({"message_id":packet.id});
+                if let Some(sent) = storage::visible_sent_at_ms(sent_at_ms, now) {
+                    details["sent_at_ms"] = json!(sent);
+                }
                 if plain_after_secure {
                     details["plain_after_secure"] = json!(true);
                 }
@@ -4368,7 +4249,9 @@ impl State {
                 let key = self
                     .contact(&packet.source)
                     .context("sender has no pinned contact key")?;
-                let opened = self.identity.open_authenticated(key, &packet)?;
+                let Some(opened) = self.open_incoming(key, &packet)? else {
+                    return Ok(());
+                };
                 // The one typed exception (D-42): group-message copies, receipts, receipt
                 // queries and capability probes still cross a personal block. Ordinary text,
                 // membership work, personal receipts and session acks stay blocked.
@@ -4384,10 +4267,10 @@ impl State {
             let key = self
                 .receive_contact(&packet.source)
                 .context("sender has no pinned contact key")?;
-            let payload = self.identity.open_authenticated(key, &packet)?;
+            let Some(payload) = self.open_incoming(key, &packet)? else {
+                return Ok(());
+            };
             self.contact_reconnected(packet.source, link, false);
-            // Its session may speak now: a question that could not go may go at the next pass.
-            self.features.heard_from(packet.source);
             if self.contact(&packet.source).is_some()
                 && let Ok(now) = outbox::now_ms()
             {
@@ -4487,7 +4370,10 @@ impl State {
                     );
                     // A redelivered Hello is handled exactly like a direct one (and never enters
                     // the inbox). Anything else keeps the text path, which authenticates again.
-                    match self.identity.open_authenticated(key, &original)? {
+                    let Some(inner) = self.open_incoming(key, &original)? else {
+                        return Ok(());
+                    };
+                    match inner {
                         family if groupmsg::is_group_family(&family) => {
                             self.receive_group_family(
                                 key,
@@ -4768,11 +4654,6 @@ impl State {
                         applied,
                         ResetApplied::ActiveLost { .. } | ResetApplied::RetiredDropped
                     ) {
-                        // Review H1b: the session this proof was gathered on is gone, so the
-                        // saved version 3 is no longer proof the peer takes the new forms.
-                        // Clearing it closes the reply/reaction gate until a fresh probe or
-                        // Features message proves the version again.
-                        self.features.forget_session(contact);
                         // The session is saved before any entry is rewritten. A failure here
                         // leaves the orphans for the next driver pass (every 60 seconds).
                         if self
@@ -5205,18 +5086,8 @@ impl State {
         {
             return Ok(false);
         }
-        let mut inner = Inner::from_payload(entry.message_id, &payload)
+        let inner = Inner::from_payload(entry.message_id, &payload)
             .context("only text can be re-encrypted")?;
-        // Review H1/H1b safety net: stored payloads are plain since the outbox fix, but an
-        // entry saved by an older build of this branch could still carry a link. Never seal
-        // it onto a session whose gate is closed now (for example after the proof was cleared
-        // by a session reset): the receiver dedups by inner id if it already saw the text.
-        if let Inner::Text { reply, .. } = &mut inner
-            && reply.is_some()
-            && !self.peer_takes_new_forms(contact)
-        {
-            *reply = None;
-        }
         let plaintext = inner.to_bytes()?;
         if self
             .ensure_session_locked(sessions, guard, contact, key, session_now_ms)?
@@ -5431,23 +5302,9 @@ impl State {
             Payload::ContactMailbox(update) => update.id()?,
             _ => Uuid::new_v4(),
         };
-        // Step R4 gate, secure side: THE decision whether a reply candidate is sealed, taken
-        // here under the contact's session lock and before sealing. Only a contact with saved
-        // version 3 or higher (fresh proof) takes the link; anyone else gets the ordinary
-        // text with no field, byte-identical to 0.3.22.
-        // Review H1: what is kept at rest (outbox, then history) is ALWAYS the plain form
-        // (`reply: None`), which 0.3.22 can read too (0.3.24 already reads the field); the link lives only in the chat-extras file
-        // and is added here, when sealing the first time. A resend retransmits this envelope;
-        // a re-encryption seals the stored plain payload (and step H1b reseals plain after an
-        // unanswered receipt query), so no path can put the field in front of a phone that
-        // cannot read it merely because it was saved.
-        let payload = match payload {
-            Payload::Text {
-                text,
-                reply: Some(_),
-            } if !self.peer_takes_new_forms(to) => Payload::Text { text, reply: None },
-            other => other,
-        };
+        // The reply link always goes in the authenticated content. What is kept at rest (outbox,
+        // then history) is the plain form (`reply: None`); the link lives in the chat-extras file
+        // and is added here when sealing the first time.
         let linked = reply_candidate_of(&payload).is_some();
         let inner =
             Inner::from_payload(id, &payload).context("payload has no secure message form")?;
@@ -5871,7 +5728,9 @@ impl State {
                 Ok(SecureOutcome::Ignored)
             }
             // Counted where it was dropped.
-            SecureStep::GroupNotHeld | SecureStep::GroupLimited => Ok(SecureOutcome::Ignored),
+            SecureStep::GroupNotHeld | SecureStep::GroupLimited | SecureStep::FormatMismatch => {
+                Ok(SecureOutcome::Ignored)
+            }
             SecureStep::IgnoredMailboxCopy => Ok(SecureOutcome::Done {
                 answer: None,
                 group: None,
@@ -5996,6 +5855,26 @@ impl State {
                         self.group_network.session_established(contact);
                     }
                 }
+                let needs_pending_confirmation = unconfirmed
+                    && match &body {
+                        Body::Group { answer, .. } => answer.is_none(),
+                        Body::GroupMessage { answer } => answer.is_none(),
+                        Body::CatchUp { .. } => true,
+                        Body::ContactMailbox(answer) => answer.is_none(),
+                        Body::Receipt | Body::Ignored | Body::SessionAck => true,
+                        Body::Reaction { receipt, .. } => receipt.is_none(),
+                        Body::InternetOffer { send_answer } => !send_answer,
+                        Body::ItemOffer { .. } | Body::ItemWant { .. } => false,
+                        Body::Text { .. } | Body::Request { .. } => false,
+                    };
+                if needs_pending_confirmation
+                    && let Err(error) = self.send_pending_confirmation(key, contact, via).await
+                {
+                    self.emit(
+                        "pending_confirmation_error",
+                        json!({"contact":contact,"error":error.to_string()}),
+                    );
+                }
                 let via = Some(via);
                 match body {
                     Body::GroupMessage { answer } => Ok(SecureOutcome::GroupMessage {
@@ -6078,14 +5957,6 @@ impl State {
                             ack_due: ack_due_session,
                         })
                     }
-                    Body::Features => Ok(SecureOutcome::Done {
-                        answer: None,
-                        group: None,
-                        group_receipt: false,
-                        check_receipt: false,
-                        via,
-                        ack_due: ack_due_session,
-                    }),
                     Body::SessionAck => {
                         // Payload-free confirmation: never stored, never receipted.
                         self.counters
@@ -6129,7 +6000,11 @@ impl State {
                             ack_due: ack_due_session,
                         })
                     }
-                    Body::Text { id, text } => {
+                    Body::Text {
+                        id,
+                        text,
+                        sent_at_ms,
+                    } => {
                         match seen {
                             Seen::Forgotten => {
                                 self.counters.duplicates.fetch_add(1, Ordering::Relaxed);
@@ -6170,6 +6045,11 @@ impl State {
                             if channel.is_none() {
                                 let mut details =
                                     json!({"message_id":id,"source":packet.source,"text":text});
+                                if let Some(sent) = sent_at_ms.and_then(|sent| {
+                                    storage::visible_sent_at_ms(sent, outbox::now_ms().unwrap_or(0))
+                                }) {
+                                    details["sent_at_ms"] = json!(sent);
+                                }
                                 if unconfirmed {
                                     details["unconfirmed"] = json!(true);
                                 }
@@ -6185,6 +6065,11 @@ impl State {
                                 check_receipt = true;
                             } else {
                                 let mut details = json!({"message_id":id});
+                                if let Some(sent) = sent_at_ms.and_then(|sent| {
+                                    storage::visible_sent_at_ms(sent, outbox::now_ms().unwrap_or(0))
+                                }) {
+                                    details["sent_at_ms"] = json!(sent);
+                                }
                                 if unconfirmed {
                                     details["unconfirmed"] = json!(true);
                                 }
@@ -6305,120 +6190,139 @@ impl State {
         // with no await while it is held.
         let blocked_shares_group =
             blocked && self.groups.shares_group(self.identity.id(), packet.source);
-        let ignore = |bytes: &[u8]| match Inner::from_authenticated_bytes(bytes) {
-            inner if internet_origin() => {
-                // One answer per group-family payload: take it, count a real refusal, or
-                // remember that the cache was unknown so the caller can delay it.
-                let filter = |answer: RouteAnswer| -> bool {
-                    match answer {
-                        RouteAnswer::Allowed => false,
-                        RouteAnswer::Refused => {
-                            self.group_network.drop("internet_unauthorized");
-                            true
+        let format_dropped = AtomicBool::new(false);
+        let filter_wanted = internet_origin() || blocked || endpoint.is_none() || check_group;
+        let ignore = |bytes: &[u8]| {
+            if Inner::format_of(bytes).is_ok_and(|version| {
+                self.note_format(packet.source, version);
+                version != FORMAT
+            }) {
+                format_dropped.store(true, Ordering::Relaxed);
+                return true;
+            }
+            if !filter_wanted {
+                return false;
+            }
+            let inner = Inner::from_authenticated_bytes(bytes);
+            match inner {
+                inner if internet_origin() => {
+                    // One answer per group-family payload: take it, count a real refusal, or
+                    // remember that the cache was unknown so the caller can delay it.
+                    let filter = |answer: RouteAnswer| -> bool {
+                        match answer {
+                            RouteAnswer::Allowed => false,
+                            RouteAnswer::Refused => {
+                                self.group_network.drop("internet_unauthorized");
+                                true
+                            }
+                            RouteAnswer::Unknown => {
+                                routes_stale.store(true, Ordering::Relaxed);
+                                true
+                            }
                         }
-                        RouteAnswer::Unknown => {
-                            routes_stale.store(true, Ordering::Relaxed);
-                            true
-                        }
-                    }
-                };
-                if !blocked && let Ok(ref value) = inner {
-                    match value {
-                        Inner::GroupMsg(c) => {
-                            return filter(self.internet_group_answer(c.group_id, packet.source));
-                        }
-                        Inner::GroupMsgReceipt(r) | Inner::GroupMsgReceiptRequest(r) => {
-                            return filter(self.internet_group_answer(r.group_id, packet.source));
-                        }
-                        Inner::GroupEvents { .. } | Inner::GroupHave { .. } => {
-                            let answer = self.internet_membership_answer(packet.source);
-                            group_direct.store(answer == RouteAnswer::Allowed, Ordering::Relaxed);
-                            return filter(answer);
-                        }
-                        Inner::Receipt { message_id } => {
-                            // A receipt for a membership log row does group work:
-                            // the three-way answer, here under the lock. Personal
-                            // receipts keep their present behaviour below.
-                            if self.internet_receipt_log_target(packet.source, *message_id) {
+                    };
+                    if !blocked && let Ok(ref value) = inner {
+                        match value {
+                            Inner::GroupMsg(c) => {
+                                return filter(
+                                    self.internet_group_answer(c.group_id, packet.source),
+                                );
+                            }
+                            Inner::GroupMsgReceipt(r) | Inner::GroupMsgReceiptRequest(r) => {
+                                return filter(
+                                    self.internet_group_answer(r.group_id, packet.source),
+                                );
+                            }
+                            Inner::GroupEvents { .. } | Inner::GroupHave { .. } => {
                                 let answer = self.internet_membership_answer(packet.source);
-                                #[cfg(test)]
-                                self.receipt_filter_ran.store(true, Ordering::Relaxed);
-                                receipt_log
+                                group_direct
                                     .store(answer == RouteAnswer::Allowed, Ordering::Relaxed);
                                 return filter(answer);
                             }
-                            return false;
-                        }
-                        Inner::ReceiptRequest { message_id } => {
-                            // Only a request naming a stored group receipt does group
-                            // work and may go stale; any other request never waits.
-                            if self.group_network.knows_receipt(packet.source, *message_id) {
-                                let answer = self.internet_membership_answer(packet.source);
-                                request_group
-                                    .store(answer == RouteAnswer::Allowed, Ordering::Relaxed);
-                                return filter(answer);
+                            Inner::Receipt { message_id } => {
+                                // A receipt for a membership log row does group work:
+                                // the three-way answer, here under the lock. Personal
+                                // receipts keep their present behaviour below.
+                                if self.internet_receipt_log_target(packet.source, *message_id) {
+                                    let answer = self.internet_membership_answer(packet.source);
+                                    #[cfg(test)]
+                                    self.receipt_filter_ran.store(true, Ordering::Relaxed);
+                                    receipt_log
+                                        .store(answer == RouteAnswer::Allowed, Ordering::Relaxed);
+                                    return filter(answer);
+                                }
+                                return false;
                             }
-                            return false;
+                            Inner::ReceiptRequest { message_id } => {
+                                // Only a request naming a stored group receipt does group
+                                // work and may go stale; any other request never waits.
+                                if self.group_network.knows_receipt(packet.source, *message_id) {
+                                    let answer = self.internet_membership_answer(packet.source);
+                                    request_group
+                                        .store(answer == RouteAnswer::Allowed, Ordering::Relaxed);
+                                    return filter(answer);
+                                }
+                                return false;
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
-                }
-                // delivery check (D-94): hook 2 -- only the reserved channel's AppText, from a
-                // pinned, unblocked contact, joins the kinds this filter lets through.
-                blocked
-                    || (!matches!(
-                        inner,
-                        Ok(Inner::Text { .. }
-                            | Inner::Receipt { .. }
-                            | Inner::ReceiptRequest { .. }
-                            | Inner::Reaction { .. }
-                            | Inner::Features { .. }
-                            | Inner::SessionAck {})
-                    ) && !(self.check.hook2_allows()
-                        && self.receive_contact(&packet.source).is_some()
-                        && matches!(
+                    // delivery check (D-94): hook 2 -- only the reserved channel's AppText, from a
+                    // pinned, unblocked contact, joins the kinds this filter lets through.
+                    blocked
+                        || (!matches!(
                             inner,
-                            Ok(Inner::AppText { channel, .. })
-                                if check::is_check_channel(&channel)
-                        )))
-            }
-            Ok(inner) if blocked && !groupmsg::is_group_family_inner(&inner) => true,
-            Ok(_) if blocked && !blocked_shares_group => true,
-            Ok(
-                inner @ (Inner::GroupMsgHave(_) | Inner::GroupMsgWant(_) | Inner::GroupMsgSync(_)),
-            ) if blocked => {
-                !self.blocked_catchup_request(&inner, key, link, redelivery || endpoint.is_none())
-            }
-            Err(_) if blocked => true,
-            // Group messages never come by mailbox pickup (step 5).
-            Ok(inner) if groupmsg::is_group_family_inner(&inner) => endpoint.is_none(),
-            Ok(Inner::ContactMailbox(_)) => endpoint.is_none(),
-            // An internet offer is a direct, established-session exchange
-            // only: on mailbox pickup it is ignored and never answered.
-            Ok(Inner::InternetOffer { .. }) => endpoint.is_none(),
-            // Item offers/wants are direct-session exchanges until P4 handles them: on
-            // mailbox pickup they are ignored (key not used up); direct, they fall
-            // through to the explicit ignore arm in the body match below.
-            Ok(Inner::ItemOffer { .. } | Inner::ItemWant { .. }) => endpoint.is_none(),
-            // Reactions and features are direct-session exchanges only (step R1 ignores them;
-            // a mailbox copy is never consumed for one).
-            Ok(Inner::Reaction { .. } | Inner::GroupReaction { .. } | Inner::Features { .. }) => {
-                endpoint.is_none()
-            }
-            Ok(Inner::GroupEvents { group_id, .. } | Inner::GroupHave { group_id, .. }) => {
-                if self
-                    .group_exchange_contact(group_id, packet.source)
-                    .is_err()
-                {
-                    group_refusal.store(true, Ordering::Relaxed);
-                    return true;
+                            Ok(Inner::Text { .. }
+                                | Inner::Receipt { .. }
+                                | Inner::ReceiptRequest { .. }
+                                | Inner::Reaction { .. }
+                                | Inner::SessionAck {})
+                        ) && !(self.check.hook2_allows()
+                            && self.receive_contact(&packet.source).is_some()
+                            && matches!(
+                                inner,
+                                Ok(Inner::AppText { channel, .. })
+                                    if check::is_check_channel(&channel)
+                            )))
                 }
-                false
+                Ok(inner) if blocked && !groupmsg::is_group_family_inner(&inner) => true,
+                Ok(_) if blocked && !blocked_shares_group => true,
+                Ok(
+                    inner @ (Inner::GroupMsgHave(_)
+                    | Inner::GroupMsgWant(_)
+                    | Inner::GroupMsgSync(_)),
+                ) if blocked => !self.blocked_catchup_request(
+                    &inner,
+                    key,
+                    link,
+                    redelivery || endpoint.is_none(),
+                ),
+                Err(_) if blocked => true,
+                // Group messages never come by mailbox pickup (step 5).
+                Ok(inner) if groupmsg::is_group_family_inner(&inner) => endpoint.is_none(),
+                Ok(Inner::ContactMailbox(_)) => endpoint.is_none(),
+                // An internet offer is a direct, established-session exchange
+                // only: on mailbox pickup it is ignored and never answered.
+                Ok(Inner::InternetOffer { .. }) => endpoint.is_none(),
+                // Item offers/wants are direct-session exchanges: on mailbox pickup they are
+                // ignored (key not used up).
+                Ok(Inner::ItemOffer { .. } | Inner::ItemWant { .. }) => endpoint.is_none(),
+                // Reactions are direct-session exchanges only (a mailbox copy is never consumed).
+                Ok(Inner::Reaction { .. } | Inner::GroupReaction { .. }) => endpoint.is_none(),
+                Ok(Inner::GroupEvents { group_id, .. } | Inner::GroupHave { group_id, .. }) => {
+                    if self
+                        .group_exchange_contact(group_id, packet.source)
+                        .is_err()
+                    {
+                        group_refusal.store(true, Ordering::Relaxed);
+                        return true;
+                    }
+                    false
+                }
+                _ => false,
             }
-            _ => false,
         };
-        let ignore_plaintext = (internet_origin() || blocked || endpoint.is_none() || check_group)
-            .then_some(&ignore as &dyn Fn(&[u8]) -> bool);
+        let ignore_plaintext = Some(&ignore as &dyn Fn(&[u8]) -> bool);
         let pending = match sessions.try_receive_filtered_locked(
             &guard,
             &self.identity,
@@ -6432,6 +6336,9 @@ impl State {
             blocked,
             ignore_plaintext,
         )? {
+            Received::Filtered if format_dropped.load(Ordering::Relaxed) => {
+                return Ok(SecureStep::FormatMismatch);
+            }
             Received::Filtered if group_refusal.load(Ordering::Relaxed) => {
                 return Ok(self.secure_group_refusal(packet.source));
             }
@@ -6673,7 +6580,6 @@ impl State {
                 if self.is_blocked(&packet.source) || self.contact(&packet.source) != Some(key) {
                     return Ok(SecureStep::Blocked);
                 }
-                self.features_raise(packet.source, features::FEATURES_VERSION);
                 if !self.reaction_admit_in(packet.source) {
                     Body::Ignored
                 } else {
@@ -6682,15 +6588,6 @@ impl State {
                         .await;
                     Body::Reaction { receipt, changed }
                 }
-            }
-            Inner::Features { version } => {
-                // Step R2: only from exactly the pinned, unblocked contact on its authenticated
-                // session. Raises the saved version (never lowers) and owes an answer.
-                if self.is_blocked(&packet.source) || self.contact(&packet.source) != Some(key) {
-                    return Ok(SecureStep::Blocked);
-                }
-                self.features_receive(packet.source, version);
-                Body::Features
             }
             // Item offers/wants (step P4): from the internet or a blocked sender they
             // are ignored here — committed with the session (the ratchet stays in
@@ -6705,6 +6602,7 @@ impl State {
                 piece_count,
                 hash,
                 expiry_ms,
+                sent_at_ms,
                 key: piece_key,
                 photo,
                 voice,
@@ -6720,6 +6618,7 @@ impl State {
                     piece_count,
                     hash,
                     expiry_ms,
+                    sent_at_ms,
                     piece_key,
                     photo,
                     voice,
@@ -6737,6 +6636,7 @@ impl State {
                 piece_count,
                 hash,
                 expiry_ms,
+                sent_at_ms,
                 key: piece_key,
                 photo,
                 voice,
@@ -6752,6 +6652,7 @@ impl State {
                     piece_count,
                     hash,
                     expiry_ms,
+                    sent_at_ms,
                     key: piece_key,
                     photo,
                     voice,
@@ -6879,6 +6780,7 @@ impl State {
                     Inner::Text { reply, .. } => *reply,
                     _ => None,
                 };
+                let sent_at_ms = text_inner.sent_at_ms();
                 let (id, inner_payload) = text_inner
                     .into_payload()
                     .context("a text inner message has a payload")?;
@@ -6928,7 +6830,11 @@ impl State {
                 };
                 #[cfg(test)]
                 self.crash_at(CrashPoint::AfterInboxSave)?;
-                Body::Text { id, text }
+                Body::Text {
+                    id,
+                    text,
+                    sent_at_ms,
+                }
             }
         };
         #[cfg(test)]
@@ -6991,6 +6897,59 @@ impl State {
                 json!({"contact":contact,"unanswered":sealed.sends_since_last_receive}),
             );
         }
+    }
+
+    /// Confirm a pending responder record right after we accepted the peer's new first flight.
+    /// A payload-free `SessionAck` on that record lets the peer's new initiator become
+    /// established and answer with its own ack, which promotes the pending record and lets the
+    /// re-encryption pass move waiting copies off the lost session. Used when the received
+    /// message itself has no receipt to carry that confirmation.
+    async fn send_pending_confirmation(
+        &self,
+        key: PublicKey,
+        contact: NodeId,
+        record_id: u32,
+    ) -> Result<()> {
+        let Some(sessions) = &self.sessions else {
+            return Ok(());
+        };
+        if self.is_blocked(&contact) {
+            return Ok(());
+        }
+        let plaintext = Inner::SessionAck {}.to_bytes()?;
+        let sealed = {
+            let guard = sessions.lock(contact).await?;
+            if self.is_blocked(&contact) || !sessions.pending_responder_locked(&guard, record_id)? {
+                return Ok(());
+            }
+            let now = self.reset_now();
+            let mut recent = self.pending_confirmations.lock().unwrap();
+            recent.retain(|_, at| now.saturating_duration_since(*at) < PENDING_CONFIRM_INTERVAL);
+            if recent.contains_key(&contact) {
+                return Ok(());
+            }
+            recent.insert(contact, now);
+            drop(recent);
+            self.mint_on_locked(sessions, &guard, contact, record_id, &plaintext)?
+        };
+        let Some(sealed) = sealed else {
+            return Ok(());
+        };
+        self.note_active_send(contact, &sealed);
+        let packet = self
+            .identity
+            .seal(key, Payload::secure(&sealed.header, &sealed.ciphertext))?;
+        self.counters
+            .session_acks_sent
+            .fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        let dropped = self.drop_next_session_ack.swap(false, Ordering::Relaxed);
+        #[cfg(not(test))]
+        let dropped = false;
+        if !dropped {
+            let _ = self.endpoint_reply(packet, None).await;
+        }
+        Ok(())
     }
 
     /// Mint `Inner::SessionAck` once on an initiator record that has `ack_due == true` (the same
@@ -7348,11 +7307,16 @@ impl State {
         );
         // The owner's own text over one ordinary message goes as several ordinary messages,
         // each sent and confirmed in order (0.3.23). An app text never splits.
-        if let Payload::Text { text, reply } = &payload
+        if let Payload::Text {
+            text,
+            reply,
+            sent_at_ms,
+        } = &payload
             && text.len() > pathweft_core::MAX_TEXT_BYTES
         {
             let parts = crate::text_split::split_text(text)?;
             let count = parts.len();
+            let sent_at_ms = *sent_at_ms;
             // A split reply carries its link on the first part only (merge with 0.3.23).
             let first_reply = *reply;
             let mut summaries = Vec::with_capacity(count);
@@ -7363,6 +7327,7 @@ impl State {
                     Payload::Text {
                         text: part,
                         reply: part_reply,
+                        sent_at_ms,
                     },
                     timeout_ms,
                 ))
@@ -7428,11 +7393,6 @@ impl State {
         );
         let own_text = matches!(payload, Payload::Text { .. });
         let candidate = reply_candidate_of(&payload);
-        if candidate.is_some() {
-            // A stale version-3 proof is asked about by the `features.rs` job, after this text
-            // has left; this send still goes by today's gate and waits for nothing.
-            self.features_wake.notify_one();
-        }
         let PreparedText {
             packet,
             started,
@@ -7652,6 +7612,7 @@ impl State {
                 Payload::AppText {
                     channel,
                     text: message,
+                    sent_at_ms: outbox::now_ms()?,
                 },
                 3000,
             )
@@ -8840,17 +8801,10 @@ impl State {
                 if via.port() == 0 {
                     return Response::failure("next-hop port must not be zero");
                 }
-                if expected_peer.is_some() {
-                    if !self.protected_links && self.contact(&to) != expected_peer {
-                        return Response::failure(
-                            "without Protected Links, the route identity must match its pinned destination",
-                        );
-                    }
-                    if expected_peer == Some(self.identity.public_key()) {
-                        return Response::failure(
-                            "expected_peer must not match this node's own identity",
-                        );
-                    }
+                if expected_peer.is_some() && expected_peer == Some(self.identity.public_key()) {
+                    return Response::failure(
+                        "expected_peer must not match this node's own identity",
+                    );
                 }
                 let next = RouteHop {
                     via,
@@ -9430,6 +9384,7 @@ impl State {
         let payload = Payload::AppText {
             channel: channel.clone(),
             text: message,
+            sent_at_ms: outbox::now_ms()?,
         };
         payload.validate()?;
         let (_, app_summary) = self
@@ -9457,13 +9412,18 @@ impl State {
         // The owner's own text over one ordinary message goes as several ordinary messages
         // (0.3.23); an app's text never splits and keeps the 512-byte limit.
         if app_channel.is_none()
-            && let Payload::Text { text, reply } = &payload
+            && let Payload::Text {
+                text,
+                reply,
+                sent_at_ms,
+            } = &payload
             && text.len() > pathweft_core::MAX_TEXT_BYTES
         {
             let text = text.clone();
             let reply = *reply;
+            let sent_at_ms = *sent_at_ms;
             let (summary, _) = self
-                .queue_long_text(to, text, ttl_ms, hops, target, reply)
+                .queue_long_text(to, text, ttl_ms, hops, target, reply, sent_at_ms)
                 .await?;
             return Ok((summary, None));
         }
@@ -9502,11 +9462,6 @@ impl State {
         // it must not run between the encryption and the save (E-26). Nothing below awaits (but the
         // test-only pause).
         let candidate = reply_candidate_of(&payload);
-        if candidate.is_some() && app_channel.is_none() {
-            // A stale version-3 proof is asked about by the `features.rs` job, after this text
-            // has left; this send still goes by today's gate and waits for nothing.
-            self.features_wake.notify_one();
-        }
         let PreparedText {
             mut packet,
             inner,
@@ -10093,12 +10048,7 @@ impl State {
                 }
             }
         }
-        let decision = decide_drop(
-            &inputs,
-            self.mailbox_route_key,
-            self.protected_links,
-            query == DropQuery::Status,
-        );
+        let decision = decide_drop(&inputs, self.mailbox_route_key, query == DropQuery::Status);
         DropResolution {
             source: inputs.source,
             state: decision.state,
@@ -10468,7 +10418,10 @@ impl State {
         let key = self
             .receive_contact(&packet.source)
             .context("mailbox sender has no pinned contact key")?;
-        let opened = self.identity.open_authenticated(key, &packet)?;
+        let Some(opened) = self.open_incoming(key, &packet)? else {
+            page.acknowledge().await?;
+            return Ok(true);
+        };
         if matches!(
             opened,
             Payload::ScopedGroup(_) | Payload::GroupInvitation(_)
@@ -11346,56 +11299,8 @@ impl State {
                 .attempt(id, now, Some(Failure::NoRoute));
         };
         self.outbox.lock().unwrap().attempt(id, now, None)?;
-        if self.protected_links {
-            let handle = match timeout(IO_TIMEOUT, self.open_pinned_hop(hop)).await {
-                Ok(Ok(handle)) => handle,
-                _ => {
-                    return self
-                        .outbox
-                        .lock()
-                        .unwrap()
-                        .note_failure(id, Failure::ConnectFailed);
-                }
-            };
-            if let Some(group) = group
-                && self
-                    .group_exchange_contact(group, entry.packet.destination)
-                    .is_err()
-            {
-                return self
-                    .outbox
-                    .lock()
-                    .unwrap()
-                    .note_failure(id, Failure::RecipientNotPinned);
-            }
-            // D-56: a text of the person takes the route that was set by hand.
-            let at_ms = outbox::now_ms()?;
-            let left = Some(outbox::Left::fixed(at_ms));
-            let (started, left_move) = self
-                .outbox
-                .lock()
-                .unwrap()
-                .begin_transmission_moving(id, at_ms, left)?;
-            if !started {
-                return Ok(());
-            }
-            self.note_left_move(left_move, at_ms, Some(network_view::MoveOver::Fixed));
-            if self
-                .transmit_protected_handle(&entry.packet, hop.via, false, handle)
-                .await
-                .is_err()
-            {
-                self.outbox
-                    .lock()
-                    .unwrap()
-                    .unconfirmed(id, Failure::WriteFailed)?;
-            } else if group.is_some() {
-                self.group_network.sent.fetch_add(1, Ordering::Relaxed);
-            }
-            return Ok(());
-        }
-        let stream = match timeout(IO_TIMEOUT, TcpStream::connect(hop.via)).await {
-            Ok(Ok(stream)) => stream,
+        let handle = match timeout(IO_TIMEOUT, self.open_pinned_hop(hop)).await {
+            Ok(Ok(handle)) => handle,
             _ => {
                 return self
                     .outbox
@@ -11415,6 +11320,7 @@ impl State {
                 .unwrap()
                 .note_failure(id, Failure::RecipientNotPinned);
         }
+        // D-56: a text of the person takes the route that was set by hand.
         let at_ms = outbox::now_ms()?;
         let left = Some(outbox::Left::fixed(at_ms));
         let (started, left_move) = self
@@ -11427,7 +11333,7 @@ impl State {
         }
         self.note_left_move(left_move, at_ms, Some(network_view::MoveOver::Fixed));
         if self
-            .transmit_connected(&entry.packet, hop.via, false, stream)
+            .transmit_protected_handle(&entry.packet, hop.via, false, handle)
             .await
             .is_err()
         {
@@ -11523,8 +11429,8 @@ fn lock_node_state(control: &Path) -> Result<fs::File> {
     Ok(file)
 }
 
-/// The config decides whom the node trusts (pinned contacts, routes, relay and Protected Links
-/// settings). Like SSH's StrictModes, refuse one that another user owns or that the group or others
+/// The config decides whom the node trusts (pinned contacts, routes and relay settings). Like
+/// SSH's StrictModes, refuse one that another user owns or that the group or others
 /// can change (state-at-rest review R-1, PENDING S-14). Checked on the opened file, so it cannot be
 /// swapped between the check and the read. Others may still read it; 0600 is recommended.
 fn check_config_permissions(metadata: &fs::Metadata, path: &Path) -> Result<()> {
@@ -11655,10 +11561,6 @@ impl Config {
     /// Validate settings without opening listeners or interrupting a running node.
     pub fn validate(&self, id: NodeId) -> Result<()> {
         ensure!(
-            self.adapter_socket.is_none() || self.protected_links,
-            "adapter_socket requires protected_links: true"
-        );
-        ensure!(
             self.adapter_socket.as_deref() != Some(self.control_socket.as_path()),
             "adapter_socket must differ from control_socket"
         );
@@ -11709,10 +11611,6 @@ impl Config {
         for link in &self.links {
             if let Some(expected) = link.expected_peer {
                 ensure!(
-                    self.protected_links,
-                    "discovery link expected_peer requires protected_links: true"
-                );
-                ensure!(
                     expected.node_id() != id,
                     "expected_peer must not match this node's own identity"
                 );
@@ -11720,12 +11618,6 @@ impl Config {
         }
         for route in &self.routes {
             if let Some(expected) = route.expected_peer {
-                ensure!(
-                    self.protected_links
-                        || (expected.node_id() == route.destination
-                            && self.contacts.contains(&expected)),
-                    "without Protected Links, the route identity must match its pinned destination"
-                );
                 ensure!(
                     expected.node_id() != id,
                     "expected_peer must not match this node's own identity"
@@ -11945,6 +11837,15 @@ impl Node {
         storage::private_directory(parent)?;
         ensure_dedicated_public_relay(&config, identity.id())?;
         let (control, guard) = bind_private_socket(&config.control_socket).await?;
+        // Clean break (E-132): one marker beside the stores; when it is missing or different,
+        // every node store is deleted together, the folder synced and the marker written last.
+        if storage::start_fresh_node_stores(&config.control_socket, identity.id())? {
+            events(json!({
+                "node": config.name,
+                "event": "saved_state_started_fresh",
+                "details": {},
+            }));
+        }
         let app_socket = if app_access {
             let path = storage::state_path(&config.control_socket, ".app")?;
             Some(
@@ -12261,6 +12162,7 @@ impl Node {
                             Payload::AppText {
                                 channel,
                                 text: message,
+                                sent_at_ms: outbox::now_ms().unwrap_or(0),
                             },
                             3000,
                         )
@@ -12596,72 +12498,6 @@ async fn accepted<T>(
     Ok(None)
 }
 
-async fn handle_legacy_tcp(state: Arc<State>, mut stream: TcpStream) {
-    let result: Result<()> = async {
-        let bytes = timeout(IO_TIMEOUT, wire::read_bytes(&mut stream))
-            .await
-            .context("incoming frame timed out")??;
-        if let Some(body) = bytes.strip_prefix(invitations::PREFIX) {
-            return timeout(
-                IO_TIMEOUT,
-                state.serve_direct_contact_invitation(&mut stream, body),
-            )
-            .await?;
-        }
-        if let Some(body) = bytes.strip_prefix(feednet::PREFIX) {
-            let feeds = state.feed_runtime()?;
-            return feeds.serve_frame(&mut stream, body).await;
-        }
-        if let Some(hello) = bytes.strip_prefix(mailbox::protocol::PREFIX) {
-            let store = state
-                .mailbox
-                .as_ref()
-                .context("mailbox storage is disabled")?;
-            return timeout(
-                mailbox::protocol::EXCHANGE_TIMEOUT,
-                mailbox::protocol::serve(
-                    mailbox::protocol::Transport::Direct(stream),
-                    &state.identity,
-                    store,
-                    hello,
-                ),
-            )
-            .await
-            .context("mailbox exchange timed out")?
-            .map_err(|_| anyhow::anyhow!("mailbox exchange rejected"));
-        }
-        if let Some(hello) = bytes.strip_prefix(mailbox::account::PREFIX) {
-            let store = state
-                .mailbox
-                .as_ref()
-                .context("mailbox storage is disabled")?;
-            let redeemed = timeout(
-                mailbox::protocol::EXCHANGE_TIMEOUT,
-                mailbox::account::serve(
-                    mailbox::protocol::Transport::Direct(stream),
-                    &state.identity,
-                    store,
-                    hello,
-                ),
-            )
-            .await
-            .context("mailbox account exchange timed out")?
-            .map_err(|_| anyhow::anyhow!("mailbox account exchange rejected"))?;
-            if let Some(client_key) = redeemed {
-                state.register_mailbox_route_contact(client_key);
-            }
-            return Ok(());
-        }
-        state.dispatch_network_frame(&bytes).await
-    }
-    .await;
-    if let Err(error) = result
-        && !invitations::is_silent_refusal(&error)
-    {
-        state.record_rejected(&error);
-    }
-}
-
 async fn handle_protected_tcp(
     state: Arc<State>,
     stream: TcpStream,
@@ -12671,7 +12507,7 @@ async fn handle_protected_tcp(
 ) {
     let mut link = match timeout(
         TCP_HANDSHAKE_TIMEOUT,
-        ProtectedStream::accept_responder(stream, state.links.auth_config(None)),
+        ProtectedStream::accept_responder(stream, state.links.auth_config_inbound(None)),
     )
     .await
     {
@@ -12991,7 +12827,14 @@ async fn handle_adapter_conn(
     if let Some(rt) = &state.discovery {
         rt.same_neighbour.lock().unwrap().remove(&attach.slot);
     }
-    let auth_cfg = state.links.auth_config(attach.expected_peer);
+    let auth_cfg = match attach.role {
+        crate::protected::AdapterRole::Initiator => {
+            state.links.auth_config_outbound(attach.expected_peer)
+        }
+        crate::protected::AdapterRole::Responder => {
+            state.links.auth_config_inbound(attach.expected_peer)
+        }
+    };
     let protected = match timeout(
         BLE_HANDSHAKE_TIMEOUT,
         ProtectedStream::handshake_as(stream, attach.role, auth_cfg),
@@ -13249,11 +13092,8 @@ async fn serve(
                 }
             }
         });
-        // E-18: neighbours on the local network, once the host names it. Only over Protected
-        // Links: a stranger who hears the announcement can never get a plain link.
-        if state.protected_links {
-            background_jobs.spawn(state.clone().run_lan(lan_tx));
-        }
+        // E-18: neighbours on the local network, once the host names it.
+        background_jobs.spawn(state.clone().run_lan(lan_tx));
     } else if state.nearby.is_some() {
         // Without discovery Nearby has no neighbours and sends nothing, but what is too old
         // still has to go, from memory and from its file: once now, then slowly.
@@ -13417,20 +13257,6 @@ async fn serve(
         });
     }
     {
-        // Step R2: ask what a contact's app can do and answer when asked (`features.rs`). Its
-        // own short tick: two phones that have just met should know within seconds.
-        let node = state.clone();
-        background_jobs.spawn(async move {
-            loop {
-                let _ = node.features_tick().await;
-                tokio::select! {
-                    _ = sleep(features::FEATURES_TICK) => {},
-                    _ = node.features_wake.notified() => {},
-                }
-            }
-        });
-    }
-    {
         let node = state.clone();
         background_jobs.spawn(async move {
             node.run_pickup().await;
@@ -13453,39 +13279,31 @@ async fn serve(
         while app_jobs.try_join_next().is_some() {}
         while mailbox_jobs.try_join_next().is_some() {}
         tokio::select! {
-            // Legacy links open one connection per frame, so a full set of handlers must not drop
-            // new connections unread (E-11): stop accepting until a handler finishes, and let the
-            // kernel queue them. Protected links keep their connections, and keep their own bound.
             result = async {
                 tokio::select! {
                     result = tcp.accept() => result.map(|(stream, addr)| (stream, addr, None)),
                     Some((stream, addr, lifetime)) = lan_rx.recv() => Ok((stream, addr, Some(lifetime))),
                 }
-            }, if state.protected_links || network_jobs.len() < MAX_NETWORK_HANDLERS => {
+            } => {
                 let Some((stream, addr, lifetime)) = accepted(&state, "network", result, &mut tcp_failing).await? else {
                     continue;
                 };
-                if state.protected_links {
-                    let peer_ip = Some(addr.ip());
-                    // Same per-connection bound as the legacy branch: the handshake permit is
-                    // released after the handshake, so it alone does not bound these tasks. While
-                    // the node is announced on a local network, new connections from one address
-                    // are also limited (E-18).
-                    if network_jobs.len() < MAX_NETWORK_HANDLERS
-                        && state.lan_allows_inbound(peer_ip)
-                        && let Ok(hs_permit) = state.links.try_acquire_handshake(LinkClass::InboundTcp)
-                    {
-                        let state = state.clone();
-                        network_jobs.spawn(async move {
-                            tokio::select! {
-                                biased;
-                                _ = lan::ended(lifetime.clone()) => {},
-                                _ = handle_protected_tcp(state, stream, peer_ip, hs_permit, lifetime) => {},
-                            }
-                        });
-                    }
-                } else if network_jobs.len() < MAX_NETWORK_HANDLERS {
-                    network_jobs.spawn(handle_legacy_tcp(state.clone(), stream));
+                let peer_ip = Some(addr.ip());
+                // The handshake permit is released after the handshake, so it alone does not
+                // bound these tasks. While the node is announced on a local network, new
+                // connections from one address are also limited (E-18).
+                if network_jobs.len() < MAX_NETWORK_HANDLERS
+                    && state.lan_allows_inbound(peer_ip)
+                    && let Ok(hs_permit) = state.links.try_acquire_handshake(LinkClass::InboundTcp)
+                {
+                    let state = state.clone();
+                    network_jobs.spawn(async move {
+                        tokio::select! {
+                            biased;
+                            _ = lan::ended(lifetime.clone()) => {},
+                            _ = handle_protected_tcp(state, stream, peer_ip, hs_permit, lifetime) => {},
+                        }
+                    });
                 }
             },
             Some(start) = mailbox_starts.recv(), if mailbox_jobs.len() < MAX_NETWORK_HANDLERS => {
@@ -13616,7 +13434,55 @@ mod tests {
     mod pair;
     mod slow_link_repro;
     use super::*;
+    use pathweft_core::link::LinkAuthConfig;
     use tokio::net::UnixStream;
+
+    /// A test peer dials a node's listener with an anonymous Protected Link.
+    async fn test_protected_connect(addr: SocketAddr) -> ProtectedStream<TcpStream> {
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        ProtectedStream::connect_initiator(tcp, LinkAuthConfig::anonymous(None))
+            .await
+            .unwrap()
+    }
+
+    async fn test_protected_accept_timeout(
+        listener: &TcpListener,
+        limit: Duration,
+    ) -> ProtectedStream<TcpStream> {
+        let (tcp, _) = timeout(limit, listener.accept()).await.unwrap().unwrap();
+        ProtectedStream::accept_responder(tcp, LinkAuthConfig::anonymous(None))
+            .await
+            .unwrap()
+    }
+
+    async fn test_send_json<T: serde::Serialize>(link: &mut ProtectedStream<TcpStream>, value: &T) {
+        link.send_data(&serde_json::to_vec(value).unwrap())
+            .await
+            .unwrap();
+    }
+
+    async fn test_recv_json<T: serde::de::DeserializeOwned>(
+        link: &mut ProtectedStream<TcpStream>,
+    ) -> T {
+        let bytes = timeout(IO_TIMEOUT, link.recv_data())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    async fn test_recv_json_timeout<T: serde::de::DeserializeOwned>(
+        link: &mut ProtectedStream<TcpStream>,
+        limit: Duration,
+    ) -> T {
+        let bytes = timeout(limit, link.recv_data())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
 
     #[tokio::test]
     async fn ended_query_releases_handshake_permit_before_blocked_reply() {
@@ -13846,7 +13712,7 @@ mod tests {
             feeds: None,
             forward_secrecy: false,
             strict_contacts: Vec::new(),
-            protected_links: false,
+
             public_relay: false,
             adapter_socket: None,
             nearby: false,
@@ -14055,7 +13921,7 @@ mod tests {
             feeds: None,
             forward_secrecy: false,
             strict_contacts: Vec::new(),
-            protected_links: false,
+
             public_relay: false,
             adapter_socket: None,
             nearby: false,
@@ -14199,6 +14065,7 @@ mod tests {
             .seal(
                 b.key,
                 Payload::Text {
+                    sent_at_ms: 0,
                     reply: None,
                     text: "redelivery while blocked".into(),
                 },
@@ -14223,6 +14090,7 @@ mod tests {
             .seal(
                 b.key,
                 Payload::Text {
+                    sent_at_ms: 0,
                     reply: None,
                     text: "forged".into(),
                 },
@@ -14854,7 +14722,11 @@ mod tests {
     async fn e14_followup_blocking_removes_the_issued_label_and_retries_until_the_relay_answers() {
         let (mut relay, a, mut b) = (Peer::new("R"), Peer::new("A"), Peer::new("B"));
         let relay_addr = relay.addr;
-        start_peer_config(&mut relay, |cfg| cfg.mailbox = Some(relay_mailbox_config())).await;
+        start_peer_config(&mut relay, |cfg| {
+            cfg.mailbox = Some(relay_mailbox_config());
+            cfg.public_relay = true;
+        })
+        .await;
         let a_key = a.key;
         let b_start = |cfg: &mut Config| cfg.contacts = vec![a_key];
         start_peer_config(&mut b, b_start).await;
@@ -14954,7 +14826,11 @@ mod tests {
         );
 
         // The relay comes back: the background retry removes the label, with no further request.
-        start_peer_config(&mut relay, |cfg| cfg.mailbox = Some(relay_mailbox_config())).await;
+        start_peer_config(&mut relay, |cfg| {
+            cfg.mailbox = Some(relay_mailbox_config());
+            cfg.public_relay = true;
+        })
+        .await;
         timeout(Duration::from_secs(40), async {
             while contact_label_map(b.node()).await["pending_removals"] != json!([]) {
                 sleep(Duration::from_millis(100)).await;
@@ -14975,7 +14851,11 @@ mod tests {
      {
         let (mut relay, a, mut b) = (Peer::new("R"), Peer::new("A"), Peer::new("B"));
         let relay_addr = relay.addr;
-        start_peer_config(&mut relay, |cfg| cfg.mailbox = Some(relay_mailbox_config())).await;
+        start_peer_config(&mut relay, |cfg| {
+            cfg.mailbox = Some(relay_mailbox_config());
+            cfg.public_relay = true;
+        })
+        .await;
         let a_key = a.key;
         let b_start = |cfg: &mut Config| cfg.contacts = vec![a_key];
         start_peer_config(&mut b, b_start).await;
@@ -15077,7 +14957,11 @@ mod tests {
             Peer::new("B"),
         );
         let relay_addr = relay.addr;
-        start_peer_config(&mut relay, |cfg| cfg.mailbox = Some(relay_mailbox_config())).await;
+        start_peer_config(&mut relay, |cfg| {
+            cfg.mailbox = Some(relay_mailbox_config());
+            cfg.public_relay = true;
+        })
+        .await;
         let keys = vec![a.key, c.key];
         start_peer_config(&mut b, |cfg| cfg.contacts = keys.clone()).await;
         let invite = relay
@@ -15119,7 +15003,11 @@ mod tests {
             .await;
         let error = other.error.unwrap_or_default();
         assert!(error.contains("belongs to another contact"), "{error}");
-        start_peer_config(&mut relay, |cfg| cfg.mailbox = Some(relay_mailbox_config())).await;
+        start_peer_config(&mut relay, |cfg| {
+            cfg.mailbox = Some(relay_mailbox_config());
+            cfg.public_relay = true;
+        })
+        .await;
         // The relay answers, then C is blocked before the map is written.
         let (arrived, release) = (
             Arc::new(tokio::sync::Notify::new()),
@@ -15174,7 +15062,11 @@ mod tests {
             Peer::new("B"),
         );
         let relay_addr = relay.addr;
-        start_peer_config(&mut relay, |cfg| cfg.mailbox = Some(relay_mailbox_config())).await;
+        start_peer_config(&mut relay, |cfg| {
+            cfg.mailbox = Some(relay_mailbox_config());
+            cfg.public_relay = true;
+        })
+        .await;
         let keys = vec![a.key, c.key];
         let b_start = |cfg: &mut Config| cfg.contacts = keys.clone();
         start_peer_config(&mut b, b_start).await;
@@ -15270,7 +15162,11 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let (mut relay, a, mut b) = (Peer::new("R"), Peer::new("A"), Peer::new("B"));
         let relay_addr = relay.addr;
-        start_peer_config(&mut relay, |cfg| cfg.mailbox = Some(relay_mailbox_config())).await;
+        start_peer_config(&mut relay, |cfg| {
+            cfg.mailbox = Some(relay_mailbox_config());
+            cfg.public_relay = true;
+        })
+        .await;
         let a_key = a.key;
         start_peer_config(&mut b, |cfg| cfg.contacts = vec![a_key]).await;
         let invite = relay
@@ -15341,6 +15237,7 @@ mod tests {
         let relay_key = relay.key;
         let relay_addr = relay.addr;
         start_peer_config(&mut relay, |cfg| {
+            cfg.public_relay = true;
             cfg.mailbox = Some(MailboxConfig {
                 max_wait_ms: crate::DEFAULT_WAIT_MS,
                 trusted_wall_clock: true,
@@ -15736,7 +15633,7 @@ mod tests {
         let to = b.id;
         let queued = tokio::spawn(async move {
             state
-                .queue_text(to, Payload::text("raced".into(), None), 60_000, None)
+                .queue_text(to, Payload::text("raced".into(), None, 0), 60_000, None)
                 .await
         });
         timeout(Duration::from_secs(10), arrived.notified())
@@ -15776,7 +15673,7 @@ mod tests {
         let state = a.node().state.clone();
         let packet = state
             .identity
-            .seal(b.key, Payload::text("must not be sent".into(), None))
+            .seal(b.key, Payload::text("must not be sent".into(), None, 0))
             .unwrap();
         let id = packet.id;
         state
@@ -15840,14 +15737,14 @@ mod tests {
         assert_eq!(error, "recipient is outside the app grant");
         // The owner still hears the real reason, and an app's immediate send maps the same way.
         let owner = state
-            .queue_text(b.id, Payload::text("owner".into(), None), 60_000, None)
+            .queue_text(b.id, Payload::text("owner".into(), None, 0), 60_000, None)
             .await
             .unwrap_err()
             .to_string();
         assert!(owner.contains("blocked"), "{owner}");
         let direct = State::hide_block_from_app(
             state
-                .send_text(b.id, Payload::text("x".into(), None), 3000)
+                .send_text(b.id, Payload::text("x".into(), None, 0), 3000)
                 .await,
         )
         .unwrap_err()
@@ -15906,7 +15803,11 @@ mod tests {
             address: Some(relay.addr),
             public_key: relay.key,
         };
-        start_peer_config(&mut relay, |cfg| cfg.mailbox = Some(relay_mailbox_config())).await;
+        start_peer_config(&mut relay, |cfg| {
+            cfg.mailbox = Some(relay_mailbox_config());
+            cfg.public_relay = true;
+        })
+        .await;
         let b_key = b.key;
         let label = Uuid::new_v4();
         let pickup = Identity::generate().unwrap();
@@ -15985,7 +15886,11 @@ mod tests {
             address: Some(relay.addr),
             public_key: relay.key,
         };
-        start_peer_config(&mut relay, |cfg| cfg.mailbox = Some(relay_mailbox_config())).await;
+        start_peer_config(&mut relay, |cfg| {
+            cfg.mailbox = Some(relay_mailbox_config());
+            cfg.public_relay = true;
+        })
+        .await;
         let pickup_key_path = b.dir.0.join("pickup.key");
         let pickup_id = Identity::generate().unwrap();
         storage::save_identity(&pickup_key_path, &pickup_id).unwrap();
@@ -16419,7 +16324,7 @@ mod tests {
             feeds: None,
             forward_secrecy: false,
             strict_contacts: Vec::new(),
-            protected_links: false,
+
             public_relay: false,
             adapter_socket: None,
             nearby: false,
@@ -16581,7 +16486,7 @@ mod tests {
                 feeds: None,
                 forward_secrecy: false,
                 strict_contacts: Vec::new(),
-                protected_links: false,
+
                 public_relay: false,
                 adapter_socket: None,
                 nearby: false,
@@ -16652,12 +16557,14 @@ mod tests {
         node.shutdown().await.unwrap();
         let listener = TcpListener::bind(via).await.unwrap();
         let stranger = tokio::spawn(async move {
+            let _ = rubbish;
             let mut held = Vec::new();
             while let Ok((stream, _)) = listener.accept().await {
-                if rubbish {
-                    let _ = stream.try_write(b"rubbish-not-a-frame-rubbish-not-a-frame");
+                if let Ok(link) =
+                    ProtectedStream::accept_responder(stream, LinkAuthConfig::anonymous(None)).await
+                {
+                    held.push(link);
                 }
-                held.push(stream);
             }
         });
         let restarted = Node::start(
@@ -16698,7 +16605,7 @@ mod tests {
                 nearby: false,
                 forward_secrecy: false,
                 strict_contacts: Vec::new(),
-                protected_links: false,
+
                 public_relay: false,
                 adapter_socket: None,
             },
@@ -16772,14 +16679,8 @@ mod tests {
         let listener = TcpListener::bind(default_listen()).await.unwrap();
         let (directory, node) = test_node(peer.public_key(), listener.local_addr().unwrap()).await;
         let id = queue_text(&node, peer.id()).await;
-        let (mut stream, _) = timeout(IO_TIMEOUT, listener.accept())
-            .await
-            .unwrap()
-            .unwrap();
-        let packet: Envelope = timeout(IO_TIMEOUT, wire::read(&mut stream))
-            .await
-            .unwrap()
-            .unwrap();
+        let mut stream = test_protected_accept_timeout(&listener, IO_TIMEOUT).await;
+        let packet: Envelope = test_recv_json_timeout(&mut stream, IO_TIMEOUT).await;
         assert_eq!(packet.id, id);
         assert!(peer.open(node.state.identity.public_key(), &packet).is_ok());
         wait_for_outbox(&node, id, "in_flight").await;
@@ -16792,14 +16693,8 @@ mod tests {
         .await
         .unwrap();
         wait_for_outbox(&restarted, id, "unconfirmed").await;
-        let (mut query_stream, _) = timeout(IO_TIMEOUT, listener.accept())
-            .await
-            .unwrap()
-            .unwrap();
-        let query: Envelope = timeout(IO_TIMEOUT, wire::read(&mut query_stream))
-            .await
-            .unwrap()
-            .unwrap();
+        let mut query_stream = test_protected_accept_timeout(&listener, IO_TIMEOUT).await;
+        let query: Envelope = test_recv_json_timeout(&mut query_stream, IO_TIMEOUT).await;
         assert_ne!(query.id, id);
         assert_eq!(
             peer.open(owner_key, &query).unwrap(),
@@ -16808,8 +16703,8 @@ mod tests {
         let receipt = peer
             .seal(owner_key, Payload::Receipt { message_id: id })
             .unwrap();
-        let mut incoming = TcpStream::connect(restarted.state.listen).await.unwrap();
-        wire::write(&mut incoming, &receipt).await.unwrap();
+        let mut incoming = test_protected_connect(restarted.state.listen).await;
+        test_send_json(&mut incoming, &receipt).await;
         wait_for_outbox(&restarted, id, "delivered").await;
         wait_counter(&restarted, "receipts", 1).await;
         assert_eq!(restarted.status()["receipts"], 1);
@@ -16833,14 +16728,8 @@ mod tests {
         let listener = TcpListener::bind(default_listen()).await.unwrap();
         let (directory, node) = test_node(peer.public_key(), listener.local_addr().unwrap()).await;
         let id = queue_text(&node, peer.id()).await;
-        let (mut original_stream, _) = timeout(IO_TIMEOUT, listener.accept())
-            .await
-            .unwrap()
-            .unwrap();
-        let original: Envelope = timeout(IO_TIMEOUT, wire::read(&mut original_stream))
-            .await
-            .unwrap()
-            .unwrap();
+        let mut original_stream = test_protected_accept_timeout(&listener, IO_TIMEOUT).await;
+        let original: Envelope = test_recv_json_timeout(&mut original_stream, IO_TIMEOUT).await;
         assert_eq!(original.id, id);
         wait_for_outbox(&node, id, "in_flight").await;
         let owner_key = node.state.identity.public_key();
@@ -16852,26 +16741,13 @@ mod tests {
         .await
         .unwrap();
         wait_for_outbox(&restarted, id, "unconfirmed").await;
-        let (mut query_stream, _) = timeout(IO_TIMEOUT, listener.accept())
-            .await
-            .unwrap()
-            .unwrap();
-        let query: Envelope = timeout(IO_TIMEOUT, wire::read(&mut query_stream))
-            .await
-            .unwrap()
-            .unwrap();
+        let mut query_stream = test_protected_accept_timeout(&listener, IO_TIMEOUT).await;
+        let query: Envelope = test_recv_json_timeout(&mut query_stream, IO_TIMEOUT).await;
         assert_eq!(
             peer.open(owner_key, &query).unwrap(),
             Payload::ReceiptRequest { message_id: id }
         );
-        let (mut retry_stream, _) = timeout(IO_TIMEOUT, listener.accept())
-            .await
-            .unwrap()
-            .unwrap();
-        let retry: Envelope = timeout(IO_TIMEOUT, wire::read(&mut retry_stream))
-            .await
-            .unwrap()
-            .unwrap();
+        let retry: Envelope = test_recv_json_timeout(&mut query_stream, IO_TIMEOUT).await;
         assert_ne!(retry.id, id);
         let Payload::Redelivery { packet } = peer.open(owner_key, &retry).unwrap() else {
             panic!("wrong payload")
@@ -16885,8 +16761,8 @@ mod tests {
         let receipt = peer
             .seal(owner_key, Payload::Receipt { message_id: id })
             .unwrap();
-        let mut incoming = TcpStream::connect(restarted.state.listen).await.unwrap();
-        wire::write(&mut incoming, &receipt).await.unwrap();
+        let mut incoming = test_protected_connect(restarted.state.listen).await;
+        test_send_json(&mut incoming, &receipt).await;
         wait_for_outbox(&restarted, id, "delivered").await;
         let entry = restarted.state.outbox.lock().unwrap().list()["entries"][0].clone();
         assert_eq!(entry["receipt_queries"], 1);
@@ -16907,6 +16783,7 @@ mod tests {
             .seal(
                 other.public_key(),
                 Payload::Text {
+                    sent_at_ms: 0,
                     reply: None,
                     text: "must not enter the inbox".into(),
                 },
@@ -16994,6 +16871,7 @@ mod tests {
                 .send_text(
                     to,
                     Payload::Text {
+                        sent_at_ms: 0,
                         reply: None,
                         text: message,
                     },
@@ -17003,18 +16881,13 @@ mod tests {
         });
         wait_for_connect_retry(&node).await;
         let listener = TcpListener::bind(via).await.unwrap();
-        let (mut stream, _) = timeout(IO_TIMEOUT, listener.accept())
-            .await
-            .unwrap()
-            .unwrap();
-        let packet: Envelope = timeout(IO_TIMEOUT, wire::read(&mut stream))
-            .await
-            .unwrap()
-            .unwrap();
+        let mut stream = test_protected_accept_timeout(&listener, IO_TIMEOUT).await;
+        let packet: Envelope = test_recv_json_timeout(&mut stream, IO_TIMEOUT).await;
         assert_eq!(
             peer.open(node.state.identity.public_key(), &packet)
                 .unwrap(),
             Payload::Text {
+                sent_at_ms: 0,
                 reply: None,
                 text: expected
             }
@@ -17028,8 +16901,8 @@ mod tests {
                 },
             )
             .unwrap();
-        let mut incoming = TcpStream::connect(node.state.listen).await.unwrap();
-        wire::write(&mut incoming, &receipt).await.unwrap();
+        let mut incoming = test_protected_connect(node.state.listen).await;
+        test_send_json(&mut incoming, &receipt).await;
         let result = sending.await.unwrap().unwrap();
         assert_eq!(result["status"], "delivered");
         assert_eq!(result["message_id"], packet.id.to_string());
@@ -17058,6 +16931,7 @@ mod tests {
                 .send_text(
                     peer.id(),
                     Payload::Text {
+                        sent_at_ms: 0,
                         reply: None,
                         text: "expire".into()
                     },
@@ -17094,6 +16968,7 @@ mod tests {
                 .send_text(
                     peer.id(),
                     Payload::Text {
+                        sent_at_ms: 0,
                         reply: None,
                         text: "cancel".into(),
                     },
@@ -17127,6 +17002,7 @@ mod tests {
                 .send_text(
                     peer.id(),
                     Payload::Text {
+                        sent_at_ms: 0,
                         reply: None,
                         text: "once".into(),
                     },
@@ -17134,14 +17010,8 @@ mod tests {
                 )
                 .await
         });
-        let (mut stream, _) = timeout(IO_TIMEOUT, listener.accept())
-            .await
-            .unwrap()
-            .unwrap();
-        let _: Envelope = timeout(IO_TIMEOUT, wire::read(&mut stream))
-            .await
-            .unwrap()
-            .unwrap();
+        let mut stream = test_protected_accept_timeout(&listener, IO_TIMEOUT).await;
+        let _: Envelope = test_recv_json_timeout(&mut stream, IO_TIMEOUT).await;
         assert!(sending.await.unwrap().is_err());
         assert_eq!(node.status()["pending"], 0);
         assert_eq!(node.status()["receipts"], 0);
@@ -17165,6 +17035,7 @@ mod tests {
                 .send_text(
                     peer.id(),
                     Payload::Text {
+                        sent_at_ms: 0,
                         reply: None,
                         text: "cancel me".into(),
                     },
@@ -17172,11 +17043,8 @@ mod tests {
                 )
                 .await
         });
-        let (mut stream, _) = timeout(IO_TIMEOUT, listener.accept())
-            .await
-            .unwrap()
-            .unwrap();
-        let _: Envelope = wire::read(&mut stream).await.unwrap();
+        let mut stream = test_protected_accept_timeout(&listener, IO_TIMEOUT).await;
+        let _: Envelope = test_recv_json_timeout(&mut stream, IO_TIMEOUT).await;
         assert_eq!(node.status()["pending"], 1);
         sending.abort();
         assert!(sending.await.unwrap_err().is_cancelled());
@@ -17211,13 +17079,11 @@ mod tests {
             });
         }
         // Hold every receipt until all control sends are waiting for delivery.
+        // One persistent Protected Link to the same next hop carries every send.
+        let mut stream = test_protected_accept_timeout(&listener, IO_TIMEOUT).await;
         let mut packets = Vec::new();
         for _ in 0..MAX_CONTROL_HANDLERS {
-            let (mut stream, _) = timeout(IO_TIMEOUT, listener.accept())
-                .await
-                .unwrap()
-                .unwrap();
-            packets.push(wire::read::<Envelope, _>(&mut stream).await.unwrap());
+            packets.push(test_recv_json_timeout::<Envelope>(&mut stream, IO_TIMEOUT).await);
         }
         assert_eq!(node.status()["pending"], MAX_CONTROL_HANDLERS);
         for packet in packets {
@@ -17229,8 +17095,8 @@ mod tests {
                     },
                 )
                 .unwrap();
-            let mut stream = TcpStream::connect(node.state.listen).await.unwrap();
-            wire::write(&mut stream, &receipt).await.unwrap();
+            let mut stream = test_protected_connect(node.state.listen).await;
+            test_send_json(&mut stream, &receipt).await;
         }
         timeout(Duration::from_secs(4), async {
             while let Some(reply) = clients.join_next().await {
@@ -17267,11 +17133,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let (mut stream, _) = timeout(IO_TIMEOUT, listener.accept())
-            .await
-            .unwrap()
-            .unwrap();
-        let _: Envelope = wire::read(&mut stream).await.unwrap();
+        let mut stream = test_protected_accept_timeout(&listener, IO_TIMEOUT).await;
+        let _: Envelope = test_recv_json(&mut stream).await;
         let state = node.state.clone();
         timeout(IO_TIMEOUT, node.shutdown()).await.unwrap().unwrap();
         assert!(wire::read::<Response, _>(&mut control).await.is_err());
@@ -17308,7 +17171,7 @@ mod tests {
             feeds: None,
             forward_secrecy: false,
             strict_contacts: Vec::new(),
-            protected_links: false,
+
             public_relay: false,
             adapter_socket: None,
             nearby: false,
@@ -17334,6 +17197,7 @@ mod tests {
         )
         .unwrap();
         let text = |text: &str| Payload::Text {
+            sent_at_ms: 0,
             reply: None,
             text: text.into(),
         };
@@ -17434,7 +17298,7 @@ mod tests {
             feeds: None,
             forward_secrecy: false,
             strict_contacts: Vec::new(),
-            protected_links: false,
+
             public_relay: false,
             adapter_socket: None,
             nearby: false,
@@ -17517,6 +17381,9 @@ mod tests {
             storage::private_directory(&dir.0).unwrap();
             let identity = Identity::generate().unwrap();
             storage::save_identity(&dir.0.join("identity.json"), &identity).unwrap();
+            // Test folders start with the current saved-state marker, as a folder after the
+            // first product start does; the clean-break tests remove it to test a first start.
+            storage::start_fresh_node_stores(&dir.0.join("control.sock"), identity.id()).unwrap();
             // A loopback port that was free and not handed out recently (E-28), for the node to bind.
             let addr = crate::test_ports::free_loopback_addr();
             Self {
@@ -17564,7 +17431,7 @@ mod tests {
                 feeds: None,
                 forward_secrecy: false,
                 strict_contacts: Vec::new(),
-                protected_links: false,
+
                 public_relay: false,
                 adapter_socket: None,
                 nearby: false,
@@ -17597,7 +17464,7 @@ mod tests {
             release
         }
 
-        async fn wait_bound(&self, neighbours: usize) {
+        pub(super) async fn wait_bound(&self, neighbours: usize) {
             let node = self.node();
             timeout(Duration::from_secs(8), async {
                 while node.status()["discovery"]["neighbours"].as_u64().unwrap() < neighbours as u64
@@ -17778,7 +17645,7 @@ mod tests {
             .prepare_text(
                 to.id,
                 key,
-                Payload::text(text.into(), None),
+                Payload::text(text.into(), None, 0),
                 &Destination::Direct,
             )
             .await
@@ -18183,11 +18050,12 @@ mod tests {
             "an idle node with no links connects nowhere"
         );
         let id = queue_text(&node, peer.id()).await;
-        let (mut stream, _) = timeout(Duration::from_secs(5), sink.accept())
+        let mut stream = test_protected_accept_timeout(&sink, Duration::from_secs(5)).await;
+        let bytes = timeout(IO_TIMEOUT, stream.recv_data())
             .await
             .unwrap()
+            .unwrap()
             .unwrap();
-        let bytes = wire::read_bytes(&mut stream).await.unwrap();
         assert!(matches!(
             parse_network_frame(&bytes).unwrap(),
             NetworkFrame::Legacy(packet) if packet.id == id
@@ -18203,28 +18071,21 @@ mod tests {
         let status = node.status();
         assert_eq!(status["discovery"]["enabled"], false);
 
-        // A discovery frame is counted as rejected, exactly as old builds do.
+        // A discovery hello from an unlisted source on a protected link is dropped silently.
         let hello = Frame::Hello {
             link: pathweft_core::discovery::Code([7; 16]),
             heard: Vec::new(),
             powered: true,
         };
-        let mut stream = TcpStream::connect(node.state.listen).await.unwrap();
-        wire::write_bytes(&mut stream, &hello.to_bytes().unwrap())
-            .await
-            .unwrap();
-        timeout(Duration::from_secs(3), async {
-            while node.status()["rejected"] == 0 {
-                sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
+        let mut stream = test_protected_connect(node.state.listen).await;
+        stream.send_data(&hello.to_bytes().unwrap()).await.unwrap();
+        sleep(Duration::from_millis(200)).await;
+        assert_eq!(node.status()["rejected"], 0);
         assert!(!directory.0.join("control.sock.discovery.json").exists());
     }
 
     #[test]
-    fn discovery_counters_of_another_or_older_identity_are_refused_and_left_alone() {
+    fn discovery_counters_of_another_identity_or_version_are_refused_and_left_alone() {
         let directory = TestDirectory(PathBuf::from(format!("/tmp/pw-test-{}", Uuid::new_v4())));
         storage::private_directory(&directory.0).unwrap();
         let config: Config = serde_json::from_value(serde_json::json!({
@@ -18233,16 +18094,17 @@ mod tests {
             "control_socket": directory.0.join("control.sock"),
         }))
         .unwrap();
-        let old_owner = Identity::generate().unwrap();
+        let other_owner = Identity::generate().unwrap();
         let identity = Identity::generate().unwrap();
         let path = directory.0.join("control.sock.discovery.json");
         let bytes = serde_json::to_vec(&CounterFile {
-            version: 1,
-            owner: old_owner.id(),
+            version: storage::version::DISCOVERY,
+            owner: other_owner.id(),
             counters: CounterState::default(),
         })
         .unwrap();
-        storage::write_private_state(&path, old_owner.id(), &bytes, DISCOVERY_STATE_LIMIT).unwrap();
+        storage::write_private_state(&path, other_owner.id(), &bytes, DISCOVERY_STATE_LIMIT)
+            .unwrap();
         let error = DiscoveryRuntime::open(&config, &identity, [])
             .err()
             .unwrap();
@@ -18251,10 +18113,32 @@ mod tests {
             "{error}"
         );
         assert_eq!(std::fs::read(&path).unwrap(), bytes, "never cleared");
+        let wrong_version = serde_json::to_vec(&CounterFile {
+            version: 99,
+            owner: identity.id(),
+            counters: CounterState::default(),
+        })
+        .unwrap();
+        storage::write_private_state(&path, identity.id(), &wrong_version, DISCOVERY_STATE_LIMIT)
+            .unwrap();
+        let error = DiscoveryRuntime::open(&config, &identity, [])
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported discovery state version"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            wrong_version,
+            "never cleared"
+        );
     }
 
     /// S-14 regression (state-at-rest review R-1). The config file is the node's trust root (pinned
-    /// contacts, routes, relay and Protected Links settings). Before the fix it was read without any
+    /// contacts, routes and relay settings). Before the fix it was read without any
     /// check on who could write it (this test failed for mode 620). A config the group or others can
     /// write is now refused; one others can only read is still accepted.
     #[test]
@@ -18516,7 +18400,7 @@ mod tests {
             feeds: None,
             forward_secrecy: false,
             strict_contacts: Vec::new(),
-            protected_links: false,
+
             public_relay: false,
             adapter_socket: None,
             nearby: false,
@@ -18530,6 +18414,56 @@ mod tests {
                 quiet_catchup,
                 false,
                 // delivery check (D-94)
+                None,
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+    }
+
+    /// Start a node that proves its identity by serving a mailbox, for pinned direct routes.
+    async fn start_identity_peer(
+        peer: &mut Peer,
+        contacts: &[&Peer],
+        routes: Vec<Route>,
+        relay: bool,
+        app_access: bool,
+    ) {
+        let config = Config {
+            name: peer.name.clone(),
+            identity: peer.dir.0.join("identity.json"),
+            control_socket: peer.dir.0.join("control.sock"),
+            listen: peer.addr,
+            relay,
+            contacts: contacts.iter().map(|p| p.key).collect(),
+            routes,
+            links: Vec::new(),
+            discovery: false,
+            powered: true,
+            mailbox: Some(crate::mailbox::MailboxConfig {
+                max_wait_ms: 86_400_000,
+                trusted_wall_clock: false,
+                idle_removal_ms: 0,
+            }),
+            pickup: None,
+            mailbox_route: None,
+            mailbox_route_contacts: Vec::new(),
+            feeds: None,
+            forward_secrecy: false,
+            strict_contacts: Vec::new(),
+            public_relay: false,
+            adapter_socket: None,
+            nearby: false,
+        };
+        let events = peer.events.clone();
+        peer.node = Some(
+            Node::start_inner_with(
+                config,
+                Arc::new(move |v| events.lock().unwrap().push(v)),
+                app_access,
+                false,
+                false,
                 None,
                 None,
             )
@@ -18942,19 +18876,17 @@ mod tests {
             .parse()
             .unwrap();
 
-        let (mut stream, _) = timeout(IO_TIMEOUT, listener.accept())
-            .await
-            .unwrap()
-            .unwrap();
-        let original: Envelope = timeout(IO_TIMEOUT, wire::read(&mut stream))
-            .await
-            .unwrap()
-            .unwrap();
+        let mut stream = test_protected_accept_timeout(&listener, IO_TIMEOUT).await;
+        let original: Envelope = test_recv_json_timeout(&mut stream, IO_TIMEOUT).await;
         assert_eq!(original.id, id);
         assert_eq!(original.remaining_hops, 1, "originating decremented 2 -> 1");
         wait_for_outbox(&node, id, "in_flight").await;
 
         let owner_key = node.state.identity.public_key();
+        let sent_at_ms = match peer.open(owner_key, &original).unwrap() {
+            Payload::AppText { sent_at_ms, .. } => sent_at_ms,
+            other => panic!("expected app text, got {other:?}"),
+        };
         node.shutdown().await.unwrap();
         let restarted = Node::start(
             Config::read(&directory.0.join("config.json")).unwrap(),
@@ -18965,14 +18897,8 @@ mod tests {
         wait_for_outbox(&restarted, id, "unconfirmed").await;
 
         // First recovery step: receipt query carries the same 2-hop budget (2 -> 1 on wire).
-        let (mut query_stream, _) = timeout(IO_TIMEOUT, listener.accept())
-            .await
-            .unwrap()
-            .unwrap();
-        let query: Envelope = timeout(IO_TIMEOUT, wire::read(&mut query_stream))
-            .await
-            .unwrap()
-            .unwrap();
+        let mut query_stream = test_protected_accept_timeout(&listener, IO_TIMEOUT).await;
+        let query: Envelope = test_recv_json_timeout(&mut query_stream, IO_TIMEOUT).await;
         assert_eq!(query.remaining_hops, 1, "receipt query decremented 2 -> 1");
         assert_eq!(
             peer.open(owner_key, &query).unwrap(),
@@ -18980,14 +18906,8 @@ mod tests {
         );
 
         // Second recovery step: redelivery outer envelope has 2 -> 1 on wire, inner keeps DEFAULT_HOPS.
-        let (mut retry_stream, _) = timeout(IO_TIMEOUT, listener.accept())
-            .await
-            .unwrap()
-            .unwrap();
-        let retry: Envelope = timeout(IO_TIMEOUT, wire::read(&mut retry_stream))
-            .await
-            .unwrap()
-            .unwrap();
+        // It reuses the persistent link the receipt query opened.
+        let retry: Envelope = test_recv_json_timeout(&mut query_stream, IO_TIMEOUT).await;
         assert_eq!(
             retry.remaining_hops, 1,
             "redelivery outer decremented 2 -> 1"
@@ -19000,6 +18920,7 @@ mod tests {
         assert_eq!(
             peer.open(owner_key, &packet).unwrap(),
             Payload::AppText {
+                sent_at_ms,
                 channel: chat.clone(),
                 text: "redeliver with 2 hops".into(),
             }
@@ -19008,8 +18929,8 @@ mod tests {
         let receipt = peer
             .seal(owner_key, Payload::Receipt { message_id: id })
             .unwrap();
-        let mut incoming = TcpStream::connect(restarted.state.listen).await.unwrap();
-        wire::write(&mut incoming, &receipt).await.unwrap();
+        let mut incoming = test_protected_connect(restarted.state.listen).await;
+        test_send_json(&mut incoming, &receipt).await;
         wait_for_outbox(&restarted, id, "delivered").await;
         let outbox_reply = restarted
             .request_for_app(chat, &[peer.id()], AppOperation::Outbox {})
@@ -19673,7 +19594,8 @@ mod tests {
     // ----- forward secrecy slice 2: hello keys and sessions -----
 
     // E-19: public relays are dedicated devices only (`src/node/tests/public_relay.rs`).
-    mod features;
+    mod clean_break;
+    mod format_version;
     mod group_catchup;
     mod group_chat_order;
     mod group_invite_receipt;
@@ -19694,7 +19616,6 @@ mod tests {
     mod nearby_ask;
     mod network_view;
     mod own_messages;
-    mod peer_features;
     mod personal_chat;
     mod public_relay;
     mod quick_return;
@@ -19707,7 +19628,7 @@ mod tests {
         pub(in crate::node) use super::Peer;
         use super::*;
 
-        fn config(peer: &Peer, contacts: &[&Peer], relay: bool, protected: bool) -> Config {
+        fn config(peer: &Peer, contacts: &[&Peer], relay: bool, _protected: bool) -> Config {
             Config {
                 name: peer.name.clone(),
                 identity: peer.dir.0.join("identity.json"),
@@ -19726,14 +19647,20 @@ mod tests {
                 links: Vec::new(),
                 discovery: false,
                 powered: true,
-                mailbox: None,
+                // A node serving a mailbox proves its identity, so a personal node can be a
+                // pinned invitation endpoint without public_relay.
+                mailbox: (!relay).then_some(crate::mailbox::MailboxConfig {
+                    max_wait_ms: 86_400_000,
+                    trusted_wall_clock: false,
+                    idle_removal_ms: 0,
+                }),
                 pickup: None,
                 mailbox_route: None,
                 mailbox_route_contacts: Vec::new(),
                 feeds: None,
                 forward_secrecy: false,
                 strict_contacts: Vec::new(),
-                protected_links: protected,
+
                 public_relay: relay,
                 adapter_socket: None,
                 nearby: false,
@@ -19748,9 +19675,9 @@ mod tests {
             peer: &mut Peer,
             contacts: &[&Peer],
             relay: bool,
-            protected: bool,
+            _protected: bool,
         ) {
-            let config = config(peer, contacts, relay, protected);
+            let config = config(peer, contacts, relay, _protected);
             let events = peer.events.clone();
             peer.node = Some(
                 Node::start(
@@ -19761,6 +19688,68 @@ mod tests {
                 .unwrap(),
             );
         }
+        pub(in crate::node) async fn start_adapter(
+            peer: &mut Peer,
+            contacts: &[&Peer],
+            relay: bool,
+        ) {
+            let mut config = config(peer, contacts, relay, true);
+            config.discovery = true;
+            config.adapter_socket = Some(peer.dir.0.join("adapter.sock"));
+            config.routes = Vec::new();
+            config.mailbox = None;
+            let events = peer.events.clone();
+            peer.node = Some(
+                Node::start(
+                    config,
+                    Arc::new(move |value| events.lock().unwrap().push(value)),
+                )
+                .await
+                .unwrap(),
+            );
+        }
+
+        pub(in crate::node) fn running(peer: &Peer) -> bool {
+            peer.node.is_some()
+        }
+
+        /// Connect two peers over their private adapter sockets as a Bluetooth link.
+        pub(in crate::node) async fn connect_adapters(a: &Peer, b: &Peer) {
+            use tokio::io::AsyncWriteExt;
+            let attach = async |peer: &Peer, role, slot: SocketAddr| {
+                let mut stream = tokio::net::UnixStream::connect(peer.dir.0.join("adapter.sock"))
+                    .await
+                    .unwrap();
+                let body = serde_json::to_vec(&crate::AdapterAttach {
+                    adapter: 1,
+                    role,
+                    kind: DiscoveryLinkKind::Ble,
+                    slot: slot.to_string(),
+                    expected_peer: None,
+                    transport: None,
+                })
+                .unwrap();
+                stream.write_u32(body.len() as u32).await.unwrap();
+                stream.write_all(&body).await.unwrap();
+                stream
+            };
+            let mut left = attach(
+                a,
+                AdapterRole::Initiator,
+                crate::test_ports::free_loopback_addr(),
+            )
+            .await;
+            let mut right = attach(
+                b,
+                AdapterRole::Responder,
+                crate::test_ports::free_loopback_addr(),
+            )
+            .await;
+            tokio::spawn(async move {
+                let _ = tokio::io::copy_bidirectional(&mut left, &mut right).await;
+            });
+        }
+
         pub(in crate::node) async fn start_as_public_relay_error(peer: &Peer) -> String {
             match Node::start(config(peer, &[], true, true), Arc::new(|_| {})).await {
                 Ok(node) => {
@@ -19784,25 +19773,13 @@ mod tests {
         impl Peer {
             /// Start with manual routes to every given peer, so no discovery is needed.
             pub(super) async fn start_direct(&mut self, peers: &[&Peer], forward_secrecy: bool) {
-                self.start_direct_with(peers, forward_secrecy, false, false)
-                    .await;
-            }
-
-            /// As `start_direct`, with Protected Links on (D-52 catch-up tests).
-            pub(super) async fn start_direct_protected(
-                &mut self,
-                peers: &[&Peer],
-                forward_secrecy: bool,
-            ) {
-                self.start_direct_with(peers, forward_secrecy, true, false)
-                    .await;
+                self.start_direct_with(peers, forward_secrecy, false).await;
             }
 
             pub(super) async fn start_direct_with(
                 &mut self,
                 peers: &[&Peer],
                 forward_secrecy: bool,
-                protected: bool,
                 app_access: bool,
             ) {
                 let routes = peers
@@ -19817,7 +19794,6 @@ mod tests {
                     peers.iter().map(|p| p.key).collect(),
                     routes,
                     forward_secrecy,
-                    protected,
                     app_access,
                 )
                 .await;
@@ -19829,7 +19805,7 @@ mod tests {
                 routes: Vec<Route>,
                 forward_secrecy: bool,
             ) {
-                self.start_custom_with(contacts, routes, forward_secrecy, false, false)
+                self.start_custom_with(contacts, routes, forward_secrecy, false)
                     .await;
             }
 
@@ -19838,7 +19814,6 @@ mod tests {
                 contacts: Vec<PublicKey>,
                 routes: Vec<Route>,
                 forward_secrecy: bool,
-                protected_links: bool,
                 app_access: bool,
             ) {
                 let config = Config {
@@ -19859,7 +19834,6 @@ mod tests {
                     feeds: None,
                     forward_secrecy,
                     strict_contacts: Vec::new(),
-                    protected_links,
                     public_relay: false,
                     adapter_socket: None,
                     nearby: false,
@@ -20661,7 +20635,7 @@ mod tests {
                 feeds: None,
                 forward_secrecy: true,
                 strict_contacts: Vec::new(),
-                protected_links: false,
+
                 public_relay: false,
                 adapter_socket: None,
                 nearby: false,
@@ -21083,7 +21057,7 @@ mod tests {
         async fn adapter_handshake_times_out_when_accepted_peer_sends_nothing() {
             use tokio::io::AsyncWriteExt;
             let mut a = Peer::new("A");
-            a.start_direct_protected(&[], false).await;
+            a.start_direct(&[], false).await;
             let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
             let attach = crate::protected::AdapterAttach {
                 adapter: 1,
@@ -21121,9 +21095,17 @@ mod tests {
             let (mut a, c) = (Peer::new("A"), Peer::new("C"));
             let listener = TcpListener::bind(c.addr).await.unwrap();
             let held = tokio::spawn(async move {
-                let mut streams = Vec::new();
+                let mut links = Vec::new();
                 while let Ok((stream, _)) = listener.accept().await {
-                    streams.push(stream);
+                    let Ok(link) = ProtectedStream::accept_responder(
+                        stream,
+                        pathweft_core::link::LinkAuthConfig::anonymous(None),
+                    )
+                    .await
+                    else {
+                        continue;
+                    };
+                    links.push(link);
                 }
             });
             a.start_direct(&[&c], true).await;
@@ -21234,7 +21216,7 @@ mod tests {
                 &fs::read(a.dir.0.join("control.sock.outbox.json")).unwrap(),
             )
             .unwrap();
-            assert_eq!(file["version"], 6);
+            assert_eq!(file["version"], storage::version::OUTBOX);
             // Restart with the switch off: the hello is dropped before anything can send it.
             a.start_direct(&[&c], false).await;
             assert!(a.outbox_entries().is_empty());
@@ -21242,7 +21224,11 @@ mod tests {
                 &fs::read(a.dir.0.join("control.sock.outbox.json")).unwrap(),
             )
             .unwrap();
-            assert_eq!(file["version"], 4, "back to an ordinary file");
+            assert_eq!(
+                file["version"],
+                storage::version::OUTBOX,
+                "still the one present format"
+            );
             c.start_direct(&[&a], false).await;
             sleep(Duration::from_millis(2500)).await;
             let status = c.node().status();
@@ -21333,27 +21319,24 @@ mod tests {
             assert_eq!(a.node().status()["forward_secrecy"], false);
         }
 
-        // E-41/E-42: both switches are on when the field is absent, an explicit `false` is kept
-        // across a write and a read, and a written config always names them.
+        // E-41/E-42: forward secrecy is on when the field is absent and an explicit `false` is
+        // kept across a write and a read.
         #[test]
         fn the_switches_default_on_and_an_explicit_false_survives_a_written_config() {
             let config = minimal_config();
-            assert!(config.forward_secrecy && config.protected_links);
+            assert!(config.forward_secrecy);
             assert!(!config.discovery);
             let text = serde_json::to_string(&config).unwrap();
             assert!(text.contains(r#""forward_secrecy":true"#));
-            assert!(text.contains(r#""protected_links":true"#));
 
             let mut off = minimal_config();
             off.forward_secrecy = false;
-            off.protected_links = false;
+
             let text = serde_json::to_string(&off).unwrap();
             assert!(text.contains(r#""forward_secrecy":false"#));
-            assert!(text.contains(r#""protected_links":false"#));
             let back = serde_json::from_str::<Config>(&text).unwrap();
-            assert!(!back.forward_secrecy && !back.protected_links);
+            assert!(!back.forward_secrecy);
 
-            // An old file that never named them gets the new default; an explicit value is kept.
             let old = |extra: &str| {
                 serde_json::from_str::<Config>(&format!(
                     r#"{{"name":"n","identity":"i","control_socket":"c"{extra}}}"#
@@ -21361,11 +21344,11 @@ mod tests {
                 .unwrap()
             };
             let absent = old("");
-            assert!(absent.forward_secrecy && absent.protected_links);
-            let explicit = old(r#","forward_secrecy":false,"protected_links":false"#);
-            assert!(!explicit.forward_secrecy && !explicit.protected_links);
+            assert!(absent.forward_secrecy);
+            let explicit = old(r#","forward_secrecy":false"#);
+            assert!(!explicit.forward_secrecy);
             let mixed = old(r#","forward_secrecy":false"#);
-            assert!(!mixed.forward_secrecy && mixed.protected_links);
+            assert!(!mixed.forward_secrecy);
         }
 
         // Forward secrecy slice 3a part 2: `Secure` text messages end to end.

@@ -326,7 +326,7 @@ class PersonActivity : Activity() {
             deleteLabel = getString(R.string.group_actions_delete_contact_menu),
             safetyCode = SafetyCodeMarks.state(this, person),
         )
-        val flow = ContactFlow.status(known?.key, person, NodeController.legacyOneSidedMarks, flowStatus)
+        val flow = ContactFlow.status(known?.key, person, flowStatus)
         val screen = PersonModel.build(pictureInput?.invoke(read.copy(
             oneSided = flow.oneSided, finishing = flow.finishing, waitingForPhone = flow.waitingForPhone)) ?: read.copy(
             oneSided = flow.oneSided, finishing = flow.finishing, waitingForPhone = flow.waitingForPhone), texts)
@@ -368,7 +368,6 @@ class PersonActivity : Activity() {
                 if (!internetTap()) return
                 val setupKey = current.key
                 if (setupKey == null || current.blocked) return
-                clearPendingInternetRevoke(this, setupKey)
                 NodeController.internetAsk("internet_contact_setup", JSONObject().put("public_key", setupKey)) { reply ->
                     ifOpen {
                         if (reply.optBoolean("ok")) {

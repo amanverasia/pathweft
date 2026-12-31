@@ -25,7 +25,7 @@ const PAGE: usize = 100;
 const MOVES: usize = 20;
 /// So many recent outgoing or incoming message IDs are remembered to avoid duplicate rows.
 const MOVE_SEEN: usize = 512;
-const VERSION: u8 = 1;
+const VERSION: u8 = storage::version::NETWORK_VIEW;
 const MAX_FILE_BYTES: usize = 64 * 1024;
 
 /// When each contact last proved that they are there: they answered a search, looked for us, or
@@ -822,6 +822,9 @@ impl State {
                 }
                 if let Some(count) = waiting.get(id) {
                     row["waiting"] = json!(count);
+                }
+                if let Some(note) = self.format_note(*id) {
+                    row["format"] = json!(note);
                 }
                 // 5C (A11): an invitation to them can go over the internet (4.1 rules 1–3).
                 // Shown only when true; no node lock is held here.

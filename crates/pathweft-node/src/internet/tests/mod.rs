@@ -2797,6 +2797,7 @@ async fn real_crypto_loopback_end_to_end_and_forwarding_trap() {
         .seal(
             bob.public_key(),
             Payload::Text {
+                sent_at_ms: 0,
                 reply: None,
                 text: "hello over internet".into(),
             },
@@ -2818,6 +2819,7 @@ async fn real_crypto_loopback_end_to_end_and_forwarding_trap() {
         .seal(
             carol.public_key(),
             Payload::Text {
+                sent_at_ms: 0,
                 reply: None,
                 text: "transit trap".into(),
             },
@@ -2975,6 +2977,7 @@ async fn real_crypto_loopback_end_to_end_and_forwarding_trap() {
     assert_eq!(
         opened,
         Payload::Text {
+            sent_at_ms: 0,
             reply: None,
             text: "hello over internet".into(),
         }
@@ -3065,6 +3068,7 @@ async fn unauthenticated_envelope_cannot_poison_dedup() {
         .seal(
             bob.public_key(),
             Payload::Text {
+                sent_at_ms: 0,
                 reply: None,
                 text: "real payload".into(),
             },
@@ -3217,6 +3221,7 @@ async fn redelivery_deduplicates_inner_message_and_rejects_disallowed_payloads()
         .seal(
             bob.public_key(),
             Payload::Text {
+                sent_at_ms: 0,
                 reply: None,
                 text: "deliver once".into(),
             },
@@ -3307,6 +3312,7 @@ async fn redelivery_deduplicates_inner_message_and_rejects_disallowed_payloads()
         .seal(
             bob.public_key(),
             Payload::AppText {
+                sent_at_ms: 0,
                 channel: crate::node::check::check_channel(),
                 text: "on".into(),
             },
@@ -3334,6 +3340,7 @@ async fn redelivery_deduplicates_inner_message_and_rejects_disallowed_payloads()
         .seal(
             bob.public_key(),
             Payload::AppText {
+                sent_at_ms: 0,
                 channel: "app.chat".parse().unwrap(),
                 text: "disallowed app channel".into(),
             },
@@ -3362,6 +3369,7 @@ async fn redelivery_deduplicates_inner_message_and_rejects_disallowed_payloads()
         .seal(
             carol.public_key(),
             Payload::Text {
+                sent_at_ms: 0,
                 reply: None,
                 text: "for carol".into(),
             },

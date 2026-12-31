@@ -148,8 +148,9 @@ struct Settings {
     discovery: bool,
     #[serde(default = "default_powered")]
     powered: bool,
-    #[serde(default = "default_true")]
-    protected_links: bool,
+    /// Read so that saved settings still load, and ignored: Protected Links is the only mode (E-132).
+    #[serde(default, rename = "protected_links")]
+    _protected_links: serde::de::IgnoredAny,
     /// Experimental forward secrecy (E-42): on unless the saved settings say `false`.
     #[serde(default = "default_true")]
     forward_secrecy: bool,
@@ -241,11 +242,9 @@ impl Settings {
             // `kind: reset` outbox entries (`SavedMessages.parseOutgoing`).
             forward_secrecy: self.forward_secrecy,
             strict_contacts: Vec::new(),
-            protected_links: self.protected_links,
+
             public_relay: false,
-            adapter_socket: self
-                .protected_links
-                .then(|| directory.join(ADAPTER_SOCKET_FILE)),
+            adapter_socket: Some(directory.join(ADAPTER_SOCKET_FILE)),
             nearby: self.nearby,
         }
     }
@@ -836,10 +835,13 @@ impl Bridge {
                     }
                     Ok(result)
                 } else {
-                    pair::remove_pair_records_stopped(directory, request.contact)
-                        .map_err(|_| anyhow::anyhow!("could not remove pairing records"))?;
                     let own = identity(directory)?;
                     let control = directory.join("control.sock");
+                    // The clean break: the marker exists before the first node store is written
+                    // or opened while the node is stopped.
+                    storage::start_fresh_node_stores(&control, own.id())?;
+                    pair::remove_pair_records_stopped(directory, request.contact)
+                        .map_err(|_| anyhow::anyhow!("could not remove pairing records"))?;
                     // Before the node's first start, the block list would otherwise be the only
                     // saved state, which the node takes for lost mailbox ordering state (E-68).
                     pathweft_node::stopped_prepare_ordering(&control, own.id())?;
@@ -890,7 +892,9 @@ impl Bridge {
                         })))
                 } else {
                     let own = identity(directory)?;
-                    let mut list = BlockList::open(&directory.join("control.sock"), own.id())?;
+                    let control = directory.join("control.sock");
+                    storage::start_fresh_node_stores(&control, own.id())?;
+                    let mut list = BlockList::open(&control, own.id())?;
                     if list.contains(&request.contact) && !list.is_local_only(request.contact) {
                         internet::stopped_change(directory, request.contact, false)?;
                     }
@@ -908,8 +912,10 @@ impl Bridge {
                         .block_on(host.node.request(Request::MailboxContactLabels)))
                 } else {
                     let own = identity(directory)?;
+                    let control = directory.join("control.sock");
+                    storage::start_fresh_node_stores(&control, own.id())?;
                     Ok(Response::success(pathweft_node::stopped_contact_labels(
-                        &directory.join("control.sock"),
+                        &control,
                         own.id(),
                     )?))
                 }
@@ -921,7 +927,9 @@ impl Bridge {
                         .block_on(host.node.request(Request::ContactBlocks)))
                 } else {
                     let own = identity(directory)?;
-                    let list = BlockList::open(&directory.join("control.sock"), own.id())?;
+                    let control = directory.join("control.sock");
+                    storage::start_fresh_node_stores(&control, own.id())?;
+                    let list = BlockList::open(&control, own.id())?;
                     Ok(Response::success(json!({"blocked": list.list()})))
                 }
             }
@@ -1305,13 +1313,12 @@ mod tests {
         assert_eq!(call("stop", json!({}))["ok"], true);
     }
 
-    /// E-41/E-42/D-49: settings that do not name `protected_links`, `forward_secrecy` or `discovery`
-    /// get them switched on. A test that needs the plain (legacy) protocol wraps its settings in
-    /// `plain_mode(...)`, which names all three as `false` unless the test sets them itself. Every other
-    /// test runs on the defaults.
+    /// E-42/D-49: settings that do not name `forward_secrecy` or `discovery` get them switched
+    /// on. A test that runs without them wraps its settings in `no_switches(...)`, which names
+    /// both as `false` unless the test sets them itself. Every other test runs on the defaults.
     fn plain_mode(mut settings: Value) -> Value {
         if let Some(object) = settings.as_object_mut() {
-            for key in ["protected_links", "forward_secrecy", "discovery"] {
+            for key in ["forward_secrecy", "discovery"] {
                 object.entry(key).or_insert(json!(false));
             }
         }
@@ -2406,7 +2413,7 @@ mod tests {
             feeds: None,
             forward_secrecy: true,
             strict_contacts: Vec::new(),
-            protected_links: false,
+
             public_relay: false,
             adapter_socket: None,
             nearby: false,
@@ -2501,7 +2508,7 @@ mod tests {
             feeds: None,
             forward_secrecy: false,
             strict_contacts: Vec::new(),
-            protected_links: false,
+
             public_relay: false,
             adapter_socket: None,
             nearby: false,
@@ -2777,22 +2784,24 @@ mod tests {
         let settings: Settings = serde_json::from_str(old).unwrap();
         assert!(settings.links.is_empty() && !settings.powered, "a phone");
         // E-41/E-42/D-49: fields the saved settings never named are on.
-        assert!(settings.discovery && settings.protected_links && settings.forward_secrecy);
+        assert!(settings.discovery && settings.forward_secrecy);
         let config = settings.config(Path::new("/tmp/x"));
         assert!(config.links.is_empty() && !config.powered);
-        assert!(config.discovery && config.protected_links && config.forward_secrecy);
+        assert!(config.discovery && config.forward_secrecy);
         assert_eq!(
             config.adapter_socket,
             Some(Path::new("/tmp/x").join(ADAPTER_SOCKET_FILE))
         );
-        // An explicit false is kept.
-        let off = serde_json::from_str::<Settings>(
-            r#"{"discovery":false,"protected_links":false,"forward_secrecy":false}"#,
-        )
-        .unwrap()
-        .config(Path::new("/tmp/x"));
-        assert!(!off.discovery && !off.protected_links && !off.forward_secrecy);
-        assert!(off.adapter_socket.is_none());
+        // An explicit false is kept; Protected Links and its adapter socket are always on.
+        let off =
+            serde_json::from_str::<Settings>(r#"{"discovery":false,"forward_secrecy":false}"#)
+                .unwrap()
+                .config(Path::new("/tmp/x"));
+        assert!(!off.discovery && !off.forward_secrecy);
+        assert_eq!(
+            off.adapter_socket,
+            Some(Path::new("/tmp/x").join(ADAPTER_SOCKET_FILE))
+        );
         let on = serde_json::from_str::<Settings>(r#"{"discovery":true}"#)
             .unwrap()
             .config(Path::new("/tmp/x"));
@@ -2865,7 +2874,6 @@ mod tests {
         invoke(&mut bridge, &directory.0, "validate", old.clone());
         let status = invoke(&mut bridge, &directory.0, "start", old);
         assert_eq!(status["relay"], true, "a switch saved off counts no more");
-        assert_eq!(status["protected_links"], true);
         assert_eq!(status["forward_secrecy"], true);
         assert_eq!(status["discovery"]["enabled"], true);
         invoke(&mut bridge, &directory.0, "stop", json!({}));
@@ -3529,7 +3537,7 @@ mod tests {
                     feeds: None,
                     forward_secrecy: false,
                     strict_contacts: Vec::new(),
-                    protected_links: false,
+
                     public_relay: false,
                     adapter_socket: None,
                     nearby: false,
@@ -3665,7 +3673,7 @@ mod tests {
             feeds: None,
             forward_secrecy: false,
             strict_contacts: Vec::new(),
-            protected_links: false,
+
             public_relay: false,
             adapter_socket: None,
             nearby: false,
@@ -4043,48 +4051,23 @@ mod tests {
             "start",
             json!({"listen": "127.0.0.1:0"}),
         );
-        assert_eq!(status["protected_links"], true);
         assert_eq!(status["forward_secrecy"], true);
         assert_eq!(status["sessions"]["enabled"], true);
         assert_eq!(status["discovery"]["enabled"], true);
         assert_eq!(status["public_relay"], false);
         assert!(directory.0.join(ADAPTER_SOCKET_FILE).exists());
         invoke(&mut bridge, &directory.0, "stop", json!({}));
-        // With Protected Links explicitly off, no adapter socket is made.
-        let plain = TestDirectory::new();
+
+        // An explicit false in the saved settings is kept for forward secrecy.
         let status = invoke(
             &mut bridge,
-            &plain.0,
+            &directory.0,
             "start",
-            json!({"listen": "127.0.0.1:0", "protected_links": false}),
+            json!({"listen": "127.0.0.1:0", "forward_secrecy": false}),
         );
-        assert_eq!(status["protected_links"], false);
-        assert!(!plain.0.join(ADAPTER_SOCKET_FILE).exists());
-        invoke(&mut bridge, &plain.0, "stop", json!({}));
-
-        // An explicit false in the saved settings is kept, switch by switch.
-        for (key, status_key) in [
-            ("protected_links", "protected_links"),
-            ("forward_secrecy", "forward_secrecy"),
-        ] {
-            let status = invoke(
-                &mut bridge,
-                &directory.0,
-                "start",
-                json!({"listen": "127.0.0.1:0", key: false}),
-            );
-            assert_eq!(status[status_key], false, "{key}");
-            let others = ["protected_links", "forward_secrecy"]
-                .into_iter()
-                .filter(|other| *other != key);
-            for other in others {
-                assert_eq!(
-                    status[other], true,
-                    "{other} stays on when only {key} is off"
-                );
-            }
-            invoke(&mut bridge, &directory.0, "stop", json!({}));
-        }
+        assert_eq!(status["forward_secrecy"], false);
+        assert_eq!(status["discovery"]["enabled"], true);
+        invoke(&mut bridge, &directory.0, "stop", json!({}));
         let status = invoke(
             &mut bridge,
             &directory.0,
@@ -4095,8 +4078,8 @@ mod tests {
         invoke(&mut bridge, &directory.0, "stop", json!({}));
 
         for injected in [
-            json!({"listen": "127.0.0.1:0", "protected_links": true, "public_relay": true}),
-            json!({"listen": "127.0.0.1:0", "protected_links": true, "adapter_socket": "/tmp/evil.sock"}),
+            json!({"listen": "127.0.0.1:0", "public_relay": true}),
+            json!({"listen": "127.0.0.1:0", "adapter_socket": "/tmp/evil.sock"}),
         ] {
             for op in ["validate", "start"] {
                 assert!(
@@ -4115,10 +4098,8 @@ mod tests {
         let directory = TestDirectory::new();
         let a_dir = directory.0.join("a");
         let b_dir = directory.0.join("b");
-        let l_dir = directory.0.join("legacy");
         let mut alice = Bridge::default();
         let mut bob = Bridge::default();
-        let mut legacy = Bridge::default();
 
         let alice_id = invoke(&mut alice, &a_dir, "identity", json!({}));
         let bob_id = invoke(&mut bob, &b_dir, "identity", json!({}));
@@ -4134,7 +4115,6 @@ mod tests {
             plain_mode(json!({
                 "name": "AndroidA",
                 "listen": "127.0.0.1:0",
-                "protected_links": true,
                 "contacts": [bob_key_str],
                 "routes": [{"destination": bob_nid, "via": "127.0.0.1:47101", "expected_peer": null}],
             })),
@@ -4146,14 +4126,11 @@ mod tests {
             plain_mode(json!({
                 "name": "AndroidB",
                 "listen": "127.0.0.1:0",
-                "protected_links": true,
                 "contacts": [alice_key_str],
                 "routes": [{"destination": alice_nid, "via": "127.0.0.1:47102"}],
             })),
         );
-        assert_eq!(status_a["protected_links"], true);
         assert_eq!(status_a["public_relay"], false);
-        assert_eq!(status_b["protected_links"], true);
         assert_eq!(status_b["public_relay"], false);
 
         let sock_a = a_dir.join(ADAPTER_SOCKET_FILE);
@@ -4249,29 +4226,6 @@ mod tests {
             assert!(!raw.windows(bob_nid.len()).any(|w| w == bob_nid.as_bytes()));
         }
 
-        // Legacy unprotected bridge must be refused cleanly at byte 0 without hanging.
-        let alice_listen = status_a["listen"].as_str().unwrap().to_owned();
-        invoke(
-            &mut legacy,
-            &l_dir,
-            "start",
-            json!({
-                "name": "Legacy",
-                "listen": "127.0.0.1:0",
-                "contacts": [alice_key_str],
-                "routes": [{"destination": alice_nid, "via": alice_listen}],
-            }),
-        );
-        let refused = legacy
-            .dispatch(
-                &l_dir,
-                "request",
-                &json!({"command": "send", "to": alice_nid, "message": "unprotected", "timeout_ms": 500}).to_string(),
-            )
-            .unwrap();
-        assert!(!refused.ok, "unprotected peer must be rejected");
-        invoke(&mut legacy, &l_dir, "stop", json!({}));
-
         drop(pipe);
         invoke(&mut alice, &a_dir, "stop", json!({}));
         invoke(&mut bob, &b_dir, "stop", json!({}));
@@ -4293,13 +4247,13 @@ mod tests {
             &mut d1,
             &d1_dir,
             "start",
-            json!({"listen": "127.0.0.1:0", "protected_links": true, "discovery": true, "forward_secrecy": false, "contacts": [d2_key]}),
+            json!({"listen": "127.0.0.1:0", "discovery": true, "forward_secrecy": false, "contacts": [d2_key]}),
         );
         invoke(
             &mut d2,
             &d2_dir,
             "start",
-            json!({"listen": "127.0.0.1:0", "protected_links": true, "discovery": true, "forward_secrecy": false, "contacts": [d1_key]}),
+            json!({"listen": "127.0.0.1:0", "discovery": true, "forward_secrecy": false, "contacts": [d1_key]}),
         );
 
         let (_dcap, dpipe) = spawn_tapped_unix_pipe(
@@ -4369,7 +4323,6 @@ mod tests {
             json!({"listen": "127.0.0.1:0", "contacts": [a_key]}),
         );
         for status in [&a_status, &b_status] {
-            assert_eq!(status["protected_links"], true);
             assert_eq!(status["forward_secrecy"], true);
             assert_eq!(status["discovery"]["enabled"], true);
         }

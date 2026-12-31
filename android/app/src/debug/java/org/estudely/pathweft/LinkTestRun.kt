@@ -58,7 +58,7 @@ internal object LinkTestRun {
             clock(), battery(app))
         val next = Session(limits, run, transport, node, record, clock(), thread)
         try {
-            transport.listen(BleStart(BleLinkMode.Protected("link-test"), central = true))
+            transport.listen(BleStart(BleLinkMode("link-test"), central = true))
         } catch (failure: Exception) {
             thread.quitSafely()
             transport.stop()

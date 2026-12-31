@@ -37,6 +37,8 @@ use crate::{ContactCard, Error, Identity, NodeId, PublicKey, seal_anonymous};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+/// The outer Ask wire is public and checked before its signature verifies (any nearby device can send these
+/// bytes), so it keeps its own version byte; authenticated content carries the shared `FORMAT` instead.
 pub const VERSION: u8 = 1;
 pub const STEP_ASK: u8 = 1;
 pub const STEP_YES: u8 = 2;
@@ -110,7 +112,7 @@ pub fn declined_digest(wire_bytes: &[u8]) -> [u8; 16] {
 pub const MAX_UNSAVED_AGREED: usize = 32;
 const MAX_RECORDS: usize = 1024;
 const MAX_WINDOW_STAMPS: usize = 4096;
-const STATE_VERSION: u8 = 5;
+const STATE_VERSION: u8 = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AskError {

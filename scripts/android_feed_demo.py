@@ -138,7 +138,7 @@ class Relay:
         config = self.root / "relay.json"
         config.write_text(json.dumps({
             "name": "FeedRelay", "identity": str(identity), "control_socket": str(self.socket),
-            "listen": f"127.0.0.1:{self.port}", "protected_links": False, "forward_secrecy": False,
+            "listen": f"127.0.0.1:{self.port}", "forward_secrecy": False,
             "feeds": {"dir": str(self.feed_dir), "serve_neighbours": True, "trusted_wall_clock": True}}))
         with self.log.open("w") as output:
             self.process = subprocess.Popen([str(self.binary), "node", "--config", str(config)],

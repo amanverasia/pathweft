@@ -123,7 +123,7 @@ async fn start_routed(peer: &mut Peer, contacts: &[&Peer], routes_to: &[&Peer]) 
         feeds: None,
         forward_secrecy: true,
         strict_contacts: Vec::new(),
-        protected_links: true,
+
         public_relay: false,
         adapter_socket: None,
         nearby: false,
@@ -982,16 +982,14 @@ async fn the_window_of_eight_is_shared_by_the_contact_and_the_group_only_path() 
 
 fn response(challenge: Uuid) -> GroupMessageCapability {
     GroupMessageCapability {
-        version: GroupMessageCapability::VERSION,
         challenge,
         response: true,
     }
 }
 
-/// Finding 1: the scoped challenge and support state is keyed by (group, peer) and kept apart from
-/// the contact path's per-peer state.
+/// Finding 1: the scoped challenge and support state is keyed by (group, peer) and bounded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scoped_support_is_per_group_apart_from_the_contact_path_and_bounded() {
+async fn scoped_support_is_per_group_and_bounded() {
     let owner = Peer::new("owner");
     let runtime = bare_runtime(&owner);
     let (first, second, peer) = (sender(1), sender(2), sender(3));
@@ -1002,15 +1000,6 @@ async fn scoped_support_is_per_group_apart_from_the_contact_path_and_bounded() {
             .accept_scoped_response(second, peer, &response(challenge))
             .is_none()
     );
-    // A contact-path challenge and answer are another table.
-    let contact = runtime.probe(peer).unwrap();
-    assert!(
-        runtime
-            .accept_scoped_response(first, peer, &response(contact))
-            .is_none()
-    );
-    // Support learned as a pinned contact does not carry over.
-    runtime.assume_supported(peer);
     assert!(!runtime.supports_scoped(first, peer));
     // The right group, the right challenge: accepted once, for that group only.
     assert!(
@@ -1047,14 +1036,11 @@ async fn scoped_support_is_per_group_apart_from_the_contact_path_and_bounded() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn support_learned_as_a_contact_does_not_open_the_group_only_path() {
+async fn ignoring_scoped_probes_keeps_the_group_only_path_closed() {
     let t = scoped_ready().await;
-    // C ignores every probe, so there is no scoped answer. B holds contact-path support for C,
-    // as if C had been pinned before.
+    // C ignores every probe, so there is no scoped answer.
     mute(&t.c);
-    t.b.node().state.groupmsg.assume_supported(t.c.id);
-    // This test checks that contact-path support never opens the group-only path; clear any
-    // scoped support automatic catch-up probing may have learned first.
+    // Clear any scoped support automatic catch-up probing may have learned first.
     t.b.node()
         .state
         .groupmsg

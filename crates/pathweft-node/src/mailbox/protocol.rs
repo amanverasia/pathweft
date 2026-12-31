@@ -99,6 +99,7 @@ impl Channel<'_> {
 /// TCP connects directly on one handoff. A discovered circuit sends the same
 /// protected messages as individually bounded datagrams.
 pub(crate) enum Transport<'a> {
+    #[allow(dead_code)] // Tests use a plain TCP fixture.
     Direct(TcpStream),
     Protected(Box<crate::protected::ProtectedStream<TcpStream>>),
     Discovered(Circuit<'a>),
@@ -480,6 +481,7 @@ mod tests {
             .seal(
                 recipient.public_key(),
                 Payload::Text {
+                    sent_at_ms: 0,
                     reply: None,
                     text: text.clone(),
                 },
@@ -491,7 +493,11 @@ mod tests {
         assert_eq!(opened.remaining_hops, DEFAULT_HOPS - 2);
         assert_eq!(
             recipient.open(sender.public_key(), &opened).unwrap(),
-            Payload::Text { reply: None, text }
+            Payload::Text {
+                sent_at_ms: 0,
+                reply: None,
+                text
+            }
         );
         assert!(deposit.copy.open(&recipient, Uuid::new_v4(), 1, 1).is_err());
 
@@ -747,6 +753,7 @@ mod tests {
             .seal(
                 owner.public_key(),
                 Payload::Text {
+                    sent_at_ms: 0,
                     reply: None,
                     text: "hello".into(),
                 },

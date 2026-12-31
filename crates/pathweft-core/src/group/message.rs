@@ -19,14 +19,14 @@ use crate::{Identity, NodeId, PublicKey};
 
 use super::GroupId;
 
-pub const MESSAGE_VERSION: u8 = 1;
+pub const MESSAGE_VERSION: u8 = 2;
 pub const MAX_SEEN: usize = 4;
 pub const MAX_LOG_TIPS: usize = 8;
 pub const MAX_GROUP_TEXT_BYTES: usize = 512;
 pub const SALT_BYTES: usize = 16;
 pub const SIGNATURE_BYTES: usize = 64;
 /// `1 + 1 + 32 + 32 + 8 + 1 + 4 * 16 + 1 + 8 * 8 + 32` (§2 size budget).
-pub const MAX_HEADER_BYTES: usize = 236;
+pub const MAX_HEADER_BYTES: usize = 244;
 /// A retract or a stub: the largest header plus its signature.
 pub const MAX_SIGNED_BYTES: usize = MAX_HEADER_BYTES + SIGNATURE_BYTES;
 /// The largest message: signed bytes, salt, the length field and 512 bytes of text.
@@ -36,9 +36,9 @@ const KIND_MESSAGE: u8 = 1;
 const KIND_RETRACT: u8 = 2;
 /// Bytes before the variable parts: version, kind, group, author, sequence number.
 const FIXED_BYTES: usize = 2 + 32 + 32 + 8;
-const SIGN_DOMAIN: &[u8] = b"pathweft/group-msg/v1";
-const ID_DOMAIN: &[u8] = b"pathweft/group-msg-id/v1\0";
-const TEXT_DOMAIN: &[u8] = b"pathweft/group-msg-text/v1\0";
+const SIGN_DOMAIN: &[u8] = b"pathweft/group-msg/v2";
+const ID_DOMAIN: &[u8] = b"pathweft/group-msg-id/v2\0";
+const TEXT_DOMAIN: &[u8] = b"pathweft/group-msg-text/v2\0";
 
 /// `SHA-256(b"pathweft/group-msg-id/v1\0" || M)`.
 pub type MessageId = [u8; 32];
@@ -105,6 +105,9 @@ pub struct Header {
     pub group: GroupId,
     pub author: NodeId,
     pub seq: u64,
+    /// The sender's clock when the author pressed Send, in Unix milliseconds. Signed with the
+    /// rest of the header; never used for order, expiry or deduplication.
+    pub sent_at_ms: u64,
     pub seen: Vec<MessageFingerprint>,
     pub log_tips: Vec<LogTip>,
     pub body: HeaderBody,
@@ -186,6 +189,7 @@ impl Header {
         bytes.extend_from_slice(&self.group);
         bytes.extend_from_slice(&self.author.0);
         bytes.extend_from_slice(&self.seq.to_be_bytes());
+        bytes.extend_from_slice(&self.sent_at_ms.to_be_bytes());
         bytes.push(self.seen.len() as u8);
         for fingerprint in &self.seen {
             bytes.extend_from_slice(fingerprint);
@@ -215,6 +219,7 @@ impl Header {
         let group: GroupId = fixed[2..34].try_into().expect("fixed length");
         let author = NodeId(fixed[34..66].try_into().expect("fixed length"));
         let seq = u64::from_be_bytes(fixed[66..74].try_into().expect("fixed length"));
+        let sent_at_ms = u64::from_be_bytes(take_array(input)?);
         if group == [0; 32] {
             return Err(MessageError::ZeroGroup);
         }
@@ -259,6 +264,7 @@ impl Header {
             group,
             author,
             seq,
+            sent_at_ms,
             seen,
             log_tips,
             body,
@@ -361,11 +367,27 @@ impl GroupMessage {
         salt: [u8; SALT_BYTES],
         text: &str,
     ) -> Result<Self, MessageError> {
+        Self::sign_at(signer, group, seq, seen, log_tips, salt, text, 1)
+    }
+
+    /// Sign a message with the sender's clock (Unix milliseconds). Production uses this.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_at(
+        signer: &Identity,
+        group: GroupId,
+        seq: u64,
+        seen: &[MessageFingerprint],
+        log_tips: &[LogTip],
+        salt: [u8; SALT_BYTES],
+        text: &str,
+        sent_at_ms: u64,
+    ) -> Result<Self, MessageError> {
         check_bytes(text.as_bytes())?;
         let header = Header {
             group,
             author: signer.id(),
             seq,
+            sent_at_ms,
             seen: seen.to_vec(),
             log_tips: log_tips.to_vec(),
             body: HeaderBody::Message {
@@ -525,10 +547,24 @@ impl Retract {
         log_tips: &[LogTip],
         target: MessageId,
     ) -> Result<Self, MessageError> {
+        Self::sign_at(signer, group, seq, seen, log_tips, target, 1)
+    }
+
+    /// Sign a retract with the sender's clock (Unix milliseconds).
+    pub fn sign_at(
+        signer: &Identity,
+        group: GroupId,
+        seq: u64,
+        seen: &[MessageFingerprint],
+        log_tips: &[LogTip],
+        target: MessageId,
+        sent_at_ms: u64,
+    ) -> Result<Self, MessageError> {
         let header = Header {
             group,
             author: signer.id(),
             seq,
+            sent_at_ms,
             seen: seen.to_vec(),
             log_tips: log_tips.to_vec(),
             body: HeaderBody::Retract { target },

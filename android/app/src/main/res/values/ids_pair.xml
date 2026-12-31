@@ -16,7 +16,6 @@
     <item name="pair_active_links" type="id" />
     <item name="pair_active_links_title" type="id" />
     <item name="pair_active_links_detail" type="id" />
-    <item name="pair_legacy_link" type="id" />
     <item name="pair_network_off" type="id" />
     <item name="pair_turn_on" type="id" />
     <item name="pair_card_no_code" type="id" />
@@ -41,20 +40,11 @@
     <item name="pair_code" type="id" />
     <item name="pair_message" type="id" />
     <item name="pair_done" type="id" />
-    <item name="pair_show_my_card" type="id" />
     <item name="pair_pending_code" type="id" />
     <item name="pair_pending_cancel" type="id" />
     <item name="pair_ready_open" type="id" />
     <item name="pair_paste_input" type="id" />
     <item name="pair_paste_check" type="id" />
-    <item name="pair_legacy_name" type="id" />
-    <item name="pair_legacy_code" type="id" />
-    <item name="pair_legacy_add" type="id" />
-    <item name="pair_legacy_also" type="id" />
-    <item name="pair_legacy_show_card" type="id" />
-    <item name="pair_legacy_card_qr" type="id" />
-    <item name="pair_legacy_card_copy" type="id" />
-    <item name="pair_legacy_card_close" type="id" />
     <item name="pair_share_note" type="id" />
     <item name="pair_share_send" type="id" />
     <item name="pair_share_copy" type="id" />

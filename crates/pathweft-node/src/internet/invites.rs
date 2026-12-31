@@ -397,15 +397,6 @@ fn claimed_name(text: &str) -> String {
 }
 impl TransportStore {
     pub async fn invite_create(&self, relays: Vec<String>, ttl: u64, now: u64) -> Result<Created> {
-        self.invite_create_with_secret(relays, ttl, true, now).await
-    }
-    pub async fn invite_create_with_secret(
-        &self,
-        relays: Vec<String>,
-        ttl: u64,
-        secret: bool,
-        now: u64,
-    ) -> Result<Created> {
         self.transaction(now, true, move |s, st| {
             ensure!((1..=86400).contains(&ttl), "invite lifetime");
             let id = *(s.random)();
@@ -421,7 +412,7 @@ impl TransportStore {
                 capabilities: s.capabilities(),
                 created: now,
                 expires,
-                secret: secret.then(s.random),
+                secret: Some((s.random)()),
             };
             st.invites.push(Invitation {
                 id,

@@ -80,7 +80,7 @@ class ChatReadRuleTest {
         val pageIncoming = page.incoming!!
         var retainedCalls = 0
         val plan = ChatInbox.planMark(key, emptySet(), pageIncoming.toSet(),
-            migrated = true, sameOwner = true, retainedIncoming = pageIncoming) { retainedCalls++; emptyList() }
+            sameOwner = true, retainedIncoming = pageIncoming) { retainedCalls++; emptyList() }
         assertEquals(0, retainedCalls)
         val seen = ChatInbox.readIds("me", "me", plan.reads)
         assertEquals(ids.toSet(), seen)

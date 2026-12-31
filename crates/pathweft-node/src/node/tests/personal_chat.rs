@@ -15,6 +15,7 @@ impl Chat {
         storage::private_directory(&folder.0).unwrap();
         let (owner, friend) = (Identity::generate().unwrap(), Identity::generate().unwrap());
         storage::save_identity(&folder.0.join("identity.json"), &owner).unwrap();
+        storage::start_fresh_node_stores(&folder.0.join("control.sock"), owner.id()).unwrap();
         Self {
             folder,
             owner,
@@ -37,11 +38,19 @@ impl Chat {
     }
 
     fn receive(&self, node: &Node, text: &str) {
+        self.receive_at(node, text, 0, 1);
+    }
+
+    fn receive_at(&self, node: &Node, text: &str, sent_at_ms: u64, now: u64) {
         let text = text.to_owned();
-        let payload = Payload::Text { reply: None, text };
+        let payload = Payload::Text {
+            sent_at_ms,
+            reply: None,
+            text,
+        };
         let packet = self.friend.seal(self.owner.public_key(), payload).unwrap();
         let mut inbox = node.state.inbox.lock().unwrap();
-        let saved = inbox.accept(&self.owner, self.friend.public_key(), &packet, 1);
+        let saved = inbox.accept(&self.owner, self.friend.public_key(), &packet, now);
         assert!(matches!(saved.unwrap(), Acceptance::New { .. }));
     }
 
@@ -215,5 +224,75 @@ async fn newest_personal_page_carries_its_own_incoming_snapshot_not_later_arriva
     let late = fresh["messages"].as_array().unwrap().last().unwrap()["message_id"].clone();
     assert!(!snapshot_incoming.contains(&late));
     assert!(fresh_incoming.contains(&late));
+    node.shutdown().await.unwrap();
+}
+
+/// E-132: a text sent while the other phone was off arrives an hour later and reports the hour
+/// it was sent; an implausible sender clock is stored but not shown.
+#[tokio::test]
+async fn a_text_sent_an_hour_before_it_arrives_shows_when_it_was_sent() {
+    let chat = Chat::new();
+    let node = chat.start().await;
+    let now = crate::outbox::now_ms().unwrap();
+    let sent = now - 3_600_000;
+    chat.receive_at(&node, "while you were off", sent, now);
+    let page = node.personal_messages(Some(chat.friend.id()), 0).unwrap();
+    let row = &page["messages"][0];
+    assert_eq!(row["sent_at_ms"].as_u64(), Some(sent));
+    assert_eq!(row["received_at_ms"].as_u64(), Some(now));
+    let conversations = node.personal_messages(None, 0).unwrap();
+    assert_eq!(
+        conversations["conversations"][0]["last"]["sent_at_ms"].as_u64(),
+        Some(sent)
+    );
+
+    // Before 1 January 2026 and more than two minutes after arrival: hidden from the app,
+    // while the stamped value itself stays stored.
+    let friend = chat.friend.id();
+    for bad in [storage::SENT_AT_FLOOR_MS - 1, now + 120_001] {
+        let text = format!("bad clock {bad}");
+        let payload = Payload::Text {
+            sent_at_ms: bad,
+            reply: None,
+            text: text.clone(),
+        };
+        let packet = chat.friend.seal(chat.owner.public_key(), payload).unwrap();
+        let saved = node
+            .state
+            .inbox
+            .lock()
+            .unwrap()
+            .accept(&chat.owner, chat.friend.public_key(), &packet, now)
+            .unwrap();
+        let Acceptance::New { sent_at_ms, .. } = saved else {
+            panic!("not new")
+        };
+        assert_eq!(sent_at_ms, bad);
+    }
+    let page = node.personal_messages(Some(friend), 0).unwrap();
+    let rows = page["messages"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["sent_at_ms"].as_u64(), Some(sent));
+    assert!(rows[1].get("sent_at_ms").is_none(), "{}", rows[1]);
+    assert!(rows[2].get("sent_at_ms").is_none(), "{}", rows[2]);
+
+    // The owner's own text keeps its signed sending time, unchanged across a restart.
+    chat.write(&node, "mine").await;
+    let own_row = |node: &Node| {
+        let page = node.personal_messages(Some(friend), 0).unwrap();
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["text"] == "mine")
+            .unwrap()["sent_at_ms"]
+            .as_u64()
+            .unwrap()
+    };
+    let mine = own_row(&node);
+    assert!(mine >= now && mine <= crate::outbox::now_ms().unwrap());
+    node.shutdown().await.unwrap();
+    let node = chat.start().await;
+    assert_eq!(own_row(&node), mine);
     node.shutdown().await.unwrap();
 }

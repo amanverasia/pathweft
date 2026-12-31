@@ -22,19 +22,47 @@ def read_frame(stream):
     return header + exact(stream, size)
 
 
+def read_record(stream):
+    """One Protected Links transport record: 2-byte ciphertext length + ciphertext."""
+    header = exact(stream, 2)
+    size = struct.unpack(">H", header)[0]
+    assert 17 <= size <= 32785, size
+    return header + exact(stream, size)
+
+
+def pump(src, dst):
+    try:
+        while True:
+            chunk = src.recv(4096)
+            if not chunk:
+                break
+            dst.sendall(chunk)
+    except OSError:
+        pass
+    finally:
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
 class DropConfirmation(socketserver.StreamRequestHandler):
-    """Forward the exchange up to the save acknowledgment, then close."""
+    """Forward the protected exchange up to the save acknowledgment, then drop it."""
 
     def handle(self):
-        self.request.settimeout(4)
+        self.request.settimeout(6)
         try:
             with socket.create_connection(self.server.relay, timeout=4) as relay:
-                relay.sendall(read_frame(self.request))  # hello
-                self.request.sendall(read_frame(relay))  # challenge
-                relay.sendall(read_frame(self.request))  # pickup
-                self.request.sendall(read_frame(relay))  # copy
-                read_frame(self.request)  # authenticated save acknowledgment
+                relay.settimeout(6)
+                forward = threading.Thread(target=pump, args=(relay, self.request), daemon=True)
+                forward.start()
+                relay.sendall(exact(self.request, 34))  # Msg 1
+                relay.sendall(exact(self.request, 145))  # Msg 3
+                relay.sendall(read_record(self.request))  # PWM1 hello
+                relay.sendall(read_record(self.request))  # Pickup
+                read_record(self.request)  # Saved acknowledgment, dropped
                 self.server.dropped.set()
+                self.request.close()
         except (OSError, RuntimeError):
             pass
 
@@ -43,17 +71,22 @@ class DropDepositReply(socketserver.StreamRequestHandler):
     """Let the relay finish storing before dropping the sender's reply."""
 
     def handle(self):
-        self.request.settimeout(4)
+        self.request.settimeout(6)
         try:
             with socket.create_connection(self.server.relay, timeout=4) as relay:
-                relay.sendall(read_frame(self.request))  # hello
-                self.request.sendall(read_frame(relay))  # challenge
-                relay.sendall(read_frame(self.request))  # deposit
-                reply = read_frame(relay)
+                relay.settimeout(6)
                 if self.server.forward_replies.is_set():
-                    self.request.sendall(reply)
-                else:
-                    self.server.dropped.set()
+                    forward = threading.Thread(target=pump, args=(self.request, relay), daemon=True)
+                    forward.start()
+                    pump(relay, self.request)
+                    return
+                backward = threading.Thread(target=pump, args=(self.request, relay), daemon=True)
+                backward.start()
+                self.request.sendall(exact(relay, 178))  # Msg 2
+                self.request.sendall(read_record(relay))  # Challenge
+                read_record(relay)  # Deposited reply, dropped
+                self.server.dropped.set()
+                self.request.close()
         except (OSError, RuntimeError):
             pass
 
@@ -91,7 +124,7 @@ class MailboxNetwork(Network):
                 self.identities[name] = self.cli("identity", "new", "--out", self.root / f"{name}.key")
             self.label = self.cli("mailbox", "new-label")["label"]
             self.start("A", contacts=[self.identities["C"]["public_key"]])
-            self.start("B", mailbox={"trusted_wall_clock": True})
+            self.start("B", public_relay=True, mailbox={"trusted_wall_clock": True})
             self.relay = {
                 "address": self.addresses["B"], "public_key": self.identities["B"]["public_key"],
             }
@@ -106,7 +139,7 @@ class MailboxNetwork(Network):
             self.logs[name].close()
         config = {
             "name": name, "identity": f"{name}.key", "control_socket": f"{name}.sock",
-            "listen": self.addresses[name], "protected_links": False, "forward_secrecy": False, **settings,
+            "listen": self.addresses[name], "forward_secrecy": False, **settings,
         }
         path = self.root / f"{name}.json"
         path.write_text(json.dumps(config))
@@ -168,7 +201,7 @@ def demonstrate(binary):
             assert record["copy"]["hops_after_deposit"] == 7
             net.crash("A")
             net.crash("B")
-            net.start("B", mailbox={"trusted_wall_clock": True})
+            net.start("B", public_relay=True, mailbox={"trusted_wall_clock": True})
             net.relay_status(stored=1, retired=0)
             proxy.forward_replies.set()
             net.start_sender()
@@ -257,13 +290,14 @@ class DiscoveredMailboxNetwork(MailboxNetwork):
             raise
 
     def start_relay(self):
-        self.start("B", links=self.links["B"], mailbox={"trusted_wall_clock": True},
+        self.start("B", public_relay=True, links=self.links["B"], mailbox={"trusted_wall_clock": True},
                    mailbox_route_contacts=[self.identities[key]["public_key"] for key in ("sender-route", "pickup")])
 
     def start_discovered_recipient(self):
         self.start("C", links=self.links["C"], contacts=[self.identities["A"]["public_key"]],
                    mailbox_route={"relay_key": self.relay["public_key"], "identity": "pickup.key"},
                    pickup={"relay": self.relay, "identity": "pickup.key", "labels": [self.label]})
+        self.wait_for("C", lambda status: status["discovery"]["neighbours"] == 1)
 
 
 def demonstrate_discovery(binary):

@@ -360,6 +360,7 @@ impl Net {
             .seal(
                 self.nodes[to].ident.public_key(),
                 Payload::Text {
+                    sent_at_ms: 0,
                     reply: None,
                     text: "hi".into(),
                 },
@@ -844,6 +845,7 @@ fn simultaneous_invalidates_with_late_frames_on_x_lose_nothing() {
         .seal(
             net.nodes[1].ident.public_key(),
             Payload::Text {
+                sent_at_ms: 0,
                 reply: None,
                 text: "late-01".into(),
             },
@@ -854,6 +856,7 @@ fn simultaneous_invalidates_with_late_frames_on_x_lose_nothing() {
         .seal(
             net.nodes[0].ident.public_key(),
             Payload::Text {
+                sent_at_ms: 0,
                 reply: None,
                 text: "late-10".into(),
             },
@@ -2757,6 +2760,7 @@ fn legacy_and_discovery_frames_are_classified_and_bounded() {
         .seal(
             b.public_key(),
             Payload::Text {
+                sent_at_ms: 0,
                 reply: None,
                 text: "x".into(),
             },
@@ -3047,6 +3051,7 @@ fn endpoint_accepts_only_hops_sealed_to_it_with_the_right_purpose_and_destinatio
         .seal(
             key3,
             Payload::Text {
+                sent_at_ms: 0,
                 reply: None,
                 text: "again".into(),
             },
@@ -3057,6 +3062,7 @@ fn endpoint_accepts_only_hops_sealed_to_it_with_the_right_purpose_and_destinatio
         .seal(
             net.nodes[1].ident.public_key(),
             Payload::Text {
+                sent_at_ms: 0,
                 reply: None,
                 text: "misdirected".into(),
             },
@@ -3139,6 +3145,7 @@ fn largest_realistic_envelopes_fit_in_a_sealed_hop_frame() {
         .seal(
             b.public_key(),
             Payload::Text {
+                sent_at_ms: 0,
                 reply: None,
                 text: "🌍".repeat(crate::MAX_TEXT_BYTES / 4),
             },
@@ -3492,6 +3499,7 @@ fn burst(net: &mut Net, from: usize, to: usize, count: usize) {
             .seal(
                 net.nodes[to].ident.public_key(),
                 Payload::Text {
+                    sent_at_ms: 0,
                     reply: None,
                     text: format!("burst {i}"),
                 },

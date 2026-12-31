@@ -6,17 +6,18 @@ import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 
 /**
- * An invite link (design 3.3, job step 3): `https://pathweft.com/i#n=<name>&i=<invite body>`.
+ * An invite link: `https://pathweft.com/i#n=<name>&i=<invite body>`.
  *
- * The part after `#` never reaches the website, and the invite body is the payload of the existing
- * invite text, unchanged: no new crypto and no change of the invite format. The name is only a claim
- * by whoever sent the link; nothing here treats it as verified, and callers must not save or show it
- * as fact without the person's own tap. Pure string logic (no Android types), so the JVM tests cover
- * every refused form. Links are never logged anywhere.
+ * The part after `#` never reaches the website, and the invite body is the payload of the signed
+ * internet invite. The name is only a claim by whoever sent the link; nothing here treats it as
+ * verified, and callers must not save or show it as fact without the person's own tap. Pure string
+ * logic (no Android types), so the JVM tests cover every refused form. Links are never logged anywhere.
  */
-internal data class InviteLink(val name: String?, val inviteText: String) {
-    /** The invite body alone, as it stands in the link after `i=`. */
-    val body: String get() = inviteText.removePrefix(QrFrameDecoder.INTERNET_INVITE_PREFIX)
+internal data class InviteLink(val name: String?, val body: String) {
+    /** The full link form. */
+    val inviteText: String get() = toUrl()
+
+    override fun toString(): String = "InviteLink(name=${name != null}, body=<redacted>)"
 
 internal companion object {
     const val PREFIX = "https://pathweft.com/i#"
@@ -24,17 +25,11 @@ internal companion object {
     private val BODY = Regex("[A-Za-z0-9_-]+")
     private val TRIM = charArrayOf('"', '\'', '<', '>', '(', ')', '[', ']', '.', ',', ';', '!', '?', '“', '”')
 
-    /** The link for [inviteText] (the whole existing invite text), with the sender's claimed [name] when given. */
-    fun build(name: String?, inviteText: String): String? {
-        val link = fromInvite(name, inviteText) ?: return null
-        return link.toUrl()
-    }
-
-    /** The parsed link for an existing invite text, or null when the text is not a well-formed invite. */
-    fun fromInvite(name: String?, inviteText: String): InviteLink? {
-        val body = inviteBody(inviteText) ?: return null
+    /** The link for a valid invite [body], with the sender's claimed [name] when given. */
+    fun build(name: String?, body: String): String? {
         val cleaned = name?.let { FeedText.clean(it, Contacts.MAX_NAME) }?.takeIf { it.isNotEmpty() }
-        return InviteLink(cleaned, inviteText)
+        if (!validBody(body)) return null
+        return InviteLink(cleaned, body).toUrl()
     }
 
     /**
@@ -72,10 +67,10 @@ internal companion object {
             }
         }
         val inviteBody = body?.takeIf(::validBody) ?: return null
-        return InviteLink(name, QrFrameDecoder.INTERNET_INVITE_PREFIX + inviteBody)
+        return InviteLink(name, inviteBody)
     }
 
-    /** The first well-formed link token inside a longer pasted or shared message, like [inviteToken] for the old text. */
+    /** The first well-formed link token inside a longer pasted or shared message. */
     fun inMessage(text: String): InviteLink? {
         if (text.length > MAX_PASTED_CHARS) return null
         return text.splitToSequence(' ', '\n', '\r', '\t')
@@ -90,15 +85,9 @@ internal companion object {
         return text.splitToSequence(' ', '\n', '\r', '\t').any { it.trim(*TRIM).startsWith(PREFIX) }
     }
 
-    private fun inviteBody(inviteText: String): String? {
-        if (inviteText.length > QrFrameDecoder.MAX_INTERNET_INVITE_CHARS) return null
-        val body = inviteText.removePrefix(QrFrameDecoder.INTERNET_INVITE_PREFIX)
-        return body.takeIf { body.length == inviteText.length - QrFrameDecoder.INTERNET_INVITE_PREFIX.length && validBody(it) }
-    }
-
     private fun validBody(body: String): Boolean =
         body.isNotEmpty() &&
-            QrFrameDecoder.INTERNET_INVITE_PREFIX.length + body.length <= QrFrameDecoder.MAX_INTERNET_INVITE_CHARS &&
+            PREFIX.length + 2 + body.length <= QrFrameDecoder.MAX_INTERNET_INVITE_CHARS &&
             BODY.matches(body)
 
     internal fun encodeName(value: String): String {

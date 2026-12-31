@@ -9,6 +9,21 @@ use std::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+/// The earliest sending time accepted as 2026-01-01T00:00:00Z. A time before it is treated as
+/// an unset sender clock; the node still stores what the sender signed and only hides it in app
+/// output.
+pub(crate) const SENT_AT_FLOOR_MS: u64 = 1_767_225_600_000;
+/// How far ahead of arrival a sender clock may claim to be before the sending time is hidden.
+const SENT_AT_FUTURE_MS: u64 = 120_000;
+
+/// The sending time to show the app, or `None` when the sender's clock is outside the limits
+/// (before 1 January 2026 or more than 2 minutes after arrival): the app then shows arrival only.
+pub(crate) fn visible_sent_at_ms(sent_at_ms: u64, received_at_ms: u64) -> Option<u64> {
+    (sent_at_ms >= SENT_AT_FLOOR_MS
+        && sent_at_ms <= received_at_ms.saturating_add(SENT_AT_FUTURE_MS))
+    .then_some(sent_at_ms)
+}
+
 pub(crate) fn state_path(control: &Path, suffix: &str) -> Result<PathBuf> {
     let mut name = control
         .file_name()
@@ -16,6 +31,65 @@ pub(crate) fn state_path(control: &Path, suffix: &str) -> Result<PathBuf> {
         .to_os_string();
     name.push(suffix);
     Ok(control.with_file_name(name))
+}
+
+/// Present saved-file format numbers. The clean break (E-132, piece 5) gives every store one
+/// fresh value, higher than any version it read before 0.3.30, so no old file is mistaken for a
+/// present one. A file with any other version starts the store fresh.
+pub(crate) mod version {
+    pub(crate) const OUTBOX: u8 = 16;
+    pub(crate) const INBOX: u8 = 8;
+    pub(crate) const DISCOVERY: u8 = 2;
+    pub(crate) const APPS: u8 = 2;
+    pub(crate) const MAILBOX: u8 = 3;
+    pub(crate) const MAILBOX_CLIENT: u8 = 3;
+    pub(crate) const BLOCKS: u8 = 2;
+    pub(crate) const MAILBOX_DROPS: u8 = 4;
+    pub(crate) const MAILBOX_ADVERTISEMENTS: u8 = 2;
+    pub(crate) const SCOPED_ROUTES: u8 = 2;
+    pub(crate) const NETWORK_VIEW: u8 = 2;
+    pub(crate) const ADMISSION: u8 = 3;
+    pub(crate) const NEARBY_FILE: u8 = 2;
+    pub(crate) const NEARBY_PLAIN: u8 = 2;
+    pub(crate) const CHECK: u8 = 2;
+    pub(crate) const DIRECT: u8 = 3;
+    pub(crate) const ITEMS_INDEX: u32 = 2;
+    pub(crate) const ITEM_KEYS: u8 = 2;
+    pub(crate) const GROUP_RECEIPTS: u8 = 3;
+    pub(crate) const GROUP_INVITE_STAGE: u8 = 3;
+    pub(crate) const CHAT_DELETION: u8 = 2;
+    pub(crate) const PAIR: u32 = 2;
+    pub(crate) const STRICT_CONTACTS: u8 = 2;
+    pub(crate) const SESSIONS: u8 = 7;
+    pub(crate) const HISTORY: u8 = 2;
+    pub(crate) const CHAT_EXTRAS: u8 = 2;
+    pub(crate) const GROUP: u8 = 2;
+    pub(crate) const GROUP_MESSAGES: u8 = 2;
+    pub(crate) const GROUP_OUTBOX: u8 = 2;
+    pub(crate) const FEED: u8 = 1;
+    pub(crate) const FEED_FOLLOW: u8 = 2;
+}
+
+/// True when a saved document's numeric `version` is the present format.
+pub(crate) fn is_present_version(value: &serde_json::Value, current: u64) -> bool {
+    value.get("version").and_then(serde_json::Value::as_u64) == Some(current)
+}
+
+/// Move an old or unknown-format file aside (one fixed `.old` name, replacing an earlier copy)
+/// so the store can start empty. A file that is not a regular file is never followed.
+pub(crate) fn set_aside_old_state(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || meta.is_file() {
+        let mut aside = path.as_os_str().to_os_string();
+        aside.push(".old");
+        let aside = PathBuf::from(aside);
+        let _ = fs::remove_file(&aside);
+        if fs::rename(path, &aside).is_err() {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 fn private_state_file(path: &Path, limit: usize) -> Result<fs::Metadata> {
@@ -643,6 +717,169 @@ pub fn load_identity(path: &Path) -> Result<Identity> {
     Identity::from_seed(*seed).map_err(Into::into)
 }
 
+/// The saved-state format of a node folder. One small marker next to the stores records it;
+/// the clean break (E-132, piece 5) starts any folder whose marker is missing or different fresh.
+pub(crate) const SAVED_STATE_FORMAT: u64 = 1;
+const SAVED_STATE_MARKER_LIMIT: usize = 16;
+
+fn saved_state_marker_path(control: &Path) -> Result<PathBuf> {
+    state_path(control, ".format")
+}
+
+#[derive(PartialEq, Eq)]
+enum SavedStateMarker {
+    Current,
+    Other,
+    Missing,
+}
+
+fn saved_state_marker_state(control: &Path) -> Result<SavedStateMarker> {
+    let path = saved_state_marker_path(control)?;
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SavedStateMarker::Missing);
+        }
+        Err(error) => return Err(error.into()),
+    }
+    private_state_file(&path, SAVED_STATE_MARKER_LIMIT)?;
+    let bytes = read_sized(
+        &mut fs::File::open(&path)?,
+        fs::metadata(&path)?.len(),
+        SAVED_STATE_MARKER_LIMIT,
+    )?;
+    ensure!(
+        bytes.len() <= SAVED_STATE_MARKER_LIMIT,
+        "saved-state marker exceeds size limit"
+    );
+    let text = std::str::from_utf8(&bytes).context("invalid saved-state marker")?;
+    let format: u64 = text.trim().parse().context("invalid saved-state marker")?;
+    Ok(if format == SAVED_STATE_FORMAT {
+        SavedStateMarker::Current
+    } else {
+        SavedStateMarker::Other
+    })
+}
+
+/// Every node store path beside `control`, including group invite/offer stages and their
+/// private temporaries, and the Android internet links/journal and named stopped-setup list.
+/// The identity key, mailbox identity, internet settings and forgotten mark are not in this list.
+fn node_store_paths(control: &Path, owner: NodeId) -> Result<Vec<PathBuf>> {
+    let parent = control
+        .parent()
+        .context("control socket needs a parent directory")?;
+    let mut paths = Vec::new();
+    for suffix in [
+        ".outbox.json",
+        ".inbox.json",
+        ".discovery.json",
+        ".apps.json",
+        ".mailbox.json",
+        ".mailbox-client.json",
+        ".blocks.json",
+        ".blocks-local.json",
+        ".mailbox-drops.json",
+        ".mailbox-advertisements.json",
+        ".group-routes.json",
+        ".reached.json",
+        ".groupstate.json",
+        ".nearby.json",
+        ".item-keys.json",
+        ".group-receipts",
+        ".chat-deletion.json",
+        ".pair-invites.json",
+        ".pair-pending.json",
+        ".pair-finishing.json",
+        ".pair-declines.json",
+        ".pair-forgotten.json",
+        ".sessions",
+        ".groups",
+        ".group-messages",
+        ".group-outbox",
+        ".chat-extras",
+        ".outbox-history",
+        ".inbox-history",
+        ".check",
+        ".items",
+    ] {
+        let path = state_path(control, suffix)?;
+        let temporary = temporary_path(&path, owner);
+        paths.push(temporary);
+        paths.push(path);
+    }
+    let prefix = format!(
+        "{}.group-",
+        control
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("control socket name")?
+    );
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !(name.starts_with(&format!("{prefix}invite-"))
+            || name.starts_with(&format!("{prefix}offer-")))
+        {
+            continue;
+        }
+        if name.ends_with(".json") || name.contains(".json.tmp-") {
+            paths.push(entry.path());
+        }
+    }
+    // Android internet state that points to people: links to contacts and their journal, and
+    // the stopped-setup list. The settings file and the "forgotten" mark stay.
+    let internet = parent.join("internet");
+    paths.push(internet.join("auth"));
+    paths.push(internet.join("journal"));
+    paths.push(internet.join("setup-stopped.json"));
+    paths.push(internet.join("setup-stopped.json.tmp"));
+    Ok(paths)
+}
+
+/// Delete one path (and the private temporary beside it), never following a symlink. A missing
+/// path is fine; any other failure stops the start.
+fn remove_node_store_path(path: &Path) -> Result<bool> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        fs::remove_dir_all(path)?;
+    } else {
+        fs::remove_file(path)?;
+    }
+    Ok(true)
+}
+
+/// The shared clean-break rule for node stores: one marker next to them holds
+/// [SAVED_STATE_FORMAT]. When it is missing or different, delete all node stores together (the
+/// identity key and `.mailbox-identity.json` stay), sync the folder and only then write the
+/// marker atomically. No store contents are read: an unreadable file goes with the rest. A stop
+/// in the middle therefore simply repeats the deletion next start; a failed deletion refuses to
+/// start and writes no marker. Returns true when something was deleted (the caller emits one
+/// `saved_state_started_fresh` event).
+pub fn start_fresh_node_stores(control: &Path, owner: NodeId) -> Result<bool> {
+    if saved_state_marker_state(control)? == SavedStateMarker::Current {
+        return Ok(false);
+    }
+    let parent = control
+        .parent()
+        .context("control socket needs a parent directory")?;
+    let mut deleted = false;
+    for path in node_store_paths(control, owner)? {
+        deleted |= remove_node_store_path(&path)?;
+    }
+    if deleted {
+        fs::File::open(parent)?.sync_all()?;
+    }
+    let marker = saved_state_marker_path(control)?;
+    let bytes = SAVED_STATE_FORMAT.to_string();
+    write_private_state(&marker, owner, bytes.as_bytes(), SAVED_STATE_MARKER_LIMIT)?;
+    Ok(deleted)
+}
+
 /// Files a node keeps next to its control socket that are bound to its identity: the suffixes
 /// are the ones passed to `state_path` by the inbox, outbox, discovery counters, app registry
 /// and mailbox store. A `.tmp-<node id>` suffix marks an interrupted write of the same file.
@@ -789,6 +1026,33 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn sending_times_outside_the_floor_or_too_far_ahead_are_hidden() {
+        // 2026-01-01T00:00:00Z and two minutes after arrival are the limits.
+        assert_eq!(
+            visible_sent_at_ms(SENT_AT_FLOOR_MS - 1, SENT_AT_FLOOR_MS),
+            None
+        );
+        assert_eq!(
+            visible_sent_at_ms(SENT_AT_FLOOR_MS, SENT_AT_FLOOR_MS),
+            Some(SENT_AT_FLOOR_MS)
+        );
+        assert_eq!(
+            visible_sent_at_ms(SENT_AT_FLOOR_MS, SENT_AT_FLOOR_MS - 1),
+            Some(SENT_AT_FLOOR_MS)
+        );
+        let arrived = 1_800_000_000_000;
+        assert_eq!(
+            visible_sent_at_ms(arrived + 120_000, arrived),
+            Some(arrived + 120_000)
+        );
+        assert_eq!(visible_sent_at_ms(arrived + 120_001, arrived), None);
+        assert_eq!(
+            visible_sent_at_ms(arrived - 3_600_000, arrived),
+            Some(arrived - 3_600_000)
+        );
+    }
 
     #[test]
     fn private_files_are_read_without_growing_the_buffer() {

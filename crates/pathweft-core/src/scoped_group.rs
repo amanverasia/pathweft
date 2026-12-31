@@ -1,12 +1,11 @@
 use crate::link::LinkBinding;
-use crate::{Error, Identity, Inner, MAX_PLAINTEXT_BYTES, NodeId, Payload, PublicKey};
+use crate::{Error, FORMAT, Identity, Inner, MAX_PLAINTEXT_BYTES, NodeId, Payload, PublicKey};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 
 const DOMAIN: &[u8] = b"pathweft/group-scoped";
 const LINK_DOMAIN: &[u8] = b"pathweft/group-scoped-link";
-const VERSION: u8 = 1;
 const MAX_BODY_BYTES: usize = MAX_PLAINTEXT_BYTES / 4 * 3;
 
 /// The signing discriminator is explicit. The JSON spelling is used only for wire parsing.
@@ -74,11 +73,18 @@ impl ScopedGroup {
         link: Option<&LinkBinding>,
     ) -> Result<Self, Error> {
         check_body(kind, body)?;
-        let (domain, message) =
-            signed_bytes(group, sender.id(), recipient.node_id(), kind, body, link);
+        let (domain, message) = signed_bytes(
+            FORMAT,
+            group,
+            sender.id(),
+            recipient.node_id(),
+            kind,
+            body,
+            link,
+        );
         let signature = sender.sign(domain, &message)?;
         Ok(Self {
-            version: VERSION,
+            version: FORMAT,
             group_id: group,
             packet_kind: kind,
             body: URL_SAFE_NO_PAD.encode(body),
@@ -107,6 +113,7 @@ impl ScopedGroup {
     ) -> Result<Vec<u8>, Error> {
         let (body, signature) = self.decode()?;
         let (domain, message) = signed_bytes(
+            self.version,
             self.group_id,
             sender.node_id(),
             recipient,
@@ -116,6 +123,9 @@ impl ScopedGroup {
         );
         if !sender.verify(domain, &message, &signature) {
             return Err(Error::Crypto);
+        }
+        if self.version != FORMAT {
+            return Err(Error::FormatMismatch(self.version));
         }
         Ok(body)
     }
@@ -215,7 +225,7 @@ impl ScopedGroup {
     }
 
     fn decode(&self) -> Result<(Vec<u8>, [u8; 64]), Error> {
-        if self.version != VERSION {
+        if self.version == 0 {
             return Err(Error::InvalidEnvelope("unsupported scoped group version"));
         }
         if self.body.len() > MAX_PLAINTEXT_BYTES || self.signature.len() != 86 {
@@ -244,6 +254,7 @@ fn check_body(kind: ScopedGroupKind, body: &[u8]) -> Result<(), Error> {
 }
 
 fn signed_bytes(
+    version: u8,
     group: NodeId,
     sender: NodeId,
     recipient: NodeId,
@@ -252,7 +263,7 @@ fn signed_bytes(
     link: Option<&LinkBinding>,
 ) -> (&'static [u8], Vec<u8>) {
     let mut message = Vec::with_capacity(102 + link.map_or(0, |_| 32) + body.len());
-    message.push(VERSION);
+    message.push(version);
     message.extend_from_slice(group.as_bytes());
     message.extend_from_slice(sender.as_bytes());
     message.extend_from_slice(recipient.as_bytes());
@@ -306,7 +317,7 @@ mod tests {
                 ..signed.clone()
             },
             ScopedGroup {
-                version: 2,
+                version: FORMAT + 1,
                 ..signed.clone()
             },
         ] {
@@ -398,6 +409,7 @@ mod tests {
             piece_count: 1,
             hash: [1; 32],
             expiry_ms: 1_800_000_000_000,
+            sent_at_ms: 0,
             key: [2; 32],
             photo: Some(crate::PhotoMeta {
                 thumbnail_len: 100,
@@ -509,7 +521,6 @@ mod tests {
         let recipient = Identity::generate().unwrap();
         let group = NodeId([5; 32]);
         let capability = Payload::GroupMsgCapability(crate::GroupMessageCapability {
-            version: 1,
             challenge: uuid::Uuid::new_v4(),
             response: false,
         });
@@ -619,11 +630,13 @@ mod tests {
         );
         for outside in [
             Inner::Text {
+                sent_at_ms: 0,
                 id,
                 text: "personal".into(),
                 reply: None,
             },
             Inner::AppText {
+                sent_at_ms: 0,
                 id,
                 channel: "test.app".parse().unwrap(),
                 text: "app".into(),
@@ -632,9 +645,10 @@ mod tests {
             assert!(wrapper.verify_inner(&outside.to_bytes().unwrap()).is_err());
         }
         // A malformed copy is parsed but not judged here: its sender is charged at intake.
-        let malformed = br#"{"kind":"group_msg","id":"6f1b7b9e-6e0e-4f3e-9d0a-3a3c1e1c9f11","group_id":"0505050505050505050505050505050505050505050505050505050505050505","wire":"AAAA"}"#;
+        let malformed = serde_json::to_vec(&serde_json::json!({"version": FORMAT,
+            "kind":"group_msg","id":"6f1b7b9e-6e0e-4f3e-9d0a-3a3c1e1c9f11","group_id":"0505050505050505050505050505050505050505050505050505050505050505","wire":"AAAA"})).unwrap();
         assert!(matches!(
-            wrapper.verify_inner(malformed).unwrap(),
+            wrapper.verify_inner(&malformed).unwrap(),
             Inner::GroupMsg(_)
         ));
         // Anything that does not parse at all is refused.

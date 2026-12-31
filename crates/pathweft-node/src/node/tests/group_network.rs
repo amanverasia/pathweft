@@ -134,8 +134,8 @@ async fn raw(sender: &Peer, recipient: &Peer, payload: Payload) -> Uuid {
 }
 
 async fn send_direct_packet(_sender: &Peer, recipient: &Peer, packet: &Envelope) {
-    let mut connection = TcpStream::connect(recipient.addr).await.unwrap();
-    wire::write(&mut connection, packet).await.unwrap();
+    let mut connection = test_protected_connect(recipient.addr).await;
+    test_send_json(&mut connection, packet).await;
 }
 
 fn batch(group_id: NodeId, event_hex: &str) -> Payload {
@@ -210,7 +210,7 @@ async fn group_network_replacement_refusal_is_local_to_the_introduction_and_surv
             .await
             .unwrap_err()
             .to_string()
-            .contains("no pinned contact key")
+            .contains("group-only peers may send only group-scoped packets")
     );
 
     owner.node().state.add_contact(replacement.key).unwrap();
@@ -641,6 +641,7 @@ async fn group_network_full_outbox_and_offline_log_repaired_after_restart() {
                 .seal(
                     filler.public_key(),
                     Payload::Text {
+                        sent_at_ms: 0,
                         reply: None,
                         text: "filler".into(),
                     },
@@ -821,8 +822,8 @@ async fn raw_hops(sender: &Peer, recipient: &Peer, payload: Payload, hops: u8) -
 }
 
 async fn send_packet(recipient: &Peer, packet: &Envelope) {
-    let mut connection = TcpStream::connect(recipient.addr).await.unwrap();
-    wire::write(&mut connection, packet).await.unwrap();
+    let mut connection = test_protected_connect(recipient.addr).await;
+    test_send_json(&mut connection, packet).await;
 }
 
 fn group_entries(peer: &Peer, to: NodeId) -> Vec<Uuid> {
@@ -969,6 +970,7 @@ async fn group_network_large_publish_leaves_the_reserve_free_for_the_owner() {
             .seal(
                 filler.public_key(),
                 Payload::Text {
+                    sent_at_ms: 0,
                     reply: None,
                     text: "mine".into(),
                 },
@@ -1363,12 +1365,12 @@ async fn receipt_cache_survives_restart_is_private_versioned_and_fair() {
         0o600
     );
     let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(saved["version"], 1);
+    assert_eq!(saved["version"], storage::version::GROUP_RECEIPTS);
 
     // An unknown version, an unknown field and another owner's file are refused.
     let original = fs::read(&path).unwrap();
     for change in [
-        |d: &mut Value| d["version"] = json!(2),
+        |d: &mut Value| d["version"] = json!(99),
         |d: &mut Value| d["extra"] = json!(1),
         |d: &mut Value| d["owner"] = json!(Identity::generate().unwrap().id()),
     ] {
@@ -1886,10 +1888,16 @@ async fn group_network_a_refused_publication_is_sent_later_even_to_a_removed_pee
         .unwrap();
     assert_eq!(owed["peers"][b.id.to_string()].as_array().unwrap().len(), 1);
     let expected = events(&a, group).await;
-    // b comes back and takes the four queued copies. It is no longer a member in a's view, so a
-    // sends it no summary: the owed mark is the only way it learns of its removal.
+    // b comes back and takes the four queued copies. Automatic catch-up may also bring the
+    // removal; the owed copy must still be settled so the mark clears and b ends at the log.
     start(&mut b, &[&a], true).await;
-    wait_log(&b, group, &before_removal).await;
+    timeout(Duration::from_secs(24), async {
+        while events(&b, group).await.len() < before_removal.len() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
     timeout(Duration::from_secs(24), async {
         while !group_entries(&a, b.id).is_empty() {
             sleep(Duration::from_millis(20)).await;
@@ -2213,11 +2221,17 @@ async fn wait_confirmed(peer: &Peer, id: Uuid) {
     .unwrap_or_else(|_| panic!("copy {id} was not confirmed: {}", peer.node().status()));
 }
 
+/// Forget earlier link activity in the test fixture, as if the slow copy were made before it.
+fn clear_activity(peer: &Peer) {
+    peer.node().state.contact_activity.lock().unwrap().clear();
+}
+
 /// E-43: a slow-phase pinned-contact group control copy is resent at once when driven directly,
 /// and its `delivery_confirmed` event names the exact ID.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn group_control_copy_in_the_slow_phase_is_resent_at_once() {
     let (a, b, group) = converged_pair().await;
+    clear_activity(&a);
     let id = slow_control_copy(&a, &b, group).await;
     a.node().state.contact_reconnected(b.id, None, true);
     wait_confirmed(&a, id).await;
@@ -2229,7 +2243,8 @@ async fn group_control_copy_in_the_slow_phase_is_resent_at_once() {
 async fn group_control_copy_new_authenticated_link_resends_at_once() {
     let (a, b, group) = converged_pair().await;
     let state = &a.node().state;
-    // Put the contact on activity cooldown before the slow row exists (legacy link: no bypass).
+    clear_activity(&a);
+    // Put the contact on activity cooldown before the slow row exists (a frame with no link gets no bypass).
     let ping = sealed_receipt(&b, &a);
     state.dispatch_network_frame_on(&ping, None).await.unwrap();
     let id = slow_control_copy(&a, &b, group).await;
@@ -2245,8 +2260,24 @@ async fn group_control_copy_new_authenticated_link_resends_at_once() {
 /// E-43 review: a newly usable direct route bypasses the cooldown and resends the slow copy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn group_control_copy_usable_direct_route_resends_at_once() {
-    let (a, b, group) = converged_pair().await;
+    let (a, mut b, group) = converged_pair().await;
+    b.stop().await;
+    start_peer_config(&mut b, |cfg| {
+        cfg.contacts = vec![a.key];
+        cfg.routes = vec![Route {
+            destination: a.id,
+            via: a.addr,
+            expected_peer: None,
+        }];
+        cfg.mailbox = Some(MailboxConfig {
+            max_wait_ms: crate::DEFAULT_WAIT_MS,
+            trusted_wall_clock: true,
+            idle_removal_ms: crate::DEFAULT_IDLE_REMOVAL_MS,
+        });
+    })
+    .await;
     let state = &a.node().state;
+    clear_activity(&a);
     let ping = sealed_receipt(&b, &a);
     state.dispatch_network_frame_on(&ping, None).await.unwrap();
     let id = slow_control_copy(&a, &b, group).await;
@@ -2269,6 +2300,7 @@ async fn group_control_copy_repeated_payloads_on_one_link_keep_slow_interval() {
     let (a, mut b, group) = converged_pair().await;
     let payloads: Vec<Vec<u8>> = (0..3).map(|_| sealed_receipt(&b, &a)).collect();
     b.stop().await;
+    clear_activity(&a);
     let id = slow_control_copy(&a, &b, group).await;
     let state = &a.node().state;
     let link = LinkContext::new(LinkBinding::for_test(73));
@@ -2317,6 +2349,7 @@ async fn group_control_copy_five_new_links_in_a_minute_give_one_bypass() {
     let (a, mut b, group) = converged_pair().await;
     let payloads: Vec<Vec<u8>> = (0..5).map(|_| sealed_receipt(&b, &a)).collect();
     b.stop().await;
+    clear_activity(&a);
     let id = slow_control_copy(&a, &b, group).await;
     let state = &a.node().state;
     let redeliveries = || {
@@ -2358,6 +2391,7 @@ async fn group_control_copy_five_new_links_in_a_minute_give_one_bypass() {
 async fn group_control_copy_identical_route_does_not_bypass_cooldown() {
     let (a, mut b, group) = converged_pair().await;
     b.stop().await;
+    clear_activity(&a);
     let id = slow_control_copy(&a, &b, group).await;
     let state = &a.node().state;
     let redeliveries = || {

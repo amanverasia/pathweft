@@ -95,7 +95,7 @@ impl TestPeer {
             feeds: None,
             forward_secrecy: false,
             strict_contacts: Vec::new(),
-            protected_links: true,
+
             public_relay: false,
             adapter_socket: None,
             nearby: false,
@@ -271,68 +271,11 @@ async fn manual_abc_forwarding_and_tcp_pool_reuse_with_expected_peer() {
 }
 
 #[tokio::test]
-async fn downgrade_refusal_both_directions_no_fallback_no_hang() {
-    let (mut legacy, mut prot) = (TestPeer::new("legacy"), TestPeer::new("prot"));
+async fn downgrade_refusal_old_plaintext_frames_are_refused() {
+    let mut prot = TestPeer::new("prot");
+    prot.start(|_| {}).await;
 
-    legacy
-        .start(|cfg| {
-            cfg.protected_links = false;
-            cfg.contacts = vec![prot.key];
-            cfg.routes = vec![Route {
-                destination: prot.id,
-                via: prot.addr,
-                expected_peer: None,
-            }];
-        })
-        .await;
-    prot.start(|cfg| {
-        cfg.protected_links = true;
-        cfg.contacts = vec![legacy.key];
-        cfg.routes = vec![Route {
-            destination: legacy.id,
-            via: legacy.addr,
-            expected_peer: None,
-        }];
-    })
-    .await;
-
-    // 1. Legacy -> Protected must fail fast without fallback.
-    let r1 = timeout(
-        Duration::from_secs(2),
-        legacy.node().request(Request::Send {
-            reply: None,
-            to: prot.id,
-            message: "legacy-attempt".into(),
-            timeout_ms: 800,
-            channel: None,
-        }),
-    )
-    .await
-    .expect("legacy -> protected must not hang");
-    assert!(!r1.ok);
-    wait_for("prot rejects legacy stream", || {
-        prot.node().status()["rejected"].as_u64().unwrap() >= 1
-    })
-    .await;
-
-    // 2. Protected -> Legacy must fail fast without fallback.
-    let r2 = timeout(
-        Duration::from_secs(2),
-        prot.node().request(Request::Send {
-            reply: None,
-            to: legacy.id,
-            message: "protected-attempt".into(),
-            timeout_ms: 800,
-            channel: None,
-        }),
-    )
-    .await
-    .expect("protected -> legacy must not hang");
-    assert!(!r2.ok);
-    assert_eq!(prot.node().status()["delivered_texts"], 0);
-    assert_eq!(legacy.node().status()["delivered_texts"], 0);
-
-    // 3. Raw legacy 0x00 frame prefix with stream kept open must be refused immediately at byte 0.
+    // 1. Raw legacy 0x00 frame prefix with stream kept open must be refused immediately at byte 0.
     let mut raw = TcpStream::connect(prot.addr).await.unwrap();
     raw.write_all(&[0x00, 0x00, 0x00, 0x05, b'h', b'e', b'l', b'l', b'o'])
         .await
@@ -343,7 +286,19 @@ async fn downgrade_refusal_both_directions_no_fallback_no_hang() {
         .expect("protected listener must reject 0x00 prefix immediately without waiting");
     assert!(matches!(closed_at_once, Ok(0) | Err(_)));
 
-    legacy.stop().await;
+    // 2. A plaintext JSON frame without the protected handshake is refused too.
+    let mut plain = TcpStream::connect(prot.addr).await.unwrap();
+    plain
+        .write_all(br#"{"t":"hello","link":"00000000-0000-0000-0000-000000000001","heard":[],"powered":true}"#)
+        .await
+        .unwrap();
+    let mut eof = [0_u8; 128];
+    let refused = timeout(Duration::from_millis(500), plain.read(&mut eof))
+        .await
+        .expect("plaintext JSON must not be answered on the protected listener");
+    assert!(matches!(refused, Ok(0) | Err(_)));
+    assert_eq!(prot.node().status()["delivered_texts"], 0);
+
     prot.stop().await;
 }
 
@@ -578,12 +533,182 @@ async fn direct_mailbox_pwm1_and_pma1_over_protected_links_and_peer_mismatch() {
 }
 
 #[tokio::test]
-async fn direct_feed_pwf1_push_and_catchup_over_protected_links() {
-    let (mut relay, mut sub, mut legacy) = (
-        TestPeer::new("feed_relay"),
-        TestPeer::new("feed_sub"),
-        TestPeer::new("feed_legacy"),
+async fn direct_mailbox_accepts_unknown_phone_requests_without_public_relay() {
+    let mut relay = TestPeer::new("M");
+    relay
+        .start(|cfg| {
+            cfg.public_relay = false;
+            cfg.relay = false;
+            cfg.mailbox = Some(MailboxConfig {
+                max_wait_ms: 120_000,
+                trusted_wall_clock: true,
+                idle_removal_ms: crate::DEFAULT_IDLE_REMOVAL_MS,
+            });
+        })
+        .await;
+    assert_eq!(relay.node().status()["public_relay"], false);
+
+    let unknown = Identity::generate().unwrap();
+    let recipient = Identity::generate().unwrap();
+    let label = Uuid::new_v4();
+    let reg = relay
+        .node()
+        .request(Request::RegisterMailbox {
+            label,
+            public_key: recipient.public_key(),
+        })
+        .await;
+    assert!(reg.ok, "{:?}", reg.error);
+    let packet = unknown
+        .seal(
+            recipient.public_key(),
+            pathweft_core::Payload::Text {
+                text: "from an unknown phone".into(),
+                reply: None,
+                sent_at_ms: crate::outbox::now_ms().unwrap(),
+            },
+        )
+        .unwrap();
+    let deposit = crate::mailbox::Deposit::new(
+        MailboxRelay {
+            public_key: relay.key,
+            address: Some(relay.addr),
+        },
+        label,
+        recipient.public_key(),
+        &packet,
+    )
+    .unwrap();
+    // The phone does not know the mailbox before the request: anonymous link handshake.
+    let tcp = TcpStream::connect(relay.addr).await.unwrap();
+    let link = ProtectedStream::connect_initiator(tcp, LinkAuthConfig::anonymous(None))
+        .await
+        .unwrap();
+    let stored = crate::mailbox::protocol::deposit(
+        crate::mailbox::protocol::Transport::Protected(Box::new(link)),
+        &deposit,
+        crate::outbox::now_ms().unwrap() + 120_000,
+        120_000,
+        &|| true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(stored, crate::mailbox::DepositResult::Stored);
+    assert_eq!(relay.node().status()["mailbox"]["stored"], 1);
+    assert_eq!(relay.node().status()["public_relay"], false);
+
+    // The official client pins the mailbox key; a mailbox that is not a public relay still
+    // proves its identity on the handshake.
+    let mut sender = TestPeer::new("S");
+    sender
+        .start(|cfg| {
+            cfg.contacts = vec![recipient.public_key()];
+        })
+        .await;
+    let queued = sender
+        .node()
+        .request(Request::QueueMailbox {
+            reply: None,
+            to: recipient.id(),
+            message: "from the pinned client".into(),
+            relay: MailboxRelay {
+                public_key: relay.key,
+                address: Some(relay.addr),
+            },
+            label,
+            ttl_ms: 60_000,
+            channel: None,
+        })
+        .await;
+    assert!(queued.ok, "{:?}", queued.error);
+    wait_for("mailbox stores the pinned client copy", || {
+        relay.node().status()["mailbox"]["stored"] == 2
+    })
+    .await;
+    assert!(!sender.has_event("link_auth_failed"));
+    assert_eq!(relay.node().status()["public_relay"], false);
+    // Accepting mailbox requests did not make the node a public relay or forward for strangers.
+    assert_eq!(relay.node().status()["forwarded"], 0);
+    sender.stop().await;
+    relay.stop().await;
+}
+
+#[tokio::test]
+async fn personal_mailbox_proves_identity_only_on_accepted_links() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener_addr = listener.local_addr().unwrap();
+    let contact = Identity::generate().unwrap();
+    let mut desktop = TestPeer::new("desk");
+    desktop
+        .start(|cfg| {
+            cfg.public_relay = false;
+            cfg.mailbox = Some(MailboxConfig {
+                max_wait_ms: 120_000,
+                trusted_wall_clock: true,
+                idle_removal_ms: crate::DEFAULT_IDLE_REMOVAL_MS,
+            });
+            cfg.contacts = vec![contact.public_key()];
+            cfg.routes = vec![Route {
+                destination: contact.id(),
+                via: listener_addr,
+                expected_peer: None,
+            }];
+        })
+        .await;
+    let accept = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let link = ProtectedStream::accept_responder(stream, LinkAuthConfig::anonymous(None))
+            .await
+            .unwrap();
+        link.peer_identity()
+    });
+    let send = desktop.node().request(Request::Send {
+        reply: None,
+        to: contact.id(),
+        message: "outgoing".into(),
+        timeout_ms: 500,
+        channel: None,
+    });
+    let (sent, peer_identity) = tokio::join!(timeout(Duration::from_secs(3), send), accept);
+    let _ = sent;
+    assert_eq!(
+        peer_identity.unwrap(),
+        None,
+        "a personal desktop with a mailbox stays anonymous on an outgoing link"
     );
+    // Its pinned client still gets the proof on the link it accepts.
+    let tcp = TcpStream::connect(desktop.addr).await.unwrap();
+    let link =
+        ProtectedStream::connect_initiator(tcp, LinkAuthConfig::anonymous(Some(desktop.key)))
+            .await
+            .expect("a mailbox proves its identity on links it accepts");
+    assert_eq!(link.peer_identity(), Some(desktop.key));
+    desktop.stop().await;
+}
+
+#[tokio::test]
+async fn personal_phone_without_relay_or_mailbox_does_not_prove_an_identity() {
+    let mut phone = TestPeer::new("P");
+    phone
+        .start(|cfg| {
+            cfg.public_relay = false;
+            cfg.mailbox = None;
+        })
+        .await;
+    // A pinned client expects the node's key; an anonymous responder cannot satisfy it.
+    let tcp = TcpStream::connect(phone.addr).await.unwrap();
+    let pinned =
+        ProtectedStream::connect_initiator(tcp, LinkAuthConfig::anonymous(Some(phone.key))).await;
+    assert!(
+        pinned.is_err(),
+        "an anonymous phone must not present 0x01 identity"
+    );
+    phone.stop().await;
+}
+
+#[tokio::test]
+async fn direct_feed_pwf1_push_and_catchup_over_protected_links() {
+    let (mut relay, mut sub) = (TestPeer::new("feed_relay"), TestPeer::new("feed_sub"));
     let pub_dir = relay.dir.path("publisher");
     let card = FeedPublisher::create(&pub_dir, Some("prot-news".into())).unwrap();
 
@@ -697,39 +822,6 @@ async fn direct_feed_pwf1_push_and_catchup_over_protected_links() {
         .collect();
     assert_eq!(posts, vec!["protected push 1", "protected catchup 2"]);
 
-    // 3. Legacy feed client cannot fetch from protected relay.
-    legacy
-        .start(|cfg| {
-            cfg.protected_links = false;
-            cfg.feeds = Some(FeedsConfig {
-                dir: cfg.control_socket.with_file_name("feeds"),
-                neighbours: Vec::new(),
-                trusted_wall_clock: true,
-                sync_from: vec![relay_addr],
-                sync_interval_secs: 30,
-                serve_neighbours: false,
-            });
-        })
-        .await;
-    assert!(
-        legacy
-            .node()
-            .request(Request::FeedFollow {
-                card: card.to_string()
-            })
-            .await
-            .ok
-    );
-    wait_for("legacy feed exchange fails against protected node", || {
-        legacy.node().status()["feeds"]["exchanges_failed"]
-            .as_u64()
-            .unwrap()
-            >= 1
-    })
-    .await;
-    assert_eq!(legacy.node().status()["feeds"]["synced_items"], 0);
-
-    legacy.stop().await;
     late.stop().await;
     sub.stop().await;
     relay.stop().await;
@@ -1442,46 +1534,31 @@ fn config_validation_and_backward_compatibility() {
     let own = Identity::generate().unwrap();
     let other = Identity::generate().unwrap();
 
-    // E-41: a config that never names protected_links gets the new default (on); an explicit
-    // `false` keeps the legacy mode.
+    // Protected Links are unconditional; an old config naming the removed switch is refused.
     let unset: Config =
         serde_json::from_str(r#"{"name":"n","identity":"id.key","control_socket":"control.sock"}"#)
             .unwrap();
-    assert!(unset.protected_links);
     assert!(unset.validate(own.id()).is_ok());
-    let legacy: Config = serde_json::from_str(
+    let old_switch = serde_json::from_str::<Config>(
         r#"{"name":"n","identity":"id.key","control_socket":"control.sock","protected_links":false}"#,
-    )
-    .unwrap();
-    assert!(!legacy.protected_links);
-    assert!(!legacy.public_relay);
-    assert!(legacy.adapter_socket.is_none());
-    assert!(legacy.validate(own.id()).is_ok());
-
-    // adapter_socket requires protected_links: true.
-    let mut cfg = legacy;
-    cfg.adapter_socket = Some(PathBuf::from("adapter.sock"));
-    assert!(cfg.validate(own.id()).is_err());
+    );
+    assert!(old_switch.is_err());
 
     // adapter_socket must differ from control_socket.
-    cfg.protected_links = true;
+    let mut cfg = unset;
+    assert!(cfg.adapter_socket.is_none());
     cfg.adapter_socket = Some(PathBuf::from("control.sock"));
     assert!(cfg.validate(own.id()).is_err());
     cfg.adapter_socket = Some(PathBuf::from("adapter.sock"));
     assert!(cfg.validate(own.id()).is_ok());
 
-    // expected_peer on Route/DiscoveryLink rejected when protected_links is false or self.
+    // expected_peer on Route/DiscoveryLink rejected when it names this node.
     let mut bad_route: Config = serde_json::from_str(&format!(
         r#"{{"name":"n","identity":"i","control_socket":"c","routes":[{{"destination":"{}","via":"127.0.0.1:9000","expected_peer":"{}"}}]}}"#,
         other.id(),
         other.public_key()
     ))
     .unwrap();
-    assert!(bad_route.protected_links);
-    assert!(bad_route.validate(own.id()).is_ok());
-    bad_route.protected_links = false;
-    assert!(bad_route.validate(own.id()).is_err());
-    bad_route.protected_links = true;
     assert!(bad_route.validate(own.id()).is_ok());
     bad_route.routes[0].expected_peer = Some(own.public_key());
     assert!(bad_route.validate(own.id()).is_err());
@@ -1491,7 +1568,7 @@ fn config_validation_and_backward_compatibility() {
     let cfg_path = dir.path("node.json");
     fs::write(
         &cfg_path,
-        r#"{"name":"n","identity":"id.key","control_socket":"c.sock","protected_links":true,"adapter_socket":"a.sock"}"#,
+        r#"{"name":"n","identity":"id.key","control_socket":"c.sock","adapter_socket":"a.sock"}"#,
     )
     .unwrap();
     let loaded = Config::read(&cfg_path).unwrap();
@@ -3112,7 +3189,6 @@ async fn a_low_frame_is_refused_without_a_low_queue() {
 async fn nearby_magic_first_frame_closes_the_inbound_link() {
     let mut b = TestPeer::new("GAP_PWN");
     b.start(|cfg| {
-        cfg.protected_links = true;
         cfg.nearby = false;
     })
     .await;

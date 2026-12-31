@@ -604,10 +604,14 @@ fn the_store_is_versioned_atomic_and_never_replaced_when_it_cannot_be_read() {
     assert!(!dir.0.join("missing").exists());
 
     for (content, expect) in [
-        (r#"{"version":3,"owner":"x","future":true}"#, "version 3"),
+        (
+            r#"{"version":3,"owner":"x","future":true}"#,
+            "invalid private state",
+        ),
         (r#"{"owner":"x"}"#, "version none"),
         ("not json", "unreadable"),
-        (r#"{"version":1,"unknown":0}"#, "invalid private state"),
+        (r#"{"version":99,"unknown":0}"#, "version 99"),
+        (r#"{"version":3,"unknown":0}"#, "invalid private state"),
     ] {
         storage::write_private_state(&path, owner.id(), content.as_bytes(), STORE_BYTES_FOR_TESTS)
             .unwrap();
@@ -625,7 +629,7 @@ fn the_store_is_versioned_atomic_and_never_replaced_when_it_cannot_be_read() {
     // A store written for another identity is refused as well.
     let other = identity(9);
     let foreign = serde_json::to_vec(&json!({
-        "version":1,"owner":other.id(),"reservations":{},"decisions":[]
+        "version":storage::version::ADMISSION,"owner":other.id(),"reservations":{},"decisions":[]
     }))
     .unwrap();
     storage::write_private_state(&path, owner.id(), &foreign, STORE_BYTES_FOR_TESTS).unwrap();
@@ -1846,7 +1850,7 @@ fn a_store_write_that_failed_before_the_rename_leaves_the_memory_as_the_file_is(
     // The file changed behind the node's back (another decision), then a write fails before its
     // rename: the node reloads the file, so its memory is what the disk holds.
     let other = json!({
-        "version": 1, "owner": owner.id(), "reservations": {},
+        "version": storage::version::ADMISSION, "owner": owner.id(), "reservations": {},
         "decisions": [decision(3), decision(6)],
     });
     storage::write_private_state(
@@ -1928,7 +1932,7 @@ fn a_decision_with_an_uppercase_event_id_makes_the_store_unreadable() {
     let id = |seed: u8| hex::encode([seed; 32]);
     let store = |event: String| {
         serde_json::to_vec(&json!({
-            "version":1, "owner":owner.id(), "reservations":{},
+            "version":storage::version::ADMISSION, "owner":owner.id(), "reservations":{},
             "decisions":[{"group":id(1),"old":id(2),"new":id(3),"event":event,
                           "outcome":"approved"}],
         }))

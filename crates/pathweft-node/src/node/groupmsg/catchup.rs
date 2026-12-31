@@ -896,10 +896,6 @@ impl State {
         }
         self.groupmsg.no_store_repair.store(true, Ordering::Relaxed);
         self.groupmsg.answered.lock().unwrap().clear();
-        for row in self.groupmsg.support.lock().unwrap().values_mut() {
-            row.last_probe = None;
-            row.outstanding = None;
-        }
         for row in self.groupmsg.scoped_support.lock().unwrap().values_mut() {
             row.last_probe = None;
             row.outstanding = None;
@@ -1914,11 +1910,7 @@ impl State {
             return SendOutcome::Failed;
         }
         // D-52: a catch-up frame is direct only over a Protected Link with an authenticated peer
-        // key. Never ask over a legacy plain link.
-        if !self.protected_links {
-            return SendOutcome::Failed;
-        }
-        // Check the direct route BEFORE reserving capacity or spending a credit (§4.1).
+        // key. Check the direct route BEFORE reserving capacity or spending a credit (§4.1).
         if self.group_direct_hop(peer).is_none() {
             return SendOutcome::Failed;
         }
@@ -2688,10 +2680,6 @@ impl State {
         if via == Via::Contact {
             if !contact_member || self.contact(&peer).is_none() {
                 runtime.refuse_on(via, "not_a_member");
-                return Ok(None);
-            }
-            if is_reply && record_id.is_some() && !runtime.supports_catchup(peer) {
-                runtime.refuse_on(via, "version");
                 return Ok(None);
             }
         } else if !scoped_member {
@@ -3497,13 +3485,14 @@ impl State {
                         StoredKind::Message | StoredKind::Retract { visible: true, .. }
                     ) && !self.is_blocked(&author)
                     {
-                        self.emit(
-                            "group_message_received",
-                            json!({"group": staged.group, "message_id": hex::encode(stored.id),
-                                "author": author,
-                                "retract": is_retract,
-                                "catchup": true}),
-                        );
+                        let mut details = json!({"group": staged.group, "message_id": hex::encode(stored.id),
+                            "author": author,
+                            "retract": is_retract,
+                            "catchup": true});
+                        if let Some(sent) = stored.sent_at_ms {
+                            details["sent_at_ms"] = json!(sent);
+                        }
+                        self.emit("group_message_received", details);
                     }
                     if let Some(conflict) = &stored.conflict
                         && !self.is_blocked(&conflict.author)
@@ -3680,7 +3669,7 @@ impl State {
 
     fn supplier_ready_v2(&self, group: NodeId, peer: NodeId) -> bool {
         if self.contact(&peer).is_some() {
-            self.groupmsg.supports_catchup(peer)
+            true
         } else {
             self.groupmsg.supports_scoped_catchup(group, peer)
         }
@@ -3942,9 +3931,11 @@ impl State {
                     continue;
                 }
                 let is_contact = self.contact(&peer).is_some();
-                let (supported, probe_until) = self
-                    .groupmsg
-                    .catchup_support(peer, (!is_contact).then_some(group));
+                let (supported, probe_until) = if is_contact {
+                    (true, None)
+                } else {
+                    self.groupmsg.catchup_support(peer, Some(group))
+                };
                 let row = state.peers.entry(peer).or_default();
                 let deadline = if supported {
                     if !candidate {
@@ -3958,7 +3949,7 @@ impl State {
                         row.probe_trigger = generation;
                         row.probes_used = 0;
                     }
-                    if row.probes_used < PROBES_PER_TRIGGER {
+                    if !is_contact && row.probes_used < PROBES_PER_TRIGGER {
                         probe_list.push((peer, is_contact));
                     }
                     probe_until.filter(|until| now < *until)
@@ -3987,40 +3978,8 @@ impl State {
         for peer in newly_ready {
             self.group_network.readiness_reset(peer, group);
         }
-        for (peer, is_contact) in probe_list {
-            if is_contact {
-                let Some(challenge) = self.groupmsg.probe(peer) else {
-                    continue;
-                };
-                let charged = {
-                    let mut runtime = self.groupmsg.catchup.lock().unwrap();
-                    let state = runtime.groups.entry(group).or_default();
-                    let row = state.peers.entry(peer).or_default();
-                    if row.probes_used < PROBES_PER_TRIGGER {
-                        row.probes_used += 1;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if !charged {
-                    continue;
-                }
-                let Ok(key) = self.group_copy_allowed(group, peer) else {
-                    continue;
-                };
-                let payload = Payload::GroupMsgCapability(GroupMessageCapability {
-                    version: self.groupmsg.announced(),
-                    challenge,
-                    response: false,
-                });
-                let Ok(mut packet) = self.identity.seal(key, payload) else {
-                    continue;
-                };
-                packet.remaining_hops = 1;
-                let written = AtomicBool::new(false);
-                let _ = self.group_copy_transmit(&packet, &written).await;
-            } else {
+        for (peer, _is_contact) in probe_list {
+            {
                 let Some(challenge) = self.groupmsg.probe_scoped(group, peer) else {
                     continue;
                 };
@@ -4042,7 +4001,6 @@ impl State {
                     continue;
                 };
                 let payload = Payload::GroupMsgCapability(GroupMessageCapability {
-                    version: self.groupmsg.announced(),
                     challenge,
                     response: false,
                 });

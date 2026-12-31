@@ -18,6 +18,8 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import java.time.ZoneId
+import java.util.Locale
 import java.util.concurrent.Executors
 
 /*
@@ -143,7 +145,8 @@ internal class PhotoBubbleRow(
             if (author.text.toString() != photo.author) author.text = photo.author
         }
         val texts = ResourcePhotoTexts(resources)
-        val line = PhotoModel.statusLine(photo.photo, texts)
+        val times = ChatTimes(ZoneId.systemDefault(), Locale.getDefault(), android.text.format.DateFormat.is24HourFormat(context))
+        val line = PhotoModel.bubbleLine(photo.photo, texts, times, System.currentTimeMillis(), ResourceChatTexts(resources))
         if (status.text.toString() != line) status.text = line
         status.visibility = VISIBLE
         val memberText = photo.photo.members.joinToString("\n") { PhotoModel.memberLine(it, texts) }

@@ -1,6 +1,6 @@
 //! The only unsafe boundary: sized buffers passed to libsodium's documented C API.
 use crate::{
-    DEFAULT_HOPS, Envelope, Error, MAX_PLAINTEXT_BYTES, NodeId, Payload, ProtectedContent,
+    DEFAULT_HOPS, Envelope, Error, FORMAT, MAX_PLAINTEXT_BYTES, NodeId, Payload, ProtectedContent,
     PublicKey, VERSION,
 };
 use std::sync::OnceLock;
@@ -204,7 +204,7 @@ impl Identity {
         }
         let content = ProtectedContent {
             domain: "pathweft/box/v1".into(),
-            version: VERSION,
+            version: FORMAT,
             id,
             source: self.id(),
             destination: recipient.node_id(),
@@ -319,12 +319,14 @@ impl Identity {
         }
         let content: ProtectedContent = serde_json::from_slice(&plaintext)?;
         if content.domain != "pathweft/box/v1"
-            || content.version != envelope.version
             || content.id != envelope.id
             || content.source != envelope.source
             || content.destination != envelope.destination
         {
             return Err(Error::HeaderMismatch);
+        }
+        if content.version != FORMAT {
+            return Err(Error::FormatMismatch(content.version));
         }
         Ok(content.payload)
     }
@@ -727,6 +729,7 @@ mod identity_tests {
     fn swapped_halves_cannot_receive_and_the_right_halves_can() {
         let (alice, bob) = (identity(SEED_SEQ), identity(SEED_FF));
         let payload = Payload::Text {
+            sent_at_ms: 0,
             reply: None,
             text: "hi".into(),
         };

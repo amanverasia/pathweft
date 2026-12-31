@@ -168,7 +168,10 @@ async fn group_reads_fit_the_app_socket_even_for_escaped_text_and_24_recipients(
                 let copies = row["deliveries"].as_array().unwrap();
                 assert_eq!(copies.len(), 24);
                 for copy in copies {
-                    assert_eq!(copy["state"], "queued");
+                    assert!(matches!(
+                        copy["state"].as_str(),
+                        Some("queued" | "in_flight")
+                    ));
                     assert!(copy["member"].is_string());
                     assert_eq!(copy.as_object().unwrap().len(), 2);
                 }

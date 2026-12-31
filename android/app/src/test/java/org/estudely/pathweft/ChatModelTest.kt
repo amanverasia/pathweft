@@ -264,8 +264,9 @@ class ChatModelTest {
     private fun message(
         id: String, author: String = me, at: String = "2026-12-16T12:31:04Z", text: String? = "Bring the big torch, it gets dark early.",
         state: String? = null, deliveries: List<GroupChat.Copy>? = null, canRetract: Boolean = false, left: GroupChat.Left? = null,
-        confirmed: String? = null, warnings: List<String> = emptyList(), gaveUp: Boolean = false,
-    ) = GroupChat.Message(id, author, ms(at), text, canRetract, deliveries, state, warnings, left, confirmed?.let(::ms), gaveUp)
+        confirmed: String? = null, warnings: List<String> = emptyList(), gaveUp: Boolean = false, sentAtMs: Long? = null,
+    ) = GroupChat.Message(id, author, ms(at), text, canRetract, deliveries, state, warnings, left, confirmed?.let(::ms), gaveUp,
+        sentAtMs = sentAtMs)
 
     private fun page(vararg messages: GroupChat.Message) = GroupChat.Page(messages.toList(), null)
     private inline fun <reified T : ChatItem> ChatScreen.all() = items.filterIsInstance<T>()
@@ -477,6 +478,24 @@ class ChatModelTest {
             ChatPersonReach.parse(JSONObject("""{"people":[{"id":"$anna","path":{"over":"direct_wifi","hops":[1,1],"transport":"wifi_direct"}}]}"""), anna)!!.path)
         assertEquals(ChatPersonReach.Path("direct_wifi", 1, 1, null),
             ChatPersonReach.parse(JSONObject("""{"people":[{"id":"$anna","path":{"over":"direct_wifi","hops":[1,1],"transport":null}}]}"""), anna)!!.path)
+    }
+
+    @Test fun theChatShowsTheFormatNoteFromTheNode() {
+        fun pageWith(format: String) = GroupChat.page(JSONObject("""{"format":"$format","messages":[]}"""), 0)
+        val older = personal(page = pageWith("older"))
+        assertEquals(ChatItem.Note("format", "⁨Anna⁩ has an older Pathweft and needs to update."), older.items.first())
+        val newer = personal(page = pageWith("newer"))
+        assertEquals(ChatItem.Note("format", "Update Pathweft to reach ⁨Anna⁩."), newer.items.first())
+        // The network row carries the same note when no page was read yet.
+        val row = ChatPersonReach.parse(JSONObject("""{"people":[{"id":"$anna","format":"older"}]}"""), anna)
+        assertEquals("older", row!!.format)
+        assertEquals(ChatItem.Note("format", "⁨Anna⁩ has an older Pathweft and needs to update."),
+            personal(page = GroupChat.Page(emptyList(), null), person = row).items.first())
+        assertEquals(ChatItem.Note("format", "Update Pathweft to reach ⁨Anna⁩."),
+            personal(page = GroupChat.Page(emptyList(), null), person = ChatPersonReach(null, false, null, "newer")).items.first())
+        // Unknown or missing: nothing is shown. Groups show no person note.
+        assertTrue(personal(page = pageWith("soon")).items.none { it.key == "format" })
+        assertTrue(inGroup(page = pageWith("older")).items.none { it.key == "format" })
     }
 
     @Test fun groupReachWithAndWithoutTheNumbers() {
@@ -757,6 +776,23 @@ class ChatModelTest {
         assertEquals("12:04 PM", small("2026-12-16T12:04:00Z", is24Hour = false))
     }
 
+    @Test fun aMessageSentWhileOffShowsWhenItWasSentAndWhenItArrived() {
+        // E-132: sent at 11:30 while the other phone was off; it arrived at 12:30.
+        val sent = ms("2026-12-16T11:30:00Z")
+        val late = message("late", author = anna, at = "2026-12-16T12:30:00Z", sentAtMs = sent)
+        assertEquals("11:30, arrived 12:30", personal(page = page(late)).say("late").small)
+        // Less than five minutes later: only the time of sending.
+        val soon = message("soon", author = anna, at = "2026-12-16T11:34:59Z", sentAtMs = sent)
+        assertEquals("11:30", personal(page = page(soon)).say("soon").small)
+        // The day of arrival is named when it is another day.
+        val overnight = message("night", author = anna, at = "2026-12-16T00:10:00Z",
+            sentAtMs = ms("2026-12-15T23:50:00Z"))
+        assertEquals("Yesterday, 23:50, arrived Today, 0:10", personal(page = page(overnight)).say("night").small)
+        // No sending time from the node: the arrival time, as before.
+        val unknown = message("unknown", author = anna, at = "2026-12-16T12:04:00Z")
+        assertEquals("12:04", personal(page = page(unknown)).say("unknown").small)
+    }
+
     // What happened to an own message.
 
     @Test fun theWholeWayOfAPersonalMessage() {
@@ -936,15 +972,16 @@ class ChatModelTest {
 
     @Test fun everyMessageWithTextCanBeCopiedAndOnlyOthersReported() {
         val text = "Bring the big torch, it gets dark early."
-        for (screen in listOf(
-            personal(page = page(message("m"), message("t", author = anna))),
-            inGroup(page = page(message("m"), message("t", author = ravi))),
-        )) {
-            assertEquals(listOf(ChatOption.COPY), screen.say("m").options)
-            assertEquals(text, screen.say("m").copyText)
-            assertEquals(listOf(ChatOption.COPY, ChatOption.REPORT), screen.say("t").options)
-            assertEquals(text, screen.say("t").copyText)
-        }
+        val personalScreen = personal(page = page(message("m"), message("t", author = anna)))
+        assertEquals(listOf(ChatOption.REPLY, ChatOption.COPY), personalScreen.say("m").options)
+        assertEquals(text, personalScreen.say("m").copyText)
+        assertEquals(listOf(ChatOption.REPLY, ChatOption.COPY, ChatOption.REPORT), personalScreen.say("t").options)
+        assertEquals(text, personalScreen.say("t").copyText)
+        val groupScreen = inGroup(page = page(message("m"), message("t", author = ravi)))
+        assertEquals(listOf(ChatOption.COPY), groupScreen.say("m").options)
+        assertEquals(text, groupScreen.say("m").copyText)
+        assertEquals(listOf(ChatOption.COPY, ChatOption.REPORT), groupScreen.say("t").options)
+        assertEquals(text, groupScreen.say("t").copyText)
     }
 
     /** E-63: how to report a message is said below the newest one, until the owner first held a message. */
@@ -984,9 +1021,9 @@ class ChatModelTest {
         now = inGroup(page = page(message("t", author = ravi, text = null))).say("t")
         for (row in menu) row.third()
         assertEquals(emptyList<String>(), done)
-        // An own message offers Copy alone.
+        // An own message offers Reply and Copy.
         val own = personal(page = page(message("m"))).say("m")
-        val ownMenu = chatSayMenu(own.options, copy, openLinks, report) { own }
+        val ownMenu = chatSayMenu(own.options.filter { it != ChatOption.REPLY }, copy, openLinks, report) { own }
         assertEquals(listOf(R.id.chat_copy), ownMenu.map { it.first })
         ownMenu.single().third()
         assertEquals(listOf("copy Bring the big torch, it gets dark early."), done)
@@ -997,15 +1034,15 @@ class ChatModelTest {
     @Test fun aMessageWithALinkOffersOpenLinkBetweenCopyAndReport() {
         val text = "See https://example.com/a and http://b.example.org."
         val own = personal(page = page(message("m", text = text))).say("m")
-        assertEquals(listOf(ChatOption.COPY, ChatOption.OPEN_LINK), own.options)
+        assertEquals(listOf(ChatOption.REPLY, ChatOption.COPY, ChatOption.OPEN_LINK), own.options)
         assertEquals(listOf("https://example.com/a", "http://b.example.org"), own.links.map { it.url })
         assertEquals("https://example.com/a", text.substring(own.links[0].start, own.links[0].end))
         assertEquals(text, own.copyText)
         val received = personal(page = page(message("t", author = anna, text = text))).say("t")
-        assertEquals(listOf(ChatOption.COPY, ChatOption.OPEN_LINK, ChatOption.REPORT), received.options)
+        assertEquals(listOf(ChatOption.REPLY, ChatOption.COPY, ChatOption.OPEN_LINK, ChatOption.REPORT), received.options)
         // The menu row for Open link hands over this message's links, and nothing once retracted.
         val done = mutableListOf<String>()
-        val menu = chatSayMenu(received.options, { _ -> }, { id, links -> done += "$id ${links.map { it.url }}" }, { _, _ -> }) { received }
+        val menu = chatSayMenu(received.options.filter { it != ChatOption.REPLY }, { _ -> }, { id, links -> done += "$id ${links.map { it.url }}" }, { _, _ -> }) { received }
         assertEquals(listOf(R.id.chat_copy, R.id.chat_open_link, R.id.chat_report), menu.map { it.first })
         assertEquals(listOf(R.string.chat_screen_copy, R.string.link_menu, R.string.chat_screen_report), menu.map { it.second })
         menu[1].third()

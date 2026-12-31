@@ -10,6 +10,37 @@ pub(super) async fn start_secure(peer: &mut Peer, contacts: &[&Peer]) {
     peer.start_direct(contacts, true).await;
 }
 
+/// Two fresh direct contacts whose forward-secrecy sessions are ready, with no group and no
+/// version exchange behind them.
+pub(super) async fn fresh_secure_pair(a_name: &str, b_name: &str) -> (Peer, Peer) {
+    let (mut a, mut b) = (Peer::new(a_name), Peer::new(b_name));
+    start_secure(&mut a, &[&b]).await;
+    start_secure(&mut b, &[&a]).await;
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let a_ready = a
+                .node()
+                .state
+                .sessions
+                .as_ref()
+                .is_some_and(|sessions| sessions.view(b.id).peer_speaks_protocol);
+            let b_ready = b
+                .node()
+                .state
+                .sessions
+                .as_ref()
+                .is_some_and(|sessions| sessions.view(a.id).peer_speaks_protocol);
+            if a_ready && b_ready {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the fresh pair's hello exchange");
+    (a, b)
+}
+
 pub(super) async fn request(peer: &Peer, request: Request) -> Value {
     let response = peer.node().request(request).await;
     assert!(response.ok, "{:?}", response.error);
@@ -192,6 +223,49 @@ async fn group_messages_reach_a_pinned_contact_and_confirm_by_receipt() {
     wait_message(&a, group, "hello back").await;
 }
 
+/// E-132: a group message carries the sender's time inside the signed header; the receiving
+/// app event and the chat rows show it when it is plausible.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_messages_report_the_signed_sending_time() {
+    let (mut a, mut b) = (Peer::new("a"), Peer::new("b"));
+    start(&mut a, &[&b]).await;
+    start(&mut b, &[&a]).await;
+    let group = group_of(&a, &[&b]).await;
+    let before = crate::outbox::now_ms().unwrap();
+    let message = send(&a, group, "hello with a time").await;
+    wait_delivered(&a, group, &message, 1).await;
+    wait_message(&b, group, "hello with a time").await;
+    let after = crate::outbox::now_ms().unwrap();
+    let rows = messages(&b, group).await;
+    let row = rows
+        .iter()
+        .find(|row| row["text"] == "hello with a time")
+        .unwrap();
+    let sent = row["sent_at_ms"]
+        .as_u64()
+        .expect("sent_at_ms on the received group row");
+    assert!(
+        sent >= before && sent <= after,
+        "{sent} not in {before}..={after}"
+    );
+    let own = messages(&a, group).await;
+    let own_row = own
+        .iter()
+        .find(|row| row["text"] == "hello with a time")
+        .unwrap();
+    assert_eq!(own_row["sent_at_ms"].as_u64(), Some(sent));
+    let events = b.events_named("group_message_received");
+    let event = events
+        .iter()
+        .find(|event| event["details"]["message_id"] == message)
+        .unwrap();
+    assert_eq!(
+        event["details"]["sent_at_ms"].as_u64(),
+        Some(sent),
+        "{event}"
+    );
+}
+
 /// The owner's own search takes a whole group in one read (0.3.23): the screen page stays
 /// at 32 rows, the owner's page returns everything.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -286,46 +360,6 @@ async fn group_messages_survive_a_sender_restart_mid_send() {
     start(&mut b, &[&a]).await;
     wait_delivered(&a, group, &message, 1).await;
     wait_message(&b, group, "across a restart").await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn group_messages_wait_for_a_peer_that_never_answers_the_capability_probe() {
-    let (mut a, mut b) = (Peer::new("a"), Peer::new("b"));
-    start(&mut a, &[&b]).await;
-    start(&mut b, &[&a]).await;
-    // Simulate a pre-catch-up peer before the group readiness probe: it never answers a
-    // capability probe, including the v2 readiness probe.
-    b.node()
-        .state
-        .groupmsg
-        .mute
-        .store(true, std::sync::atomic::Ordering::Relaxed);
-    let group = group_of(&a, &[&b]).await;
-    let message = send(&a, group, "old peer").await;
-    // Absence check: nothing may be sealed or delivered for a peer of unknown support, so the
-    // only way to see that is to give the worker time to (wrongly) act.
-    sleep(Duration::from_millis(1500)).await;
-    let rows = outbox(&a, group).await;
-    let record = &rows["records"][0];
-    let row = &record["deliveries"][0];
-    assert_eq!(row["state"], "queued", "{rows}");
-    assert_eq!(row["reason"], "capability_unknown", "{rows}");
-    assert!(
-        messages(&b, group)
-            .await
-            .iter()
-            .all(|m| m["text"] != "old peer")
-    );
-    // Nothing is sealed or written for it, so cancelling is still allowed.
-    let cancelled = request(
-        &a,
-        Request::GroupMessageCancel {
-            group,
-            message: message.clone(),
-        },
-    )
-    .await;
-    assert_eq!(cancelled["cancelled"], 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -477,11 +511,6 @@ async fn group_message_snapshot_holds_all_twenty_four_members_and_no_newcomer() 
             .iter()
             .all(|(_, state)| state == "queued" || state == "cancelled_removed")
     );
-    // At most eight copies are ever sealed at once, and none for a peer of unknown support.
-    // Absence check: no copy may be sealed for a peer of unknown support; wait long enough for
-    // the worker to have (wrongly) done it.
-    sleep(Duration::from_millis(500)).await;
-    assert_eq!(owner.node().status()["group_messages"]["sealed"], 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -832,14 +861,14 @@ async fn group_message_skips_a_member_who_is_not_a_pinned_contact_and_says_why()
     .await;
     assert_eq!(value["fanout_copies"], 0, "{value}");
     assert_eq!(
-        value["skipped"][0]["reason"], "needs Protected Links (group-only exchange)",
+        value["skipped"][0]["reason"], "needs forward secrecy (scoped ratchet)",
         "{value}"
     );
     assert_eq!(value["skipped"][0]["member"], json!(b.id));
     let rows = outbox(&a, group).await;
     assert_eq!(
         rows["records"][0]["skipped"][0]["reason"],
-        "needs Protected Links (group-only exchange)"
+        "needs forward secrecy (scoped ratchet)"
     );
 }
 
@@ -1071,8 +1100,8 @@ async fn group_message_blocked_contact_replayed_ciphertext_changes_nothing() {
     let (resets, blocked) = (status(&b, "resets_sent"), status(&b, "blocked_dropped"));
     let a_resets = status(&a, "resets_received");
     for _ in 0..3 {
-        let mut stream = TcpStream::connect(b.addr).await.unwrap();
-        wire::write(&mut stream, &packet).await.unwrap();
+        let mut stream = test_protected_connect(b.addr).await;
+        test_send_json(&mut stream, &packet).await;
     }
     // Wait until the three replays were seen (each is counted as a blocked drop), not for a time.
     wait_blocked_dropped(&b, blocked + 3).await;
@@ -1124,8 +1153,8 @@ async fn group_message_plain_copy_after_a_ratcheted_session_is_refused() {
         .identity
         .seal(b.key, Payload::GroupMsg(copy))
         .unwrap();
-    let mut stream = TcpStream::connect(b.addr).await.unwrap();
-    wire::write(&mut stream, &packet).await.unwrap();
+    let mut stream = test_protected_connect(b.addr).await;
+    test_send_json(&mut stream, &packet).await;
     timeout(Duration::from_secs(8), async {
         while refused_count(&b, "plain_after_secure") == 0 {
             sleep(Duration::from_millis(20)).await;
@@ -1234,9 +1263,6 @@ async fn group_message_reachable_member_is_delivered_while_eight_unreachable_mem
     .await;
     let expected = events(&a, group).await;
     wait_log(&b, group, &expected).await;
-    for ghost in &ghosts {
-        a.node().state.groupmsg.assume_supported(ghost.id);
-    }
     let message = send(&a, group, "past the ghosts").await;
     // The reachable member is not starved by eight copies that cannot be written: each of those
     // gives up its packet and its place in the window, so the ninth gets one at once.
@@ -1320,12 +1346,10 @@ async fn group_message_relayed_by_another_member_is_refused_as_not_the_author_wi
     start(&mut a, &[&b, &c]).await;
     start(&mut b, &[&a, &c]).await;
     start(&mut c, &[&a, &b]).await;
-    // A and B never answer a probe, so C's own copies stay unsent and the test controls what
-    // reaches A. Mute before the group exists so no automatic probe can settle on v2 first.
-    mute(&a);
-    mute(&b);
     let group = group_of(&a, &[&b, &c]).await;
     send(&c, group, "written by c").await;
+    wait_message(&a, group, "written by c").await;
+    let stored_before = messages(&a, group).await.len();
     let item = own_item(&c, group).await;
     // B holds a valid copy of C's item (correct group, signature and delivery ID for A) and
     // relays it as its own copy.
@@ -1340,8 +1364,8 @@ async fn group_message_relayed_by_another_member_is_refused_as_not_the_author_wi
     let receipts = a.node().status()["group_messages"]["receipts_sent"]
         .as_u64()
         .unwrap();
-    let mut stream = TcpStream::connect(a.addr).await.unwrap();
-    wire::write(&mut stream, &packet).await.unwrap();
+    let mut stream = test_protected_connect(a.addr).await;
+    test_send_json(&mut stream, &packet).await;
     timeout(Duration::from_secs(10), async {
         while refused_count(&a, "not_the_author") == before {
             sleep(Duration::from_millis(20)).await;
@@ -1349,12 +1373,15 @@ async fn group_message_relayed_by_another_member_is_refused_as_not_the_author_wi
     })
     .await
     .expect("the relayed item is refused");
-    // Nothing stored, no receipt sent.
-    assert!(
+    // The relayed copy adds nothing stored and no receipt is sent.
+    assert_eq!(messages(&a, group).await.len(), stored_before);
+    assert_eq!(
         messages(&a, group)
             .await
             .iter()
-            .all(|row| row["author"] != json!(c.id))
+            .filter(|row| row["text"] == "written by c")
+            .count(),
+        1
     );
     assert_eq!(
         a.node().status()["group_messages"]["receipts_sent"]
@@ -1892,7 +1919,6 @@ async fn group_message_a_failed_outbox_save_after_the_ratchet_step_costs_one_res
     // steps or be in flight when the count starts.
     a.node().state.quiet_catchup_for_test();
     b.node().state.quiet_catchup_for_test();
-    a.node().state.groupmsg.assume_supported(b.id);
     let group = group_of(&a, &[&b]).await;
     let path = a.node().state.groupmsg.outboxes.lock().unwrap().path(group);
     // The enqueue write succeeds; every later save of the file fails.
@@ -1989,7 +2015,6 @@ async fn group_message_restart_from_a_blocked_strict_contact_is_dropped_with_no_
     std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
     start_secure(&mut a, &[&b]).await;
     // The capability answer is not what this test is about.
-    a.node().state.groupmsg.assume_supported(b.id);
     let before = std::fs::read(session_file_of(&b, a.id)).unwrap();
     let dropped = b.node().status()["blocked_dropped"].as_u64().unwrap();
     let second = send(&a, group, "after the restart").await;
@@ -2051,7 +2076,6 @@ async fn group_message_blocked_handshake_without_a_shared_group_is_dropped_with_
             std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
             start_secure(&mut a, &[&b]).await;
         }
-        a.node().state.groupmsg.assume_supported(b.id);
         wait_file_stable(&session_file_of(&b, a.id)).await;
         let before = std::fs::read(session_file_of(&b, a.id)).ok();
         let dropped = b.node().status()["blocked_dropped"].as_u64().unwrap();
@@ -2092,68 +2116,6 @@ async fn group_message_blocked_handshake_without_a_shared_group_is_dropped_with_
     }
 }
 
-/// Finding G: a replayed probe must not take the answer slot of the real one.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn group_message_a_replayed_probe_does_not_take_the_answer_slot() {
-    use pathweft_core::GroupMessageCapability;
-    let (mut a, mut b) = (Peer::new("a"), Peer::new("b"));
-    start(&mut a, &[&b]).await;
-    start(&mut b, &[&a]).await;
-    let probe = |challenge| {
-        let payload = Payload::GroupMsgCapability(GroupMessageCapability {
-            version: GroupMessageCapability::VERSION,
-            challenge,
-            response: false,
-        });
-        a.node().state.identity.seal(b.key, payload).unwrap()
-    };
-    let state = &b.node().state;
-    let packet = probe(Uuid::new_v4());
-    let payload = state.identity.open_authenticated(a.key, &packet).unwrap();
-    state
-        .receive_group_family(
-            a.key,
-            &packet,
-            payload.clone(),
-            crate::node::groupmsg::CatchupLane::Direct,
-        )
-        .await
-        .unwrap();
-    assert!(
-        state.groupmsg.answer_slot_taken(a.id),
-        "the first probe is answered"
-    );
-    // The slot frees up (ten seconds pass); the same envelope arrives again.
-    state.groupmsg.free_answer_slot(a.id);
-    state
-        .receive_group_family(
-            a.key,
-            &packet,
-            payload,
-            crate::node::groupmsg::CatchupLane::Direct,
-        )
-        .await
-        .unwrap();
-    assert!(
-        !state.groupmsg.answer_slot_taken(a.id),
-        "a replayed probe took the answer slot"
-    );
-    assert_eq!(refused_count(&b, "replayed"), 1);
-    // A new probe in a new envelope is answered as before.
-    let fresh = probe(Uuid::new_v4());
-    let payload = state.identity.open_authenticated(a.key, &fresh).unwrap();
-    state
-        .receive_group_family(
-            a.key,
-            &fresh,
-            payload,
-            crate::node::groupmsg::CatchupLane::Direct,
-        )
-        .await
-        .unwrap();
-    assert!(state.groupmsg.answer_slot_taken(a.id));
-}
-
 /// A plain packet of `peer`'s own item (or receipt query) for `to`, with one fixed envelope ID.
 async fn plain_packet(from: &Peer, to: &Peer, group: NodeId, query: bool) -> Envelope {
     use crate::groups::message_outbox::delivery_id;
@@ -2186,8 +2148,8 @@ async fn group_message_replayed_plain_frames_do_not_lock_the_real_sender_out() {
         wait_delivered(&a, group, &first, 1).await;
         let packet = plain_packet(&a, &b, group, query).await;
         for _ in 0..140 {
-            let mut stream = TcpStream::connect(b.addr).await.unwrap();
-            wire::write(&mut stream, &packet).await.unwrap();
+            let mut stream = test_protected_connect(b.addr).await;
+            test_send_json(&mut stream, &packet).await;
         }
         // Absence check of a different kind: B has no event to wait for when it drops replays,
         // so it is given time to work through the 140 connections before the next real send.
@@ -2451,59 +2413,6 @@ async fn group_message_five_thousand_refused_frames_do_not_push_a_real_entry_out
 /// The same with fresh capability probes, from the sender that is over its limit and others:
 /// probes never enter the copy and query log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn group_message_five_thousand_fresh_probes_do_not_push_a_real_entry_out() {
-    use pathweft_core::GroupMessageCapability;
-    let (mut a, mut b) = (Peer::new("a"), Peer::new("b"));
-    start(&mut a, &[&b]).await;
-    start(&mut b, &[&a]).await;
-    let state = &b.node().state;
-    let runtime = &state.groupmsg;
-    let group = sender(1000);
-    let (honest, entries) = (sender(0), 1);
-    let real = Uuid::new_v4();
-    assert_eq!(
-        runtime.frame_gate(Some(real), honest, group, FrameKind::Copy),
-        Gate::Yes
-    );
-    let slots = runtime.envelope_order_len();
-    assert_eq!(slots, entries);
-    for _ in 0..5000 {
-        let payload = Payload::GroupMsgCapability(GroupMessageCapability {
-            version: GroupMessageCapability::VERSION,
-            challenge: Uuid::new_v4(),
-            response: false,
-        });
-        let packet = a.node().state.identity.seal(b.key, payload).unwrap();
-        let payload = state.identity.open_authenticated(a.key, &packet).unwrap();
-        state
-            .receive_group_family(
-                a.key,
-                &packet,
-                payload,
-                crate::node::groupmsg::CatchupLane::Direct,
-            )
-            .await
-            .unwrap();
-    }
-    assert_eq!(runtime.envelopes_remembered(), entries);
-    assert_eq!(runtime.envelope_order_len(), slots);
-    assert!(runtime.probes_remembered(a.id) <= 360);
-    for _ in 0..2 {
-        assert_eq!(
-            runtime.frame_gate(Some(real), honest, group, FrameKind::Copy),
-            Gate::Yes
-        );
-    }
-    assert_eq!(
-        runtime.frame_gate(Some(real), honest, group, FrameKind::Copy),
-        Gate::Replayed,
-        "probes pushed the real entry out"
-    );
-}
-
-/// The probe guard holds at most what the answer slot allows in an hour per peer, whatever is
-/// thrown at it, and an answered probe is a replay.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn group_message_the_probe_guard_is_bounded_per_peer() {
     let a = Peer::new("a");
     let runtime = &bare_runtime(&a);
@@ -2522,51 +2431,6 @@ async fn group_message_the_probe_guard_is_bounded_per_peer() {
 
 /// A probe gives later frames nothing: a sender at its limit sends a probe, then copies and
 /// queries under the probe's envelope ID. All are limited (no free repeat from the probe).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn group_message_a_probe_gives_later_frames_no_free_repeat() {
-    use pathweft_core::GroupMessageCapability;
-    let (mut a, mut b) = (Peer::new("a"), Peer::new("b"));
-    start(&mut a, &[&b]).await;
-    start(&mut b, &[&a]).await;
-    let state = &b.node().state;
-    let runtime = &state.groupmsg;
-    let group = sender(1000);
-    for _ in 0..128 {
-        assert_eq!(
-            runtime.frame_gate(Some(Uuid::new_v4()), a.id, group, FrameKind::Copy),
-            Gate::Yes
-        );
-    }
-    let payload = Payload::GroupMsgCapability(GroupMessageCapability {
-        version: GroupMessageCapability::VERSION,
-        challenge: Uuid::new_v4(),
-        response: false,
-    });
-    let probe = a.node().state.identity.seal(b.key, payload).unwrap();
-    let payload = state.identity.open_authenticated(a.key, &probe).unwrap();
-    state
-        .receive_group_family(
-            a.key,
-            &probe,
-            payload,
-            crate::node::groupmsg::CatchupLane::Direct,
-        )
-        .await
-        .unwrap();
-    assert!(runtime.answer_slot_taken(a.id), "the probe was answered");
-    for kind in [FrameKind::Copy, FrameKind::Query] {
-        for _ in 0..3 {
-            assert_eq!(
-                runtime.frame_gate(Some(probe.id), a.id, group, kind),
-                Gate::Limited,
-                "{kind:?}: a probe's envelope ID gave a free repeat"
-            );
-        }
-    }
-}
-
-/// The log of envelope IDs: an entry that expired and was admitted again does not keep its old
-/// place and is not evicted early by it, and junk past the limit pushes out the oldest first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn group_message_envelope_log_refresh_does_not_keep_the_old_place() {
     let a = Peer::new("a");
@@ -2784,8 +2648,8 @@ async fn group_message_same_envelope_retry_after_a_lost_receipt_is_answered() {
     .unwrap();
     wait_message(&b, group, "lost receipt").await;
     // The very same envelope again, as the original-packet retry sends it.
-    let mut stream = TcpStream::connect(b.addr).await.unwrap();
-    wire::write(&mut stream, &packet).await.unwrap();
+    let mut stream = test_protected_connect(b.addr).await;
+    test_send_json(&mut stream, &packet).await;
     wait_delivered(&a, group, &message, 1).await;
     let held = messages(&b, group)
         .await
@@ -2796,8 +2660,8 @@ async fn group_message_same_envelope_retry_after_a_lost_receipt_is_answered() {
 }
 
 async fn send_raw(to: &Peer, packet: &Envelope) {
-    let mut stream = TcpStream::connect(to.addr).await.unwrap();
-    wire::write(&mut stream, packet).await.unwrap();
+    let mut stream = test_protected_connect(to.addr).await;
+    test_send_json(&mut stream, packet).await;
 }
 
 /// Send one raw packet and wait for the drop it causes. The baseline is read just before the send,
@@ -2926,6 +2790,7 @@ async fn group_message_pickup_of_group_traffic_is_dropped_for_a_blocked_contact_
     let mut relay_node = Peer::new("relay");
     let (mut a, mut local) = (Peer::new("a"), Peer::new("local"));
     start_peer_config(&mut relay_node, |cfg| {
+        cfg.public_relay = true;
         cfg.mailbox = Some(MailboxConfig {
             max_wait_ms: crate::DEFAULT_WAIT_MS,
             trusted_wall_clock: true,
@@ -3056,7 +2921,6 @@ async fn group_message_sealed_copy_is_reencrypted_after_the_receiver_loses_the_s
     file["active"] = Value::Null;
     std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
     start_secure(&mut b, &[&a]).await;
-    a.node().state.groupmsg.assume_supported(b.id);
     release.notify_one();
     wait_message(&b, group, "across the lost session").await;
     wait_delivered(&a, group, &message, 1).await;
@@ -3081,71 +2945,107 @@ async fn group_message_sealed_copy_is_reencrypted_after_the_receiver_loses_the_s
     );
 }
 
-/// A capability probe from a blocked contact is answered only while a group joins the two nodes;
-/// otherwise the answer would be a liveness oracle for someone the owner shut out.
+/// A pending responder session can receive more messages without a receipt (a summary again):
+/// the confirmation is sent again, rate-limited, so a single lost SessionAck cannot leave waiting
+/// copies on the lost session. Replays never reach this point (they fail as duplicates first).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn group_message_probe_from_a_blocked_contact_is_answered_only_with_a_shared_group() {
-    use pathweft_core::GroupMessageCapability;
-    for shared in [false, true] {
-        let (mut a, mut b) = (Peer::new("a"), Peer::new("b"));
-        start(&mut a, &[&b]).await;
-        start(&mut b, &[&a]).await;
-        if shared {
-            group_of(&a, &[&b]).await;
+async fn a_lost_pending_confirmation_is_sent_again_on_the_next_message_without_a_receipt() {
+    let (mut a, mut b) = (Peer::new("a"), Peer::new("b"));
+    start_secure(&mut a, &[&b]).await;
+    start_secure(&mut b, &[&a]).await;
+    let group = group_of(&a, &[&b]).await;
+    let warm = send(&a, group, "warm").await;
+    wait_delivered(&a, group, &warm, 1).await;
+    let (arrived, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    *a.node().state.group_seal_pause.lock().unwrap() = Some((arrived.clone(), release.clone()));
+    let message = send(&a, group, "across the pending session").await;
+    timeout(Duration::from_secs(20), arrived.notified())
+        .await
+        .expect("the waiting copy is sealed on the old session");
+    b.stop().await;
+    let path = session_file_of(&b, a.id);
+    let mut file: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    file["sessions"] = json!([]);
+    file["active"] = Value::Null;
+    std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+    // The first confirmation is lost.
+    a.node()
+        .state
+        .drop_next_session_ack
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    start_secure(&mut b, &[&a]).await;
+    let value = b
+        .node()
+        .state
+        .group_operation_raw(
+            Some(group),
+            crate::groups::Operation::Summary { peer: a.id },
+        )
+        .await
+        .unwrap();
+    let have: Payload = serde_json::from_value(value["have"].clone()).unwrap();
+    b.node()
+        .state
+        .send_group_control(a.id, have.clone())
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(10), async {
+        while a.events_named("session_restart_pending").is_empty() {
+            sleep(Duration::from_millis(20)).await;
         }
-        request(&b, Request::ContactBlock { contact: a.id }).await;
-        // Start from a fresh challenge: the automatic v2 readiness probe may already have
-        // negotiated support during group creation, and this test checks the manual probe path.
-        a.node().state.groupmsg.assume_supported(b.id);
-        a.node().state.groupmsg.set_support_version(b.id, 1);
-        a.node().state.groupmsg.set_support_version(b.id, 0);
-        // The earlier automatic v2 probe took B's once-per-ten-seconds answer slot; free it so
-        // this manual probe is answered.
-        b.node().state.groupmsg.free_answer_slot(a.id);
-        let challenge = a.node().state.groupmsg.probe(b.id).expect("a first probe");
-        let probe = a
+    })
+    .await
+    .expect("A accepted B's new first flight as pending");
+    timeout(Duration::from_secs(10), async {
+        while a
             .node()
             .state
-            .identity
-            .seal(
-                b.key,
-                Payload::GroupMsgCapability(GroupMessageCapability {
-                    version: GroupMessageCapability::VERSION,
-                    challenge,
-                    response: false,
-                }),
-            )
-            .unwrap();
-        send_raw(&b, &probe).await;
-        if shared {
-            timeout(Duration::from_secs(10), async {
-                while !a.node().state.groupmsg.supports(b.id) {
-                    sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .expect("a shared group keeps the answer going");
-            assert_eq!(refused_count(&b, "probe_blocked_no_group"), 0);
-        } else {
-            timeout(Duration::from_secs(10), async {
-                while refused_count(&b, "probe_blocked_no_group") == 0 {
-                    sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .expect("the probe was seen and refused");
-            // Absence check: the refused probe must not be answered later either.
-            sleep(Duration::from_millis(400)).await;
-            assert!(
-                !a.node().state.groupmsg.supports(b.id),
-                "no answer without a shared group"
-            );
+            .drop_next_session_ack
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            sleep(Duration::from_millis(20)).await;
         }
-    }
+    })
+    .await
+    .expect("the first confirmation was minted and its transmit dropped");
+    release.notify_one();
+    // Inside the per-contact pause: the next summary without a receipt does not add a burst.
+    b.node()
+        .state
+        .send_group_control(a.id, have.clone())
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(200)).await;
+    assert!(a.events_named("session_restarted").is_empty());
+    // After the pause the next one sends the confirmation again; the session promotes and the
+    // waiting copy moves to the new session and arrives once.
+    a.node()
+        .state
+        .reset_skew_ms
+        .store(5_000, std::sync::atomic::Ordering::Relaxed);
+    b.node().state.send_group_control(a.id, have).await.unwrap();
+    timeout(Duration::from_secs(10), async {
+        while a.events_named("session_restarted").is_empty() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the second confirmation promoted the pending session");
+    wait_message(&b, group, "across the pending session").await;
+    wait_delivered(&a, group, &message, 1).await;
+    assert_eq!(
+        messages(&b, group)
+            .await
+            .iter()
+            .filter(|m| m["text"] == "across the pending session")
+            .count(),
+        1
+    );
+    assert!(!a.events_named("group_copy_reencrypted").is_empty());
 }
 
-/// D-44: a full outbox of delivered records makes room by itself, oldest first, with an event and
-/// a count each; a restart does not queue a removed record again.
+/// A capability probe from a blocked contact is answered only while a group joins the two nodes;
+/// otherwise the answer would be a liveness oracle for someone the owner shut out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn group_message_outbox_removes_its_oldest_delivered_records_to_make_room() {
     let (mut a, mut b) = (Peer::new("a"), Peer::new("b"));
@@ -3178,7 +3078,6 @@ async fn group_message_outbox_removes_its_oldest_delivered_records_to_make_room(
     a.stop().await;
     start(&mut a, &[&b]).await;
     // B answered a probe a moment ago; the capability answer is not what this test is about.
-    a.node().state.groupmsg.assume_supported(b.id);
     // Absence check: the removed record must stay removed after the restart repair; give the
     // worker time to (wrongly) requeue it.
     sleep(Duration::from_secs(1)).await;
@@ -3433,6 +3332,7 @@ async fn item_offer_and_want_are_ignored_without_rejection() {
         piece_count: 3,
         hash: [7; 32],
         expiry_ms: 1_800_000_100_000,
+        sent_at_ms: 0,
         key: [9; 32],
         photo: Some(pathweft_core::PhotoMeta {
             thumbnail_len: 100,

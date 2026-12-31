@@ -51,7 +51,7 @@ const AUTHOR_BYTES: usize = 64;
 const SIGNATURE_BYTES: usize = 64;
 const MAX_OFFSET_SECS: i32 = 18 * 3600;
 const MAX_RETIRED_KEYS: usize = 8;
-const STATE_VERSION: u8 = 1;
+const STATE_VERSION: u8 = 2;
 /// current(1) + seed(32) + created(8) + expires(8) + used(1) + last used(8).
 const STATE_KEY_BYTES: usize = 58;
 

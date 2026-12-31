@@ -68,6 +68,9 @@ use std::{fmt, str::FromStr};
 use uuid::Uuid;
 
 pub const VERSION: u8 = 1;
+/// The one format version inside authenticated content: `ProtectedContent.version`, the ratchet
+/// `Inner` content and `ScopedGroup`. One number for every form; always sent, never asked first.
+pub const FORMAT: u8 = 2;
 pub const DEFAULT_HOPS: u8 = 8;
 pub const MAX_HOPS: u8 = 16;
 pub const MAX_TEXT_BYTES: usize = 512;
@@ -101,6 +104,9 @@ pub enum Error {
     WrongSender,
     #[error("authenticated content does not match the envelope")]
     HeaderMismatch,
+    /// Authenticated content carried a format version other than [`FORMAT`].
+    #[error("authenticated content has format {0}, not {FORMAT}")]
+    FormatMismatch(u8),
     #[error("invalid contact card: {0}")]
     InvalidCard(&'static str),
     #[error("invalid feed: {0}")]
@@ -353,16 +359,17 @@ pub enum Payload {
     ContactMailbox(ContactMailbox),
     Text {
         text: String,
-        /// Left out of the JSON when absent, so a plain text is byte-for-byte the 0.3.22 form.
-        /// Only ever present in a payload this node sealed for a version-3 peer (step R4 gate)
-        /// and in that payload's at-rest copy beside it; receiving drops it (see
-        /// `Inner::into_payload`), so a received text's stored form never carries it.
+        /// Left out of the JSON when absent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reply: Option<ReplyRef>,
+        /// The sender's clock when Send was pressed, in Unix milliseconds. Required and always
+        /// inside the authenticated encrypted content.
+        sent_at_ms: u64,
     },
     AppText {
         channel: AppChannel,
         text: String,
+        sent_at_ms: u64,
     },
     GroupEvents {
         #[serde(with = "secure::group_id")]
@@ -465,17 +472,33 @@ mod hex32 {
 }
 
 impl Payload {
-    pub fn text(text: String, channel: Option<AppChannel>) -> Self {
+    pub fn text(text: String, channel: Option<AppChannel>, sent_at_ms: u64) -> Self {
         match channel {
-            Some(channel) => Self::AppText { channel, text },
-            None => Self::Text { text, reply: None },
+            Some(channel) => Self::AppText {
+                channel,
+                text,
+                sent_at_ms,
+            },
+            None => Self::Text {
+                text,
+                reply: None,
+                sent_at_ms,
+            },
         }
     }
 
     pub fn into_text(self) -> Option<(String, Option<AppChannel>)> {
         match self {
             Self::Text { text, .. } => Some((text, None)),
-            Self::AppText { channel, text } => Some((text, Some(channel))),
+            Self::AppText { channel, text, .. } => Some((text, Some(channel))),
+            _ => None,
+        }
+    }
+
+    /// The time of sending carried by a text or app text, if this payload is one.
+    pub fn sent_at_ms(&self) -> Option<u64> {
+        match self {
+            Self::Text { sent_at_ms, .. } | Self::AppText { sent_at_ms, .. } => Some(*sent_at_ms),
             _ => None,
         }
     }

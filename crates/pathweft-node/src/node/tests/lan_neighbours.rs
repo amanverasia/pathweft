@@ -44,21 +44,20 @@ async fn announce(socket: &tokio::net::UdpSocket, group_port: u16, tcp_port: u16
 impl Peer {
     /// Start with discovery and Protected Links on, as a phone does, and no links or routes.
     async fn start_lan(&mut self, contacts: &[&Peer]) {
-        self.start_lan_with(contacts, true, false).await;
+        self.start_lan_with(contacts, false).await;
     }
 
-    async fn start_lan_with(&mut self, contacts: &[&Peer], protected_links: bool, feeds: bool) {
+    async fn start_lan_with(&mut self, contacts: &[&Peer], feeds: bool) {
         let keys: Vec<PublicKey> = contacts.iter().map(|peer| peer.key).collect();
         let config: Config = serde_json::from_value(json!({
             "name": self.name,
             "identity": self.dir.0.join("identity.json"),
             "control_socket": self.dir.0.join("control.sock"),
             "listen": self.addr,
-            "adapter_socket": protected_links.then(|| self.dir.0.join("adapter.sock")),
+            "adapter_socket": self.dir.0.join("adapter.sock"),
             "contacts": keys,
             "discovery": true,
             "forward_secrecy": false,
-            "protected_links": protected_links,
             "feeds": feeds.then(|| json!({"dir": self.dir.0.join("feeds")})),
         }))
         .unwrap();
@@ -401,7 +400,7 @@ async fn a_bound_stranger_receives_anonymous_discovery_frames() {
 async fn lan_neighbours_are_not_added_to_configured_feeds() {
     let held = announcement_port();
     let (mut a, mut b) = (Peer::new("A"), Peer::new("B"));
-    a.start_lan_with(&[&b], true, true).await;
+    a.start_lan_with(&[&b], true).await;
     b.start_lan(&[&a]).await;
     for peer in [&a, &b] {
         assert!(peer.lan(Some(LOOPBACK), held.port).await.ok);
@@ -743,9 +742,9 @@ async fn naming_the_same_network_again_keeps_the_links() {
     b.stop().await;
 }
 
-/// Only with discovery and Protected Links, only a local network the node listens on.
+/// Only with discovery, only a local network the node listens on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_lan_request_is_refused_without_discovery_protected_links_or_a_local_network() {
+async fn the_lan_request_is_refused_without_discovery_or_a_local_network() {
     let held = announcement_port();
     let port = held.port;
     // Discovery off.
@@ -754,12 +753,6 @@ async fn the_lan_request_is_refused_without_discovery_protected_links_or_a_local
     let reply = off.lan(Some(LOOPBACK), port).await;
     assert!(!reply.ok && reply.error.unwrap().contains("discovery is not enabled"));
     off.stop().await;
-    // Protected Links off: a stranger could otherwise get a plain link.
-    let mut plain = Peer::new("plain");
-    plain.start_lan_with(&[], false, false).await;
-    let reply = plain.lan(Some(LOOPBACK), port).await;
-    assert!(!reply.ok && reply.error.unwrap().contains("protected_links"));
-    plain.stop().await;
     // Only private, link-local or loopback networks the node listens on.
     let mut a = Peer::new("A");
     a.start_lan(&[]).await;

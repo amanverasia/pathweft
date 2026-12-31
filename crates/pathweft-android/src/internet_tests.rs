@@ -180,6 +180,8 @@ impl Phone {
             own: Value::Null,
         };
         s.own = s.call("identity", json!({}));
+        let own_id = identity(&s.dir).unwrap().id();
+        storage::start_fresh_node_stores(&s.dir.join("control.sock"), own_id).unwrap();
         s
     }
     fn call(&mut self, op: &str, v: Value) -> Value {
@@ -354,7 +356,7 @@ fn turned_off_by_choice_stays_off_after_restart_and_forgetting() {
     assert_eq!(a.status()["enabled"], false);
 }
 #[test]
-fn settings_saved_by_0_3_22_keep_their_choice() {
+fn saved_off_settings_keep_their_choice() {
     let file = |enrolled, revision, check: &str| {
         format!(
             r#"{{"version":1,"revision":{revision},"enabled":false,"enrolled":{enrolled},"mobile_data":false,"custom_only":false,"relays":[{{"url":"wss://nos.lol/","source":"default","check":{check}}}]}}"#
@@ -362,16 +364,22 @@ fn settings_saved_by_0_3_22_keep_their_choice() {
     };
     let unchecked = r#"{"verdict":"unchecked"}"#;
     let open = r#"{"verdict":"open","at":111}"#;
-    // Turned off (still enrolled), and forgotten after use (check results left).
-    for saved in [file(true, 3, open), file(false, 4, open)] {
-        let mut a = Phone::new();
-        fs::create_dir_all(a.dir.join("internet")).unwrap();
-        fs::write(a.dir.join("internet/settings.json"), &saved).unwrap();
-        a.start();
-        assert_eq!(a.call("internet_default_on", json!({}))["turned_on"], false);
-        assert_eq!(a.status()["enabled"], false);
-        assert!(!a.dir.join("internet/auth").exists());
-    }
+    // Turned off (still enrolled): stays off, and enrolls on start so switching on later works.
+    let mut a = Phone::new();
+    fs::create_dir_all(a.dir.join("internet")).unwrap();
+    fs::write(a.dir.join("internet/settings.json"), file(true, 3, open)).unwrap();
+    a.start();
+    assert_eq!(a.call("internet_default_on", json!({}))["turned_on"], false);
+    assert_eq!(a.status()["enabled"], false);
+    assert!(a.dir.join("internet/auth").exists());
+    // Forgotten after use (check results left): no enrollment and stays off.
+    let mut a = Phone::new();
+    fs::create_dir_all(a.dir.join("internet")).unwrap();
+    fs::write(a.dir.join("internet/settings.json"), file(false, 4, open)).unwrap();
+    a.start();
+    assert_eq!(a.call("internet_default_on", json!({}))["turned_on"], false);
+    assert_eq!(a.status()["enabled"], false);
+    assert!(!a.dir.join("internet/auth").exists());
     // A revision from another setting is no choice: the switch was never on.
     let mut a = Phone::new();
     fs::create_dir_all(a.dir.join("internet")).unwrap();
@@ -697,6 +705,15 @@ fn errors_never_echo_input() {
     a.err(
         "internet_invite_inspect",
         json!({"text":"marker-private"}),
+        "bad_invite",
+    );
+}
+#[test]
+fn old_internet_invite_token_form_is_refused() {
+    let mut a = Phone::new();
+    a.err(
+        "internet_invite_inspect",
+        json!({"text": "pathweft:internet-invite/1/AQJk9xQ2testbody0123456789"}),
         "bad_invite",
     );
 }
@@ -3669,4 +3686,434 @@ fn delivery_check_test_now_travels_over_the_internet() {
     );
     assert_eq!(a.rows(&b), json!([]), "a button probe reached A's chat");
     assert_eq!(b.rows(&a), json!([]), "a button probe reached B's chat");
+}
+
+fn write_029_private(path: &std::path::Path, bytes: &[u8]) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, bytes).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+fn mkdir_029_private(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(path).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+/// The one enrolled authorization file and its parsed JSON.
+fn authorization_file(internet: &std::path::Path) -> (PathBuf, Value) {
+    let owner = fs::read_dir(internet.join("auth"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let path = owner.join("authorization");
+    let value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    (path, value)
+}
+const OLD_029_INTERNET_SETTINGS: &[u8] = br#"{"version":1,"revision":4,"enabled":true,"enrolled":true,"mobile_data":true,"custom_only":true,"relays":[{"url":"wss://custom.example.org/","source":"custom","check":{"verdict":"open","at":111}}]}"#;
+
+/// E-132 review: a complete 0.3.29 folder (feeds keep version 1/2, internet settings version 1,
+/// old node stores, no marker) starts cleanly: chats and contacts go, identity, feed key,
+/// follows, internet settings and custom relay stay. Internet links and their journal go too;
+/// chat stays enabled and enrolled again with a new seed.
+#[test]
+fn a_complete_0_3_29_folder_starts_with_chats_gone_and_feeds_and_internet_kept() {
+    use pathweft_node::feeds::{FeedPublisher, Following};
+    let lab = Lab::new();
+    let (mut phone, peer) = pair(&lab);
+    let peer_key = peer.own["public_key"].as_str().unwrap().to_owned();
+    phone.call("stop", json!({}));
+    phone.b.network = None;
+    let dir = phone.dir.clone();
+    let own_id = identity(&dir).unwrap().id();
+    fs::remove_file(dir.join("control.sock.format")).unwrap();
+    let write_private = write_029_private;
+    let mkdir_private = mkdir_029_private;
+
+    let owner = own_id;
+    let mut old_files = Vec::new();
+    for (name, bytes) in [
+        (
+            "control.sock.outbox.json",
+            format!(r#"{{"version":15,"owner":"{owner}","entries":[]}}"#),
+        ),
+        (
+            "control.sock.inbox.json",
+            format!(r#"{{"version":7,"owner":"{owner}","messages":[],"forgotten":[]}}"#),
+        ),
+        (
+            "control.sock.discovery.json",
+            format!(r#"{{"version":1,"owner":"{owner}"}}"#),
+        ),
+        (
+            "control.sock.apps.json",
+            format!(r#"{{"version":1,"owner":"{owner}","grants":[]}}"#),
+        ),
+        (
+            "control.sock.mailbox.json",
+            format!(r#"{{"version":2,"owner":"{owner}"}}"#),
+        ),
+        (
+            "control.sock.mailbox-client.json",
+            format!(r#"{{"version":2,"owner":"{owner}"}}"#),
+        ),
+        (
+            "control.sock.blocks.json",
+            format!(r#"{{"version":1,"owner":"{owner}","blocked":[]}}"#),
+        ),
+        (
+            "control.sock.blocks-local.json",
+            format!(r#"{{"owner":"{owner}","local_only":[]}}"#),
+        ),
+        (
+            "control.sock.mailbox-drops.json",
+            format!(r#"{{"version":3,"owner":"{owner}"}}"#),
+        ),
+        (
+            "control.sock.mailbox-advertisements.json",
+            format!(r#"{{"version":1,"owner":"{owner}"}}"#),
+        ),
+        (
+            "control.sock.group-routes.json",
+            format!(r#"{{"version":1,"owner":"{owner}"}}"#),
+        ),
+        (
+            "control.sock.reached.json",
+            format!(r#"{{"version":1,"owner":"{owner}"}}"#),
+        ),
+        (
+            "control.sock.groupstate.json",
+            format!(r#"{{"version":2,"owner":"{owner}"}}"#),
+        ),
+        (
+            "control.sock.nearby.json",
+            format!(r#"{{"version":1,"owner":"{owner}"}}"#),
+        ),
+        (
+            "control.sock.item-keys.json",
+            format!(r#"{{"version":1,"owner":"{owner}"}}"#),
+        ),
+        (
+            "control.sock.group-receipts",
+            format!(r#"{{"version":2,"owner":"{owner}"}}"#),
+        ),
+        (
+            "control.sock.chat-deletion.json",
+            format!(r#"{{"version":1,"owner":"{owner}"}}"#),
+        ),
+        (
+            "control.sock.pair-invites.json",
+            format!(r#"{{"version":1,"owner":"{owner}","entries":[]}}"#),
+        ),
+        (
+            "control.sock.pair-pending.json",
+            format!(r#"{{"version":1,"owner":"{owner}"}}"#),
+        ),
+        (
+            "control.sock.pair-finishing.json",
+            format!(r#"{{"version":1,"owner":"{owner}"}}"#),
+        ),
+        (
+            "control.sock.pair-declines.json",
+            format!(r#"{{"version":1,"owner":"{owner}"}}"#),
+        ),
+        (
+            "control.sock.pair-forgotten.json",
+            format!(r#"{{"version":1,"owner":"{owner}"}}"#),
+        ),
+    ] {
+        write_private(&dir.join(name), bytes.as_bytes());
+        old_files.push((name, bytes));
+    }
+    let old_contact = pathweft_core::Identity::generate().unwrap().id();
+    let sessions = dir.join("control.sock.sessions");
+    mkdir_private(&sessions);
+    write_private(
+        &sessions.join(format!("{old_contact}.json")),
+        format!(r#"{{"version":6,"owner":"{owner}"}}"#).as_bytes(),
+    );
+    let old_group = pathweft_core::Identity::generate().unwrap().id();
+    for name in [
+        "groups",
+        "group-messages",
+        "group-outbox",
+        "chat-extras",
+        "outbox-history",
+        "inbox-history",
+        "items",
+    ] {
+        mkdir_private(&dir.join(format!("control.sock.{name}")));
+    }
+    let check = dir.join("control.sock.check");
+    mkdir_private(&check);
+    write_private(
+        &check.join("state.json"),
+        format!(r#"{{"version":1,"owner":"{owner}"}}"#).as_bytes(),
+    );
+    write_private(
+        &dir.join("control.sock.groups")
+            .join(format!("{old_group}.json")),
+        format!(r#"{{"version":1,"owner":"{owner}"}}"#).as_bytes(),
+    );
+    write_private(
+        &dir.join(format!("control.sock.group-invite-{old_group}.json")),
+        br#"{"version":2,"group":"old"}"#,
+    );
+    write_private(
+        &dir.join(format!(
+            "control.sock.group-offer-{old_group}-{}.json",
+            Uuid::new_v4()
+        )),
+        br#"{"version":2,"group":"old"}"#,
+    );
+
+    // Feeds as Android leaves them in 0.3.29: feed key/counter version 1, following version 2.
+    let feeds_dir = dir.join("feeds");
+    mkdir_private(&feeds_dir);
+    let signing = pathweft_core::SigningKey::generate().unwrap();
+    let feed = pathweft_core::FeedPublicKey::from_bytes(signing.public_bytes());
+    let seed: String = signing
+        .seed_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    write_private(
+        &feeds_dir.join("feed.key"),
+        format!(r#"{{"version":1,"seed":"{seed}"}}"#).as_bytes(),
+    );
+    write_private(
+        &feeds_dir.join("feed.counter"),
+        format!(r#"{{"version":1,"feed":"{feed}","next":1,"name":"news"}}"#).as_bytes(),
+    );
+    write_private(
+        &feeds_dir.join("following.json"),
+        format!(
+            r#"{{"version":2,"feeds":[{{"key":"{feed}","name":"news","floor":0,"conflicts":[],"items":[]}}]}}"#
+        )
+        .as_bytes(),
+    );
+
+    // Internet: the lab pairing left an enrolled store with one active link and journal state.
+    // Settings are exactly as 0.3.29 wrote them: version 1 with a custom relay and custom-only.
+    let internet_dir = dir.join("internet");
+    let (old_auth_path, old_auth) = authorization_file(&internet_dir);
+    let old_seed = old_auth["master"].clone();
+    assert!(
+        old_auth["contacts"]
+            .as_object()
+            .is_some_and(|contacts| !contacts.is_empty()),
+        "pairing left the active link in the old store"
+    );
+    let journal_entry = internet_dir
+        .join("journal")
+        .join(own_id.to_string())
+        .join("old-entry");
+    mkdir_private(journal_entry.parent().unwrap());
+    write_private(&journal_entry, b"old journal entry");
+    write_private(
+        &internet_dir.join("setup-stopped.json"),
+        &serde_json::to_vec(&vec![peer_key.clone()]).unwrap(),
+    );
+    write_private(
+        &internet_dir.join("settings.json"),
+        OLD_029_INTERNET_SETTINGS,
+    );
+
+    phone.start();
+
+    // Chats and contacts are gone with every old node store (some empty stores are rewritten
+    // with the present format, so each old file is either gone or no longer the old bytes).
+    for (name, old_bytes) in &old_files {
+        let path = dir.join(name);
+        if path.exists() {
+            assert_ne!(
+                &fs::read(&path).unwrap(),
+                old_bytes.as_bytes(),
+                "{name} still holds the old store"
+            );
+        }
+    }
+    for gone in [
+        "control.sock.outbox.json",
+        "control.sock.inbox.json",
+        "control.sock.blocks.json",
+        "control.sock.groupstate.json",
+        "control.sock.pair-invites.json",
+        "control.sock.pair-forgotten.json",
+        &format!("control.sock.sessions/{old_contact}.json"),
+        &format!("control.sock.groups/{old_group}.json"),
+        &format!("control.sock.group-invite-{old_group}.json"),
+        "control.sock.check/state.json",
+    ] {
+        assert!(!dir.join(gone).exists(), "{gone} is gone");
+    }
+    assert!(
+        !fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(".group-")),
+        "invite and offer stages are gone"
+    );
+    // Identity stays.
+    assert_eq!(identity(&dir).unwrap().id(), own_id);
+    assert_eq!(phone.own["id"], json!(own_id.to_string()));
+    // Feed key and follows stay and the node opened them.
+    assert!(FeedPublisher::open(&feeds_dir).is_ok());
+    let following = Following::open(&feeds_dir, 0).unwrap();
+    assert!(
+        following
+            .followed()
+            .iter()
+            .any(|(key, name)| *key == feed && name.as_deref() == Some("news"))
+    );
+    assert_eq!(
+        phone.call("request", json!({"command":"feed_list"}))[0]["key"],
+        json!(feed.to_string())
+    );
+    // Internet settings, custom relay and custom-only stay; old links and journal are gone.
+    let policy = Policy::load(&internet_dir).unwrap();
+    assert!(policy.enabled && policy.enrolled && policy.custom_only);
+    assert_eq!(policy.revision, 4);
+    assert!(policy.contains("wss://custom.example.org/"));
+    assert!(!internet_dir.join("settings.json.bad").exists());
+    assert_eq!(phone.status()["enabled"], true);
+    assert!(
+        !internet_dir.join("setup-stopped.json").exists(),
+        "the stopped-setup list names a person and goes"
+    );
+    assert!(!journal_entry.exists(), "the old journal entry is gone");
+    // Enrolled again silently with a new seed and no old contact.
+    let (new_auth_path, new_auth) = authorization_file(&internet_dir);
+    assert_eq!(new_auth_path, old_auth_path);
+    assert_ne!(new_auth["master"], old_seed, "a new enrollment seed");
+    assert!(
+        new_auth["contacts"]
+            .as_object()
+            .is_some_and(|contacts| contacts.is_empty()),
+        "no old internet contact remains"
+    );
+    let host = phone.b.host.as_ref().unwrap();
+    let store = &host.internet.as_ref().unwrap().store;
+    let snap = host.runtime.block_on(store.snapshot(now())).unwrap();
+    assert!(snap.bindings.is_empty(), "no old link stays active");
+    wait(|| phone.status()["state"] == "waiting_network");
+    wait(|| phone.status()["contacts"] == json!([]));
+}
+
+/// Same 0.3.29 folder with an enrolled internet store and active link, but the previous run
+/// stopped after the deletion and before internet could enroll again (marker already written).
+#[test]
+fn a_stop_between_internet_deletion_and_enrollment_enrolls_on_next_start() {
+    let lab = Lab::new();
+    let (mut phone, peer) = pair(&lab);
+    let peer_key = peer.own["public_key"].as_str().unwrap().to_owned();
+    phone.call("stop", json!({}));
+    phone.b.network = None;
+    let dir = phone.dir.clone();
+    let own_id = identity(&dir).unwrap().id();
+    let internet_dir = dir.join("internet");
+    let (_, old_auth) = authorization_file(&internet_dir);
+    let old_seed = old_auth["master"].clone();
+    let journal_entry = internet_dir
+        .join("journal")
+        .join(own_id.to_string())
+        .join("old-entry");
+    mkdir_029_private(journal_entry.parent().unwrap());
+    write_029_private(&journal_entry, b"old journal entry");
+    write_029_private(
+        &internet_dir.join("setup-stopped.json"),
+        &serde_json::to_vec(&vec![peer_key]).unwrap(),
+    );
+    write_029_private(
+        &internet_dir.join("settings.json"),
+        OLD_029_INTERNET_SETTINGS,
+    );
+    // The first start after the update deleted the stores, wrote the marker and stopped before
+    // InternetHost::start could enroll.
+    fs::remove_file(dir.join("control.sock.format")).unwrap();
+    storage::start_fresh_node_stores(&dir.join("control.sock"), own_id).unwrap();
+    assert!(
+        !internet_dir.join("auth").exists(),
+        "the deletion removed the internet authorization folder"
+    );
+    assert!(!journal_entry.exists());
+    assert!(!internet_dir.join("setup-stopped.json").exists());
+
+    phone.start();
+
+    let policy = Policy::load(&internet_dir).unwrap();
+    assert!(policy.enabled && policy.enrolled && policy.custom_only);
+    assert_eq!(policy.revision, 4);
+    assert!(policy.contains("wss://custom.example.org/"));
+    assert_eq!(phone.status()["enabled"], true);
+    let (_, new_auth) = authorization_file(&internet_dir);
+    assert_ne!(
+        new_auth["master"], old_seed,
+        "enrolled again on the next start"
+    );
+    assert!(
+        new_auth["contacts"]
+            .as_object()
+            .is_some_and(|contacts| contacts.is_empty())
+    );
+    let host = phone.b.host.as_ref().unwrap();
+    let store = &host.internet.as_ref().unwrap().store;
+    let snap = host.runtime.block_on(store.snapshot(now())).unwrap();
+    assert!(snap.bindings.is_empty());
+    wait(|| phone.status()["state"] == "waiting_network");
+}
+
+#[test]
+fn switched_off_enrolled_start_reenrolls_and_switching_on_has_no_link() {
+    let mut a = Phone::new();
+    fs::create_dir_all(a.dir.join("internet")).unwrap();
+    fs::write(
+        a.dir.join("internet/settings.json"),
+        br#"{"version":1,"revision":3,"enabled":false,"enrolled":true,"mobile_data":true,"custom_only":true,"relays":[{"url":"wss://custom.example.org/","source":"custom","check":{"verdict":"open","at":111}}]}"#,
+    )
+    .unwrap();
+    a.start();
+    assert_eq!(a.status()["enabled"], false);
+    assert!(a.dir.join("internet/auth").exists(), "enrolled on start");
+    a.enable(true);
+    assert_eq!(a.status()["enabled"], true);
+    let policy = Policy::load(&a.dir.join("internet")).unwrap();
+    assert!(policy.enabled && policy.enrolled && policy.custom_only);
+    assert!(policy.contains("wss://custom.example.org/"));
+    wait(|| a.status()["state"] == "waiting_network");
+    let host = a.b.host.as_ref().unwrap();
+    let store = &host.internet.as_ref().unwrap().store;
+    let snap = host.runtime.block_on(store.snapshot(now())).unwrap();
+    assert!(snap.bindings.is_empty(), "no link to anyone");
+    assert_eq!(a.status()["contacts"], json!([]));
+}
+
+/// An internet auth folder that exists but is damaged keeps today's behaviour: needs_enrollment,
+/// with no silent re-enrollment and the damaged file untouched.
+#[test]
+fn a_damaged_internet_auth_folder_still_needs_enrollment() {
+    let mut phone = Phone::new();
+    let dir = phone.dir.clone();
+    let own_id = identity(&dir).unwrap().id();
+    let internet_dir = dir.join("internet");
+    mkdir_029_private(&internet_dir);
+    write_029_private(
+        &internet_dir.join("settings.json"),
+        OLD_029_INTERNET_SETTINGS,
+    );
+    let auth_dir = internet_dir.join("auth").join(own_id.to_string());
+    mkdir_029_private(&auth_dir);
+    let damaged = auth_dir.join("authorization");
+    write_029_private(&damaged, b"damaged authorization");
+
+    phone.start();
+
+    assert_eq!(phone.status()["enabled"], true);
+    wait(|| phone.status()["state"] == "needs_enrollment");
+    assert_eq!(fs::read(&damaged).unwrap(), b"damaged authorization");
+    assert_eq!(
+        fs::read_dir(internet_dir.join("auth")).unwrap().count(),
+        1,
+        "no new enrollment folder was made"
+    );
 }

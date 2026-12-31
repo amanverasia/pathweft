@@ -231,7 +231,7 @@ T = ["addD"]
 
 
 # ---- raw (possibly malformed) items ------------------------------------------------------------------------------
-def raw(s, by, *, version=1, kind=1, group=None, author=None, seq=1, seen=(), tips=None, n_seen=None, n_tips=None,
+def raw(s, by, *, version=R.VERSION, kind=1, group=None, author=None, seq=1, seen=(), tips=None, n_seen=None, n_tips=None,
         body=None, salt=None, text=b"hello", text_len=None, trailer=b"", cut=None, sign=True, flip_sig=False,
         signer=None, commit=None):
     tips = s.tips(*T) if tips is None else tips
@@ -239,7 +239,7 @@ def raw(s, by, *, version=1, kind=1, group=None, author=None, seq=1, seen=(), ti
     if body is None:
         body = (commit if commit is not None else R.text_commit_of(salt, text)) if kind == 1 else fake("rawtarget", 32)
     M = (bytes([version, kind]) + (group if group is not None else s.gid) + (author if author is not None else ID(by).node_id)
-         + seq.to_bytes(8, "big") + bytes([len(seen) if n_seen is None else n_seen]) + b"".join(seen)
+         + seq.to_bytes(8, "big") + (1).to_bytes(8, "big") + bytes([len(seen) if n_seen is None else n_seen]) + b"".join(seen)
          + bytes([len(tips) if n_tips is None else n_tips]) + b"".join(tips) + body)
     sig = (signer and ID(signer) or ID(by)).sign(R.DOMAIN_SIG, M) if sign else bytes(64)
     if flip_sig:
@@ -262,14 +262,14 @@ def sc_encoding():
     out = []
     s = S("message-minimal", "encoding", "A one-tip, no-seen message from a member; build, decode, receive.")
     base(s)
-    s.build("m1", "B", "message", 1, T, expect={"wire_len": 203})
+    s.build("m1", "B", "message", 1, T, expect={"wire_len": 211})
     s.decode("m1", {"verdict": "decoded", "signature_valid": True}, ident="B")
     s.recv("m1", {"verdict": "accepted", "state": "visible", "receipt": True})
     out.append(s)
 
     s = S("message-four-seen", "encoding", "Four seen fingerprints (the maximum); the cited messages are unknown, so four gaps remain.")
     base(s)
-    s.build("m1", "B", "message", 1, T, seen=seen_n(4), expect={"wire_len": 267})
+    s.build("m1", "B", "message", 1, T, seen=seen_n(4), expect={"wire_len": 275})
     s.recv("m1", {"verdict": "accepted", "state": "visible"})
     s.st("gap_report", {"cited": [{"state": "unresolved_gap"}] * 4})
     out.append(s)
@@ -292,25 +292,25 @@ def sc_encoding():
     s.recv("m1", {"verdict": "accepted", "state": "visible"})
     out.append(s)
 
-    s = S("message-maximum-size-830", "encoding",
-          "Eight log tips, four seen, 512-byte text: the largest message, 830 bytes (spec section 2 budget).")
+    s = S("message-maximum-size-838", "encoding",
+          "Eight log tips, four seen, 512-byte text: the largest message, 838 bytes (spec section 2 budget).")
     s.create("create", "A")
     names = []
     for i in range(1, 9):
         s.add("c%d" % i, "A", ["create"], "X%d" % i)
         names.append("c%d" % i)
     s.build("m1", "A", "message", 1, names, seen=seen_n(4), text="0123456789abcdef" * 32,
-            expect={"wire_len": 830, "text_len": 512})
+            expect={"wire_len": 838, "text_len": 512})
     s.recv("m1", {"verdict": "accepted", "state": "visible"})
     out.append(s)
 
-    s = S("retract-maximum-size-300", "encoding", "Eight log tips, four seen: the largest retract and stub, 300 bytes; an admin may retract an unseen target.")
+    s = S("retract-maximum-size-308", "encoding", "Eight log tips, four seen: the largest retract and stub, 308 bytes; an admin may retract an unseen target.")
     s.create("create", "A")
     names = []
     for i in range(1, 9):
         s.add("c%d" % i, "A", ["create"], "X%d" % i)
         names.append("c%d" % i)
-    s.build("r1", "A", "retract", 1, names, seen=seen_n(4), target=fake("t1"), expect={"wire_len": 300})
+    s.build("r1", "A", "retract", 1, names, seen=seen_n(4), target=fake("t1"), expect={"wire_len": 308})
     s.recv("r1", {"verdict": "accepted", "state": "retract_early"})
     out.append(s)
 
@@ -351,8 +351,8 @@ def sc_malformed():
         out.append(s)
 
     good = lambda s: raw(s, "B")                                  # a valid message wire built by hand
-    one("too-short", "too_short", lambda s: good(s)[:74])
-    one("version", "bad_version", lambda s: raw(s, "B", version=2))
+    one("too-short", "too_short", lambda s: good(s)[:82])
+    one("version", "bad_version", lambda s: raw(s, "B", version=3))
     one("kind-0", "bad_kind", lambda s: raw(s, "B", kind=0))
     one("kind-3", "bad_kind", lambda s: raw(s, "B", kind=3))
     one("group-zero", "zero_group_id", lambda s: raw(s, "B", group=ZERO32))
@@ -362,15 +362,15 @@ def sc_malformed():
     one("seen-5", "too_many_seen", lambda s: raw(s, "B", seen=seen_n(5)))
     one("seen-unsorted", "seen_unsorted", lambda s: raw(s, "B", seen=list(reversed(seen_n(2)))))
     one("seen-duplicate", "seen_unsorted", lambda s: raw(s, "B", seen=[seen_n(1)[0]] * 2))
-    one("seen-truncated", "bad_length", lambda s: raw(s, "B", seen=seen_n(1), n_seen=2, cut=75 + 16))
+    one("seen-truncated", "bad_length", lambda s: raw(s, "B", seen=seen_n(1), n_seen=2, cut=83 + 16))
     one("tips-0", "bad_log_tips_count", lambda s: raw(s, "B", tips=[], n_tips=0))
     one("tips-9", "bad_log_tips_count", lambda s: raw(s, "B", tips=sorted(fake("tip%d" % i, 8) for i in range(9))))
     one("tips-unsorted", "log_tips_unsorted", lambda s: raw(s, "B", tips=list(reversed(sorted(fake("tip%d" % i, 8) for i in range(2))))))
     one("tips-duplicate", "log_tips_unsorted", lambda s: raw(s, "B", tips=[fake("tip", 8)] * 2))
-    one("tips-truncated", "bad_length", lambda s: raw(s, "B", tips=[fake("tipx", 8)], n_tips=2, cut=75 + 1 + 8))
-    one("body-truncated", "bad_length", lambda s: raw(s, "B", cut=75 + 1 + 8 + 20))
-    one("signature-truncated", "bad_length", lambda s: raw(s, "B", cut=75 + 1 + 8 + 32 + 30))
-    one("salt-truncated", "bad_length", lambda s: raw(s, "B", cut=75 + 1 + 8 + 32 + 64 + 10))
+    one("tips-truncated", "bad_length", lambda s: raw(s, "B", tips=[fake("tipx", 8)], n_tips=2, cut=83 + 1 + 8))
+    one("body-truncated", "bad_length", lambda s: raw(s, "B", cut=83 + 1 + 8 + 20))
+    one("signature-truncated", "bad_length", lambda s: raw(s, "B", cut=83 + 1 + 8 + 32 + 30))
+    one("salt-truncated", "bad_length", lambda s: raw(s, "B", cut=83 + 1 + 8 + 32 + 64 + 10))
     one("text-empty", "empty_text", lambda s: raw(s, "B", text=b"", text_len=0))
     one("text-513", "text_too_long", lambda s: raw(s, "B", text=b"a" * 513))
     one("text-shorter-than-length", "bad_length", lambda s: raw(s, "B", text=b"hello", text_len=9))
@@ -386,11 +386,11 @@ def sc_malformed():
         lambda s: raw(s, "B", text=b"hello", commit=R.text_commit_of(fake("othersalt", 16), b"hello")))
     one("retract-target-zero", "zero_target", lambda s: raw(s, "B", kind=2, body=ZERO32))
     one("retract-trailing-byte", "trailing_bytes", lambda s: raw(s, "B", kind=2, trailer=b"\x00"))
-    one("retract-signature-truncated", "bad_length", lambda s: raw(s, "B", kind=2, cut=75 + 1 + 8 + 32 + 63))
+    one("retract-signature-truncated", "bad_length", lambda s: raw(s, "B", kind=2, cut=83 + 1 + 8 + 32 + 63))
     one("retract-with-message-trailer", "trailing_bytes",
         lambda s: raw(s, "B", kind=2) + fake("x", 16) + (5).to_bytes(2, "big") + b"hello")
-    one("stub-trailing-byte", "trailing_bytes", lambda s: raw(s, "B", cut=75 + 1 + 8 + 32 + 64) + b"\x00", form="stub")
-    one("stub-truncated", "bad_length", lambda s: raw(s, "B", cut=75 + 1 + 8 + 32 + 40), form="stub")
+    one("stub-trailing-byte", "trailing_bytes", lambda s: raw(s, "B", cut=83 + 1 + 8 + 32 + 64) + b"\x00", form="stub")
+    one("stub-truncated", "bad_length", lambda s: raw(s, "B", cut=83 + 1 + 8 + 32 + 40), form="stub")
     one("stub-is-retract", "stub_not_message", lambda s: raw(s, "B", kind=2), form="stub")
 
     # a wrong signature decodes cleanly; the Ed25519 check fails (decode step) and the store invalidates it (receive step)

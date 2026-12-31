@@ -86,6 +86,7 @@ fn channel() -> AppChannel {
 
 fn ascii_text() -> Payload {
     Payload::AppText {
+        sent_at_ms: 0,
         channel: channel(),
         text: "a".repeat(MAX_TEXT_BYTES),
     }
@@ -93,6 +94,7 @@ fn ascii_text() -> Payload {
 
 fn control_text() -> Payload {
     Payload::AppText {
+        sent_at_ms: 0,
         channel: channel(),
         text: "\u{1}".repeat(MAX_TEXT_BYTES),
     }
@@ -104,13 +106,18 @@ fn control_for(index: usize) -> Payload {
     let text = "\u{1}".repeat(MAX_TEXT_BYTES);
     if index < 48 {
         Payload::AppText {
+            sent_at_ms: 0,
             channel: format!("org.{}{}", "x".repeat(59), index / 16)
                 .parse()
                 .unwrap(),
             text,
         }
     } else {
-        Payload::Text { reply: None, text }
+        Payload::Text {
+            sent_at_ms: 0,
+            reply: None,
+            text,
+        }
     }
 }
 
@@ -224,6 +231,7 @@ fn maximum_text_survives_outbox_mailbox_redelivery_and_inbox() {
     let owner = Identity::generate().unwrap();
     let peer = Identity::generate().unwrap();
     let plain_text = Payload::Text {
+        sent_at_ms: 0,
         reply: None,
         text: "a".repeat(MAX_TEXT_BYTES),
     };
@@ -713,7 +721,7 @@ fn scoped_group_first_flight_fits_the_existing_frame_and_only_opens_in_its_group
     assert_eq!(opened.as_slice(), plaintext.as_slice());
     assert_eq!(received.verify_inner(&opened).unwrap(), inner);
     for channel in [None, Some("test.app".parse().unwrap())] {
-        let text = Inner::from_payload(id, &Payload::text("personal".into(), channel)).unwrap();
+        let text = Inner::from_payload(id, &Payload::text("personal".into(), channel, 0)).unwrap();
         assert!(received.verify_inner(&text.to_bytes().unwrap()).is_err());
     }
     let outside = Inner::from_payload(
@@ -791,7 +799,7 @@ fn contact_mailbox_longest_secure_first_flight_and_redelivery_fit() {
     .unwrap();
     let payload = Payload::ContactMailbox(update.clone());
     let inner = Inner::ContactMailbox(update).to_bytes().unwrap();
-    assert!(inner.len() <= 512, "{}", inner.len());
+    assert!(inner.len() <= 524, "{}", inner.len());
     let hello = ratchet::x25519_public_key(&random_secret());
     let session = ratchet::start_session(
         &owner,
@@ -946,7 +954,6 @@ fn group_messages_contact_wire_sizes() {
     }
 
     let probe = Payload::GroupMsgCapability(GroupMessageCapability {
-        version: u8::MAX,
         challenge: id,
         response: false,
     });
@@ -1147,11 +1154,11 @@ fn group_messages_catchup_wire_sizes() {
         &seen,
         &tips,
         [254; 16],
-        &"b".repeat(MAX_GROUP_TEXT_BYTES - 100),
+        &"b".repeat(MAX_GROUP_TEXT_BYTES - 116),
     )
     .unwrap();
     assert_eq!(big.wire().len(), MAX_MESSAGE_WIRE);
-    assert_eq!(small.wire().len(), MAX_MESSAGE_WIRE - 100);
+    assert_eq!(small.wire().len(), MAX_MESSAGE_WIRE - 116);
     let big_stub = big.stub().bytes().to_vec();
     assert_eq!(big_stub.len(), MAX_SIGNED_BYTES);
 
@@ -1544,6 +1551,7 @@ fn item_piece_sizes_through_every_route() {
     let probe_payload = Payload::Text {
         text: "x".into(),
         reply: None,
+        sent_at_ms: 0,
     };
     let probe = a.seal(b.public_key(), probe_payload.clone()).unwrap();
     let overhead = probe.ciphertext.len() - 16 - serde_json::to_vec(&probe_payload).unwrap().len();
@@ -1608,6 +1616,7 @@ fn item_piece_sizes_through_every_route() {
             Payload::Text {
                 text: "a".repeat(MAX_TEXT_BYTES),
                 reply: None,
+                sent_at_ms: 0,
             },
         )
         .unwrap();

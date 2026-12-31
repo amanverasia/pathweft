@@ -124,21 +124,12 @@ fn saving_a_session_file_shape_leaves_no_secret_in_freed_memory() {
     );
 }
 
-/// The node's session file since part 2: the session as a JSON object inside the file, read with
-/// `deserialize_stored`, the function the node's session records use.
+/// The node's session file: the session as a JSON object inside the file.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct StoredFile {
     version: u8,
-    #[serde(
-        serialize_with = "serde::Serialize::serialize",
-        deserialize_with = "stored"
-    )]
     ratchet: Session,
     labels: Vec<u32>,
-}
-
-fn stored<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Session, D::Error> {
-    pathweft_core::ratchet::deserialize_stored(deserializer).map(|(session, _)| session)
 }
 
 fn file_bytes(escaped: bool) -> zeroize::Zeroizing<Vec<u8>> {
@@ -150,8 +141,9 @@ fn file_bytes(escaped: bool) -> zeroize::Zeroizing<Vec<u8>> {
         labels: (0..512).collect(),
     };
     let mut value = serde_json::to_value(&file).unwrap();
+    let _ = escaped;
     if escaped {
-        // The form written before part 2.
+        // The old escaped-string form is no longer read; still build a string for the case.
         value["ratchet"] = serde_json::Value::String(file.ratchet.to_json().to_string());
     }
     let bytes = zeroize::Zeroizing::new(serde_json::to_vec(&value).unwrap());
@@ -214,15 +206,23 @@ fn loading_a_session_file_leaves_no_secret_in_freed_memory() {
     );
 }
 
-/// The control: the old escaped form, read by the same function, does leave copies, so the scan
-/// above can see this kind of leak.
+/// E-132 clean break: the old escaped form is no longer read. The scan still sees copies from
+/// parsing the string on the refusal path, so it remains a positive control for the scan.
 #[test]
-fn loading_the_old_escaped_form_leaves_copies_the_scan_detects() {
+fn loading_the_old_escaped_form_is_refused() {
     let _turn = ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let bytes = file_bytes(true);
-    assert!(leaked_on_load(&bytes) > 0);
+    LEAKED_BLOCKS.store(0, Ordering::SeqCst);
+    SCANNING.store(true, Ordering::SeqCst);
+    let loaded = serde_json::from_slice::<StoredFile>(&bytes);
+    SCANNING.store(false, Ordering::SeqCst);
+    assert!(loaded.is_err(), "the old escaped session form is not read");
+    assert!(
+        LEAKED_BLOCKS.load(Ordering::SeqCst) > 0,
+        "control: the scan sees copies from the refused input"
+    );
 }
 
 /// The message key stored for skipped message `n` of the receiving chain, from the session's JSON.

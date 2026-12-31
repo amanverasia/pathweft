@@ -263,6 +263,7 @@ mod tests {
                 .seal(
                     to.public_key(),
                     Payload::Text {
+                        sent_at_ms: 0,
                         reply: None,
                         text: "r".into(),
                     },

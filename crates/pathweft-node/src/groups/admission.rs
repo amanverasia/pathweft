@@ -45,7 +45,7 @@ const STORE_BYTES: usize = MAX_DECISIONS * DECISION_BYTES
     + MAX_INVITATIONS * OFFER_BYTES
     + MAX_MESSAGE_NOTES * NOTE_BYTES
     + 4096;
-const STORE_VERSION: u8 = 2;
+const STORE_VERSION: u8 = storage::version::ADMISSION;
 pub(crate) const MAX_INVITATIONS: usize = 8;
 /// E-74: open invitations one node may have sent for one group at a time, each to another person.
 /// Every invitation that is accepted becomes an add citing the membership tips of the moment it
@@ -267,7 +267,7 @@ impl StoreFile {
 
     fn check(&self, owner: NodeId) -> Result<()> {
         ensure!(
-            matches!(self.version, 1 | STORE_VERSION) && (self.version != 1 || self.pending() == 0),
+            self.version == STORE_VERSION,
             "unsupported group store version"
         );
         ensure!(
@@ -446,7 +446,7 @@ fn read_store(path: &Path, owner: Option<NodeId>) -> Result<Option<StoreFile>> {
     };
     let version = value.get("version").and_then(Value::as_u64);
     ensure!(
-        matches!(version, Some(1 | 2)),
+        version == Some(u64::from(STORE_VERSION)),
         "group store has version {}, but this node understands version {STORE_VERSION}; the file \
          is kept and was not read",
         version.map_or_else(|| "none".to_owned(), |version| version.to_string())

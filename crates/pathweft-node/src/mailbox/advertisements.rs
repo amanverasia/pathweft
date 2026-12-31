@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::MailboxRelay;
 
-const VERSION: u8 = 1;
+const VERSION: u8 = storage::version::MAILBOX_ADVERTISEMENTS;
 const MAX_BYTES: usize = super::drops::MAX_DROPS_FILE_BYTES;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]

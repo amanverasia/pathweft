@@ -1,14 +1,25 @@
 //! E-74: an admin has several invitations open in one group at once, one per person, at most
 //! `MAX_GROUP_INVITATIONS` in a group and `MAX_INVITATIONS` on the node. Reported by the owner on
 //! 17 December 2026: "cannot invite more people in group, until the first invited person accepts
-//! it". The invitees here are the admin's contacts on plain links, so offers, decisions and the
-//! admin's group copies go straight between the two nodes.
+//! it". The invitees here are the admin's contacts over nearby adapter links, so offers, decisions
+//! and the admin's group copies go straight between the two nodes.
 use super::*;
 use crate::node::tests::invitation_test_support::*;
 use std::collections::BTreeSet;
 
 async fn start(peer: &mut Peer, contacts: &[&Peer]) {
-    start_with_transport(peer, contacts, false, false).await;
+    let live: Vec<&Peer> = contacts
+        .iter()
+        .copied()
+        .filter(|other| running(other))
+        .collect();
+    start_adapter(peer, contacts, false).await;
+    for other in &live {
+        connect_adapters(peer, other).await;
+    }
+    if !live.is_empty() {
+        peer.wait_bound(live.len()).await;
+    }
 }
 
 async fn owner(peer: &Peer, request: Request) -> Value {
@@ -705,81 +716,6 @@ async fn several_open_invitations_survive_a_restart_and_complete() {
             .is_further_invitation(group, further)
     );
     for peer in [&mut a, &mut b, &mut c, &mut d] {
-        stop(peer).await;
-    }
-}
-
-/// A pending offer saved before E-74, in the old layout, still works after the update, and a
-/// second one can be added beside it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_offer_in_the_old_layout_keeps_working_beside_a_new_one() {
-    let (mut a, mut b, mut c) = (Peer::new("a"), Peer::new("b"), Peer::new("c"));
-    start(&mut a, &[&b, &c]).await;
-    let group = create(&a).await;
-    let old = invite(&a, group, &b).await;
-    let stage = a.node().state.stage_path(group).unwrap();
-    let store = crate::groups::admission::store_path(&a.node().state.control_socket).unwrap();
-    stop(&mut a).await;
-
-    // The files are those of an older node, field for field.
-    let saved: Value = serde_json::from_slice(&fs::read(&store).unwrap()).unwrap();
-    let keys: BTreeSet<&str> = saved
-        .as_object()
-        .unwrap()
-        .keys()
-        .map(String::as_str)
-        .collect();
-    assert!(
-        keys.is_subset(&BTreeSet::from([
-            "version",
-            "owner",
-            "reservations",
-            "decisions",
-            "invitation_clock_floor",
-            "closed_invitations",
-            "closed_cutoff_ms",
-            "message_notes",
-        ])),
-        "{keys:?}"
-    );
-    assert_eq!(saved["version"], 2);
-    assert_eq!(
-        saved["reservations"],
-        json!({group.to_string(): "pending_invitation"})
-    );
-    let file: Value = serde_json::from_slice(&fs::read(&stage).unwrap()).unwrap();
-    assert_eq!(file["version"], 2);
-    assert_eq!(file["reference"]["offer"], json!(old));
-    let folder = stage.parent().unwrap();
-    assert!(
-        !fs::read_dir(folder).unwrap().any(|entry| entry
-            .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .contains(".group-offer-")),
-        "a further stage file for a single offer"
-    );
-
-    start(&mut a, &[&b, &c]).await;
-    assert_eq!(phase(&a, group, old).await.as_deref(), Some("outbound"));
-    let new = invite(&a, group, &c).await;
-    for peer in [&mut b, &mut c] {
-        start(peer, &[&a]).await;
-    }
-    let everyone = [&a, &b, &c];
-    drive_to(&everyone, &b, group, old, "ready").await;
-    drive_to(&everyone, &c, group, new, "ready").await;
-    for (peer, offer) in [(&c, new), (&b, old)] {
-        let accepted = accept(&a, peer, group, offer).await;
-        assert!(accepted.ok, "{:?}", accepted.error);
-    }
-    wait_members(&everyone, group, &everyone).await;
-    // Nothing is left open, and the store is back to the old layout.
-    stop(&mut a).await;
-    let saved: Value = serde_json::from_slice(&fs::read(&store).unwrap()).unwrap();
-    assert!(saved.get("more_invitations").is_none(), "{saved}");
-    assert!(!stage.exists());
-    for peer in [&mut b, &mut c] {
         stop(peer).await;
     }
 }

@@ -12,18 +12,19 @@ Pathweft is an open-source network that brings every path between devices togeth
 
 Devices pass sealed messages on for each other and cannot read them. This is always on in the Android app and on by default on computers and relay devices.
 
-## Status (0.3.29)
+## Status (0.3.30)
 
 Pathweft is an active early-stage release for testing. Verified current capabilities are listed separately from future direction below.
 
-- **Android `0.3.29` (test version: by invitation on Google Play, or as an [app file on GitHub](https://github.com/amanverasia/pathweft/releases); needs no Google Play Services; [getting started](docs/getting-started.md)):**
+- **Android `0.3.30` (test version: by invitation on Google Play, or as an [app file on GitHub](https://github.com/amanverasia/pathweft/releases); needs no Google Play Services; [getting started](docs/getting-started.md)):**
+  - Clean break: old saved chats, contacts and groups are cleared at the first start after the update, and people you had blocked are no longer blocked; identity, own name, terms and settings stay. Phones on 0.3.29 or older cannot exchange messages with it until both are updated. Messages show the time they were sent, also when they arrive late; replies, reactions and photos always work without checking the other phone first; every connection between phones uses Protected Links only.
   - Photos in chats: pick a photo, it is shrunk and its location details are removed. Photos go between phones near each other, also through a phone in between, not over internet chat; one waits until you are near. Tap a photo to open it full screen, **Save to gallery**, **Delete** on this phone only, or **Delete all photos** in Settings.
   - Ask to chat in Nearby: ask the writer of a note to chat; if they say yes both phones get each other's contact card and can write, and either can say not now. The request lasts 6 hours and **Let people ask to chat** can be turned off in Nearby settings.
   - A new way of adding people: one screen shows your code, **Scan their code**, **Share link** and **Paste link or code**. Near each other, one scan and 6 digits connects both phones and sets up the internet path. Far apart, one tap each by link finishes the connection by itself, with an optional 30-digit safety code that can be marked checked on each phone.
   - The unread counter of a one-to-one chat goes past 64; opening a chat on its newest message marks the whole chat read.
   - Bluetooth tries again after it is switched off and on or when a start did not finish; slow links no longer send texts twice, and a third Pathweft phone in reach no longer slows private texts to a minute.
   - From this version on, Pathweft tells you when an update is out (through Google Play, for apps installed from Play).
-  - Known limit: this is the new contact flow's first closed test. Older versions do not take part in the one-tap link flow; a request stored by an older version keeps the old **Finish connecting** card.
+  - Known limit: this is a clean break. Old saved chats, contacts and groups are cleared at the first start after the update, while identity, own name, terms and settings stay; phones on 0.3.29 or older cannot exchange messages with it.
   - 1:1 and private group chat (up to 25 members locally, up to 8 over the internet), offline unread counts, mute, tappable links, private notifications (with optional names and Reply), message retraction, and search in all chats on the phone.
   - In chats with one person: replies with a quote, six reactions, and longer messages (up to 4,000 bytes, sent in parts).
   - Nearby: a public channel for short notes to the people around you, over Bluetooth and local Wi-Fi only, never over the internet. Anyone nearby can read the notes; phones drop them after 6 hours. On by default, and can be turned off.
@@ -39,7 +40,7 @@ Pathweft is an active early-stage release for testing. Verified current capabili
 
 ## Where Pathweft is heading
 
-*Planned direction — not yet built in `0.3.29`.*
+*Planned direction — not yet built in `0.3.30`.*
 
 - **Discover:** finding things and people nearby, building on Nearby.
 - **More apps on one network:** Pathweft stays the shared network service on the device, so that independent community apps (starting with Estudely) can build on it with their own look, larger messages and community rooms.

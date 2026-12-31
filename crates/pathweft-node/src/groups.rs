@@ -289,7 +289,10 @@ impl Group {
         let Some(file) = file else {
             return Ok(Self::default());
         };
-        ensure!(file.version == 1, "unsupported group state version");
+        ensure!(
+            file.version == storage::version::GROUP,
+            "unsupported group state version"
+        );
         ensure!(
             file.owner == owner && file.group == group,
             "group state belongs to a different owner or group"
@@ -387,7 +390,7 @@ impl Group {
 
     fn file(&self, owner: NodeId, group: NodeId) -> GroupFile {
         GroupFile {
-            version: 1,
+            version: storage::version::GROUP,
             owner,
             group,
             held: self
@@ -1112,8 +1115,6 @@ pub(crate) struct ExchangeView {
     pub(crate) direct: HashSet<NodeId>,
     /// `(group, peer)` pairs with an owner route for a group-only member.
     pub(crate) scoped: HashSet<(NodeId, NodeId)>,
-    /// Group-only exchange needs Protected Links.
-    pub(crate) protected_links: bool,
     /// The invitation phases the node holds for the group (`group show` only).
     pub(crate) invitations: Vec<Value>,
 }
@@ -1142,8 +1143,6 @@ impl ExchangeView {
             } else {
                 "no_route"
             }
-        } else if !self.protected_links {
-            "needs_protected_links"
         } else if self.scoped.contains(&(group, peer)) {
             "routed"
         } else {

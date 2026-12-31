@@ -49,6 +49,14 @@ class GroupChatTest {
         assertNotNull(GroupChat.textProblem("  \n\u202e"))
     }
 
+    @Test fun aPageCarriesTheSendingTimeOnlyWhenPositive() {
+        val page = GroupChat.page(JSONObject("""{"messages":[
+            {"kind":"message","message_id":"a","author":"p","text":"hi","received_at_ms":5000000,"sent_at_ms":1000000},
+            {"kind":"message","message_id":"b","author":"p","text":"ho","received_at_ms":5000000,"sent_at_ms":0}]}"""), 0)
+        assertEquals(1000000L, page.messages[0].sentAtMs)
+        assertNull(page.messages[1].sentAtMs)
+    }
+
     @Test fun hiddenRowsAndRetractedTextDoNotReachTheScreen() {
         val rows = JSONArray()
         for (kind in listOf("message", "hidden", "retract", "pending_retract", "retracted")) {

@@ -3,13 +3,15 @@ package org.estudely.pathweft
 import org.json.JSONObject
 
 /**
- * Three choices of the node that this app does not leave open (E-119, D-129): Protected Links (`protected_links`),
- * forward secrecy (`forward_secrecy`) and finding paths (`discovery`) are always on. Up to 0.3.25 they were switches,
- * so saved settings can hold a `false`. It has no effect: [effective] drops the three keys wherever settings are read,
- * applied or saved, and the Rust node (`Settings` in `crates/pathweft-android/src/lib.rs`) takes a missing key as
- * `true`. The desktop program keeps the three options.
+ * Choices of the node that this app does not leave open (E-119, D-129): Protected Links are the only mode
+ * (E-132), and forward secrecy (`forward_secrecy`) and finding paths (`discovery`) are always on. Older
+ * versions saved switches for these, so saved settings can hold a `false` or `protected_links`. It has no
+ * effect: [effective] drops the keys wherever settings are read, applied or saved, and the Rust node
+ * (`Settings` in `crates/pathweft-android/src/lib.rs`) ignores a saved `protected_links`. The desktop
+ * program keeps its own options.
  *
- * Only a debug build can use other values, for tests and phone scripts that need plain links: [setChoicesForTest].
+ * Only a debug build can use other values of the two remaining switches, for tests and phone scripts:
+ * [setChoicesForTest].
  */
 object NodeSwitches {
     const val PROTECTED_LINKS = "protected_links"
@@ -17,7 +19,7 @@ object NodeSwitches {
     const val DISCOVERY = "discovery"
 
     /** The keys that are always on. */
-    val ALWAYS_ON = setOf(PROTECTED_LINKS, FORWARD_SECRECY, DISCOVERY)
+    val ALWAYS_ON = setOf(FORWARD_SECRECY, DISCOVERY)
 
     @Volatile private var choicesForTest = false
 
@@ -30,44 +32,41 @@ object NodeSwitches {
     private fun isOn(settings: JSONObject, key: String): Boolean =
         !(BuildConfig.DEBUG && choicesForTest) || settings.optBoolean(key, true)
 
-    fun protectedLinks(settings: JSONObject): Boolean = isOn(settings, PROTECTED_LINKS)
     fun forwardSecrecy(settings: JSONObject): Boolean = isOn(settings, FORWARD_SECRECY)
     fun discovery(settings: JSONObject): Boolean = isOn(settings, DISCOVERY)
 
-    /** The settings as they count: without the keys that are always on. The rest stays as it is; the input is not changed. */
+    /**
+     * The settings as they count: without `protected_links` and, outside the debug test hook, without the keys
+     * that are always on. The rest stays as it is; the input is not changed.
+     */
     fun effective(settings: JSONObject): JSONObject {
-        if (BuildConfig.DEBUG && choicesForTest || ALWAYS_ON.none(settings::has)) return settings
-        return JSONObject(settings.toString()).apply { ALWAYS_ON.forEach(::remove) }
+        val drop = if (BuildConfig.DEBUG && choicesForTest) setOf(PROTECTED_LINKS) else ALWAYS_ON + PROTECTED_LINKS
+        if (drop.none(settings::has)) return settings
+        return JSONObject(settings.toString()).apply { drop.forEach(::remove) }
     }
 
     /** The same for the saved text. Text that cannot be read is given back as it is. */
     fun effective(saved: String): String {
-        if (ALWAYS_ON.none { it in saved }) return saved
+        if (PROTECTED_LINKS !in saved && ALWAYS_ON.none { it in saved }) return saved
         val settings = try { JSONObject(saved) } catch (_: org.json.JSONException) { return saved }
         return effective(settings).toString()
     }
 
-    /** Whether the phone's Bluetooth link slots announce themselves to the node as plain `link_up` links: only in tests. */
-    fun liveLinksEnabled(running: Boolean, settings: JSONObject): Boolean =
-        running && discovery(settings) && !protectedLinks(settings)
-
     /**
-     * Whether the node is told the phone's Wi-Fi, so that it finds the Pathweft devices there by itself (E-18). Only
-     * over Protected Links: a stranger on the Wi-Fi never gets a plain link.
+     * Whether the node is told the phone's Wi-Fi, so that it finds the Pathweft devices there by itself (E-18).
      */
     fun lanEnabled(running: Boolean, settings: JSONObject): Boolean =
-        running && discovery(settings) && protectedLinks(settings)
+        running && discovery(settings)
 
     /**
-     * Whether Android Wi-Fi Aware discovery runs (E-79, D-70): with the node, and only over Protected Links, so an
-     * unauthenticated peer never attaches to the node.
+     * Whether Android Wi-Fi Aware discovery runs (E-79, D-70): with the node.
      */
     fun wifiAwareEnabled(running: Boolean, settings: JSONObject): Boolean =
-        running && discovery(settings) && protectedLinks(settings)
+        running && discovery(settings)
 
     /** Whether Android Wi-Fi Direct fallback runs (E-80, D-71): the same rule as [wifiAwareEnabled]. */
     fun wifiDirectEnabled(running: Boolean, settings: JSONObject): Boolean =
-        running && discovery(settings) && protectedLinks(settings)
+        running && discovery(settings)
 
     /** The Nearby channel switch (D-122, on by default in the app's own choices). */
     const val NEARBY = "nearby"

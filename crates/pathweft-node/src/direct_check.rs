@@ -101,7 +101,7 @@ use zeroize::Zeroizing;
 // --- constants --------------------------------------------------------------------------------
 
 const STORE_LABEL: &[u8] = b"pathweft/direct-check/v1";
-const STORE_VERSION: u8 = 2;
+const STORE_VERSION: u8 = storage::version::DIRECT;
 const MAX_STORE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ROWS: usize = 1024;
 const MAX_PAIRS: usize = 512;
@@ -480,14 +480,10 @@ struct DirectPair {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     peer_tester: Option<String>,
     /// We have sent `direct_on` (or an answer to one) since we last turned on.
-    #[serde(default)]
     we_on: bool,
-    #[serde(default)]
     peer_on: bool,
-    #[serde(default)]
     peer_off: bool,
     /// A `direct_on` still has to go out (the first one, or an answer to theirs).
-    #[serde(default)]
     need_on: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     on_answer: bool,
@@ -496,20 +492,15 @@ struct DirectPair {
     /// Earliest local day an expired `direct_on` may be retried (1, 3, 7 days).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     on_retry_day: Option<String>,
-    #[serde(default)]
     on_retry_count: u8,
     /// Last valid ask for this pair (sent by us or received), wall milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_ask_ms: Option<u64>,
     /// Valid asks for this pair on `asks_day`.
-    #[serde(default)]
     asks_day: String,
-    #[serde(default)]
     asks_today: u32,
     /// Schedule windows already used today, one ask per pair per window.
-    #[serde(default)]
     sched_day: String,
-    #[serde(default)]
     sched_mask: u8,
     /// Last paced limit reply to this pair (flood protection, M13).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -559,7 +550,6 @@ struct DirectRow {
     day: String,
     at_ms: u64,
     net: DirectNetKind,
-    #[serde(default)]
     metered: bool,
     operator: Option<DirectOperator>,
     v4: bool,
@@ -571,17 +561,14 @@ struct DirectRow {
     direct_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     path: Option<DirectPath>,
-    #[serde(default)]
     same_lan: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rtt_relay_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rtt_direct_ms: Option<u64>,
-    #[serde(default)]
     dropped_back: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     verdicts: Option<DirectVerdicts>,
-    #[serde(default)]
     reported: bool,
 }
 
@@ -590,22 +577,16 @@ struct DirectRow {
 struct DirectStored {
     version: u8,
     owner: NodeId,
-    #[serde(default)]
     on: bool,
-    #[serde(default)]
     pairs: BTreeMap<NodeId, DirectPair>,
-    #[serde(default)]
     rows: Vec<DirectRow>,
     /// Unsent rows pruned and not yet noted in the check log. Never saved.
     #[serde(skip)]
     lost_rows: usize,
     /// Runs started on this phone on `phone_day` (the 150-a-day limit).
-    #[serde(default)]
     phone_day: String,
-    #[serde(default)]
     phone_runs_today: u32,
     /// `direct_off` messages not yet queued successfully; retried by later passes.
-    #[serde(default)]
     off_sends: Vec<DirectOffSend>,
 }
 

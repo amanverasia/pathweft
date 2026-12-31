@@ -56,7 +56,7 @@ use zeroize::Zeroizing;
 #[path = "chat_order.rs"]
 mod chat_order;
 
-const STORE_VERSION: u8 = 1;
+const STORE_VERSION: u8 = storage::version::GROUP_MESSAGES;
 pub(crate) const MAX_MESSAGES: usize = 256; // §8, D-17
 pub(crate) const MAX_STUBS: usize = 256; // §8, D-17
 /// A partition of the stub budget (§5, GM-R11), not an extra allowance.
@@ -454,6 +454,8 @@ pub(crate) struct Stored {
     pub(crate) id: MessageId,
     pub(crate) kind: StoredKind,
     pub(crate) conflict: Option<Conflict>,
+    /// The sender's time of sending when it is showable (a message only).
+    pub(crate) sent_at_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -543,6 +545,7 @@ pub(crate) struct Entry {
     pub(crate) kind: EntryKind,
     pub(crate) author: NodeId,
     pub(crate) seq: u64,
+    pub(crate) sent_at_ms: u64,
     pub(crate) seen: Vec<MessageFingerprint>,
     /// The held records the `seen` fingerprints name, ascending.
     pub(crate) seen_ids: Vec<MessageId>,
@@ -558,6 +561,7 @@ pub(crate) struct ChatRow {
     pub(crate) id: MessageId,
     pub(crate) author: NodeId,
     pub(crate) seq: u64,
+    pub(crate) sent_at_ms: u64,
     pub(crate) received_at_ms: u64,
     pub(crate) text: Option<String>,
     /// Counted in [`ChatPage::earlier`].
@@ -1091,6 +1095,7 @@ impl MessageStore {
             id: record.id(),
             author: record.author(),
             seq: record.signed.seq(),
+            sent_at_ms: record.signed.header().sent_at_ms,
             received_at_ms: record.received_at_ms,
             text,
             earlier: false,
@@ -1277,6 +1282,7 @@ impl MessageStore {
                     },
                     author: record.author(),
                     seq: record.signed.seq(),
+                    sent_at_ms: header.sent_at_ms,
                     seen: header.seen.clone(),
                     seen_ids,
                     target: record.target,
@@ -1738,11 +1744,16 @@ impl MessageStore {
         let sealed = (kind == Kind::Message)
             .then(|| seal(env.identity, self.group, message))
             .transpose()?;
+        let sent_at_ms = crate::storage::visible_sent_at_ms(
+            message.signed().header().sent_at_ms,
+            env.clock.wall.unwrap_or(0),
+        );
         self.insert(signed.clone(), kind, sealed, hidden, proof, env.clock)?;
         Ok(Intake::Stored(Stored {
             id,
             kind: stored,
             conflict: Self::conflict(signed, other),
+            sent_at_ms,
         }))
     }
 
@@ -1860,6 +1871,7 @@ impl MessageStore {
                     id,
                     kind: StoredKind::PendingRetract,
                     conflict: Self::conflict(signed, other),
+                    sent_at_ms: None,
                 }));
             }
             RetractAuthority::Admin { by_admin } => by_admin,
@@ -1872,6 +1884,7 @@ impl MessageStore {
             id,
             kind: StoredKind::Retract { marked, visible },
             conflict: Self::conflict(signed, other),
+            sent_at_ms: None,
         }))
     }
 
@@ -1977,6 +1990,7 @@ impl MessageStore {
                 StoredKind::RetractedOnArrival
             },
             conflict: Self::conflict(stub.signed(), other),
+            sent_at_ms: None,
         }))
     }
 
@@ -2265,6 +2279,7 @@ impl MessageStore {
         env: &mut Env,
         texts: &[String],
         delivery: DeliveryBudget,
+        sent_at_ms: u64,
     ) -> Result<Many> {
         for text in texts {
             if let Err(error) = check_text(text) {
@@ -2299,7 +2314,7 @@ impl MessageStore {
                 .context("group message sequence numbers are used up")?;
             let mut salt = [0_u8; SALT_BYTES];
             salt.copy_from_slice(&pathweft_core::random_secret()[..SALT_BYTES]);
-            let message = GroupMessage::sign(
+            let message = GroupMessage::sign_at(
                 env.identity,
                 *work.group.as_bytes(),
                 seq,
@@ -2307,6 +2322,7 @@ impl MessageStore {
                 &tips,
                 salt,
                 text,
+                sent_at_ms,
             )?;
             let sealed = seal(env.identity, work.group, &message)?;
             // One millisecond apart per part from that base, as saved: separate jobs used
@@ -2365,7 +2381,7 @@ impl MessageStore {
         };
         let seen = self.seen_for_send();
         let seq = self.reserve_seq(path)?;
-        let message = GroupMessage::sign(
+        let message = GroupMessage::sign_at(
             env.identity,
             *self.group.as_bytes(),
             seq,
@@ -2373,6 +2389,7 @@ impl MessageStore {
             &tips,
             salt,
             text,
+            env.clock.wall.unwrap_or(0),
         )?;
         let mut next = self.clone();
         let sealed = seal(env.identity, self.group, &message)?;
@@ -2456,13 +2473,14 @@ impl MessageStore {
         };
         let seen = self.seen_for_send();
         let seq = self.reserve_seq(path)?;
-        let retract = Retract::sign(
+        let retract = Retract::sign_at(
             env.identity,
             *self.group.as_bytes(),
             seq,
             &seen,
             &tips,
             target,
+            env.clock.wall.unwrap_or(0),
         )?;
         let mut next = self.clone();
         next.insert(

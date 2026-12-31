@@ -154,11 +154,7 @@ internal object PhotoNodeBridge : PhotoNode {
             kinds = kinds,
             nodeOk = answer.optBoolean("node_ok", true),
             nodeReason = answer.optString("node_reason").takeIf { it.isNotEmpty() },
-            peer = answer.optString("peer").takeIf { it.isNotEmpty() },
             nearby = answer.optBoolean("nearby", false),
-            membersYes = answer.optInt("members_yes", 0),
-            membersNo = answer.optInt("members_no", 0),
-            membersUnknown = answer.optInt("members_unknown", 0),
             membersNearby = answer.optInt("members_nearby", 0),
             group = group,
         )
@@ -223,6 +219,7 @@ internal object PhotoNodeBridge : PhotoNode {
             sentCount = row.optInt("recipients_sent", 0),
             recipientsTotal = row.optInt("recipients_total", 0),
             createdMs = row.optLong("created_ms", 0),
+            sentAtMs = row.optLong("sent_at_ms", 0),
             thumbnailReady = row.optBoolean("thumbnail_ready", false),
         )
     }

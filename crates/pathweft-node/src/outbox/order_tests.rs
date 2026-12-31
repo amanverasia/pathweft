@@ -35,6 +35,7 @@ impl Fixture {
     fn text_to(&mut self, to: PublicKey, id: u128, now: u64) -> Uuid {
         let id = Uuid::from_u128(id);
         let text = Payload::Text {
+            sent_at_ms: 0,
             reply: None,
             text: "in order".into(),
         };
@@ -51,6 +52,7 @@ impl Fixture {
     fn long_text(&mut self, id: u128, now: u64) -> Uuid {
         let id = Uuid::from_u128(id);
         let text = Payload::Text {
+            sent_at_ms: 0,
             reply: None,
             text: "waits long".into(),
         };
@@ -68,6 +70,7 @@ impl Fixture {
             .seal(
                 self.peer.public_key(),
                 Payload::AppText {
+                    sent_at_ms: 0,
                     channel: "org.example.chat".parse().unwrap(),
                     text: "an app".into(),
                 },
@@ -196,6 +199,7 @@ fn own_texts_go_to_the_relays_before_test_messages() {
         .seal(
             f.peer.public_key(),
             Payload::AppText {
+                sent_at_ms: 0,
                 channel: channel.clone(),
                 text: "test".into(),
             },
@@ -421,6 +425,7 @@ fn the_order_is_kept_per_contact_and_channel() {
         .seal(
             f.peer.public_key(),
             Payload::Text {
+                sent_at_ms: 0,
                 reply: None,
                 text: "by mailbox".into(),
             },
@@ -689,6 +694,7 @@ fn enqueue_parts_writes_no_new_fields_and_times_parts_apart() {
                 .seal_with_id(
                     fixture.peer.public_key(),
                     Payload::Text {
+                        sent_at_ms: 0,
                         text: "part".into(),
                         reply: None,
                     },

@@ -612,12 +612,27 @@ impl InternetHost {
         let journal = Store::new(&root.join("journal"), *own.id().as_bytes());
         #[cfg(test)]
         let test_journal = journal.clone();
-        let store = TransportStore::new(&root.join("auth"), Arc::new(own))
+        let auth = root.join("auth");
+        let store = TransportStore::new(&auth, Arc::new(own))
             .with_pair_ledger(dir.join("control.sock.pair-invites.json"));
         #[cfg(test)]
         let store = store.with_internet_groups(groups).with_group_delay(0);
         #[cfg(not(test))]
         let _ = groups;
+        // Clean break (E-132): the start removes the internet authorization folder too. With
+        // internet chat still enrolled, enrol again silently, keeping the policy (relays,
+        // custom only) and the switch as it is. An auth folder that exists but is damaged
+        // stays as it is (needs_enrollment); a person who forgot internet setup is not enrolled.
+        let auth_missing = matches!(
+            std::fs::symlink_metadata(&auth),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        );
+        if auth_missing
+            && let Ok(policy) = Policy::load(&root)
+            && policy.enrolled
+        {
+            let _ = runtime.block_on(store.enroll());
+        }
         let stopped = stopped_file(&root);
         store.set_offer_policy(SetupPolicy {
             stopped: stopped.clone(),
@@ -1181,16 +1196,6 @@ fn pending_command(bridge: &mut Bridge, op: &str, payload: &str) -> Outcome<Valu
     }
 }
 
-/// Accept the unified `https://pathweft.com/i#...` link form for the existing
-/// internet invite inspect/accept commands by extracting its verified token body.
-fn normalize_invite_text(text: &str) -> Outcome<String> {
-    if text.starts_with(pathweft_core::pair::INVITE_LINK_PREFIX) {
-        let (body, _) = pathweft_core::pair::extract_invite_link_parts(text).ok_or("bad_invite")?;
-        return Ok(format!("pathweft:internet-invite/1/{body}"));
-    }
-    Ok(text.to_owned())
-}
-
 /// The advertised relay list while Internet is switched on and usable for a
 /// new pairing invite (contract `on` state). `None` for off, not enrolled,
 /// no eligible relay, network not ok or the service not running yet.
@@ -1219,7 +1224,7 @@ pub(super) fn pair_relays_on(bridge: &super::Bridge, dir: &Path) -> Option<Vec<S
 }
 
 /// Create a fresh 24 h signed internet invite with its dedicated inbox key and
-/// non-zero secret, returning `(token text, invite id, expires)`.
+/// non-zero secret, returning `(link text, invite id, expires)`.
 pub(super) fn create_pair_invite(
     runtime: &Runtime,
     host: &InternetHost,
@@ -1348,6 +1353,11 @@ pub(super) fn dispatch(bridge: &mut Bridge, dir: &Path, op: &str, payload: &str)
 fn command(bridge: &mut Bridge, dir: &Path, op: &str, payload: &str) -> Outcome<Value> {
     if payload.len() > 4096 {
         return Err("too_large");
+    }
+    if bridge.host.is_none() {
+        let own = identity(dir).map_err(|_| FAILED)?;
+        pathweft_node::storage::start_fresh_node_stores(&dir.join("control.sock"), own.id())
+            .map_err(|_| FAILED)?;
     }
     let root = dir.join("internet");
     if op == "internet_reset" {
@@ -1590,14 +1600,8 @@ fn command(bridge: &mut Bridge, dir: &Path, op: &str, payload: &str) -> Outcome<
     let at = now();
     let inspect = |text: &str| {
         let offline = host.is_none() || !p.enrolled && !p.enabled;
-        let normalized = if offline {
-            Some(normalize_invite_text(text)?)
-        } else {
-            None
-        };
-        let core_text = normalized.as_deref().unwrap_or(text);
         if offline {
-            let i = pathweft_core::internet::records::InternetInvite::import(core_text, at)
+            let i = pathweft_core::internet::records::InternetInvite::import(text, at)
                 .map_err(|_| "bad_invite")?;
             let owner = identity(dir).map_err(|_| FAILED)?;
             if super::BlockList::open(&dir.join("control.sock"), owner.id())
@@ -1608,7 +1612,7 @@ fn command(bridge: &mut Bridge, dir: &Path, op: &str, payload: &str) -> Outcome<
             }
         }
         if !p.enrolled && !p.enabled {
-            let i = pathweft_core::internet::records::InternetInvite::import(core_text, at)
+            let i = pathweft_core::internet::records::InternetInvite::import(text, at)
                 .map_err(|_| "bad_invite")?;
             let owner = identity(dir).map_err(|_| FAILED)?.public_key();
             if owner == i.identity {

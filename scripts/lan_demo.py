@@ -155,7 +155,7 @@ class Node:
 
     def start(self, nodes, relay=None):
         config = {"name": self.name, "identity": "identity.key", "control_socket": "control.sock",
-                  "listen": self.address + ":0", "protected_links": False, "forward_secrecy": False,
+                  "listen": self.address + ":0", "forward_secrecy": False,
                   "contacts": [node.identity["public_key"] for node in nodes if node != self]}
         if relay is not None:
             config["relay"] = relay

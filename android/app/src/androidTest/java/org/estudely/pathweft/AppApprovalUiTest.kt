@@ -185,7 +185,7 @@ class AppApprovalUiTest {
         val listen = if (isolated) requireNotNull(args.getString("listen")) else "0.0.0.0:47051"
         val settings = JSONObject().put("listen", listen)
             .put("contacts", JSONArray(listOf(keyA, keyB))).put("routes", routes)
-            .put("protected_links", false).put("forward_secrecy", false).put("discovery", false)
+            .put("forward_secrecy", false).put("discovery", false)
         NodeSwitches.setChoicesForTest(true) // plain links and fixed routes, for the coordinator's two nodes
         val configured = NodeController.submit("configure", settings).get(10, TimeUnit.SECONDS)
         assertTrue(configured.toString(), configured.getBoolean("ok"))

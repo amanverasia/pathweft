@@ -17,7 +17,9 @@
     <string name="chats_open_network">Open Network</string>
     <string name="chats_reading">Reading your chats…</string>
     <string name="chats_partial">Some chats could not be read. Trying again…</string>
-    <string name="chats_nobody">No chats yet. Invite someone or scan each other’s cards.</string>
+    <string name="chats_fresh">This update starts fresh. Your old chats and contacts are gone. Add your people again.</string>
+    <string name="chats_fresh_dismiss">Dismiss</string>
+    <string name="chats_nobody">No chats yet. Add someone with a one-tap link, or scan each other’s cards.</string>
     <string name="chats_add_person">Add a person</string>
     <string name="chats_empty">No chats yet. Start one with New chat, or make a group.</string>
     <string name="chats_alerts_off">Notifications are off, so new messages arrive without an alert.</string>

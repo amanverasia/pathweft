@@ -13,9 +13,6 @@ internal object ChatInbox {
     const val PERSONAL_READS = 320
     /** A group keeps 256 messages and 256 stubs; its incoming text IDs stay inside that bound. */
     const val GROUP_READS = 256
-    /** The old personal read-mark cap, needed once to migrate marks saved by an older app version. */
-    const val OLD_PERSONAL_READS = 64
-    private const val MIGRATED_PREFIX = "migrated:"
 
     /**
      * One conversation. [mine] says the last message is the owner's own; for a personal chat [state] is its delivery
@@ -33,6 +30,8 @@ internal object ChatInbox {
         val member: Boolean = true,
         /** [muted] chats keep their unread count on their row, but the badge totals below leave them out (D-99). */
         val muted: Boolean = false,
+        /** When the chat last moved on this phone (arrival or own sending): the Chats order. */
+        val sortMs: Long = timeMs,
     )
     data class Snapshot(
         val rows: List<Row>, val contacts: List<String>, val invitations: Int, val incomplete: Boolean,
@@ -57,9 +56,6 @@ internal object ChatInbox {
 
     fun readsCap(key: ChatKey): Int = if (key.group) GROUP_READS else PERSONAL_READS
 
-    /** Preference key that says this chat's old read marks were already migrated to the larger cap. */
-    fun migrationKey(key: ChatKey): String = MIGRATED_PREFIX + key.storageKey
-
     fun encode(ids: Set<String>): String = JSONArray(ids).toString()
 
     /** When history rolls over, discard obsolete markers before any ID still in the
@@ -73,80 +69,25 @@ internal object ChatInbox {
         return JSONArray(next.sortedBy { if (it in live) 2 else if (it in viewed) 1 else 0 }.takeLast(cap)).toString()
     }
 
-    /** Decision of the one-time E-128 personal-chat migration from the old 64-mark cap. */
-    data class Migration(
-        /** Read marks to use (expanded with IDs older than the oldest saved mark when migrated). */
-        val reads: Set<String>,
-        /** True when [reads] gained IDs compared to the saved set and should be persisted. */
-        val readsChanged: Boolean,
-        /** True when [migrationKey] should now be saved as "1". */
-        val markMigrated: Boolean,
-    )
-
-    /**
-     * One-time E-128 migration decision used by snapshot, arrival check, mark, and notice actions:
-     * - Groups and already-migrated chats do nothing.
-     * - Fewer than 64 saved marks could not have been truncated by the old cap: mark migrated at once
-     *   so writing 64+ marks later (even offline) never triggers a false migration.
-     * - 64 or more saved marks without [incoming] (e.g. offline notice Mark as read or failed node
-     *   read): leave the marker unset so the next online read still migrates older read history.
-     * - 64 or more saved marks with [incoming] (oldest first): add every retained incoming ID older
-     *   than the oldest saved mark, capped at [PERSONAL_READS], and mark migrated.
-     */
-    fun migratePersonalReads(
-        key: ChatKey,
-        previous: Set<String>,
-        incoming: List<String>?,
-        migrated: Boolean,
-    ): Migration {
-        if (key.group || migrated) return Migration(previous, readsChanged = false, markMigrated = false)
-        if (previous.size < OLD_PERSONAL_READS) {
-            return Migration(previous, readsChanged = false, markMigrated = true)
-        }
-        if (incoming == null) {
-            return Migration(previous, readsChanged = false, markMigrated = false)
-        }
-        val oldest = incoming.indexOfFirst { it in previous }
-        if (oldest <= 0) {
-            return Migration(previous, readsChanged = false, markMigrated = true)
-        }
-        val added = incoming.subList(0, oldest).toSet()
-        val combined = LinkedHashSet<String>().apply {
-            addAll(previous)
-            addAll(added)
-        }
-        val cap = readsCap(key)
-        val next = if (combined.size <= cap) {
-            combined
-        } else {
-            val live = incoming.toSet()
-            combined.sortedBy { if (it in live) 2 else if (it in added) 1 else 0 }.takeLast(cap).toSet()
-        }
-        return Migration(next, readsChanged = next != previous, markMigrated = true)
-    }
-
-    /** Outcome of [planMark]: the encoded read set (when written), migration marker, and whether reads changed. */
+    /** Outcome of [planMark]: the encoded read set (when written) and whether reads changed. */
     data class MarkPlan(
         val reads: String?,
-        val markMigrated: Boolean,
         val changed: Boolean,
     )
 
     /**
-     * Pure mark-as-read + one-time E-128 migration step for [ChatCenter.mark]. Calls [retained] at
-     * most once, and zero times when [retainedIncoming] is already supplied (for example from the
-     * newest page reply) or when neither migration nor cap rollover needs it.
+     * Pure mark-as-read step for [ChatCenter.mark]. Calls [retained] at most once, and zero times
+     * when [retainedIncoming] is already supplied (for example from the newest page reply).
      */
     fun planMark(
         key: ChatKey,
         stored: Set<String>,
         ids: Set<String>,
-        migrated: Boolean,
         sameOwner: Boolean,
         retainedIncoming: List<String>? = null,
         retained: () -> List<String>?,
     ): MarkPlan {
-        if (ids.isEmpty()) return MarkPlan(null, markMigrated = false, changed = false)
+        if (ids.isEmpty()) return MarkPlan(null, changed = false)
         var cached = retainedIncoming
         var fetched = retainedIncoming != null
         fun live(): List<String>? {
@@ -156,28 +97,10 @@ internal object ChatInbox {
             }
             return cached
         }
-        val migration = if (!sameOwner) {
-            Migration(emptySet(), readsChanged = false, markMigrated = !key.group)
-        } else if (!key.group && !migrated) {
-            migratePersonalReads(
-                key,
-                stored,
-                if (stored.size >= OLD_PERSONAL_READS) live() else null,
-                migrated = false,
-            )
-        } else {
-            Migration(stored, readsChanged = false, markMigrated = false)
-        }
-        val previous = migration.reads
-        if (sameOwner && previous.containsAll(ids)) {
-            return MarkPlan(
-                reads = if (migration.readsChanged) encode(previous) else null,
-                markMigrated = migration.markMigrated,
-                changed = migration.readsChanged,
-            )
-        }
+        val previous = if (sameOwner) stored else emptySet()
+        if (sameOwner && previous.containsAll(ids)) return MarkPlan(null, changed = false)
         val next = updatedReads(key, previous, ids) { live().orEmpty().toSet() }
-        return MarkPlan(reads = next, markMigrated = migration.markMigrated, changed = true)
+        return MarkPlan(reads = next, changed = true)
     }
 
     fun row(key: ChatKey, name: String?, result: JSONObject, owner: String, seen: Set<String>, member: Boolean = true,
@@ -199,7 +122,9 @@ internal object ChatInbox {
         // A group's late message may stand above its bottom row; the group still moves up (E-77).
         // Never earlier than the bottom row: a row stored before the clock was set has no time yet (0).
         val bottom = last?.optLong("received_at_ms") ?: 0
-        val time = if (result.has("newest_ms") && !result.isNull("newest_ms")) maxOf(result.optLong("newest_ms"), bottom) else bottom
+        val newest = if (result.has("newest_ms") && !result.isNull("newest_ms")) maxOf(result.optLong("newest_ms"), bottom) else bottom
+        // The sender's clock is only displayed; the order stays on this phone's arrival or own sending.
+        val time = last?.optLong("sent_at_ms")?.takeIf { it > 0 && it <= bottom + 120_000L } ?: newest
         return Row(key, name?.let { FeedText.clean(it, GroupsUse.NAME_CAP) }, preview,
             time, incoming.count { it !in seen },
             mine = mine && last?.optString("kind") == "message",
@@ -209,10 +134,10 @@ internal object ChatInbox {
             gaveUp = mine && !key.group && last?.optBoolean("gave_up") == true,
             author = last?.optString("author")?.takeIf { key.group && !mine && it.isNotEmpty() && last.optString("kind") == "message" &&
                 !last.optBoolean("plain_after_secure") && !last.optBoolean("unconfirmed") },
-            member = member || !key.group, muted = muted)
+            member = member || !key.group, muted = muted, sortMs = newest)
     }
 
-    fun sorted(rows: List<Row>) = rows.sortedWith(compareByDescending<Row> { it.timeMs }
+    fun sorted(rows: List<Row>) = rows.sortedWith(compareByDescending<Row> { it.sortMs }
         .thenBy { it.name.orEmpty().lowercase() }.thenBy { it.key.storageKey })
 
     /** One arrived item (`item_received`): its row id, its kind (`photo`, later `voice`) and its writer. */

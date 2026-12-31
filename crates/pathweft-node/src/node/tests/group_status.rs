@@ -87,7 +87,7 @@ async fn show_tells_where_each_member_stands_for_direct_exchange() {
     assert_eq!(shown["capacity"]["group_places"]["limit"], 16);
     assert_eq!(shown["capacity"]["pending_invitations"]["limit"], 8);
     assert_eq!(shown["capacity"]["closed_invitations"]["used"], 0);
-    // A group-only member (not a contact) needs Protected Links, which are off here.
+    // A group-only member (not a contact) with no group route is no_route.
     let stranger = Identity::generate().unwrap();
     a.node()
         .state
@@ -102,8 +102,8 @@ async fn show_tells_where_each_member_stands_for_direct_exchange() {
         .await
         .unwrap();
     let shown = show(&a, group).await;
-    assert_eq!(exchange_of(&shown, stranger.id()), "needs_protected_links");
-    assert_eq!(shown["members_without_route"], 1);
+    assert_eq!(exchange_of(&shown, stranger.id()), "no_route");
+    assert_eq!(shown["members_without_route"], 2);
     // A replacement the owner has not approved is held back, whatever the route.
     request(
         &a,

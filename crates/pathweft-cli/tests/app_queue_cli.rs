@@ -114,7 +114,7 @@ fn app_cli_queue_and_outbox_work_with_limits_and_isolation() {
         serde_json::to_vec(&json!({
             "name": "A",
             "identity": a_key,
-            "control_socket": a_sock, "protected_links": false, "forward_secrecy": false,
+            "control_socket": a_sock, "forward_secrecy": false,
             "listen": "127.0.0.1:0",
             "contacts": [b_id["public_key"]],
         }))

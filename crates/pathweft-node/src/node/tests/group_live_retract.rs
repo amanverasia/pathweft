@@ -5,7 +5,7 @@ use super::group_messages::{
 use super::scoped_group::{route, secured_trio, wait_for};
 use super::*;
 use crate::groups::message_outbox::{Delivery, GroupOutboxes, Reason, State as DeliveryState, Via};
-use crate::groups::messages::Sent;
+use crate::groups::messages::{EntryKind, Sent};
 use std::fs;
 
 fn id(target: &str) -> [u8; 32] {
@@ -35,7 +35,7 @@ pub(super) fn assert_scrubbed(author: &Peer, group: NodeId, target: &str) {
         boxes.path(group)
     });
     let disk: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    assert_eq!(disk["version"], 1);
+    assert_eq!(disk["version"], storage::version::GROUP_OUTBOX);
     let record = disk["records"]
         .as_array()
         .unwrap()
@@ -64,6 +64,37 @@ async fn retract(peer: &Peer, group: NodeId, target: &str) -> String {
     )
     .await;
     saved["message_id"].as_str().unwrap().to_owned()
+}
+
+/// The withdrawn text never arrived as a message: any copy at the peer is only the text-free
+/// retracted stub (or absent altogether).
+async fn assert_withdrawn_not_shown(peer: &Peer, group: NodeId, target: &str) {
+    let id: [u8; 32] = id(target);
+    let entries = peer
+        .node()
+        .state
+        .groups
+        .message_entries(Arc::clone(&peer.node().state.identity), group)
+        .await
+        .unwrap();
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry.id != id || entry.kind == EntryKind::RetractedStub),
+        "a withdrawn message reached the peer as a message"
+    );
+    assert!(
+        peer.events_named("group_message_received")
+            .iter()
+            .all(|event| event["details"]["message_id"] != json!(target)),
+        "the peer was told the withdrawn message arrived"
+    );
+    for row in messages(peer, group).await {
+        if row["message_id"] == target {
+            assert_eq!(row["kind"], "retracted");
+            assert!(row.get("text").is_none(), "withdrawn text is shown: {row}");
+        }
+    }
 }
 
 pub(super) fn pause_before_write(sender: &Peer, recipient: &Peer) -> (Arc<Notify>, Arc<Notify>) {
@@ -103,12 +134,7 @@ async fn local_retract_beats_prepared_write_and_restart_repairs_old_v1_outbox() 
     );
     release.notify_one();
     wait_delivered(&a, group, &proof, 1).await;
-    assert!(
-        messages(&b, group)
-            .await
-            .iter()
-            .all(|item| item["message_id"] != target)
-    );
+    assert_withdrawn_not_shown(&b, group, &target).await;
 
     // Restore precisely the crash cut: the message-store rename succeeded,
     // neither the target scrub nor the new retract enqueue reached disk.
@@ -120,12 +146,8 @@ async fn local_retract_beats_prepared_write_and_restart_repairs_old_v1_outbox() 
     assert!(row(&a, group, &target, &b).written);
     wait_delivered(&a, group, &proof, 1).await;
     assert_scrubbed(&a, group, &target);
-    assert!(
-        messages(&b, group)
-            .await
-            .iter()
-            .all(|item| item["message_id"] != target)
-    );
+    assert_eq!(row(&a, group, &target, &b).state, DeliveryState::Cancelled);
+    assert_withdrawn_not_shown(&b, group, &target).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -452,8 +474,8 @@ async fn restoring_a_scoped_route_only_delivers_the_retracts() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sync_admin_retract_scrubs_the_authors_delivered_record() {
     let (mut a, mut b) = (Peer::new("a"), Peer::new("b"));
-    a.start_direct_protected(&[&b], false).await;
-    b.start_direct_protected(&[&a], false).await;
+    a.start_direct(&[&b], false).await;
+    b.start_direct(&[&a], false).await;
     let group = group_of(&a, &[&b]).await;
     a.node().state.speed_up_catchup();
     let target = send(&b, group, "admin withdraws during absence").await;
@@ -468,10 +490,8 @@ async fn sync_admin_retract_scrubs_the_authors_delivered_record() {
         .unwrap();
     assert!(matches!(sent, Sent::Saved(_)));
     assert!(admin.with_boxes(|boxes| boxes.total_records() == 0));
-    b.start_direct_protected(&[&a], false).await;
+    b.start_direct(&[&a], false).await;
     b.node().state.speed_up_catchup();
-    admin.groupmsg.set_support_version(b.id, 2);
-    b.node().state.groupmsg.set_support_version(a.id, 2);
     wait_for("admin retract over Sync", &b, || {
         b.node().state.catchup_stats().items_stored > 0
     })
@@ -553,12 +573,8 @@ async fn unreadable_store_defers_a_prepared_copy_without_spending_another_seal()
     let proof = retract(&a, group, &target).await;
     wait_delivered(&a, group, &proof, 1).await;
     assert_scrubbed(&a, group, &target);
-    assert!(
-        messages(&b, group)
-            .await
-            .iter()
-            .all(|item| item["message_id"] != target)
-    );
+    assert_eq!(row(&a, group, &target, &b).state, DeliveryState::Cancelled);
+    assert_withdrawn_not_shown(&b, group, &target).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

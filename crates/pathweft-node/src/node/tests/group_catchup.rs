@@ -12,17 +12,17 @@ use crate::protected::LinkContext;
 use pathweft_core::group::{GroupMessage, Retract};
 use pathweft_core::link::LinkBinding;
 use pathweft_core::{
-    CatalogDigest, CatchupFingerprint, GroupMessageCapability, GroupMsgHave, GroupMsgSync,
-    PageState, Payload, Required, SyncItem,
+    CatalogDigest, CatchupFingerprint, GroupMsgHave, GroupMsgSync, PageState, Payload, Required,
+    SyncItem,
 };
 
 /// D-52: catch-up runs over Protected Links whose authenticated peer key is the source.
 async fn start(peer: &mut Peer, contacts: &[&Peer]) {
-    peer.start_direct_protected(contacts, false).await;
+    peer.start_direct(contacts, false).await;
 }
 
 async fn start_secure(peer: &mut Peer, contacts: &[&Peer]) {
-    peer.start_direct_protected(contacts, true).await;
+    peer.start_direct(contacts, true).await;
 }
 
 /// A test LinkContext that has the peer's proof for the group, as after a D-52 capability.
@@ -35,15 +35,6 @@ fn proved_link(group: NodeId, peer: NodeId, key: PublicKey, seed: u8) -> LinkCon
 fn speed_up(peers: &[&Peer]) {
     for peer in peers {
         peer.node().state.speed_up_catchup();
-    }
-    // Tests that use contacts pretend the v2 capability probe already succeeded, so timing does
-    // not depend on when the automatic probe answer lands.
-    for from in peers {
-        for to in peers {
-            if from.id != to.id && from.node().state.contact(&to.id).is_some() {
-                from.node().state.groupmsg.set_support_version(to.id, 2);
-            }
-        }
     }
 }
 
@@ -483,9 +474,6 @@ async fn catchup_startup_checks_distinct_suppliers_within_the_three_pass_budget(
         start(&mut a, &contacts).await;
         let state = &a.node().state;
         state.speed_up_catchup();
-        for peer in &contacts {
-            state.groupmsg.set_support_version(peer.id, 2);
-        }
         wait_until("first recovery", &a, || {
             state.catchup_stats().items_stored > 0
         })
@@ -1006,114 +994,6 @@ async fn catchup_cold_restart_keeps_persisted_credit_and_loads_old_files() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn catchup_legacy_v1_peer_keeps_live_delivery_and_gets_no_catchup() {
-    let (mut a, mut b) = (Peer::new("a"), Peer::new("b"));
-    start(&mut a, &[&b]).await;
-    start(&mut b, &[&a]).await;
-    let group = group_of(&a, &[&b]).await;
-    speed_up(&[&a, &b]);
-    // Let any catch-up pass from group setup finish before simulating an old v1 build: a walk
-    // already inside catchup_drive could otherwise send a request after the reset counters.
-    wait_settled(&a, group).await;
-    wait_settled(&b, group).await;
-    // Simulate an old v1 build in both directions: it knows live support, never answers a v2
-    // probe (the old build does not know the probe's version), and has no catch-up.
-    a.node().state.groupmsg.set_support_version(b.id, 1);
-    b.node().state.groupmsg.set_support_version(a.id, 1);
-    a.node()
-        .state
-        .groupmsg
-        .mute
-        .store(true, std::sync::atomic::Ordering::Relaxed);
-    b.node()
-        .state
-        .groupmsg
-        .mute
-        .store(true, std::sync::atomic::Ordering::Relaxed);
-    a.node().state.catchup_reset_test(group);
-    b.node().state.catchup_reset_test(group);
-    assert!(a.node().state.groupmsg.supports(b.id));
-    assert!(!a.node().state.groupmsg.supports_catchup(b.id));
-    let message = send(&a, group, "v1 live copy").await;
-    wait_delivered(&a, group, &message, 1).await;
-    wait_message(&b, group, "v1 live copy").await;
-    sleep(Duration::from_millis(120)).await;
-    assert_eq!(a.node().state.catchup_stats().have_asks_sent, 0);
-    assert_eq!(b.node().state.catchup_stats().have_asks_sent, 0);
-    // A real v1 answer to a fresh challenge negotiates the minimum version.
-    let state = &a.node().state;
-    state.groupmsg.set_support_version(b.id, 0);
-    let challenge = state.groupmsg.probe(b.id).expect("a fresh challenge");
-    assert!(!state.groupmsg.supports_catchup(b.id));
-    let answer = Payload::GroupMsgCapability(GroupMessageCapability {
-        version: 1,
-        challenge,
-        response: true,
-    });
-    let packet = b.node().state.identity.seal(a.key, answer).unwrap();
-    a.node().state.received_on(packet, None).await.unwrap();
-    timeout(Duration::from_secs(5), async {
-        while !a.node().state.groupmsg.supports(b.id) {
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert!(a.node().state.groupmsg.supports(b.id));
-    assert!(!a.node().state.groupmsg.supports_catchup(b.id));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn catchup_last_capability_answer_still_starts_recovery() {
-    let (mut a, mut b) = (Peer::new("a"), Peer::new("b"));
-    start(&mut a, &[&b]).await;
-    start(&mut b, &[&a]).await;
-    let group = group_of(&a, &[&b]).await;
-    speed_up(&[&a, &b]);
-    wait_settled(&a, group).await;
-    wait_settled(&b, group).await;
-    seed_messages(&b, group, &["late answer".into()]).await;
-    let state = &a.node().state;
-    b.node().state.groupmsg.mute.store(true, Ordering::Relaxed);
-    for attempt in 1..=3 {
-        // Forget the previous challenge to skip its 12-second spacing, without
-        // granting a new readiness trigger or resetting the probe budget.
-        state.groupmsg.set_support_version(b.id, 0);
-        if attempt == 1 {
-            state.catchup_trigger_test(group);
-        } else {
-            state.groupmsg.catchup_wake.notify_one();
-        }
-        wait_until("capability challenge", &a, || {
-            state.groupmsg.outstanding_probe_test(b.id).is_some()
-        })
-        .await;
-    }
-    let challenge = state.groupmsg.outstanding_probe_test(b.id).unwrap();
-    // Let the driver exhaust the budget before the answer arrives. There must
-    // still be time to answer that challenge, without issuing a fourth one.
-    wait_until("end of probe retries", &a, || {
-        state
-            .catchup_next_wait()
-            .is_none_or(|wait| wait > Duration::from_secs(5))
-    })
-    .await;
-    assert!(
-        !state.catchup_settled_test(group),
-        "forgot the last challenge"
-    );
-    b.node().state.groupmsg.mute.store(false, Ordering::Relaxed);
-    let answer = Payload::GroupMsgCapability(GroupMessageCapability {
-        version: 2,
-        challenge,
-        response: true,
-    });
-    let packet = b.node().state.identity.seal(a.key, answer).unwrap();
-    state.received_on(packet, None).await.unwrap();
-    wait_text(&a, group, "late answer").await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn catchup_non_direct_frame_gets_no_response() {
     let (mut a, mut b) = (Peer::new("a"), Peer::new("b"));
     start_legacy(&mut a, &[&b]).await;
@@ -1139,10 +1019,10 @@ async fn catchup_non_direct_frame_gets_no_response() {
         known: Required::none(),
     });
     let mut packet = a.node().state.identity.seal(b.key, payload).unwrap();
-    // D-52: a legacy plain link is never direct for catch-up, even with zero hops left.
+    // D-52: a frame with no authenticated link is never direct for catch-up, even with zero hops left.
     packet.remaining_hops = 0;
-    let mut stream = TcpStream::connect(b.addr).await.unwrap();
-    wire::write(&mut stream, &packet).await.unwrap();
+    let mut stream = test_protected_connect(b.addr).await;
+    test_send_json(&mut stream, &packet).await;
     timeout(Duration::from_secs(5), async {
         while b.node().status()["group_network"]["dropped"]["non_direct"]
             .as_u64()
@@ -1480,53 +1360,6 @@ async fn catchup_scoped_supplier_hides_a_blocked_author_but_applies_their_admin_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn catchup_scoped_legacy_v1_peer_keeps_live_and_skips_catchup() {
-    let t = secured_trio().await;
-    wait_same_log(&t.b, &t.a, t.group).await;
-    wait_same_log(&t.c, &t.a, t.group).await;
-    assert!(route(&t.b, &t.c, t.group).await.ok);
-    speed_up(&[&t.a, &t.b, &t.c]);
-    t.b.node()
-        .state
-        .groupmsg
-        .trust_scoped_peer_v1(t.group, t.c.id);
-    t.c.node()
-        .state
-        .groupmsg
-        .trust_scoped_peer_v1(t.group, t.b.id);
-    t.b.node()
-        .state
-        .groupmsg
-        .mute
-        .store(true, std::sync::atomic::Ordering::Relaxed);
-    t.c.node()
-        .state
-        .groupmsg
-        .mute
-        .store(true, std::sync::atomic::Ordering::Relaxed);
-    t.b.node().state.catchup_reset_test(t.group);
-    t.c.node().state.catchup_reset_test(t.group);
-    let _message = send(&t.b, t.group, "v1 scoped live").await;
-    timeout(Duration::from_secs(10), async {
-        loop {
-            if messages(&t.c, t.group)
-                .await
-                .iter()
-                .any(|row| row["text"] == "v1 scoped live")
-            {
-                break;
-            }
-            sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
-    sleep(Duration::from_millis(120)).await;
-    assert_eq!(t.b.node().state.catchup_stats().have_asks_sent, 0);
-    assert_eq!(t.c.node().state.catchup_stats().have_asks_sent, 0);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn catchup_reply_dropped_after_recipient_removed() {
     let (mut a, mut b) = (Peer::new("a"), Peer::new("b"));
     start(&mut a, &[&b]).await;
@@ -1615,8 +1448,8 @@ async fn catchup_reply_becomes_an_empty_page_after_recipient_blocked() {
 async fn catchup_blocked_contact_gets_only_empty_replies_on_an_authenticated_link() {
     for secure in [false, true] {
         let (mut a, mut b) = (Peer::new("a"), Peer::new("b"));
-        a.start_direct_protected(&[&b], secure).await;
-        b.start_direct_protected(&[&a], secure).await;
+        a.start_direct(&[&b], secure).await;
+        b.start_direct(&[&a], secure).await;
         let group = group_of(&a, &[&b]).await;
         speed_up(&[&a, &b]);
         let sent = send(&b, group, "a signed report exists").await;
@@ -2277,7 +2110,6 @@ async fn catchup_live_reference_over_a_relay_waits_for_the_direct_link() {
     let (a, b, group) = settled_pair_with_long_cooldown().await;
     let mut relay = Peer::new("relay");
     start_peer_config(&mut relay, |cfg| {
-        cfg.protected_links = true;
         cfg.public_relay = true;
         cfg.routes = [&a, &b]
             .map(|peer| Route {
@@ -2424,9 +2256,6 @@ async fn catchup_failed_cooldown_holds_after_reconnect_and_show() {
     };
     let summaries_before = received();
     start(&mut a, &[&b]).await;
-    // B answers one capability probe per contact every ten seconds, and the last one may have
-    // been a moment ago. That wait is not what this test is about.
-    a.node().state.groupmsg.set_support_version(b.id, 2);
     let restarted = &a.node().state.group_network;
     timeout(Duration::from_secs(5), async {
         while restarted.have_sent.load(Ordering::Relaxed) == 0 || received() <= summaries_before {
@@ -3688,7 +3517,6 @@ async fn catchup_adapter_slot_reuse_requires_a_fresh_proof_and_a_fresh_hop() {
     let mut a = Peer::new("a");
     let b = Identity::generate().unwrap();
     start_peer_config(&mut a, |cfg| {
-        cfg.protected_links = true;
         cfg.discovery = true;
         cfg.contacts = vec![b.public_key()];
     })
@@ -3767,7 +3595,7 @@ async fn catchup_forwarded_last_hop_frame_gets_no_response() {
     let mut relay = Peer::new("relay");
     start_peer_config(&mut relay, |cfg| {
         cfg.relay = true;
-        cfg.protected_links = true;
+
         cfg.routes = vec![Route {
             destination: b.id,
             via: b.addr,
@@ -3828,32 +3656,6 @@ async fn catchup_direct_protected_link_frame_is_answered() {
     assert!(b.node().state.catchup_stats().have_asks_sent >= 1);
     assert!(a.node().state.catchup_stats().have_pages_sent >= 1);
     assert!(b.node().state.catchup_stats().syncs_received >= 1);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn catchup_legacy_walk_does_not_ask_over_plain_link() {
-    let (mut a, mut b) = (Peer::new("a"), Peer::new("b"));
-    start_legacy(&mut a, &[&b]).await;
-    start_legacy(&mut b, &[&a]).await;
-    let group = group_of(&a, &[&b]).await;
-    speed_up(&[&a, &b]);
-    seed_messages(&a, group, &["legacy cannot pull".into()]).await;
-    b.node().state.catchup_trigger_test(group);
-    timeout(Duration::from_secs(1), async {
-        while b.node().state.catchup_has_walk(group) {
-            sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(b.node().state.catchup_stats().have_asks_sent, 0);
-    assert_eq!(a.node().state.catchup_stats().have_asks_received, 0);
-    assert!(
-        messages(&b, group)
-            .await
-            .iter()
-            .all(|row| row["text"] != "legacy cannot pull")
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -23,7 +23,6 @@ pub const NEARBY_INVITE_DOMAIN: &[u8] = b"pathweft/contact-invite/v1";
 
 // ---- InternetInvite / App Link helpers ---------------------------------------------------------
 
-pub const INTERNET_INVITE_PREFIX: &str = "pathweft:internet-invite/1/";
 pub const INVITE_LINK_PREFIX: &str = "https://pathweft.com/i#";
 pub const MAX_INTERNET_INVITE_CHARS: usize = 4096;
 
@@ -483,14 +482,11 @@ pub fn build_internet_link(token_body: &str, name: &str) -> String {
     out
 }
 
-/// Extract `(base64url_body, optional_untrusted_claimed_name)` from either
-/// `pathweft:internet-invite/1/<base64url>` or `https://pathweft.com/i#...`.
+/// Extract `(base64url_body, optional_untrusted_claimed_name)` from
+/// `https://pathweft.com/i#...`.
 pub fn extract_invite_link_parts(text: &str) -> Option<(&str, Option<String>)> {
     if text.len() > MAX_INTERNET_INVITE_CHARS {
         return None;
-    }
-    if let Some(body) = text.strip_prefix(INTERNET_INVITE_PREFIX) {
-        return is_url_safe_b64_token(body).then_some((body, None));
     }
     let fragment = text.strip_prefix(INVITE_LINK_PREFIX)?;
     if fragment.is_empty()
@@ -526,7 +522,7 @@ pub fn extract_invite_link_parts(text: &str) -> Option<(&str, Option<String>)> {
             "i" => {
                 if body.is_some()
                     || !is_url_safe_b64_token(value)
-                    || INTERNET_INVITE_PREFIX.len() + value.len() > MAX_INTERNET_INVITE_CHARS
+                    || INVITE_LINK_PREFIX.len() + 2 + value.len() > MAX_INTERNET_INVITE_CHARS
                 {
                     return None;
                 }
@@ -538,8 +534,8 @@ pub fn extract_invite_link_parts(text: &str) -> Option<(&str, Option<String>)> {
     Some((body?, name))
 }
 
-/// Import either `pathweft:internet-invite/1/<base64url>` or `https://pathweft.com/i#...`
-/// without rejecting on the caller's wall clock, and strictly requiring a non-zero secret.
+/// Import a `https://pathweft.com/i#...` link without rejecting on the caller's wall clock,
+/// and strictly requiring a non-zero secret.
 pub fn import_internet_invite_without_clock(
     text: &str,
 ) -> Result<(InternetInvite, Zeroizing<[u8; 32]>), Error> {
@@ -1803,13 +1799,36 @@ mod tests {
         let z = Zeroizing::new(ZERO32);
         assert!(require_nonzero_secret(Some(&z)).is_err());
         let inv_none = sample_internet_invite(&b_id, 1000, 2000, None);
-        assert!(
-            decode_internet_invite_without_clock(&inv_none.sign(&b_id, 1000).unwrap()).is_err()
-        );
+        assert!(inv_none.sign(&b_id, 1000).is_err());
         let inv_zero = sample_internet_invite(&b_id, 1000, 2000, Some(Zeroizing::new(ZERO32)));
-        assert!(
-            decode_internet_invite_without_clock(&inv_zero.sign(&b_id, 1000).unwrap()).is_err()
-        );
+        assert!(inv_zero.sign(&b_id, 1000).is_err());
+        // A manually signed record with no secret or an all-zero secret is still refused on decode.
+        for secret in [None, Some(Zeroizing::new(ZERO32))] {
+            let inv = sample_internet_invite(&b_id, 1000, 2000, secret);
+            let mut body = Zeroizing::new(vec![1]);
+            body.extend_from_slice(&inv.identity.to_bytes());
+            body.extend_from_slice(&inv.invite_id);
+            body.extend_from_slice(&inv.dedicated_inbox_key);
+            body.push(inv.relays.len() as u8);
+            for relay in &inv.relays {
+                body.extend_from_slice(&(relay.len() as u16).to_be_bytes());
+                body.extend_from_slice(relay.as_bytes());
+            }
+            body.push(1);
+            body.extend_from_slice(&inv.capabilities.to_be_bytes());
+            body.extend_from_slice(&inv.created.to_be_bytes());
+            body.extend_from_slice(&inv.expires.to_be_bytes());
+            match &inv.secret {
+                Some(s) => {
+                    body.push(1);
+                    body.extend_from_slice(&**s);
+                }
+                None => body.push(0),
+            }
+            let sig = b_id.sign(b"pathweft/internet/invite/v1", &body).unwrap();
+            body.extend_from_slice(&sig);
+            assert!(InternetInvite::decode(&body, 1000).is_err());
+        }
 
         // Tags, qr_proof, match_code, PairRequest build/verify, seal_inner/seal_frame
         assert!(request_tag(&invite_id, &ZERO32, &lb1).is_err());
@@ -2084,7 +2103,13 @@ mod tests {
         assert_eq!(*imp_secret, secret);
 
         // App link form with claimed name `n=`
-        let body = text.strip_prefix(INTERNET_INVITE_PREFIX).unwrap();
+        assert!(text.starts_with(INVITE_LINK_PREFIX));
+        assert!(
+            text.strip_prefix(INVITE_LINK_PREFIX)
+                .unwrap()
+                .starts_with("i=")
+        );
+        let body = extract_invite_link_parts(&text).unwrap().0.to_owned();
         let link = format!("{INVITE_LINK_PREFIX}n=Ravi%20K&i={body}");
         let (ext_body, ext_name) = extract_invite_link_parts(&link).unwrap();
         assert_eq!(ext_body, body);

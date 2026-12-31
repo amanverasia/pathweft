@@ -263,12 +263,12 @@ class ControlUiTest {
         val adapterSocket = File(context.filesDir, "pathweft/adapter.sock")
         fun allOn(what: String) = await(what) {
             val status = NodeController.snapshot
-            status.optJSONObject("discovery")?.optBoolean("enabled") == true && status.optBoolean("protected_links") &&
+            status.optJSONObject("discovery")?.optBoolean("enabled") == true &&
                 !status.optBoolean("public_relay") && status.optBoolean("forward_secrecy") && adapterSocket.exists()
         }
         try {
             val old = JSONObject(NodeController.settings())
-                .put("discovery", false).put("protected_links", false).put("forward_secrecy", false)
+                .put("discovery", false).put("forward_secrecy", false)
             assertTrue(prefs.edit().putString("settings", old.toString()).commit())
             launchMain()
             assertRunning(false)
@@ -279,7 +279,7 @@ class ControlUiTest {
             view("connection_settings").click()
             val shown = JSONObject(view("settings_json").text)
             for (key in NodeSwitches.ALWAYS_ON) assertFalse(key, shown.has(key))
-            val changed = shown.put("name", "Android-raw").put("discovery", false).put("protected_links", false).put("forward_secrecy", false)
+            val changed = shown.put("name", "Android-raw").put("discovery", false).put("forward_secrecy", false)
             view("settings_json").text = changed.toString()
             settled(By.res("android", "button1"), "dialog Apply button").click()
             await("the raw settings saved") { JSONObject(NodeController.settings()).optString("name") == "Android-raw" }
@@ -410,92 +410,38 @@ class ControlUiTest {
         }
     }
 
-    /** Show the own QR card, copy a legacy card, add a contact from a pasted legacy card after seeing its code, and rename it. */
-    @Test fun f_contactCardQrAndAddFromPastedCard() {
-        val settings = NodeController.settings()
-        val preferences = context.getSharedPreferences("contacts", 0)
-        val saved = listOf("names", "own_name").associateWith { preferences.getString(it, null) }
-        preferences.edit().clear().commit()
-        fun name() = ContactNames.read(context)[TEST_CONTACT_KEY]
-        try {
-            grantStartPermissions()
-            launchMain()
-            view("network_switch").click()
-            assertRunning(true)
-            val listener = NodeController.snapshot.getString("listen")
-            view("network_my_card").click()
-            settled(By.text(context.getString(R.string.network_add_person)), "Add a person")
-            settled(By.res(packageName, "pair_change"), "Change name").click()
-            settled(By.res(packageName, "contact_name"), "own name").text = "Test Phone"
-            settled(By.res("android", "button1"), "Show my card").click()
-            assertTrue(device.wait(Until.hasObject(By.res(packageName, "pair_qr")), 10_000))
-            // Turning the phone keeps the page and its controls.
-            device.setOrientationLeft()
-            await("phone turned") { device.displayWidth > device.displayHeight }
-            settled(By.res(packageName, "pair_qr"), "QR after turning")
-            device.setOrientationNatural()
-            await("phone turned back") { device.displayWidth < device.displayHeight }
-            // The legacy card for older Pathweft: copy its text, marked sensitive.
-            settled(By.res(packageName, "pair_legacy_link"), "Older version? Show legacy card").click()
-            assertTrue(device.wait(Until.hasObject(By.res(packageName, "pair_legacy_card_qr")), 5000))
-            settled(By.res(packageName, "pair_legacy_card_copy"), "Copy card").click()
-            val clipboard = context.getSystemService(ClipboardManager::class.java)
-            var card: String? = null
-            instrumentation.runOnMainSync { card = clipboard.primaryClip?.getItemAt(0)?.text?.toString() }
-            assertTrue(card.orEmpty(), card.orEmpty().startsWith("pathweft:contact/2/") && card.orEmpty().endsWith("/Test-Phone"))
-            settled(By.res(packageName, "pair_legacy_card_close"), "Close").click()
-            device.pressBack()
-            assertTrue(device.wait(Until.gone(By.res(packageName, "pair_qr")), 5000))
-
-            // Add a contact from a pasted legacy card; the sheet says it stays one-sided until they scan you.
+    /** Show the own QR code, turn the phone, and refuse old cards and old invites with the update sentence. */
+    @Test fun f_ownQrAndRefusesOldCard() {
+        grantStartPermissions()
+        launchMain()
+        view("network_switch").click()
+        assertRunning(true)
+        view("network_my_card").click()
+        settled(By.text(context.getString(R.string.network_add_person)), "Add a person")
+        settled(By.res(packageName, "pair_change"), "Change name").click()
+        settled(By.res(packageName, "contact_name"), "own name").text = "Test Phone"
+        settled(By.res("android", "button1"), "Show my card").click()
+        assertTrue(device.wait(Until.hasObject(By.res(packageName, "pair_qr")), 10_000))
+        assertFalse(device.hasObject(By.res(packageName, "pair_legacy_link")))
+        // Turning the phone keeps the page and its controls.
+        device.setOrientationLeft()
+        await("phone turned") { device.displayWidth > device.displayHeight }
+        settled(By.res(packageName, "pair_qr"), "QR after turning")
+        device.setOrientationNatural()
+        await("phone turned back") { device.displayWidth < device.displayHeight }
+        // An old contact card or old internet invite pasted from the clipboard shows the update sentence.
+        for (old in listOf(TEST_CONTACT_CARD, QrFrameDecoder.OLD_INVITE_PREFIX + "AQJk9xQ2testbody0123456789")) {
             context.getSystemService(ClipboardManager::class.java)
-                .setPrimaryClip(ClipData.newPlainText("test", TEST_CONTACT_CARD))
-            view("network_add_person").click()
+                .setPrimaryClip(ClipData.newPlainText("test", old))
             settled(By.res(packageName, "pair_paste"), "Paste link or code").click()
-            val code = settled(By.res(packageName, "pair_legacy_code"), "verification code").contentDescription
-            assertTrue(code, Regex("""Safety code: \d{5}(, \d{5}){5}""").matches(code))
-            settled(By.text("One-sided until they scan you"), "one-sided badge")
-            val label = view("pair_legacy_name")
-            assertEquals("the name on their card", "tester", label.text)
-            label.text = "Tess"
-            settled(By.res(packageName, "pair_legacy_add"), "Add contact").click()
-            val deadline = SystemClock.elapsedRealtime() + 10000
-            while (!JSONObject(NodeController.settings()).getJSONArray("contacts").toString().contains(TEST_CONTACT_KEY)) {
-                check(SystemClock.elapsedRealtime() < deadline) { "contact was not added" }
-                SystemClock.sleep(50)
-            }
-            assertTrue(NodeController.running)
-            assertEquals(listener, NodeController.snapshot.getString("listen"))
-            await("name saved") { name() == "Tess" }
-            launchMain()
-            settled(By.res(packageName, "nav_settings"), "Settings tab").click()
-            assertTrue(device.wait(Until.hasObject(By.res(packageName, "settings_list")), 5000))
-            view("settings_blocked_people").click()
-            assertTrue(device.wait(Until.hasObject(By.res(packageName, "contacts_screen_list")), 5000))
-            view("person_list_row").click()
-            view("person_block")
-            view("person_more").click()
-            view("contact_rename").click()
-            settled(By.res(packageName, "contact_name"), "new name").text = "Tessa"
-            settled(By.res("android", "button1"), "Save").click()
-            assertTrue(device.wait(Until.hasObject(By.res(packageName, "person_title").text("Tessa")), 5000))
-            assertEquals("Tessa", name())
-        } finally {
-            device.setOrientationNatural()
-            device.unfreezeRotation()
-            NodeController.submit("configure", JSONObject(settings)).get(10, TimeUnit.SECONDS)
-            preferences.edit().clear().apply { saved.forEach { (key, value) -> putString(key, value) } }.commit()
+            settled(By.text("The other person needs to update Pathweft before you can add them."), "update sentence")
         }
+        assertFalse(JSONObject(NodeController.settings()).getJSONArray("contacts").toString().contains(TEST_CONTACT_KEY))
     }
 
-    /**
-     * Scan on Add a person opens the camera scanner, and Back returns without adding anything.
-     * With -e scan_expect true (emulator started with the test card's QR as its virtual-scene poster),
-     * waits for a real camera scan to reach the verification sheet instead.
-     */
+    /** Scan on Add a person opens the camera scanner, and Back returns without adding anything. */
     @Test fun g_scanOpensCameraAndReturns() {
         instrumentation.uiAutomation.grantRuntimePermission(packageName, Manifest.permission.CAMERA)
-        val expectScan = InstrumentationRegistry.getArguments().getString("scan_expect") == "true"
         grantStartPermissions()
         launchMain()
         view("network_switch").click()
@@ -503,17 +449,10 @@ class ControlUiTest {
         view("network_add_person").click()
         settled(By.res(packageName, "pair_scan"), "Scan their code").click()
         assertTrue("scanner did not open", device.wait(Until.hasObject(By.res(packageName, "scanner_hint")), 5000))
-        if (expectScan) {
-            val code = device.wait(Until.findObject(By.res(packageName, "pair_legacy_code")), 60_000)
-                ?: error("no card scanned within 60 s")
-            assertTrue(code.contentDescription, Regex("""Safety code: \d{5}(, \d{5}){5}""").matches(code.contentDescription))
-            settled(By.text("Close"), "Close").click()
-        } else {
-            device.pressBack()
-            assertTrue("scanner did not return to Add a person",
-                device.wait(Until.hasObject(By.res(packageName, "pair_scan")), 5000))
-            assertFalse(device.hasObject(By.res(packageName, "pair_legacy_code")))
-        }
+        device.pressBack()
+        assertTrue("scanner did not return to Add a person",
+            device.wait(Until.hasObject(By.res(packageName, "pair_scan")), 5000))
+        assertFalse(device.hasObject(By.res(packageName, "pair_legacy_code")))
     }
 
     /** Exercise the visible mailbox queue and app-owned settings on a disposable emulator. */
@@ -550,7 +489,6 @@ class ControlUiTest {
             submit("configure", JSONObject().put("listen", "127.0.0.1:0")
                 .put("contacts", JSONArray().put(TEST_CONTACT_KEY))
                 .put("discovery", true)
-                .put("protected_links", false)
                 .put("forward_secrecy", false)
                 .put("mailbox_client", JSONObject()
                     .put("relay", JSONObject().put("public_key", TEST_MAILBOX_RELAY_KEY))))
@@ -879,7 +817,6 @@ class ControlUiTest {
         val inviteCard = InstrumentationRegistry.getArguments().getString("mailbox_invite_card")
         Assume.assumeTrue(!inviteCard.isNullOrEmpty())
         NodeSwitches.setChoicesForTest(true)
-        val useProtectedLinks = InstrumentationRegistry.getArguments().getString("mailbox_protected_links") == "true"
         wakeAndVerifyUnlocked()
         grantStartPermissions()
         NodeController.initialize(context)
@@ -905,7 +842,6 @@ class ControlUiTest {
                 .put("relay", true)
                 .put("contacts", JSONArray())
                 .put("routes", JSONArray())
-                .put("protected_links", useProtectedLinks)
                 .put("forward_secrecy", false)
                 .put("discovery", false)
             assertTrue(NodeController.submit("configure", cleanSettings).get(10, TimeUnit.SECONDS).optBoolean("ok"))
@@ -1090,6 +1026,6 @@ class ControlUiTest {
         const val TEST_MAILBOX_RELAY_KEY = "34ccb62d497c118bd4c3f4ccaabec8f4ba71f5d7752a4175889e33a525010e3cd7421f58ab3206b061d48d1480c22e1a7495a9b5f5b540d46edcbc0ebaf9becb"
         // The version 1 identity file an older app version left behind: a bare X25519 secret.
         const val OLD_IDENTITY_FILE = """{"version":1,"secret_key":"0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"}"""
-        const val DEFAULT_TEST_SETTINGS = """{"name":"Android","listen":"127.0.0.1:0","relay":true,"contacts":[],"routes":[],"protected_links":false,"forward_secrecy":false,"discovery":false}"""
+        const val DEFAULT_TEST_SETTINGS = """{"name":"Android","listen":"127.0.0.1:0","relay":true,"contacts":[],"routes":[],"forward_secrecy":false,"discovery":false}"""
     }
 }

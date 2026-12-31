@@ -276,6 +276,7 @@ impl TestNode {
         let identity = Identity::generate().unwrap();
         let identity_path = dir.join("identity.json");
         storage::save_identity(&identity_path, &identity).unwrap();
+        storage::start_fresh_node_stores(&dir.join("control.sock"), identity.id()).unwrap();
         Self {
             dir,
             identity_path,
@@ -313,7 +314,7 @@ impl TestNode {
             feeds: None,
             forward_secrecy: true,
             strict_contacts: Vec::new(),
-            protected_links: false,
+
             public_relay: false,
             adapter_socket: None,
             nearby: false,
@@ -1296,7 +1297,7 @@ fn a_full_store_drops_sent_rows_first_and_counts_unsent_ones() {
             "by": "button", "day": "1970-01-21", "at_ms": at_ms, "net": "wifi",
             "metered": false, "operator": null, "v4": true, "v6": false, "result": "direct",
             "connect_ms": null, "direct_ms": null, "path": null, "same_lan": false,
-            "rtt_relay_ms": null, "rtt_direct_ms": null, "reported": reported,
+            "rtt_relay_ms": null, "rtt_direct_ms": null, "dropped_back": false, "reported": reported,
         }))
         .unwrap()
     };
@@ -1319,7 +1320,10 @@ fn a_full_store_drops_sent_rows_first_and_counts_unsent_ones() {
     stored.prune(now);
     assert_eq!((stored.rows.len(), stored.lost_rows), (1, 1));
     let saved = serde_json::to_value(&stored).unwrap();
-    assert!(saved.get("lost_rows").is_none(), "0.3.22 reads the store");
+    assert!(
+        saved.get("lost_rows").is_none(),
+        "the in-memory count is not saved"
+    );
 }
 
 // D-121 review: the in-memory count of reports with test rows resets when

@@ -2,7 +2,7 @@
 use super::*;
 use std::collections::BTreeMap;
 
-const VERSION: u8 = 1;
+const VERSION: u8 = storage::version::SCOPED_ROUTES;
 const MAX_GROUPS: usize = crate::groups::MAX_GROUP_FILES;
 const MAX_MEMBERS: usize = pathweft_core::group::MAX_MEMBERS;
 // Two 64-digit IDs and a socket address (up to 58 characters, including IPv6 scope and port).

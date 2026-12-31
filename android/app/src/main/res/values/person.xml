@@ -50,6 +50,9 @@
     <string name="person_maybe_devices">Other devices may be in between</string>
 
     <string name="person_write_to">Write to %1$s</string>
+    <string name="person_format_older">%1$s has an older Pathweft and needs to update.</string>
+    <string name="person_format_newer">Update Pathweft to reach %1$s.</string>
+
 
     <string name="person_code_title">Safety code</string>
     <string name="person_code_note">Compare it when you meet. If %1$s sees the same digits, you are really writing to %1$s.</string>

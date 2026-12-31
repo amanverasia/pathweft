@@ -76,11 +76,11 @@ class AndroidNode(Node):
 
     def start(self, nodes, relay=None):
         self.adb("shell", "am", "start", "-W", "-n", self.PACKAGE + "/" + self.SCREEN)
-        config = {"name": self.name, "listen": "0.0.0.0:0", "protected_links": False, "forward_secrecy": False, "discovery": False,
+        config = {"name": self.name, "listen": "0.0.0.0:0", "forward_secrecy": False, "discovery": False,
                   "contacts": [node.identity["public_key"] for node in nodes if node != self], "routes": []}
         if relay is not None:
             config["relay"] = relay
-        self.control("node_choices", {"on": True})  # plain links and fixed routes, in the debug app only (D-129)
+        self.control("node_choices", {"on": True})  # fixed routes, in the debug app only (D-129)
         self.choices = True
         self.control("configure", config)
         self.control("start")

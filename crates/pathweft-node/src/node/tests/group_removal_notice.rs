@@ -19,7 +19,7 @@ use std::collections::BTreeSet;
 /// Catch-up and summaries run over Protected Links (D-52); `secure` turns forward secrecy on, as
 /// on phones (E-42).
 async fn start(peer: &mut Peer, contacts: &[&Peer], secure: bool) {
-    peer.start_direct_protected(contacts, secure).await;
+    peer.start_direct(contacts, secure).await;
 }
 
 /// A, B and C started, the group made by B with A and C, A made an admin, and everything B sent

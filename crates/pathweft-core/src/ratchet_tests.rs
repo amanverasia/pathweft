@@ -1096,7 +1096,8 @@ fn json_is_strictly_validated() {
     // Version.
     for version in [
         json!(0),
-        json!(2),
+        json!(1),
+        json!(3),
         json!(-1),
         json!("1"),
         json!(1.5),

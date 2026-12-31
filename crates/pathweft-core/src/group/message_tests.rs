@@ -37,6 +37,7 @@ struct Raw {
     group: [u8; 32],
     author: [u8; 32],
     seq: u64,
+    sent_at_ms: u64,
     seen: Vec<[u8; 16]>,
     tips: Vec<[u8; 8]>,
     body: [u8; 32],
@@ -45,11 +46,12 @@ struct Raw {
 impl Raw {
     fn message() -> Self {
         Self {
-            version: 1,
+            version: MESSAGE_VERSION,
             kind: 1,
             group: GROUP,
             author: identity(1).id().0,
             seq: 1,
+            sent_at_ms: 1,
             seen: vec![fp(1)],
             tips: vec![tip(3)],
             body: text_commitment(&SALT, b"hi"),
@@ -69,6 +71,7 @@ impl Raw {
         bytes.extend_from_slice(&self.group);
         bytes.extend_from_slice(&self.author);
         bytes.extend_from_slice(&self.seq.to_be_bytes());
+        bytes.extend_from_slice(&self.sent_at_ms.to_be_bytes());
         bytes.push(self.seen.len() as u8);
         for item in &self.seen {
             bytes.extend_from_slice(item);
@@ -106,10 +109,10 @@ fn msg(raw: &Raw) -> Result<GroupMessage, MessageError> {
 fn the_size_budget_matches_the_arithmetic_of_the_spec() {
     assert_eq!(
         MAX_HEADER_BYTES,
-        1 + 1 + 32 + 32 + 8 + 1 + 4 * 16 + 1 + 8 * 8 + 32
+        1 + 1 + 32 + 32 + 8 + 8 + 1 + 4 * 16 + 1 + 8 * 8 + 32
     );
-    assert_eq!(MAX_SIGNED_BYTES, 300);
-    assert_eq!(MAX_MESSAGE_WIRE, 830);
+    assert_eq!(MAX_SIGNED_BYTES, 308);
+    assert_eq!(MAX_MESSAGE_WIRE, 838);
     let text = "x".repeat(MAX_GROUP_TEXT_BYTES);
     let longest = GroupMessage::sign(
         &identity(1),
@@ -130,8 +133,8 @@ fn the_size_budget_matches_the_arithmetic_of_the_spec() {
         &text,
     )
     .unwrap();
-    assert_eq!(longest.wire().len(), 830);
-    assert_eq!(longest.stub().bytes().len(), 300);
+    assert_eq!(longest.wire().len(), 838);
+    assert_eq!(longest.stub().bytes().len(), 308);
     let retract = Retract::sign(
         &identity(1),
         GROUP,
@@ -150,7 +153,7 @@ fn the_size_budget_matches_the_arithmetic_of_the_spec() {
         [7; 32],
     )
     .unwrap();
-    assert_eq!(retract.wire().len(), 300);
+    assert_eq!(retract.wire().len(), 308);
 }
 
 #[test]
@@ -209,7 +212,7 @@ fn the_id_covers_the_header_only_and_the_signature_is_over_the_header() {
     let signed = first.signed();
     let mut header = signed.header_bytes().to_vec();
     let mut hash = sha2::Sha256::default();
-    sha2::Digest::update(&mut hash, b"pathweft/group-msg-id/v1\0");
+    sha2::Digest::update(&mut hash, b"pathweft/group-msg-id/v2\0");
     sha2::Digest::update(&mut hash, &header);
     let expected: [u8; 32] = sha2::Digest::finalize(hash).into();
     assert_eq!(signed.id(), expected);
@@ -282,7 +285,7 @@ fn every_header_rule_refuses_with_its_own_error() {
     let cases: Vec<(Raw, MessageError)> = vec![
         (
             Raw {
-                version: 2,
+                version: MESSAGE_VERSION + 1,
                 ..Raw::message()
             },
             MessageError::Version,
@@ -611,14 +614,14 @@ fn fixed_vectors() {
 }
 
 const VECTOR_AUTHOR: &str = "d2dc5b10acd63546664ad3b051966849e30b473f9f89913980b75165f9ef6e45";
-const VECTOR_MESSAGE_HEADER: &str = "01011111111111111111111111111111111111111111111111111111111111111111d2dc5b10acd63546664ad3b051966849e30b473f9f89913980b75165f9ef6e45000000000000000102aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb02010101010101010102020202020202020ecf57ff70bedcb28a9ff6e7244abb0b0b509bc813cd953f372c40b4b2902527";
-const VECTOR_TEXT_COMMIT: &str = "0ecf57ff70bedcb28a9ff6e7244abb0b0b509bc813cd953f372c40b4b2902527";
-const VECTOR_MESSAGE_ID: &str = "ca5afce2a0f49bb67da923db6238062734a051269644c5629e625c184cbb3b56";
-const VECTOR_MESSAGE_FP: &str = "ca5afce2a0f49bb67da923db62380627";
-const VECTOR_MESSAGE_WIRE: &str = "01011111111111111111111111111111111111111111111111111111111111111111d2dc5b10acd63546664ad3b051966849e30b473f9f89913980b75165f9ef6e45000000000000000102aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb02010101010101010102020202020202020ecf57ff70bedcb28a9ff6e7244abb0b0b509bc813cd953f372c40b4b2902527f9ac07209a45aa669058ade8f2883e3aae6a0222d92df24ac016be72bb4402656702d305f24b0553a2d4334d6fce1d377016da1bc6ebb9ec79bdda2f46cc15035a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a000568656c6c6f";
-const VECTOR_MESSAGE_STUB: &str = "01011111111111111111111111111111111111111111111111111111111111111111d2dc5b10acd63546664ad3b051966849e30b473f9f89913980b75165f9ef6e45000000000000000102aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb02010101010101010102020202020202020ecf57ff70bedcb28a9ff6e7244abb0b0b509bc813cd953f372c40b4b2902527f9ac07209a45aa669058ade8f2883e3aae6a0222d92df24ac016be72bb4402656702d305f24b0553a2d4334d6fce1d377016da1bc6ebb9ec79bdda2f46cc1503";
-const VECTOR_RETRACT_ID: &str = "135503deae45583c8d8af047f682c988354b533b0f73a49d896cd6c786c89cef";
-const VECTOR_RETRACT_WIRE: &str = "01021111111111111111111111111111111111111111111111111111111111111111d2dc5b10acd63546664ad3b051966849e30b473f9f89913980b75165f9ef6e45000000000000000201aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa010101010101010101ca5afce2a0f49bb67da923db6238062734a051269644c5629e625c184cbb3b5690f334051feadc76494fa843a28ccd7a870e281c7fedb07590ba53828140a14d64a87b448c2e674e2c4214b7fa21102b6bdb32388b7b80486adc22d0bcad9107";
+const VECTOR_MESSAGE_HEADER: &str = "02011111111111111111111111111111111111111111111111111111111111111111d2dc5b10acd63546664ad3b051966849e30b473f9f89913980b75165f9ef6e450000000000000001000000000000000102aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb020101010101010101020202020202020215c7c6607d6c0ecfc219c5aa36c9fd68bd02afbf26bd645b996a42eaf068c331";
+const VECTOR_TEXT_COMMIT: &str = "15c7c6607d6c0ecfc219c5aa36c9fd68bd02afbf26bd645b996a42eaf068c331";
+const VECTOR_MESSAGE_ID: &str = "fed44599bd30980ef4ca612255fcd6eab0bc80e9e162c2316213b4d705690d9f";
+const VECTOR_MESSAGE_FP: &str = "fed44599bd30980ef4ca612255fcd6ea";
+const VECTOR_MESSAGE_WIRE: &str = "02011111111111111111111111111111111111111111111111111111111111111111d2dc5b10acd63546664ad3b051966849e30b473f9f89913980b75165f9ef6e450000000000000001000000000000000102aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb020101010101010101020202020202020215c7c6607d6c0ecfc219c5aa36c9fd68bd02afbf26bd645b996a42eaf068c331f83e160928045a8dec68aa2f717fd5d4b2a6d49a37694e0e87e599723d8f27b5122c28156c0eacb66d665669fd1fdf2f338120a1f6b9170f7c6e228e85990e0e5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a000568656c6c6f";
+const VECTOR_MESSAGE_STUB: &str = "02011111111111111111111111111111111111111111111111111111111111111111d2dc5b10acd63546664ad3b051966849e30b473f9f89913980b75165f9ef6e450000000000000001000000000000000102aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb020101010101010101020202020202020215c7c6607d6c0ecfc219c5aa36c9fd68bd02afbf26bd645b996a42eaf068c331f83e160928045a8dec68aa2f717fd5d4b2a6d49a37694e0e87e599723d8f27b5122c28156c0eacb66d665669fd1fdf2f338120a1f6b9170f7c6e228e85990e0e";
+const VECTOR_RETRACT_ID: &str = "3d7de7186c08edcfb9bc3c33bf5f4a78741300d02c84aaefb418c0d2ab38e638";
+const VECTOR_RETRACT_WIRE: &str = "02021111111111111111111111111111111111111111111111111111111111111111d2dc5b10acd63546664ad3b051966849e30b473f9f89913980b75165f9ef6e450000000000000002000000000000000101aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa010101010101010101fed44599bd30980ef4ca612255fcd6eab0bc80e9e162c2316213b4d705690d9fdbfcf4334c13490a2fb3b68d029c74ffd31e32048075bd6c8b4bc136b397629fe1dd218fcfe5840f45ce212f77c47704004c9fb4ba672e663960b38175ed1a08";
 
 // ---- membership views and retract authority ----
 

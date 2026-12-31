@@ -168,10 +168,29 @@ class ChatsModelTest {
     @Test fun nobodyToWriteToOffersToAddAPerson() {
         val shown = screen(input(snapshot(rows = emptyList(), contacts = emptyList())))
         val note = shown.notes().single()
-        assertEquals("No chats yet. Invite someone or scan each other’s cards.", note.text)
+        assertEquals("No chats yet. Add someone with a one-tap link, or scan each other’s cards.", note.text)
         assertEquals("Add a person", note.button)
         assertEquals(ChatAction.ADD_PERSON, note.action)
         assertTrue(note.highlighted)
+    }
+
+    @Test fun anUpdateNoticeSitsAboveTheEmptyListUntilDismissedOrSomeoneIsAdded() {
+        val empty = snapshot(rows = emptyList(), contacts = emptyList())
+        val shown = screen(input(empty).copy(freshNotice = true))
+        assertEquals(listOf("fresh", "nobody", "actions"), shown.items.map { it.key })
+        val fresh = shown.notes().first()
+        assertEquals("This update starts fresh. Your old chats and contacts are gone. Add your people again.", fresh.text)
+        assertEquals("Dismiss", fresh.button)
+        assertEquals(ChatAction.DISMISS_FRESH_NOTICE, fresh.action)
+        assertFalse(fresh.highlighted)
+        assertEquals("nobody", shown.notes()[1].key)
+        // Gone after a dismissal (the caller clears the saved flag) ...
+        assertEquals(listOf("nobody", "actions"), screen(input(empty)).items.map { it.key })
+        // ... or once a contact was added.
+        val withPerson = screen(input(snapshot(rows = emptyList())).copy(freshNotice = true))
+        assertEquals(listOf("empty", "actions"), withPerson.items.map { it.key })
+        // Never over chats that exist.
+        assertFalse(screen(input(snapshot()).copy(freshNotice = true)).items.any { it.key == "fresh" })
     }
 
     @Test fun withPeopleButNoChatsStillOffersToAddAPerson() {

@@ -205,7 +205,7 @@ async fn a_reset_that_arrives_while_a_queued_text_is_being_saved_still_re_encryp
     let to = b.id;
     let queued = tokio::spawn(async move {
         state
-            .queue_text(to, Payload::text("m2".into(), None), 60_000, None)
+            .queue_text(to, Payload::text("m2".into(), None, 0), 60_000, None)
             .await
     });
     timeout(Duration::from_secs(10), arrived.notified())
@@ -1018,7 +1018,7 @@ async fn a_pickup_copy_whose_reset_cannot_be_queued_is_not_acknowledged_until_it
             .identity
             .seal(
                 stranger.public_key(),
-                Payload::text(format!("filler {index}"), None),
+                Payload::text(format!("filler {index}"), None, 0),
             )
             .unwrap();
         filler.push(envelope.id);
@@ -1076,6 +1076,7 @@ async fn an_entry_whose_new_mailbox_copy_no_longer_fits_fails_cleanly_and_visibl
         &a,
         &b,
         &Inner::Text {
+            sent_at_ms: 0,
             id: Uuid::new_v4(),
             text: "x".into(),
             reply: None,
@@ -1087,7 +1088,7 @@ async fn an_entry_whose_new_mailbox_copy_no_longer_fits_fails_cleanly_and_visibl
     .await;
     let id = small.id;
     let deposit = Deposit::new(mail.relay_ref(), mail.label, b.key, &small).unwrap();
-    let big = Payload::text("\u{1}".repeat(512), None);
+    let big = Payload::text("\u{1}".repeat(512), None, 0);
     a.state()
         .outbox
         .lock()

@@ -355,9 +355,9 @@ fn migration_selection_and_retry() {
 #[cfg(test)]
 #[test]
 fn load_drops_only_a_removed_default_and_keeps_everything_else() {
-    // A 0.3.21 settings file: offchain.pub was a Default entry there. On load
-    // it alone goes; every other entry keeps its order, check result and
-    // retry state, and the switches and revision are untouched.
+    // A saved policy with a default relay no longer built in: that entry alone goes;
+    // every other entry keeps its order, check result and retry state, and the switches
+    // and revision are untouched.
     let dir = std::env::temp_dir().join(format!("pw-android-{}", uuid::Uuid::new_v4()));
     let root = dir.join("internet");
     fs::create_dir_all(&root).unwrap();
@@ -411,12 +411,11 @@ fn load_drops_only_a_removed_default_and_keeps_everything_else() {
 
 #[cfg(test)]
 #[test]
-fn load_keeps_offchain_pub_the_owner_added_and_it_is_never_a_default() {
-    // The same URL added by the owner as Custom stays, with its check, and
-    // is used like any other custom relay. But it is not a default: a
-    // contact's signed change naming it is not in `default_allowed`, so the
-    // offer path holds it for the owner's consent like any custom relay
-    // (D-90), even while it is open and in use here.
+fn load_keeps_a_custom_relay_and_it_is_never_a_default() {
+    // A custom relay stays with its check and is used like any other custom relay. But
+    // it is not a default: a contact's signed change naming it is not in `default_allowed`,
+    // so the offer path holds it for the owner's consent like any custom relay (D-90),
+    // even while it is open and in use here.
     let dir = std::env::temp_dir().join(format!("pw-android-{}", uuid::Uuid::new_v4()));
     let root = dir.join("internet");
     fs::create_dir_all(&root).unwrap();
@@ -460,21 +459,19 @@ fn load_keeps_offchain_pub_the_owner_added_and_it_is_never_a_default() {
     let _ = fs::remove_dir_all(dir);
 }
 
-/// `settings.json` as written by the 0.3.22 code (revision 35293e62), with
-/// "Use mobile data" left off.
-#[cfg(test)]
-const OLD_SETTINGS: &str = r#"{"version":1,"revision":2,"enabled":true,"enrolled":true,"mobile_data":false,"custom_only":false,"relays":[{"url":"wss://nos.lol/","source":"default","check":{"verdict":"open","at":1766900000}},{"url":"wss://relay.primal.net/","source":"default","check":{"verdict":"unchecked"}},{"url":"wss://nostr.mom/","source":"default","check":{"verdict":"unchecked"}}]}"#;
-
 #[cfg(test)]
 #[test]
-fn a_saved_mobile_data_false_from_0_3_22_no_longer_counts() {
-    // The bytes 0.3.22 wrote after "Use mobile data" was left off. They load,
-    // count as allowed, and are written back with the field, which 0.3.22
-    // requires (D-121).
+fn a_saved_mobile_data_false_no_longer_counts() {
+    // A present-format file with mobile_data false loads, counts as allowed, and is
+    // written back with the field true (D-121).
     let dir = std::env::temp_dir().join(format!("pw-android-{}", uuid::Uuid::new_v4()));
     let root = dir.join("internet");
     fs::create_dir_all(&root).unwrap();
-    fs::write(root.join("settings.json"), OLD_SETTINGS).unwrap();
+    fs::write(
+        root.join("settings.json"),
+        r#"{"version":1,"revision":2,"enabled":true,"enrolled":true,"mobile_data":false,"custom_only":false,"relays":[{"url":"wss://nos.lol/","source":"default","check":{"verdict":"open","at":1766900000}},{"url":"wss://relay.primal.net/","source":"default","check":{"verdict":"unchecked"}},{"url":"wss://nostr.mom/","source":"default","check":{"verdict":"unchecked"}}]}"#,
+    )
+    .unwrap();
     let mut p = Policy::load(&root).unwrap();
     assert!(p.enabled && p.enrolled && p.mobile_data);
     assert_eq!(p.revision, 2);
@@ -487,6 +484,32 @@ fn a_saved_mobile_data_false_from_0_3_22_no_longer_counts() {
     Policy::load(&fresh).unwrap().save(&fresh).unwrap();
     let saved = fs::read_to_string(fresh.join("settings.json")).unwrap();
     assert!(saved.contains(r#""mobile_data":true"#), "{saved}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[cfg(test)]
+#[test]
+fn an_unknown_settings_file_is_set_aside_and_the_defaults_load() {
+    let dir = std::env::temp_dir().join(format!("pw-android-{}", uuid::Uuid::new_v4()));
+    let root = dir.join("internet");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("settings.json"),
+        r#"{"version":0,"revision":9,"enabled":true,"enrolled":true,"mobile_data":false,"custom_only":false,"relays":[]}"#,
+    )
+    .unwrap();
+    let p = Policy::load(&root).unwrap();
+    assert!(!p.enabled, "unknown settings do not keep enabled");
+    assert_eq!(p.revision, 0);
+    assert!(root.join("settings.json.bad").exists());
+    // A future version is refused and left untouched.
+    let future = r#"{"version":2,"revision":9}"#;
+    fs::write(root.join("settings.json"), future).unwrap();
+    assert!(matches!(Policy::load(&root), Err("settings_newer")));
+    assert_eq!(
+        fs::read_to_string(root.join("settings.json")).unwrap(),
+        future
+    );
     let _ = fs::remove_dir_all(dir);
 }
 

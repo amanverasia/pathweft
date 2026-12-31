@@ -8,11 +8,9 @@ use super::*;
 
 const SPACING: Duration = Duration::from_millis(groupnet::EXCHANGE_INTERVAL_MS);
 
-/// Forward secrecy on (the default since E-42), and a direct route to each contact that names its
-/// key, as an invitation to a contact needs. Such a route carries ordinary traffic between two
-/// desktop nodes only on a plain link (on a Protected Link only a public relay proves its key), so
-/// Protected Links are off here. The phones used Protected Links over Bluetooth; what failed there
-/// is the forward-secret receive of the copy, which is the same on both kinds of link.
+/// Forward secrecy on, with discovery over the private adapter sockets as on a phone's Bluetooth
+/// link (personal peers cannot prove an identity on a fixed route). What failed there is the
+/// forward-secret receive of the copy, which is the same over any Protected Link.
 async fn start(peer: &mut Peer, contacts: &[&Peer]) {
     let config = Config {
         name: peer.name.clone(),
@@ -21,16 +19,9 @@ async fn start(peer: &mut Peer, contacts: &[&Peer]) {
         listen: peer.addr,
         relay: false,
         contacts: contacts.iter().map(|other| other.key).collect(),
-        routes: contacts
-            .iter()
-            .map(|other| Route {
-                destination: other.id,
-                via: other.addr,
-                expected_peer: Some(other.key),
-            })
-            .collect(),
+        routes: Vec::new(),
         links: Vec::new(),
-        discovery: false,
+        discovery: true,
         powered: true,
         mailbox: None,
         pickup: None,
@@ -39,9 +30,9 @@ async fn start(peer: &mut Peer, contacts: &[&Peer]) {
         feeds: None,
         forward_secrecy: true,
         strict_contacts: Vec::new(),
-        protected_links: false,
+
         public_relay: false,
-        adapter_socket: None,
+        adapter_socket: Some(peer.dir.0.join("adapter.sock")),
         nearby: false,
     };
     let events = peer.events.clone();
@@ -53,6 +44,33 @@ async fn start(peer: &mut Peer, contacts: &[&Peer]) {
         .await
         .unwrap(),
     );
+}
+
+/// Connect the private adapter sockets with the same raw byte pipe as the Bluetooth adapters.
+async fn bluetooth_pipe(a: &Peer, b: &Peer) -> tokio::task::JoinHandle<()> {
+    use tokio::io::AsyncWriteExt;
+    let attach = async |peer: &Peer, role, slot: &str| {
+        let mut stream = tokio::net::UnixStream::connect(peer.dir.0.join("adapter.sock"))
+            .await
+            .unwrap();
+        let body = serde_json::to_vec(&crate::AdapterAttach {
+            adapter: 1,
+            role,
+            kind: DiscoveryLinkKind::Ble,
+            slot: slot.to_owned(),
+            expected_peer: None,
+            transport: None,
+        })
+        .unwrap();
+        stream.write_u32(body.len() as u32).await.unwrap();
+        stream.write_all(&body).await.unwrap();
+        stream
+    };
+    let mut left = attach(a, AdapterRole::Initiator, "127.0.0.1:47201").await;
+    let mut right = attach(b, AdapterRole::Responder, "127.0.0.1:47202").await;
+    tokio::spawn(async move {
+        let _ = tokio::io::copy_bidirectional(&mut left, &mut right).await;
+    })
 }
 
 async fn request(peer: &Peer, request: Request) -> Value {
@@ -120,6 +138,9 @@ async fn pair(chatted_first: bool) -> (Peer, Peer) {
     let (mut a, mut b) = (Peer::new("a"), Peer::new("b"));
     start(&mut a, &[&b]).await;
     start(&mut b, &[&a]).await;
+    let _pipe = bluetooth_pipe(&a, &b).await;
+    a.wait_bound(1).await;
+    b.wait_bound(1).await;
     // Each side holds the other's hello, so A seals its copies for B on a forward-secret session.
     assert!(
         wait_for(Duration::from_secs(30), || {
@@ -236,7 +257,15 @@ async fn copy_before_the_join_is_confirmed(chatted_first: bool) {
     };
     let (accepted, ()) = tokio::join!(accepting, copy_first);
     assert!(accepted.ok, "{:?}", accepted.error);
-    assert!(b.node().state.groups.knows_group(group));
+    assert!(
+        wait_for(Duration::from_secs(20), || b
+            .node()
+            .state
+            .groups
+            .knows_group(group))
+        .await,
+        "B's join did not finish"
+    );
     assert_eq!(
         request(&a, Request::GroupShow { group, start: 0 }).await["members"]
             .as_array()
@@ -290,6 +319,15 @@ async fn a_copy_refused_by_the_hourly_limit_is_confirmed_once_the_limit_allows_i
         })
         .await;
     assert!(accepted.ok, "{:?}", accepted.error);
+    assert!(
+        wait_for(Duration::from_secs(20), || b
+            .node()
+            .state
+            .groups
+            .knows_group(group))
+        .await,
+        "B's join did not finish"
+    );
     let earlier = copies_for(&a, &b);
     assert!(
         wait_for(Duration::from_secs(45), || earlier

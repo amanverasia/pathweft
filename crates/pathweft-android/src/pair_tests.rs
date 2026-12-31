@@ -89,6 +89,8 @@ impl Phone {
             started: false,
         };
         p.own = p.ok("identity", json!({}));
+        let own_id = identity(&p.dir).unwrap().id();
+        storage::start_fresh_node_stores(&p.dir.join("control.sock"), own_id).unwrap();
         p
     }
     fn dispatch(&mut self, op: &str, payload: Value) -> Response {
@@ -266,21 +268,11 @@ fn nearby_text(identity: &Identity, name: &str, seed: [u8; 32]) -> String {
     invite.export(identity).unwrap().to_string()
 }
 
-fn internet_token(
-    identity: &Identity,
-    name: &str,
-    seed: [u8; 32],
-    secret: bool,
-) -> (String, [u8; 32]) {
+fn internet_token(identity: &Identity, name: &str, seed: [u8; 32]) -> (String, [u8; 32]) {
     let now = real_now();
     let inbox = pathweft_core::internet::keys::public_key(&[7u8; 32]).unwrap();
-    let secret = if secret {
-        let mut s = pathweft_core::internet::keys::Secret::default();
-        s[0] = 7;
-        Some(s)
-    } else {
-        None
-    };
+    let mut secret = pathweft_core::internet::keys::Secret::default();
+    secret[0] = 7;
     let invite = InternetInvite {
         identity: identity.public_key(),
         invite_id: seed,
@@ -289,16 +281,11 @@ fn internet_token(
         capabilities: 1,
         created: now,
         expires: now + 3600,
-        secret,
+        secret: Some(secret),
     };
-    let token = invite.export(identity, now).unwrap().to_string();
-    let body = token.strip_prefix("pathweft:internet-invite/1/").unwrap();
-    let link = if name.is_empty() {
-        format!("https://pathweft.com/i#i={body}")
-    } else {
-        format!("https://pathweft.com/i#n={name}&i={body}")
-    };
-    (link, seed)
+    let exported = invite.export(identity, now).unwrap().to_string();
+    let (body, _) = pathweft_core::pair::extract_invite_link_parts(&exported).unwrap();
+    (pathweft_core::pair::build_internet_link(body, name), seed)
 }
 
 fn hex_id(id: &[u8; 32]) -> String {
@@ -578,32 +565,17 @@ fn check_scan_pairing(result: &Value, format: &str, who: &str) {
     check_pair_outgoing(&result["outgoing"], "checking", who);
 }
 
-fn check_scan_legacy_card(result: &Value, who: &str) {
+fn check_scan_invite(result: &Value, who: &str) {
     assert_eq!(
         need_str(result, "kind", who),
-        "legacy_card",
-        "{who}: scan kind"
-    );
-    need_hex(result, "contact", 64, who);
-    need_hex(result, "public_key", 128, who);
-    need_opt_str(result, "name", who);
-}
-
-fn check_scan_invite(result: &Value, legacy: bool, who: &str) {
-    assert_eq!(
-        need_str(result, "kind", who),
-        if legacy {
-            "legacy_internet_invite"
-        } else {
-            "internet_invite"
-        },
+        "internet_invite",
         "{who}: scan invite kind"
     );
     need_hex(result, "contact", 64, who);
     need_hex(result, "public_key", 128, who);
     need_hex(result, "invite_id", 64, who);
     assert!(
-        !need_array(result, "relays", who).is_empty() || legacy,
+        !need_array(result, "relays", who).is_empty(),
         "{who}: relays"
     );
     need_u64(result, "expires", who);
@@ -1043,7 +1015,7 @@ fn fill_pair_ledger_with_consumed_marks(dir: &Path, own: &Value, now_ms: u64) {
     write_private(
         &dir.join("control.sock.pair-invites.json"),
         &json!({
-            "version": 1,
+            "version": 2,
             "owner": own["public_key"],
             "entries": entries,
             "saved_wall_ms": now_ms,
@@ -1214,7 +1186,7 @@ fn pair_status_omits_blocked_forgotten_and_unconfirmed_far_rows() {
     );
     write_private(
         &p.dir.join("control.sock.pair-forgotten.json"),
-        &json!({"version": 1, "owner": own_key, "entries": [forgotten.id().to_string()]}),
+        &json!({"version": 2, "owner": own_key, "entries": [forgotten.id().to_string()]}),
     );
     let finishing_row = |who: &Identity, one_sided: bool| {
         json!({
@@ -1238,7 +1210,7 @@ fn pair_status_omits_blocked_forgotten_and_unconfirmed_far_rows() {
     write_private(
         &p.dir.join("control.sock.pair-finishing.json"),
         &json!({
-            "version": 1,
+            "version": 2,
             "owner": own_key,
             "entries": [
                 finishing_row(&blocked, false),
@@ -1268,12 +1240,13 @@ fn pair_status_omits_blocked_forgotten_and_unconfirmed_far_rows() {
             "expires_wall_ms": expires,
             "contact_saved": false,
             "acked": false,
+            "superseded": false,
         })
     };
     write_private(
         &p.dir.join("control.sock.pair-pending.json"),
         &json!({
-            "version": 1,
+            "version": 2,
             "owner": own_key,
             "entries": [
                 pending_row(&blocked, "checking"),
@@ -1353,6 +1326,23 @@ fn https_invite_links_work_with_internet_invite_inspect_and_accept() {
         )
         .unwrap();
     assert_eq!(bad.error.as_deref(), Some("internet:bad_invite"));
+    let old_token = "pathweft:internet-invite/1/AQJk9xQ2testbody0123456789";
+    let old =
+        b.b.dispatch(
+            &b.dir,
+            "internet_invite_inspect",
+            &json!({"text": old_token}).to_string(),
+        )
+        .unwrap();
+    assert_eq!(old.error.as_deref(), Some("internet:bad_invite"));
+    let old_accept =
+        b.b.dispatch(
+            &b.dir,
+            "internet_invite_accept",
+            &json!({"text": old_token, "public_key": inspected["public_key"]}).to_string(),
+        )
+        .unwrap();
+    assert_eq!(old_accept.error.as_deref(), Some("internet:bad_invite"));
 
     // Pending outgoing rows appear after accepting; finish before approval is not_ready;
     // cancel removes the row and leaves it unknown.
@@ -1567,7 +1557,7 @@ fn pair_scan_routes_camera_and_paste_by_source() {
 
     // Internet invite: paste classifies it and starts nothing; camera starts PWP1.
     let remote = Identity::generate().unwrap();
-    let (link, seed) = internet_token(&remote, "Ravi", [2; 32], true);
+    let (link, seed) = internet_token(&remote, "Ravi", [2; 32]);
     let pasted = p.ok("pair_scan", json!({"text":link,"source":"paste"}));
     assert_eq!(pasted["kind"], "internet_invite");
     assert_eq!(pasted["invite_id"], hex_id(&seed));
@@ -1584,26 +1574,24 @@ fn pair_scan_routes_camera_and_paste_by_source() {
     assert_eq!(started["format"], "internet_invite");
     p.ok("pair_cancel", json!({"invite_id": started["invite_id"]}));
 
-    // Legacy internet invite without secret: classified for both sources.
-    let (legacy_link, legacy_seed) = internet_token(&remote, "Ravi", [3; 32], false);
-    for source in ["camera", "paste"] {
-        let result = p.ok("pair_scan", json!({"text":legacy_link,"source":source}));
-        assert_eq!(result["kind"], "legacy_internet_invite");
-        assert_eq!(result["invite_id"], hex_id(&legacy_seed));
-        assert_eq!(result["contact"], remote.id().to_string());
-        assert_eq!(result["name"], "Ravi");
-    }
-
-    // Legacy contact card.
+    // Old internet invite token and old contact card are refused.
     let card = pathweft_core::ContactCard::new(remote.public_key(), Some("Ravi".into()))
         .unwrap()
         .to_string();
-    for source in ["camera", "paste"] {
-        let result = p.ok("pair_scan", json!({"text":card,"source":source}));
-        assert_eq!(result["kind"], "legacy_card");
-        assert_eq!(result["contact"], remote.id().to_string());
-        assert_eq!(result["public_key"], remote.public_key().to_string());
-        assert_eq!(result["name"], "Ravi");
+    for (label, text) in [
+        ("old card", card),
+        (
+            "old invite token",
+            "pathweft:internet-invite/1/AQJk".to_owned(),
+        ),
+    ] {
+        for source in ["camera", "paste"] {
+            assert_eq!(
+                p.err("pair_scan", json!({"text":text.clone(),"source":source})),
+                "bad_invite",
+                "{label} {source}"
+            );
+        }
     }
 
     // Own code, blocked person and damaged code.
@@ -2102,11 +2090,11 @@ fn two_phones_pair_over_a_local_link_with_typed_digits_and_cancel_incoming() {
     let a_id = a.own["id"].as_str().unwrap().to_owned();
     let b_id = b.own["id"].as_str().unwrap().to_owned();
     a.start_with(json!({
-        "name":"Alice","listen":"127.0.0.1:0","protected_links":true,"discovery":true,
+        "name":"Alice","listen":"127.0.0.1:0","discovery":true,
         "forward_secrecy":false
     }));
     b.start_with(json!({
-        "name":"Bob","listen":"127.0.0.1:0","protected_links":true,"discovery":true,
+        "name":"Bob","listen":"127.0.0.1:0","discovery":true,
         "forward_secrecy":false
     }));
     let _pipe = local_pipe(
@@ -2215,11 +2203,11 @@ fn two_phones_pair_over_a_local_link_with_typed_digits_and_cancel_incoming() {
     let mut c = Phone::new(Some(CLOCK));
     let mut d = Phone::new(Some(CLOCK));
     c.start_with(json!({
-        "name":"Cara","listen":"127.0.0.1:0","protected_links":true,"discovery":true,
+        "name":"Cara","listen":"127.0.0.1:0","discovery":true,
         "forward_secrecy":false
     }));
     d.start_with(json!({
-        "name":"Dana","listen":"127.0.0.1:0","protected_links":true,"discovery":true,
+        "name":"Dana","listen":"127.0.0.1:0","discovery":true,
         "forward_secrecy":false
     }));
     let _pipe2 = local_pipe(
@@ -2844,42 +2832,25 @@ fn approving_phone_without_finish_stays_pinned_and_delete_clears_it() {
 }
 
 #[test]
-fn scan_results_for_legacy_card_and_legacy_internet_invite_match_pair_contract() {
+fn scan_results_for_internet_invite_match_pair_contract() {
     let mut p = Phone::new(Some(CLOCK));
     p.start("Maya");
     let peer = Identity::generate().unwrap();
-    let card = pathweft_core::ContactCard::new(peer.public_key(), Some("Ravi".into()))
-        .unwrap()
-        .to_string();
-    let scanned_card = p.ok("pair_scan", json!({"text":card,"source":"paste"}));
-    check_scan_legacy_card(&scanned_card, "legacy card scan");
-    assert_eq!(scanned_card["contact"], peer.id().to_string());
-    assert_eq!(scanned_card["public_key"], peer.public_key().to_string());
-    assert_eq!(scanned_card["name"], "Ravi");
-
-    let legacy_info = p.ok(
+    let peer_info = p.ok(
         "verification_code",
-        json!({"peer":scanned_card["public_key"]}),
+        json!({"peer": peer.public_key().to_string()}),
     );
-    assert_eq!(legacy_info["id"], peer.id().to_string());
-    assert_eq!(legacy_info["public_key"], peer.public_key().to_string());
-    assert_eq!(legacy_info["name"], Value::Null);
+    assert_eq!(peer_info["id"], peer.id().to_string());
+    assert_eq!(peer_info["public_key"], peer.public_key().to_string());
+    assert_eq!(peer_info["name"], Value::Null);
     assert_eq!(
-        legacy_info["code"].as_str().unwrap().replace(' ', "").len(),
+        peer_info["code"].as_str().unwrap().replace(' ', "").len(),
         30
     );
 
-    let (link, seed) = internet_token(&peer, "Ravi", [6; 32], false);
-    let scanned_invite = p.ok("pair_scan", json!({"text":link,"source":"paste"}));
-    check_scan_invite(&scanned_invite, true, "legacy internet invite scan");
-    assert_eq!(scanned_invite["invite_id"], hex_id(&seed));
-    assert_eq!(scanned_invite["contact"], peer.id().to_string());
-    assert_eq!(scanned_invite["public_key"], peer.public_key().to_string());
-    assert_eq!(scanned_invite["name"], "Ravi");
-
-    let (new_link, new_seed) = internet_token(&peer, "Ravi", [7; 32], true);
+    let (new_link, new_seed) = internet_token(&peer, "Ravi", [7; 32]);
     let scanned_new = p.ok("pair_scan", json!({"text":new_link,"source":"paste"}));
-    check_scan_invite(&scanned_new, false, "new internet invite scan");
+    check_scan_invite(&scanned_new, "new internet invite scan");
     assert_eq!(scanned_new["invite_id"], hex_id(&new_seed));
     assert_eq!(scanned_new["contact"], peer.id().to_string());
     assert_eq!(scanned_new["public_key"], peer.public_key().to_string());
@@ -2892,11 +2863,11 @@ fn one_sided_row_from_real_pair_status_matches_pair_contract() {
     let mut b = Phone::new(Some(CLOCK));
     let a_key = a.own["public_key"].as_str().unwrap().to_owned();
     a.start_with(json!({
-        "name":"Alice","listen":"127.0.0.1:0","protected_links":true,"discovery":true,
+        "name":"Alice","listen":"127.0.0.1:0","discovery":true,
         "forward_secrecy":false
     }));
     b.start_with(json!({
-        "name":"Bob","listen":"127.0.0.1:0","protected_links":true,"discovery":true,
+        "name":"Bob","listen":"127.0.0.1:0","discovery":true,
         "forward_secrecy":false
     }));
     let _pipe = local_pipe(
@@ -2967,25 +2938,27 @@ fn stopped_contact_block_removes_pair_records_and_fails_when_it_cannot() {
     let target = Identity::generate().unwrap();
     let other = Identity::generate().unwrap();
     let owner = Identity::generate().unwrap();
+    storage::save_identity(&dir.0.join("identity.key"), &owner).unwrap();
+    storage::start_fresh_node_stores(&dir.0.join("control.sock"), owner.id()).unwrap();
     let pending = dir.0.join("control.sock.pair-pending.json");
     let finishing = dir.0.join("control.sock.pair-finishing.json");
     let declines = dir.0.join("control.sock.pair-declines.json");
     write_private(
         &pending,
-        &json!({"version":1,"owner":owner.public_key().to_string(),"entries":[
+        &json!({"version":2,"owner":owner.public_key().to_string(),"entries":[
             {"b_pk":target.public_key().to_string(),"secret":"x"},
             {"b_pk":other.public_key().to_string(),"secret":"y"}
         ]}),
     );
     write_private(
         &finishing,
-        &json!({"version":1,"owner":owner.public_key().to_string(),"entries":[
+        &json!({"version":2,"owner":owner.public_key().to_string(),"entries":[
             {"a_pk":target.public_key().to_string(),"secret":"x"}
         ]}),
     );
     write_private(
         &declines,
-        &json!({"version":1,"owner":owner.public_key().to_string(),"entries":[
+        &json!({"version":2,"owner":owner.public_key().to_string(),"entries":[
             target.public_key().to_string(),
             other.public_key().to_string()
         ],"saved_wall_ms":1}),
@@ -3012,10 +2985,12 @@ fn stopped_contact_block_removes_pair_records_and_fails_when_it_cannot() {
 
     // A failed write removes nothing and blocks nobody.
     let bad_dir = TempDir::new();
+    storage::save_identity(&bad_dir.0.join("identity.key"), &owner).unwrap();
+    storage::start_fresh_node_stores(&bad_dir.0.join("control.sock"), owner.id()).unwrap();
     let pending = bad_dir.0.join("control.sock.pair-pending.json");
     write_private(
         &pending,
-        &json!({"version":1,"owner":owner.public_key().to_string(),"entries":[
+        &json!({"version":2,"owner":owner.public_key().to_string(),"entries":[
             {"b_pk":target.public_key().to_string(),"secret":"x"}
         ]}),
     );
@@ -3046,16 +3021,18 @@ fn stopped_contact_block_removes_pair_records_and_fails_when_it_cannot() {
 fn running_contact_forget_and_block_return_error_when_pair_records_cannot_be_removed() {
     let dir = TempDir::new();
     let mut bridge = Bridge::default();
-    let identity = bridge
+    let created = bridge
         .dispatch(&dir.0, "identity", "{}")
         .unwrap()
         .result
         .unwrap();
+    let owner = identity(&dir.0).unwrap().id();
+    storage::start_fresh_node_stores(&dir.0.join("control.sock"), owner).unwrap();
     // Make the durable pending file unreadable so pair_forget_node fails.
     let pending = dir.0.join("control.sock.pair-pending.json");
     write_private(
         &pending,
-        &json!({"version":1,"owner":identity["public_key"],"entries":[]}),
+        &json!({"version":2,"owner":created["public_key"],"entries":[]}),
     );
     fs::set_permissions(&pending, fs::Permissions::from_mode(0o000)).unwrap();
     let started = bridge

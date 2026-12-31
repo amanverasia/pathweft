@@ -422,7 +422,7 @@ internal class ChatSayRow(
                 val shown = item ?: return
                 shown.tapName?.let { info.addAction(AccessibilityNodeInfo.AccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, it)) }
                 // TalkBack reads it after "Double-tap and hold to": it names the menu, not one of its rows.
-                if (shown.options.isNotEmpty() || shown.reacts || shown.reactionNote != null) info.addAction(AccessibilityNodeInfo.AccessibilityAction(
+                if (shown.options.isNotEmpty() || shown.reacts) info.addAction(AccessibilityNodeInfo.AccessibilityAction(
                     AccessibilityNodeInfo.ACTION_LONG_CLICK, context.getString(R.string.chat_screen_options)))
             }
         }
@@ -462,7 +462,7 @@ internal class ChatSayRow(
     /** Holding a message opens its menu (E-75): the emoji row and Reply in a one-to-one chat (0.3.23),
      *  then Copy, Open link and Report for someone else's message. */
     private fun options(): Boolean {
-        val shown = item?.takeIf { it.options.isNotEmpty() || it.reacts || it.reactionNote != null } ?: return false
+        val shown = item?.takeIf { it.options.isNotEmpty() || it.reacts } ?: return false
         menu = showSayMenu(bubble, look, shown,
             chatSayMenu(shown.options, actions::copy, actions::openLinks, actions::report, actions::reply) { item },
             if (shown.mine) Gravity.END else Gravity.START) { id, emoji -> actions.react(id, shown.mine, emoji) }
@@ -507,7 +507,7 @@ internal class ChatSayRow(
         hasLift = false
         // A message retracted while its menu is open has nothing left to copy or report: the menu goes.
         if (before != null && (before.options != item.options || before.ownReaction != item.ownReaction ||
-                before.reacts != item.reacts || before.reactionNote != item.reactionNote)) menu?.dismiss()
+                before.reacts != item.reacts)) menu?.dismiss()
         // The quote (0.3.23): shown as plain text, at most 2 lines, in both states of the contract.
         val quote = item.quote
         quoteBox.visibility = if (quote == null) View.GONE else View.VISIBLE
@@ -576,7 +576,7 @@ internal class ChatSayRow(
         })
         small.typeface = if (item.mine && item.tone != ChatTone.SOFT) look.semibold else look.text
         bubble.isClickable = item.opens || item.links.isNotEmpty()
-        bubble.isLongClickable = item.options.isNotEmpty() || item.reacts || item.reactionNote != null
+        bubble.isLongClickable = item.options.isNotEmpty() || item.reacts
         bubble.contentDescription = item.description
         if (before?.mine != item.mine) requestLayout()
     }
@@ -944,12 +944,11 @@ internal class ChatWriteBar(context: Context, private val look: Look) : LinearLa
     /** P6: shown only while the node says photos can be sent (PhotoButtons keeps it GONE until then). */
     val photo: ImageView = PhotoButtons.create(context, look)
     private val notes = LinearLayout(context)
-    // While replying (0.3.23): "Replying to NAME", the first line of the original, the older-phone note
-    // below it, and a 48 dp close button. The texts arrive already direction-isolated from the model.
+    // While replying (0.3.23): "Replying to NAME", the first line of the original, and a 48 dp close
+    // button. The texts arrive already direction-isolated from the model.
     private val replyBar = LinearLayout(context)
     private val replyTitle = look.label(14.5f, look.ink, look.semibold)
     private val replyPreview = look.label(13.5f, look.soft)
-    private val replyNote = look.label(13.5f, look.wait, look.semibold)
     val replyClose = Button(context)
 
     init {
@@ -972,8 +971,6 @@ internal class ChatWriteBar(context: Context, private val look: Look) : LinearLa
         replyPreview.id = R.id.chat_reply_preview
         replyPreview.maxLines = 1
         replyPreview.ellipsize = android.text.TextUtils.TruncateAt.END
-        replyNote.id = R.id.chat_reply_note
-        replyNote.setLineSpacing(0f, 1.05f)
         replyClose.id = R.id.chat_reply_close
         replyClose.text = "×"
         replyClose.contentDescription = context.getString(R.string.chat_screen_cancel_reply)
@@ -990,9 +987,6 @@ internal class ChatWriteBar(context: Context, private val look: Look) : LinearLa
         replyHead.addView(replyWords, LayoutParams(0, WRAP_CONTENT, 1f))
         replyHead.addView(replyClose, LayoutParams(look.px(48f), look.px(48f)))
         replyBar.addView(replyHead, LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        replyBar.addView(replyNote, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
-            topMargin = look.px(2f); bottomMargin = look.px(6f)
-        })
         replyBar.visibility = View.GONE
         addView(replyBar, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = look.px(8f) })
         input.id = R.id.group_chat_input
@@ -1052,7 +1046,6 @@ internal class ChatWriteBar(context: Context, private val look: Look) : LinearLa
         }
         replyTitle.text = bar.title
         replyPreview.show(bar.preview)
-        replyNote.show(bar.note)
         replyBar.visibility = View.VISIBLE
     }
 
@@ -1160,12 +1153,6 @@ internal fun showSayMenu(
             grid.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
         header = grid
-    } else if (say.reactionNote != null) {
-        header = look.label(14.5f, look.wait, look.semibold).apply {
-            text = say.reactionNote
-            setLineSpacing(0f, 1.05f)
-            setPadding(look.px(20f), look.px(10f), look.px(20f), look.px(8f))
-        }
     }
     return showChatMenu(anchor, look, entries, side, header, minWidthPx).also { popup = it }
 }

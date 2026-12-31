@@ -7,8 +7,8 @@
 //! checked on load. A damaged, foreign or unreadable file never stops the node or a chat
 //! deletion: at open it is moved aside to one fixed `.damaged` name per chat (replaced each
 //! time, never followed if it is a symlink) and the chat starts fresh. The one exception is a
-//! file written by a NEWER version: it stays untouched, the chat reads empty, and its saves
-//! fail, so no confirmation goes out for something that was not kept.
+//! file whose version is not the present one: it stays untouched, the chat reads empty, and
+//! its saves fail, so no confirmation goes out for something that was not kept.
 //!
 //! The caps are sized so that every cap full together still fits `MAX_FILE_BYTES` (a test
 //! fills them all and checks nothing is dropped). Saves never run on an async worker and never
@@ -47,7 +47,7 @@ pub(crate) const MAX_PENDING: usize = 24;
 pub(crate) const MAX_AWAITING: usize = 24;
 /// How long a removal tombstone is protected from cap eviction (7 days, in milliseconds).
 const TOMBSTONE_GRACE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
-const VERSION: u8 = 1;
+const VERSION: u8 = storage::version::CHAT_EXTRAS;
 /// Saves to one chat merge when they come within this window.
 const MERGE_WINDOW: Duration = Duration::from_secs(1);
 
@@ -234,13 +234,6 @@ impl ChatData {
     }
 }
 
-/// Only the version, read before anything else: a file from a newer version must be left
-/// untouched even if its shape no longer matches `Document`.
-#[derive(Deserialize)]
-struct VersionProbe {
-    version: u8,
-}
-
 /// Remove a file, symlink or empty directory at `path` without following it, whatever its
 /// permissions or size. Missing is fine. Returns whether nothing is left at `path` — a
 /// non-empty directory or a failed unlink reports `false` instead of stopping the caller.
@@ -263,10 +256,17 @@ fn remove_any(path: &Path) -> bool {
     fs::symlink_metadata(path).is_err()
 }
 
-/// Whether the file at `path` was written by a newer version, read directly so that wrong
-/// permissions cannot hide it (a newer file stays untouched even then). A symlink is never
-/// followed and never counts as newer.
-fn probe_newer(path: &Path) -> bool {
+/// Only the version, read before anything else: a file from an unknown version must be left
+/// untouched even if its shape no longer matches `Document`.
+#[derive(Deserialize)]
+struct VersionProbe {
+    version: u8,
+}
+
+/// Whether the file at `path` has a version other than the present one, read directly so that
+/// wrong permissions cannot hide it (such a file stays untouched even then). A symlink is
+/// never followed and never counts as a version mismatch.
+fn probe_other_version(path: &Path) -> bool {
     use std::io::Read as _;
     let Ok(metadata) = fs::symlink_metadata(path) else {
         return false;
@@ -285,7 +285,7 @@ fn probe_newer(path: &Path) -> bool {
     {
         return false;
     }
-    serde_json::from_slice::<VersionProbe>(&bytes).is_ok_and(|probe| probe.version > VERSION)
+    serde_json::from_slice::<VersionProbe>(&bytes).is_ok_and(|probe| probe.version != VERSION)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -311,8 +311,8 @@ pub(crate) enum ReactionOutcome {
 #[derive(Default)]
 struct Inner {
     chats: BTreeMap<ChatId, ChatData>,
-    /// Chats whose file stays untouched because it could not be moved aside, or because a
-    /// newer version wrote it. Their saves fail (see `blocked_error`).
+    /// Chats whose file stays untouched because it could not be moved aside, or because its
+    /// version is not the present one. Their saves fail (see `blocked_error`).
     blocked: HashSet<ChatId>,
     dirty: HashSet<ChatId>,
     scheduled: HashSet<ChatId>,
@@ -348,8 +348,9 @@ impl ChatExtras {
 
     /// Open the store. Never fails for a chat file gone wrong: a file that does not validate
     /// for this owner and chat (damaged, another chat's or owner's, unreadable, a symlink) is
-    /// moved aside to its one fixed `.damaged` name and the chat starts fresh; a file with a
-    /// NEWER version stays untouched and its chat is `blocked` (saves fail). Only when the
+    /// moved aside to its one fixed `.damaged` name and the chat starts fresh; a file whose
+    /// version is not the present one stays untouched and its chat is `blocked` (saves fail).
+    /// Only when the
     /// directory itself cannot be opened does the store come back unavailable (empty reads,
     /// failing saves) — extras must never stop the node starting.
     pub(crate) fn open(directory: PathBuf, owner: NodeId) -> Result<Arc<Self>> {
@@ -387,8 +388,8 @@ impl ChatExtras {
             if fs::symlink_metadata(&path).is_err() {
                 continue;
             }
-            // A newer version's file stays exactly as it is.
-            if probe_newer(&path) {
+            // An unknown version's file stays exactly as it is.
+            if probe_other_version(&path) {
                 loaded.blocked.insert(chat);
                 continue;
             }
@@ -424,12 +425,9 @@ impl ChatExtras {
         if self.unavailable {
             return Some(anyhow::anyhow!("chat extras directory is unavailable"));
         }
-        self.inner
-            .lock()
-            .unwrap()
-            .blocked
-            .contains(&chat)
-            .then(|| anyhow::anyhow!("chat extras file was not kept (newer version or unmovable)"))
+        self.inner.lock().unwrap().blocked.contains(&chat).then(|| {
+            anyhow::anyhow!("chat extras file was not kept (unknown version or unmovable)")
+        })
     }
 
     fn load(&self, path: &Path, chat: ChatId) -> Result<ChatData> {
@@ -452,8 +450,8 @@ impl ChatExtras {
             .join(format!("{}{}.json", chat.prefix(), chat.id()))
     }
 
-    /// Whether this chat's file stays untouched and its saves fail: a newer version wrote
-    /// it, or a bad file could not be moved aside at open.
+    /// Whether this chat's file stays untouched and its saves fail: its version is not the
+    /// present one, or a bad file could not be moved aside at open.
     pub(crate) fn blocked(&self, chat: ChatId) -> bool {
         self.inner.lock().unwrap().blocked.contains(&chat)
     }

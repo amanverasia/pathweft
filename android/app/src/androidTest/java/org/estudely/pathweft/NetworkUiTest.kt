@@ -148,7 +148,7 @@ class NetworkUiTest {
         find(res("network_add_person"), "Add a person").click()
         find(By.text("Add a person"), "the title again")
         find(res("pair_intro"), "the intro again")
-        find(res("pair_legacy_link"), "legacy fallback link")
+        assertFalse(device.hasObject(res("pair_legacy_link")))
         device.pressBack()
     }
 

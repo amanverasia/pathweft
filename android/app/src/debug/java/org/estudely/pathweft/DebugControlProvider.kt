@@ -45,6 +45,12 @@ class DebugControlProvider : ContentProvider() {
                 // Phone scripts with plain links or fixed routes: the always-on settings count as written, in this process.
                 NodeSwitches.setChoicesForTest(payload.getBoolean("on"))
                 JSONObject().put("ok", true).put("result", JSONObject())
+            } else if (method == "contact_name") {
+                // Phone scripts only: save the name a contact card carried, as the app's dialog would.
+                val key = payload.getString("public_key")
+                val name = payload.optString("name").takeIf { it.isNotEmpty() }
+                check(ContactNames.save(requireNotNull(context), key, name, now = true)) { "Could not save contact name" }
+                JSONObject().put("ok", true).put("result", JSONObject())
             } else if (method == "nearby_switch") {
                 val on = payload.getBoolean("on")
                 NearbyPrefs.setNearbyOn(requireNotNull(context), on)

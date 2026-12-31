@@ -48,7 +48,6 @@ async fn status(peer: &Peer) -> Value {
 async fn start_pair_peer(peer: &mut Peer, other: &Peer, contacts: Vec<PublicKey>) {
     let other_addr = other.addr;
     start_peer_config(peer, |config| {
-        config.protected_links = true;
         config.discovery = false;
         config.contacts = contacts;
         config.links = vec![DiscoveryLink {
@@ -63,7 +62,6 @@ async fn start_pair_peer(peer: &mut Peer, other: &Peer, contacts: Vec<PublicKey>
 
 async fn start_synthetic_b(peer: &mut Peer, contacts: Vec<PublicKey>) {
     start_peer_config(peer, |config| {
-        config.protected_links = true;
         config.discovery = true;
         config.contacts = contacts;
         config.links = Vec::new();
@@ -1267,7 +1265,6 @@ async fn finishing_is_not_cleared_by_pwp1_or_invite_traffic_but_is_by_real_traff
     let a_pk_b = a_id.public_key();
     let mut b = Peer::new("FINISH_TRAFFIC_B");
     start_peer_config(&mut b, |config| {
-        config.protected_links = true;
         config.discovery = true;
         config.contacts = vec![a_pk_b];
         config.links = Vec::new();
@@ -1348,6 +1345,7 @@ async fn finishing_is_not_cleared_by_pwp1_or_invite_traffic_but_is_by_real_traff
         .seal(
             b.key,
             Payload::Text {
+                sent_at_ms: 0,
                 text: "hello".into(),
                 reply: None,
             },
@@ -1360,7 +1358,6 @@ async fn finishing_is_not_cleared_by_pwp1_or_invite_traffic_but_is_by_real_traff
     let mut b2 = Peer::new("FINISH_TRAFFIC_SEC");
     let a_pk = a_id.public_key();
     start_peer_config(&mut b2, |config| {
-        config.protected_links = true;
         config.discovery = true;
         config.contacts = vec![a_pk];
         config.links = Vec::new();
@@ -1388,6 +1385,7 @@ async fn finishing_is_not_cleared_by_pwp1_or_invite_traffic_but_is_by_real_traff
     let (_, header, ciphertext) = session
         .encrypt(
             &Inner::Text {
+                sent_at_ms: 0,
                 id: Uuid::new_v4(),
                 text: "secure hello".into(),
                 reply: None,
@@ -1511,6 +1509,7 @@ async fn pairing_over_a_link_carrying_texts_clears_finishing_only_on_new_text() 
         .seal(
             b.key,
             Payload::Text {
+                sent_at_ms: 0,
                 text: "already seen before finishing".into(),
                 reply: None,
             },
@@ -1653,65 +1652,31 @@ async fn clock_skewed_a_scans_b_and_b_enforces_its_own_expiry() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn legacy_026_card_and_internet_invite_are_recognized() {
-    let mut a = Peer::new("LEGACY_A");
+async fn old_contact_card_and_old_internet_invite_token_are_refused() {
+    let mut a = Peer::new("OLD_A");
     start_synthetic_b(&mut a, Vec::new()).await;
     let other = Identity::generate().unwrap();
     let card = ContactCard::new(other.public_key(), Some("Ravi".into()))
         .unwrap()
         .to_string();
-    let res = pair(
-        &a,
-        Request::PairScan {
-            source: PairSource::Camera,
-            text: card,
-            also_internet: Some(false),
-        },
-    )
-    .await;
-    assert_eq!(res["kind"], "legacy_card");
-    assert_eq!(res["contact"], json!(other.id()));
-    assert_eq!(res["public_key"], json!(other.public_key()));
-    assert_eq!(res["name"], "Ravi");
-
-    let now = now_secs();
-    let inbox = ikeys::public_key(&[7u8; 32]).unwrap();
-    for secret in [None, Some(zeroize::Zeroizing::new([0_u8; 32]))] {
-        let invite = InternetInvite {
-            identity: other.public_key(),
-            invite_id: [5u8; 32],
-            dedicated_inbox_key: inbox,
-            relays: vec![RELAY.to_owned()],
-            capabilities: 1,
-            created: now,
-            expires: now + 3600,
-            secret,
-        };
-        let text = invite.export(&other, now).unwrap();
-        let res = pair(
-            &a,
-            Request::PairScan {
-                source: PairSource::Camera,
-                text: text.to_string(),
-                also_internet: Some(false),
-            },
-        )
-        .await;
-        assert_eq!(res["kind"], "legacy_internet_invite");
-        assert_eq!(res["contact"], json!(other.id()));
-        assert_eq!(res["invite_id"], json!(hex::encode([5u8; 32])));
-        assert_eq!(res["relays"], json!([RELAY]));
-        assert!(res["expires"].as_u64().unwrap() >= now);
+    let old_token = "pathweft:internet-invite/1/AQJk".to_owned();
+    for (label, text) in [
+        ("old card", card),
+        ("damaged card", "pathweft:contact/2/bad".to_owned()),
+        ("old invite token", old_token),
+    ] {
+        for source in [PairSource::Camera, PairSource::Paste] {
+            let bad = a
+                .node()
+                .request(Request::PairScan {
+                    source,
+                    text: text.clone(),
+                    also_internet: Some(false),
+                })
+                .await;
+            assert!(!bad.ok, "{label} must be refused");
+        }
     }
-    let bad = a
-        .node()
-        .request(Request::PairScan {
-            source: PairSource::Camera,
-            text: "pathweft:contact/2/bad".into(),
-            also_internet: Some(false),
-        })
-        .await;
-    assert!(!bad.ok);
     assert!(status(&a).await["outgoing"].is_null());
     a.stop().await;
 }
@@ -2430,17 +2395,17 @@ async fn unified_internet_link_scans_for_local_pwp1() {
         expires: now + 3600,
         secret: Some(zeroize::Zeroizing::new([5u8; 32])),
     };
-    let token = invite.export(&b_identity, now).unwrap().to_string();
+    let exported = invite.export(&b_identity, now).unwrap().to_string();
+    let (body, _) = pathweft_core::pair::extract_invite_link_parts(&exported).unwrap();
+    let link = pathweft_core::pair::build_internet_link(body, "Ravi");
     let qr = pair(
         &b,
         Request::PairQrCreate {
-            internet_invite: Some(token.clone()),
+            internet_invite: Some(link.clone()),
         },
     )
     .await;
     assert_eq!(qr["kind"], "on_screen");
-    let body = token.strip_prefix("pathweft:internet-invite/1/").unwrap();
-    let link = format!("https://pathweft.com/i#n=Ravi&i={body}");
     let scanned = pair(
         &a,
         Request::PairScan {

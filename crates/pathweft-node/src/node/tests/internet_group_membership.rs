@@ -202,6 +202,7 @@ async fn the_queue_is_bounded_and_a_full_queue_refuses_before_sealing() {
             .seal(
                 to.key,
                 Payload::Text {
+                    sent_at_ms: 0,
                     reply: None,
                     text: "x".into(),
                 },

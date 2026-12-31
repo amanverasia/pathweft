@@ -1,27 +1,12 @@
-//! Step R4: personal replies. The gate (saved version 3 with a fresh proof, under the session
-//! lock, before sealing) decides whether the link travels; an unknown or version-2 contact
-//! gets the ordinary 0.3.22 text bytes and still receives the text. The sender always keeps
-//! its own link. A resend carries what was first sealed, even when the version was learned in
-//! between.
+//! Step R4: personal replies. The reply link always goes in the authenticated secure content,
+//! with no version exchange first. The sender always keeps its own link. A resend carries what
+//! was first sealed.
 use super::*;
 use crate::ReplyTarget;
 use crate::node::tests::group_messages;
+use pathweft_core::link::LinkAuthConfig;
 
 const TTL: u64 = 600_000;
-
-/// Forget a learned version and its proof, and spend today's `Features` throttle, so the
-/// hello loop's tick does not teach version 3 behind this test's back.
-fn forget_version(peer: &Peer, contact: NodeId) {
-    peer.node().state.groupmsg.set_contact_version(contact, 0);
-    let now = outbox::now_ms().unwrap_or(0);
-    peer.node().state.features.mark_proof(contact, 0);
-    peer.node().state.features.mark_sent(contact, now);
-    peer.node().state.features.mark_answer(contact, now);
-}
-
-fn teach3(peer: &Peer, contact: NodeId) {
-    peer.node().state.features_raise(contact, 3);
-}
 
 async fn established_pair() -> (Peer, Peer) {
     let (mut a, mut b) = (Peer::new("A"), Peer::new("B"));
@@ -84,14 +69,9 @@ async fn exchange(a: &Peer, b: &Peer) -> (Uuid, Uuid) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn version3_contact_gets_the_link_and_both_sides_show_the_quote() {
+async fn reply_goes_out_at_once_without_a_version_exchange() {
     let (mut a, mut b) = established_pair().await;
-    forget_version(&a, b.id);
-    forget_version(&b, a.id);
     let (a_id, _b_id) = exchange(&a, &b).await;
-    // Both know version 3 with a fresh proof (the real Features flow is covered in R2 tests).
-    teach3(&a, b.id);
-    teach3(&b, a.id);
     queue(
         &b,
         a.id,
@@ -115,93 +95,43 @@ async fn version3_contact_gets_the_link_and_both_sides_show_the_quote() {
     assert_eq!(at_b["reply"]["state"], "present");
     assert_eq!(at_b["reply"]["author_own"], false);
     assert_eq!(at_b["reply"]["text"], "first from A");
-    assert_eq!(page_b["peer_takes_replies"], "yes");
     a.stop().await;
     b.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn unknown_and_v2_contacts_get_the_plain_text_and_no_link() {
-    let (mut a, mut b) = established_pair().await;
-    forget_version(&a, b.id);
-    forget_version(&b, a.id);
-    let (a_id, _) = exchange(&a, &b).await;
-    // Unknown at B again (the exchange's own traffic may have re-taught B): forget once more
-    // immediately before sealing, so nothing can teach B in between.
-    forget_version(&b, a.id);
-    // Unknown at B: the sealed payload kept in B's outbox carries no reply field at all.
-    let sent = queue(
-        &b,
-        a.id,
-        "plain answer",
-        Some(ReplyTarget {
-            to: a_id,
-            mine: false,
-        }),
-    )
-    .await;
-    let message_id: Uuid = serde_json::from_value(sent["message_id"].clone()).unwrap();
-    let stored = b
-        .node()
-        .state
-        .outbox
-        .lock()
-        .unwrap()
-        .read_inner(message_id, &b.node().state.identity)
-        .unwrap()
-        .expect("a secure queued text keeps its payload");
-    assert_eq!(
-        stored,
-        Payload::Text {
-            text: "plain answer".into(),
-            reply: None,
-        },
-        "the bytes for an unknown contact are the 0.3.22 form"
-    );
-    let at_a = wait_row(&a, b.id, "plain answer").await;
-    assert!(at_a.get("reply").is_none(), "no link travelled: {at_a}");
-    // B keeps its own link either way.
-    let page_b = b.node().personal_messages(Some(a.id), 0).unwrap();
-    let at_b = row_with_text(page_b["messages"].as_array().unwrap(), "plain answer");
-    assert_eq!(at_b["reply"]["state"], "present");
-    assert_eq!(
-        b.node().personal_messages(Some(a.id), 0).unwrap()["peer_takes_replies"],
-        "unknown"
-    );
-    // Version 2 saved (with a fresh proof): still plain.
-    b.node().state.groupmsg.raise_contact_version(a.id, 2);
-    b.node().state.features_note_proof(a.id);
+async fn reply_goes_out_at_once_to_someone_never_met_before() {
+    let (mut a, mut b) = group_messages::fresh_secure_pair("A", "B").await;
+    let first = queue(&a, b.id, "first from A", None).await;
+    let a_id: Uuid = serde_json::from_value(first["message_id"].clone()).unwrap();
+    wait_row(&b, a.id, "first from A").await;
+    // No group and no version exchange: B answers at once with the link in the authenticated text.
     queue(
         &b,
         a.id,
-        "second plain answer",
+        "answer at once",
         Some(ReplyTarget {
             to: a_id,
             mine: false,
         }),
     )
     .await;
-    let at_a2 = wait_row(&a, b.id, "second plain answer").await;
-    assert!(
-        at_a2.get("reply").is_none(),
-        "no link to a v2 contact: {at_a2}"
-    );
-    assert_eq!(
-        b.node().personal_messages(Some(a.id), 0).unwrap()["peer_takes_replies"],
-        "no"
-    );
+    let at_a = wait_row(&a, b.id, "answer at once").await;
+    assert_eq!(at_a["reply"]["state"], "present", "{at_a}");
+    assert_eq!(at_a["reply"]["text"], "first from A");
+    let page_b = b.node().personal_messages(Some(a.id), 0).unwrap();
+    assert!(page_b.get("peer_takes_replies").is_none());
+    let at_b = row_with_text(page_b["messages"].as_array().unwrap(), "answer at once");
+    assert_eq!(at_b["reply"]["state"], "present");
     a.stop().await;
     b.stop().await;
 }
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_resend_carries_what_was_first_sealed_even_if_version_learned_since() {
+async fn a_resend_carries_what_was_first_sealed_with_the_reply_link() {
     let (mut a, mut b) = established_pair().await;
-    forget_version(&a, b.id);
-    forget_version(&b, a.id);
     let (_a_id, b_id) = exchange(&a, &b).await;
     b.stop().await;
-    // A seals the reply while B is unknown (no link), then learns B is version 3, then B returns.
+    // A seals the reply while B is away; the resend carries the same sealed link.
     queue(
         &a,
         b.id,
@@ -212,12 +142,11 @@ async fn a_resend_carries_what_was_first_sealed_even_if_version_learned_since() 
         }),
     )
     .await;
-    a.node().state.features_raise(b.id, 3);
     group_messages::start_secure(&mut b, &[&a]).await;
     let at_b = wait_row(&b, a.id, "waiting answer").await;
-    assert!(
-        at_b.get("reply").is_none(),
-        "the resend kept the first-sealed bytes: {at_b}"
+    assert_eq!(
+        at_b["reply"]["state"], "present",
+        "the resend kept the first-sealed link: {at_b}"
     );
     a.stop().await;
     b.stop().await;
@@ -226,8 +155,6 @@ async fn a_resend_carries_what_was_first_sealed_even_if_version_learned_since() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn quote_states_missing_and_truncated_and_bad_targets() {
     let (mut a, mut b) = established_pair().await;
-    forget_version(&a, b.id);
-    forget_version(&b, a.id);
     // Teach version 3 both ways so the link travels.
     let long = "é".repeat(200);
     let sent_long = queue(&a, b.id, &long, None).await;
@@ -236,8 +163,6 @@ async fn quote_states_missing_and_truncated_and_bad_targets() {
     let first_b = queue(&b, a.id, "first from B", None).await;
     let b_id: Uuid = serde_json::from_value(first_b["message_id"].clone()).unwrap();
     wait_row(&a, b.id, "first from B").await;
-    teach3(&a, b.id);
-    teach3(&b, a.id);
     queue(
         &b,
         a.id,
@@ -331,6 +256,7 @@ async fn personal_message_page_holds_the_named_message() {
     let mut ids = Vec::new();
     for n in 0..40 {
         let payload = Payload::Text {
+            sent_at_ms: 0,
             text: format!("message {n}"),
             reply: None,
         };
@@ -369,38 +295,18 @@ async fn personal_message_page_holds_the_named_message() {
     node.shutdown().await.unwrap();
 }
 
-/// Exact copies of the 0.3.22 readers (review H1): the same serde shapes, with
-/// `deny_unknown_fields` and no `reply` field anywhere. 0.3.24 already reads the field; the
-/// plain stored form also keeps a phone going back further able to open its chats.
-#[derive(serde::Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-#[allow(dead_code)] // only whether the old reader accepts matters, not the fields
-enum OldPayload {
-    Text { text: String },
-}
-
-#[derive(serde::Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-#[allow(dead_code)]
-enum OldInner {
-    Text { id: Uuid, text: String },
-}
-
+/// The stored form keeps the plain text without the reply link; the link stays in the extras
+/// file, both while waiting in the outbox and after moving to history.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn stored_reply_bytes_stay_readable_by_the_old_reader() {
+async fn stored_reply_bytes_keep_no_link_at_rest() {
     let (mut a, mut b) = established_pair().await;
     // The test peers start without kept history; attach it so the finished-move happens here.
     a.node()
         .state
         .keep_history(&a.dir.0.join("control.sock"))
         .unwrap();
-    forget_version(&a, b.id);
-    forget_version(&b, a.id);
     let (a_id, _b_id) = exchange(&a, &b).await;
     b.stop().await;
-    // Version 3 at A: the first seal carries the link, but what is kept at rest must be the
-    // plain form, or going back to 0.3.22 would break this chat (review H1).
-    teach3(&a, b.id);
     let queued = queue(
         &a,
         b.id,
@@ -412,29 +318,7 @@ async fn stored_reply_bytes_stay_readable_by_the_old_reader() {
     )
     .await;
     let message_id: Uuid = serde_json::from_value(queued["message_id"].clone()).unwrap();
-    // The old reader copy really is strict: the gated inner form is refused by it.
-    let gated = Inner::Text {
-        id: message_id,
-        text: "waiting reply".into(),
-        reply: Some(pathweft_core::ReplyRef {
-            to: a_id,
-            mine: true,
-        }),
-    };
-    assert!(
-        serde_json::from_slice::<OldInner>(&gated.to_bytes().unwrap()).is_err(),
-        "0.3.22 reader copy refuses a reply-carrying inner"
-    );
-    let plain_inner = Inner::Text {
-        id: message_id,
-        text: "waiting reply".into(),
-        reply: None,
-    };
-    assert!(
-        serde_json::from_slice::<OldInner>(&plain_inner.to_bytes().unwrap()).is_ok(),
-        "0.3.22 reader copy accepts the plain inner"
-    );
-    // Outbox (still waiting): stored payload is plain and old-readable.
+    // Outbox (still waiting): stored payload is plain, with no reply link.
     let stored = a
         .node()
         .state
@@ -448,11 +332,6 @@ async fn stored_reply_bytes_stay_readable_by_the_old_reader() {
         matches!(stored, Payload::Text { reply: None, .. }),
         "outbox keeps the plain form: {stored:?}"
     );
-    let bytes = serde_json::to_vec(&stored).unwrap();
-    assert!(
-        serde_json::from_slice::<OldPayload>(&bytes).is_ok(),
-        "0.3.22 reader copy accepts the waiting outbox bytes"
-    );
     // Deliver it, then push it into history (16+ finished texts) and check those bytes too.
     group_messages::start_secure(&mut b, &[&a]).await;
     wait_row(&b, a.id, "waiting reply").await;
@@ -461,7 +340,6 @@ async fn stored_reply_bytes_stay_readable_by_the_old_reader() {
         queue(&a, b.id, &text, None).await;
         wait_row(&b, a.id, &text).await;
     }
-    // Poll until the finished-move takes the reply into history (it keeps the newest few).
     let mut historical = None;
     let _ = timeout(Duration::from_secs(30), async {
         loop {
@@ -486,11 +364,6 @@ async fn stored_reply_bytes_stay_readable_by_the_old_reader() {
         matches!(historical, Payload::Text { reply: None, .. }),
         "history keeps the plain form: {historical:?}"
     );
-    let bytes = serde_json::to_vec(&historical).unwrap();
-    assert!(
-        serde_json::from_slice::<OldPayload>(&bytes).is_ok(),
-        "0.3.22 reader copy accepts the history bytes"
-    );
     // The sender still sees its own quote (the link lives in the extras file).
     let page = a.node().personal_messages(Some(b.id), 0).unwrap();
     let own = row_with_text(page["messages"].as_array().unwrap(), "waiting reply");
@@ -513,16 +386,30 @@ impl Capture {
         let frames: Arc<Mutex<Vec<Envelope>>> = Arc::default();
         let sink = frames.clone();
         let task = tokio::spawn(async move {
+            let mut links = tokio::task::JoinSet::new();
             loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    return;
-                };
-                let sink = sink.clone();
-                tokio::spawn(async move {
-                    if let Ok(envelope) = crate::wire::read::<Envelope, _>(&mut stream).await {
-                        sink.lock().unwrap().push(envelope);
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else {
+                            return;
+                        };
+                        let sink = sink.clone();
+                        links.spawn(async move {
+                            let Ok(mut link) =
+                                ProtectedStream::accept_responder(stream, LinkAuthConfig::anonymous(None))
+                                    .await
+                            else {
+                                return;
+                            };
+                            while let Ok(Some(bytes)) = link.recv_data().await {
+                                if let Ok(envelope) = serde_json::from_slice::<Envelope>(&bytes) {
+                                    sink.lock().unwrap().push(envelope);
+                                }
+                            }
+                        });
                     }
-                });
+                    Some(_) = links.join_next(), if !links.is_empty() => {}
+                }
             }
         });
         Self { frames, task }
@@ -593,8 +480,9 @@ fn stored_envelope_id(peer: &Peer, message_id: Uuid) -> Option<Uuid> {
 /// Shorten this peer's receipt recovery so a query and the step after it happen in moments.
 fn shorten_recovery(peer: &Peer) {
     let mut outbox = peer.node().state.outbox.lock().unwrap();
-    outbox.set_receipt_wait_ms(50);
-    outbox.set_recovery_step_ms(50);
+    // Leave room for one Protected Links handshake and answer on a busy test host.
+    outbox.set_receipt_wait_ms(250);
+    outbox.set_recovery_step_ms(250);
 }
 
 /// Nudge an entry due now (test-only setter), so recovery passes do not wait out backoffs.
@@ -610,11 +498,7 @@ fn nudge(peer: &Peer, message_id: Uuid) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unanswered_query_reseals_plain_and_the_text_still_arrives() {
     let (mut a, mut b) = established_pair().await;
-    forget_version(&a, b.id);
-    forget_version(&b, a.id);
     let (_a_id, b_id) = exchange(&a, &b).await;
-    teach3(&a, b.id);
-    teach3(&b, a.id);
     shorten_recovery(&a);
     b.stop().await;
     let capture = Capture::start(b.addr).await;
@@ -677,11 +561,7 @@ async fn unanswered_query_reseals_plain_and_the_text_still_arrives() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn answered_query_keeps_the_quote_and_shows_once() {
     let (mut a, mut b) = established_pair().await;
-    forget_version(&a, b.id);
-    forget_version(&b, a.id);
     let (_a_id, b_id) = exchange(&a, &b).await;
-    teach3(&a, b.id);
-    teach3(&b, a.id);
     shorten_recovery(&a);
     b.stop().await;
     let capture = Capture::start(b.addr).await;
@@ -758,98 +638,6 @@ async fn answered_query_keeps_the_quote_and_shows_once() {
     b.stop().await;
 }
 
-/// Review H1b: when B's session is reset (B could not decrypt, so it sends SessionReset and A
-/// applies it), A's version proof for B is cleared and the gate closes, even though the saved
-/// version 3 stays.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn session_reset_clears_the_version_proof() {
-    let (mut a, mut b) = established_pair().await;
-    forget_version(&a, b.id);
-    forget_version(&b, a.id);
-    let _ = exchange(&a, &b).await;
-    teach3(&a, b.id);
-    assert!(
-        a.node().state.peer_takes_new_forms(b.id),
-        "gate open with a fresh proof"
-    );
-    // Two real secure envelopes for B, sealed one after the other. B takes the first, so the
-    // second is on a chain B is reading: only then does a corrupted copy ask for a reset.
-    // (Without it the answer depends on whether B happened to have read anything of this chain.)
-    b.stop().await;
-    let mut sealed = Vec::new();
-    for text in ["read me first", "corrupt me"] {
-        let queued = queue(&a, b.id, text, None).await;
-        let message_id: Uuid = serde_json::from_value(queued["message_id"].clone()).unwrap();
-        let raw: Value = serde_json::from_slice(
-            &std::fs::read(a.dir.0.join("control.sock.outbox.json")).unwrap(),
-        )
-        .unwrap();
-        let packet: Envelope = serde_json::from_value(
-            raw["entries"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|entry| entry["packet"]["id"] == json!(message_id))
-                .unwrap()["packet"]
-                .clone(),
-        )
-        .unwrap();
-        // Withdraw it: A would otherwise deliver the good copy as soon as B is back, and the
-        // corrupted one would then be a mere repeat.
-        a.node()
-            .state
-            .outbox
-            .lock()
-            .unwrap()
-            .cancel(message_id)
-            .unwrap();
-        sealed.push(packet);
-    }
-    let packet = sealed.pop().unwrap();
-    let first = sealed.pop().unwrap();
-    let Payload::Secure { header, ciphertext } = identity_of(&a).open_sent(b.key, &packet).unwrap()
-    else {
-        panic!("expected a secure envelope");
-    };
-    let mut bytes = ciphertext.into_bytes();
-    let mid = bytes.len() / 2;
-    bytes[mid] = if bytes[mid] == b'A' { b'B' } else { b'A' };
-    let corrupted = identity_of(&a)
-        .seal_with_id(
-            b.key,
-            Payload::Secure {
-                header,
-                ciphertext: String::from_utf8(bytes).unwrap(),
-            },
-            packet.id,
-        )
-        .expect("the corrupted envelope seals");
-    group_messages::start_secure(&mut b, &[&a]).await;
-    let _ = b.node().state.received(first).await;
-    wait_row(&b, a.id, "read me first").await;
-    let _ = b.node().state.received(corrupted).await;
-    // B answers undecryptable with a SessionReset; A applies it and clears the proof.
-    let mut cleared = false;
-    let _ = timeout(Duration::from_secs(25), async {
-        loop {
-            if !a.node().state.peer_takes_new_forms(b.id) {
-                cleared = true;
-                break;
-            }
-            sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await;
-    assert!(cleared, "the version proof was cleared by the reset");
-    assert_eq!(
-        a.node().state.groupmsg.contact_version(b.id),
-        3,
-        "the saved version itself stays"
-    );
-    a.stop().await;
-    b.stop().await;
-}
-
 /// A secure text of `from` with a chosen inner id, as a changed app could make it.
 async fn crafted(from: &Peer, to: &Peer, inner: Inner) -> Envelope {
     let sessions = from.node().state.sessions.as_ref().unwrap();
@@ -867,6 +655,7 @@ async fn crafted(from: &Peer, to: &Peer, inner: Inner) -> Envelope {
 
 fn quoting(id: Uuid, text: &str, to: Uuid, mine: bool) -> Inner {
     Inner::Text {
+        sent_at_ms: 0,
         id,
         text: text.to_owned(),
         reply: Some(pathweft_core::ReplyRef { to, mine }),
@@ -926,6 +715,7 @@ async fn a_text_under_the_id_of_my_message_shares_no_reaction_with_it() {
         &b,
         &a,
         Inner::Text {
+            sent_at_ms: 0,
             id: a_id,
             text: "forged".to_owned(),
             reply: None,
@@ -934,7 +724,6 @@ async fn a_text_under_the_id_of_my_message_shares_no_reaction_with_it() {
     .await;
     let _ = a.node().state.received(forged).await;
     wait_row(&a, b.id, "forged").await;
-    teach3(&a, b.id);
     let refused = a.node().reaction_set(b.id, a_id, false, 2).await;
     assert_eq!(refused.unwrap_err().to_string(), "message_gone");
     a.node().reaction_set(b.id, a_id, true, 3).await.unwrap();
@@ -973,45 +762,35 @@ fn attempts(peer: &Peer, message_id: Uuid) -> (u64, u64) {
 }
 
 /// A text that left without a link is never sealed again after an unanswered query: the same
-/// envelope goes out, as on `main`. Covers a plain text and a reply to an older phone.
+/// envelope goes out, as on `main`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_text_without_a_link_keeps_its_envelope_after_an_unanswered_query() {
-    for older_reply in [false, true] {
-        let (mut a, mut b) = established_pair().await;
-        forget_version(&a, b.id);
-        forget_version(&b, a.id);
-        let (_, b_id) = exchange(&a, &b).await;
-        forget_version(&a, b.id);
-        shorten_recovery(&a);
-        b.stop().await;
-        let capture = Capture::start(b.addr).await;
-        let reply = older_reply.then_some(ReplyTarget {
-            to: b_id,
-            mine: false,
-        });
-        let queued = queue(&a, b.id, "no link inside", reply).await;
-        let message_id: Uuid = serde_json::from_value(queued["message_id"].clone()).unwrap();
-        // The first flight, then (after the unanswered query) the same bytes again.
-        let _ = timeout(Duration::from_secs(25), async {
-            loop {
-                nudge(&a, message_id);
-                let resealed =
-                    stored_envelope_id(&a, message_id).is_some_and(|id| id != message_id);
-                if resealed || attempts(&a, message_id).1 >= 2 {
-                    break;
-                }
-                sleep(Duration::from_millis(50)).await;
+    let (mut a, mut b) = established_pair().await;
+    let _ = exchange(&a, &b).await;
+    shorten_recovery(&a);
+    b.stop().await;
+    let capture = Capture::start(b.addr).await;
+    let queued = queue(&a, b.id, "no link inside", None).await;
+    let message_id: Uuid = serde_json::from_value(queued["message_id"].clone()).unwrap();
+    // The first flight, then (after the unanswered query) the same bytes again.
+    let _ = timeout(Duration::from_secs(25), async {
+        loop {
+            nudge(&a, message_id);
+            let resealed = stored_envelope_id(&a, message_id).is_some_and(|id| id != message_id);
+            if resealed || attempts(&a, message_id).1 >= 2 {
+                break;
             }
-        })
-        .await;
-        let envelope = stored_envelope_id(&a, message_id).unwrap();
-        assert_eq!(envelope, message_id, "resealed (older_reply={older_reply})");
-        assert!(attempts(&a, message_id).1 >= 2, "redelivered as before");
-        let copies = capture.redelivered(&identity_of(&b), a.key, message_id);
-        assert!(copies >= 2, "the same sealed bytes each time: {copies}");
-        capture.stop().await;
-        a.stop().await;
-    }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    let envelope = stored_envelope_id(&a, message_id).unwrap();
+    assert_eq!(envelope, message_id, "resealed");
+    assert!(attempts(&a, message_id).1 >= 2, "redelivered as before");
+    let copies = capture.redelivered(&identity_of(&b), a.key, message_id);
+    assert!(copies >= 2, "the same sealed bytes each time: {copies}");
+    capture.stop().await;
+    a.stop().await;
 }
 
 /// Review nit: the sender's own link is saved also when a direct send times out after the
@@ -1019,10 +798,7 @@ async fn a_text_without_a_link_keeps_its_envelope_after_an_unanswered_query() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn timed_out_direct_reply_still_saves_the_own_link() {
     let (mut a, mut b) = established_pair().await;
-    forget_version(&a, b.id);
-    forget_version(&b, a.id);
     let (_a_id, b_id) = exchange(&a, &b).await;
-    teach3(&a, b.id);
     b.stop().await;
     // A capture listener takes the bytes (so the write happens) and never answers.
     let capture = Capture::start(b.addr).await;
@@ -1077,11 +853,8 @@ async fn timed_out_direct_reply_still_saves_the_own_link() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_queued_reply_that_was_sealed_with_its_link_is_marked_on_disk_at_once() {
     let (mut a, mut b) = established_pair().await;
-    forget_version(&a, b.id);
-    forget_version(&b, a.id);
     let (_, b_id) = exchange(&a, &b).await;
     b.stop().await;
-    teach3(&a, b.id);
     let reply = Some(ReplyTarget {
         to: b_id,
         mine: false,
@@ -1107,11 +880,8 @@ async fn a_queued_reply_that_was_sealed_with_its_link_is_marked_on_disk_at_once(
 async fn a_failed_save_of_the_mark_still_queues_the_reply_once() {
     use std::os::unix::fs::PermissionsExt;
     let (mut a, mut b) = established_pair().await;
-    forget_version(&a, b.id);
-    forget_version(&b, a.id);
     let (_, b_id) = exchange(&a, &b).await;
     b.stop().await;
-    teach3(&a, b.id);
     let directory =
         crate::chat_extras::ChatExtras::directory_for(&a.dir.0.join("control.sock")).unwrap();
     std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o500)).unwrap();

@@ -3,8 +3,8 @@
 
 Runs on the Linux host that holds adb and a disposable emulator with app-debug.apk (and
 app-debug-androidTest.apk when --run-ui-test is set) installed. Starts a protected Linux
-relay R (`protected_links: true`, `public_relay: true`, `mailbox: {trusted_wall_clock: true}`),
-a protected Linux peer P (`protected_links: true`), and verifies:
+relay R (`public_relay: true`, `mailbox: {trusted_wall_clock: true}`),
+a protected Linux peer P, and verifies:
 1. Optional live instrumentation UI test (`ControlUiTest#m_mailboxDialogRedeemsLiveInviteAndManagesLabels`)
    redeeming an invite card in the Mailbox dialog, adding/removing a label, and cleaning up.
 2. Invite creation on R (`mailbox invite new`), with zero raw invite secrets persisted or logged.
@@ -14,7 +14,7 @@ a protected Linux peer P (`protected_links: true`), and verifies:
 5. Live per-contact automatic deposit label sync (`add_contact` / `configure` contact removal),
    explicit add/remove/list, and relay rejection of deposits onto removed labels.
 6. Linux peer invite redemption and replay rejection from a third node U.
-7. Bidirectional offline mailbox delivery + delivery receipts over `protected_links: true` with
+7. Bidirectional offline mailbox delivery + delivery receipts over Protected Links with
    zero manual routes, plus app-process restart (`am force-stop`) keeping mailbox state & 1 inbox copy.
 8. Relay account revocation (`mailbox accounts revoke --invite-id`) causing `mailbox_unknown`, plus
    relay privacy check (zero plaintext, message IDs, invite secrets, or endpoint IDs/keys) and clean
@@ -112,7 +112,6 @@ class InviteRelayNetwork(MailboxNetwork):
     def start_relay(self):
         self.start(
             "R",
-            protected_links=True,
             public_relay=True,
             discovery=True,
             mailbox={"trusted_wall_clock": True},
@@ -123,7 +122,6 @@ class InviteRelayNetwork(MailboxNetwork):
     def start_peer(self):
         self.start(
             "P",
-            protected_links=True,
             discovery=True,
             contacts=[self.phone_identity["public_key"]],
             links=[{"address": self.addresses["R"], "kind": "lan", "expected_peer": self.relay_key}],
@@ -132,7 +130,6 @@ class InviteRelayNetwork(MailboxNetwork):
     def start_third(self):
         self.start(
             "U",
-            protected_links=True,
             discovery=False,
             links=[{"address": self.addresses["R"], "kind": "lan", "expected_peer": self.relay_key}],
         )
@@ -166,7 +163,6 @@ def run_ui_invite_test(proof, phone, adb, serial, net, r_port, raw_secrets):
             adb, "-s", serial, "shell", "am", "instrument", "-w",
             "-e", "class", "org.estudely.pathweft.ControlUiTest#m_mailboxDialogRedeemsLiveInviteAndManagesLabels",
             "-e", "mailbox_invite_card", inv_ui["card"],
-            "-e", "mailbox_protected_links", "true",
             f"{phone.PACKAGE}.test/androidx.test.runner.AndroidJUnitRunner",
         ],
         capture_output=True, text=True, timeout=180,
@@ -262,14 +258,12 @@ def exercise(proof, phone, adb, serial, binary, redirect_port, mailbox_key, run_
             "routes": [],
             "links": [{"address": f"10.0.2.2:{r_port}", "kind": "lan", "expected_peer": net.relay_key}],
             "discovery": True,
-            "protected_links": True,
         }
         start_phone(phone, base_settings)
         st_init = phone.control("status")
         proof.report["android_status_initial"] = st_init
         proof.check("android_starts_unconfigured_and_protected",
-                    st_init.get("protected_links") is True
-                    and st_init.get("public_relay") is False
+                    st_init.get("public_relay") is False
                     and st_init.get("mailbox_client", {}).get("configured") is False,
                     st_init.get("mailbox_client"))
         proof.until("protected_discovery_links_ready",
@@ -414,7 +408,7 @@ def exercise(proof, phone, adb, serial, binary, redirect_port, mailbox_key, run_
                     replay_err.strip())
         net.stop("U")
 
-        # 8. Bidirectional offline delivery + process restart over protected_links: true
+        # 8. Bidirectional offline delivery + process restart over Protected Links
         phone.stop()
         queued = net.cli(
             "mailbox", "queue",

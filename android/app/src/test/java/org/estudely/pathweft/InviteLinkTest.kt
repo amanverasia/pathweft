@@ -10,43 +10,41 @@ import org.junit.Test
 
 class InviteLinkTest {
     private val body = "AQJk9xQ2-_abcXYZ0123"
-    private val invite = QrFrameDecoder.INTERNET_INVITE_PREFIX + body
+    private val invite = InviteLink("Maya", body)
+    private val oldToken = "pathweft:internet-invite/1/$body"
     private fun url(fragment: String) = "https://pathweft.com/i#$fragment"
 
     @Test fun buildAndParseRoundTrip() {
-        val named = InviteLink.build("Maya", invite)
+        val named = InviteLink.build("Maya", body)
         assertEquals(url("n=Maya&i=$body"), named)
-        assertEquals(InviteLink("Maya", invite), InviteLink.parse(named!!))
-        val unnamed = InviteLink.build(null, invite)
+        assertEquals(invite, InviteLink.parse(named!!))
+        val unnamed = InviteLink.build(null, body)
         assertEquals(url("i=$body"), unnamed)
-        assertEquals(InviteLink(null, invite), InviteLink.parse(unnamed!!))
-        // A blank name is no name.
-        assertEquals(unnamed, InviteLink.build("   ", invite))
-        assertEquals(unnamed, InviteLink.build("", invite))
+        assertEquals(InviteLink(null, body), InviteLink.parse(unnamed!!))
+        assertEquals(unnamed, InviteLink.build("   ", body))
+        assertEquals(unnamed, InviteLink.build("", body))
     }
 
     @Test fun namesWithSpacesMarksAndUnicodeRoundTrip() {
         for (raw in listOf("Mary Jane", "Zoë", "A&B=C", "100% sure", "a+b", "José-María_2", "名字"))
-            assertEquals(raw, InviteLink.parse(InviteLink.build(raw, invite)!!)?.name)
-        // The link itself carries no raw space or second '=' from the name.
-        val link = InviteLink.build("Mary Jane & Co.", invite)!!
+            assertEquals(raw, InviteLink.parse(InviteLink.build(raw, body)!!)?.name)
+        val link = InviteLink.build("Mary Jane & Co.", body)!!
         assertFalse(link, link.contains(' '))
         assertEquals(2, link.count { it == '=' })
     }
 
-    @Test fun buildRefusesAnythingButAnInviteText() {
-        assertNull(InviteLink.build("Maya", body))
+    @Test fun buildRefusesAnythingButABody() {
+        assertNull(InviteLink.build("Maya", ""))
         assertNull(InviteLink.build("Maya", QrFrameDecoder.CARD_PREFIX + body))
-        assertNull(InviteLink.build("Maya", QrFrameDecoder.INTERNET_INVITE_PREFIX))
-        assertNull(InviteLink.build("Maya", QrFrameDecoder.INTERNET_INVITE_PREFIX + "a+b/c="))
-        assertNull(InviteLink.build("Maya", QrFrameDecoder.INTERNET_INVITE_PREFIX + "a b"))
-        val longest = QrFrameDecoder.INTERNET_INVITE_PREFIX.padEnd(QrFrameDecoder.MAX_INTERNET_INVITE_CHARS, 'a')
+        assertNull(InviteLink.build("Maya", "a+b/c="))
+        assertNull(InviteLink.build("Maya", "a b"))
+        val longest = "a".repeat(QrFrameDecoder.MAX_INTERNET_INVITE_CHARS - InviteLink.PREFIX.length - 2)
         assertNotNull(InviteLink.build(null, longest))
         assertNull(InviteLink.build(null, longest + "b"))
     }
 
     @Test fun parseAcceptsKeysInEitherOrderAndRawUnicodeNames() {
-        assertEquals(InviteLink("Maya", invite), InviteLink.parse(url("i=$body&n=Maya")))
+        assertEquals(invite, InviteLink.parse(url("i=$body&n=Maya")))
         assertEquals("Zoë", InviteLink.parse(url("n=Zoë&i=$body"))?.name)
         assertEquals("a+b", InviteLink.parse(url("n=a+b&i=$body"))?.name)
     }
@@ -89,7 +87,7 @@ class InviteLinkTest {
             url("n=Maya&I=$body"),
             "",
             body,
-            invite
+            oldToken
         )
         for (bad in refused) assertNull("refused: $bad", InviteLink.parse(bad))
     }
@@ -100,10 +98,9 @@ class InviteLinkTest {
         assertNull(InviteLink.parse(url("i=abc%64ef")))
         assertNull(InviteLink.parse(url("i=abc=")))
         assertNull(InviteLink.parse(url("i=ab c")))
-        val atCap = "a".repeat(QrFrameDecoder.MAX_INTERNET_INVITE_CHARS - QrFrameDecoder.INTERNET_INVITE_PREFIX.length)
+        val atCap = "a".repeat(QrFrameDecoder.MAX_INTERNET_INVITE_CHARS - InviteLink.PREFIX.length - 2)
         assertNotNull(InviteLink.parse(url("i=$atCap")))
         assertNull(InviteLink.parse(url("i=${atCap}b")))
-        // A whole pasted message over the cap is refused, never cut into a link.
         assertNull(InviteLink.inMessage("x".repeat(MAX_PASTED_CHARS) + " " + url("i=$body")))
     }
 
@@ -111,43 +108,38 @@ class InviteLinkTest {
         assertEquals("a".repeat(32), InviteLink.parse(url("n=${"a".repeat(32)}&i=$body"))?.name)
         assertNull(InviteLink.parse(url("n=${"a".repeat(33)}&i=$body")))
         assertNull(InviteLink.parse(url("n=${"é".repeat(33)}&i=$body")))
-        // Control and direction-changing characters are cleaned out, as for feed and contact names.
         assertEquals("AB", InviteLink.parse(url("n=A%00B&i=$body"))?.name)
         assertEquals("AB", InviteLink.parse(url("n=%E2%80%AEAB&i=$body"))?.name)
         assertEquals("A B", InviteLink.parse(url("n=A%09B&i=$body"))?.name)
-        // A name of nothing but such characters refuses the link.
         assertNull(InviteLink.parse(url("n=%00%01&i=$body")))
         assertNull(InviteLink.parse(url("n=%E2%80%AE&i=$body")))
-        // Bad escapes and invalid UTF-8 refuse it too.
         assertNull(InviteLink.parse(url("n=%ZZ&i=$body")))
         assertNull(InviteLink.parse(url("n=%4&i=$body")))
         assertNull(InviteLink.parse(url("n=%C3%28&i=$body")))
         assertNull(InviteLink.parse(url("n=%FF&i=$body")))
     }
 
-    @Test fun linkInsideALongerMessageIsFoundAndOldTextStillWorks() {
+    @Test fun linkInsideALongerMessageIsFoundAndOldTokenIsRefused() {
         val link = url("n=Maya&i=$body")
-        assertEquals(InviteLink("Maya", invite),
+        assertEquals(invite,
             InviteLink.inMessage("Maya invites you to chat on Pathweft.\n$link\nIt ends in 24 hours."))
-        assertEquals(InviteLink("Maya", invite), InviteLink.inMessage("see <$link>."))
-        assertEquals(InviteLink("Maya", invite), InviteLink.inMessage("\"$link\""))
-        assertEquals(InviteLink("Maya", invite), InviteLink.inMessage("($link),"))
+        assertEquals(invite, InviteLink.inMessage("see <$link>."))
+        assertEquals(invite, InviteLink.inMessage("\"$link\""))
+        assertEquals(invite, InviteLink.inMessage("($link),"))
         assertNull(InviteLink.inMessage("no link here, just $body"))
         assertNull(InviteLink.inMessage("embedded${link}"))
-        // The old invite text path is untouched.
-        assertEquals(invite, inviteToken("Paste this.\n\n$invite"))
-        assertEquals(invite, inviteToken(link.replace("https://pathweft.com/i#n=Maya&i=$body", invite)))
+        assertNull(InviteLink.inMessage("Paste this.\n\n$oldToken"))
     }
 
     @Test fun malformedLinkIsRecognisedAsOneForAnHonestRefusal() {
         assertTrue(InviteLink.looksLike("try this https://pathweft.com/i#i=not+valid please"))
         assertFalse(InviteLink.looksLike("try https://example.com/i#i=$body"))
-        assertFalse(InviteLink.looksLike(invite))
+        assertFalse(InviteLink.looksLike(oldToken))
     }
 
     @Test fun hostileIntentsAreRefusedBeforeParsing() {
         val good = url("n=Maya&i=$body")
-        assertEquals(InviteLink("Maya", invite), inviteOpenLink(Intent.ACTION_VIEW, good))
+        assertEquals(invite, inviteOpenLink(Intent.ACTION_VIEW, good))
         assertNull(inviteOpenLink(null, good))
         assertNull(inviteOpenLink(Intent.ACTION_SEND, good))
         assertNull(inviteOpenLink(Intent.ACTION_VIEW, null))
@@ -159,7 +151,9 @@ class InviteLinkTest {
         val link = url("n=Maya&i=$body")
         assertEquals(ScannerActivity.KIND_INTERNET_INVITE, QrFrameDecoder.person().kindOf(link))
         assertEquals(ScannerActivity.KIND_INTERNET_INVITE, QrFrameDecoder.invite().kindOf(link))
-        assertEquals(ScannerActivity.KIND_INTERNET_INVITE, QrFrameDecoder.invite().kindOf(invite))
+        // The person scanner accepts the old token only so the route shows the update sentence.
+        assertEquals(ScannerActivity.KIND_CONTACT, QrFrameDecoder.person().kindOf(oldToken))
+        assertFalse(QrFrameDecoder.invite().accepts(oldToken))
         assertFalse(QrFrameDecoder.invite().accepts("https://pathweft.com/i#" + "a".repeat(MAX_PASTED_CHARS)))
     }
 
@@ -208,7 +202,6 @@ class InviteLinkTest {
         assertEquals(other, inviteNameConflict(contacts, names, key, "Ravi"))
         assertEquals(other, inviteNameConflict(contacts, names, key, "ravi"))
         assertEquals(other, inviteNameConflict(contacts, names, key, "Rav1"))
-        // The same key's own name is no conflict, and neither is a different name.
         assertNull(inviteNameConflict(contacts, names, key, "Maya"))
         assertNull(inviteNameConflict(contacts, names, key, "Somebody Else"))
         assertNull(inviteNameConflict(contacts, names, key, null))

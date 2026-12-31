@@ -156,6 +156,7 @@ impl Side {
     async fn try_send(&self, peer: &Side, text: &str) -> Result<Wire> {
         let guard = self.store.lock(peer.id()).await?;
         let inner = Inner::Text {
+            sent_at_ms: 0,
             id: Uuid::new_v4(),
             text: text.into(),
             reply: None,
@@ -245,46 +246,6 @@ fn roles(file: &SessionFile) -> Vec<(Role, bool)> {
 }
 
 // ---- file shape, version 1, size bound ----------------------------------------------------------
-
-#[tokio::test]
-async fn a_version_1_file_loads_reads_change_nothing_and_the_next_save_writes_version_3() {
-    let a = Side::new(1, "a");
-    let b = Side::new(2, "b");
-    a.store.issue_hello(b.id(), T0).await.unwrap().unwrap();
-    // Turn the version 2 file into what slice 2 wrote.
-    let mut value: serde_json::Value = serde_json::from_slice(&a.bytes(&b)).unwrap();
-    let object = value.as_object_mut().unwrap();
-    object.insert("version".into(), 1.into());
-    for field in [
-        "peer_secure_seen",
-        "next_session_id",
-        "sessions",
-        "active",
-        "seen_eks",
-    ] {
-        object.remove(field).expect("a version 2 field");
-    }
-    let v1 = serde_json::to_vec(&value).unwrap();
-    fs::write(a.path(&b), &v1).unwrap();
-    // Reads work and write nothing.
-    assert_eq!(a.store.list(b.id()).await.unwrap().unwrap().keys.len(), 1);
-    assert!(!a.store.has_session(b.id()).await.unwrap());
-    assert!(!a.store.peer_secure_seen(b.id()).await.unwrap());
-    assert!(a.store.active_summary(b.id()).await.unwrap().is_none());
-    assert_eq!(a.bytes(&b), v1);
-    // The next change writes version 3 and keeps the key.
-    a.store.issue_hello(b.id(), T0).await.unwrap().unwrap();
-    let file = a.file(&b);
-    assert_eq!(file.version, 3);
-    assert_eq!(file.issued.len(), 2);
-    assert!(file.sessions.is_empty() && file.next_session_id == 1);
-    // A version 1 file holding session state is refused.
-    let object = value.as_object_mut().unwrap();
-    object.insert("sessions".into(), serde_json::json!([]));
-    object.insert("next_session_id".into(), 7.into());
-    fs::write(a.path(&b), serde_json::to_vec(&value).unwrap()).unwrap();
-    assert!(a.store.list(b.id()).await.is_err());
-}
 
 #[tokio::test]
 async fn damaged_session_files_are_refused() {
@@ -478,10 +439,7 @@ async fn scoped_peer_file_checks_scope_and_shares_the_existing_session_budgets()
             .to_string()
             .contains("too many sessions")
     );
-    assert_eq!(
-        store.load_raw(peer).unwrap().unwrap().version,
-        VERSION_RATCHET_OBJECT
-    );
+    assert_eq!(store.load_raw(peer).unwrap().unwrap().version, VERSION);
     personal.sessions.pop();
     let mut excess_hello = personal.clone();
     excess_hello
@@ -537,7 +495,7 @@ async fn scoped_peer_file_checks_scope_and_shares_the_existing_session_budgets()
     let store = SessionStore::open(dir.0.join("sessions"), owner, 256).unwrap();
     let _guard = store.lock(peer).await.unwrap();
     let mut after = store.load_raw(peer).unwrap().unwrap();
-    assert_eq!(after.version, VERSION_GROUP_SCOPES);
+    assert_eq!(after.version, VERSION);
     assert_eq!(after.active, personal.active);
     assert_eq!(
         after.group_scopes[&group].sessions[0]
@@ -549,10 +507,7 @@ async fn scoped_peer_file_checks_scope_and_shares_the_existing_session_budgets()
     );
     after.group_scopes.clear();
     store.save(&after).unwrap();
-    assert_eq!(
-        store.load_raw(peer).unwrap().unwrap().version,
-        VERSION_RATCHET_OBJECT
-    );
+    assert_eq!(store.load_raw(peer).unwrap().unwrap().version, VERSION);
 }
 
 /// E-23: the expire pass stamps skipped keys that have no time (made by an older build or under an
@@ -1718,6 +1673,7 @@ async fn established() -> (Side, Side) {
 async fn encrypt_with_token(side: &Side, peer: &Side, text: &str) -> Sealed {
     let guard = side.store.lock(peer.id()).await.unwrap();
     let inner = Inner::Text {
+        sent_at_ms: 0,
         id: Uuid::new_v4(),
         text: text.into(),
         reply: None,
@@ -2156,106 +2112,6 @@ fn a_session_record_holds_its_ratchet_through_a_pointer() {
     );
 }
 
-/// A file as written before version 5: each record's ratchet session as an escaped JSON string.
-fn as_old_form(value: &mut serde_json::Value, version: u8) {
-    value["version"] = version.into();
-    for record in value["sessions"].as_array_mut().unwrap() {
-        let text = serde_json::to_string(&record["ratchet"]).unwrap();
-        record["ratchet"] = text.into();
-    }
-}
-
-#[tokio::test]
-async fn an_old_file_without_recent_send_pubs_loads_and_the_next_send_records_the_key() {
-    let (a, b) = established().await;
-    // Clear the slice 4b-2 `ack_due` flag on the newly-established initiator so the baseline file
-    // holds no 4b fields (before version 5 it was written as version 3).
-    let clear = a.send(&b, "clear ack_due").await;
-    deliver(&b, &a, &clear).await;
-    let mut value: serde_json::Value = serde_json::from_slice(&a.bytes(&b)).unwrap();
-    assert_eq!(value["version"], 5);
-    assert!(value["sessions"][0]["ratchet"].is_object());
-    // S-18 part 2: the ratchet's form must match the version, both ways.
-    let mut string_in_v5 = value.clone();
-    as_old_form(&mut string_in_v5, 5);
-    fs::write(a.path(&b), serde_json::to_vec(&string_in_v5).unwrap()).unwrap();
-    assert!(a.store.active_summary(b.id()).await.is_err());
-    let mut object_in_v3 = value.clone();
-    object_in_v3["version"] = 3.into();
-    fs::write(a.path(&b), serde_json::to_vec(&object_in_v3).unwrap()).unwrap();
-    assert!(a.store.active_summary(b.id()).await.is_err());
-    // What slice 4a wrote: version 3, the ratchet as an escaped string.
-    as_old_form(&mut value, 3);
-    let with_keys = value.clone();
-    // What slices 3a and 3b wrote: version 2, no `recent_send_pubs` anywhere.
-    value["version"] = 2.into();
-    for record in value["sessions"].as_array_mut().unwrap() {
-        assert!(
-            record
-                .as_object_mut()
-                .unwrap()
-                .remove("recent_send_pubs")
-                .is_some()
-        );
-    }
-    let old = serde_json::to_vec(&value).unwrap();
-    fs::write(a.path(&b), &old).unwrap();
-    // Reading it rewrites it once as version 5 (S-18 part 2): the same state, every ratchet now an
-    // object. A second read writes nothing.
-    assert!(a.store.active_summary(b.id()).await.unwrap().is_some());
-    let rewritten: serde_json::Value = serde_json::from_slice(&a.bytes(&b)).unwrap();
-    assert_eq!(rewritten["version"], 5);
-    assert!(
-        rewritten["sessions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|record| record["ratchet"].is_object()),
-        "the rewrite stores every ratchet as an object"
-    );
-    let mut back = rewritten.clone();
-    as_old_form(&mut back, 2);
-    for record in back["sessions"].as_array_mut().unwrap() {
-        let keys = record.as_object_mut().unwrap().remove("recent_send_pubs");
-        assert!(keys.is_none_or(|keys| keys == serde_json::json!([])));
-    }
-    assert_eq!(
-        back, value,
-        "the rewrite changes only the ratchet's form and the version"
-    );
-    let once = a.bytes(&b);
-    assert!(a.store.active_summary(b.id()).await.unwrap().is_some());
-    assert_eq!(a.bytes(&b), once);
-    assert!(send_pubs(&a, &b).is_empty());
-    let wire = a.send(&b, "after an old file").await;
-    assert_eq!(a.file(&b).version, 5, "the next save writes version 5");
-    assert_eq!(send_pubs(&a, &b), vec![wire.header.ratchet_pub]);
-    // A version 2 file that holds sending keys is refused.
-    let mut refused = with_keys.clone();
-    refused["version"] = 2.into();
-    fs::write(a.path(&b), serde_json::to_vec(&refused).unwrap()).unwrap();
-    assert!(a.store.active_summary(b.id()).await.is_err());
-    fs::write(a.path(&b), serde_json::to_vec(&with_keys).unwrap()).unwrap();
-    assert!(a.store.active_summary(b.id()).await.unwrap().is_some());
-    deliver(&b, &a, &wire).await;
-    // More than eight, or a malformed key, is refused.
-    let mut value: serde_json::Value = serde_json::from_slice(&a.bytes(&b)).unwrap();
-    value["sessions"][0]["recent_send_pubs"] = serde_json::json!(
-        (0..=MAX_RECENT_SEND_PUBS)
-            .map(|n| hex_of(&h32(&format!("k{n}"))))
-            .collect::<Vec<_>>()
-    );
-    fs::write(a.path(&b), serde_json::to_vec(&value).unwrap()).unwrap();
-    assert!(a.store.active_summary(b.id()).await.is_err());
-    value["sessions"][0]["recent_send_pubs"] = serde_json::json!(["not hex"]);
-    fs::write(a.path(&b), serde_json::to_vec(&value).unwrap()).unwrap();
-    assert!(a.store.active_summary(b.id()).await.is_err());
-}
-
-fn hex_of(bytes: &[u8; 32]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 // ---- slice 4a part 2: classification of undecryptable messages, SessionReset ----------------------
 
 /// The full classification of what `recv` would say about a message, as a reset verdict.
@@ -2628,6 +2484,7 @@ async fn recv_at(
 async fn send_on(side: &Side, peer: &Side, record_id: u32, text: &str) -> Wire {
     let guard = side.store.lock(peer.id()).await.unwrap();
     let inner = Inner::Text {
+        sent_at_ms: 0,
         id: Uuid::new_v4(),
         text: text.into(),
         reply: None,
@@ -2646,7 +2503,7 @@ async fn send_on(side: &Side, peer: &Side, record_id: u32, text: &str) -> Wire {
 
 // S1: A restart creates a pending record, leaves active untouched, adds ek, consumes hello, writes v4.
 #[tokio::test]
-async fn s1_restart_creates_pending_leaves_active_consumes_hello_and_writes_v4() {
+async fn s1_restart_creates_pending_leaves_active_consumes_hello_and_writes_present_version() {
     let (_a, b) = established_pair_sides().await;
     let old_active = b.file(&_a).active.unwrap();
     let old_active_blob = b
@@ -2678,8 +2535,9 @@ async fn s1_restart_creates_pending_leaves_active_consumes_hello_and_writes_v4()
 
     let raw: serde_json::Value = serde_json::from_slice(&b.bytes(&a2)).unwrap();
     assert_eq!(
-        raw["version"], 5,
-        "a file with sessions is written as version 5"
+        raw["version"],
+        storage::version::SESSIONS,
+        "a file with sessions carries the one present version"
     );
     let file = b.file(&a2);
     assert_eq!(file.active, Some(old_active));
@@ -3301,9 +3159,9 @@ async fn s9_live_keys_reply_record_and_per_record_sending_keys() {
     }
 }
 
-// S10: Validation refusals for version 4 invariants and v4 fields in version 3 files, plus v4 worst-case size.
+// S10: Validation refusals for saved session invariants, plus worst-case size.
 #[tokio::test]
-async fn s10_validation_refuses_invalid_v4_states_and_v4_fields_in_v3() {
+async fn s10_validation_refuses_invalid_saved_session_states() {
     let (_a, b) = established_pair_sides().await;
     let a2 = Side::new(1, "a-s10");
     a2.begin(&b, false).await;
@@ -3320,10 +3178,6 @@ async fn s10_validation_refuses_invalid_v4_states_and_v4_fields_in_v3() {
         assert!(res.is_err(), "expected refusal for: {label}");
     };
 
-    // 4b field in a version 3 file.
-    check_refused(&|v| v["version"] = 3.into(), "v4 fields in version 3");
-    check_refused(&|v| v["version"] = 6.into(), "version 6 without scopes");
-    check_refused(&|v| v["version"] = 7.into(), "unknown version 7");
     // Pending that is also active.
     check_refused(
         &|v| {

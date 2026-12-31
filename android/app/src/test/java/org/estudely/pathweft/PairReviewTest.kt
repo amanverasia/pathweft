@@ -104,31 +104,33 @@ class PairReviewTest {
     }
 
     @Test fun aPastedLinkReachesTheInvitePageWithItsNameAndOneWithoutStillWorks() {
-        val invite = QrFrameDecoder.INTERNET_INVITE_PREFIX + "AQJk9xQ2testbody0123456789"
+        val body = "AQJk9xQ2testbody0123456789"
         val named = "https://pathweft.com/i#n=Sam&i=AQJk9xQ2testbody0123456789"
         for (text in listOf(named, "Sam invites you to chat on Pathweft.\n$named\nThe link ends in 24 hours.")) {
             val route = routeEntry(text, PairScanSource.PASTE, true) as EntryRoute.OpenInvite
             InviteLinkHandover.hand(route.link, fromClipboard = true)
             val handed = InviteLinkHandover.take()
             assertEquals("Sam", handed.link?.name)
-            assertEquals(InviteLink("Sam", invite), handed.link)
+            assertEquals(InviteLink("Sam", body), handed.link)
             assertTrue(handed.fromClipboard)
         }
         assertEquals("Sam wants to connect over Pathweft. The name comes from the link. You can check the safety code below if you like.",
             texts.text(PairMsg.INVITE_INTRO_NAMED, "Sam"))
         val unnamed = routeEntry("https://pathweft.com/i#i=AQJk9xQ2testbody0123456789",
             PairScanSource.PASTE, true) as EntryRoute.OpenInvite
-        assertEquals(InviteLink(null, invite), unnamed.link)
+        assertEquals(InviteLink(null, body), unnamed.link)
         assertEquals("Someone wants to connect over Pathweft. You can check the safety code below if you like.",
             texts.text(PairMsg.INVITE_INTRO))
     }
 
     @Test fun fallbackParsesAUrlBeforeCancellingAndCameraStillScansTheUrl() {
-        val canonical = canonicalInviteText(url)
-        assertEquals(QrFrameDecoder.INTERNET_INVITE_PREFIX + "AQJk9xQ2testbody0123456789", canonical)
-        assertEquals(QrFrameDecoder.INTERNET_INVITE_PREFIX + "AQJk", canonicalInviteText(QrFrameDecoder.INTERNET_INVITE_PREFIX + "AQJk"))
-        assertNull(canonicalInviteText("https://pathweft.com/i#bad"))
-        assertNull(canonicalInviteText("not a code"))
+        assertNull(inviteLinkFromText("https://pathweft.com/i#bad"))
+        assertNull(inviteLinkFromText("not a code"))
+        // The old invite token form is refused with the update sentence, never opened as a link.
+        val oldToken = QrFrameDecoder.OLD_INVITE_PREFIX + "AQJk9xQ2testbody0123456789"
+        assertNull(inviteLinkFromText(oldToken))
+        assertEquals(EntryRoute.Refuse(RouteRefusal.OLD_CARD), routeEntry(oldToken, PairScanSource.PASTE, true))
+        assertEquals(EntryRoute.Refuse(RouteRefusal.OLD_CARD), routeEntry(oldToken, PairScanSource.CAMERA, true))
         // A camera scan sends the URL to pair_scan (source camera); the pairing result carries the format.
         assertEquals(EntryRoute.Scan(url, PairScanSource.CAMERA, true), routeEntry(url, PairScanSource.CAMERA, true))
         val parsed = PairScanResult.parse(JSONObject().put("kind", "pairing").put("format", "internet_invite")
@@ -136,7 +138,7 @@ class PairReviewTest {
             .put("outgoing", JSONObject().put("state", "checking").put("invite_id", invite))) as PairScanResult.Pairing
         assertEquals("internet_invite", parsed.format)
         // A pasted URL opens the Invite screen straight away, with the claimed name.
-        assertEquals(EntryRoute.OpenInvite(InviteLink("Ravi", QrFrameDecoder.INTERNET_INVITE_PREFIX + "AQJk9xQ2testbody0123456789")),
+        assertEquals(EntryRoute.OpenInvite(InviteLink("Ravi", "AQJk9xQ2testbody0123456789")),
             routeEntry(url, PairScanSource.PASTE, true))
     }
 
@@ -332,12 +334,12 @@ class PairReviewTest {
         val status = PairStatus(null, false, null, null, emptyList(),
             listOf(PairFinishing(invite, contact, key, "Maya", 1L, false)), emptyList(),
             listOf(PairFinishingInternet("2".repeat(64), otherContact, otherKey, "Sam", 1L, "waiting_for_other_phone")))
-        val local = ContactFlow.status(key, contact, emptyMap(), status)
+        val local = ContactFlow.status(key, contact, status)
         assertTrue(local.finishing)
         assertFalse(local.waitingForPhone)
-        val internet = ContactFlow.status(otherKey, otherContact, emptyMap(), status)
+        val internet = ContactFlow.status(otherKey, otherContact, status)
         assertTrue(internet.waitingForPhone)
-        val none = ContactFlow.status("3".repeat(128), "4".repeat(64), emptyMap(), status)
+        val none = ContactFlow.status("3".repeat(128), "4".repeat(64), status)
         assertFalse(none.any)
         val input = PersonInput(
             id = contact, known = PersonInput.Known(key, "Ravi", false), running = false, nowMs = 0L, times = times,
@@ -350,26 +352,11 @@ class PairReviewTest {
         val sections = ContactBlocks.Sections(listOf(ContactBlocks.Entry(contact, key, "Ravi", false, false),
             ContactBlocks.Entry(otherContact, otherKey, "Sam", false, false)), emptyList())
         val items = PersonModel.people(sections, null, PersonXmlTexts, flow = { k, id ->
-            ContactFlow.status(k, id, emptyMap(), status)
+            ContactFlow.status(k, id, status)
         }).filterIsInstance<PersonModel.PeopleItem.Person>()
         assertEquals("Finishing…", items.single { it.id == contact }.text)
         assertEquals("Waiting for \u2068Sam\u2069’s phone", items.single { it.id == otherContact }.text)
         assertTrue(items.all { it.attention })
-    }
-
-    @Test fun legacyCardInternetSwitchBehavesAsInZeroThreeTwentySix() {
-        val on = AddInternetSwitch(true)
-        assertTrue(on.on)
-        assertEquals(AddInternetSwitch.AfterAdd.NOTHING, on.afterAdd())
-        assertEquals(AddInternetSwitch.Toggle.APPLIED, on.toggle(false))
-        assertEquals(AddInternetSwitch.AfterAdd.REVOKE_AFTER_ADD, on.afterAdd())
-        val off = AddInternetSwitch(false)
-        assertFalse(off.on)
-        assertEquals(AddInternetSwitch.Toggle.NEEDS_TURN_ON, off.toggle(true))
-        assertFalse(off.on)
-        off.turnedOn()
-        assertTrue(off.on && off.internetOnNow)
-        assertEquals(AddInternetSwitch.TextKind.ON, off.textKind)
     }
 
     @Test fun wordingNeverSaysEndsInSoonOrNowAndOfflineOffersOnlyWhatWorks() {
@@ -421,8 +408,8 @@ class PairReviewTest {
         val summary = source("AddPersonState.kt")
         // 11: not_running resets the QR request flag.
         assertTrue(Regex("else if \\(pairNotRunning\\)[\\s\\S]{0,300}qrRequestedForForeground = false").containsMatchIn(add))
-        // 13: approval buttons ignore touches under another window.
-        assertTrue(add.split("filterTouchesWhenObscured = true").size - 1 >= 2)
+        // 13: approval buttons ignore touches under another window (the incoming sheet confirm here).
+        assertTrue(add.split("filterTouchesWhenObscured = true").size - 1 >= 1)
         assertTrue(finish.contains("filterTouchesWhenObscured = true"))
         assertTrue(requests.contains("filterTouchesWhenObscured = true"))
         // 14: digit field uses a hint, not contentDescription.
@@ -434,8 +421,7 @@ class PairReviewTest {
         assertTrue(add.contains("cardHolders") && !add.contains("cardsBox.removeAllViews()"))
         assertTrue(finish.contains("holders") && !finish.contains("cardsBox.removeAllViews()"))
         assertFalse(summary.contains(":\$index"))
-        // 10, 5, 16: legacy switch, Back card, offline finish, no Ends in now.
-        assertTrue(add.contains("pair_legacy_also"))
+        // 5, 16: Back card, offline finish, no Ends in now.
         assertTrue(add.contains("sheetHiddenForSession") && add.contains("openIncomingSheet"))
         assertTrue(finish.contains("pair_turn_on"))
         // 2, 7, 8: validated name save, request source, gate and retry.

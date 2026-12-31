@@ -466,16 +466,16 @@ async fn contact_mailbox_protected_dial_policy_and_target_changes_in_outbox() {
     let route = relay(None);
     let route_identity = node.dir.0.join("route-identity");
     storage::save_identity(&route_identity, &Identity::generate().unwrap()).unwrap();
-    let config = |cfg: &mut Config, protected| {
+    let config = |cfg: &mut Config| {
         cfg.contacts = vec![contact.public_key()];
-        cfg.protected_links = protected;
+
         cfg.discovery = true;
         cfg.mailbox_route = Some(mailbox::MailboxRoute {
             relay_key: route.public_key,
             identity: route_identity.clone(),
         });
     };
-    start_peer_config(&mut node, |cfg| config(cfg, true)).await;
+    start_peer_config(&mut node, |cfg| config(cfg)).await;
     let state = node.node().state.clone();
     node.stop().await;
     let mut seq = 0;
@@ -507,7 +507,7 @@ async fn contact_mailbox_protected_dial_policy_and_target_changes_in_outbox() {
     let attach = |accepted| {
         let packet = state
             .identity
-            .seal(contact.public_key(), Payload::text("mail".into(), None))
+            .seal(contact.public_key(), Payload::text("mail".into(), None, 0))
             .unwrap();
         let id = packet.id;
         let now = outbox::now_ms().unwrap();
@@ -554,13 +554,24 @@ async fn contact_mailbox_protected_dial_policy_and_target_changes_in_outbox() {
     let abandoned = attach(false);
 
     drop(state);
-    start_peer_config(&mut node, |cfg| config(cfg, false)).await;
+    start_peer_config(&mut node, |cfg| config(cfg)).await;
     let state = node.node().state.clone();
     node.stop().await;
-    assert!(state.effective_drop(contact.id()).is_none());
+    assert_eq!(state.effective_drop(contact.id()).unwrap().relay, direct);
+    // Clearing the target afterwards clears only the waiting entry, not the stored copy.
+    seq += 1;
+    state
+        .received(plain(
+            &contact,
+            state.identity.public_key(),
+            signed(&contact, state.identity.id(), seq, None),
+        ))
+        .await
+        .unwrap();
     // Startup can run the worker before shutdown. Run it again to complete any ready transition.
     state.process_outbox().await.unwrap();
     state.process_outbox().await.unwrap();
+    assert!(state.effective_drop(contact.id()).is_none());
     let list = state.outbox.lock().unwrap().list();
     assert!(
         outbox_entry(&list, &abandoned.to_string())
@@ -585,6 +596,7 @@ async fn contact_mailbox_pickup_releases_updates_and_secure_restart_requires_app
     let mut node = Peer::new("local");
     let contact = Identity::generate().unwrap();
     start_peer_config(&mut relay_node, |cfg| {
+        cfg.public_relay = true;
         cfg.mailbox = Some(MailboxConfig {
             max_wait_ms: crate::DEFAULT_WAIT_MS,
             trusted_wall_clock: true,

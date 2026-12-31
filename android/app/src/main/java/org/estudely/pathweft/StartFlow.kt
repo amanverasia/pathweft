@@ -173,9 +173,7 @@ internal class StartFlow(private val activity: Activity, private val changed: ()
 
     /** True when the central would run if its scan permission were granted (E-40, D-49). */
     fun centralWanted(): Boolean =
-        BlePermissions.centralSupported(Build.VERSION.SDK_INT) &&
-            NodeSwitches.protectedLinks(JSONObject(NodeController.settings())) &&
-            NodeController.centralEnabled()
+        BlePermissions.centralSupported(Build.VERSION.SDK_INT) && NodeController.centralEnabled()
 
     /** The Bluetooth permissions a start needs and the phone has not granted ([central]: also the one for looking for others). */
     fun missingBluetoothPermissions(central: Boolean = true): List<String> =

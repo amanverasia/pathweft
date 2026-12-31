@@ -9,6 +9,8 @@ import org.json.JSONObject
 import org.junit.Test
 import org.w3c.dom.Element
 import java.io.File
+import java.time.Instant
+import java.time.ZoneId
 import java.util.Locale
 import javax.xml.parsers.DocumentBuilderFactory
 
@@ -47,7 +49,6 @@ class PhotoModelTest {
         assertEquals(PhotoStatus.WAITING_NEAR, PhotoModel.statusFor(true, "waiting", null))
         assertEquals(PhotoStatus.SENDING, PhotoModel.statusFor(true, "sending", null))
         assertEquals(PhotoStatus.SENT, PhotoModel.statusFor(true, "sent", null))
-        assertEquals(PhotoStatus.NOT_SENT_OLDER, PhotoModel.statusFor(true, "failed", "old_app"))
         assertEquals(PhotoStatus.NOT_SENT_NO_ROOM, PhotoModel.statusFor(true, "failed", "no_room"))
         assertEquals(PhotoStatus.NOT_SENT_EXPIRED, PhotoModel.statusFor(true, "failed", "expired"))
         assertEquals(PhotoStatus.NOT_SENT_REFUSED, PhotoModel.statusFor(true, "failed", "refused"))
@@ -68,7 +69,6 @@ class PhotoModelTest {
         assertEquals("Sent", PhotoModel.statusLine(item(PhotoStatus.SENT), texts))
         assertEquals("Sent to 3 of 5", PhotoModel.statusLine(item(PhotoStatus.SENT, sentCount = 3, recipientsTotal = 5), texts))
         assertEquals("Sent", PhotoModel.statusLine(item(PhotoStatus.SENT, sentCount = 5, recipientsTotal = 5), texts))
-        assertEquals("Not sent: older app", PhotoModel.statusLine(item(PhotoStatus.NOT_SENT_OLDER), texts))
         assertEquals("Not sent: no room on Ali’s phone", PhotoModel.statusLine(item(PhotoStatus.NOT_SENT_NO_ROOM), texts))
         assertEquals("Not sent after 7 days", PhotoModel.statusLine(item(PhotoStatus.NOT_SENT_EXPIRED), texts))
         assertEquals("Not sent", PhotoModel.statusLine(item(PhotoStatus.NOT_SENT_REFUSED), texts))
@@ -87,9 +87,30 @@ class PhotoModelTest {
         assertEquals("Photo cannot be shown.", PhotoModel.statusLine(item(PhotoStatus.CANNOT_SHOW, mine = false), texts))
     }
 
+    @Test fun bubbleLineShowsSentTimeAndArrivedLikeTexts() {
+        val times = ChatTimes(ZoneId.of("UTC"), Locale.ENGLISH, true)
+        val now = Instant.parse("2026-12-30T12:00:00Z").toEpochMilli()
+        val ten = Instant.parse("2026-12-30T10:00:00Z").toEpochMilli()
+        fun timed(status: PhotoStatus, mine: Boolean, sent: Long, created: Long) =
+            item(status, mine = mine).copy(sentAtMs = sent, createdMs = created)
+        assertEquals("10:00, Sent",
+            PhotoModel.bubbleLine(timed(PhotoStatus.SENT, true, ten, ten), texts, times, now, ChatXmlTexts))
+        assertEquals("10:00, Received",
+            PhotoModel.bubbleLine(timed(PhotoStatus.RECEIVED, false, ten, ten), texts, times, now, ChatXmlTexts))
+        assertEquals("10:00, arrived 10:05, Received",
+            PhotoModel.bubbleLine(timed(PhotoStatus.RECEIVED, false, ten, ten + 300_000L), texts, times, now, ChatXmlTexts))
+        assertEquals("10:00, Received",
+            PhotoModel.bubbleLine(timed(PhotoStatus.RECEIVED, false, ten, ten + 299_999L), texts, times, now, ChatXmlTexts))
+        // A hidden or absent sending time falls back to the arrival time, as for a text.
+        assertEquals("10:05, Received",
+            PhotoModel.bubbleLine(timed(PhotoStatus.RECEIVED, false, 0, ten + 300_000L), texts, times, now, ChatXmlTexts))
+        assertEquals("10:00, Sent",
+            PhotoModel.bubbleLine(timed(PhotoStatus.SENT, true, ten, ten).copy(sentAtMs = 0), texts, times, now, ChatXmlTexts))
+    }
+
     @Test fun memberLinesUseThePersonalWords() {
         assertEquals("Ali: Sent", PhotoModel.memberLine(PhotoMember("Ali", "sent", null, 100), texts))
-        assertEquals("Mina: Not sent: older app", PhotoModel.memberLine(PhotoMember("Mina", "failed", "old_app"), texts))
+        assertEquals("Mina: Not sent", PhotoModel.memberLine(PhotoMember("Mina", "failed", "refused"), texts))
         assertEquals("Jo: Not sent: no room on Jo’s phone", PhotoModel.memberLine(PhotoMember("Jo", "failed", "no_room"), texts))
         assertEquals("Sam: Sending 40%", PhotoModel.memberLine(PhotoMember("Sam", "sending", null, 40), texts))
     }
@@ -148,21 +169,9 @@ class PhotoModelTest {
         assertFalse(PhotoModel.photoButtonVisible(ItemCanSend(kinds = listOf("voice"))))
         assertTrue(PhotoModel.photoButtonVisible(ItemCanSend(kinds = listOf("photo"))))
         assertTrue(PhotoModel.photoButtonVisible(ItemCanSend(kinds = listOf("photo", "voice")), kind = "voice"))
-        // Point 12: no button for a known-older peer, and none while the phone cannot take a send.
-        assertFalse(PhotoModel.photoButtonVisible(ItemCanSend(kinds = listOf("photo"), peer = "no")))
+        // Point 12: no button while the phone cannot take a send; everybody on the current format takes photos.
         assertFalse(PhotoModel.photoButtonVisible(ItemCanSend(kinds = listOf("photo"), nodeOk = false, nodeReason = "space_full")))
-        assertFalse(PhotoModel.photoButtonVisible(ItemCanSend(kinds = listOf("photo"), group = true)))
-        assertTrue(PhotoModel.photoButtonVisible(ItemCanSend(kinds = listOf("photo"), peer = "unknown")))
-    }
-
-    @Test fun sendAllowedOnlyRefusedForKnownOlder() {
-        assertFalse(PhotoModel.sendAllowed(null))
-        assertTrue(PhotoModel.sendAllowed(ItemCanSend(kinds = listOf("photo"), peer = "yes")))
-        assertTrue(PhotoModel.sendAllowed(ItemCanSend(kinds = listOf("photo"), peer = "unknown")))
-        assertFalse(PhotoModel.sendAllowed(ItemCanSend(kinds = listOf("photo"), peer = "no")))
-        assertFalse(PhotoModel.sendAllowed(ItemCanSend(kinds = listOf("photo"), group = true)))
-        assertTrue(PhotoModel.sendAllowed(ItemCanSend(kinds = listOf("photo"), group = true, membersUnknown = 1)))
-        assertTrue(PhotoModel.sendAllowed(ItemCanSend(kinds = listOf("photo"), group = true, membersYes = 2, membersNo = 1)))
+        assertTrue(PhotoModel.photoButtonVisible(ItemCanSend(kinds = listOf("photo"), group = true)))
     }
 
     @Test fun pickerRouteByAndroidVersion() {
@@ -189,7 +198,6 @@ class PhotoModelTest {
             "item_queue_full" to "Too many photos are waiting to send. Wait or delete some.",
             "item_space_full" to "Photo space is full. Delete photos in Settings.",
             "item_too_large" to "This photo is too large.",
-            "item_old_app" to "Not sent: older app",
         )
         val plainSend = listOf(
             "item_bad_chat", "item_unknown_kind", "item_request_too_large", "item_bad_request", "item_bad_file",
@@ -400,20 +408,4 @@ internal class FakePrefs : android.content.SharedPreferences {
         assertFalse(isPhotoItemRow(JSONObject().put("kind", "voice")))
     }
 
-    @Test fun onlyAKnownOlderAppNeedsAnUpdate() {
-        fun one(peer: String) = ItemCanSend(listOf("photo"), peer = peer)
-        fun group(yes: Int, no: Int, unknown: Int) =
-            ItemCanSend(listOf("photo"), membersYes = yes, membersNo = no, membersUnknown = unknown, group = true)
-        assertTrue(PhotoModel.needsUpdate(one("no")))
-        assertFalse(PhotoModel.needsUpdate(one("yes")))
-        assertFalse(PhotoModel.needsUpdate(one("unknown")))
-        assertFalse(PhotoModel.needsUpdate(null))
-        assertTrue(PhotoModel.needsUpdate(group(0, 2, 0)))
-        assertFalse(PhotoModel.needsUpdate(group(1, 1, 0)))
-        assertFalse(PhotoModel.needsUpdate(group(0, 1, 1)))
-        assertFalse("a group with no other member has nobody to update", PhotoModel.needsUpdate(group(0, 0, 0)))
-    }
-
 }
-
-

@@ -6,7 +6,7 @@ import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
 
-/** E-119, D-129: Protected Links, forward secrecy and finding paths are always on, whatever an older version saved. */
+/** E-119, D-129, E-132: Protected Links are the only mode; forward secrecy and finding paths are always on. */
 class NodeSwitchesTest {
     /** The settings string a fresh install starts with (`NodeController.settings()`). */
     private val fresh = JSONObject("""{"name":"Android","listen":"0.0.0.0:0","relay":true,"contacts":[],"routes":[]}""")
@@ -16,14 +16,12 @@ class NodeSwitchesTest {
     @After fun asInTheApp() = NodeSwitches.setChoicesForTest(false)
 
     private fun allOn(settings: JSONObject) {
-        assertTrue(NodeSwitches.protectedLinks(settings))
         assertTrue(NodeSwitches.forwardSecrecy(settings))
         assertTrue(NodeSwitches.discovery(settings))
         // Every way that follows them.
         assertTrue(NodeSwitches.lanEnabled(true, settings))
         assertTrue(NodeSwitches.wifiAwareEnabled(true, settings))
         assertTrue(NodeSwitches.wifiDirectEnabled(true, settings))
-        assertFalse("never a plain link", NodeSwitches.liveLinksEnabled(true, settings))
     }
 
     @Test fun aSavedFalseHasNoEffect() {
@@ -36,7 +34,7 @@ class NodeSwitchesTest {
 
     @Test fun theNodeNeverGetsOrKeepsThem() {
         val counted = NodeSwitches.effective(off)
-        for (key in NodeSwitches.ALWAYS_ON) assertFalse(key, counted.has(key))
+        for (key in NodeSwitches.ALWAYS_ON + NodeSwitches.PROTECTED_LINKS) assertFalse(key, counted.has(key))
         // All the rest is as it was saved, the choice about Nearby too, and the input is not changed.
         assertEquals(setOf("name", "listen", "relay", "contacts", "routes", "nearby"), counted.keys().asSequence().toSet())
         assertEquals("""["k"]""", counted.getJSONArray("contacts").toString())
@@ -57,12 +55,11 @@ class NodeSwitchesTest {
         assertFalse(NodeSwitches.lanEnabled(false, fresh))
         assertFalse(NodeSwitches.wifiAwareEnabled(false, fresh))
         assertFalse(NodeSwitches.wifiDirectEnabled(false, fresh))
-        assertFalse(NodeSwitches.liveLinksEnabled(false, fresh))
     }
 
     @Test fun onlyNearbyIsASwitch() {
         assertEquals(setOf(NodeSwitches.NEARBY), NodeSwitches.KEYS)
-        for (key in NodeSwitches.ALWAYS_ON + listOf("relay", "contacts", "name", "")) {
+        for (key in NodeSwitches.ALWAYS_ON + NodeSwitches.PROTECTED_LINKS + listOf("relay", "contacts", "name", "")) {
             try {
                 NodeSwitches.withSwitch(fresh, key, false)
                 fail("accepted $key")
@@ -81,17 +78,15 @@ class NodeSwitchesTest {
         assertFalse("input is not modified", latest.has("nearby"))
     }
 
-    /** The hook for debug builds: scripts and tests that need plain links or fixed routes. */
-    @Test fun aDebugTestCanTurnThemOff() {
+    /** The hook for debug builds: scripts and tests that need fixed routes or other forward secrecy. */
+    @Test fun aDebugTestCanTurnTheRemainingSwitchesOff() {
         NodeSwitches.setChoicesForTest(true)
-        assertFalse(NodeSwitches.protectedLinks(off) || NodeSwitches.forwardSecrecy(off) || NodeSwitches.discovery(off))
-        assertTrue("a missing key is on here too", NodeSwitches.protectedLinks(fresh) && NodeSwitches.discovery(fresh))
-        assertEquals(off.toString(), NodeSwitches.effective(off.toString()))
+        assertFalse(NodeSwitches.forwardSecrecy(off) || NodeSwitches.discovery(off))
+        assertTrue("a missing key is on here too", NodeSwitches.discovery(fresh))
+        assertFalse("protected links cannot be turned off even here", NodeSwitches.effective(off).has("protected_links"))
         assertEquals(NodeSwitches.ALWAYS_ON + NodeSwitches.NEARBY, NodeSwitches.KEYS)
-        val plain = JSONObject(fresh.toString()).put("protected_links", false)
-        assertTrue("plain links announce themselves", NodeSwitches.liveLinksEnabled(true, plain))
+        val plain = JSONObject(fresh.toString()).put("discovery", false)
         assertFalse(NodeSwitches.lanEnabled(true, plain) || NodeSwitches.wifiAwareEnabled(true, plain) || NodeSwitches.wifiDirectEnabled(true, plain))
-        assertFalse(NodeSwitches.liveLinksEnabled(true, plain.put("discovery", false)))
         NodeSwitches.setChoicesForTest(false)
         allOn(off)
     }

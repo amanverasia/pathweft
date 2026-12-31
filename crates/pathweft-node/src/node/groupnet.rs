@@ -10,8 +10,7 @@ pub(super) const EXCHANGE_INTERVAL_MS: u64 = 10_000;
 // Same bounded duplicate window as the router. Each row carries three IDs as JSON strings.
 const RECEIPT_BYTES: usize = pathweft_core::SEEN_CAPACITY * (64 + 2 * 36 + 16) + 256;
 
-const RECEIPTS_VERSION: u8 = 1;
-const SCOPED_RECEIPTS_VERSION: u8 = 2;
+const RECEIPTS_VERSION: u8 = storage::version::GROUP_RECEIPTS;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -108,15 +107,7 @@ impl Receipts {
             self.entries.remove(index);
         }
         self.entries.push_back(receipt);
-        self.version = self.current_version();
-    }
-
-    fn current_version(&self) -> u8 {
-        if self.entries.iter().any(|entry| entry.scope.is_some()) {
-            SCOPED_RECEIPTS_VERSION
-        } else {
-            RECEIPTS_VERSION
-        }
+        self.version = RECEIPTS_VERSION;
     }
 }
 
@@ -444,7 +435,7 @@ impl Network {
             entries: VecDeque::new(),
         });
         ensure!(
-            receipts.version == receipts.current_version()
+            receipts.version == RECEIPTS_VERSION
                 && receipts.owner == owner
                 && receipts.entries.len() <= pathweft_core::SEEN_CAPACITY,
             "invalid group receipts"
@@ -1488,30 +1479,19 @@ impl State {
         group: Option<NodeId>,
     ) -> Result<()> {
         timeout(IO_TIMEOUT, async {
-            if self.protected_links {
-                let handle = self.open_pinned_hop(hop).await?;
-                self.group_reply_contact(group, packet.destination)?;
-                if let Some(written) = written {
-                    written.store(true, Ordering::SeqCst);
-                }
-                self.transmit_protected_handle(packet, hop.via, false, handle)
-                    .await
-            } else {
-                let stream = TcpStream::connect(hop.via).await?;
-                self.group_reply_contact(group, packet.destination)?;
-                if let Some(written) = written {
-                    written.store(true, Ordering::SeqCst);
-                }
-                self.transmit_connected(packet, hop.via, false, stream)
-                    .await
+            let handle = self.open_pinned_hop(hop).await?;
+            self.group_reply_contact(group, packet.destination)?;
+            if let Some(written) = written {
+                written.store(true, Ordering::SeqCst);
             }
+            self.transmit_protected_handle(packet, hop.via, false, handle)
+                .await
         })
         .await?
     }
 
     /// Send one contact catch-up frame over a Protected Link. A fresh link-bound capability
-    /// proves this node's key for the group ahead of the frame on the same link (D-52); on a
-    /// legacy plain link no catch-up frame is sent.
+    /// proves this node's key for the group ahead of the frame on the same link (D-52).
     pub(super) async fn transmit_catchup_group(
         &self,
         packet: &Envelope,
@@ -1522,10 +1502,6 @@ impl State {
         admit: impl std::future::Future<Output = Result<bool>>,
     ) -> Result<()> {
         timeout(IO_TIMEOUT, async {
-            ensure!(
-                self.protected_links,
-                "catch-up requires Protected Links (D-52)"
-            );
             // An adapter hop is looked up by its link ID; only a configured route is dialled.
             let handle = self.open_pinned_hop(hop).await?;
             ensure!(
@@ -1577,7 +1553,14 @@ impl State {
         // history access; those operations apply their own block checks.
         let contact_key = self.group_copy_allowed(group, packet.source)?;
         ensure!(contact_key == key, "contact key changed");
-        scoped.verify_payload_on_link(key, owner, link.binding())?;
+        match scoped.verify_payload_on_link(key, owner, link.binding()) {
+            Ok(_) => {}
+            Err(CoreError::FormatMismatch(supplied)) => {
+                self.note_format(packet.source, supplied);
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        }
         match link.prove(group, packet.source, key) {
             crate::protected::Proof::Conflict => {
                 self.group_network.drop("link_proof_conflict");
@@ -2359,7 +2342,7 @@ mod tests {
         eprintln!("scoped receipts: {} bytes of {RECEIPT_BYTES}", bytes.len());
         assert!(bytes.len() <= RECEIPT_BYTES);
         let reopened: Receipts = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(reopened.version, SCOPED_RECEIPTS_VERSION);
+        assert_eq!(reopened.version, RECEIPTS_VERSION);
         assert_eq!(reopened.entries.len(), pathweft_core::SEEN_CAPACITY);
         assert!(
             reopened

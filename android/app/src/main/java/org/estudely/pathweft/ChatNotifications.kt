@@ -12,7 +12,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 
 /** A saved snapshot and what its notice may say. With the names switch off the plan is the generic notice of today. */
-internal data class SavedNotice(val token: String, val plan: NoticeReply.Plan)
+internal data class SavedNotice(val token: String, val plan: NoticeReply.Plan, val sentAtMs: Long? = null)
 
 /**
  * One long text must ring once: parts of one text from the same chat arrive together, so a chat that
@@ -293,6 +293,10 @@ internal object ChatNotifications {
                 if (Build.VERSION.SDK_INT >= 28) replyBuilder.setAllowGeneratedReplies(false)
                 if (Build.VERSION.SDK_INT >= 31) replyBuilder.setAuthenticationRequired(true)
                 builder.addAction(replyBuilder.build())
+            }
+            if (id == MESSAGES && saved?.sentAtMs != null) {
+                val clock = android.text.format.DateFormat.getTimeFormat(context).format(java.util.Date(saved.sentAtMs))
+                builder.setContentText(context.getString(R.string.inbox_open_sent, clock))
             }
             val built = builder.build()
             try {

@@ -1081,7 +1081,7 @@ class BleCentralTest {
             val sockets = pairs.mapIndexed { index, pair ->
                 FakeRadioSocket("0$index", pair.second)
             }
-            val mode = BleLinkMode.Protected("fake-adapter.sock", null)
+            val mode = BleLinkMode("fake-adapter.sock", null)
             try {
                 rig.central.start()
                 repeat(3) { index ->

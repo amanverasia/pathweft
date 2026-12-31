@@ -102,6 +102,7 @@ impl Node {
             .seal(
                 to.pin(),
                 Payload::Text {
+                    sent_at_ms: 0,
                     reply: None,
                     text: "hello".into(),
                 },
@@ -543,6 +544,7 @@ async fn control_key_separation_rate_and_first_data_confirmation() -> Result<()>
     let packet = b.id.seal(
         a.pin(),
         Payload::Text {
+            sent_at_ms: 0,
             reply: None,
             text: "early".into(),
         },
@@ -577,10 +579,7 @@ async fn control_key_separation_rate_and_first_data_confirmation() -> Result<()>
 async fn timeout_stops_replies_and_expiry_disables_routes() -> Result<()> {
     let a = Node::new().await;
     let b = Node::new().await;
-    let i = a
-        .store()
-        .invite_create_with_secret(relays(), 60, false, NOW)
-        .await?;
+    let i = a.store().invite_create(relays(), 60, NOW).await?;
     let intro = b
         .store()
         .invite_accept(&i.text, a.pin(), relays(), NOW)
@@ -612,10 +611,7 @@ async fn timeout_stops_replies_and_expiry_disables_routes() -> Result<()> {
 async fn a_confirmation_after_the_invite_expired_still_completes_the_pairing() -> Result<()> {
     let a = Node::new().await;
     let b = Node::new().await;
-    let i = a
-        .store()
-        .invite_create_with_secret(relays(), 60, false, NOW)
-        .await?;
+    let i = a.store().invite_create(relays(), 60, NOW).await?;
     let intro = b
         .store()
         .invite_accept(&i.text, a.pin(), relays(), NOW)
@@ -2665,6 +2661,7 @@ async fn data_at(from: &Node, to: &Node, now: u64) -> Value {
         .seal(
             to.pin(),
             Payload::Text {
+                sent_at_ms: 0,
                 reply: None,
                 text: "hello".into(),
             },
@@ -2964,6 +2961,7 @@ async fn e90_queued_data_packet_survives_repair() -> Result<()> {
     let packet = a.id.seal(
         b.pin(),
         Payload::Text {
+            sent_at_ms: 0,
             reply: None,
             text: "hello".into(),
         },

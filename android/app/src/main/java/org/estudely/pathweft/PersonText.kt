@@ -58,6 +58,8 @@ internal val PERSON_STRINGS: Map<PersonMsg, Int> = mapOf(
     PersonMsg.DEVICES_NOTE to R.string.person_devices_note,
     PersonMsg.MAYBE_DEVICES to R.string.person_maybe_devices,
     PersonMsg.WRITE_TO to R.string.person_write_to,
+    PersonMsg.FORMAT_OLDER to R.string.person_format_older,
+    PersonMsg.FORMAT_NEWER to R.string.person_format_newer,
     PersonMsg.CODE_TITLE to R.string.person_code_title,
     PersonMsg.CODE_NOTE to R.string.person_code_note,
     PersonMsg.CODE_LOOKING_UP to R.string.person_code_looking_up,

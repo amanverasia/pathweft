@@ -49,7 +49,14 @@ impl Fixture {
     fn packet(&self) -> Envelope {
         let text = "a text of the person".to_owned();
         self.owner
-            .seal(self.peer.public_key(), Payload::Text { reply: None, text })
+            .seal(
+                self.peer.public_key(),
+                Payload::Text {
+                    sent_at_ms: 0,
+                    reply: None,
+                    text,
+                },
+            )
             .unwrap()
     }
 
@@ -102,7 +109,7 @@ fn a_text_keeps_when_and_over_what_it_left_and_when_it_was_confirmed() {
         let waiting = f.own(older);
         assert_eq!((waiting.left, waiting.confirmed_ms), (None, None));
         // Only the entry that has them writes them, and the file keeps its version.
-        assert_eq!(f.raw()["version"], 4);
+        assert_eq!(f.raw()["version"], storage::version::OUTBOX);
         let saved = f.raw_entry(id);
         assert_eq!(
             saved["left"],

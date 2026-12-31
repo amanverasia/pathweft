@@ -1,4 +1,4 @@
-use pathweft_core::Identity;
+use pathweft_core::{Identity, NodeId};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -11,6 +11,34 @@ use std::{
     time::{Duration, Instant},
 };
 use uuid::Uuid;
+
+fn base64_no_pad(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 3) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 15) << 2) | (b2 >> 6)) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+fn compact_target(relay: &pathweft_node::MailboxRelay, label: Uuid) -> String {
+    let mut data = Vec::new();
+    data.extend_from_slice(&relay.public_key.to_bytes());
+    data.extend_from_slice(label.as_bytes());
+    data.extend_from_slice(&[127, 0, 0, 1]);
+    data.extend_from_slice(&65535_u16.to_be_bytes());
+    base64_no_pad(&data)
+}
 
 struct TempDir(PathBuf);
 
@@ -117,26 +145,32 @@ fn a_full_drop_off_store_is_listed_through_the_control_socket_and_the_cli() {
     let me_cfg = dir.0.join("me.json");
     // The store a node can hold at most: 256 entries with a loopback relay address, written
     // before the node starts. Unpaged, this list does not fit the 32 KiB reply frame.
+    let mut records = Vec::new();
     let mut contacts = Vec::new();
-    let drops: Vec<Value> = (0..256)
-        .map(|_| {
-            let contact = Identity::generate().unwrap().id().to_string();
-            contacts.push(contact.clone());
-            json!({
-                "contact": contact,
-                "relay": {
-                    "address": "127.0.0.1:65535",
-                    "public_key": Identity::generate().unwrap().public_key().to_string(),
-                },
-                "label": Uuid::new_v4().to_string(),
-            })
-        })
-        .collect();
+    for _ in 0..256 {
+        let contact = Identity::generate().unwrap().id();
+        let relay = pathweft_node::MailboxRelay {
+            address: Some("127.0.0.1:65535".parse().unwrap()),
+            public_key: Identity::generate().unwrap().public_key(),
+        };
+        let label = Uuid::new_v4();
+        contacts.push(contact.to_string());
+        records.push(json!([contact, compact_target(&relay, label), null, false]));
+    }
+    records.sort_by_key(|row| row[0].as_str().unwrap().to_owned());
     contacts.sort();
+    let owner: NodeId = me["id"].as_str().unwrap().parse().unwrap();
+    pathweft_node::storage::start_fresh_node_stores(&me_sock, owner).unwrap();
     let store = dir.0.join("m.sock.mailbox-drops.json");
     fs::write(
         &store,
-        serde_json::to_vec(&json!({"version": 1, "owner": me["id"], "drops": drops})).unwrap(),
+        serde_json::to_vec(&json!({
+            "version": 4,
+            "owner": me["id"],
+            "ordering_lost": false,
+            "records": records,
+        }))
+        .unwrap(),
     )
     .unwrap();
     fs::set_permissions(&store, fs::Permissions::from_mode(0o600)).unwrap();

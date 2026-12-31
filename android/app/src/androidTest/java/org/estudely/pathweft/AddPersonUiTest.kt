@@ -55,15 +55,10 @@ class AddPersonUiTest {
         AddPersonActivity.pictureCancelError = null
         AddPersonActivity.pictureShareResult = null
         AddPersonActivity.pictureShareError = null
-        AddPersonActivity.pictureLegacyInfo = null
-        AddPersonActivity.pictureLegacyCard = null
-        AddPersonActivity.pictureAddContactOk = null
-        AddPersonActivity.pictureAddContactError = null
         AddPersonActivity.pictureScanCount = 0
         AddPersonActivity.pictureDecideCount = 0
         AddPersonActivity.pictureCancelCount = 0
         AddPersonActivity.pictureShareCount = 0
-        AddPersonActivity.pictureAddContactCount = 0
     }
 
     private fun find(selector: BySelector, what: String): UiObject2 =
@@ -115,7 +110,7 @@ class AddPersonUiTest {
         return activity
     }
 
-    @Test fun normalScreenShowsOwnCodeActionsAndLegacyLink() {
+    @Test fun normalScreenShowsOwnCodeActionsAndNoLegacyLink() {
         online()
         open()
         val ownQr = find(res("pair_qr"), "own QR")
@@ -134,7 +129,7 @@ class AddPersonUiTest {
         assertTrue(share.isEnabled)
         assertEquals("Creates a separate remote-only link", find(res("pair_share_hint"), "share hint").text)
         assertEquals("Paste link or code", find(res("pair_paste"), "paste").text)
-        find(By.text("Older version? Show legacy card"), "legacy link")
+        assertFalse(device.hasObject(By.text("Older version? Show legacy card")))
         assertFalse(device.hasObject(By.text("We’re together")))
         assertFalse(device.hasObject(By.text("We’re far apart")))
         assertFalse(device.hasObject(By.text("I got an invite")))
@@ -154,7 +149,7 @@ class AddPersonUiTest {
         assertFalse("Share is disabled while Internet is off", share.isEnabled)
         assertEquals("Internet is off. Turn Internet on in Settings to share invite links.",
             find(res("pair_share_hint"), "reason").text)
-        find(By.text("Older version? Show legacy card"), "legacy link still there")
+        assertFalse(device.hasObject(By.text("Older version? Show legacy card")))
     }
 
     @Test fun topCardsShowRequestsCheckingPendingReadyFinishingAndCompleted() {
@@ -236,28 +231,20 @@ class AddPersonUiTest {
         assertEquals(1, AddPersonActivity.pictureShareCount)
     }
 
-    @Test fun pasteSheetChecksCodeAndOpensLegacyAddWithOneSidedBadge() {
+    @Test fun pasteSheetRefusesOldCardAndOldInviteWithUpdateSentence() {
         online()
-        AddPersonActivity.pictureScanResult = JSONObject().put("kind", "legacy_card")
-            .put("contact", "b".repeat(64)).put("public_key", "a".repeat(128)).put("name", "Ravi")
-        AddPersonActivity.pictureLegacyInfo = JSONObject().put("id", "b".repeat(64)).put("public_key", "a".repeat(128))
-            .put("name", "Ravi").put("code", "48213 90577 16342 70951 38826 05417")
-        AddPersonActivity.pictureAddContactOk = true
         context.getSystemService(ClipboardManager::class.java)
             .setPrimaryClip(ClipData.newPlainText("test", "just some words"))
         open()
-        find(res("pair_paste"), "paste").click()
-        val field = find(res("pair_paste_input"), "paste field")
-        field.text = "pathweft:contact/2/legacy-card-test"
-        find(res("pair_paste_check"), "Check").click()
-        find(By.text("One-sided until they scan you"), "legacy badge")
-        find(res("pair_legacy_code"), "legacy safety code")
-        find(By.text("They also have to scan your card. Until they do, their phone will drop your messages."), "legacy note")
-        find(res("pair_legacy_also"), "legacy internet switch")
-        find(res("pair_legacy_show_card"), "Show my card")
-        find(res("pair_legacy_add"), "Add Ravi").click()
-        assertEquals(1, AddPersonActivity.pictureAddContactCount)
-        find(By.text("Contact added. One-sided until they scan you."), "notice")
+        for (old in listOf("pathweft:contact/2/legacy-card-test",
+                QrFrameDecoder.OLD_INVITE_PREFIX + "AQJk9xQ2testbody0123456789")) {
+            find(res("pair_paste"), "paste").click()
+            val field = find(res("pair_paste_input"), "paste field")
+            field.text = old
+            find(res("pair_paste_check"), "Check").click()
+            find(By.text("The other person needs to update Pathweft before you can add them."), "update sentence")
+        }
+        assertEquals(0, AddPersonActivity.pictureScanCount)
     }
 
     @Test fun pastedNearbyOnlyCodeAsksForCamera() {
@@ -271,16 +258,5 @@ class AddPersonUiTest {
         assertEquals(1, AddPersonActivity.pictureScanCount)
     }
 
-    @Test fun legacyOwnCardSheetShowsQr() {
-        online()
-        AddPersonActivity.pictureLegacyCard = JSONObject()
-            .put("card", "pathweft:contact/2/abcdef/Test-Phone").put("qr", qrRows())
-        open()
-        find(res("pair_legacy_link"), "legacy link").click()
-        val legacyQr = find(res("pair_legacy_card_qr"), "legacy QR")
-        val legacyBounds = legacyQr.visibleBounds
-        assertTrue("legacy QR is a square: $legacyBounds", legacyBounds.width() == legacyBounds.height())
-        assertTrue("legacy QR is no wider than the screen: $legacyBounds", legacyBounds.width() <= device.displayWidth)
-        find(res("pair_legacy_card_copy"), "copy card")
-    }
+
 }

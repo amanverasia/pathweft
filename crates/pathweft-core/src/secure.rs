@@ -3,7 +3,7 @@
 //! "Message format"). Pure data helpers: no clock, no randomness, no I/O.
 
 use crate::{
-    AppChannel, Error, GroupMessageCopy, GroupMessageReceipt, GroupMsgHave, GroupMsgSync,
+    AppChannel, Error, FORMAT, GroupMessageCopy, GroupMessageReceipt, GroupMsgHave, GroupMsgSync,
     GroupMsgWant, ItemCodec, ItemKind, ItemRefuseReason, ItemWantStatus, MAX_TEXT_BYTES, NodeId,
     Payload, PhotoMeta, PieceRange, VoiceMeta, ratchet::Header,
 };
@@ -221,14 +221,17 @@ pub enum Inner {
     Text {
         id: Uuid,
         text: String,
-        /// Left out of the JSON when absent, so a plain text is byte-for-byte the 0.3.22 form.
+        /// Left out of the JSON when absent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reply: Option<ReplyRef>,
+        /// The sender's clock when Send was pressed, in Unix milliseconds.
+        sent_at_ms: u64,
     },
     AppText {
         id: Uuid,
         channel: AppChannel,
         text: String,
+        sent_at_ms: u64,
     },
     GroupEvents {
         id: Uuid,
@@ -298,12 +301,6 @@ pub enum Inner {
         emoji: u8,
         n: u32,
     },
-    /// "This phone's feature version is this" over an established session (section 4 of the
-    /// replies design). Struct variant so `deny_unknown_fields` rejects extra fields. A 0.3.22
-    /// phone drops it as malformed (no reset, no receipt), like `InternetOffer`.
-    Features {
-        version: u8,
-    },
     /// A large item on offer (docs/large-items-design.md section 4.1): the item id, its kind,
     /// sizes, SHA-256 of the whole item, an expiry in milliseconds since the Unix epoch, and the
     /// fresh per-recipient piece key `K`. Photo-only fields live in `photo`, required for photos
@@ -324,6 +321,8 @@ pub enum Inner {
         #[serde(with = "crate::hex32")]
         hash: [u8; 32],
         expiry_ms: u64,
+        /// The sender's clock when Send was pressed, in Unix milliseconds (as for texts).
+        sent_at_ms: u64,
         #[serde(with = "crate::hex32")]
         key: [u8; 32],
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -369,11 +368,18 @@ impl Inner {
             Inner::ItemOffer { item_id, .. } | Inner::ItemWant { item_id, .. } => Some(*item_id),
             Inner::Receipt { .. }
             | Inner::ReceiptRequest { .. }
-            | Inner::Features { .. }
             | Inner::SessionAck {}
             | Inner::GroupHave { .. }
             | Inner::GroupMsgReceipt(_)
             | Inner::GroupMsgReceiptRequest(_) => None,
+        }
+    }
+
+    /// The time of sending carried by a text or app text, if this inner message is one.
+    pub fn sent_at_ms(&self) -> Option<u64> {
+        match self {
+            Inner::Text { sent_at_ms, .. } | Inner::AppText { sent_at_ms, .. } => Some(*sent_at_ms),
+            _ => None,
         }
     }
 
@@ -399,7 +405,6 @@ impl Inner {
             | Inner::GroupReaction { .. }
             | Inner::ItemOffer { .. }
             | Inner::ItemWant { .. }
-            | Inner::Features { .. }
             | Inner::GroupEvents { .. }
             | Inner::GroupHave { .. } => None,
         }
@@ -418,7 +423,9 @@ impl Inner {
             Inner::GroupMsgWant(want) => return want.validate(),
             Inner::GroupMsgSync(sync) => return sync.validate(),
 
-            Inner::Text { id, text, reply } => {
+            Inner::Text {
+                id, text, reply, ..
+            } => {
                 if reply.is_some_and(|reply| reply.to.is_nil()) {
                     return Err(Error::InvalidEnvelope("nil reply id"));
                 }
@@ -440,12 +447,6 @@ impl Inner {
                 }
                 if *emoji > 6 {
                     return Err(Error::InvalidEnvelope("invalid emoji"));
-                }
-                return Ok(());
-            }
-            Inner::Features { version } => {
-                if *version == 0 {
-                    return Err(Error::InvalidEnvelope("invalid feature version"));
                 }
                 return Ok(());
             }
@@ -515,17 +516,44 @@ impl Inner {
         Ok(())
     }
 
-    /// The plaintext to encrypt: validated JSON of at most [`MAX_INNER_BYTES`].
+    /// The plaintext to encrypt: validated JSON of at most [`MAX_INNER_BYTES`], with the one
+    /// [`FORMAT`] version beside its fields.
     pub fn to_bytes(&self) -> Result<Zeroizing<Vec<u8>>, Error> {
         self.validate()?;
-        let bytes = Zeroizing::new(serde_json::to_vec(self)?);
+        let mut value = serde_json::to_value(self)?;
+        let object = value
+            .as_object_mut()
+            .ok_or(Error::InvalidEnvelope("inner message is not an object"))?;
+        object.insert("version".into(), serde_json::Value::from(FORMAT));
+        let bytes = Zeroizing::new(serde_json::to_vec(&value)?);
         if bytes.len() > MAX_INNER_BYTES {
             return Err(Error::InvalidText);
         }
         Ok(bytes)
     }
 
-    /// Strict parse of decrypted plaintext: size bound, no unknown fields, then `validate`.
+    /// The format version carried by decrypted ratchet content, read after authentication.
+    /// Content from before [`FORMAT`] (a bare inner object without `version`) reads as 0.
+    pub fn format_of(bytes: &[u8]) -> Result<u8, Error> {
+        if bytes.len() > MAX_INNER_BYTES {
+            return Err(Error::InvalidText);
+        }
+        let value: serde_json::Value = serde_json::from_slice(bytes)?;
+        let object = value
+            .as_object()
+            .ok_or(Error::InvalidEnvelope("inner message is not an object"))?;
+        match object.get("version") {
+            Some(serde_json::Value::Number(number)) => number
+                .as_u64()
+                .and_then(|value| u8::try_from(value).ok())
+                .ok_or(Error::InvalidEnvelope("invalid inner format version")),
+            Some(_) => Err(Error::InvalidEnvelope("invalid inner format version")),
+            None => Ok(0),
+        }
+    }
+
+    /// Strict parse of decrypted plaintext: size bound, the one [`FORMAT`] version, no unknown
+    /// fields, then `validate`.
     pub fn from_bytes(bytes: &[u8]) -> Result<Inner, Error> {
         let inner = Self::parse_bytes(bytes)?;
         inner.validate()?;
@@ -551,7 +579,24 @@ impl Inner {
         if bytes.len() > MAX_INNER_BYTES {
             return Err(Error::InvalidText);
         }
-        Ok(serde_json::from_slice(bytes)?)
+        let value: serde_json::Value = serde_json::from_slice(bytes)?;
+        let object = value
+            .as_object()
+            .ok_or(Error::InvalidEnvelope("inner message is not an object"))?;
+        let version = match object.get("version") {
+            Some(serde_json::Value::Number(number)) => number
+                .as_u64()
+                .and_then(|value| u8::try_from(value).ok())
+                .ok_or(Error::InvalidEnvelope("invalid inner format version"))?,
+            Some(_) => return Err(Error::InvalidEnvelope("invalid inner format version")),
+            None => 0,
+        };
+        if version != FORMAT {
+            return Err(Error::FormatMismatch(version));
+        }
+        let mut object = object.clone();
+        object.remove("version");
+        Ok(serde_json::from_value(serde_json::Value::Object(object))?)
     }
 
     /// The inner form of text, app text, or group data sent under message id `id`; `None` for any
@@ -571,15 +616,25 @@ impl Inner {
             }
             Payload::GroupMsgWant(want) if want.id == id => Some(Inner::GroupMsgWant(want.clone())),
             Payload::GroupMsgSync(sync) if sync.id == id => Some(Inner::GroupMsgSync(sync.clone())),
-            Payload::Text { text, reply } => Some(Inner::Text {
+            Payload::Text {
+                text,
+                reply,
+                sent_at_ms,
+            } => Some(Inner::Text {
                 id,
                 text: text.clone(),
                 reply: *reply,
+                sent_at_ms: *sent_at_ms,
             }),
-            Payload::AppText { channel, text } => Some(Inner::AppText {
+            Payload::AppText {
+                channel,
+                text,
+                sent_at_ms,
+            } => Some(Inner::AppText {
                 id,
                 channel: channel.clone(),
                 text: text.clone(),
+                sent_at_ms: *sent_at_ms,
             }),
             Payload::GroupEvents { group_id, events } => Some(Inner::GroupEvents {
                 id,
@@ -621,8 +676,32 @@ impl Inner {
             Inner::GroupMsgSync(sync) => Some((sync.id, Payload::GroupMsgSync(sync))),
             // The reply link is not stored with a received text's payload: the node saves it
             // to the chat extras instead, so the stored form stays the 0.3.22 bytes.
-            Inner::Text { id, text, .. } => Some((id, Payload::Text { text, reply: None })),
-            Inner::AppText { id, channel, text } => Some((id, Payload::AppText { channel, text })),
+            Inner::Text {
+                id,
+                text,
+                sent_at_ms,
+                ..
+            } => Some((
+                id,
+                Payload::Text {
+                    text,
+                    reply: None,
+                    sent_at_ms,
+                },
+            )),
+            Inner::AppText {
+                id,
+                channel,
+                text,
+                sent_at_ms,
+            } => Some((
+                id,
+                Payload::AppText {
+                    channel,
+                    text,
+                    sent_at_ms,
+                },
+            )),
             Inner::GroupEvents {
                 id,
                 group_id,
@@ -638,7 +717,6 @@ impl Inner {
             | Inner::GroupReaction { .. }
             | Inner::ItemOffer { .. }
             | Inner::ItemWant { .. }
-            | Inner::Features { .. }
             | Inner::SessionAck {} => None,
         }
     }
@@ -666,10 +744,12 @@ mod group_payload_tests {
     fn group_network_wire_validation() {
         let group = "11".repeat(32);
         for version in [0, 1, 255] {
-            let value = json!({"kind":"group_have","group_id":group,"tips":[],
+            let value = json!({"version": FORMAT,"kind":"group_have","group_id":group,"tips":[],
                 "count":0,"digest":"00".repeat(32),"version_hint":version,
                 "after":"00".repeat(32)});
-            let outer: Payload = serde_json::from_value(value.clone()).unwrap();
+            let mut outer_value = value.clone();
+            outer_value.as_object_mut().unwrap().remove("version");
+            let outer: Payload = serde_json::from_value(outer_value).unwrap();
             assert_eq!(outer.validate().is_ok(), version != 0);
             assert_eq!(
                 Inner::from_bytes(&serde_json::to_vec(&value).unwrap()).is_ok(),
@@ -695,6 +775,7 @@ mod group_payload_tests {
         value["extra"] = json!(true);
         assert!(serde_json::from_value::<Payload>(value.clone()).is_err());
         value["id"] = json!(Uuid::new_v4());
+        value["version"] = json!(FORMAT);
         assert!(Inner::from_bytes(&serde_json::to_vec(&value).unwrap()).is_err());
 
         for events in [

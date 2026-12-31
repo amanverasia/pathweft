@@ -72,7 +72,7 @@ class UnreadOpenUiTest {
         val messages = ids.mapIndexed { index, id ->
             GroupChat.Message(id, anna, now - (100 - index) * 1000L, "Message ${index + 1}", false)
         }
-        GroupChatActivity.picturePage = GroupChat.Page(messages, null, peerTakesReplies = "yes", incoming = ids)
+        GroupChatActivity.picturePage = GroupChat.Page(messages, null, incoming = ids)
         assertTrue(read.edit().putString("owner", owner).commit())
         context.startActivity(Intent(context, GroupChatActivity::class.java)
             .putExtra(GroupChatActivity.EXTRA_CONTACT, anna)

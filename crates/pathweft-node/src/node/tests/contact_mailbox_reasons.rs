@@ -38,11 +38,10 @@ fn learned_envelope(
         .unwrap()
 }
 
-async fn start_local(protected_links: bool, contact: &Identity) -> (Peer, Arc<State>) {
+async fn start_local(contact: &Identity) -> (Peer, Arc<State>) {
     let mut node = Peer::new("local");
     start_peer_config(&mut node, |cfg| {
         cfg.contacts = vec![contact.public_key()];
-        cfg.protected_links = protected_links;
     })
     .await;
     let state = node.node().state.clone();
@@ -52,7 +51,7 @@ async fn start_local(protected_links: bool, contact: &Identity) -> (Peer, Arc<St
 
 fn ordering_config(contact: &Identity, cfg: &mut Config) {
     cfg.contacts = vec![contact.public_key()];
-    cfg.protected_links = true;
+
     cfg.forward_secrecy = true;
 }
 
@@ -71,7 +70,7 @@ async fn learn_direct(contact: &Identity, state: &State) {
 #[tokio::test(flavor = "multi_thread")]
 async fn mailbox_drop_reason_blocked() {
     let contact = Identity::generate().unwrap();
-    let (_node, state) = start_local(true, &contact).await;
+    let (_node, state) = start_local(&contact).await;
     learn_direct(&contact, &state).await;
     assert!(state.mailbox_drop_status(contact.id())["reason"].is_null());
     state.blocks.lock().unwrap().block(contact.id()).unwrap();
@@ -84,7 +83,7 @@ async fn mailbox_drop_reason_blocked() {
 #[tokio::test(flavor = "multi_thread")]
 async fn mailbox_drop_reason_pin_needed() {
     let contact = Identity::generate().unwrap();
-    let (_node, state) = start_local(true, &contact).await;
+    let (_node, state) = start_local(&contact).await;
     learn_direct(&contact, &state).await;
     assert!(state.mailbox_drop_status(contact.id())["reason"].is_null());
     state.contacts.write().unwrap().remove(&contact.id());
@@ -118,7 +117,7 @@ async fn mailbox_drop_reason_receive_ordering_lost() {
 #[tokio::test(flavor = "multi_thread")]
 async fn mailbox_drop_reason_manual_only() {
     let contact = Identity::generate().unwrap();
-    let (_node, state) = start_local(true, &contact).await;
+    let (_node, state) = start_local(&contact).await;
     learn_direct(&contact, &state).await;
     state
         .advertisements
@@ -136,7 +135,7 @@ async fn mailbox_drop_reason_manual_only() {
 #[tokio::test(flavor = "multi_thread")]
 async fn mailbox_drop_reason_manual_override() {
     let contact = Identity::generate().unwrap();
-    let (_node, state) = start_local(true, &contact).await;
+    let (_node, state) = start_local(&contact).await;
     learn_direct(&contact, &state).await;
     let manual = relay(Some(SocketAddr::new(
         std::net::Ipv4Addr::LOCALHOST.into(),
@@ -165,7 +164,7 @@ async fn mailbox_drop_reason_manual_override() {
 #[tokio::test(flavor = "multi_thread")]
 async fn mailbox_drop_reason_manual_clear_paused() {
     let contact = Identity::generate().unwrap();
-    let (_node, state) = start_local(true, &contact).await;
+    let (_node, state) = start_local(&contact).await;
     learn_direct(&contact, &state).await;
     state.mailbox_drop_clear(contact.id()).unwrap();
     let status = state.mailbox_drop_status(contact.id());
@@ -178,7 +177,7 @@ async fn mailbox_drop_reason_manual_clear_paused() {
 #[tokio::test(flavor = "multi_thread")]
 async fn mailbox_drop_reason_withdrawn() {
     let contact = Identity::generate().unwrap();
-    let (_node, state) = start_local(true, &contact).await;
+    let (_node, state) = start_local(&contact).await;
     learn_direct(&contact, &state).await;
     state
         .received(learned_envelope(&contact, &state, 2, None))
@@ -192,21 +191,9 @@ async fn mailbox_drop_reason_withdrawn() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn mailbox_drop_reason_protected_links_off() {
-    let contact = Identity::generate().unwrap();
-    let (_node, state) = start_local(false, &contact).await;
-    learn_direct(&contact, &state).await;
-    let status = state.mailbox_drop_status(contact.id());
-    assert_eq!(status["source"], "learned");
-    assert_eq!(status["state"], "route_or_approval_needed");
-    assert_eq!(status["reason"], "protected_links_off");
-    assert!(state.effective_drop(contact.id()).is_none());
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn mailbox_drop_reason_route_needed() {
     let contact = Identity::generate().unwrap();
-    let (_node, state) = start_local(true, &contact).await;
+    let (_node, state) = start_local(&contact).await;
     state
         .received(learned_envelope(
             &contact,
@@ -226,7 +213,7 @@ async fn mailbox_drop_reason_route_needed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn mailbox_drop_reason_address_not_direct() {
     let contact = Identity::generate().unwrap();
-    let (_node, state) = start_local(true, &contact).await;
+    let (_node, state) = start_local(&contact).await;
     let local = relay(Some(SocketAddr::new(
         std::net::Ipv4Addr::LOCALHOST.into(),
         47003,
@@ -248,7 +235,7 @@ async fn mailbox_drop_reason_address_not_direct() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn mailbox_drop_reason_route_key_with_protected_links_off_is_null() {
+async fn mailbox_drop_reason_route_key_without_address_is_null() {
     let contact = Identity::generate().unwrap();
     let route = relay(None);
     let mut node = Peer::new("local");
@@ -256,7 +243,7 @@ async fn mailbox_drop_reason_route_key_with_protected_links_off_is_null() {
     storage::save_identity(&route_identity, &Identity::generate().unwrap()).unwrap();
     start_peer_config(&mut node, |cfg| {
         cfg.contacts = vec![contact.public_key()];
-        cfg.protected_links = false;
+
         cfg.discovery = true;
         cfg.mailbox_route = Some(mailbox::MailboxRoute {
             relay_key: route.public_key,
@@ -315,9 +302,9 @@ async fn mailbox_drop_reason_outgoing_ordering_lost_keeps_usable_learned_target(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn mailbox_drop_reason_precedence_with_overlapping_conditions() {
-    // A missing address with no matching route and Protected Links off reports route_needed.
+    // A missing address with no matching route reports route_needed.
     let contact = Identity::generate().unwrap();
-    let (_node, state) = start_local(false, &contact).await;
+    let (_node, state) = start_local(&contact).await;
     state
         .received(learned_envelope(
             &contact,
@@ -332,9 +319,9 @@ async fn mailbox_drop_reason_precedence_with_overlapping_conditions() {
     assert!(status["target"].is_null());
     assert!(state.effective_drop(contact.id()).is_none());
 
-    // A per-contact manual-only setting wins over Protected Links being off.
+    // A per-contact manual-only setting wins over the learned target.
     let contact = Identity::generate().unwrap();
-    let (_node, state) = start_local(false, &contact).await;
+    let (_node, state) = start_local(&contact).await;
     learn_direct(&contact, &state).await;
     state
         .advertisements
@@ -350,7 +337,7 @@ async fn mailbox_drop_reason_precedence_with_overlapping_conditions() {
 
     // A block wins over the manual override and the saved learned target.
     let contact = Identity::generate().unwrap();
-    let (_node, state) = start_local(true, &contact).await;
+    let (_node, state) = start_local(&contact).await;
     learn_direct(&contact, &state).await;
     state
         .mailbox_drop_set(
@@ -377,7 +364,7 @@ async fn mailbox_drop_reason_precedence_with_overlapping_conditions() {
 #[tokio::test(flavor = "multi_thread")]
 async fn mailbox_drop_reason_is_absent_when_learned_target_is_usable() {
     let contact = Identity::generate().unwrap();
-    let (_node, state) = start_local(true, &contact).await;
+    let (_node, state) = start_local(&contact).await;
     assert!(state.mailbox_drop_status(contact.id())["reason"].is_null());
     learn_direct(&contact, &state).await;
     let status = state.mailbox_drop_status(contact.id());

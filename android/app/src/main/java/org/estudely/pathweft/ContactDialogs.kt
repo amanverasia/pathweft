@@ -11,30 +11,8 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import org.json.JSONObject
 
-internal fun queuePendingInternetRevoke(activity: Activity, key: String) {
-    val prefs = activity.getSharedPreferences("internet", Activity.MODE_PRIVATE)
-    if (prefs.getString("pending:$key", null) == "block") return
-    prefs.edit().putString("pending:$key", "revoke").commit()
-}
-
-internal fun clearPendingInternetRevoke(activity: Activity, key: String) {
-    val prefs = activity.getSharedPreferences("internet", Activity.MODE_PRIVATE)
-    if (prefs.getString("pending:$key", null) != "revoke") return
-    prefs.edit().remove("pending:$key").apply()
-}
-
-/** The own card's name and legacy QR code, still used by older-version pairing. */
+/** The own card name and confirmation dialogs for Add a person. */
 class ContactDialogs(private val activity: Activity) {
-    private fun request(operation: String, payload: JSONObject, action: (JSONObject) -> Unit) {
-        NodeController.submit(operation, payload) { response ->
-            activity.ifOpen {
-                if (response.optBoolean("ok")) action(response.getJSONObject("result"))
-                else android.widget.Toast.makeText(activity, response.optString("error", "Operation failed"),
-                    android.widget.Toast.LENGTH_LONG).show()
-            }
-        }
-    }
-
     private fun nameInput(value: String) = EditText(activity).apply {
         id = R.id.contact_name
         setHint(R.string.contact_name_hint)
@@ -62,13 +40,6 @@ class ContactDialogs(private val activity: Activity) {
                 NodeController.pairSetOwnName(name, done)
             } else input.error = activity.getString(R.string.own_name_problem)
         }
-    }
-
-    /** The own legacy card's QR rows, asking for the name on the card first when there is none. */
-    fun requestMyCard(done: () -> Unit, card: (JSONObject) -> Unit) {
-        val name = ContactNames.own(activity)
-        if (name == null) askOwnName(done) else request("contact_card",
-            JSONObject().apply { if (name.isNotEmpty()) put("name", name) }, card)
     }
 }
 

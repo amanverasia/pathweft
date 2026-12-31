@@ -26,7 +26,6 @@
         <item quantity="one">%1$d shared link unused</item>
         <item quantity="other">%1$d shared links unused</item>
     </plurals>
-    <string name="pair_legacy_link">Older version? Show legacy card</string>
     <string name="pair_network_off_title">Pathweft is off</string>
     <string name="pair_network_off_text">Turn Pathweft on to add a person.</string>
     <string name="pair_turn_on">Turn Pathweft on</string>
@@ -89,9 +88,8 @@
     <string name="pair_finishing_detail_unnamed">Connected on this phone. Completes when their phone answers.</string>
 
     <string name="pair_one_sided_badge">One-sided until they scan you</string>
-    <string name="pair_one_sided_detail">Ask %1$s to scan your card so their phone accepts you.</string>
-    <string name="pair_one_sided_detail_unnamed">Ask them to scan your card so their phone accepts you.</string>
-    <string name="pair_one_sided_action">Show my card</string>
+    <string name="pair_one_sided_detail">Ask %1$s to scan your code so their phone accepts you.</string>
+    <string name="pair_one_sided_detail_unnamed">Ask them to scan your code so their phone accepts you.</string>
 
     <string name="pair_pending_title">%1$s · Waiting for approval</string>
     <string name="pair_pending_title_unnamed">Someone · Waiting for approval</string>
@@ -118,22 +116,6 @@
     <string name="pair_share_link_created">Link ready. Share it with one person.</string>
     <string name="pair_share_close">Close</string>
     <string name="pair_fallback_need_scan">Scan their code again to reach them over the internet.</string>
-
-    <string name="pair_legacy_title">Your card for older Pathweft</string>
-    <string name="pair_legacy_intro">An older Pathweft can scan this card.</string>
-    <string name="pair_legacy_copy">Copy card</string>
-    <string name="pair_legacy_copied">Card copied</string>
-    <string name="pair_legacy_add_title">Add %1$s?</string>
-    <string name="pair_legacy_add_title_unnamed">Add contact?</string>
-    <string name="pair_legacy_add_text">They also have to scan your card. Until they do, their phone will drop your messages.</string>
-    <string name="pair_legacy_add_button">Add %1$s</string>
-    <string name="pair_legacy_add_button_unnamed">Add contact</string>
-    <string name="pair_legacy_already">This person is already one of your contacts.</string>
-    <string name="pair_legacy_show_my_card">Show my card</string>
-    <string name="pair_legacy_close">Close</string>
-    <string name="pair_legacy_safety_note">Compare this code with them in person or on a call you trust. If it does not match, do not add them.</string>
-    <string name="pair_legacy_safety_label">Safety code</string>
-    <string name="pair_legacy_added">Contact added. One-sided until they scan you.</string>
 
     <string name="pair_sheet_title">Connect with %1$s?</string>
     <string name="pair_sheet_title_unnamed">Connect?</string>
@@ -260,12 +242,13 @@
     <string name="pair_error_not_ready">This request is not ready to finish yet. Wait for their phone to approve, then try again.</string>
     <string name="pair_error_failed">Could not complete this. Try again.</string>
     <string name="pair_error_scan_in_person">Scan this code with the camera, next to the other person.</string>
+    <string name="pair_error_old_card">The other person needs to update Pathweft before you can add them.</string>
     <string name="pair_error_too_many_pairings">Too many connections are open. Finish or cancel one first.</string>
     <string name="pair_error_unknown">Could not complete this. Try again.</string>
 
     <string name="pair_paste_title">Paste link or code</string>
     <string name="pair_paste_message">Paste the whole message they sent you, or a Pathweft code.</string>
-    <string name="pair_paste_hint">pathweft:… or https://pathweft.com/i#…</string>
+    <string name="pair_paste_hint">https://pathweft.com/i#…</string>
     <string name="pair_paste_check">Check</string>
     <string name="pair_paste_cancel">Cancel</string>
     <string name="pair_time_under_minute">under a minute</string>

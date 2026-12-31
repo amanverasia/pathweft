@@ -260,12 +260,7 @@ internal sealed interface PairScanResult {
         override fun toString(): String = "Pairing(format=$format, state=${outgoing.state}, redacted)"
     }
 
-    data class LegacyCard(val contact: String, val publicKey: String, val name: String?) : PairScanResult {
-        override fun toString(): String = "LegacyCard(redacted)"
-    }
-
     data class Invite(
-        val legacy: Boolean,
         val contact: String,
         val publicKey: String,
         val inviteId: String,
@@ -273,7 +268,7 @@ internal sealed interface PairScanResult {
         val expires: Long,
         val name: String?,
     ) : PairScanResult {
-        override fun toString(): String = "Invite(legacy=$legacy, relays=${relays.size}, redacted)"
+        override fun toString(): String = "Invite(relays=${relays.size}, redacted)"
     }
 
     data object Unknown : PairScanResult {
@@ -291,13 +286,7 @@ internal sealed interface PairScanResult {
                 outgoing = json.optJSONObject("outgoing")?.let { PairOutgoing.parse(it, defaultState = "checking") }
                     ?: PairOutgoing.parse(json.optJSONObject("outgoing") ?: JSONObject(), defaultState = "checking"),
             )
-            "legacy_card" -> LegacyCard(
-                contact = json.stringOrEmpty("contact"),
-                publicKey = json.stringOrEmpty("public_key"),
-                name = json.nameOrNull("name"),
-            )
-            "legacy_internet_invite", "internet_invite" -> Invite(
-                legacy = kind == "legacy_internet_invite",
+            "internet_invite" -> Invite(
                 contact = json.stringOrEmpty("contact"),
                 publicKey = json.stringOrEmpty("public_key"),
                 inviteId = json.stringOrEmpty("invite_id"),
@@ -406,7 +395,7 @@ internal data class PendingOutgoing(
 
 /**
  * One row of `internet_status.invites[]` (docs/pair-commands.md). `on_screen` is true for the
- * Add-a-person screen QR and refreshed codes; share links and 0.3.26 links are false.
+ * Add-a-person screen QR and refreshed codes; share links are false.
  */
 internal data class InternetInviteSummary(
     val id: String,
@@ -429,25 +418,6 @@ internal data class InternetInviteSummary(
         fun sharedInvites(status: JSONObject?): List<InternetInviteSummary> =
             status?.rows("invites").orEmpty().map { parse(it) }
                 .filter { it.id.isNotEmpty() && !it.onScreen }
-    }
-}
-
-internal data class LegacyCardInfo(
-    val contact: String,
-    val publicKey: String,
-    val name: String?,
-    val code: String,
-) {
-    override fun toString(): String = "LegacyCardInfo(redacted)"
-
-    companion object {
-        /** From `verification_code`/`contact_parse` for a 0.3.26 card already classified by `pair_scan`. */
-        fun parse(peer: JSONObject, scannedName: String?): LegacyCardInfo = LegacyCardInfo(
-            contact = peer.stringOrEmpty("id").ifEmpty { peer.stringOrEmpty("contact") },
-            publicKey = peer.stringOrEmpty("public_key"),
-            name = peer.nameOrNull("name") ?: scannedName,
-            code = peer.stringOrEmpty("code"),
-        )
     }
 }
 
@@ -474,22 +444,27 @@ internal sealed interface EntryRoute {
     }
 }
 
-internal enum class RouteRefusal { EMPTY, TOO_LARGE, BAD_LINK }
+internal enum class RouteRefusal { EMPTY, TOO_LARGE, BAD_LINK, OLD_CARD }
 
 private val PASTE_TRIM = charArrayOf('"', '\'', '<', '>', '(', ')', '[', ']', '.', ',', ';', '!', '?', '“', '”')
 
-/** A Pathweft person code token inside a pasted message: nearby invite or legacy card. */
+/** Old 0.3.26 person codes (a contact card or internet invite token), refused without parsing. */
+internal fun isOldPersonCode(text: String): Boolean =
+    text.startsWith(QrFrameDecoder.CARD_PREFIX) || text.startsWith(QrFrameDecoder.OLD_INVITE_PREFIX)
+
+/** A Pathweft person code token inside a pasted message: a nearby invite or an old person code. */
 private fun personCodeToken(text: String): String? {
     if (text.length > MAX_PASTED_CHARS) return null
     return text.splitToSequence(' ', '\n', '\r', '\t')
         .map { it.trim(*PASTE_TRIM) }
-        .firstOrNull { it.startsWith(QrFrameDecoder.CONTACT_INVITE_PREFIX) || it.startsWith(QrFrameDecoder.CARD_PREFIX) }
+        .firstOrNull { it.startsWith(QrFrameDecoder.CONTACT_INVITE_PREFIX) || isOldPersonCode(it) }
         ?.takeIf { it.length <= MAX_PASTED_CHARS }
 }
 
 /**
- * What a scanned or pasted text opens. Internet links (unified or old invite text) go straight to
- * the Invite screen; everything else goes to `pair_scan` with the source that matches.
+ * What a scanned or pasted text opens. Internet links go straight to the Invite screen; everything
+ * else goes to `pair_scan` with the source that matches. An old card or old internet invite is
+ * refused with one sentence.
  */
 internal fun routeEntry(text: String, source: PairScanSource, alsoInternet: Boolean?): EntryRoute {
     val trimmed = text.trim()
@@ -497,28 +472,27 @@ internal fun routeEntry(text: String, source: PairScanSource, alsoInternet: Bool
     if (trimmed.length > MAX_PASTED_CHARS) return EntryRoute.Refuse(RouteRefusal.TOO_LARGE)
     if (source == PairScanSource.PASTE) {
         InviteLink.inMessage(trimmed)?.let { return EntryRoute.OpenInvite(it) }
-        inviteToken(trimmed)?.let { token ->
-            return InviteLink.fromInvite(null, token)?.let { EntryRoute.OpenInvite(it) }
-                ?: EntryRoute.Refuse(RouteRefusal.BAD_LINK)
-        }
         if (InviteLink.looksLike(trimmed)) return EntryRoute.Refuse(RouteRefusal.BAD_LINK)
-        return EntryRoute.Scan(personCodeToken(trimmed) ?: trimmed, source, alsoInternet)
+        val token = personCodeToken(trimmed)
+        if (token != null && isOldPersonCode(token)) {
+            return EntryRoute.Refuse(RouteRefusal.OLD_CARD)
+        }
+        return EntryRoute.Scan(token ?: trimmed, source, alsoInternet)
     }
+    if (isOldPersonCode(trimmed)) return EntryRoute.Refuse(RouteRefusal.OLD_CARD)
     return EntryRoute.Scan(trimmed, source, alsoInternet)
 }
 
 /**
- * The public key (128 lowercase hex) inside a nearby contact invite, internet invite text or unified
- * link, read only to tell whether a scanned code belongs to an already saved contact. No signature
- * check here: the node validates the code. Null when the text is not a readable invite.
+ * The public key (128 lowercase hex) inside a nearby contact invite or internet invite link, read
+ * only to tell whether a scanned code belongs to an already saved contact. No signature check here:
+ * the node validates the code. Null when the text is not a readable invite.
  */
 internal fun scanInviteKey(text: String): String? {
     val trimmed = text.trim()
     val body = when {
         trimmed.startsWith(QrFrameDecoder.CONTACT_INVITE_PREFIX) ->
             trimmed.removePrefix(QrFrameDecoder.CONTACT_INVITE_PREFIX)
-        trimmed.startsWith(QrFrameDecoder.INTERNET_INVITE_PREFIX) ->
-            trimmed.removePrefix(QrFrameDecoder.INTERNET_INVITE_PREFIX)
         trimmed.startsWith(InviteLink.PREFIX) -> InviteLink.parse(trimmed)?.body ?: return null
         else -> return null
     }
@@ -646,8 +620,6 @@ internal fun ownQrTargetDp(screenHeightDp: Float, fontScale: Float): Float {
         else -> (180f + (effective - 700f) * 0.5f).coerceIn(180f, 220f)
     }
 }
-
-internal const val LEGACY_QR_TARGET_DP = 240f
 
 internal object PairTiming {
     const val FALLBACK_MS = 5_000L

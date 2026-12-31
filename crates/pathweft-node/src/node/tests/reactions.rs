@@ -8,18 +8,6 @@ use crate::node::tests::group_messages;
 
 const TTL: u64 = 600_000;
 
-fn forget_version(peer: &Peer, contact: NodeId) {
-    peer.node().state.groupmsg.set_contact_version(contact, 0);
-    let now = outbox::now_ms().unwrap_or(0);
-    peer.node().state.features.mark_proof(contact, 0);
-    peer.node().state.features.mark_sent(contact, now);
-    peer.node().state.features.mark_answer(contact, now);
-}
-
-fn teach3(peer: &Peer, contact: NodeId) {
-    peer.node().state.features_raise(contact, 3);
-}
-
 fn set_debounce(peer: &Peer, ms: u64) {
     peer.node()
         .state
@@ -32,10 +20,6 @@ async fn established_pair() -> (Peer, Peer) {
     group_messages::start_secure(&mut a, &[&b]).await;
     group_messages::start_secure(&mut b, &[&a]).await;
     let _group = group_messages::group_of(&a, &[&b]).await;
-    forget_version(&a, b.id);
-    forget_version(&b, a.id);
-    teach3(&a, b.id);
-    teach3(&b, a.id);
     set_debounce(&a, 30);
     set_debounce(&b, 30);
     (a, b)
@@ -195,23 +179,42 @@ async fn reaction_round_trip_removal_and_own_message() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reaction_goes_out_at_once_to_someone_never_met_before() {
+    let (mut a, mut b) = group_messages::fresh_secure_pair("A", "B").await;
+    let text_id = queue(&a, b.id, "react at once").await;
+    wait_row(&b, a.id, text_id).await;
+    // No group and no version exchange: B reacts to A's first text and A shows it at once.
+    b.node()
+        .reaction_set(a.id, text_id, false, 2)
+        .await
+        .unwrap();
+    wait_until(
+        || page_row(&a, b.id, text_id).is_some_and(|row| row["reactions"]["peer"] == 2),
+        "A to show B's reaction at once",
+    )
+    .await;
+    wait_until(
+        || pending_count(&b, a.id) == 0,
+        "B's reaction receipt to confirm at once",
+    )
+    .await;
+    assert!(
+        a.node()
+            .personal_messages(Some(b.id), 0)
+            .unwrap()
+            .get("peer_takes_replies")
+            .is_none()
+    );
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reaction_errors_name_the_reason() {
     let (mut a, mut b) = established_pair().await;
     let text_id = queue(&a, b.id, "errors").await;
     wait_row(&b, a.id, text_id).await;
     let err = |result: Result<Value>| result.unwrap_err().to_string();
-    // Unknown peer (no saved version 3).
-    forget_version(&b, a.id);
-    assert!(
-        err(b.node().reaction_set(a.id, text_id, false, 1).await).starts_with("reaction_old_app")
-    );
-    // Version 2 saved with a fresh proof is still old.
-    b.node().state.groupmsg.raise_contact_version(a.id, 2);
-    b.node().state.features_note_proof(a.id);
-    assert!(
-        err(b.node().reaction_set(a.id, text_id, false, 1).await).starts_with("reaction_old_app")
-    );
-    teach3(&b, a.id);
     // Emoji out of range and a message this phone does not hold.
     assert!(err(b.node().reaction_set(a.id, text_id, false, 7).await).starts_with("invalid emoji"));
     assert!(
@@ -460,11 +463,9 @@ async fn deleting_the_chat_deletes_its_reactions() {
     b.stop().await;
 }
 
-/// Review M3: a resend must check the gate before sealing. With the proof gone (the peer may
-/// have gone back to an older app), the pending row stays pending and nothing is sent; when
-/// the proof returns, the same row goes out.
+/// A pending resend waits while the peer is away, and goes out when they return.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn reaction_resend_checks_the_gate_and_waits() {
+async fn reaction_resend_waits_for_the_peer_and_then_goes_out() {
     let (mut a, mut b) = established_pair().await;
     let text_id = queue(&a, b.id, "gate me").await;
     wait_row(&b, a.id, text_id).await;
@@ -476,34 +477,22 @@ async fn reaction_resend_checks_the_gate_and_waits() {
         .unwrap();
     wait_until(|| pending_count(&b, a.id) == 1, "the pending row to exist").await;
     sleep(Duration::from_millis(200)).await;
-    // The proof goes stale at B: the gate closes.
-    b.node().state.features.mark_proof(a.id, 0);
-    group_messages::start_secure(&mut a, &[&b]).await;
     assert_eq!(
         b.node().reactions_tick().await.unwrap(),
         0,
-        "nothing is sealed while the gate is closed"
-    );
-    sleep(Duration::from_millis(300)).await;
-    assert!(
-        page_row(&a, b.id, text_id).is_none_or(|row| row.get("reactions").is_none()),
-        "A got nothing while the gate was closed"
+        "nothing is sealed while the peer is away"
     );
     assert_eq!(pending_count(&b, a.id), 1, "the row stayed pending");
-    // The proof returns (a fresh probe or Features would do this in use): the resend goes out.
-    b.node()
-        .state
-        .features
-        .mark_proof(a.id, outbox::now_ms().unwrap_or(0));
+    group_messages::start_secure(&mut a, &[&b]).await;
     let mut sent = 0;
-    for _ in 0..40 {
+    for _ in 0..80 {
         sent = b.node().reactions_tick().await.unwrap();
         if sent > 0 {
             break;
         }
         sleep(Duration::from_millis(25)).await;
     }
-    assert_eq!(sent, 1, "the pending row went out once the gate reopened");
+    assert_eq!(sent, 1, "the pending row went out when the peer returned");
     wait_until(
         || page_row(&a, b.id, text_id).is_some_and(|row| row["reactions"]["peer"] == 2),
         "A to show the reaction",
@@ -512,9 +501,6 @@ async fn reaction_resend_checks_the_gate_and_waits() {
     a.stop().await;
     b.stop().await;
 }
-
-/// Review L1: after the sender's extras file is reset, the next change still beats the
-/// receiver's stored counter (n follows the unix seconds, never restarts at 1).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reaction_counter_survives_an_extras_reset() {
     let (mut a, mut b) = established_pair().await;
@@ -598,10 +584,10 @@ async fn reaction_confirm_rule_for_duplicates_and_forks() {
     b.stop().await;
 }
 
-/// One's own change shows at once as waiting, before the two seconds of rest are over; one that
-/// is then dropped because the gate closed goes back, and says so.
+/// One's own change shows at once as waiting, before the two seconds of rest are over, and
+/// stays waiting while the peer is away.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn own_change_shows_at_once_and_a_dropped_one_is_announced() {
+async fn own_change_shows_at_once_and_stays_waiting_while_peer_is_away() {
     let (mut a, mut b) = established_pair().await;
     let text_id = queue(&a, b.id, "react to me").await;
     wait_until(
@@ -609,9 +595,8 @@ async fn own_change_shows_at_once_and_a_dropped_one_is_announced() {
         "A's text to be confirmed",
     )
     .await;
-    // With B gone nothing proves the version again once the gate is closed below.
     b.stop().await;
-    set_debounce(&a, 400);
+    set_debounce(&a, 50);
     a.node().reaction_set(b.id, text_id, true, 4).await.unwrap();
     let row = page_row(&a, b.id, text_id).unwrap();
     assert_eq!(
@@ -619,32 +604,23 @@ async fn own_change_shows_at_once_and_a_dropped_one_is_announced() {
         (&json!(4), &json!(true)),
         "shown at once"
     );
-    // The gate closes before the rest is over.
-    a.node().state.groupmsg.set_contact_version(b.id, 2);
-    wait_until(
-        || {
-            a.events_named("chat_extras_changed")
-                .iter()
-                .any(|event| event["details"]["reaction_dropped"] == true)
-        },
-        "the drop to be announced",
-    )
-    .await;
+    sleep(Duration::from_millis(400)).await;
+    let row = page_row(&a, b.id, text_id).unwrap();
+    assert_eq!(row["reactions"]["own"], 4);
+    assert!(row["reactions"]["own_waiting"] == true, "{row}");
+    assert_eq!(pending_count(&a, b.id), 1);
     assert!(
-        page_row(&a, b.id, text_id)
-            .unwrap()
-            .get("reactions")
-            .is_none(),
-        "back as it was"
+        !a.events_named("chat_extras_changed")
+            .iter()
+            .any(|event| event["details"]["reaction_dropped"] == true),
+        "a missing peer does not drop the change"
     );
     a.stop().await;
 }
-
 /// E-117: over the internet only (no local route, no shared group, no group support bit),
-/// `Features` teaches both sides version 3 and reactions arrive and confirm over the
-/// simulated relay.
+/// reactions arrive and confirm over the simulated relay.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn internet_only_features_and_reactions_arrive() {
+async fn internet_only_reactions_arrive() {
     use crate::internet::service::chat_relay::{Mock, settings};
     use crate::node::tests::internet_chat::{now, services_at};
 
@@ -689,24 +665,6 @@ async fn internet_only_features_and_reactions_arrive() {
     )
     .await;
 
-    // Both sides learn version 3 via `Features` over the simulated relay.
-    let learned = timeout(Duration::from_secs(12), async {
-        while !a.node().state.peer_takes_new_forms(b.id)
-            || !b.node().state.peer_takes_new_forms(a.id)
-        {
-            let _ = a.node().features_tick().await;
-            let _ = b.node().features_tick().await;
-            sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await;
-    assert!(
-        learned.is_ok(),
-        "both peers should learn version 3 over internet (a={}, b={})",
-        a.node().state.peer_version(b.id),
-        b.node().state.peer_version(a.id)
-    );
-
     // B reacts to A's text over the internet only; A shows it and B's pending row confirms.
     b.node()
         .reaction_set(a.id, text_ab, false, 2)
@@ -745,8 +703,8 @@ async fn internet_only_features_and_reactions_arrive() {
     b.stop().await;
 }
 
-/// E-117: no reaction or `Features` leaves over the internet after blocking the contact or
-/// with internet chat turned off.
+/// E-117: no reaction leaves over the internet after blocking the contact or with internet
+/// chat turned off.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn internet_direct_sends_stop_after_block_or_internet_off() {
     use crate::internet::service::chat_relay::{Mock, settings};
@@ -790,16 +748,10 @@ async fn internet_direct_sends_stop_after_block_or_internet_off() {
         "setup back confirmed",
     )
     .await;
-    teach3(&a, b.id);
-    teach3(&b, a.id);
 
-    // 1. Internet chat off: neither Features nor a reaction queues or leaves.
+    // 1. Internet chat off: no reaction queues or leaves.
     sa.stop().await;
     let events_off = relays[0].events.lock().unwrap().len();
-    forget_version(&a, b.id);
-    a.node().state.features.mark_answered(b.id);
-    assert_eq!(a.node().features_tick().await.unwrap(), 0);
-    teach3(&a, b.id);
     a.node().reaction_set(b.id, text_ab, true, 3).await.unwrap();
     sleep(Duration::from_millis(200)).await;
     assert!(a.node().state.internet_sends(now()).is_empty());
@@ -820,6 +772,7 @@ async fn internet_direct_sends_stop_after_block_or_internet_off() {
         .seal(
             b.key,
             Payload::Text {
+                sent_at_ms: 0,
                 reply: None,
                 text: "x".into(),
             },
@@ -856,13 +809,12 @@ async fn internet_direct_sends_stop_after_block_or_internet_off() {
         "direct send guard rejects after block"
     );
     let events_blocked = relays[0].events.lock().unwrap().len();
-    assert_eq!(a.node().features_tick().await.unwrap(), 0);
     assert_eq!(a.node().reactions_tick().await.unwrap(), 0);
     sa.sync().await.unwrap();
     assert_eq!(
         relays[0].events.lock().unwrap().len(),
         events_blocked,
-        "blocked contact gets no Features or reaction over the relay"
+        "blocked contact gets no reaction over the relay"
     );
 
     // Unblock, then turn internet chat off: direct guard rejects again.

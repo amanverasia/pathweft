@@ -22,7 +22,6 @@ async fn a_newer_text_whose_pause_ends_first_does_not_overtake_the_older_ones() 
             via: b_addr,
             expected_peer: None,
         }];
-        config.protected_links = true;
     })
     .await;
     let release = a.pause_outbox_worker().await;
@@ -44,7 +43,6 @@ async fn a_newer_text_whose_pause_ends_first_does_not_overtake_the_older_ones() 
             via: a_addr,
             expected_peer: None,
         }];
-        config.protected_links = true;
     })
     .await;
     release.notify_one();

@@ -293,7 +293,7 @@ internal class BleCentral(
             when (result) {
                 is BleDialResult.Connected -> {
                     val socket = result.socket
-                    val mode = BleLinkMode.Protected(adapterSocketPath, null)
+                    val mode = BleLinkMode(adapterSocketPath, null)
                     val attached = linkTable.attach(socket, mode, BleLinkBudgets.Origin.DIALLED) { _, stays ->
                         onDialledLinkClosed(gen, attempt.key, stays)
                     }

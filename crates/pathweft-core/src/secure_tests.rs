@@ -57,6 +57,7 @@ impl Pair {
 
 fn inner(text: &str) -> Inner {
     Inner::Text {
+        sent_at_ms: 0,
         id: Uuid::new_v4(),
         text: text.into(),
         reply: None,
@@ -383,6 +384,7 @@ fn secure_header_must_parse_and_the_ciphertext_must_hold_a_tag() {
 fn decode_secure_refuses_other_payloads_and_round_trips_a_header() {
     assert!(
         Payload::Text {
+            sent_at_ms: 0,
             reply: None,
             text: "x".into()
         }
@@ -412,6 +414,7 @@ fn the_largest_text_with_the_largest_header_still_seals_and_opens() {
         .parse()
         .unwrap();
     let message = Inner::AppText {
+        sent_at_ms: 0,
         id: Uuid::new_v4(),
         channel,
         text: "\u{1}".repeat(MAX_TEXT_BYTES),
@@ -455,6 +458,7 @@ fn the_largest_text_with_the_largest_header_still_seals_and_opens() {
 fn inner_is_strict_json_with_text_rules() {
     let id = Uuid::new_v4();
     let text = Inner::Text {
+        sent_at_ms: 0,
         id,
         text: "hello".into(),
         reply: None,
@@ -463,26 +467,46 @@ fn inner_is_strict_json_with_text_rules() {
     assert_eq!(Inner::from_bytes(&bytes).unwrap(), text);
     assert_eq!(
         std::str::from_utf8(&bytes).unwrap(),
-        format!("{{\"kind\":\"text\",\"id\":\"{id}\",\"text\":\"hello\"}}")
+        format!(
+            "{{\"id\":\"{id}\",\"kind\":\"text\",\"sent_at_ms\":0,\"text\":\"hello\",\"version\":{FORMAT}}}"
+        )
     );
     let app = Inner::AppText {
+        sent_at_ms: 0,
         id,
         channel: "org.example.chat".parse().unwrap(),
         text: "hi".into(),
     };
     assert_eq!(Inner::from_bytes(&app.to_bytes().unwrap()).unwrap(), app);
     let parse = |value: serde_json::Value| Inner::from_bytes(value.to_string().as_bytes());
-    assert!(parse(json!({"kind":"text","id":id,"text":"x"})).is_ok());
+    assert!(
+        parse(json!({"version":FORMAT,"kind":"text","id":id,"text":"x","sent_at_ms":0})).is_ok()
+    );
+    // No version reads as older (0); any other version is a mismatch.
+    assert!(matches!(
+        parse(json!({"kind":"text","id":id,"text":"x","sent_at_ms":0})),
+        Err(Error::FormatMismatch(0))
+    ));
+    assert!(matches!(
+        parse(json!({"version":1,"kind":"text","id":id,"text":"x","sent_at_ms":0})),
+        Err(Error::FormatMismatch(1))
+    ));
+    assert!(matches!(
+        parse(json!({"version":FORMAT + 1,"kind":"text","id":id,"text":"x","sent_at_ms":0})),
+        Err(Error::FormatMismatch(3))
+    ));
     for bad in [
-        json!({"kind":"text","id":id,"text":"x","extra":1}),
-        json!({"kind":"text","id":Uuid::nil(),"text":"x"}),
-        json!({"kind":"text","id":id,"text":""}),
-        json!({"kind":"text","id":id,"text":"x".repeat(MAX_TEXT_BYTES + 1)}),
-        json!({"kind":"text","id":id}),
-        json!({"kind":"app_text","id":id,"text":"x"}),
-        json!({"kind":"app_text","id":id,"channel":"Bad","text":"x"}),
-        json!({"kind":"receipt","id":id,"text":"x"}),
-        json!({"id":id,"text":"x"}),
+        json!({"version":FORMAT,"kind":"text","id":id,"text":"x","sent_at_ms":0,"extra":1}),
+        json!({"version":FORMAT,"kind":"text","id":Uuid::nil(),"text":"x","sent_at_ms":0}),
+        json!({"version":FORMAT,"kind":"text","id":id,"text":"","sent_at_ms":0}),
+        json!({"version":FORMAT,"kind":"text","id":id,"text":"x".repeat(MAX_TEXT_BYTES + 1),"sent_at_ms":0}),
+        json!({"version":FORMAT,"kind":"text","id":id,"sent_at_ms":0}),
+        json!({"version":FORMAT,"kind":"text","id":id,"text":"x"}),
+        json!({"version":FORMAT,"kind":"app_text","id":id,"text":"x","sent_at_ms":0}),
+        json!({"version":FORMAT,"kind":"app_text","id":id,"channel":"Bad","text":"x","sent_at_ms":0}),
+        json!({"version":FORMAT,"kind":"receipt","id":id,"text":"x"}),
+        json!({"version":FORMAT,"id":id,"text":"x","sent_at_ms":0}),
+        json!({"version":"2","kind":"text","id":id,"text":"x","sent_at_ms":0}),
     ] {
         assert!(parse(bad.clone()).is_err(), "{bad}");
     }
@@ -491,6 +515,7 @@ fn inner_is_strict_json_with_text_rules() {
     // to_bytes refuses what from_bytes would refuse.
     assert!(
         Inner::Text {
+            sent_at_ms: 0,
             id: Uuid::nil(),
             text: "x".into(),
             reply: None,
@@ -500,6 +525,7 @@ fn inner_is_strict_json_with_text_rules() {
     );
     assert!(
         Inner::Text {
+            sent_at_ms: 0,
             id,
             text: String::new(),
             reply: None,
@@ -509,6 +535,7 @@ fn inner_is_strict_json_with_text_rules() {
     );
     assert!(
         Inner::Text {
+            sent_at_ms: 0,
             id,
             text: "x".repeat(MAX_TEXT_BYTES + 1),
             reply: None,
@@ -522,10 +549,12 @@ fn inner_is_strict_json_with_text_rules() {
 fn inner_converts_to_and_from_text_payloads_only() {
     let id = Uuid::new_v4();
     let text = Payload::Text {
+        sent_at_ms: 0,
         reply: None,
         text: "a".into(),
     };
     let app = Payload::AppText {
+        sent_at_ms: 0,
         channel: "org.example.chat".parse().unwrap(),
         text: "b".into(),
     };
@@ -562,6 +591,7 @@ fn check_inner_id_no_longer_ties_the_inner_id_to_the_envelope_but_refuses_nil() 
     assert!(check_inner_id(&message).is_ok());
     for nil in [
         Inner::Text {
+            sent_at_ms: 0,
             id: Uuid::nil(),
             text: "x".into(),
             reply: None,
@@ -624,18 +654,18 @@ fn receipts_and_requests_are_strict_inner_messages_without_an_id_of_their_own() 
     }
     assert_eq!(
         std::str::from_utf8(&Inner::Receipt { message_id: id }.to_bytes().unwrap()).unwrap(),
-        format!("{{\"kind\":\"receipt\",\"message_id\":\"{id}\"}}")
+        format!("{{\"kind\":\"receipt\",\"message_id\":\"{id}\",\"version\":{FORMAT}}}")
     );
     let parse = |value: serde_json::Value| Inner::from_bytes(value.to_string().as_bytes());
     for kind in ["receipt", "receipt_request"] {
-        assert!(parse(json!({"kind":kind,"message_id":id})).is_ok());
+        assert!(parse(json!({"version":FORMAT,"kind":kind,"message_id":id})).is_ok());
         for bad in [
-            json!({"kind":kind,"message_id":Uuid::nil()}),
-            json!({"kind":kind}),
-            json!({"kind":kind,"message_id":"not a uuid"}),
-            json!({"kind":kind,"message_id":id,"id":id}),
-            json!({"kind":kind,"message_id":id,"text":"x"}),
-            json!({"kind":kind,"message_id":id,"extra":1}),
+            json!({"version":FORMAT,"kind":kind,"message_id":Uuid::nil()}),
+            json!({"version":FORMAT,"kind":kind}),
+            json!({"version":FORMAT,"kind":kind,"message_id":"not a uuid"}),
+            json!({"version":FORMAT,"kind":kind,"message_id":id,"id":id}),
+            json!({"version":FORMAT,"kind":kind,"message_id":id,"text":"x"}),
+            json!({"version":FORMAT,"kind":kind,"message_id":id,"extra":1}),
         ] {
             assert!(parse(bad.clone()).is_err(), "{bad}");
         }
@@ -668,16 +698,14 @@ fn session_ack_is_a_strict_payload_free_inner_message() {
     assert_eq!(ack.clone().into_payload(), None);
     assert!(check_inner_id(&ack).is_ok());
     let bytes = ack.to_bytes().unwrap();
-    assert_eq!(
-        std::str::from_utf8(&bytes).unwrap(),
-        r#"{"kind":"session_ack"}"#
-    );
+    let expected = format!("{{\"kind\":\"session_ack\",\"version\":{FORMAT}}}");
+    assert_eq!(std::str::from_utf8(&bytes).unwrap(), expected);
     assert_eq!(Inner::from_bytes(&bytes).unwrap(), Inner::SessionAck {});
     let parse = |value: serde_json::Value| Inner::from_bytes(value.to_string().as_bytes());
     for bad in [
-        json!({"kind":"session_ack","id":Uuid::new_v4()}),
-        json!({"kind":"session_ack","message_id":Uuid::new_v4()}),
-        json!({"kind":"session_ack","extra":1}),
+        json!({"version":FORMAT,"kind":"session_ack","id":Uuid::new_v4()}),
+        json!({"version":FORMAT,"kind":"session_ack","message_id":Uuid::new_v4()}),
+        json!({"version":FORMAT,"kind":"session_ack","extra":1}),
     ] {
         assert!(parse(bad.clone()).is_err(), "{bad}");
     }
@@ -764,11 +792,13 @@ fn a_full_size_text_with_a_reply_grows_by_exactly_the_reply_link() {
     let (id, to) = (Uuid::new_v4(), Uuid::new_v4());
     let text = "a".repeat(MAX_TEXT_BYTES);
     let plain = Inner::Text {
+        sent_at_ms: 0,
         id,
         text: text.clone(),
         reply: None,
     };
     let replied = Inner::Text {
+        sent_at_ms: 0,
         id,
         text,
         reply: Some(ReplyRef { to, mine: true }),
@@ -787,22 +817,26 @@ fn a_full_size_text_with_a_reply_grows_by_exactly_the_reply_link() {
 }
 
 #[test]
-fn replies_reactions_and_features_round_trip_and_0_3_22_refuses_each_new_form() {
+fn replies_and_reactions_round_trip() {
     let (id, to) = (Uuid::new_v4(), Uuid::new_v4());
 
     // A text without a reply is byte-for-byte the 0.3.22 form (no `reply` key at all).
     let plain = Inner::Text {
+        sent_at_ms: 0,
         id,
         text: "hello".into(),
         reply: None,
     };
     assert_eq!(
         std::str::from_utf8(&plain.to_bytes().unwrap()).unwrap(),
-        format!("{{\"kind\":\"text\",\"id\":\"{id}\",\"text\":\"hello\"}}")
+        format!(
+            "{{\"id\":\"{id}\",\"kind\":\"text\",\"sent_at_ms\":0,\"text\":\"hello\",\"version\":{FORMAT}}}"
+        )
     );
 
     // A reply names only the original's id and whose it was.
     let reply = Inner::Text {
+        sent_at_ms: 0,
         id,
         text: "answer".into(),
         reply: Some(ReplyRef { to, mine: true }),
@@ -815,6 +849,7 @@ fn replies_reactions_and_features_round_trip_and_0_3_22_refuses_each_new_form() 
     // A reply to the nil id, or with an extra field, is refused.
     assert!(
         Inner::Text {
+            sent_at_ms: 0,
             id,
             text: "x".into(),
             reply: Some(ReplyRef {
@@ -912,56 +947,6 @@ fn replies_reactions_and_features_round_trip_and_0_3_22_refuses_each_new_form() 
     ] {
         assert!(bad.to_bytes().is_err());
     }
-
-    // Features announces the sender's version; it has no id of its own.
-    let features = Inner::Features { version: 3 };
-    assert_eq!(
-        Inner::from_bytes(&features.to_bytes().unwrap()).unwrap(),
-        features
-    );
-    assert_eq!(features.id(), None);
-    assert_eq!(features.clone().into_payload(), None);
-    assert!(Inner::Features { version: 0 }.to_bytes().is_err());
-    let mut bad = serde_json::to_value(&features).unwrap();
-    bad["extra"] = json!(1);
-    assert!(Inner::from_bytes(bad.to_string().as_bytes()).is_err());
-
-    // A copy of the 0.3.22 `Inner` (same deny-unknown-fields rules, no new forms) refuses
-    // every new form whole, and still reads a plain text.
-    #[derive(Deserialize)]
-    #[allow(dead_code)]
-    #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-    enum OldInner {
-        Text { id: Uuid, text: String },
-        Receipt { message_id: Uuid },
-        ReceiptRequest { message_id: Uuid },
-        SessionAck {},
-    }
-    for new in [
-        reply.to_bytes().unwrap(),
-        Inner::Reaction {
-            id,
-            to,
-            mine: true,
-            emoji: 1,
-            n: 1,
-        }
-        .to_bytes()
-        .unwrap(),
-        Inner::GroupReaction {
-            id,
-            group_id: identity(3).id(),
-            to: target,
-            emoji: 1,
-            n: 1,
-        }
-        .to_bytes()
-        .unwrap(),
-        features.to_bytes().unwrap(),
-    ] {
-        assert!(serde_json::from_slice::<OldInner>(&new).is_err());
-    }
-    assert!(serde_json::from_slice::<OldInner>(&plain.to_bytes().unwrap()).is_ok());
 }
 
 // ---- seal_with_id ----------------------------------------------------------------------------
@@ -971,6 +956,7 @@ fn seal_with_id_uses_the_given_id_and_refuses_nil() {
     let (a, b) = (identity(1), identity(2));
     let id = Uuid::new_v4();
     let payload = Payload::Text {
+        sent_at_ms: 0,
         reply: None,
         text: "named".into(),
     };

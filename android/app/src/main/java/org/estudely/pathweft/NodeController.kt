@@ -30,11 +30,6 @@ object NodeController {
     /** Link reports must not wait behind sends, and must not run on Bluetooth threads. */
     private val linkWorker = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
         Thread(task, "pathweft-live-links").apply { isDaemon = true } }
-    private val liveLinks = LiveLinks { request ->
-        try { linkWorker.execute { native("request", JSONObject().put("command", request.command)
-            .put("address", request.address).also { json -> request.kind?.let { json.put("kind", it) } }) } }
-        catch (_: RejectedExecutionException) { }
-    }
     private lateinit var internetNetwork: InternetNetwork
     /** E-18: the phone's Wi-Fi, for the node to find the Pathweft devices there. Requests go with the link reports. */
     private lateinit var lan: LanWatch
@@ -46,20 +41,6 @@ object NodeController {
     private lateinit var wifiDirect: WifiDirectTransport
     private var nativeFailure: String? = null
     private val history = EventHistory()
-    /** Old 0.3.26 card adds: public key to contact node ID, until first authenticated traffic or deletion. */
-    private val legacyMarks by lazy {
-        LegacyOneSidedStore(object : KeyValueStore {
-            private val prefs get() = app.getSharedPreferences("legacy_one_sided", 0)
-            override fun getString(key: String, default: String?): String? = prefs.getString(key, default)
-            @android.annotation.SuppressLint("ApplySharedPref")
-            override fun putString(key: String, value: String): Boolean = prefs.edit().putString(key, value).commit()
-            @android.annotation.SuppressLint("ApplySharedPref")
-            override fun putStrings(entries: Map<String, String>): Boolean =
-                prefs.edit().apply { entries.forEach { (k, v) -> putString(k, v) } }.commit()
-        })
-    }
-    @Volatile internal var legacyOneSidedMarks: Map<String, String> = emptyMap()
-        private set
     /** Completed local pairings kept in memory until Done or until the screen is left; never on disk. */
     @Volatile internal var recentCompleted: List<RecentCompleted> = emptyList()
         private set
@@ -112,7 +93,7 @@ object NodeController {
         if (::app.isInitialized) return
         app = context.applicationContext as Application
         directory = File(app.filesDir, "pathweft").absolutePath
-        bluetooth = BleTransport(app, liveLinks, ::bluetoothLimits)
+        bluetooth = BleTransport(app, ::bluetoothLimits)
         app.registerActivityLifecycleCallbacks(InternetResume)
         internetNetwork = InternetNetwork(app, linkWorker) { native("internet_network", it) }
         lan = LanWatch(app, LanRequests { request ->
@@ -129,13 +110,19 @@ object NodeController {
             pauseAware = { onPaused -> wifiAware.pauseForWifiDirect(onPaused) },
             resumeAware = { wifiAware.resumeFromWifiDirect() },
         )
+        // Clean break (E-132): before any saved preference or store is read.
+        val startedFresh = SavedState.prepare(app)
+        if (startedFresh) {
+            runCatching { ChatNotifications.clear(app, invitation = true) }
+            runCatching { ChatNotifications.clear(app, invitation = false) }
+            // The connected notice names the old contact in its title and PendingIntent.
+            runCatching { ChatNotifications.cancelPendingConnected(app) }
+            runCatching { ChatNotifications.cancelPendingReady(app) }
+        }
         GroupActionsNames.load(app)
         CheckPrefs.init(app)
-        legacyOneSidedMarks = legacyMarks.load()
         worker.submit {
             val prefs = securePrefs()
-            // Until E-1 the app kept the ids of unconfirmed messages itself; the node's inbox row has the flag now.
-            prefs.edit().remove("unconfirmed_ids").apply()
             restartState = RestartUiState.fromJson(prefs.getString("restart_ui", null))
             loadIdentity()
             // A deletion that a stop of the app cut short: the app's own part now, the node's at the next start.
@@ -189,8 +176,6 @@ object NodeController {
     private fun identitySnapshot() = JSONObject(publicIdentity.toString()).put("running", false)
 
     private fun securePrefs() = app.getSharedPreferences("secure_sessions", 0)
-
-    private fun mailboxPrefs() = app.getSharedPreferences("mailbox_labels", 0)
 
     private fun centralPrefs() = app.getSharedPreferences("central", 0)
 
@@ -365,28 +350,6 @@ object NodeController {
         return byKey
     }
 
-    /**
-     * Once per start: hand the contact-to-label map older builds kept in preferences to the node,
-     * then delete it. The node is the only keeper of that map from then on. Keeps the saved map
-     * when the node refuses it, so it can be tried again.
-     */
-    private fun handOverLegacyLabelMap() {
-        val raw = mailboxPrefs().getString("mapping", null)
-        val statusRes = native("request", JSONObject().put("command", "status"))
-        val client = if (statusRes.optBoolean("ok")) statusRes.getJSONObject("result").optJSONObject("mailbox_client") else null
-        val relayKey = client?.takeIf { it.optBoolean("configured") && it.optBoolean("redeemed") }
-            ?.optJSONObject("relay")?.optString("public_key", "")?.takeIf { it.isNotEmpty() }
-        when (val plan = MailboxLabelStore.handOver(raw, relayKey, keyToIdMap())) {
-            MailboxLabelStore.HandOver.None, MailboxLabelStore.HandOver.Wait -> {}
-            MailboxLabelStore.HandOver.Discard -> mailboxPrefs().edit().remove("mapping").commit()
-            is MailboxLabelStore.HandOver.Send -> {
-                val res = native("request", JSONObject().put("command", "mailbox_import_contact_labels")
-                    .put("labels", MailboxLabelStore.entriesJson(plan.byId)))
-                if (res.optBoolean("ok")) mailboxPrefs().edit().remove("mapping").commit()
-            }
-        }
-    }
-
     private fun resolveKeys(keys: JSONArray): List<ContactChoices.Entry> {
         val out = ArrayList<ContactChoices.Entry>(keys.length())
         for (index in 0 until keys.length()) {
@@ -529,7 +492,6 @@ object NodeController {
                 val extra = completedKey?.let { ContactSaveRow(it, null, contactSaved = false) }
                 runCatching { runPairSavingPass(extra) }
             }
-            runCatching { clearLegacyOneSidedForEvents(events) }
             // Notification work is best-effort. Never turn a successful network call into an error.
             if (running && events != null && events.length() > 0) {
                 val extras = runCatching { chats.onEvents(publicIdentity.getString("id"), events) }
@@ -668,40 +630,6 @@ object NodeController {
         }
     }
 
-    private fun markLegacyOneSidedNow(publicKey: String, contact: String, alreadyContact: Boolean) {
-        if (publicKey.isEmpty()) return
-        val events = synchronized(history) { history.all() }
-        val next = OneSidedMarks.withMark(legacyOneSidedMarks, publicKey, contact, alreadyContact, events)
-        if (next == legacyOneSidedMarks) return
-        if (legacyMarks.write(next)) {
-            legacyOneSidedMarks = next
-            pairRevision++
-        }
-    }
-
-    private fun clearLegacyOneSidedForEvents(events: JSONArray?) {
-        val current = legacyOneSidedMarks
-        if (current.isEmpty() || events == null || events.length() == 0) return
-        val next = OneSidedMarks.clearedBy(current, events)
-        if (next == current) return
-        if (legacyMarks.write(next)) {
-            legacyOneSidedMarks = next
-            pairRevision++
-        }
-    }
-
-    private fun clearLegacyOneSided(publicKey: String? = null, contact: String? = null) {
-        val current = legacyOneSidedMarks
-        val next = OneSidedMarks.remove(current,
-            publicKeys = setOfNotNull(publicKey?.takeIf { it.isNotEmpty() }),
-            contacts = setOfNotNull(contact?.takeIf { it.isNotEmpty() }))
-        if (next.size == current.size) return
-        if (legacyMarks.write(next)) {
-            legacyOneSidedMarks = next
-            pairRevision++
-        }
-    }
-
     /**
      * Saves every finishing/completed local row with `contact_saved:false` and then calls
      * `pair_saved` for it. Runs on the worker. Never calls `pair_saved` before a save succeeded;
@@ -779,17 +707,8 @@ object NodeController {
     @Volatile internal var internet = InternetModel()
         private set
     private val internetPrefs get() = app.getSharedPreferences("internet", 0)
-    // Only for pending operations left by older installations.
-    private fun retryInternet(key: String, action: String) {
-        val payload = JSONObject().put("public_key", key)
-        val result = if (action == "unblock") native("internet_contact_unblock", payload)
-            else native("internet_contact_revoke", payload.put("block", action == "block"))
-        if (result.optBoolean("ok")) internetPrefs.edit().remove("pending:$key").apply()
-    }
 
     private fun startInternet() {
-        for ((key, value) in internetPrefs.all) if (key.startsWith("pending:"))
-            retryInternet(key.removePrefix("pending:"), value.toString())
         internetNetwork.setEnabled(true)
     }
 
@@ -1636,7 +1555,6 @@ object NodeController {
      * ends when all of it was done.
      */
     private fun finishDeletion(id: String, key: String, node: Boolean = true): DeletionEnd {
-        clearLegacyOneSided(publicKey = key, contact = id)
         SafetyCodeMarks.remove(app, id)
         ChatNotifications.cancelPendingConnected(app)
         val apps = try { AppAccess.removeContact(app, id) } catch (_: Exception) { -1 }
@@ -1675,7 +1593,6 @@ object NodeController {
         val wasRunning = running
         val bluetoothWanted = bluetooth.wanted()
         if (wasRunning) {
-            liveLinks.setEnabled(false)
             lan.setEnabled(false)
             internetNetwork.setEnabled(false)
             wifiAware.setEnabled(false, null)
@@ -1698,7 +1615,6 @@ object NodeController {
                 nearbyAsksSupported = null
                 nearbyAsksLoadedRev = -1L
                 nearbyAsksCheckedAt = 0L
-                handOverLegacyLabelMap()
                 // The sync may take back the label of a contact who left the settings: only once they are on disk.
                 if (saved) syncMailboxLabelsIfActive()
             }
@@ -1735,9 +1651,7 @@ object NodeController {
 
     /** The Bluetooth start that fits the running node. Only protected links may dial other phones (E-40, D-49). */
     private fun bleStart(central: Boolean) = BleStart(
-        if (snapshot.optBoolean("protected_links", false))
-            BleLinkMode.Protected(File(directory, "adapter.sock").absolutePath)
-        else BleLinkMode.Legacy(snapshot.getString("listen").substringAfterLast(':').toInt()), central)
+        BleLinkMode(File(directory, "adapter.sock").absolutePath), central)
 
     /** The network started again, with other settings or by itself. Bluetooth goes on as the owner left it. */
     private fun listenAgain() {
@@ -1775,9 +1689,6 @@ object NodeController {
                         loadIdentity()
                         try { AppAccess.setAsideForOldIdentity(app, folder) }
                         catch (error: Exception) { result.put("approvals_note", error.message ?: "App approvals were not set aside") }
-                        mailboxPrefs().getString("mapping", null)?.let { oldMapping ->
-                            mailboxPrefs().edit().putString("set_aside_$folder", oldMapping).remove("mapping").apply()
-                        }
                     }
                     moved
                 }
@@ -1806,7 +1717,7 @@ object NodeController {
                             NearbyAskBridge.saver(app).clear()
                         }
                         // Apps uninstalled while the network was stopped (or before the process started).
-                        if (running) { pairSetOwnNameNow(); startInternet(); applyRemovedApps(); handOverLegacyLabelMap(); runCatching { finishDeletions() } }
+                        if (running) { pairSetOwnNameNow(); startInternet(); applyRemovedApps(); runCatching { finishDeletions() } }
                         // E-121: after every node start, save and acknowledge any pairing rows the app never saved.
                         if (running) runCatching { runPairSavingPass() }
                         // A start gives refused internet contact saves another try (review D-78 L2).
@@ -1814,8 +1725,7 @@ object NodeController {
                     }).also { if (running) asked?.let(::comeBack) }
                 "apply_removed_apps" -> applyRemovedApps()
                 "stop" -> {
-                    liveLinks.setEnabled(false)
-                    lan.setEnabled(false)
+                            lan.setEnabled(false)
                     internetNetwork.setEnabled(false)
                     wifiAware.setEnabled(false, null)
                     wifiDirect.setEnabled(false, null)
@@ -1916,15 +1826,7 @@ object NodeController {
                         ?: error("Configure or redeem a mailbox relay first")
                     native("request", JSONObject(payload.toString()).put("command", operation).put("relay", relay))
                 }
-                "add_contact" -> {
-                    val key = payload.getString("public_key")
-                    addContact(key).also { response ->
-                        if (response.optBoolean("ok") && payload.optBoolean("legacy_one_sided")) {
-                            val added = response.optJSONObject("result")?.optBoolean("added", true) != false
-                            markLegacyOneSidedNow(key, payload.optString("contact"), alreadyContact = !added)
-                        }
-                    }
-                }
+                "add_contact" -> addContact(payload.getString("public_key"))
                 // Owner, 20 Dec 2026 (D-78): a contact connected over the internet is saved once active. Checked again here,
                 // after any delete or block queued before it, so a withdrawn binding is never saved back.
                 "save_internet_contact" -> saveInternetContact(payload.getString("public_key"))
@@ -2007,7 +1909,6 @@ object NodeController {
                 else -> JSONObject().put("ok", false).put("error", "Unknown operation")
             }
             val savedSettings = JSONObject(settings())
-            liveLinks.setEnabled(NodeSwitches.liveLinksEnabled(running, savedSettings))
             lan.setEnabled(NodeSwitches.lanEnabled(running, savedSettings))
             syncWifiAware(savedSettings)
             syncWifiDirect(savedSettings)

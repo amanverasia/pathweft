@@ -3,6 +3,7 @@
 //! race loser. Child of the slice 3a `secure` tests, so it reuses their fixtures; see
 //! `docs/sessions.md` and `docs/forward-secrecy-spec.md`.
 use super::*;
+use pathweft_core::link::LinkAuthConfig;
 
 // ----- fixtures -------------------------------------------------------------------------------
 
@@ -51,16 +52,30 @@ impl Capture {
         let frames: Arc<Mutex<Vec<Envelope>>> = Arc::default();
         let sink = frames.clone();
         let task = tokio::spawn(async move {
+            let mut links = tokio::task::JoinSet::new();
             loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    return;
-                };
-                let sink = sink.clone();
-                tokio::spawn(async move {
-                    if let Ok(envelope) = wire::read::<Envelope, _>(&mut stream).await {
-                        sink.lock().unwrap().push(envelope);
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else {
+                            return;
+                        };
+                        let sink = sink.clone();
+                        links.spawn(async move {
+                            let Ok(mut link) =
+                                ProtectedStream::accept_responder(stream, LinkAuthConfig::anonymous(None))
+                                    .await
+                            else {
+                                return;
+                            };
+                            while let Ok(Some(bytes)) = link.recv_data().await {
+                                if let Ok(envelope) = serde_json::from_slice::<Envelope>(&bytes) {
+                                    sink.lock().unwrap().push(envelope);
+                                }
+                            }
+                        });
                     }
-                });
+                    Some(_) = links.join_next(), if !links.is_empty() => {}
+                }
             }
         });
         Self { frames, task }
@@ -413,7 +428,7 @@ async fn the_real_receipt_query_of_a_secure_entry_is_answered_with_the_stored_re
     assert_eq!(counter(&b, "undecryptable"), 0);
     // The query was a ratchet message, not a plain request: B read it as such.
     let file: Value = serde_json::from_slice(&raw_state(&a, "outbox")).unwrap();
-    assert_eq!(file["version"], 7);
+    assert_eq!(file["version"], storage::version::OUTBOX);
     // The conversation carries on.
     deliver(&b, &a, "still fine").await;
     deliver(&a, &b, "and again").await;
@@ -664,7 +679,7 @@ async fn when_no_receipt_comes_back_the_eleventh_text_after_940_is_refused_at_95
         .prepare_text(
             b.id,
             b.key,
-            Payload::text("the eleventh".into(), None),
+            Payload::text("the eleventh".into(), None, 0),
             &Destination::Direct,
         )
         .await;
@@ -1146,7 +1161,7 @@ async fn a_receive_between_the_encrypt_and_the_failure_prevents_the_rollback() {
         .prepare_text(
             b.id,
             b.key,
-            Payload::text("prepared, never sent".into(), None),
+            Payload::text("prepared, never sent".into(), None, 0),
             &Destination::Direct,
         )
         .await
@@ -1446,10 +1461,25 @@ async fn a_mailbox_entrys_repeated_receipt_query_goes_plain_and_a_lost_answer_is
     a.stop().await;
     let sink = tokio::net::TcpListener::bind(a.addr).await.unwrap();
     let sink = tokio::spawn(async move {
-        while let Ok((mut stream, _)) = sink.accept().await {
-            tokio::spawn(async move {
-                let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
-            });
+        let mut links = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                accepted = sink.accept() => {
+                    let Ok((stream, _)) = accepted else {
+                        return;
+                    };
+                    links.spawn(async move {
+                        let Ok(mut link) =
+                            ProtectedStream::accept_responder(stream, LinkAuthConfig::anonymous(None))
+                                .await
+                        else {
+                            return;
+                        };
+                        while let Ok(Some(_)) = link.recv_data().await {}
+                    });
+                }
+                Some(_) = links.join_next(), if !links.is_empty() => {}
+            }
         }
     });
     b.stop().await;
@@ -1515,6 +1545,7 @@ async fn an_inner_message_with_another_id_than_its_envelope_is_accepted_and_stor
     let (a, b) = secure_pair().await;
     let (outer, inner_id) = (Uuid::new_v4(), Uuid::new_v4());
     let plaintext = Inner::Text {
+        sent_at_ms: 0,
         id: inner_id,
         text: "a re-sent message".into(),
         reply: None,
@@ -1538,7 +1569,7 @@ async fn an_inner_message_with_another_id_than_its_envelope_is_accepted_and_stor
     );
     assert_eq!(read(&b, inner_id).await["text"], "a re-sent message");
     let raw = serde_json::from_slice::<Value>(&raw_state(&b, "inbox")).unwrap();
-    assert_eq!(raw["version"], 5, "a record with a message_id is version 5");
+    assert_eq!(raw["version"], storage::version::INBOX);
     assert_eq!(raw["messages"][0]["message_id"], json!(inner_id));
     assert_eq!(raw["messages"][0]["packet"]["id"], json!(outer));
     let unknown = b
@@ -1578,7 +1609,7 @@ async fn an_inner_text_with_a_nil_id_is_malformed_and_saves_nothing() {
     let (a, b) = secure_pair().await;
     start_by_hand(&a, &b).await;
     // Valid JSON of the right shape, but a nil id: `Inner::to_bytes` would refuse to build it.
-    let plaintext = json!({"kind":"text","id":Uuid::nil(),"text":"nil id"}).to_string();
+    let plaintext = json!({"version":pathweft_core::FORMAT,"kind":"text","id":Uuid::nil(),"text":"nil id","sent_at_ms":0}).to_string();
     let envelope = seal_by_hand(&a, &b, plaintext.as_bytes(), Uuid::new_v4()).await;
     let (before_sessions, before_inbox) = (session_bytes(&b, a.id), raw_state(&b, "inbox"));
     inject(&b, &envelope).await.unwrap();
@@ -1599,6 +1630,7 @@ async fn two_deliveries_of_one_inner_id_under_different_envelopes_give_one_recor
     let (a, b) = secure_pair().await;
     let inner_id = Uuid::new_v4();
     let plaintext = Inner::Text {
+        sent_at_ms: 0,
         id: inner_id,
         text: "once only".into(),
         reply: None,
@@ -1684,6 +1716,7 @@ async fn an_outbox_entry_with_a_message_id_is_queried_and_confirmed_by_the_inner
     start_by_hand(&a, &b).await;
     let (outer, inner_id) = (Uuid::new_v4(), Uuid::new_v4());
     let plaintext = Inner::Text {
+        sent_at_ms: 0,
         id: inner_id,
         text: "queued under another envelope id".into(),
         reply: None,
@@ -1703,7 +1736,7 @@ async fn an_outbox_entry_with_a_message_id_is_queried_and_confirmed_by_the_inner
                 &state.identity,
                 envelope,
                 inner_id,
-                &Payload::text("queued under another envelope id".into(), None),
+                &Payload::text("queued under another envelope id".into(), None, 0),
                 60_000,
                 outbox::now_ms().unwrap(),
                 None,

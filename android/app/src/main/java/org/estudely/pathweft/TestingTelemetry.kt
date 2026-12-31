@@ -813,7 +813,7 @@ internal object TestingTelemetry {
         val switches = JSONObject()
             .put("network", NodeController.running || PathweftService.active)
             .put("internet", internet.enabled)
-            .put("protected_links", NodeSwitches.protectedLinks(settings))
+            .put("protected_links", true)
             .put("forward_secrecy", NodeSwitches.forwardSecrecy(settings))
             .put("start_by_itself", StartByItself.on(context))
             .put("direct_trial", DirectTrial.shown && DirectCheck.statusNow().on)

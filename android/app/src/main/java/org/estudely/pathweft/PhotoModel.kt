@@ -14,7 +14,7 @@ import java.util.Locale
 
 /** One photo's place: sending or receiving, waiting, done, or refused, in the words of section 7. */
 internal enum class PhotoStatus {
-    SENDING, WAITING_NEAR, SENT, NOT_SENT_OLDER, NOT_SENT_NO_ROOM, NOT_SENT_EXPIRED, NOT_SENT_REFUSED,
+    SENDING, WAITING_NEAR, SENT, NOT_SENT_NO_ROOM, NOT_SENT_EXPIRED, NOT_SENT_REFUSED,
     RECEIVING, PAUSED_OUT_OF_REACH, RECEIVED, FAILED_RECEIVE, FAILED_ASK_AGAIN, FAILED_SPACE_FULL, CANNOT_SHOW,
 }
 
@@ -26,12 +26,7 @@ internal data class ItemCanSend(
     val kinds: List<String>,
     val nodeOk: Boolean = true,
     val nodeReason: String? = null,
-    /** Personal chat: `yes`, `no` or `unknown`; null for a group. */
-    val peer: String? = null,
     val nearby: Boolean = false,
-    val membersYes: Int = 0,
-    val membersNo: Int = 0,
-    val membersUnknown: Int = 0,
     val membersNearby: Int = 0,
     val group: Boolean = false,
 )
@@ -62,6 +57,8 @@ internal data class PhotoItem(
     val durationMs: Long = 0,
     /** The row's `created_ms`: when the photo stands in the chat's order (review point 1). */
     val createdMs: Long = 0,
+    /** The row's `sent_at_ms`: the sender's time when Send was pressed; 0 when absent or out of limits. */
+    val sentAtMs: Long = 0,
     /** The row's `thumbnail_ready`: no picture bytes may be read before it is true (point 9). */
     val thumbnailReady: Boolean = true,
 ) {
@@ -73,7 +70,7 @@ internal data class PhotoItem(
 
 /** The words of the photo screens, from `res/values/photos.xml`. */
 internal enum class PhotoMsg {
-    ADD_PHOTO, SENDING, WAITS_NEAR_YOU, WAITS_NEAR_EACH_OTHER, SENT, SENT_TO_N_OF_M, NOT_SENT_OLDER, NOT_SENT_NO_ROOM,
+    ADD_PHOTO, SENDING, WAITS_NEAR_YOU, WAITS_NEAR_EACH_OTHER, SENT, SENT_TO_N_OF_M, NOT_SENT_NO_ROOM,
     NOT_SENT_ROOM_FULL_FOR_YOU, NOT_SENT_AFTER_7_DAYS, NOT_SENT, RECEIVING, PAUSED_OUT_OF_REACH, RECEIVED,
     FAILED_RECEIVE, FAILED_ASK_AGAIN, FAILED_SPACE_FULL, QUEUE_FULL, SPACE_FULL, CANNOT_SHOW, RETRY, PREVIEW_DETAILS, PREVIEW_WAITS_NEAR, SEND, CANCEL, COULD_NOT_SAVE, COULD_NOT_DELETE,
     SAVE_TO_GALLERY, SAVED_TO_GALLERY, DELETE, DELETE_ASK_TITLE, DELETE_ASK_BODY, CLOSE, ZOOM,
@@ -95,7 +92,6 @@ internal val PHOTO_STRINGS: Map<PhotoMsg, Int> = mapOf(
     PhotoMsg.COULD_NOT_DELETE to R.string.photo_could_not_delete,
     PhotoMsg.QUEUE_FULL to R.string.photo_queue_full,
     PhotoMsg.SPACE_FULL to R.string.photo_space_full,
-    PhotoMsg.NOT_SENT_OLDER to R.string.photo_not_sent_older,
     PhotoMsg.NOT_SENT_NO_ROOM to R.string.photo_not_sent_no_room,
     PhotoMsg.NOT_SENT_ROOM_FULL_FOR_YOU to R.string.photo_not_sent_room_full_for_you,
     PhotoMsg.NOT_SENT_AFTER_7_DAYS to R.string.photo_not_sent_after_7_days,
@@ -176,7 +172,6 @@ internal object PhotoModel {
         PhotoStatus.WAITING_NEAR -> texts.text(PhotoMsg.WAITS_NEAR_EACH_OTHER)
         PhotoStatus.SENT -> if (item.recipientsTotal > 0 && item.sentCount in 0 until item.recipientsTotal)
             texts.text(PhotoMsg.SENT_TO_N_OF_M, item.sentCount, item.recipientsTotal) else texts.text(PhotoMsg.SENT)
-        PhotoStatus.NOT_SENT_OLDER -> texts.text(PhotoMsg.NOT_SENT_OLDER)
         PhotoStatus.NOT_SENT_NO_ROOM -> texts.text(PhotoMsg.NOT_SENT_NO_ROOM, item.peerName)
         PhotoStatus.NOT_SENT_EXPIRED -> texts.text(PhotoMsg.NOT_SENT_AFTER_7_DAYS)
         PhotoStatus.NOT_SENT_REFUSED -> texts.text(PhotoMsg.NOT_SENT)
@@ -189,6 +184,25 @@ internal object PhotoModel {
         PhotoStatus.CANNOT_SHOW -> texts.text(PhotoMsg.CANNOT_SHOW)
     }
 
+    /**
+     * The line under a photo as its bubble shows it: the status words with the sending time before them, in the
+     * words and limits of a text bubble (the sender's time, plus "arrived" when it came 5 minutes or later).
+     */
+    fun bubbleLine(item: PhotoItem, texts: PhotoTexts, times: ChatTimes, nowMs: Long, chatTexts: ChatTexts): String {
+        val status = statusLine(item, texts)
+        val sent = item.sentAtMs.takeIf { it > 0 }
+        val shownAt = sent ?: item.createdMs
+        val time = if (shownAt > 0) chatShortTime(shownAt, times, nowMs, chatTexts) else ""
+        val arrived = if (sent != null && item.createdMs - sent >= 300_000L)
+            chatTexts.text(ChatMsg.SENT_ARRIVED, time, chatArrivalTime(item.createdMs, sent, times, nowMs, chatTexts))
+            else time
+        return when {
+            arrived.isEmpty() -> status
+            status.isEmpty() -> arrived
+            else -> chatTexts.text(ChatMsg.TIME_AND_STATUS, arrived, status)
+        }
+    }
+
     /** One recipient's line in a group photo's details, with the personal words for that member. */
     fun memberLine(member: PhotoMember, texts: PhotoTexts): String {
         val name = member.member
@@ -197,7 +211,6 @@ internal object PhotoModel {
             "waiting" -> "$name: ${texts.text(PhotoMsg.WAITS_NEAR_EACH_OTHER)}"
             "sent", "received" -> "$name: ${texts.text(PhotoMsg.SENT)}"
             "failed" -> when (member.reason) {
-                "old_app" -> "$name: ${texts.text(PhotoMsg.NOT_SENT_OLDER)}"
                 "no_room" -> "$name: ${texts.text(PhotoMsg.NOT_SENT_NO_ROOM, name)}"
                 "expired" -> "$name: ${texts.text(PhotoMsg.NOT_SENT_AFTER_7_DAYS)}"
                 else -> "$name: ${texts.text(PhotoMsg.NOT_SENT)}"
@@ -212,7 +225,6 @@ internal object PhotoModel {
         own && state == "waiting" -> PhotoStatus.WAITING_NEAR
         own && state == "sending" -> PhotoStatus.SENDING
         own && state == "sent" -> PhotoStatus.SENT
-        own && state == "failed" && reason == "old_app" -> PhotoStatus.NOT_SENT_OLDER
         own && state == "failed" && reason == "no_room" -> PhotoStatus.NOT_SENT_NO_ROOM
         own && state == "failed" && reason == "expired" -> PhotoStatus.NOT_SENT_EXPIRED
         own && state == "failed" -> PhotoStatus.NOT_SENT_REFUSED
@@ -239,7 +251,6 @@ internal object PhotoModel {
             error.startsWith("item_queue_full") -> texts.text(PhotoMsg.QUEUE_FULL)
             error.startsWith("item_space_full") -> texts.text(PhotoMsg.SPACE_FULL)
             error.startsWith("item_too_large") -> texts.text(PhotoMsg.TOO_LARGE)
-            error.startsWith("item_old_app") -> texts.text(PhotoMsg.NOT_SENT_OLDER)
             else -> texts.text(PhotoMsg.NOT_SENT)
         }
     }
@@ -300,19 +311,7 @@ internal object PhotoModel {
      * branch can merge early without anyone seeing it (task point 4; contract `item_can_send`).
      */
     fun photoButtonVisible(canSend: ItemCanSend?, kind: String = "photo"): Boolean =
-        canSend != null && kind in canSend.kinds && canSend.nodeOk && sendAllowed(canSend)
-
-    /** True when this chat takes no photos because the other app, or every other member's, is known to be older. */
-    fun needsUpdate(canSend: ItemCanSend?, kind: String = "photo"): Boolean = canSend != null && kind in canSend.kinds &&
-        if (canSend.group) canSend.membersNo > 0 && canSend.membersYes + canSend.membersUnknown == 0
-        else canSend.peer == "no"
-
-    /** Sending is refused only for a known-older peer, or a group with nobody who may be sent to (contract). */
-    fun sendAllowed(canSend: ItemCanSend?): Boolean = when {
-        canSend == null -> false
-        canSend.group -> canSend.membersYes + canSend.membersUnknown > 0
-        else -> canSend.peer != "no"
-    }
+        canSend != null && kind in canSend.kinds && canSend.nodeOk
 
     // The picker and Save routes by Android version (section 7). Pure: the caller passes what Build reports.
 
@@ -462,8 +461,6 @@ internal class FakePhotoNode(var photosEnabled: Boolean = false, var nearby: Boo
         if (!photosEnabled) return ItemCanSend(kinds = emptyList(), group = group)
         return ItemCanSend(
             kinds = listOf("photo"), group = group,
-            peer = if (group) null else "unknown",
-            membersYes = 0, membersNo = 0, membersUnknown = if (group) 1 else 0,
             nearby = nearby, membersNearby = if (nearby && group) 1 else 0,
         )
     }
@@ -477,8 +474,10 @@ internal class FakePhotoNode(var photosEnabled: Boolean = false, var nearby: Boo
         if (!photosEnabled || kind != "photo") return null
         if (data.size !in 1..PhotoLimits.MAX_PHOTO_BYTES || thumbnail.size !in 1..PhotoLimits.THUMB_MAX_BYTES) return null
         val id = "fake-${++nextId}"
+        val now = System.currentTimeMillis()
         val item = PhotoItem(id, mine = true, peerName = peerId, status = PhotoStatus.SENDING,
-            percent = 0, width = width, height = height, bytesVersion = 1, kind = kind)
+            percent = 0, width = width, height = height, bytesVersion = 1, kind = kind,
+            createdMs = now, sentAtMs = now)
         items += Stored(item, thumbnail.copyOf(), data.copyOf())
         sentThumbs += thumbnail.copyOf()
         sentData += data.copyOf()

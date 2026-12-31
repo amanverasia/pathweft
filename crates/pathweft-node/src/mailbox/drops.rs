@@ -16,7 +16,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-const DROPS_VERSION: u8 = 3;
+const DROPS_VERSION: u8 = storage::version::MAILBOX_DROPS;
 /// The same bound applies to both legacy and compact documents.
 pub(super) const MAX_DROPS_FILE_BYTES: usize = 128 * 1024;
 
@@ -207,8 +207,12 @@ impl DropStore {
         let mut learned = BTreeMap::new();
         let mut suppressed = Vec::new();
         if let Some(raw) = stored {
-            let file: DropsFile = if raw["version"].as_u64() == Some(u64::from(DROPS_VERSION)) {
+            {
                 let file: CompactFile = serde_json::from_value(raw)?;
+                ensure!(
+                    file.version == DROPS_VERSION,
+                    "unsupported mailbox drop-off file version"
+                );
                 ordering_lost = file.ordering_lost;
                 let mut unpacked = DropsFile {
                     version: file.version,
@@ -235,59 +239,49 @@ impl DropStore {
                         unpacked.suppressed.push(contact);
                     }
                 }
-                unpacked
-            } else {
-                let file: DropsFile = serde_json::from_value(raw)?;
-                ensure!(
-                    file.version == 2
-                        || (file.version == 1
-                            && file.learned.is_empty()
-                            && file.suppressed.is_empty()),
-                    "unsupported mailbox drop-off file version"
-                );
-                file
-            };
-            ensure!(file.owner == owner, "{}", storage::OLDER_IDENTITY);
-            Self::check_capacity(max_drops, &file.drops, &file.learned, &file.suppressed)?;
-            for (contact, record) in &file.learned {
-                ensure!(
-                    *contact != owner
-                        && !record.id.is_nil()
-                        && record.digest.len() == 64
-                        && record.digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-                        && record.secure_envelope.is_none_or(|id| !id.is_nil()),
-                    "invalid learned mailbox ordering record"
-                );
-                if let Some((relay, label)) = record.target {
-                    Self::check(
-                        &DropTarget {
-                            contact: *contact,
-                            relay,
-                            label,
-                        },
-                        owner,
-                    )?;
+                let file = unpacked;
+                ensure!(file.owner == owner, "{}", storage::OLDER_IDENTITY);
+                Self::check_capacity(max_drops, &file.drops, &file.learned, &file.suppressed)?;
+                for (contact, record) in &file.learned {
                     ensure!(
-                        relay.public_key.node_id() != *contact,
-                        "invalid learned mailbox relay"
+                        *contact != owner
+                            && !record.id.is_nil()
+                            && record.digest.len() == 64
+                            && record.digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+                            && record.secure_envelope.is_none_or(|id| !id.is_nil()),
+                        "invalid learned mailbox ordering record"
                     );
+                    if let Some((relay, label)) = record.target {
+                        Self::check(
+                            &DropTarget {
+                                contact: *contact,
+                                relay,
+                                label,
+                            },
+                            owner,
+                        )?;
+                        ensure!(
+                            relay.public_key.node_id() != *contact,
+                            "invalid learned mailbox relay"
+                        );
+                    }
                 }
-            }
-            ensure!(
-                !file.suppressed.contains(&owner),
-                "cannot suppress own mailbox"
-            );
-            learned = file.learned;
-            suppressed = file.suppressed;
-            for target in file.drops {
-                Self::check(&target, owner)?;
                 ensure!(
-                    !drops
-                        .iter()
-                        .any(|known: &DropTarget| known.contact == target.contact),
-                    "duplicate mailbox drop-off contact"
+                    !file.suppressed.contains(&owner),
+                    "cannot suppress own mailbox"
                 );
-                drops.push(target);
+                learned = file.learned;
+                suppressed = file.suppressed;
+                for target in file.drops {
+                    Self::check(&target, owner)?;
+                    ensure!(
+                        !drops
+                            .iter()
+                            .any(|known: &DropTarget| known.contact == target.contact),
+                        "duplicate mailbox drop-off contact"
+                    );
+                    drops.push(target);
+                }
             }
         }
         storage::discard_private_temporary(&path, owner, MAX_DROPS_FILE_BYTES)?;
@@ -732,9 +726,10 @@ mod tests {
         // Another identity, a newer version and corrupt text are refused, untouched.
         assert!(DropStore::open(&control, a).is_err());
         let mut doc: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-        doc["version"] = serde_json::json!(4);
+        doc["version"] = serde_json::json!(99);
         fs::write(&file, serde_json::to_vec(&doc).unwrap()).unwrap();
         assert!(DropStore::open(&control, owner).is_err());
+        assert_eq!(fs::read(&file).unwrap(), serde_json::to_vec(&doc).unwrap());
         fs::write(&file, b"{not json").unwrap();
         assert!(DropStore::open(&control, owner).is_err());
         assert_eq!(fs::read(&file).unwrap(), b"{not json");
@@ -912,7 +907,7 @@ mod tests {
     }
 
     #[test]
-    fn contact_mailbox_legacy_drop_files_and_guarded_commit() {
+    fn contact_mailbox_drop_targets_and_guarded_commit() {
         let dir = Dir(std::env::temp_dir().join(format!("pw-drops-{}", Uuid::new_v4())));
         storage::private_directory(&dir.0).unwrap();
         let control = dir.0.join("c.sock");
@@ -920,43 +915,29 @@ mod tests {
         let peer = Identity::generate().unwrap().id();
         let saved = target(peer);
         let path = storage::state_path(&control, ".mailbox-drops.json").unwrap();
-        let mut legacy = DropsFile {
-            version: 1,
-            owner,
-            drops: vec![saved],
-            learned: BTreeMap::new(),
-            suppressed: Vec::new(),
-        };
-        let write_legacy = |file: &DropsFile| {
-            storage::write_private_state(
-                &path,
-                owner,
-                &serde_json::to_vec(file).unwrap(),
-                MAX_DROPS_FILE_BYTES,
-            )
-            .unwrap()
-        };
-        write_legacy(&legacy);
+        let mut store = DropStore::open(&control, owner).unwrap();
+        store.set(saved).unwrap();
         assert_eq!(
             DropStore::open(&control, owner).unwrap().get(&peer),
             Some(saved)
         );
         let secure_id = Uuid::new_v4();
-        legacy.version = 2;
-        legacy.learned.insert(
-            peer,
-            Learned {
-                id: secure_id,
-                seq: 1,
-                digest: hex::encode([1; 32]),
-                target: None,
-                secure_envelope: Some(Uuid::new_v4()),
-                secure_label: None,
-            },
-        );
-        write_legacy(&legacy);
+        store
+            .accept(
+                peer,
+                VerifiedContactMailbox {
+                    id: secure_id,
+                    seq: 1,
+                    digest: [1; 32],
+                    target: None,
+                },
+                Some(Label {
+                    ratchet_pub: [0xab; 32],
+                    n: 1,
+                }),
+            )
+            .unwrap();
         let before = fs::read(&path).unwrap();
-        let mut store = DropStore::open(&control, owner).unwrap();
         let id = Uuid::new_v4();
         assert!(
             !store

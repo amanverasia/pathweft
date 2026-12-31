@@ -9,11 +9,9 @@ const RULE: &str = "public_relay is for dedicated relay devices only";
 fn folder() -> TestDirectory {
     let directory = TestDirectory(PathBuf::from(format!("/tmp/pw-test-{}", Uuid::new_v4())));
     storage::private_directory(&directory.0).unwrap();
-    storage::save_identity(
-        &directory.0.join("identity.json"),
-        &Identity::generate().unwrap(),
-    )
-    .unwrap();
+    let identity = Identity::generate().unwrap();
+    storage::save_identity(&directory.0.join("identity.json"), &identity).unwrap();
+    storage::start_fresh_node_stores(&directory.0.join("control.sock"), identity.id()).unwrap();
     directory
 }
 
@@ -36,7 +34,7 @@ fn config(directory: &TestDirectory, contacts: Vec<PublicKey>, public_relay: boo
         feeds: None,
         forward_secrecy: false,
         strict_contacts: Vec::new(),
-        protected_links: false,
+
         public_relay,
         adapter_socket: None,
         nearby: false,
@@ -402,7 +400,7 @@ async fn a_public_relay_counts_saved_key_decisions_and_refuses_an_unreadable_sto
     let identity = storage::load_identity(&directory.0.join("identity.json")).unwrap();
     let id = |seed: u8| hex::encode([seed; 32]);
     let store = serde_json::to_vec(&json!({
-        "version": 1, "owner": identity.id(), "reservations": {},
+        "version": storage::version::ADMISSION, "owner": identity.id(), "reservations": {},
         "decisions": [{"group": id(1), "old": id(2), "new": id(3), "event": id(4),
                        "outcome": "rejected"}],
     }))
@@ -564,7 +562,7 @@ fn write_receipts(directory: &TestDirectory, entries: usize) {
         })
         .collect();
     let bytes = serde_json::to_vec(&json!({
-        "version": 1, "owner": identity.id(), "entries": rows,
+        "version": storage::version::GROUP_RECEIPTS, "owner": identity.id(), "entries": rows,
     }))
     .unwrap();
     storage::write_private_state(&receipts_file(directory), identity.id(), &bytes, 1 << 20)

@@ -4,12 +4,11 @@
 //! The node talks to such a peer only over a Protected Link it has dialled itself, and only about
 //! one exact group. Three rules keep this narrow.
 //!
-//! 1. **Protected Links must be on.** A personal Protected Link is anonymous. Two nodes that share
+//! 1. **Over Protected Links only.** A personal Protected Link is anonymous. Two nodes that share
 //!    a group prove who they are with a short signed *capability*, sent over the link and signed
 //!    over a value unique to that link (`LinkBinding`). The receiver records, in memory and for
 //!    that one link, which peer proved which group. A proof replayed on another link, or by a
-//!    peer who is not the named member, fails. With Protected Links off there is no group-only
-//!    exchange at all.
+//!    peer who is not the named member, fails.
 //! 2. **One gate.** `scoped_authorized` answers: is this peer, right now, a current member of this
 //!    group, with the owner a current member too, not blocked, not a pinned contact, not a pending
 //!    or rejected replacement? It is asked before anything is queued, before each send, at each
@@ -74,11 +73,11 @@ struct ScopedHello {
 
 impl State {
     /// True for a sender that is not a pinned contact but is a current member of a group this node
-    /// holds, on a node that has Protected Links on. Such a sender's packets take the group-only
+    /// holds. Such a sender's packets take the group-only
     /// path; anyone else is a stranger and gets the ordinary refusal. It runs on every inbound
     /// frame, so it looks at the contact map under the read guard and copies nothing.
     pub(super) fn is_scoped_sender(&self, source: &NodeId) -> bool {
-        if !self.protected_links || self.public_relay {
+        if self.public_relay {
             return false;
         }
         // Lock order: contacts, then the groups' known state (inside `group_only_key`).
@@ -92,10 +91,6 @@ impl State {
 
     /// The one gate for group-only exchange. Returns the peer's exact checked identity.
     pub(super) fn scoped_authorized(&self, group: NodeId, peer: NodeId) -> Result<PublicKey> {
-        ensure!(
-            self.protected_links,
-            "group-only exchange needs Protected Links"
-        );
         ensure!(!self.public_relay, "a public relay keeps no groups");
         ensure!(!self.is_blocked(&peer), "contact is blocked");
         let contacts = self.contacts.read().unwrap();
@@ -148,9 +143,7 @@ impl State {
     pub(super) fn scoped_status(&self) -> Value {
         let pairs = self.scoped_routes.pairs();
         let routes = pairs.len();
-        let exchange = if !self.protected_links {
-            "protected_links_required"
-        } else if routes == 0 {
+        let exchange = if routes == 0 {
             // Receiving is opt-in per peer through `group route`, so with no route the node
             // accepts nothing from a group-only peer.
             "no_routes"
@@ -1115,7 +1108,7 @@ impl State {
         group: NodeId,
         removed: &[NodeId],
     ) -> BTreeMap<NodeId, (SocketAddr, PublicKey)> {
-        if !self.protected_links || self.public_relay {
+        if self.public_relay {
             return BTreeMap::new();
         }
         let proved = self.scoped_live.proved.lock().unwrap();
@@ -1203,8 +1196,8 @@ impl State {
         let sent = async {
             let (via, key) = notice.context("the member has not proved the group on a link")?;
             ensure!(
-                self.protected_links && !self.public_relay,
-                "group-only exchange needs Protected Links"
+                !self.public_relay,
+                "a public relay does not exchange group-only traffic"
             );
             ensure!(!self.is_blocked(&peer), "contact is blocked");
             ensure!(
@@ -1292,7 +1285,9 @@ impl State {
             self.groups.group_only_key(owner, peer, &contacts)
         }
         .context("sender is not a group member")?;
-        let payload = self.identity.open_authenticated(key, packet)?;
+        let Some(payload) = self.open_incoming(key, packet)? else {
+            return Ok(());
+        };
         // Tests only: a build from before step 3b cannot parse the support signal's packet kind,
         // so it refuses the frame here, before any counter or state changes.
         #[cfg(test)]
@@ -1347,7 +1342,14 @@ impl State {
                 // Already proven on this link: a repeat changes nothing and counts nothing.
                 return Ok(());
             }
-            scoped.verify_payload_on_link(key, owner, link.binding())?;
+            match scoped.verify_payload_on_link(key, owner, link.binding()) {
+                Ok(_) => {}
+                Err(CoreError::FormatMismatch(supplied)) => {
+                    self.note_format(peer, supplied);
+                    return Ok(());
+                }
+                Err(error) => return Err(error.into()),
+            }
             match link.prove(group, peer, key) {
                 Proof::Conflict => return drop("link_proof_conflict"),
                 Proof::Repeat => return Ok(()),
@@ -1378,8 +1380,14 @@ impl State {
         if link.proven(group) != Some(key) {
             return drop("unproven_link");
         }
-        let Some(payload) = scoped.verify_payload(key, owner)? else {
-            return Ok(());
+        let payload = match scoped.verify_payload(key, owner) {
+            Ok(Some(payload)) => payload,
+            Ok(None) => return Ok(()),
+            Err(CoreError::FormatMismatch(supplied)) => {
+                self.note_format(peer, supplied);
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
         };
         match payload {
             // The support signal for group messages, plain and signed. It is handled here, before
@@ -1542,6 +1550,15 @@ impl State {
         #[cfg(not(test))]
         let legacy = false;
         let reject = |plaintext: &[u8]| {
+            match Inner::format_of(plaintext) {
+                Ok(version) => {
+                    self.note_format(peer, version);
+                    if version != FORMAT {
+                        return true;
+                    }
+                }
+                Err(_) => return scoped.verify_inner(plaintext).is_err(),
+            }
             scoped.verify_inner(plaintext).is_err()
                 || (legacy
                     && Inner::from_authenticated_bytes(plaintext)
@@ -1778,8 +1795,8 @@ impl State {
                 (packet.id, Payload::ReceiptRequest { message_id })
             }
             Inner::SessionAck {} => return Ok(()),
-            // Step R1: reactions and features are not handled yet; ignore, never error.
-            Inner::Reaction { .. } | Inner::GroupReaction { .. } | Inner::Features { .. } => {
+            // Group reactions are ignored on the group-only path; never an error.
+            Inner::Reaction { .. } | Inner::GroupReaction { .. } => {
                 return Ok(());
             }
             // Item offers/wants over the scoped session (step P4): the ratchet
@@ -1795,6 +1812,7 @@ impl State {
                 piece_count,
                 hash,
                 expiry_ms,
+                sent_at_ms,
                 key: piece_key,
                 photo,
                 voice,
@@ -1814,6 +1832,7 @@ impl State {
                         piece_count,
                         hash,
                         expiry_ms,
+                        sent_at_ms,
                         key: piece_key,
                         photo,
                         voice,

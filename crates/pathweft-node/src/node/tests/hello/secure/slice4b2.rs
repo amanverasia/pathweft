@@ -439,8 +439,17 @@ async fn a4_unknown_inner_kind_is_ignored_without_reset() {
     let (a, b) = secure_pair().await;
     establish(&a, &b).await;
 
-    let future_inner =
-        seal_by_hand(&a, &b, br#"{"kind":"future_control_msg"}"#, Uuid::new_v4()).await;
+    let future_inner = seal_by_hand(
+        &a,
+        &b,
+        format!(
+            r#"{{"version":{},"kind":"future_control_msg"}}"#,
+            pathweft_core::FORMAT
+        )
+        .as_bytes(),
+        Uuid::new_v4(),
+    )
+    .await;
     inject(&b, &future_inner).await.unwrap();
     wait_event(&b, "undecryptable", 1).await;
     assert_eq!(

@@ -30,7 +30,7 @@ use pathweft_core::group::{Item, MessageId};
 use pathweft_core::{GroupMessageCapability, GroupMessageCopy, GroupMessageReceipt};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 mod catchup;
 mod scoped_path;
@@ -115,44 +115,32 @@ pub(super) enum OutboxEdit {
     Forget,
 }
 
-/// What the node has learned about a contact's support for group messages (GM-R7, step 4 §4.1):
-/// the negotiated minimum supported version (0 none, 1 live only, 2 catch-up), remembered in
-/// memory only. A restart asks again.
+/// What the node has learned about a group-only member's readiness for group messages (D-46):
+/// an answer to a challenge sent in the same group, remembered in memory only. No version.
 #[derive(Default)]
 struct Support {
-    version: u8,
+    ready: bool,
     outstanding: Option<(Uuid, Instant)>,
     last_probe: Option<Instant>,
 }
 
 impl Support {
-    /// An authenticated answer matching the live challenge: single use. The negotiated minimum
-    /// version is stored per pinned peer or per scoped pair.
-    fn accept(&mut self, capability: &GroupMessageCapability, announced: u8) -> bool {
+    /// An authenticated answer matching the live challenge: single use.
+    fn accept(&mut self, capability: &GroupMessageCapability) -> bool {
         let Some((challenge, at)) = self.outstanding else {
             return false;
         };
-        if capability.version == 0
-            || challenge != capability.challenge
-            || at.elapsed() > PROBE_LIFETIME
-        {
+        if challenge != capability.challenge || at.elapsed() > PROBE_LIFETIME {
             return false;
         }
         self.outstanding = None;
-        // The negotiated version is the lower of the two, exactly as answered. The live
-        // row is overwritten with it, as before the saved store existed (third review,
-        // item 2): a peer that now answers lower is believed lower this run. Only the
-        // saved store never goes down (`raise_*` there keeps the higher of saved and live).
-        self.version = announced.min(capability.version);
+        self.ready = true;
         true
     }
 
-    /// A new challenge, unless a v2 peer is already known or one went out recently. A known v1
-    /// peer is re-probed for v2 on an eligible readiness trigger (§4.1): the old Boolean
-    /// short-circuit would suppress that probe. STEP4A-QUESTION: the owner-requested recheck
-    /// named there has no owner command or request shape in the design yet.
-    fn probe(&mut self, announced: u8) -> Option<Uuid> {
-        if self.version >= announced
+    /// A new challenge, unless one went out recently or the member already answered.
+    fn probe(&mut self) -> Option<Uuid> {
+        if self.ready
             || self
                 .last_probe
                 .is_some_and(|at| at.elapsed() < PROBE_INTERVAL)
@@ -163,44 +151,6 @@ impl Support {
         self.outstanding = Some((challenge, Instant::now()));
         self.last_probe = Some(Instant::now());
         Some(challenge)
-    }
-
-    /// A fresh challenge even when this version is already known: step R2 re-asks a peer whose
-    /// proof of version 3 has gone stale, so a peer that went back to an older app is found out
-    /// before a reply or reaction goes to it in the new form. The spacing rule is the same as
-    /// `probe`.
-    fn reprobe(&mut self, announced: u8) -> Option<Uuid> {
-        if self
-            .last_probe
-            .is_some_and(|at| at.elapsed() < PROBE_INTERVAL)
-        {
-            return None;
-        }
-        let _ = announced;
-        let challenge = Uuid::new_v4();
-        self.outstanding = Some((challenge, Instant::now()));
-        self.last_probe = Some(Instant::now());
-        Some(challenge)
-    }
-
-    /// A probe is outstanding or was asked within the spacing interval: its answer is still
-    /// coming, so step R2's tick must not spend a session step on a `Features` message that
-    /// the answer would make unnecessary (and that would shift exact ratchet counts in
-    /// session tests). Internet-only contacts never probe, so they are not held back.
-    fn probe_recent(&self) -> bool {
-        self.outstanding
-            .is_some_and(|(_, at)| at.elapsed() <= PROBE_LIFETIME)
-            || self
-                .last_probe
-                .is_some_and(|at| at.elapsed() < PROBE_INTERVAL)
-    }
-
-    fn live_supported(&self) -> bool {
-        self.version >= 1
-    }
-
-    fn catchup_supported(&self) -> bool {
-        self.version >= 2
     }
 }
 
@@ -347,13 +297,6 @@ pub(super) struct Runtime {
     // Matching this process's last commit checks for rollback since that
     // commit. It cannot rule out number reuse before this process started.
     committed_numbers: Mutex<VecDeque<(NodeId, u64)>>,
-    support: Mutex<HashMap<NodeId, Support>>,
-    /// What peers can do, remembered on disk (`peer_features.rs`, step T3); seeded at startup so
-    /// a restart does not ask again. `None` until the node attaches it.
-    peer_features: Mutex<Option<Arc<crate::peer_features::PeerFeatures>>>,
-    /// The capability version this node announces in probes and answers. Production keeps
-    /// `GroupMessageCapability::VERSION`; tests change it with `set_announced_version_test`.
-    announced_version: AtomicU8,
     /// What the node has learned about a group-only member's support, per (group, peer) and apart
     /// from the contact path's per-peer state: a challenge sent in one group is answered in that
     /// group only, and support learned as a pinned contact never carries over. At most
@@ -439,13 +382,6 @@ impl Runtime {
             proof_lost: Arc::default(),
             send_commit: Arc::new(tokio::sync::Mutex::new(())),
             committed_numbers: Mutex::default(),
-            support: Mutex::new(HashMap::new()),
-            peer_features: Mutex::new(None),
-            // Step P4 raises the announced probe version to 4 (the photo
-            // feature, design section 3); peers answer min(theirs, asked), so
-            // older apps still read as their own version. `VERSION` in core
-            // stays the group-message floor every build answers for.
-            announced_version: AtomicU8::new(GroupMessageCapability::VERSION),
             scoped_support: Mutex::new(HashMap::new()),
             proof_retry: Mutex::new(HashMap::new()),
             frames: Mutex::new(HashMap::new()),
@@ -739,7 +675,6 @@ impl Runtime {
     /// without asking (a stale answer).
     #[cfg(test)]
     pub(super) fn trust_scoped_peer(&self, group: NodeId, peer: NodeId) {
-        // Tests only: live support as a pre-catch-up build would have it (version 1).
         #[cfg(test)]
         self.quiet_catchup.store(true, Ordering::Relaxed);
         self.scoped_support
@@ -747,7 +682,7 @@ impl Runtime {
             .unwrap()
             .entry((group, peer))
             .or_default()
-            .version = 1;
+            .ready = true;
     }
 
     /// Tests only: frames charged to the gate for `peer` and `group` in the last hour.
@@ -775,176 +710,23 @@ impl Runtime {
         self.catchup_wake.notify_one();
     }
 
-    pub(super) fn supports(&self, peer: NodeId) -> bool {
-        self.support
-            .lock()
-            .unwrap()
-            .get(&peer)
-            .is_some_and(Support::live_supported)
-    }
-
-    /// Read both facts under the same lock: a response consumes the challenge
-    /// and sets the version together. The last probe can still be answered.
+    /// Read the scoped readiness and whether a probe is still unanswered.
     fn catchup_support(&self, peer: NodeId, scope: Option<NodeId>) -> (bool, Option<Instant>) {
         let snapshot = |row: &Support| {
             (
-                row.catchup_supported(),
+                row.ready,
                 row.outstanding.map(|(_, sent)| sent + PROBE_LIFETIME),
             )
         };
-        match scope {
-            Some(group) => self
-                .scoped_support
-                .lock()
-                .unwrap()
-                .get(&(group, peer))
-                .map(snapshot),
-            None => self.support.lock().unwrap().get(&peer).map(snapshot),
-        }
-        .unwrap_or_default()
-    }
-
-    /// The live probe answer only (`0` = nobody answered since this start). Item
-    /// sends gate on this plus a saved version of 4+: the saved floor every
-    /// contact is seeded with (version 2) is not a probe answer, so it must not
-    /// read as "known too old" (step P4 review of the first group test).
-    pub(super) fn live_contact_version(&self, peer: NodeId) -> u8 {
-        self.support
-            .lock()
-            .unwrap()
-            .get(&peer)
-            .map_or(0, |row| row.version)
-    }
-
-    pub(super) fn live_scoped_version(&self, group: NodeId, peer: NodeId) -> u8 {
-        self.scoped_support
-            .lock()
-            .unwrap()
-            .get(&(group, peer))
-            .map_or(0, |row| row.version)
-    }
-
-    /// Tests only: pretend a live probe answered `version` for this contact.
-    #[cfg(test)]
-    pub(super) fn set_live_contact_version_for_test(&self, peer: NodeId, version: u8) {
-        let mut support = self.support.lock().unwrap();
-        let row = support.entry(peer).or_default();
-        row.version = version;
-    }
-
-    /// Confirmed v2 support with a pinned contact (needed to initiate catch-up, §4.1).
-    pub(super) fn supports_catchup(&self, peer: NodeId) -> bool {
-        self.support
-            .lock()
-            .unwrap()
-            .get(&peer)
-            .is_some_and(Support::catchup_supported)
-    }
-
-    /// Mark support from an authenticated answer matching a live challenge from this very peer.
-    /// Returns the learned version when the answer counted.
-    fn accept_response(&self, peer: NodeId, capability: &GroupMessageCapability) -> Option<u8> {
-        let mut support = self.support.lock().unwrap();
-        let row = support.get_mut(&peer)?;
-        row.accept(capability, self.announced())
-            .then_some(row.version)
-    }
-
-    /// The saved capability version for a pinned contact: the in-memory probe state (seeded
-    /// from disk at startup) and the on-disk store agree, and either alone is enough where the
-    /// store was never attached (tests). `0` when nothing was ever learned about the peer.
-    pub(super) fn contact_version(&self, peer: NodeId) -> u8 {
-        let known = self
-            .support
-            .lock()
-            .unwrap()
-            .get(&peer)
-            .map(|row| row.version)
-            .unwrap_or(0);
-        match self.peer_features() {
-            Some(features) => known.max(features.contact_version(peer)),
-            None => known,
-        }
-    }
-
-    /// Raise a contact's known version (a `Features` message, a reply or a reaction proves it):
-    /// the saved store only ever rises here. Review nit: the proof stays OUTSIDE the live
-    /// support rows — nothing except a live probe answer fills those rows, so the first group
-    /// copy after a restart still probes exactly as on main, also for a member whose version
-    /// went down. Readers that ask "what can this phone do" use `contact_version` (the higher
-    /// of saved and live).
-    pub(super) fn raise_contact_version(&self, peer: NodeId, version: u8) {
-        if version == 0 {
-            return;
-        }
-        if let Some(features) = self.peer_features() {
-            features.raise_contact(peer, version);
-        }
-    }
-
-    /// Set a contact's known version to exactly `version`, for the one downgrade path: a fresh
-    /// challenge-bound probe answer negotiated lower than what was saved.
-    pub(super) fn set_contact_version(&self, peer: NodeId, version: u8) {
-        {
-            let mut support = self.support.lock().unwrap();
-            support.entry(peer).or_default().version = version;
-        }
-        if let Some(features) = self.peer_features() {
-            features.set_contact(peer, version);
-        }
-    }
-
-    /// A fresh probe challenge for `peer` even when its version is already known (see
-    /// `Support::reprobe`).
-    /// Whether a probe for `peer` is outstanding or was asked within the spacing interval.
-    pub(super) fn probe_recent(&self, peer: NodeId) -> bool {
-        self.support
-            .lock()
-            .unwrap()
-            .get(&peer)
-            .is_some_and(|row| row.probe_recent())
-    }
-
-    pub(super) fn reprobe(&self, peer: NodeId) -> Option<Uuid> {
-        let mut support = self.support.lock().unwrap();
-        if support.len() > MAX_CONTACTS {
-            support.retain(|_, row| row.version >= 1 || row.outstanding.is_some());
-        }
-        support.entry(peer).or_default().reprobe(self.announced())
-    }
-
-    /// The capability version this node announces (`GroupMessageCapability::VERSION`).
-    pub(super) fn announced(&self) -> u8 {
-        self.announced_version.load(Ordering::Relaxed)
-    }
-
-    /// Tests only: announce a higher capability version, to exercise the saved-version store
-    /// and future features against a peer that really answers that version.
-    #[cfg(test)]
-    pub(super) fn set_announced_version_test(&self, version: u8) {
-        self.announced_version
-            .store(version.max(1), Ordering::Relaxed);
-    }
-
-    /// Attach the on-disk peer-features store. The saved versions deliberately do NOT fill
-    /// the live support rows: those rows are learned since this start only, exactly as
-    /// before the store existed, so the first group copy after a restart still sends its
-    /// probe and the answer's wake drives recovery if the peer lost its session while this
-    /// phone was away (filling the rows suppressed that probe and hung the re-encryption
-    /// test in about a third of runs). Readers that ask "what can this phone do" use
-    /// `contact_version`, the higher of saved and live.
-    pub(super) fn seed_peer_features(&self, features: Arc<crate::peer_features::PeerFeatures>) {
-        *self.peer_features.lock().unwrap() = Some(features);
-    }
-
-    /// A contact was forgotten or blocked: its in-memory support row goes too, so nothing
-    /// here remembers it until it is pinned and answers again (second review, small item).
-    pub(super) fn forget_contact_support(&self, peer: NodeId) {
-        self.support.lock().unwrap().remove(&peer);
-    }
-
-    pub(super) fn peer_features(&self) -> Option<Arc<crate::peer_features::PeerFeatures>> {
-        self.peer_features.lock().unwrap().clone()
+        scope
+            .and_then(|group| {
+                self.scoped_support
+                    .lock()
+                    .unwrap()
+                    .get(&(group, peer))
+                    .map(snapshot)
+            })
+            .unwrap_or_default()
     }
 
     /// The same for a group-only member: the answer counts only against the challenge sent for
@@ -954,11 +736,10 @@ impl Runtime {
         group: NodeId,
         peer: NodeId,
         capability: &GroupMessageCapability,
-    ) -> Option<u8> {
+    ) -> Option<()> {
         let mut support = self.scoped_support.lock().unwrap();
         let row = support.get_mut(&(group, peer))?;
-        row.accept(capability, self.announced())
-            .then_some(row.version)
+        row.accept(capability).then_some(())
     }
 
     pub(super) fn supports_scoped(&self, group: NodeId, peer: NodeId) -> bool {
@@ -966,15 +747,11 @@ impl Runtime {
             .lock()
             .unwrap()
             .get(&(group, peer))
-            .is_some_and(Support::live_supported)
+            .is_some_and(|row| row.ready)
     }
 
     pub(super) fn supports_scoped_catchup(&self, group: NodeId, peer: NodeId) -> bool {
-        self.scoped_support
-            .lock()
-            .unwrap()
-            .get(&(group, peer))
-            .is_some_and(Support::catchup_supported)
+        self.supports_scoped(group, peer)
     }
 
     /// A fresh probe challenge for the group-only member, or `None` when one went out recently
@@ -982,24 +759,18 @@ impl Runtime {
     pub(super) fn probe_scoped(&self, group: NodeId, peer: NodeId) -> Option<Uuid> {
         let mut support = self.scoped_support.lock().unwrap();
         if support.len() >= SCOPED_SUPPORT_CAP && !support.contains_key(&(group, peer)) {
-            support.retain(|_, row| row.version >= 1 || row.outstanding.is_some());
+            support.retain(|_, row| row.ready || row.outstanding.is_some());
             if support.len() >= SCOPED_SUPPORT_CAP {
                 return None;
             }
         }
-        support
-            .entry((group, peer))
-            .or_default()
-            .probe(self.announced())
+        support.entry((group, peer)).or_default().probe()
     }
 
     /// Forget what was learned about one group-only member (its scope ended).
     pub(super) fn forget_scoped_support(&self, group: NodeId, peer: NodeId) {
         self.scoped_support.lock().unwrap().remove(&(group, peer));
         self.proof_retry.lock().unwrap().remove(&(group, peer));
-        if let Some(features) = self.peer_features() {
-            features.forget_scoped(group, peer);
-        }
     }
 
     /// Keep the scoped support of the pairs `keep` says are still group-only scopes.
@@ -1012,9 +783,6 @@ impl Runtime {
             .lock()
             .unwrap()
             .retain(|(group, peer), _| keep(*group, *peer));
-        if let Some(features) = self.peer_features() {
-            features.retain_scoped(&keep);
-        }
     }
 
     /// May a group-only row ask the group network to dial again for a missing proof? At most
@@ -1038,59 +806,6 @@ impl Runtime {
         true
     }
 
-    /// A fresh probe challenge for `peer`, or `None` when one went out recently.
-    pub(super) fn probe(&self, peer: NodeId) -> Option<Uuid> {
-        let mut support = self.support.lock().unwrap();
-        if support.len() > MAX_CONTACTS {
-            support.retain(|_, row| row.version >= 1 || row.outstanding.is_some());
-        }
-        support.entry(peer).or_default().probe(self.announced())
-    }
-
-    /// Tests only: act as if `peer` had answered a capability probe.
-    #[cfg(test)]
-    pub(super) fn assume_supported(&self, peer: NodeId) {
-        // Tests only: live support as a pre-catch-up build would have it (version 1).
-        #[cfg(test)]
-        self.quiet_catchup.store(true, Ordering::Relaxed);
-        self.support
-            .lock()
-            .unwrap()
-            .entry(peer)
-            .or_default()
-            .version = 1;
-    }
-
-    /// Tests only: pretend a peer answered with an exact negotiated version (0 none, 1 live,
-    /// 2 catch-up). A zero version frees the probe path again.
-    #[cfg(test)]
-    pub(super) fn set_support_version(&self, peer: NodeId, version: u8) {
-        let mut support = self.support.lock().unwrap();
-        let row = support.entry(peer).or_default();
-        row.version = version.min(GroupMessageCapability::VERSION);
-        if version == 0 {
-            row.outstanding = None;
-            row.last_probe = None;
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn outstanding_probe_test(&self, peer: NodeId) -> Option<Uuid> {
-        let support = self.support.lock().unwrap();
-        support
-            .get(&peer)?
-            .outstanding
-            .map(|(challenge, _)| challenge)
-    }
-
-    /// Tests only: negotiate v1 with a group-only peer (an old build) without waiting for probes.
-    #[cfg(test)]
-    pub(super) fn trust_scoped_peer_v1(&self, group: NodeId, peer: NodeId) {
-        let mut support = self.scoped_support.lock().unwrap();
-        let row = support.entry((group, peer)).or_default();
-        row.version = 1;
-    }
-
     /// Tests only: is `group` marked as reconciled?
     #[cfg(test)]
     pub(super) fn is_reconciled(&self, group: NodeId) -> bool {
@@ -1100,12 +815,6 @@ impl Runtime {
     /// A forgotten group needs a fresh reconciliation if imported again.
     pub(super) fn reconciled_remove(&self, group: NodeId) {
         self.reconciled.lock().unwrap().remove(&group);
-    }
-
-    /// Tests only: does a probe answer to `peer` hold the answer slot now?
-    #[cfg(test)]
-    pub(super) fn answer_slot_taken(&self, peer: NodeId) -> bool {
-        self.answered.lock().unwrap().contains_key(&peer)
     }
 
     /// Tests only: free the answer slot of `peer`.
@@ -1343,6 +1052,10 @@ impl State {
                 "author":entry.author, "received_at_ms":entry.received_at_ms,
                 "kind":if entry.text.is_some() {"message"} else {"retracted"},
             });
+            if let Some(sent) = storage::visible_sent_at_ms(entry.sent_at_ms, entry.received_at_ms)
+            {
+                row["sent_at_ms"] = json!(sent);
+            }
             if let Some(text) = entry.text {
                 row["text"] = json!(text);
             }
@@ -1464,6 +1177,10 @@ impl State {
                 "message_id": hex::encode(entry.id), "author": entry.author,
                 "seq": entry.seq, "received_at_ms": entry.received_at_ms,
             });
+            if let Some(sent) = storage::visible_sent_at_ms(entry.sent_at_ms, entry.received_at_ms)
+            {
+                row["sent_at_ms"] = json!(sent);
+            }
             // No control rows, hidden stubs, private labels, or identity of a retracting admin.
             if let Some(text) = entry.text {
                 row["kind"] = json!("message");
@@ -1579,6 +1296,7 @@ impl State {
             "group unavailable to this app"
         );
         let state = Arc::clone(self);
+        let sent_at_ms = outbox::now_ms()?;
         // The built-in chat splits a long text (0.3.23); another app keeps the 512-byte limit.
         let own_chat = matches!(caller, GroupCaller::Host { own_chat: true, .. });
         self.groups
@@ -1637,7 +1355,9 @@ impl State {
                                 // sent (the repair queues any `finish` did not reach), so a
                                 // queue failure answers ok with `partial` = the whole count
                                 // and no `rest`.
-                                let saveds = match store.send_texts(path, env, &parts, budget)? {
+                                let saveds = match store
+                                    .send_texts(path, env, &parts, budget, sent_at_ms)?
+                                {
                                     Many::Saved(saveds) => saveds,
                                     Many::Deferred(deferred) => {
                                         return Ok(
@@ -1754,6 +1474,7 @@ impl State {
         self.ensure_not_personal("keep personal groups")?;
         let budget = gob::DeliveryBudget::new(lifetime_ms, hops)?;
         self.wait_for_numbers(group).await?;
+        let sent_at_ms = outbox::now_ms()?;
         // The owner's text over one ordinary message goes as several ordinary messages, signed
         // and queued in order under this one send lock (0.3.23).
         let ranges = if text.len() > pathweft_core::MAX_TEXT_BYTES {
@@ -1787,7 +1508,7 @@ impl State {
             .signing_job(
                 Arc::clone(&self.identity),
                 group,
-                move |store, env, path| store.send_texts(path, env, &parts, budget),
+                move |store, env, path| store.send_texts(path, env, &parts, budget, sent_at_ms),
             )
             .await?;
         let saveds = match many {
@@ -1981,9 +1702,7 @@ impl State {
     fn enqueue_locked(&self, group: NodeId, saved: &Saved, kind: OutKind) -> Result<gob::Queued> {
         let snapshot = {
             let contacts = self.contacts.read().unwrap();
-            let group_only = if !self.protected_links {
-                Err(gob::Skip::NeedsProtectedLinks)
-            } else if self.sessions.is_none() {
+            let group_only = if self.sessions.is_none() {
                 Err(gob::Skip::NeedsForwardSecrecy)
             } else {
                 Ok(())
@@ -2424,21 +2143,7 @@ impl State {
             self.groupmsg.wake.notify_one();
             return Ok(());
         }
-        // Unknown support leaves the copy queued and unsealed (GM-R7).
         let internet = self.internet_group(group, recipient);
-        if !internet && !self.groupmsg.supports(recipient) {
-            self.send_capability_probe(key, recipient).await;
-            self.with_boxes(|boxes| {
-                boxes.wait_without_support(
-                    group,
-                    &message,
-                    recipient,
-                    Reason::CapabilityUnknown,
-                    now,
-                )
-            })?;
-            return Ok(());
-        }
         if internet && matches!(phase, Phase::Recover) && !self.local_group_route(recipient) {
             return self.with_boxes(|boxes| boxes.wait_for_local_route(work, now));
         }
@@ -2447,71 +2152,6 @@ impl State {
             Phase::Write => self.group_copy_write(work, key, now).await,
             Phase::Recover => self.group_copy_recover(work, key, now).await,
         }
-    }
-
-    /// Step R2: ask again even when the peer's version is already known, because its proof may
-    /// be stale (the peer may have gone back to an older app since). Same nearby-only rule as
-    /// `send_capability_probe`.
-    /// Returns whether a probe was handed to a link.
-    pub(super) async fn send_capability_reprobe(&self, key: PublicKey, peer: NodeId) -> bool {
-        if let Some(rt) = &self.discovery {
-            let configured = self.router.lock().unwrap().next_hop(&peer).is_some();
-            if !configured
-                && self.links.group_adapter(peer).is_none()
-                && !rt.engine.lock().unwrap().has_route(peer)
-            {
-                self.discover(Input::Want { destination: peer }).await;
-                return false;
-            }
-        }
-        let Some(challenge) = self.groupmsg.reprobe(peer) else {
-            return false;
-        };
-        let Ok(mut packet) = self.identity.seal(
-            key,
-            Payload::GroupMsgCapability(GroupMessageCapability {
-                version: self.groupmsg.announced(),
-                challenge,
-                response: false,
-            }),
-        ) else {
-            return false;
-        };
-        packet.remaining_hops = pathweft_core::DEFAULT_HOPS;
-        let written = AtomicBool::new(false);
-        self.group_copy_transmit(&packet, &written).await.is_ok()
-    }
-
-    pub(super) async fn send_capability_probe(&self, key: PublicKey, peer: NodeId) {
-        // Two invitees may never have spoken to each other. If the first attempt
-        // can only start discovery, don't spend the peer's 12-second probe slot
-        // on a challenge that never leaves this device.
-        if let Some(rt) = &self.discovery {
-            let configured = self.router.lock().unwrap().next_hop(&peer).is_some();
-            if !configured
-                && self.links.group_adapter(peer).is_none()
-                && !rt.engine.lock().unwrap().has_route(peer)
-            {
-                self.discover(Input::Want { destination: peer }).await;
-                return;
-            }
-        }
-        let Some(challenge) = self.groupmsg.probe(peer) else {
-            return;
-        };
-        let Ok(mut packet) = self.identity.seal(
-            key,
-            Payload::GroupMsgCapability(GroupMessageCapability {
-                version: self.groupmsg.announced(),
-                challenge,
-                response: false,
-            }),
-        ) else {
-            return;
-        };
-        packet.remaining_hops = pathweft_core::DEFAULT_HOPS;
-        let written = AtomicBool::new(false);
-        let _ = self.group_copy_transmit(&packet, &written).await;
     }
 
     /// Both paths hold the transaction guard from this read through the seal,
@@ -2608,18 +2248,6 @@ impl State {
         let Some((wire, hops, delivery)) = self.live_copy_wire(work)? else {
             return Ok(false);
         };
-        if !self.groupmsg.supports(recipient) && !self.internet_group(group, recipient) {
-            self.with_boxes(|boxes| {
-                boxes.wait(
-                    group,
-                    &work.message,
-                    recipient,
-                    Reason::CapabilityUnknown,
-                    outbox::now_ms()?,
-                )
-            })?;
-            return Ok(false);
-        }
         let copy = GroupMessageCopy::new(delivery, group, &wire)?;
         let payload = Payload::GroupMsg(copy);
         let mut sealed = None;
@@ -2987,8 +2615,7 @@ impl State {
         // A greeting can confirm the exact contact before discovery has a route. In
         // particular, don't spend the first capability challenge on starting discovery
         // or send it through a relay when the peer is already here.
-        if self.protected_links
-            && matches!(action, Action::Drop(DropReason::NoRoute))
+        if matches!(action, Action::Drop(DropReason::NoRoute))
             && let Some((via, handle)) = self.links.group_adapter(routed.destination)
         {
             routed.remaining_hops = 0;
@@ -3022,30 +2649,19 @@ impl State {
             return Err(Reason::NoRoute);
         };
         note(Some(Left::fixed(at_ms)));
-        if self.protected_links {
-            let handle = match timeout(
-                IO_TIMEOUT,
-                self.links.ensure_hop(hop.via, hop.expected_peer),
-            )
+        let handle = match timeout(
+            IO_TIMEOUT,
+            self.links.ensure_hop(hop.via, hop.expected_peer),
+        )
+        .await
+        {
+            Ok(Ok(handle)) => handle,
+            _ => return Err(Reason::ConnectFailed),
+        };
+        admit().await?;
+        self.transmit_protected_handle_as(&routed, hop.via, false, handle, true)
             .await
-            {
-                Ok(Ok(handle)) => handle,
-                _ => return Err(Reason::ConnectFailed),
-            };
-            admit().await?;
-            self.transmit_protected_handle_as(&routed, hop.via, false, handle, true)
-                .await
-                .map_err(|_| Reason::WriteFailed)
-        } else {
-            let stream = match timeout(IO_TIMEOUT, TcpStream::connect(hop.via)).await {
-                Ok(Ok(stream)) => stream,
-                _ => return Err(Reason::ConnectFailed),
-            };
-            admit().await?;
-            self.transmit_connected_as(&routed, hop.via, false, stream, true)
-                .await
-                .map_err(|_| Reason::WriteFailed)
-        }
+            .map_err(|_| Reason::WriteFailed)
     }
 
     /// Test hook: stop a freshly sealed group copy before its write, so a test can lose the
@@ -3101,9 +2717,7 @@ impl State {
             if live.contains(&header.ratchet_pub) {
                 continue;
             }
-            if (!self.groupmsg.supports(contact) && !self.internet_group(group, contact))
-                || self.group_copy_allowed(group, contact).is_err()
-            {
+            if self.group_copy_allowed(group, contact).is_err() {
                 continue;
             }
             let Some(_transaction) = self
@@ -3213,10 +2827,7 @@ impl State {
                     self.group_message_receipt(key, group, id, None).await?;
                 }
             }
-            Payload::GroupMsgCapability(capability) => {
-                self.receive_capability(key, peer, original.id, capability)
-                    .await?;
-            }
+            Payload::GroupMsgCapability(_) => {}
             catchup @ (Payload::GroupMsgHave(_)
             | Payload::GroupMsgWant(_)
             | Payload::GroupMsgSync(_)) => {
@@ -3260,7 +2871,7 @@ impl State {
             && original.source == packet.source
             && original.destination == packet.destination
             && original.id != packet.id
-            && let Ok(inner) = self.identity.open_authenticated(key, original)
+            && let Ok(Some(inner)) = self.open_incoming(key, original)
             && is_group_family(&inner)
         {
             self.receive_group_family(key, original, inner, CatchupLane::Redelivery)
@@ -3309,8 +2920,7 @@ impl State {
                     && original.destination == packet.destination
                     && original.id != packet.id =>
             {
-                let Ok(inner @ Payload::Secure { .. }) =
-                    self.identity.open_authenticated(key, original)
+                let Ok(Some(inner @ Payload::Secure { .. })) = self.open_incoming(key, original)
                 else {
                     return Ok(false);
                 };
@@ -3474,11 +3084,12 @@ impl State {
                     StoredKind::Message | StoredKind::Retract { visible: true, .. }
                 ) && !self.is_blocked(&author)
                 {
-                    self.emit(
-                        "group_message_received",
-                        json!({"group": group, "message_id": hex::encode(message_id),
-                            "author": author, "retract": matches!(stored.kind, StoredKind::Retract { .. })}),
-                    );
+                    let mut details = json!({"group": group, "message_id": hex::encode(message_id),
+                        "author": author, "retract": matches!(stored.kind, StoredKind::Retract { .. })});
+                    if let Some(sent) = stored.sent_at_ms {
+                        details["sent_at_ms"] = json!(sent);
+                    }
+                    self.emit("group_message_received", details);
                 }
                 if let Some(conflict) = &stored.conflict
                     && !self.is_blocked(&conflict.author)
@@ -3598,84 +3209,6 @@ impl State {
             Via::Contact => self.contact(&peer).is_some(),
             Via::Scoped => self.scoped_authorized(group, peer).is_ok(),
         }
-    }
-
-    async fn receive_capability(
-        &self,
-        key: PublicKey,
-        peer: NodeId,
-        envelope: Uuid,
-        capability: GroupMessageCapability,
-    ) -> Result<()> {
-        if capability.response {
-            if let Some(version) = self.groupmsg.accept_response(peer, &capability) {
-                // Remember what this phone can do, on disk, exactly as it answered.
-                if let Some(features) = self.groupmsg.peer_features() {
-                    features.raise_contact(peer, version);
-                }
-                if version >= crate::node::items::ITEM_FEATURE_VERSION {
-                    self.item_route_found();
-                }
-                // Step R2 downgrade path: this answer matched a live challenge from this very
-                // peer, so the negotiated version is current truth. A contact saved as 3 that
-                // now negotiates lower went back to an older app: keeping 3 would send it
-                // reply and reaction forms it drops whole, losing the text. `Features`
-                // messages never lower (design section 4); only this path can. Below 3 the
-                // saved store never goes down, as on main: nothing depends on lowering it.
-                // Compare against the SAVED value: the live row never goes down on accept, and
-                // since the proof-outside-support nit it may legitimately lag the store.
-                let saved = self
-                    .groupmsg
-                    .peer_features()
-                    .map_or(0, |features| features.contact_version(peer));
-                let negotiated = self.groupmsg.announced().min(capability.version);
-                if saved >= features::FEATURES_VERSION && negotiated < saved {
-                    self.groupmsg.set_contact_version(peer, negotiated);
-                }
-                self.features_note_proof(peer);
-                self.groupmsg.wake.notify_one();
-                self.groupmsg.catchup_wake.notify_one();
-            }
-            return Ok(());
-        }
-        #[cfg(test)]
-        if self.groupmsg.mute.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        if self.public_relay {
-            return Ok(());
-        }
-        // A blocked contact still gets the answer while a group joins the two of us (D-42); with
-        // no shared group it would be a liveness oracle for someone the owner shut out.
-        if self.is_blocked(&peer) && !self.groups.shares_group(self.identity.id(), peer) {
-            self.groupmsg.refuse("probe_blocked_no_group");
-            return Ok(());
-        }
-        // A probe is sent once, in one envelope. A replay of an answered probe must not take the
-        // answer slot of the real one (finding G). Probes have their own guard: they are never
-        // put in the copy and query log, so they give no free repeat to a later frame and cannot
-        // push its entries out. An envelope is recorded only after the answer slot passed.
-        if self.groupmsg.probe_replayed(peer, envelope) {
-            self.groupmsg.refuse("replayed");
-            return Ok(());
-        }
-        if !self.groupmsg.answer_due(peer) {
-            return Ok(());
-        }
-        self.groupmsg.probe_answered(peer, envelope);
-        self.features_probed_by(peer, capability.version);
-        let mut packet = self.identity.seal(
-            key,
-            Payload::GroupMsgCapability(GroupMessageCapability {
-                version: self.groupmsg.announced().min(capability.version),
-                challenge: capability.challenge,
-                response: true,
-            }),
-        )?;
-        packet.remaining_hops = pathweft_core::DEFAULT_HOPS;
-        let written = AtomicBool::new(false);
-        let _ = self.group_copy_transmit(&packet, &written).await;
-        Ok(())
     }
 
     /// Send the transport receipt for a copy held: ratcheted when `via` names a session record
@@ -3920,6 +3453,9 @@ fn entry_row(entry: &Entry) -> Value {
         "seq": entry.seq,
         "received_at_ms": entry.received_at_ms,
     });
+    if let Some(sent) = storage::visible_sent_at_ms(entry.sent_at_ms, entry.received_at_ms) {
+        row["sent_at_ms"] = json!(sent);
+    }
     // Retracted and hidden text is never shown.
     if kind == "message"
         && let Some(text) = &entry.text

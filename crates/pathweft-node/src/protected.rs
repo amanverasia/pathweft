@@ -1158,6 +1158,8 @@ where
 pub(crate) struct LinkPool {
     identity: Arc<Identity>,
     public_relay: bool,
+    /// A node that serves a mailbox proves its identity to pinned clients too.
+    serve_mailbox: bool,
     events: EventSink,
     name: String,
     inbound: Budget,
@@ -1188,6 +1190,7 @@ impl LinkPool {
     pub(crate) fn new(
         identity: Arc<Identity>,
         public_relay: bool,
+        serve_mailbox: bool,
         events: EventSink,
         name: String,
     ) -> Arc<Self> {
@@ -1195,6 +1198,7 @@ impl LinkPool {
         Arc::new(Self {
             identity,
             public_relay,
+            serve_mailbox,
             events,
             name,
             inbound: Budget::new(MAX_PENDING_INBOUND_HANDSHAKES, MAX_INBOUND_LINKS),
@@ -1220,10 +1224,30 @@ impl LinkPool {
         let _ = self.state.set(state);
     }
 
-    pub(crate) fn auth_config(&self, expected_peer: Option<PublicKey>) -> LinkAuthConfig<'_> {
+    /// Config for links this node accepts: a public relay or a mailbox server proves its
+    /// identity to pinned clients.
+    pub(crate) fn auth_config_inbound(
+        &self,
+        expected_peer: Option<PublicKey>,
+    ) -> LinkAuthConfig<'_> {
+        let proves_identity = self.public_relay || self.serve_mailbox;
         LinkAuthConfig {
-            identity: self.public_relay.then_some(self.identity.as_ref()),
-            public_relay: self.public_relay,
+            identity: proves_identity.then_some(self.identity.as_ref()),
+            public_relay: proves_identity,
+            expected_peer,
+        }
+    }
+
+    /// Config for links this node dials: only a public relay proves its identity; a personal
+    /// device with a mailbox stays anonymous on outgoing links.
+    pub(crate) fn auth_config_outbound(
+        &self,
+        expected_peer: Option<PublicKey>,
+    ) -> LinkAuthConfig<'_> {
+        let proves_identity = self.public_relay;
+        LinkAuthConfig {
+            identity: proves_identity.then_some(self.identity.as_ref()),
+            public_relay: proves_identity,
             expected_peer,
         }
     }
@@ -1726,7 +1750,8 @@ impl LinkPool {
 
         let stream_res = timeout(TCP_HANDSHAKE_TIMEOUT, async {
             let stream = TcpStream::connect(key.addr).await?;
-            ProtectedStream::connect_initiator(stream, self.auth_config(key.expected_peer)).await
+            ProtectedStream::connect_initiator(stream, self.auth_config_outbound(key.expected_peer))
+                .await
         })
         .await;
         drop(hs_permit);

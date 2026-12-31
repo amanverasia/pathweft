@@ -35,4 +35,5 @@
         <item quantity="one">Review %1$d group invitation</item>
         <item quantity="other">Review %1$d group invitations</item>
     </plurals>
+    <string name="inbox_open_sent">Sent %1$s · Open Pathweft</string>
 </resources>

@@ -553,6 +553,7 @@ async fn endpoint_rejects_transit_blocked_and_unknown_requests() {
     let state = &b.node().state;
     let send = |key, body| a.node().state.identity.seal(key, body).unwrap();
     let text = || Payload::Text {
+        sent_at_ms: 0,
         reply: None,
         text: "trap".into(),
     };
@@ -719,6 +720,7 @@ async fn secure_recovery_and_reset_use_the_same_session() {
             b.id,
             b.key,
             Payload::AppText {
+                sent_at_ms: 0,
                 channel: "org.example.chat".parse().unwrap(),
                 text: "excluded".into(),
             },
@@ -976,7 +978,7 @@ async fn invite_to_first_receipt_without_local_route() {
     pump!(
         gm::futures_free_outbox(&a, group)
             .to_string()
-            .contains("capability_unknown")
+            .contains("no_route")
     );
     assert!(a.node().state.internet_group_rows().is_empty());
     // Nothing was ever routed locally between the strangers.
@@ -1302,7 +1304,6 @@ async fn group_internet_bidirectional_no_probe_and_duplicate() {
             .load(Ordering::Relaxed),
         1
     );
-    assert!(!a.node().state.groupmsg.supports(b.id));
     assert!(gm::messages(&c, group).await.is_empty());
     let back = gm::send(&b, group, "back").await;
     wait_for(|| {
@@ -1313,89 +1314,6 @@ async fn group_internet_bidirectional_no_probe_and_duplicate() {
     .await;
     wait_for(|| count() == 8).await;
     assert_eq!(gm::messages(&a, group).await.len(), 2);
-    sa.stop().await;
-    sb.stop().await;
-}
-
-#[tokio::test]
-async fn group_internet_old_peer_and_capability_packet_are_refused() {
-    let (a, b) = peers().await;
-    // Copies only: the removal batch to B (5B) would change the relay counts.
-    a.node()
-        .state
-        .hold_internet_membership
-        .store(true, Ordering::Relaxed);
-    let group = offline_group(&a, &[&b]).await;
-    let relays = [Mock::new().await];
-    let (mut sa, mut sb) = services_at(&a, &b, &relays, now, 2);
-    sa.enable(settings(&relays, Default::default()))
-        .await
-        .unwrap();
-    sb.enable(settings(&relays, Default::default()))
-        .await
-        .unwrap();
-    gm::send(&a, group, "waiting").await;
-    wait_for(|| {
-        gm::futures_free_outbox(&a, group)
-            .to_string()
-            .contains("capability_unknown")
-    })
-    .await;
-    assert!(a.node().state.internet_group_rows().is_empty());
-    assert!(relays[0].events.lock().unwrap().is_empty());
-    sa.stop().await;
-    let (mut sa, _) = services(&a, &b, &relays, now);
-    sa.enable(settings(&relays, Default::default()))
-        .await
-        .unwrap();
-    let probe = b
-        .node()
-        .state
-        .identity
-        .seal(
-            a.key,
-            Payload::GroupMsgCapability(pathweft_core::GroupMessageCapability {
-                version: 1,
-                challenge: Uuid::new_v4(),
-                response: false,
-            }),
-        )
-        .unwrap();
-    assert!(
-        a.node()
-            .state
-            .receive_internet(probe)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    wait_for(|| !relays[0].events.lock().unwrap().is_empty()).await;
-    let row = a.node().state.internet_group_rows().pop().unwrap();
-    assert!(
-        b.node()
-            .state
-            .receive_internet(row.packet.clone())
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    assert!(gm::messages(&b, group).await.is_empty());
-    assert!(
-        gm::futures_free_outbox(&a, group)
-            .to_string()
-            .contains("unconfirmed")
-    );
-    gm::request(
-        &a,
-        Request::GroupRemove {
-            group,
-            member: b.id,
-        },
-    )
-    .await;
-    assert!(!a.node().state.group_due(&row));
-    sa.sync().await.unwrap();
-    assert_eq!(relays[0].events.lock().unwrap().len(), 1);
     sa.stop().await;
     sb.stop().await;
 }
@@ -1421,7 +1339,7 @@ async fn group_internet_nine_members_stay_local() {
     wait_for(|| {
         gm::futures_free_outbox(&a, group)
             .to_string()
-            .contains("capability_unknown")
+            .contains("no_route")
     })
     .await;
     sa.sync().await.unwrap();
@@ -1701,7 +1619,7 @@ fn maximum_copy(author: &Identity, group: NodeId, peer: NodeId) -> pathweft_core
         &"x".repeat(512),
     )
     .unwrap();
-    assert_eq!(msg.wire().len(), 830);
+    assert_eq!(msg.wire().len(), 838);
     pathweft_core::GroupMessageCopy::new(
         crate::groups::message_outbox::delivery_id(&msg.id(), peer),
         group,
@@ -1826,7 +1744,7 @@ async fn group_internet_delay_restart_and_off_on_keep_packet() {
     wait_for(|| {
         gm::futures_free_outbox(&a, group)
             .to_string()
-            .contains("capability_unknown")
+            .contains("no_route")
     })
     .await;
     let unchanged = || {
@@ -1892,7 +1810,7 @@ async fn group_internet_local_path_wins_before_delay() {
                 dst.id,
                 RouteHop {
                     via: dst.addr,
-                    expected_peer: Some(dst.key),
+                    expected_peer: None,
                     adapter_id: None,
                 },
             )
@@ -3891,6 +3809,7 @@ async fn a_session_start_on_an_unknown_answer_takes_the_paced_lane() {
             b.id,
             b.key,
             Payload::Text {
+                sent_at_ms: 0,
                 reply: None,
                 text: "lane".into(),
             },
@@ -4143,7 +4062,14 @@ async fn unknown_inner_kind_is_malformed_no_reset_no_receipt_session_intact() {
     let sealed = {
         let guard = sessions.lock(b.id).await.unwrap();
         sessions
-            .encrypt_locked(&guard, br#"{"kind":"future_kind","x":1}"#)
+            .encrypt_locked(
+                &guard,
+                format!(
+                    r#"{{"version":{},"kind":"future_kind","x":1}}"#,
+                    pathweft_core::FORMAT
+                )
+                .as_bytes(),
+            )
             .unwrap()
     };
     let packet = a

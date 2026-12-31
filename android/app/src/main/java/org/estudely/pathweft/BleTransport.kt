@@ -22,7 +22,6 @@ import kotlin.random.Random
 @SuppressLint("MissingPermission") // Every start checks runtime permissions before Bluetooth access.
 internal class BleTransport(
     private val context: Context,
-    private val slotEvents: LiveLinks? = null,
     /** Asked at every start of the radio; anything but the shipped numbers comes from a debug switch (E-100). */
     private val limits: () -> BleLinkLimits = { BleLinkLimits.SHIPPED },
     /** Where each link's bytes go. The link test screen answers them itself instead of the node (E-100). */
@@ -41,7 +40,6 @@ internal class BleTransport(
     private val radio = AndroidBleRadio(
         context = context,
         lock = lock,
-        slotEvents = slotEvents,
         limitSource = limits,
         connectLocal = connectLocal,
         serviceUuid = serviceUuid,
@@ -143,7 +141,6 @@ internal class BleTransport(
 internal class AndroidBleRadio(
     private val context: Context,
     private val lock: Any,
-    private val slotEvents: LiveLinks?,
     private val limitSource: () -> BleLinkLimits,
     private val connectLocal: (String) -> RawPipeStream,
     private val serviceUuid: UUID,
@@ -176,7 +173,7 @@ internal class AndroidBleRadio(
     override fun open(request: BleStart, generation: Long, events: BleRadioEvents): BleRadioSession {
         if (Build.VERSION.SDK_INT < 29) throw BleStartProblem.Permanent("Bluetooth links need Android 10 or later")
         val mode = request.mode
-        val centralRequested = request.central && mode is BleLinkMode.Protected && Build.VERSION.SDK_INT >= 31
+        val centralRequested = request.central && Build.VERSION.SDK_INT >= 31
         for (permission in BlePermissions.transport(Build.VERSION.SDK_INT, centralRequested)) {
             if (context.checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) {
                 throw BleStartProblem.Permanent("Allow Nearby devices for Bluetooth first")
@@ -192,7 +189,6 @@ internal class AndroidBleRadio(
         val activeHost = host?.takeIf { it.limits == wanted } ?: BleLinkHost(
             lock = lock,
             connectLocal = connectLocal,
-            slotEvents = slotEvents,
             limits = wanted,
             scanStartHistory = host?.scanStartHistory ?: BleScanStartHistory(),
             trace = trace,
@@ -292,7 +288,7 @@ internal class AndroidBleRadio(
             sessionRef.set(openedSession)
             if (!openedGatt.addService(service)) throw BleStartProblem.Retryable("Could not register Bluetooth service")
             if (centralRequested) {
-                val protected = mode as BleLinkMode.Protected
+                val protected = mode
                 val cs = checkNotNull(centralScheduler)
                 val centralInstance = BleCentral(
                     ownPsm = psm,
@@ -358,7 +354,7 @@ internal class AndroidBleRadio(
         private val channelBytes: ByteArray,
         private val attachAccepted: (BleRadioSocket, Long, BleLinkMode, BleLinkHost) -> Boolean,
     ) : BleRadioSession {
-        override val protectedMode: Boolean = mode is BleLinkMode.Protected
+        override val protectedMode: Boolean = true
 
         override fun startAdvertising() {
             val failure = requestAdvertisement()

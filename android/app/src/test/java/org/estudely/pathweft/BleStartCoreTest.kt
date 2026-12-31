@@ -142,7 +142,7 @@ class BleStartCoreTest {
         )
     }
 
-    private val request = BleStart(BleLinkMode.Legacy(4000), central = false)
+    private val request = BleStart(BleLinkMode("adapter.sock"), central = false)
 
     private fun assertBusy(rig: Rig, listening: Boolean) {
         val status = rig.core.status()

@@ -238,6 +238,7 @@ async fn h2_ack_save_one_sided_and_pair_saved() {
         .seal(
             b2.key,
             Payload::Text {
+                sent_at_ms: 0,
                 text: "hello".into(),
                 reply: None,
             },
@@ -317,7 +318,6 @@ async fn h3_bad_descriptor_is_ignored_and_switch_off_never_imports() {
     let mut a = Peer::new("H3_A");
     let a_pk = a.key;
     start_peer_config(&mut a, |config| {
-        config.protected_links = true;
         config.discovery = true;
         config.contacts = Vec::new();
         config.links = Vec::new();
@@ -1144,7 +1144,6 @@ async fn m6_replayed_plain_packets_do_not_clear_finishing() {
     let a_pk = a_id.public_key();
     let mut b = Peer::new("M6_B");
     start_peer_config(&mut b, |config| {
-        config.protected_links = true;
         config.discovery = true;
         config.contacts = vec![a_pk];
         config.links = Vec::new();
@@ -1157,6 +1156,7 @@ async fn m6_replayed_plain_packets_do_not_clear_finishing() {
         .seal(
             b.key,
             Payload::Text {
+                sent_at_ms: 0,
                 text: "hello".into(),
                 reply: None,
             },
@@ -1182,7 +1182,6 @@ async fn m6_replayed_plain_packets_do_not_clear_finishing() {
     // Same for a replayed Hello packet.
     let mut b2 = Peer::new("M6_B2");
     start_peer_config(&mut b2, |config| {
-        config.protected_links = true;
         config.discovery = true;
         config.contacts = vec![a_pk];
         config.links = Vec::new();

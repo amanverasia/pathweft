@@ -34,19 +34,19 @@ class OutgoingListTest {
             entry("h2", state = "in_flight", kind = "hello"),
             entry("r1", state = "queued", kind = "reset"),
             entry("x1", state = "in_flight", kind = "mystery"),
-            entry("m2", state = "in_flight"),
-            entry("m3", state = "delivered"),
+            entry("m2", state = "in_flight", kind = "message"),
+            entry("m3", state = "delivered", kind = "message"),
+            entry("m4", state = "queued"),
         )
         assertEquals(3, parsed.count)
         assertEquals(2, parsed.pending)
-        assertEquals(4, parsed.hidden)
+        assertEquals(5, parsed.hidden)
     }
 
-    @Test fun aMissingKindFromAnOlderNodeIsAMessage() {
+    @Test fun aMissingKindIsHidden() {
         val parsed = list(entry("old1"), entry("old2", state = "unconfirmed"))
-        assertEquals(listOf("old1", "old2"), parsed.entries.map { it.id })
-        assertEquals(0, parsed.hidden)
-        assertTrue(parsed.entries.first().canCancel)
+        assertTrue(parsed.entries.isEmpty())
+        assertEquals(2, parsed.hidden)
     }
 
     @Test fun anUnusualKindIsHiddenNotShown() {
@@ -78,10 +78,12 @@ class OutgoingListTest {
 
     @Test fun malformedMessagesAreSkippedAndCountedWithoutThrowing() {
         val broken = JSONArray().put(JSONObject.NULL).put("text").put(JSONObject().put("state", "queued"))
-            .put(entry("good")).put(JSONObject().put("message_id", JSONObject.NULL).put("recipient", "r").put("state", "queued"))
+            .put(entry("good", kind = "message"))
+            .put(JSONObject().put("message_id", JSONObject.NULL).put("recipient", "r").put("state", "queued").put("kind", "message"))
         val parsed = SavedMessages.parseOutgoing(broken)
         assertEquals(listOf("good"), parsed.entries.map { it.id })
-        assertEquals(4, parsed.malformed)
+        assertEquals(3, parsed.malformed)
+        assertEquals(1, parsed.hidden)
         assertEquals(0, SavedMessages.parseOutgoing(null).count)
         assertEquals(0, SavedMessages.parseOutgoing(JSONArray()).count)
     }
@@ -108,7 +110,7 @@ class OutgoingListTest {
             {"message_id":"c3","recipient":"r","state":"queued","kind":"reset"},
             {"message_id":"d4","recipient":"r","state":"queued"}]}"""
         val parsed = SavedMessages.parseOutgoing(JSONObject(text).optJSONArray("entries"))
-        assertEquals(listOf("a1", "d4"), parsed.entries.map { it.id })
-        assertEquals(2, parsed.hidden)
+        assertEquals(listOf("a1"), parsed.entries.map { it.id })
+        assertEquals(3, parsed.hidden)
     }
 }

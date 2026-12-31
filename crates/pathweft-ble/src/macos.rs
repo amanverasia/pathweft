@@ -1,9 +1,9 @@
 //! macOS (CoreBluetooth) central role: find a Pathweft BLE advertiser, read
 //! its L2CAP channel number over GATT, open one persistent LE L2CAP channel and
-//! bridge it to the local node with [`crate::bridge::run`].
+//! bridge it to the local node with [`crate::bridge::run_target`].
 //!
 //! CoreBluetooth callbacks and the channel's streams live on the main run
-//! loop. Bytes move to and from the tokio frame bridge through an in-memory
+//! loop. Bytes move to and from the tokio raw-pipe bridge through an in-memory
 //! duplex pipe. The process must run inside an app bundle that declares
 //! `NSBluetoothAlwaysUsageDescription`, or macOS denies Bluetooth access.
 
@@ -121,7 +121,7 @@ impl State {
         if let Some(peer) = &link.peer {
             unsafe { self.central.cancelPeripheralConnection(peer) };
         }
-        // Dropping `inbound` ends the bridge's link, which drops its loopback port.
+        // Dropping `inbound` ends the bridge's link.
         drop(link.inbound);
         self.event("link_down", serde_json::json!({ "reason": reason }));
         if let Some(peer) = link.peer_id {

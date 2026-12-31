@@ -17,7 +17,6 @@ pub(crate) mod items;
 mod mailbox;
 mod node;
 mod outbox;
-pub(crate) mod peer_features;
 mod protected;
 mod sessions;
 #[cfg(test)]
@@ -261,7 +260,7 @@ pub enum Request {
         group: NodeId,
     },
     /// Where to reach a group-only member for one group (E-7 part 2c, step 3). The peer must be a
-    /// current member and not a pinned contact. Needs `protected_links`. Kept in memory only.
+    /// current member and not a pinned contact. Kept in memory only.
     GroupRoute {
         group: NodeId,
         peer: NodeId,

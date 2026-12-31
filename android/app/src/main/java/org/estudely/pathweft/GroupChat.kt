@@ -245,6 +245,8 @@ internal object GroupChat {
         val reply: Quote? = null,
         /** Personal only (0.3.23): the reactions on this message; null when there are none. */
         val reactions: Reactions? = null,
+        /** The sender's clock when Send was pressed (0.3.23+ clean break); null when absent or implausible. */
+        val sentAtMs: Long? = null,
     )
 
     /**
@@ -259,9 +261,8 @@ internal object GroupChat {
         val earlierIds: Set<String>? = null,
         /** Before this message index, or at the end. Consecutive returns can share an index. */
         val returnGaps: List<Int> = emptyList(),
-        /** Personal only (0.3.23): "yes", "no" or "unknown" — whether the other phone takes replies and
-         * reactions; null when the node does not say (an older node: the chat stays as it was). */
-        val peerTakesReplies: String? = null,
+        /** The authenticated format note from the node ("older" or "newer") for this person, or null. */
+        val format: String? = null,
         /** D-141: on the latest page (`start == 0`), the chat's retained incoming IDs from this exact
          * snapshot (oldest first for personal chats); null on older pages or from an older node. */
         val incoming: List<String>? = null,
@@ -299,7 +300,7 @@ internal object GroupChat {
                 SavedMessages.markers(row.optBoolean("plain_after_secure"), row.optBoolean("unconfirmed")),
                 if (text == null) null else left(row), if (text == null) null else long(row, "confirmed_ms"),
                 text != null && row.optBoolean("gave_up"), text != null && row.optBoolean("earlier"),
-                quote(row), reactions(row))
+                quote(row), reactions(row), long(row, "sent_at_ms")?.takeIf { it > 0 })
         }
         val older = result.optInt("next_start", -1).takeIf { it > start }
         val lastArrived = result.optString("last_arrived").takeIf { result.has("last_arrived") && it.isNotEmpty() }
@@ -310,12 +311,11 @@ internal object GroupChat {
         val gaps = result.optJSONArray("return_gaps")?.let { positions ->
             List(positions.length()) { positions.optInt(it, -1) }.filter { it in 0..messages.size }
         }.orEmpty()
-        val peerTakes = result.optString("peer_takes_replies")
-            .takeIf { result.has("peer_takes_replies") && it in setOf("yes", "no", "unknown") }
+        val format = result.optString("format").takeIf { it == "older" || it == "newer" }
         val incoming = if (result.has("incoming") && !result.isNull("incoming")) {
             ChatInbox.orderedIds(result.optJSONArray("incoming"))
         } else null
-        return Page(messages, older, lastArrived, earlier, earlierIds, gaps, peerTakes, incoming)
+        return Page(messages, older, lastArrived, earlier, earlierIds, gaps, format, incoming)
     }
 
     /**

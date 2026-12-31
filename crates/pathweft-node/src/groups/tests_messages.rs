@@ -2495,7 +2495,7 @@ fn a_store_that_is_not_safe_to_read_is_refused_and_left_untouched() {
         change(&mut value);
         std::fs::write(&w.path, serde_json::to_vec(&value).unwrap()).unwrap();
     };
-    edit(&|value| value["version"] = 2.into());
+    edit(&|value| value["version"] = 99.into());
     assert!(error(open(&w)).contains("version"));
     edit(&|value| value["extra"] = 1.into());
     assert!(error(open(&w)).contains("invalid private state"));
@@ -2699,7 +2699,7 @@ fn a_hidden_stub_record_holds_exactly_the_signed_header_and_no_text() {
         STANDARD.decode(record["signed"].as_str().unwrap()).unwrap(),
         message.stub().bytes()
     );
-    assert_eq!(file["version"], 1);
+    assert_eq!(file["version"], storage::version::GROUP_MESSAGES);
     assert_eq!(file["next_seq"], 1);
     assert_eq!(record["arrival"], 1);
     let HeaderBody::Message { text_commit } = message.signed().header().body else {
@@ -2916,7 +2916,7 @@ fn a_second_group_text_a_millisecond_later_is_stamped_after_the_first() {
         let owned: Vec<String> = texts.iter().map(|text| (*text).to_owned()).collect();
         w.run(at(wall), false, |env| {
             match store
-                .send_texts(&w.path, env, &owned, DeliveryBudget::default())
+                .send_texts(&w.path, env, &owned, DeliveryBudget::default(), 0)
                 .unwrap()
             {
                 Many::Saved(saveds) => saveds,

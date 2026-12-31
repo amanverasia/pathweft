@@ -744,8 +744,8 @@ async fn e1_a_restart_text_is_listed_and_read_with_the_flag_after_the_node_resta
     assert_eq!(plain.len(), 1);
     assert_eq!(
         raw_state_version(&b, "inbox"),
-        7,
-        "a flagged record needs a version 7 file"
+        u64::from(storage::version::INBOX),
+        "the inbox is always the one present format"
     );
 
     // The node restarts (the app's process killed, its event buffer gone): the flag is still
@@ -786,7 +786,10 @@ async fn e1_a_restart_text_is_listed_and_read_with_the_flag_after_the_node_resta
         .await;
     assert!(response.ok, "{:?}", response.error);
     assert!(flagged_entries(&b).is_empty());
-    assert!(raw_state_version(&b, "inbox") < 7);
+    assert_eq!(
+        raw_state_version(&b, "inbox"),
+        u64::from(storage::version::INBOX)
+    );
 }
 
 /// The `version` of a state file.
@@ -875,6 +878,7 @@ async fn n8_and_n10_accept_budget_defers_fifth_restart_keeps_mailbox_copy_and_ad
         let (_, hdr, ct) = s
             .encrypt(
                 &Inner::Text {
+                    sent_at_ms: 0,
                     id,
                     text: format!("restart-{i}"),
                     reply: None,
@@ -1037,6 +1041,7 @@ async fn n14_crossed_promotions_deliver_every_message_once_and_keep_active_count
     let (s_a, h_a0, c_a0) = s_a
         .encrypt(
             &Inner::Text {
+                sent_at_ms: 0,
                 id: id_a0,
                 text: "cross-a0".into(),
                 reply: None,
@@ -1048,6 +1053,7 @@ async fn n14_crossed_promotions_deliver_every_message_once_and_keep_active_count
     let (s_b, h_b0, c_b0) = s_b
         .encrypt(
             &Inner::Text {
+                sent_at_ms: 0,
                 id: id_b0,
                 text: "cross-b0".into(),
                 reply: None,
@@ -1100,6 +1106,7 @@ async fn n14_crossed_promotions_deliver_every_message_once_and_keep_active_count
     let (_s_a, h_a1, c_a1) = s_a
         .encrypt(
             &Inner::Text {
+                sent_at_ms: 0,
                 id: Uuid::new_v4(),
                 text: "cross-a1-confirm".into(),
                 reply: None,
@@ -1111,6 +1118,7 @@ async fn n14_crossed_promotions_deliver_every_message_once_and_keep_active_count
     let (_s_b, h_b1, c_b1) = s_b
         .encrypt(
             &Inner::Text {
+                sent_at_ms: 0,
                 id: Uuid::new_v4(),
                 text: "cross-b1-confirm".into(),
                 reply: None,

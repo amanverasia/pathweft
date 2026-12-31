@@ -6,7 +6,7 @@ use super::*;
 
 fn configure(cfg: &mut Config, contact: PublicKey, forward_secrecy: bool) {
     cfg.contacts = vec![contact];
-    cfg.protected_links = true;
+
     cfg.forward_secrecy = forward_secrecy;
 }
 
@@ -171,7 +171,7 @@ async fn a_first_start_that_fails_part_way_leaves_mailbox_drop_off_automatic() {
         feeds: None,
         forward_secrecy: false,
         strict_contacts: Vec::new(),
-        protected_links: false,
+
         public_relay: false,
         adapter_socket: None,
         nearby: false,

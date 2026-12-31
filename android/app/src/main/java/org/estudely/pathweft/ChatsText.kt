@@ -13,6 +13,8 @@ internal val CHATS_STRINGS: Map<ChatsMsg, Int> = mapOf(
     ChatsMsg.OPEN_NETWORK to R.string.chats_open_network,
     ChatsMsg.READING to R.string.chats_reading,
     ChatsMsg.PARTIAL to R.string.chats_partial,
+    ChatsMsg.FRESH to R.string.chats_fresh,
+    ChatsMsg.FRESH_DISMISS to R.string.chats_fresh_dismiss,
     ChatsMsg.NOBODY to R.string.chats_nobody,
     ChatsMsg.ADD_PERSON to R.string.chats_add_person,
     ChatsMsg.EMPTY to R.string.chats_empty,

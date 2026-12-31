@@ -7,11 +7,9 @@ use pathweft_core::group::{Event, EventBody};
 fn folder() -> TestDirectory {
     let directory = TestDirectory(PathBuf::from(format!("/tmp/pw-test-{}", Uuid::new_v4())));
     storage::private_directory(&directory.0).unwrap();
-    storage::save_identity(
-        &directory.0.join("identity.json"),
-        &Identity::generate().unwrap(),
-    )
-    .unwrap();
+    let identity = Identity::generate().unwrap();
+    storage::save_identity(&directory.0.join("identity.json"), &identity).unwrap();
+    storage::start_fresh_node_stores(&directory.0.join("control.sock"), identity.id()).unwrap();
     directory
 }
 
@@ -34,7 +32,7 @@ fn config(directory: &TestDirectory) -> Config {
         feeds: None,
         forward_secrecy: false,
         strict_contacts: Vec::new(),
-        protected_links: false,
+
         public_relay: false,
         adapter_socket: None,
         nearby: false,
@@ -91,8 +89,8 @@ async fn an_interrupted_reservation_is_cleared_when_the_node_starts() {
     let identity = storage::load_identity(&directory.0.join("identity.json")).unwrap();
     let group = hex::encode([9_u8; 32]);
     let store = serde_json::to_vec(&json!({
-        "version": 1, "owner": identity.id(), "reservations": {group.clone(): "create"},
-        "decisions": [],
+        "version": storage::version::ADMISSION, "owner": identity.id(),
+        "reservations": {group.clone(): "create"}, "decisions": [],
     }))
     .unwrap();
     let path = storage::state_path(&directory.0.join("control.sock"), ".groupstate.json").unwrap();
@@ -123,61 +121,6 @@ async fn an_interrupted_reservation_is_cleared_when_the_node_starts() {
     node.shutdown().await.unwrap();
     let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(saved["reservations"], json!({}));
-}
-
-#[tokio::test]
-async fn an_old_group_file_and_version_one_store_load_and_list_the_signed_name() {
-    let directory = folder();
-    let identity = storage::load_identity(&directory.0.join("identity.json")).unwrap();
-    let node = Node::start_inner(config(&directory), Arc::new(|_| {}), false)
-        .await
-        .unwrap();
-    let created = ok(
-        &node,
-        Request::GroupCreate {
-            name: "Old file group".into(),
-            channel: "example.team".parse().unwrap(),
-        },
-    )
-    .await;
-    let group: NodeId = serde_json::from_value(created["group"].clone()).unwrap();
-    node.shutdown().await.unwrap();
-    // Write the state as an older node did: the version 1 group file with no newer optional
-    // field, and the version 1 store with only its required fields.
-    let control = directory.0.join("control.sock");
-    let groups = storage::state_path(&control, ".groups").unwrap();
-    let path = groups.join(format!("{group}.json"));
-    let mut file: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(file["version"], 1);
-    file.as_object_mut().unwrap().remove("owed");
-    storage::write_private_state(
-        &path,
-        identity.id(),
-        &serde_json::to_vec(&file).unwrap(),
-        1 << 20,
-    )
-    .unwrap();
-    let store = storage::state_path(&control, ".groupstate.json").unwrap();
-    let old_store = serde_json::to_vec(&json!({
-        "version": 1,
-        "owner": identity.id(),
-        "reservations": {},
-        "decisions": [],
-    }))
-    .unwrap();
-    storage::write_private_state(&store, identity.id(), &old_store, 1 << 20).unwrap();
-
-    let node = Node::start_inner(config(&directory), Arc::new(|_| {}), false)
-        .await
-        .unwrap();
-    let listed = ok(&node, Request::GroupList { start: 0 }).await;
-    assert_eq!(
-        listed["groups"],
-        json!([{"group":group,"name":"Old file group","owner_is_member":true,
-            "key_changes_pending":0,"missing":0}])
-    );
-    assert_eq!(node.status()["group_invitations"]["refused"], 0);
-    node.shutdown().await.unwrap();
 }
 
 #[tokio::test]

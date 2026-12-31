@@ -25,6 +25,7 @@ fn message(a: &Identity, c: &Identity) -> Envelope {
     a.seal(
         c.public_key(),
         Payload::Text {
+            sent_at_ms: 0,
             reply: None,
             text: "secret test text".into(),
         },
@@ -43,6 +44,7 @@ fn encrypted_roundtrip_and_private_key_import() {
     assert_eq!(
         c.open(a.public_key(), &packet).unwrap(),
         Payload::Text {
+            sent_at_ms: 0,
             reply: None,
             text: "secret test text".into()
         }
@@ -83,6 +85,7 @@ fn bounds_and_key_validation() {
             a.seal(
                 c.public_key(),
                 Payload::Text {
+                    sent_at_ms: 0,
                     reply: None,
                     text: "a".repeat(size)
                 }
@@ -94,6 +97,7 @@ fn bounds_and_key_validation() {
         a.seal(
             c.public_key(),
             Payload::Text {
+                sent_at_ms: 0,
                 reply: None,
                 text: "a".repeat(MAX_TEXT_BYTES)
             }
@@ -259,6 +263,7 @@ fn redelivery_wraps_maximum_text_without_changing_the_original_message() {
         .seal(
             b.public_key(),
             Payload::Text {
+                sent_at_ms: 0,
                 reply: None,
                 text: "🌍".repeat(MAX_TEXT_BYTES / 4),
             },
@@ -280,6 +285,7 @@ fn redelivery_wraps_maximum_text_without_changing_the_original_message() {
     assert_eq!(
         b.open(a.public_key(), &packet).unwrap(),
         Payload::Text {
+            sent_at_ms: 0,
             reply: None,
             text: "🌍".repeat(MAX_TEXT_BYTES / 4)
         }
@@ -649,6 +655,7 @@ fn a_sender_reads_its_own_stored_envelope_with_open_sent_and_nobody_else_does() 
     assert_eq!(
         payload,
         Payload::Text {
+            sent_at_ms: 0,
             reply: None,
             text: "secret test text".into()
         }

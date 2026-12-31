@@ -124,7 +124,7 @@ fn desktop_label_for_a_contact_is_remembered_and_blocking_the_contact_removes_it
     fs::write(
         &relay_cfg,
         serde_json::to_vec(&json!({
-            "name": "relay", "identity": relay_key, "control_socket": relay_sock, "protected_links": false, "forward_secrecy": false,
+            "name": "relay", "identity": relay_key, "control_socket": relay_sock, "forward_secrecy": false,
             "listen": relay_addr,
             "mailbox": { "max_wait_ms": 60_000, "trusted_wall_clock": true }
         }))
@@ -134,7 +134,7 @@ fn desktop_label_for_a_contact_is_remembered_and_blocking_the_contact_removes_it
     fs::write(
         &me_cfg,
         serde_json::to_vec(&json!({
-            "name": "me", "identity": me_key, "control_socket": me_sock, "protected_links": false, "forward_secrecy": false, "listen": me_addr,
+            "name": "me", "identity": me_key, "control_socket": me_sock, "forward_secrecy": false, "listen": me_addr,
             "contacts": [friend["public_key"].as_str().unwrap()]
         }))
         .unwrap(),
@@ -287,7 +287,7 @@ fn desktop_drop_off_mailbox_for_a_contact_is_set_listed_replaced_and_cleared() {
     fs::write(
         &me_cfg,
         serde_json::to_vec(&json!({
-            "name": "me", "identity": me_key, "control_socket": me_sock, "protected_links": false, "forward_secrecy": false,
+            "name": "me", "identity": me_key, "control_socket": me_sock, "forward_secrecy": false,
             "listen": free_loopback_addr(),
             "contacts": [friend["public_key"].as_str().unwrap()]
         }))

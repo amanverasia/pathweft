@@ -13,7 +13,6 @@ use zeroize::Zeroizing;
 const DESCRIPTOR: &[u8] = b"pathweft/internet/descriptor/v1";
 const INVITE: &[u8] = b"pathweft/internet/invite/v1";
 const D_PREFIX: &str = "pathweft:internet-descriptor/1/";
-const I_PREFIX: &str = "pathweft:internet-invite/1/";
 
 // Syntax and literal addresses only. DNS, rebinding and network policy belong to the connector.
 pub fn canonical_relay(url: &str) -> bool {
@@ -254,6 +253,11 @@ impl TransportDescriptor {
 }
 impl InternetInvite {
     fn check(&self, now: u64) -> Result<()> {
+        require(
+            self.secret
+                .as_ref()
+                .is_some_and(|secret| secret.iter().any(|&byte| byte != 0)),
+        )?;
         validate(
             &self.dedicated_inbox_key,
             &self.relays,
@@ -309,14 +313,18 @@ impl InternetInvite {
         i.check(now)?;
         Ok(i)
     }
+    /// Export the new link form `https://pathweft.com/i#i=<base64url>` (no claimed name).
     pub fn export(&self, id: &Identity, now: u64) -> Result<Zeroizing<String>> {
         let mut text = Zeroizing::new(String::with_capacity(4096));
-        text.push_str(I_PREFIX);
+        text.push_str(crate::pair::INVITE_LINK_PREFIX);
+        text.push_str("i=");
         URL_SAFE_NO_PAD.encode_string(&*self.sign(id, now)?, &mut text);
         Ok(text)
     }
     pub fn import(text: &str, now: u64) -> Result<Self> {
-        Self::decode(&import(text, I_PREFIX)?, now)
+        let (body, _) = crate::pair::extract_invite_link_parts(text).ok_or(Invalid)?;
+        let bytes = Zeroizing::new(URL_SAFE_NO_PAD.decode(body).map_err(|_| Invalid)?);
+        Self::decode(&bytes, now)
     }
 }
 
@@ -435,10 +443,8 @@ impl Body {
     }
 }
 fn proof(i: &InternetInvite, b: &[u8]) -> Result<Secret> {
-    match &i.secret {
-        Some(s) => Ok(crypto::hmac_sha256(s, b)?),
-        None => Ok(Zeroizing::new([0; 32])),
-    }
+    let secret = i.secret.as_ref().ok_or(Invalid)?;
+    Ok(crypto::hmac_sha256(secret, b)?)
 }
 fn transcript(id: [u8; 32], previous: &[u8], descriptor: &[u8]) -> Result<Vec<u8>> {
     require(descriptor.len() <= 2048 - 99)?;

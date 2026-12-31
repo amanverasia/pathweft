@@ -63,7 +63,7 @@ impl State {
     /// Who may be sent a copy now, and by which path. `scoped_authorized` answers only yes or no,
     /// so the reason a group-only member fails is read apart: removed, blocked and a refused key
     /// end the row, a pinned contact switches the row to the contact path, and a node that
-    /// cannot run the scoped path (Protected Links or forward secrecy off) waits.
+    /// cannot run the scoped path (forward secrecy off) waits.
     pub(in crate::node) fn eligibility(&self, group: NodeId, peer: NodeId) -> Eligible {
         if self.public_relay {
             return Eligible::End(Reason::NotEligible);
@@ -92,7 +92,7 @@ impl State {
             if !approved {
                 return Eligible::End(Reason::KeyNotApproved);
             }
-            if !self.protected_links || self.sessions.is_none() {
+            if self.sessions.is_none() {
                 return Eligible::Wait(Reason::ScopedUnavailable);
             }
             match self.scoped_authorized(group, peer) {
@@ -290,7 +290,6 @@ impl State {
             return;
         };
         let payload = Payload::GroupMsgCapability(GroupMessageCapability {
-            version: self.groupmsg.announced(),
             challenge,
             response: false,
         });
@@ -844,16 +843,11 @@ impl State {
         capability: GroupMessageCapability,
     ) -> Result<()> {
         if capability.response {
-            if let Some(version) = self
+            if self
                 .groupmsg
                 .accept_scoped_response(group, peer, &capability)
+                .is_some()
             {
-                if let Some(features) = self.groupmsg.peer_features() {
-                    features.raise_scoped(group, peer, version);
-                }
-                if version >= crate::node::items::ITEM_FEATURE_VERSION {
-                    self.item_route_found();
-                }
                 self.poke_group_message_rows(group, peer);
                 self.groupmsg.catchup_wake.notify_one();
             }
@@ -876,7 +870,6 @@ impl State {
         }
         self.groupmsg.probe_answered(peer, envelope);
         let payload = Payload::GroupMsgCapability(GroupMessageCapability {
-            version: self.groupmsg.announced().min(capability.version),
             challenge: capability.challenge,
             response: true,
         });

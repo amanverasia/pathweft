@@ -151,7 +151,7 @@ fn mailbox_invite_end_to_end_cli_lifecycle() {
         serde_json::to_vec(&json!({
             "name": "relay",
             "identity": relay_id_path,
-            "control_socket": relay_sock, "protected_links": false, "forward_secrecy": false,
+            "control_socket": relay_sock, "forward_secrecy": false,
             "listen": relay_addr,
             "mailbox": { "max_wait_ms": 60_000, "trusted_wall_clock": true }
         }))
@@ -163,7 +163,7 @@ fn mailbox_invite_end_to_end_cli_lifecycle() {
         serde_json::to_vec(&json!({
             "name": "sender",
             "identity": sender_id_path,
-            "control_socket": sender_sock, "protected_links": false, "forward_secrecy": false,
+            "control_socket": sender_sock, "forward_secrecy": false,
             "listen": sender_addr,
             "contacts": [recip_pub["public_key"].as_str().unwrap()]
         }))
@@ -175,7 +175,7 @@ fn mailbox_invite_end_to_end_cli_lifecycle() {
         serde_json::to_vec(&json!({
             "name": "recip",
             "identity": recip_id_path,
-            "control_socket": recip_sock, "protected_links": false, "forward_secrecy": false,
+            "control_socket": recip_sock, "forward_secrecy": false,
             "listen": recip_addr,
             "contacts": [sender_pub["public_key"].as_str().unwrap()],
             "routes": [{
@@ -191,7 +191,7 @@ fn mailbox_invite_end_to_end_cli_lifecycle() {
         serde_json::to_vec(&json!({
             "name": "third",
             "identity": third_id_path,
-            "control_socket": third_sock, "protected_links": false, "forward_secrecy": false,
+            "control_socket": third_sock, "forward_secrecy": false,
             "listen": third_addr,
         }))
         .unwrap(),
@@ -714,7 +714,7 @@ fn mailbox_leave_forgets_the_account_and_does_not_wait_on_a_hostile_relay() {
     fs::write(
         &relay_cfg,
         serde_json::to_vec(&json!({
-            "name": "relay", "identity": relay_id_path, "control_socket": relay_sock, "protected_links": false, "forward_secrecy": false,
+            "name": "relay", "identity": relay_id_path, "control_socket": relay_sock, "forward_secrecy": false,
             "listen": relay_addr,
             "mailbox": { "max_wait_ms": 60_000, "trusted_wall_clock": true }
         }))
@@ -724,7 +724,7 @@ fn mailbox_leave_forgets_the_account_and_does_not_wait_on_a_hostile_relay() {
     fs::write(
         &recip_cfg,
         serde_json::to_vec(&json!({
-            "name": "recip", "identity": recip_id_path, "control_socket": recip_sock, "protected_links": false, "forward_secrecy": false,
+            "name": "recip", "identity": recip_id_path, "control_socket": recip_sock, "forward_secrecy": false,
             "listen": recip_addr,
         }))
         .unwrap(),
@@ -849,7 +849,7 @@ fn a_mailbox_from_the_settings_file_is_not_left_over_the_socket() {
     fs::write(
         &cfg,
         serde_json::to_vec(&json!({
-            "name": "node", "identity": node_id_path, "control_socket": sock, "protected_links": false, "forward_secrecy": false,
+            "name": "node", "identity": node_id_path, "control_socket": sock, "forward_secrecy": false,
             "listen": free_loopback_addr(),
             "pickup": {
                 "relay": { "address": free_loopback_addr(), "public_key": relay["public_key"] },

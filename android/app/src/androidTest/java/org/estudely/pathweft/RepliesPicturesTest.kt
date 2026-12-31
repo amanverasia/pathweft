@@ -23,8 +23,8 @@ import java.io.File
  * Replies and reactions (0.3.23, R6) on a disposable emulator, against a made-up page (the node's part
  * is built by another job): the menu with its emoji row, quotes in both states, chips, the details with
  * Remove mine, the composer bar (which survives rotation), and a tap on a quote marking its original.
- * With `-e pictures true` it also saves pictures (light, dark, the menu, the composer with the
- * older-phone note, 200 % text, 320 dp, right-to-left, landscape) to
+ * With `-e pictures true` it also saves pictures (light, dark, the menu, the composer,
+ * 200 % text, 320 dp, right-to-left, landscape) to
  * `Android/data/<package>/files/pictures/`. Nothing is sent to anybody.
  */
 @FixMethodOrder(MethodSorters.NAME_ASCENDING)
@@ -77,7 +77,7 @@ class RepliesPicturesTest {
 
     /** The made-up page: a received text with both reactions, an answered own text with the owner's
      *  reaction, an answer whose original is gone, and an own text still on its way. */
-    private fun hero(peerTakes: String = "yes"): GroupChat.Page {
+    private fun hero(): GroupChat.Page {
         val first = "We are meeting by the north gate at six, by the lamp post."
         return GroupChat.Page(listOf(
             GroupChat.Message("m1", anna, at(14), first, false,
@@ -89,13 +89,13 @@ class RepliesPicturesTest {
             GroupChat.Message("m3", anna, at(5), "And the spare batteries, in the side pocket.", false,
                 reply = GroupChat.Quote("gone", false, "missing", false)),
             GroupChat.Message("m4", me, at(2), "Still on its way from this phone.", false, state = "queued"),
-        ), null, peerTakesReplies = peerTakes)
+        ), null)
     }
 
     /** A very short message with two reactions (review nit 2): its bubble is narrower than the chips. */
     private fun shortPage(): GroupChat.Page = GroupChat.Page(listOf(
         GroupChat.Message("s1", anna, at(1), "ok", false, reactions = GroupChat.Reactions(own = 1, peer = 2)),
-    ), null, peerTakesReplies = "yes")
+    ), null)
 
     private fun open(page: GroupChat.Page = hero()) {
         GroupChatActivity.picturePage = page
@@ -201,16 +201,6 @@ class RepliesPicturesTest {
         find(By.text("Reply"), "Reply").click()
         check(device.wait(Until.hasObject(By.res(packageName, "chat_reply_bar")), 10_000)) { "no reply bar" }
         shot("replies-composer")
-        // The older phone: the menu shows its line instead of the emoji, the composer its note.
-        open(hero(peerTakes = "no"))
-        find(By.textContains("big torch"), "the own message").longClick()
-        check(device.wait(Until.hasObject(By.textContains("Reactions need a newer app")), 10_000)) {
-            "no older-phone line in the menu"
-        }
-        shot("replies-menu-older-phone")
-        find(By.text("Reply"), "Reply").click()
-        check(device.wait(Until.hasObject(By.res(packageName, "chat_reply_note")), 10_000)) { "no note" }
-        shot("replies-composer-older-phone")
         // 200 % text: the quote keeps 2 lines, the emoji stand two rows of 3.
         shell("settings put system font_scale 2.0")
         open()

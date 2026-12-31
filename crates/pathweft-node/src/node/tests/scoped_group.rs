@@ -13,7 +13,7 @@ async fn start(peer: &mut Peer, contacts: &[&Peer], protected: bool) {
 pub(super) async fn start_with_sessions(
     peer: &mut Peer,
     contacts: &[&Peer],
-    protected: bool,
+    _protected: bool,
     forward_secrecy: bool,
 ) {
     let config = Config {
@@ -34,7 +34,7 @@ pub(super) async fn start_with_sessions(
         feeds: None,
         forward_secrecy,
         strict_contacts: Vec::new(),
-        protected_links: protected,
+
         public_relay: false,
         adapter_socket: None,
         nearby: false,
@@ -400,19 +400,6 @@ async fn scoped_ratchet_reset_repairs_a_lost_receiver_session() {
     });
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn scoped_sweep_cleans_ended_scopes_with_both_switches_off() {
-    let mut t = secured_trio().await;
-    t.c.stop().await;
-    start_with_sessions(&mut t.c, &[&t.a], false, false).await;
-    assert!(t.c.node().state.sessions.is_none());
-    t.c.node().state.sweep_scopes().await;
-    let dir = SessionStore::dir_for(&t.c.dir.0.join("control.sock")).unwrap();
-    let saved = SessionStore::open(dir, t.c.id, MAX_CONTACTS).unwrap();
-    let guard = saved.lock_group(t.b.id, t.group).await.unwrap();
-    assert!(!saved.scope_exists_locked(&guard).unwrap());
-}
-
 #[tokio::test]
 async fn scoped_reset_reservations_allow_another_peer_at_the_per_peer_limit() {
     let mut t = trio(true).await;
@@ -659,36 +646,6 @@ async fn scoped_summary_stops_on_silence_and_resumes_after_a_committed_receive()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn protected_links_off_means_no_group_only_exchange() {
-    let t = trio(false).await;
-    // The owner cannot even give a route, and the status says why.
-    let refused = route(&t.b, &t.c, t.group).await;
-    assert!(!refused.ok);
-    assert!(
-        refused
-            .error
-            .unwrap()
-            .to_string()
-            .contains("Protected Links")
-    );
-    assert_eq!(
-        t.b.node().status()["group_only_exchange"]["exchange"],
-        "protected_links_required"
-    );
-    // A scoped packet from a group member is a stranger's packet to a node with them off.
-    let packet = capability(&t.b, &t.c, t.group, &LinkBinding::for_test(1));
-    let link = LinkContext::new(LinkBinding::for_test(1));
-    assert!(
-        t.c.node()
-            .state
-            .received_on(packet, Some(&link))
-            .await
-            .is_err()
-    );
-    assert_eq!(log(&t.c, t.group).await.len(), 3);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_proof_replayed_on_another_link_or_forged_fails_and_confers_nothing() {
     let t = trio(true).await;
     route_nowhere(&t.c, &t.b, t.group).await;
@@ -835,6 +792,7 @@ async fn group_only_peers_get_no_personal_text_app_text_or_contact_rights() {
     // After a proven group packet, personal text and app text are refused.
     for payload in [
         Payload::Text {
+            sent_at_ms: 0,
             reply: None,
             text: "hello".into(),
         },

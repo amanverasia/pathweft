@@ -2,14 +2,10 @@ package org.estudely.pathweft
 
 import org.json.JSONObject
 import java.io.Closeable
-import java.net.InetSocketAddress
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
-internal sealed class BleLinkMode {
-    data class Legacy(val nodePort: Int) : BleLinkMode()
-    data class Protected(val adapterSocketPath: String, val expectedPeer: String? = null) : BleLinkMode()
-}
+internal data class BleLinkMode(val adapterSocketPath: String, val expectedPeer: String? = null)
 
 /**
  * The phone's links: seat budgets, slot leases and bridges, shared by accepted links (the accept
@@ -20,7 +16,6 @@ internal class BleLinkTable(
     private val slots: BleLinkSlots,
     private val budgets: BleLinkBudgets,
     private val connectLocal: (String) -> RawPipeStream,
-    private val slotEvents: LiveLinks? = null,
     private val onSeatReleased: () -> Unit = {},
     private val lock: Any = Any(),
     private val trace: BleTrace = BleTrace(),
@@ -99,8 +94,7 @@ internal class BleLinkTable(
         synchronized(lock) {
             links.remove(link.id)
             budgets.release(link.seat)
-            val freed = slots.release(link.lease)
-            if (freed && link.mode is BleLinkMode.Legacy) slotEvents?.slotDown(link.lease.port)
+            slots.release(link.lease)
             TestingTelemetry.recordBleOpenNow(budgets.total()) // testing telemetry (D-118, review N2)
         }
         runCatching { onSeatReleased() }
@@ -120,10 +114,6 @@ internal class BleLinkTable(
         origin: BleLinkBudgets.Origin,
         onClosed: (AttachedLink, Long?) -> Unit = { _, _ -> },
     ): AttachResult = synchronized(lock) {
-        if (origin == BleLinkBudgets.Origin.DIALLED && mode !is BleLinkMode.Protected) {
-            runCatching { socket.close() }
-            return@synchronized AttachResult.Refused(null)
-        }
         // Read before anything is claimed: if it fails there is nothing to give back.
         val address = try {
             socket.address
@@ -148,45 +138,25 @@ internal class BleLinkTable(
         val attached = AttachedLink(id, address, slotAddr, origin)
         val link = Link(id, attached, seat, lease, mode, onClosed)
         try {
-            when (mode) {
-                is BleLinkMode.Legacy -> {
-                    val bridge = BleFrameBridge(
-                        socket.inputStream, socket.outputStream, socket,
-                        InetSocketAddress("127.0.0.1", mode.nodePort),
-                        { event -> when (event) {
-                            "inbound" -> link.inbound.incrementAndGet()
-                            "outbound" -> link.outbound.incrementAndGet()
-                        } },
-                        { release(link) },
-                        bindPort = lease.port,
-                    )
-                    link.bridge = bridge
-                    links[id] = link
-                    bridge.start()
-                    slotEvents?.slotUp(lease.port)
-                }
-                is BleLinkMode.Protected -> {
-                    val bridge = BleRawPipeBridge(
-                        socket.inputStream, socket.outputStream, socket,
-                        { connectLocal(mode.adapterSocketPath) },
-                        slot = slotAddr,
-                        role = if (origin == BleLinkBudgets.Origin.ACCEPTED) "responder" else "initiator",
-                        // Phones never pin a key on a dialled link (design E-40 section 6, N-1).
-                        expectedPeer = if (origin == BleLinkBudgets.Origin.ACCEPTED) mode.expectedPeer else null,
-                        event = { event -> when (event) {
-                            "inbound" -> link.inbound.incrementAndGet()
-                            "outbound" -> link.outbound.incrementAndGet()
-                        } },
-                        closed = { alsoOn -> release(link, alsoOn) },
-                        moved = { inbound, count ->
-                            (if (inbound) link.inboundBytes else link.outboundBytes).addAndGet(count.toLong())
-                        },
-                    )
-                    link.bridge = bridge
-                    links[id] = link
-                    bridge.start()
-                }
-            }
+            val bridge = BleRawPipeBridge(
+                socket.inputStream, socket.outputStream, socket,
+                { connectLocal(mode.adapterSocketPath) },
+                slot = slotAddr,
+                role = if (origin == BleLinkBudgets.Origin.ACCEPTED) "responder" else "initiator",
+                // Phones never pin a key on a dialled link (design E-40 section 6, N-1).
+                expectedPeer = if (origin == BleLinkBudgets.Origin.ACCEPTED) mode.expectedPeer else null,
+                event = { event -> when (event) {
+                    "inbound" -> link.inbound.incrementAndGet()
+                    "outbound" -> link.outbound.incrementAndGet()
+                } },
+                closed = { alsoOn -> release(link, alsoOn) },
+                moved = { inbound, count ->
+                    (if (inbound) link.inboundBytes else link.outboundBytes).addAndGet(count.toLong())
+                },
+            )
+            link.bridge = bridge
+            links[id] = link
+            bridge.start()
             if (link.released.get()) {
                 return@synchronized AttachResult.Refused("link closed while opening")
             }

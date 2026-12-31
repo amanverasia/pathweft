@@ -98,6 +98,21 @@ class PersonModelTest {
         assertNull("nobody else's row is taken", PersonReply.parse(json(JSONObject().put("id", ravi)), anna).row)
     }
 
+    @Test fun theFormatNoteFromTheNodeIsShownOnThePersonsPage() {
+        fun withFormat(format: String) = PersonReply.parse(json(JSONObject().put("id", anna).put("format", format)), anna)
+        assertEquals("older", withFormat("older").row?.format)
+        assertEquals("newer", withFormat("newer").row?.format)
+        assertNull(withFormat("soon").row?.format)
+        val older = screen(input(reply = withFormat("older")))
+        assertEquals("⁨Anna⁩ has an older Pathweft and needs to update.", older.notes().single { it.contains("older Pathweft") })
+        val newer = screen(input(reply = withFormat("newer")))
+        assertEquals("Update Pathweft to reach ⁨Anna⁩.", newer.notes().single { it.contains("Update Pathweft") })
+        // A blocked person or a note-less row shows none.
+        assertTrue(screen(input(reply = withFormat("older"), known = annaKnown.copy(blocked = true)))
+            .notes().none { it.contains("Pathweft") })
+        assertTrue(screen(input(reply = withFormat("soon"))).notes().none { it.contains("Pathweft") })
+    }
+
     @Test fun parsingAnAnswerWithoutTheRowOrWithFieldsMissing() {
         // With `contact`, a blocked person or somebody who is no contact has no row.
         assertEquals(PersonReply(null, null), PersonReply.parse(JSONObject().put("people", JSONArray()), anna))

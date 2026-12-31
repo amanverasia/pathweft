@@ -63,6 +63,7 @@ class InboxActivity : Activity() {
     private var nearbyAt = 0L
     private var askingNearby = false
     /** Ask to chat state: hidden on an older node, refreshed on open, resume, event revision and poll. */
+    private var freshNotice = false
     private var nearbyAsksSupported = false
     private var nearbyAsksAllowed = true
     private var nearbyAsksWaiting = 0
@@ -199,6 +200,7 @@ class InboxActivity : Activity() {
         if (::searchPanel.isInitialized) searchPanel.onHostResume()
         NodeController.internetSync()
         generation++
+        freshNotice = SavedState.noticePending(this)
         contactsKey = null
         inboxAt = 0; networkAt = 0; slowAt = 0; nearbyAt = 0; nearbyAsksAt = 0
         reachDue.clear()
@@ -369,6 +371,10 @@ class InboxActivity : Activity() {
                             if (seq != generation) return@runOnUiThread
                             names = pinned.names
                             contacts = pinned.ids.filter { it !in blocked }
+                            if (!contacts.isNullOrEmpty() && freshNotice) {
+                                SavedState.clearNotice(this@InboxActivity)
+                                freshNotice = false
+                            }
                             show()
                             if (choosing) { choosing = false; chooseContact() }
                         }
@@ -404,6 +410,7 @@ class InboxActivity : Activity() {
             nearbyHidden = ::searchPanel.isInitialized && searchPanel.isOpen(),
             nearbyAsksWaiting = if (nearbyAsksSupported && NearbyPrefs.nearbyOn(this)) nearbyAsksWaiting else 0,
             nearbyAsksNotice = asksNotice,
+            freshNotice = freshNotice,
             nowMs = System.currentTimeMillis(),
             times = NetworkTimes(ZoneId.systemDefault(), Locale.getDefault(), DateFormat.is24HourFormat(this)),
         ), texts)
@@ -803,6 +810,11 @@ class InboxActivity : Activity() {
                 ChatAction.ADD_PERSON -> startActivity(Intent(this@InboxActivity, AddPersonActivity::class.java))
                 ChatAction.NOTIFICATION_SETTINGS -> startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                     .putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
+                ChatAction.DISMISS_FRESH_NOTICE -> {
+                    SavedState.clearNotice(this@InboxActivity)
+                    freshNotice = false
+                    show()
+                }
             }
         }
 

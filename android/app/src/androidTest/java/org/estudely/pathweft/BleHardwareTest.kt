@@ -73,7 +73,7 @@ class BleHardwareTest {
             NodeSwitches.setChoicesForTest(true) // plain links, for the desktop side of this proof
             request("configure", JSONObject().put("name", "BLEPhone").put("listen", "127.0.0.1:0")
                 .put("relay", true).put("contacts", JSONArray().put(key))
-                .put("protected_links", false).put("forward_secrecy", false).put("discovery", false))
+                .put("forward_secrecy", false).put("discovery", false))
             context.startActivity(Intent(context, MainActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
             click("network_switch")

@@ -35,30 +35,8 @@ pub(crate) const APP_MESSAGE_LIFETIME_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 pub(crate) const APP_EXPIRY_START_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
 const FORGOTTEN_CAPACITY: usize = 1024;
 const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
-/// Plain entries only: the envelope is saved and decrypted again on read.
-const VERSION_ENVELOPE: u8 = 1;
-/// May also hold entries that carry `inner`, the payload sealed with the identity's at-rest key.
-/// Written only when such an entry exists, so a node that never creates one keeps version 1.
-const VERSION_INNER: u8 = 2;
-/// May also hold a ratchet `label` on a message record or a forgotten marker, and the
-/// `plain_after_secure` flag. Written only while one exists (forward secrecy, slice 3a).
-const VERSION_LABEL: u8 = 3;
-/// May also hold the sealed `receipt` envelope minted for a `Secure` message (forward secrecy,
-/// slice 3b). Written only while one exists.
-const VERSION_RECEIPT: u8 = 4;
-/// May also hold a `message_id` on a `Secure` record whose inner message id differs from the id of
-/// the envelope that carried it (forward secrecy, slice 4a: the inner id is the message id, the
-/// outer envelope id is transport only), and `more_labels` on a record or a forgotten marker (the
-/// labels of further ciphertexts of the same message). Written only while one exists.
-const VERSION_MESSAGE_ID: u8 = 5;
-/// May also hold two records (retained or forgotten) with the same message id from different
-/// senders: a message is the pair (sender, id), so one contact's id cannot block another
-/// contact's message (security review E-1, PENDING S-21). Written only while such a pair exists.
-const VERSION_SHARED_ID: u8 = 6;
-/// May also hold the `unconfirmed` flag on a `Secure` text that arrived on a restart session the
-/// peer had not yet proved (PENDING E-1, forward-secrecy spec section 10). Written only while a
-/// flagged record exists.
-const VERSION_UNCONFIRMED: u8 = 7;
+/// The one saved format this store knows (clean break, E-132).
+const VERSION: u8 = storage::version::INBOX;
 /// Further ratchet labels remembered per message: a re-encryption of a message is another ratchet
 /// message with another label, and a repeat of it must still be recognised as a duplicate.
 const MAX_MORE_LABELS: usize = 8;
@@ -70,6 +48,7 @@ struct Message {
     packet: Envelope,
     sender_key: PublicKey,
     received_at_ms: u64,
+    sent_at_ms: u64,
     /// The decrypted payload JSON sealed at rest (version 2). `packet` then only identifies the
     /// message and deduplicates it; the payload is read from here, not from the envelope.
     #[serde(
@@ -115,18 +94,6 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-/// True when two records (retained or forgotten) carry the same message id. Pairs are unique, so
-/// such records come from different senders.
-fn shares_an_id(document: &Document) -> bool {
-    let mut ids = HashSet::new();
-    !document
-        .messages
-        .iter()
-        .map(Message::id)
-        .chain(document.forgotten.iter().map(|m| m.message_id))
-        .all(|id| ids.insert(id))
-}
-
 impl Message {
     /// The message id: the inner id of a `Secure` text, otherwise the envelope's id.
     fn id(&self) -> Uuid {
@@ -148,6 +115,9 @@ impl Message {
 
     fn summary(&self) -> Value {
         let mut result = json!({"message_id":self.id(),"source":self.packet.source,"received_at_ms":self.received_at_ms});
+        if let Some(sent) = storage::visible_sent_at_ms(self.sent_at_ms, self.received_at_ms) {
+            result["sent_at_ms"] = json!(sent);
+        }
         if let Some(channel) = &self.channel {
             result["channel"] = json!(channel);
         }
@@ -293,7 +263,10 @@ pub(crate) enum ReceiptSlot {
 
 #[cfg_attr(test, derive(Debug))]
 pub(crate) enum Acceptance {
-    New { legacy_text: Option<String> },
+    New {
+        legacy_text: Option<String>,
+        sent_at_ms: u64,
+    },
     Duplicate,
     Forgotten,
 }
@@ -305,6 +278,7 @@ pub(crate) enum Acceptance {
 struct Older {
     message_id: Uuid,
     received_at_ms: u64,
+    sent_at_ms: u64,
     content_hash: [u8; 32],
     #[serde(with = "storage::base64_bytes")]
     inner: Vec<u8>,
@@ -334,6 +308,7 @@ impl Older {
         Ok(Self {
             message_id: message.id(),
             received_at_ms: message.received_at_ms,
+            sent_at_ms: message.sent_at_ms,
             content_hash: message.packet.content_hash(),
             inner,
             label: message.label,
@@ -427,12 +402,16 @@ impl Inbox {
     }
 
     pub fn open(path: PathBuf, owner: &Identity) -> Result<Self> {
-        let mut document = storage::read_private_json(&path, MAX_FILE_BYTES)?.unwrap_or(Document {
-            version: VERSION_ENVELOPE,
-            owner: owner.id(),
-            messages: vec![],
-            forgotten: vec![],
-        });
+        let raw: Option<serde_json::Value> = storage::read_private_json(&path, MAX_FILE_BYTES)?;
+        let mut document = match raw {
+            Some(raw) => storage::from_state_value(raw)?,
+            None => Document {
+                version: VERSION,
+                owner: owner.id(),
+                messages: vec![],
+                forgotten: vec![],
+            },
+        };
         Self::validate(&document, owner.id())?;
         for message in &mut document.messages {
             let (_, channel) = message
@@ -526,19 +505,7 @@ impl Inbox {
     }
 
     fn validate(document: &Document, owner: NodeId) -> Result<()> {
-        ensure!(
-            matches!(
-                document.version,
-                VERSION_ENVELOPE
-                    | VERSION_INNER
-                    | VERSION_LABEL
-                    | VERSION_RECEIPT
-                    | VERSION_MESSAGE_ID
-                    | VERSION_SHARED_ID
-                    | VERSION_UNCONFIRMED
-            ),
-            "inbox version mismatch"
-        );
+        ensure!(document.version == VERSION, "inbox version mismatch");
         ensure!(document.owner == owner, "{}", storage::OLDER_IDENTITY);
         ensure!(
             document.messages.len() <= CAPACITY && document.forgotten.len() <= FORGOTTEN_CAPACITY,
@@ -560,42 +527,25 @@ impl Inbox {
             ensure!(
                 message.more_labels.len() <= MAX_MORE_LABELS
                     && (message.more_labels.is_empty()
-                        || (document.version >= VERSION_MESSAGE_ID
-                            && message.label.is_some()
-                            && message.inner.is_some())),
+                        || (message.label.is_some() && message.inner.is_some())),
                 "invalid inbox label list"
             );
             if let Some(message_id) = message.message_id {
                 ensure!(
-                    document.version >= VERSION_MESSAGE_ID
-                        && message.inner.is_some()
+                    message.inner.is_some()
                         && !message_id.is_nil()
                         && message_id != message.packet.id,
                     "invalid inbox message id"
                 );
             }
             if let Some(inner) = &message.inner {
-                ensure!(
-                    document.version >= VERSION_INNER,
-                    "inbox version 1 cannot hold saved inner payloads"
-                );
                 storage::check_inner_size(inner)?;
             }
-            ensure!(
-                (message.label.is_none() && !message.plain_after_secure)
-                    || document.version >= VERSION_LABEL,
-                "inbox version {} cannot hold ratchet labels",
-                document.version
-            );
-            ensure!(
-                !message.unconfirmed || document.version >= VERSION_UNCONFIRMED,
-                "inbox version {} cannot hold the unconfirmed flag",
-                document.version
-            );
+
             if let Some(receipt) = &message.receipt {
                 ensure!(
-                    document.version >= VERSION_RECEIPT && message.label.is_some(),
-                    "inbox receipt without a version 4 file or a ratchet label"
+                    message.label.is_some(),
+                    "inbox receipt without a ratchet label"
                 );
                 receipt.validate()?;
                 ensure!(
@@ -619,22 +569,11 @@ impl Inbox {
                 "invalid forgotten-message record"
             );
             ensure!(
-                message.label.is_none() || document.version >= VERSION_LABEL,
-                "inbox version {} cannot hold ratchet labels",
-                document.version
-            );
-            ensure!(
                 message.more_labels.len() <= MAX_MORE_LABELS
-                    && (message.more_labels.is_empty()
-                        || (document.version >= VERSION_MESSAGE_ID && message.label.is_some())),
+                    && (message.more_labels.is_empty() || message.label.is_some()),
                 "invalid forgotten-message label list"
             );
         }
-        ensure!(
-            document.version >= VERSION_SHARED_ID || !shares_an_id(document),
-            "inbox version {} cannot hold one message id from two senders",
-            document.version
-        );
         Ok(())
     }
 
@@ -643,32 +582,7 @@ impl Inbox {
             !self.failed,
             "inbox storage failed; restart before further changes"
         );
-        // Old binaries keep reading the file until an entry that needs version 2 exists.
-        next.version = if next.messages.iter().any(|m| m.unconfirmed) {
-            VERSION_UNCONFIRMED
-        } else if shares_an_id(&next) {
-            VERSION_SHARED_ID
-        } else if next
-            .messages
-            .iter()
-            .any(|m| m.message_id.is_some() || !m.more_labels.is_empty())
-            || next.forgotten.iter().any(|m| !m.more_labels.is_empty())
-        {
-            VERSION_MESSAGE_ID
-        } else if next.messages.iter().any(|m| m.receipt.is_some()) {
-            VERSION_RECEIPT
-        } else if next
-            .messages
-            .iter()
-            .any(|m| m.label.is_some() || m.plain_after_secure)
-            || next.forgotten.iter().any(|m| m.label.is_some())
-        {
-            VERSION_LABEL
-        } else if next.messages.iter().any(|m| m.inner.is_some()) {
-            VERSION_INNER
-        } else {
-            VERSION_ENVELOPE
-        };
+        next.version = VERSION;
         Self::validate(&next, self.document.owner)?;
         let bytes = serde_json::to_vec(&next)?;
         ensure!(bytes.len() <= MAX_FILE_BYTES, "inbox exceeds size limit");
@@ -891,6 +805,7 @@ impl Inbox {
         } else {
             None
         };
+        let sent_at_ms = payload.sent_at_ms().unwrap_or(0);
         let (text, channel) = payload
             .into_text()
             .context("only text can enter the inbox")?;
@@ -978,6 +893,7 @@ impl Inbox {
             packet: packet.clone(),
             sender_key,
             received_at_ms: now,
+            sent_at_ms,
             inner,
             label,
             plain_after_secure,
@@ -993,7 +909,10 @@ impl Inbox {
         let mut next = self.document.clone();
         next.messages.push(message);
         self.commit(next)?;
-        Ok(Acceptance::New { legacy_text })
+        Ok(Acceptance::New {
+            legacy_text,
+            sent_at_ms,
+        })
     }
 
     /// What the inbox holds for the receipt of message `id` from `source`.
@@ -1389,6 +1308,11 @@ impl Inbox {
                 let older = self.find_older(contact, id).context("unknown message")?;
                 let mut summary = json!({"message_id":id,"source":contact,
                     "received_at_ms":older.received_at_ms});
+                if let Some(sent) =
+                    storage::visible_sent_at_ms(older.sent_at_ms, older.received_at_ms)
+                {
+                    summary["sent_at_ms"] = json!(sent);
+                }
                 for (name, set) in [
                     ("plain_after_secure", older.plain_after_secure),
                     ("unconfirmed", older.unconfirmed),
@@ -1492,6 +1416,7 @@ mod tests {
             .seal(
                 owner.public_key(),
                 Payload::Text {
+                    sent_at_ms: 0,
                     reply: None,
                     text: "private received 🌍".into(),
                 },
@@ -1645,6 +1570,7 @@ mod tests {
 
     fn inner_payload(text: &str) -> Payload {
         Payload::AppText {
+            sent_at_ms: 0,
             channel: "org.example.chat".parse().unwrap(),
             text: text.into(),
         }
@@ -1657,6 +1583,7 @@ mod tests {
                 .seal(
                     owner.public_key(),
                     Payload::Text {
+                        sent_at_ms: 0,
                         reply: None,
                         text: "x".into(),
                     },
@@ -1694,9 +1621,12 @@ mod tests {
             inbox
                 .accept_inner(&owner, sender.public_key(), &p, payload.clone(), 1000, None)
                 .unwrap(),
-            Acceptance::New { legacy_text: None }
+            Acceptance::New {
+                legacy_text: None,
+                ..
+            }
         ));
-        assert_eq!(file_version(&inbox), 2);
+        assert_eq!(file_version(&inbox), u64::from(VERSION));
         let raw = fs::read_to_string(&inbox.path).unwrap();
         assert!(!raw.contains("inner secret") && !raw.contains("private received"));
         assert_eq!(
@@ -1737,7 +1667,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             file_version(&restarted),
-            1,
+            u64::from(VERSION),
             "no inner entry left: old format"
         );
         assert!(matches!(
@@ -1757,13 +1687,13 @@ mod tests {
     }
 
     #[test]
-    fn inner_entries_do_not_need_a_decryptable_envelope_and_mix_with_old_entries() {
+    fn inner_entries_do_not_need_a_decryptable_envelope_and_mix_with_plain_entries() {
         let (_directory, owner, sender, mut inbox) = fixture();
         let old = packet(&sender, &owner);
         inbox
             .accept(&owner, sender.public_key(), &old, 1000)
             .unwrap();
-        assert_eq!(file_version(&inbox), 1);
+        assert_eq!(file_version(&inbox), u64::from(VERSION));
         let opaque = opaque_packet(&sender, &owner);
         assert!(owner.open(sender.public_key(), &opaque).is_err());
         inbox
@@ -1776,7 +1706,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert_eq!(file_version(&inbox), 2);
+        assert_eq!(file_version(&inbox), u64::from(VERSION));
         let restarted = Inbox::open(inbox.path.clone(), &owner).unwrap();
         let channel: AppChannel = "org.example.chat".parse().unwrap();
         assert_eq!(
@@ -1816,45 +1746,6 @@ mod tests {
             );
             assert_eq!(restarted.document.messages.len(), before);
         }
-    }
-
-    #[test]
-    fn version_one_files_load_unchanged_and_stay_version_one() {
-        let (_directory, owner, sender, mut inbox) = fixture();
-        let p = packet(&sender, &owner);
-        inbox.accept(&owner, sender.public_key(), &p, 1000).unwrap();
-        let bytes = fs::read(&inbox.path).unwrap();
-        let text = String::from_utf8(bytes.clone()).unwrap();
-        assert!(text.contains("\"version\":1") && !text.contains("inner"));
-        // Loading and re-saving a version 1 file keeps it byte-identical in shape.
-        let mut again = Inbox::open(inbox.path.clone(), &owner).unwrap();
-        assert!(again.read(p.id, None, &owner, Scope::Owner(None)).is_ok());
-        again.forget(p.id, None, Scope::Owner(None)).unwrap();
-        assert_eq!(file_version(&again), 1);
-        // Unknown versions are refused even when no entry uses the new field.
-        for version in [0, 8, 255] {
-            rewrite(&again, |d| d["version"] = json!(version));
-            let error = Inbox::open(again.path.clone(), &owner).err().unwrap();
-            assert!(
-                error.to_string().contains("inbox version mismatch"),
-                "{error}"
-            );
-        }
-        rewrite(&again, |d| d["version"] = json!(2));
-        assert!(Inbox::open(again.path.clone(), &owner).is_ok());
-        rewrite(&again, |d| d["version"] = json!(1));
-        // A version 1 file may not contain the new field.
-        let mut with_inner = Inbox::open(inbox.path.clone(), &owner).unwrap();
-        let q = opaque_packet(&sender, &owner);
-        with_inner
-            .accept_inner(&owner, sender.public_key(), &q, inner_payload("x"), 1, None)
-            .unwrap();
-        rewrite(&with_inner, |d| d["version"] = json!(1));
-        let error = Inbox::open(with_inner.path.clone(), &owner).err().unwrap();
-        assert!(
-            error.to_string().contains("version 1 cannot hold"),
-            "{error}"
-        );
     }
 
     #[test]
@@ -1937,11 +1828,6 @@ mod tests {
         assert!(error.contains("failed authentication"), "{error}");
         fs::write(&inbox.path, &pristine).unwrap();
 
-        for version in [0, 8, 255] {
-            rewrite(&inbox, |d| d["version"] = json!(version));
-            let error = reopen(&inbox).err().unwrap().to_string();
-            assert!(error.contains("inbox version mismatch"), "{error}");
-        }
         fs::write(&inbox.path, &pristine).unwrap();
         assert!(reopen(&inbox).is_ok());
     }
@@ -1954,7 +1840,7 @@ mod tests {
     }
 
     #[test]
-    fn labels_are_saved_with_the_message_survive_forgetting_and_make_a_version_three_file() {
+    fn labels_are_saved_with_the_message_survive_forgetting_and_keep_the_present_version() {
         let (_directory, owner, sender, mut inbox) = fixture();
         let other = Identity::generate().unwrap();
         let p = opaque_packet(&sender, &owner);
@@ -1969,7 +1855,7 @@ mod tests {
                 Some(label(1)),
             )
             .unwrap();
-        assert_eq!(file_version(&inbox), 3);
+        assert_eq!(file_version(&inbox), u64::from(VERSION));
         assert!(inbox.has_label(sender.id(), &label(1)).unwrap());
         // The label belongs to that contact and to that exact label.
         assert!(!inbox.has_label(other.id(), &label(1)).unwrap());
@@ -1982,11 +1868,11 @@ mod tests {
         assert!(restarted.has_label(sender.id(), &label(1)).unwrap());
         let entry = restarted.list(Some(&channel))["entries"][0].clone();
         assert!(entry.get("plain_after_secure").is_none(), "{entry}");
-        // Forgetting keeps the label in the marker (version stays 3 while the marker exists).
+        // Forgetting keeps the label in the marker, and the file keeps the present version.
         restarted
             .forget(p.id, None, Scope::Owner(Some(&channel)))
             .unwrap();
-        assert_eq!(file_version(&restarted), 3);
+        assert_eq!(file_version(&restarted), u64::from(VERSION));
         assert!(restarted.has_label(sender.id(), &label(1)).unwrap());
         assert!(!restarted.retained_from(p.id, sender.id()).unwrap());
         let again = Inbox::open(restarted.path.clone(), &owner).unwrap();
@@ -1994,13 +1880,13 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_message_flagged_after_secure_is_stored_listed_and_versioned() {
+    fn a_plain_message_flagged_after_secure_is_stored_and_listed() {
         let (_directory, owner, sender, mut inbox) = fixture();
         let p = packet(&sender, &owner);
         inbox
             .accept_flagged(&owner, sender.public_key(), &p, 1000, true)
             .unwrap();
-        assert_eq!(file_version(&inbox), 3);
+        assert_eq!(file_version(&inbox), u64::from(VERSION));
         let restarted = Inbox::open(inbox.path.clone(), &owner).unwrap();
         let entry = restarted.list(None)["entries"][0].clone();
         assert_eq!(entry["plain_after_secure"], true);
@@ -2010,81 +1896,18 @@ mod tests {
                 .unwrap()["text"],
             "private received 🌍"
         );
-        // An unflagged plain message adds no field and keeps the file at version 1 when alone.
+        // An unflagged plain message adds no flag field.
         let (_d2, owner2, sender2, mut inbox2) = fixture();
         let q = packet(&sender2, &owner2);
         inbox2
             .accept_flagged(&owner2, sender2.public_key(), &q, 1000, false)
             .unwrap();
-        assert_eq!(file_version(&inbox2), 1);
+        assert_eq!(file_version(&inbox2), u64::from(VERSION));
         assert!(
             inbox2.list(None)["entries"][0]
                 .get("plain_after_secure")
                 .is_none()
         );
-    }
-
-    #[test]
-    fn older_versions_refuse_labels_and_flags_and_still_load_without_them() {
-        let (_directory, owner, sender, mut inbox) = fixture();
-        let p = opaque_packet(&sender, &owner);
-        inbox
-            .accept_inner(
-                &owner,
-                sender.public_key(),
-                &p,
-                inner_payload("x"),
-                1,
-                Some(label(7)),
-            )
-            .unwrap();
-        let pristine = fs::read(&inbox.path).unwrap();
-        for version in [1, 2] {
-            rewrite(&inbox, |d| d["version"] = json!(version));
-            let error = Inbox::open(inbox.path.clone(), &owner).err().unwrap();
-            assert!(
-                error.to_string().contains("cannot hold"),
-                "version {version}: {error}"
-            );
-            fs::write(&inbox.path, &pristine).unwrap();
-        }
-        // A label without a sealed inner payload is refused too.
-        rewrite(&inbox, |d| {
-            d["messages"][0].as_object_mut().unwrap().remove("inner");
-        });
-        assert!(Inbox::open(inbox.path.clone(), &owner).is_err());
-        fs::write(&inbox.path, &pristine).unwrap();
-        // A forgotten marker with a label is refused in a version 2 file.
-        let mut open = Inbox::open(inbox.path.clone(), &owner).unwrap();
-        open.forget(
-            p.id,
-            None,
-            Scope::Owner(Some(&"org.example.chat".parse().unwrap())),
-        )
-        .unwrap();
-        rewrite(&open, |d| d["version"] = json!(2));
-        let error = Inbox::open(open.path.clone(), &owner).err().unwrap();
-        assert!(error.to_string().contains("cannot hold"), "{error}");
-        // Version 1 and 2 files without any of the new fields keep loading.
-        let (_d, owner2, sender2, mut plain) = fixture();
-        plain
-            .accept(&owner2, sender2.public_key(), &packet(&sender2, &owner2), 1)
-            .unwrap();
-        assert_eq!(file_version(&plain), 1);
-        assert!(Inbox::open(plain.path.clone(), &owner2).is_ok());
-        let (_d3, owner3, sender3, mut with_inner) = fixture();
-        with_inner
-            .accept_inner(
-                &owner3,
-                sender3.public_key(),
-                &opaque_packet(&sender3, &owner3),
-                inner_payload("y"),
-                1,
-                None,
-            )
-            .unwrap();
-        assert_eq!(file_version(&with_inner), 2);
-        assert!(Inbox::open(with_inner.path.clone(), &owner3).is_ok());
     }
 
     /// A sealed envelope from `owner` to `sender`, standing in for a minted receipt.
@@ -2100,7 +1923,7 @@ mod tests {
     }
 
     #[test]
-    fn a_receipt_is_stored_once_with_the_message_survives_restart_and_makes_a_version_four_file() {
+    fn a_receipt_is_stored_once_with_the_message_and_survives_restart() {
         let (_directory, owner, sender, mut inbox) = fixture();
         let secure = opaque_packet(&sender, &owner);
         let plain = packet(&sender, &owner);
@@ -2129,14 +1952,14 @@ mod tests {
             inbox.receipt_slot(sender.id(), plain.id).unwrap(),
             ReceiptSlot::Plain
         ));
-        assert_eq!(file_version(&inbox), 3, "no receipt yet");
+        assert_eq!(file_version(&inbox), u64::from(VERSION), "no receipt yet");
         let receipt = receipt_envelope(&owner, &sender);
         assert!(
             inbox
                 .store_receipt(sender.id(), secure.id, receipt.clone())
                 .unwrap()
         );
-        assert_eq!(file_version(&inbox), 4);
+        assert_eq!(file_version(&inbox), u64::from(VERSION));
         // The first stored receipt wins; a second call changes nothing.
         let bytes = fs::read(&inbox.path).unwrap();
         assert!(
@@ -2191,7 +2014,7 @@ mod tests {
     }
 
     #[test]
-    fn a_receipt_in_an_older_version_or_with_wrong_endpoints_is_refused() {
+    fn a_receipt_with_wrong_endpoints_or_unknown_field_is_refused() {
         let (_directory, owner, sender, mut inbox) = fixture();
         let secure = opaque_packet(&sender, &owner);
         inbox
@@ -2208,19 +2031,6 @@ mod tests {
             .store_receipt(sender.id(), secure.id, receipt_envelope(&owner, &sender))
             .unwrap();
         let pristine = fs::read(&inbox.path).unwrap();
-        for version in [1, 2, 3] {
-            rewrite(&inbox, |d| d["version"] = json!(version));
-            let error = Inbox::open(inbox.path.clone(), &owner).err().unwrap();
-            assert!(
-                error.to_string().contains("cannot hold")
-                    || error.to_string().contains("receipt without a version 4"),
-                "version {version}: {error}"
-            );
-            if version == 3 {
-                assert!(error.to_string().contains("receipt without a version 4"));
-            }
-            fs::write(&inbox.path, &pristine).unwrap();
-        }
         // A receipt that is not from the owner to the sender, or on a message with no label.
         let stranger = Identity::generate().unwrap();
         let wrong_source = receipt_envelope(&stranger, &sender);
@@ -2282,8 +2092,8 @@ mod tests {
             .unwrap(),
             Acceptance::New { .. }
         ));
-        // Version 5 only while such a record exists, the file names the inner id and no plaintext.
-        assert_eq!(file_version(&inbox), 5);
+        // The file names the inner id and no plaintext.
+        assert_eq!(file_version(&inbox), u64::from(VERSION));
         let raw = fs::read_to_string(&inbox.path).unwrap();
         assert!(raw.contains(&inner_id.to_string()) && !raw.contains("by inner id"));
         let restarted = Inbox::open(inbox.path.clone(), &owner).unwrap();
@@ -2337,7 +2147,7 @@ mod tests {
         );
         assert_eq!(
             file_version(&inbox),
-            5,
+            u64::from(VERSION),
             "the message_id wins over the receipt"
         );
         let again = Inbox::open(inbox.path.clone(), &owner).unwrap();
@@ -2346,7 +2156,7 @@ mod tests {
             ReceiptSlot::Stored(_)
         ));
         // Forgetting by the inner id leaves a marker keyed by the inner id (with its label);
-        // the file goes back to an older version once no record needs the field.
+        // the file keeps the present version.
         inbox
             .forget(inner_id, None, Scope::Owner(Some(&channel)))
             .unwrap();
@@ -2356,7 +2166,11 @@ mod tests {
             inbox.message_for_label(sender.id(), &label(1)).unwrap(),
             None
         );
-        assert_eq!(file_version(&inbox), 3, "only the marker's label is left");
+        assert_eq!(
+            file_version(&inbox),
+            u64::from(VERSION),
+            "only the marker's label is left"
+        );
     }
 
     #[test]
@@ -2401,7 +2215,7 @@ mod tests {
             .unwrap(),
             Acceptance::Duplicate
         ));
-        assert_eq!(file_version(&inbox), 5);
+        assert_eq!(file_version(&inbox), u64::from(VERSION));
         assert!(inbox.has_label(sender.id(), &label(2)).unwrap());
         assert_eq!(
             inbox.message_for_label(sender.id(), &label(2)).unwrap(),
@@ -2434,21 +2248,7 @@ mod tests {
             ));
         }
         assert_eq!(fs::read(&inbox.path).unwrap(), bytes, "nothing was written");
-        // Remembered labels need a version 5 file and a labelled, sealed record.
-        let pristine = fs::read(&inbox.path).unwrap();
-        rewrite(&inbox, |d| {
-            d["version"] = json!(4);
-            d["messages"][0]
-                .as_object_mut()
-                .unwrap()
-                .remove("message_id");
-        });
-        let error = Inbox::open(inbox.path.clone(), &owner).err().unwrap();
-        assert!(
-            error.to_string().contains("invalid inbox label list"),
-            "{error}"
-        );
-        fs::write(&inbox.path, &pristine).unwrap();
+
         // The list is bounded, oldest first.
         for n in 3..3 + MAX_MORE_LABELS as u32 + 2 {
             accept_as(
@@ -2603,7 +2403,11 @@ mod tests {
             .unwrap(),
             Acceptance::New { .. }
         ));
-        assert_eq!(file_version(&inbox), 5, "one id, one sender");
+        assert_eq!(
+            file_version(&inbox),
+            u64::from(VERSION),
+            "one id, one sender"
+        );
         let genuine = opaque_packet(&sender, &owner);
         assert!(matches!(
             accept_as(
@@ -2618,7 +2422,11 @@ mod tests {
             .unwrap(),
             Acceptance::New { .. }
         ));
-        assert_eq!(file_version(&inbox), 6, "one id from two senders");
+        assert_eq!(
+            file_version(&inbox),
+            u64::from(VERSION),
+            "one id from two senders"
+        );
         assert_eq!(
             inbox.list(Some(&channel))["entries"]
                 .as_array()
@@ -2671,7 +2479,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             file_version(&inbox),
-            6,
+            u64::from(VERSION),
             "a forgotten marker still holds the id"
         );
         assert_eq!(text_of(&inbox, &owner, stolen, None).unwrap(), "real");
@@ -2680,7 +2488,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             file_version(&inbox),
-            6,
+            u64::from(VERSION),
             "two forgotten markers still share the id"
         );
 
@@ -2720,6 +2528,7 @@ mod tests {
             .seal_with_id(
                 owner.public_key(),
                 Payload::Text {
+                    sent_at_ms: 0,
                     reply: None,
                     text: "decoy".into(),
                 },
@@ -2747,6 +2556,7 @@ mod tests {
             .seal_with_id(
                 owner.public_key(),
                 Payload::Text {
+                    sent_at_ms: 0,
                     reply: None,
                     text: "changed".into(),
                 },
@@ -2801,7 +2611,7 @@ mod tests {
     }
 
     #[test]
-    fn one_id_from_two_senders_needs_a_version_six_file() {
+    fn one_id_from_two_senders_and_a_duplicate_pair_is_refused() {
         let (_directory, owner, sender, mut inbox) = fixture();
         let other = Identity::generate().unwrap();
         let id = Uuid::new_v4();
@@ -2826,15 +2636,8 @@ mod tests {
         )
         .unwrap();
         assert!(Inbox::open(inbox.path.clone(), &owner).is_ok());
-        rewrite(&inbox, |d| d["version"] = json!(5));
-        let refused = Inbox::open(inbox.path.clone(), &owner).err().unwrap();
-        assert!(
-            format!("{refused:#}").contains("two senders"),
-            "{refused:#}"
-        );
-        // The same pair twice is refused in any version.
+        // The same pair twice is refused.
         rewrite(&inbox, |d| {
-            d["version"] = json!(6);
             let first = d["messages"][0].clone();
             d["messages"][1] = first;
         });
@@ -2899,11 +2702,11 @@ mod tests {
                 .unwrap(),
             Acceptance::Duplicate
         ));
-        assert_eq!(file_version(&inbox), 1);
+        assert_eq!(file_version(&inbox), u64::from(VERSION));
     }
 
     #[test]
-    fn a_message_id_needs_a_version_5_file_an_inner_payload_and_must_differ_from_the_envelope_id() {
+    fn a_message_id_needs_an_inner_payload_and_must_differ_from_the_envelope_id() {
         let (_directory, owner, sender, mut inbox) = fixture();
         let (packet, inner_id) = (opaque_packet(&sender, &owner), Uuid::new_v4());
         accept_as(
@@ -2917,15 +2720,6 @@ mod tests {
         )
         .unwrap();
         let pristine = fs::read(&inbox.path).unwrap();
-        for version in [1, 2, 3, 4] {
-            rewrite(&inbox, |d| d["version"] = json!(version));
-            let error = Inbox::open(inbox.path.clone(), &owner).err().unwrap();
-            assert!(
-                error.to_string().contains("invalid inbox message id"),
-                "version {version}: {error}"
-            );
-            fs::write(&inbox.path, &pristine).unwrap();
-        }
         for bad in [json!(Uuid::nil()), json!(packet.id), json!("nope")] {
             rewrite(&inbox, |d| d["messages"][0]["message_id"] = bad.clone());
             assert!(Inbox::open(inbox.path.clone(), &owner).is_err(), "{bad}");
@@ -2978,7 +2772,7 @@ mod tests {
         sender
             .seal(
                 owner.public_key(),
-                Payload::text("x".into(), channel.cloned()),
+                Payload::text("x".into(), channel.cloned(), 0),
             )
             .unwrap()
     }
@@ -3091,6 +2885,7 @@ mod tests {
             Payload::text(
                 "\u{1}".repeat(pathweft_core::MAX_TEXT_BYTES),
                 channel.cloned(),
+                0,
             )
         };
         let mut fill = |channel: &AppChannel| {
@@ -3263,7 +3058,7 @@ mod tests {
             Some(label(2)),
             false,
         );
-        assert_eq!(file_version(&inbox), 7);
+        assert_eq!(file_version(&inbox), u64::from(VERSION));
         for open in [
             Inbox::open(inbox.path.clone(), &owner).unwrap(),
             Inbox::open(inbox.path.clone(), &owner).unwrap(),
@@ -3288,7 +3083,7 @@ mod tests {
     }
 
     #[test]
-    fn a_node_that_never_sees_the_flag_keeps_writing_older_files() {
+    fn an_unflagged_text_writes_no_flag_field() {
         let (_directory, owner, sender, mut inbox) = fixture();
         accept_flagged_inner(
             &mut inbox,
@@ -3298,7 +3093,7 @@ mod tests {
             Some(label(1)),
             false,
         );
-        assert_eq!(file_version(&inbox), 3);
+        assert_eq!(file_version(&inbox), u64::from(VERSION));
         let raw = fs::read_to_string(&inbox.path).unwrap();
         assert!(!raw.contains("unconfirmed"), "{raw}");
     }
@@ -3332,87 +3127,18 @@ mod tests {
     }
 
     #[test]
-    fn older_versions_refuse_the_unconfirmed_flag_and_still_load_without_it() {
-        let (_directory, owner, sender, mut inbox) = fixture();
-        accept_flagged_inner(
-            &mut inbox,
-            &owner,
-            &sender,
-            Uuid::new_v4(),
-            Some(label(1)),
-            true,
-        );
-        let pristine = fs::read(&inbox.path).unwrap();
-        for version in 1..=6 {
-            rewrite(&inbox, |d| d["version"] = json!(version));
-            assert!(
-                Inbox::open(inbox.path.clone(), &owner).is_err(),
-                "version {version} must refuse the flag"
-            );
-            fs::write(&inbox.path, &pristine).unwrap();
-        }
-        // Without labels, versions 2 to 6 are refused for the flag itself.
-        let (_d2, owner2, sender2, mut bare) = fixture();
-        accept_flagged_inner(&mut bare, &owner2, &sender2, Uuid::new_v4(), None, true);
-        let bare_file = fs::read(&bare.path).unwrap();
-        for version in 2..=6 {
-            rewrite(&bare, |d| d["version"] = json!(version));
-            let error = Inbox::open(bare.path.clone(), &owner2).err().unwrap();
-            assert!(
-                error
-                    .to_string()
-                    .contains("cannot hold the unconfirmed flag"),
-                "version {version}: {error}"
-            );
-            fs::write(&bare.path, &bare_file).unwrap();
-        }
-        // An unknown version is refused, and the pristine version 7 file loads.
-        rewrite(&inbox, |d| d["version"] = json!(8));
-        assert!(Inbox::open(inbox.path.clone(), &owner).is_err());
-        fs::write(&inbox.path, &pristine).unwrap();
-        assert!(Inbox::open(inbox.path.clone(), &owner).is_ok());
-        // A file from before the flag (version 1 to 6, no field) loads unchanged: the entries
-        // mean "not unconfirmed" and the next write keeps the lower version.
-        let (_d3, owner3, sender3, mut before) = fixture();
-        accept_flagged_inner(
-            &mut before,
-            &owner3,
-            &sender3,
-            Uuid::new_v4(),
-            Some(label(1)),
-            false,
-        );
-        let mut reopened = Inbox::open(before.path.clone(), &owner3).unwrap();
-        let channel: AppChannel = "org.example.chat".parse().unwrap();
-        assert!(
-            reopened.entries(Scope::Owner(Some(&channel)))[0]
-                .get("unconfirmed")
-                .is_none()
-        );
-        accept_flagged_inner(
-            &mut reopened,
-            &owner3,
-            &sender3,
-            Uuid::new_v4(),
-            Some(label(2)),
-            false,
-        );
-        assert_eq!(file_version(&reopened), 3);
-    }
-
-    #[test]
-    fn forgetting_the_last_flagged_text_returns_the_file_to_an_older_version() {
+    fn forgetting_the_last_flagged_text_drops_the_flag_and_keeps_the_version() {
         let (_directory, owner, sender, mut inbox) = fixture();
         let channel: AppChannel = "org.example.chat".parse().unwrap();
         let (flagged, other) = (Uuid::new_v4(), Uuid::new_v4());
         accept_flagged_inner(&mut inbox, &owner, &sender, flagged, Some(label(1)), true);
         accept_flagged_inner(&mut inbox, &owner, &sender, other, Some(label(2)), false);
-        assert_eq!(file_version(&inbox), 7);
+        assert_eq!(file_version(&inbox), u64::from(VERSION));
         inbox
             .forget(flagged, None, Scope::Owner(Some(&channel)))
             .unwrap();
-        // The labels are still kept (in the marker and the other record): version 3.
-        assert_eq!(file_version(&inbox), 3);
+        // The labels are still kept (in the marker and the other record), and so is the version.
+        assert_eq!(file_version(&inbox), u64::from(VERSION));
         let again = Inbox::open(inbox.path.clone(), &owner).unwrap();
         assert_eq!(again.entries(Scope::Owner(Some(&channel))).len(), 1);
         // The marker does not keep the flag.

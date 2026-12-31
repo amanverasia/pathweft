@@ -89,7 +89,7 @@ def main():
                 link_port = available.getsockname()[1]
             config = root / "node.json"
             config.write_text(json.dumps({"name": "BLEOffice", "identity": str(key), "control_socket": str(root / "node.sock"),
-                "listen": "127.0.0.1:0", "relay": True, "protected_links": False, "forward_secrecy": False, "contacts": [phone["public_key"]],
+                "listen": "127.0.0.1:0", "relay": True, "forward_secrecy": False, "contacts": [phone["public_key"]],
                 "routes": [{"destination": phone["id"], "via": f"127.0.0.1:{link_port}"}]}))
             node_log = root / "node.log"
             with node_log.open("w") as output:

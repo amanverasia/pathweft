@@ -40,8 +40,15 @@ impl Fixture {
 
     fn packet(&self, from: &Identity, text: &str) -> Envelope {
         let text = text.to_owned();
-        from.seal(self.owner.public_key(), Payload::Text { reply: None, text })
-            .unwrap()
+        from.seal(
+            self.owner.public_key(),
+            Payload::Text {
+                sent_at_ms: 0,
+                reply: None,
+                text,
+            },
+        )
+        .unwrap()
     }
 
     fn accept(&mut self, from: &Identity, packet: &Envelope) -> Result<Acceptance> {
@@ -57,7 +64,11 @@ impl Fixture {
             from.public_key(),
             &packet,
             id,
-            Payload::Text { reply: None, text },
+            Payload::Text {
+                sent_at_ms: 0,
+                reply: None,
+                text,
+            },
             1,
             Some(label(n)),
         )
@@ -125,7 +136,7 @@ fn own_messages_never_fill_the_inbox_and_all_stay_readable() {
     assert!(!fs::read_to_string(f.file(&ann)).unwrap().contains("ann "));
     // The inbox file keeps its version: an older program can still read it.
     let inbox: Value = serde_json::from_slice(&fs::read(&f.inbox.path).unwrap()).unwrap();
-    assert_eq!(inbox["version"], VERSION_ENVELOPE);
+    assert_eq!(inbox["version"], u64::from(VERSION));
 }
 
 #[test]
@@ -202,7 +213,11 @@ fn another_message_with_an_older_id_is_refused() {
         ann.public_key(),
         &forged,
         plain.id,
-        Payload::Text { reply: None, text },
+        Payload::Text {
+            sent_at_ms: 0,
+            reply: None,
+            text,
+        },
         1,
         Some(label(1)),
     );
@@ -241,6 +256,7 @@ fn deleting_a_contacts_messages_spares_apps_and_others() {
     f.push_out();
     let channel: AppChannel = "org.example.app".parse().unwrap();
     let app = Payload::AppText {
+        sent_at_ms: 0,
         channel: channel.clone(),
         text: "for an app".into(),
     };
@@ -373,7 +389,11 @@ fn own_messages_make_room_when_apps_hold_their_places() {
         for _ in 0..APP_SHARE_MESSAGES {
             let channel = format!("org.example.app{app}").parse().unwrap();
             let text = "for an app".into();
-            let payload = Payload::AppText { channel, text };
+            let payload = Payload::AppText {
+                sent_at_ms: 0,
+                channel,
+                text,
+            };
             let packet = ann.seal(f.owner.public_key(), payload).unwrap();
             f.accept(&ann, &packet).unwrap();
         }

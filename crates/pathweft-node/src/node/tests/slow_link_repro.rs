@@ -27,7 +27,7 @@ async fn start_ble_peer(peer: &mut Peer, contacts: &[&Peer]) {
         feeds: None,
         forward_secrecy: true,
         strict_contacts: Vec::new(),
-        protected_links: true,
+
         public_relay: false,
         adapter_socket: Some(peer.dir.0.join("adapter.sock")),
         nearby: false,

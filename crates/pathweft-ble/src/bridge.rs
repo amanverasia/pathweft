@@ -1,21 +1,17 @@
 //! Platform-independent link bridge between one radio link (e.g. an LE L2CAP
 //! channel) and the local Pathweft node.
 //!
-//! Supports two modes:
-//! * Legacy loopback mode (`run` / `spawn_callback_link`): parses and forwards
-//!   length-prefixed frames over `--local` and `--node` loopback TCP sockets.
-//! * Protected raw-pipe mode (`run_raw_pipe` / `run_target` / `spawn_callback_target`):
-//!   connects to `pathweft-node`'s private `0600` Unix `adapter_socket`, writes
-//!   one strict `AdapterAttach` v1 JSON header, then copies raw stream bytes
-//!   bidirectionally without framing or parsing them.
+//! Protected raw-pipe mode (`run_raw_pipe` / `run_target` / `spawn_callback_target`):
+//! connects to `pathweft-node`'s private `0600` Unix `adapter_socket`, writes
+//! one strict `AdapterAttach` v1 JSON header, then copies raw stream bytes
+//! bidirectionally without framing or parsing them.
 
 use anyhow::{Context, Result, bail, ensure};
-use std::{io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{TcpListener, TcpStream, UnixStream},
-    sync::{Mutex, mpsc, oneshot, watch},
-    task::JoinSet,
+    net::UnixStream,
+    sync::{mpsc, oneshot},
     time::timeout,
 };
 
@@ -31,8 +27,6 @@ pub const ADAPTER_PROTOCOL_VERSION: u8 = 1;
 pub const MAX_ATTACH_HEADER_BYTES: usize = 1024;
 const RAW_PIPE_CHUNK_BYTES: usize = 8192;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
-const MAX_LOCAL_HANDLERS: usize = 32;
-const INBOUND_QUEUE: usize = 32;
 
 /// Validate a logical adapter slot identifier (`1..=64` printable non-whitespace ASCII bytes).
 pub fn validate_slot(slot: &str) -> Result<()> {
@@ -125,93 +119,52 @@ impl RawPipeConfig {
 
 /// Destination configuration for a single BLE link.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LinkTarget {
-    Legacy { local: SocketAddr, node: SocketAddr },
-    RawPipe(RawPipeConfig),
+pub struct LinkTarget {
+    pub config: RawPipeConfig,
 }
 
 impl LinkTarget {
-    /// Validate loopback constraints or raw-pipe configuration.
+    /// Validate the raw-pipe configuration.
     pub fn validate(&self) -> Result<()> {
-        match self {
-            Self::Legacy { local, node } => {
-                loopback(*local)?;
-                loopback(*node)?;
-                Ok(())
-            }
-            Self::RawPipe(cfg) => cfg.validate(),
-        }
+        self.config.validate()
     }
 }
 
 /// Destination pool for an advertising BLE server accepting up to two links.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ServeTargets {
-    Legacy {
-        locals: Vec<SocketAddr>,
-        node: SocketAddr,
-    },
-    RawPipe {
-        socket: PathBuf,
-        slots: Vec<String>,
-        expected_peer: Option<String>,
-    },
+pub struct ServeTargets {
+    pub socket: PathBuf,
+    pub slots: Vec<String>,
+    pub expected_peer: Option<String>,
 }
 
 impl ServeTargets {
-    /// Validate server slot/port count, distinctness, loopback bounds, or raw-pipe fields.
+    /// Validate server slot count, distinctness, or raw-pipe fields.
     pub fn validate(&self) -> Result<()> {
-        match self {
-            Self::Legacy { locals, node } => {
-                ensure!(
-                    (1..=2).contains(&locals.len()),
-                    "provide one or two --local ports"
-                );
-                ensure!(
-                    locals.iter().all(|p| p.ip().is_loopback() && p.port() != 0),
-                    "local ports must be fixed loopback ports"
-                );
-                ensure!(
-                    locals.len() == 1 || locals[0] != locals[1],
-                    "local ports must be distinct"
-                );
-                loopback(*node)?;
-                Ok(())
-            }
-            Self::RawPipe {
-                socket,
-                slots,
-                expected_peer,
-            } => {
-                ensure!(
-                    !socket.as_os_str().is_empty(),
-                    "adapter socket path must not be empty"
-                );
-                ensure!(
-                    (1..=2).contains(&slots.len()),
-                    "provide one or two --slot values"
-                );
-                for slot in slots {
-                    validate_slot(slot)?;
-                }
-                ensure!(
-                    slots.len() == 1 || slots[0] != slots[1],
-                    "slots must be distinct"
-                );
-                if let Some(peer) = expected_peer {
-                    validate_expected_peer(peer)?;
-                }
-                Ok(())
-            }
+        ensure!(
+            !self.socket.as_os_str().is_empty(),
+            "adapter socket path must not be empty"
+        );
+        ensure!(
+            (1..=2).contains(&self.slots.len()),
+            "provide one or two --slot values"
+        );
+        for slot in &self.slots {
+            validate_slot(slot)?;
         }
+        ensure!(
+            self.slots.len() == 1 || self.slots[0] != self.slots[1],
+            "slots must be distinct"
+        );
+        if let Some(peer) = &self.expected_peer {
+            validate_expected_peer(peer)?;
+        }
+        Ok(())
     }
 
     /// Number of concurrent link slots configured for the server.
     pub fn len(&self) -> usize {
-        match self {
-            Self::Legacy { locals, .. } => locals.len(),
-            Self::RawPipe { slots, .. } => slots.len(),
-        }
+        self.slots.len()
     }
 
     /// True if zero link slots are configured.
@@ -221,201 +174,31 @@ impl ServeTargets {
 
     /// Build the `LinkTarget` for slot `index`.
     pub fn target_for(&self, index: usize) -> LinkTarget {
-        match self {
-            Self::Legacy { locals, node } => LinkTarget::Legacy {
-                local: locals[index],
-                node: *node,
-            },
-            Self::RawPipe {
-                socket,
-                slots,
-                expected_peer,
-            } => LinkTarget::RawPipe(RawPipeConfig {
-                socket: socket.clone(),
+        LinkTarget {
+            config: RawPipeConfig {
+                socket: self.socket.clone(),
                 role: AdapterRole::Responder,
-                slot: slots[index].clone(),
-                expected_peer: expected_peer.clone(),
-            }),
+                slot: self.slots[index].clone(),
+                expected_peer: self.expected_peer.clone(),
+            },
         }
     }
 
-    /// Populate event JSON details with `"local"` or `"slot"` for slot `index`.
+    /// Populate event JSON details with `"slot"` for slot `index`.
     pub fn attach_event_fields(&self, index: usize, details: &mut serde_json::Value) {
-        match self {
-            Self::Legacy { locals, .. } => {
-                details["local"] = serde_json::json!(locals[index]);
-            }
-            Self::RawPipe { slots, .. } => {
-                details["slot"] = serde_json::json!(slots[index]);
-            }
-        }
+        details["slot"] = serde_json::json!(self.slots[index]);
     }
-}
-
-/// Read one length-prefixed frame body. `Ok(None)` means a clean end of stream
-/// before a new frame started.
-pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Vec<u8>>> {
-    let mut prefix = [0_u8; 4];
-    match reader.read_exact(&mut prefix[..1]).await {
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(error) => return Err(error).context("read frame length"),
-    }
-    reader
-        .read_exact(&mut prefix[1..])
-        .await
-        .context("read frame length")?;
-    let length = u32::from_be_bytes(prefix) as usize;
-    ensure!(
-        (1..=MAX_FRAME_BYTES).contains(&length),
-        "frame length {length} outside 1..{MAX_FRAME_BYTES} bytes"
-    );
-    let mut body = vec![0_u8; length];
-    reader
-        .read_exact(&mut body)
-        .await
-        .context("read frame body")?;
-    Ok(Some(body))
-}
-
-pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, body: &[u8]) -> Result<()> {
-    ensure!(
-        (1..=MAX_FRAME_BYTES).contains(&body.len()),
-        "outgoing frame size outside limits"
-    );
-    writer.write_all(&(body.len() as u32).to_be_bytes()).await?;
-    writer.write_all(body).await?;
-    writer.flush().await?;
-    Ok(())
 }
 
 /// Bridge events, reported as `(event, details)`.
 pub type Events = Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;
 
-/// Run the bridge until the link closes or fails. Returns an error only if the
-/// local listener cannot be bound; link loss is a normal return.
-pub async fn run<L>(link: L, local: SocketAddr, node: SocketAddr, events: Events) -> Result<()>
-where
-    L: AsyncRead + AsyncWrite + Send + 'static,
-{
-    let listener = TcpListener::bind(local)
-        .await
-        .with_context(|| format!("bind local link port {local}"))?;
-    events(
-        "link_up",
-        serde_json::json!({ "local": listener.local_addr()? }),
-    );
-    let (mut link_rx, link_tx) = tokio::io::split(link);
-    let link_tx = Arc::new(Mutex::new(link_tx));
-    let (down_tx, mut down) = watch::channel(false);
-    let down_tx = Arc::new(down_tx);
-
-    // A dedicated reader task: read_frame is not cancellation-safe, so it must
-    // never sit inside a select! with other branches.
-    let (inbound_tx, mut inbound) = mpsc::channel::<Vec<u8>>(INBOUND_QUEUE);
-    let reader_down = down_tx.clone();
-    let reader_events = events.clone();
-    let mut reader = JoinSet::new();
-    reader.spawn(async move {
-        loop {
-            match read_frame(&mut link_rx).await {
-                Ok(Some(frame)) => {
-                    if inbound_tx.send(frame).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(None) => break,
-                Err(error) => {
-                    reader_events(
-                        "link_error",
-                        serde_json::json!({ "error": format!("{error:#}") }),
-                    );
-                    break;
-                }
-            }
-        }
-        let _ = reader_down.send(true);
-    });
-
-    let mut inbound_jobs = JoinSet::new();
-    let mut outbound_jobs = JoinSet::new();
-    loop {
-        while inbound_jobs.try_join_next().is_some() {}
-        while outbound_jobs.try_join_next().is_some() {}
-        tokio::select! {
-            _ = down.changed() => break,
-            frame = inbound.recv(), if inbound_jobs.len() < MAX_LOCAL_HANDLERS => {
-                let Some(frame) = frame else { break };
-                let events = events.clone();
-                inbound_jobs.spawn(async move {
-                    let bytes = frame.len();
-                    let result = timeout(IO_TIMEOUT, async {
-                        let mut stream = TcpStream::connect(node).await.context("connect to local node")?;
-                        write_frame(&mut stream, &frame).await
-                    }).await;
-                    match result {
-                        Ok(Ok(())) => events("inbound", serde_json::json!({ "bytes": bytes })),
-                        Ok(Err(error)) => events("inbound_failed", serde_json::json!({ "error": format!("{error:#}") })),
-                        Err(_) => events("inbound_failed", serde_json::json!({ "error": "local node timed out" })),
-                    }
-                });
-            }
-            accepted = listener.accept() => {
-                let Ok((mut stream, _)) = accepted else { continue };
-                if outbound_jobs.len() >= MAX_LOCAL_HANDLERS { continue; }
-                let (link_tx, down_tx, events) = (link_tx.clone(), down_tx.clone(), events.clone());
-                outbound_jobs.spawn(async move {
-                    let frame = match timeout(IO_TIMEOUT, read_frame(&mut stream)).await {
-                        Ok(Ok(Some(frame))) => frame,
-                        Ok(Ok(None)) => return,
-                        Ok(Err(error)) => {
-                            events("outbound_rejected", serde_json::json!({ "error": format!("{error:#}") }));
-                            return;
-                        }
-                        Err(_) => {
-                            events("outbound_rejected", serde_json::json!({ "error": "local frame timed out" }));
-                            return;
-                        }
-                    };
-                    // BLE links are slower than local TCP; allow more time than a LAN hop.
-                    // The bound includes waiting for the previous writer.
-                    match timeout(IO_TIMEOUT * 5, async {
-                        let mut tx = link_tx.lock().await;
-                        write_frame(&mut *tx, &frame).await
-                    }).await {
-                        Ok(Ok(())) => events("outbound", serde_json::json!({ "bytes": frame.len() })),
-                        failure => {
-                            let error = match failure { Ok(Err(error)) => format!("{error:#}"), _ => "link write timed out".into() };
-                            events("link_error", serde_json::json!({ "error": error }));
-                            let _ = down_tx.send(true);
-                        }
-                    }
-                });
-            }
-            _ = inbound_jobs.join_next(), if !inbound_jobs.is_empty() => {},
-            _ = outbound_jobs.join_next(), if !outbound_jobs.is_empty() => {},
-        }
-    }
-    drop(listener);
-    reader.abort_all();
-    inbound_jobs.abort_all();
-    outbound_jobs.abort_all();
-    while reader.join_next().await.is_some() {}
-    while inbound_jobs.join_next().await.is_some() {}
-    while outbound_jobs.join_next().await.is_some() {}
-    events("link_down", serde_json::json!({}));
-    Ok(())
-}
-
-/// Run the frame or raw-pipe bridge selected by `target`.
+/// Run the protected raw-pipe bridge for `target`.
 pub async fn run_target<L>(link: L, target: LinkTarget, events: Events) -> Result<()>
 where
     L: AsyncRead + AsyncWrite + Send + 'static,
 {
-    match target {
-        LinkTarget::Legacy { local, node } => run(link, local, node, events).await,
-        LinkTarget::RawPipe(config) => run_raw_pipe(link, config, events).await,
-    }
+    run_raw_pipe(link, target.config, events).await
 }
 
 /// Run a protected raw-pipe bridge: connect to `config.socket`, write one
@@ -539,8 +322,8 @@ where
     Ok(())
 }
 
-/// Callback-backed link for either legacy loopback or raw-pipe `--adapter-socket`
-/// mode. Bytes received from the radio go into the returned sender; bytes for
+/// Callback-backed link for raw-pipe `--adapter-socket` mode. Bytes received
+/// from the radio go into the returned sender; bytes for
 /// the radio are passed to `outbound`, which acknowledges each chunk after the
 /// radio drains it. When the bridge ends normally, up to 500 ms is allowed for
 /// trailing outbound bytes (e.g. a `CLOSE` record) to drain before `closed` runs.
@@ -607,196 +390,11 @@ pub fn spawn_callback_target(
     inbound_tx
 }
 
-/// Legacy callback-backed frame bridge helper preserved for existing callers.
-pub fn spawn_callback_link(
-    runtime: &tokio::runtime::Handle,
-    local: SocketAddr,
-    node: SocketAddr,
-    events: Events,
-    outbound: impl Fn(Vec<u8>, oneshot::Sender<()>) + Send + 'static,
-    closed: impl FnOnce() + Send + 'static,
-) -> mpsc::Sender<Vec<u8>> {
-    spawn_callback_target(
-        runtime,
-        LinkTarget::Legacy { local, node },
-        events,
-        outbound,
-        closed,
-    )
-}
-
-/// Parse and sanity-check a loopback address for the adapter's local side.
-pub fn loopback(address: SocketAddr) -> Result<SocketAddr> {
-    if !address.ip().is_loopback() {
-        bail!("{address} must be a loopback address so frames cannot leave by another network");
-    }
-    Ok(address)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tests::TempSocketDir;
     use std::sync::Mutex as StdMutex;
-
-    #[tokio::test]
-    async fn link_loss_closes_an_incomplete_local_frame_without_waiting_for_timeout() {
-        let node = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let local = free_port().await;
-        let (link, peer) = tokio::io::duplex(1024);
-        let (events, log) = quiet();
-        let bridge = tokio::spawn(run(link, local, node.local_addr().unwrap(), events));
-        wait_until(|| log.lock().unwrap().iter().any(|e| e == "link_up")).await;
-        let mut stalled = TcpStream::connect(local).await.unwrap();
-        stalled.write_all(&[0]).await.unwrap();
-        // Ensure the connection was accepted before causing the radio loss.
-        tokio::task::yield_now().await;
-        drop(peer);
-        bridge.await.unwrap().unwrap();
-        let mut byte = [0u8; 1];
-        let result = timeout(Duration::from_millis(500), stalled.read(&mut byte)).await;
-        assert!(
-            matches!(result, Ok(Ok(0)) | Ok(Err(_))),
-            "stalled local socket survived link shutdown"
-        );
-    }
-
-    #[tokio::test]
-    async fn cancelling_the_bridge_drops_its_radio_reader() {
-        let node = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let local = free_port().await;
-        let (link, mut peer) = tokio::io::duplex(1024);
-        let (events, log) = quiet();
-        let bridge = tokio::spawn(run(link, local, node.local_addr().unwrap(), events));
-        wait_until(|| log.lock().unwrap().iter().any(|e| e == "link_up")).await;
-        bridge.abort();
-        assert!(bridge.await.unwrap_err().is_cancelled());
-        let mut byte = [0u8; 1];
-        assert_eq!(
-            timeout(Duration::from_millis(500), peer.read(&mut byte))
-                .await
-                .expect("radio reader leaked")
-                .unwrap(),
-            0
-        );
-        assert!(TcpStream::connect(local).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn a_stalled_radio_callback_times_out_and_closes_the_route() {
-        let node = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let local = free_port().await;
-        let (events, log) = quiet();
-        let (write_tx, mut write_rx) = mpsc::unbounded_channel();
-        let (closed_tx, closed_rx) = oneshot::channel();
-        let radio = spawn_callback_link(
-            &tokio::runtime::Handle::current(),
-            local,
-            node.local_addr().unwrap(),
-            events,
-            move |bytes, done| {
-                let _ = write_tx.send((bytes, done));
-            },
-            move || {
-                let _ = closed_tx.send(());
-            },
-        );
-        wait_until(|| log.lock().unwrap().iter().any(|e| e == "link_up")).await;
-        let mut sender = TcpStream::connect(local).await.unwrap();
-        write_frame(&mut sender, b"blocked on radio").await.unwrap();
-        let (_bytes, held_acknowledgement) = write_rx.recv().await.unwrap();
-        // Advance only after the callback is waiting, avoiding real socket I/O
-        // under the fake clock. No ten-second wall-clock sleep is needed.
-        tokio::time::pause();
-        tokio::time::advance(IO_TIMEOUT * 5).await;
-        closed_rx.await.unwrap();
-        tokio::time::resume();
-        assert!(TcpStream::connect(local).await.is_err());
-        assert!(radio.is_closed());
-        drop(held_acknowledgement);
-    }
-
-    #[tokio::test]
-    async fn losing_one_link_keeps_the_other_next_hop_working() {
-        let node = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let first = free_port().await;
-        let second = free_port().await;
-        assert_ne!(first, second);
-        let (one, peer_one) = tokio::io::duplex(1024);
-        let (two, mut peer_two) = tokio::io::duplex(1024);
-        let (events_one, log_one) = quiet();
-        let (events_two, log_two) = quiet();
-        let job_one = tokio::spawn(run(one, first, node.local_addr().unwrap(), events_one));
-        let job_two = tokio::spawn(run(two, second, node.local_addr().unwrap(), events_two));
-        wait_until(|| {
-            log_one.lock().unwrap().iter().any(|e| e == "link_up")
-                && log_two.lock().unwrap().iter().any(|e| e == "link_up")
-        })
-        .await;
-        drop(peer_one);
-        job_one.await.unwrap().unwrap();
-        let mut sender = TcpStream::connect(second).await.unwrap();
-        write_frame(&mut sender, b"still connected").await.unwrap();
-        assert_eq!(
-            read_frame(&mut peer_two).await.unwrap().unwrap(),
-            b"still connected"
-        );
-        write_frame(&mut peer_two, b"return path").await.unwrap();
-        let (mut delivered, _) = node.accept().await.unwrap();
-        assert_eq!(
-            read_frame(&mut delivered).await.unwrap().unwrap(),
-            b"return path"
-        );
-        drop(peer_two);
-        job_two.await.unwrap().unwrap();
-    }
-
-    fn quiet() -> (Events, Arc<StdMutex<Vec<String>>>) {
-        let log = Arc::new(StdMutex::new(Vec::new()));
-        let sink = log.clone();
-        (
-            Arc::new(move |event: &str, _| sink.lock().unwrap().push(event.to_string())),
-            log,
-        )
-    }
-
-    // Same rule as pathweft-node's test ports (separate crate, no shared helper):
-    // a port below the ephemeral range, scanned from a pseudo-random start, so
-    // another test's outgoing connection cannot take it between the probe here
-    // and the bind by the bridge. Recently handed-out ports are not repeated.
-    async fn free_port() -> SocketAddr {
-        use std::collections::HashSet;
-        use std::sync::atomic::{AtomicU64, Ordering};
-        use std::sync::{LazyLock, Mutex as StdMutex2};
-        use std::time::{SystemTime, UNIX_EPOCH};
-        static GIVEN: LazyLock<StdMutex2<HashSet<u16>>> =
-            LazyLock::new(|| StdMutex2::new(HashSet::new()));
-        static CALLS: AtomicU64 = AtomicU64::new(0);
-        const FIRST: u16 = 12000;
-        const LAST: u16 = 30000;
-        let mut given = GIVEN.lock().unwrap();
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos() as u64);
-        let seed =
-            nanos ^ u64::from(std::process::id()) << 32 ^ CALLS.fetch_add(1, Ordering::Relaxed);
-        let len = u64::from(LAST - FIRST + 1);
-        let start = (seed % len) as u16;
-        for step in 0..LAST - FIRST + 1 {
-            let port = FIRST + (start + step) % (LAST - FIRST + 1);
-            if given.contains(&port) {
-                continue;
-            }
-            if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
-                if given.len() >= 256 {
-                    given.clear();
-                }
-                given.insert(port);
-                return SocketAddr::from(([127, 0, 0, 1], port));
-            }
-        }
-        panic!("no free loopback port in {FIRST}..={LAST}");
-    }
 
     async fn wait_until(mut check: impl FnMut() -> bool) {
         for _ in 0..200 {
@@ -806,122 +404,6 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("condition not reached");
-    }
-
-    #[tokio::test]
-    async fn frames_cross_in_both_directions_and_port_closes_with_the_link() {
-        let node = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let local = free_port().await;
-        let (link, mut peer) = tokio::io::duplex(64 * 1024);
-        let (events, log) = quiet();
-        let bridge = tokio::spawn(run(link, local, node.local_addr().unwrap(), events));
-        wait_until(|| log.lock().unwrap().iter().any(|e| e == "link_up")).await;
-
-        // Outbound: the node sends a full-size frame to the local port; it appears on the link.
-        let big = vec![b'x'; MAX_FRAME_BYTES];
-        let mut sender = TcpStream::connect(local).await.unwrap();
-        write_frame(&mut sender, &big).await.unwrap();
-        assert_eq!(read_frame(&mut peer).await.unwrap().unwrap(), big);
-
-        // Inbound: a frame from the link is delivered to the node's listener.
-        write_frame(&mut peer, b"{\"hello\":1}").await.unwrap();
-        let (mut delivered, _) = node.accept().await.unwrap();
-        assert_eq!(
-            read_frame(&mut delivered).await.unwrap().unwrap(),
-            b"{\"hello\":1}"
-        );
-
-        // Link loss: the bridge ends and the local port refuses new sends.
-        drop(peer);
-        bridge.await.unwrap().unwrap();
-        assert!(TcpStream::connect(local).await.is_err());
-        assert!(log.lock().unwrap().iter().any(|e| e == "link_down"));
-    }
-
-    #[tokio::test]
-    async fn oversized_link_frame_drops_the_link() {
-        let node = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let local = free_port().await;
-        let (link, mut peer) = tokio::io::duplex(1024);
-        let (events, log) = quiet();
-        let bridge = tokio::spawn(run(link, local, node.local_addr().unwrap(), events));
-        peer.write_all(&(MAX_FRAME_BYTES as u32 + 1).to_be_bytes())
-            .await
-            .unwrap();
-        bridge.await.unwrap().unwrap();
-        assert!(log.lock().unwrap().iter().any(|e| e == "link_error"));
-    }
-
-    #[tokio::test]
-    async fn oversized_local_frame_is_rejected_without_touching_the_link() {
-        let node = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let local = free_port().await;
-        let (link, mut peer) = tokio::io::duplex(1024);
-        let (events, log) = quiet();
-        let _bridge = tokio::spawn(run(link, local, node.local_addr().unwrap(), events));
-        wait_until(|| log.lock().unwrap().iter().any(|e| e == "link_up")).await;
-        let mut sender = TcpStream::connect(local).await.unwrap();
-        sender.write_all(&0_u32.to_be_bytes()).await.unwrap();
-        wait_until(|| log.lock().unwrap().iter().any(|e| e == "outbound_rejected")).await;
-        let mut byte = [0_u8; 1];
-        assert!(
-            timeout(Duration::from_millis(200), peer.read(&mut byte))
-                .await
-                .is_err(),
-            "nothing reached the link"
-        );
-    }
-
-    #[tokio::test]
-    async fn dropping_a_callback_link_closes_the_local_port() {
-        let node = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let local = free_port().await;
-        let (events, log) = quiet();
-        let (sent_tx, mut sent_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
-        let radio = spawn_callback_link(
-            &tokio::runtime::Handle::current(),
-            local,
-            node.local_addr().unwrap(),
-            events,
-            move |bytes, done| {
-                let _ = sent_tx.send(bytes);
-                let _ = done.send(());
-            },
-            move || {
-                let _ = closed_tx.send(());
-            },
-        );
-        wait_until(|| log.lock().unwrap().iter().any(|e| e == "link_up")).await;
-
-        // Node -> radio.
-        let mut sender = TcpStream::connect(local).await.unwrap();
-        write_frame(&mut sender, b"out").await.unwrap();
-        let mut seen = Vec::new();
-        while seen.len() < 7 {
-            seen.extend(sent_rx.recv().await.unwrap());
-        }
-        assert_eq!(&seen[4..], b"out");
-
-        // Radio -> node, delivered in arbitrary chunks.
-        radio.try_send(vec![0, 0, 0]).unwrap();
-        radio.try_send(vec![2, b'i', b'n']).unwrap();
-        let (mut delivered, _) = node.accept().await.unwrap();
-        assert_eq!(read_frame(&mut delivered).await.unwrap().unwrap(), b"in");
-
-        // The radio link drops: the port must close promptly.
-        drop(radio);
-        timeout(Duration::from_secs(2), closed_rx)
-            .await
-            .expect("link closed")
-            .unwrap();
-        assert!(TcpStream::connect(local).await.is_err());
-    }
-
-    #[test]
-    fn local_side_must_be_loopback() {
-        assert!(loopback("127.0.0.1:9000".parse().unwrap()).is_ok());
-        assert!(loopback("192.168.0.10:9000".parse().unwrap()).is_err());
     }
 
     type EventLog = Arc<StdMutex<Vec<(String, serde_json::Value)>>>;
@@ -1029,9 +511,9 @@ mod tests {
             assert!(cfg.attach_header_bytes().is_err());
         }
 
-        // ServeTargets::RawPipe validation.
+        // ServeTargets validation.
         assert!(
-            ServeTargets::RawPipe {
+            ServeTargets {
                 socket: PathBuf::from("/tmp/adapter.sock"),
                 slots: vec!["ble-0".into(), "ble-1".into()],
                 expected_peer: Some(peer),
@@ -1040,17 +522,17 @@ mod tests {
             .is_ok()
         );
         for bad_serve in [
-            ServeTargets::RawPipe {
+            ServeTargets {
                 socket: PathBuf::from("/tmp/adapter.sock"),
                 slots: vec![],
                 expected_peer: None,
             },
-            ServeTargets::RawPipe {
+            ServeTargets {
                 socket: PathBuf::from("/tmp/adapter.sock"),
                 slots: vec!["ble-0".into(), "ble-0".into()],
                 expected_peer: None,
             },
-            ServeTargets::RawPipe {
+            ServeTargets {
                 socket: PathBuf::from("/tmp/adapter.sock"),
                 slots: vec!["a".into(), "b".into(), "c".into()],
                 expected_peer: None,
@@ -1274,12 +756,14 @@ mod tests {
         let (closed_tx, closed_rx) = oneshot::channel::<()>();
         let radio = spawn_callback_target(
             &tokio::runtime::Handle::current(),
-            LinkTarget::RawPipe(RawPipeConfig {
-                socket: sock.clone(),
-                role: AdapterRole::Initiator,
-                slot: "ble-cb".into(),
-                expected_peer: None,
-            }),
+            LinkTarget {
+                config: RawPipeConfig {
+                    socket: sock.clone(),
+                    role: AdapterRole::Initiator,
+                    slot: "ble-cb".into(),
+                    expected_peer: None,
+                },
+            },
             events,
             move |bytes, done| {
                 let _ = sent_tx.send(bytes);
@@ -1321,12 +805,14 @@ mod tests {
         let (closed_tx2, closed_rx2) = oneshot::channel::<()>();
         let radio2 = spawn_callback_target(
             &tokio::runtime::Handle::current(),
-            LinkTarget::RawPipe(RawPipeConfig {
-                socket: sock,
-                role: AdapterRole::Responder,
-                slot: "ble-cb-stall".into(),
-                expected_peer: None,
-            }),
+            LinkTarget {
+                config: RawPipeConfig {
+                    socket: sock,
+                    role: AdapterRole::Responder,
+                    slot: "ble-cb-stall".into(),
+                    expected_peer: None,
+                },
+            },
             events2,
             move |bytes, done| {
                 let _ = write_tx.send((bytes, done));
@@ -1360,7 +846,7 @@ mod tests {
         let dir = TempSocketDir::new();
         let sock = dir.path("adapter.sock");
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
-        let targets = ServeTargets::RawPipe {
+        let targets = ServeTargets {
             socket: sock,
             slots: vec!["ble-0".into(), "ble-1".into()],
             expected_peer: None,

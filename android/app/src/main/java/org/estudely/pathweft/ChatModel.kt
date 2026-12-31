@@ -22,7 +22,7 @@ private fun hop(hops: JSONArray?, index: Int): Int? =
     hops?.takeIf { it.length() > index && !it.isNull(index) }?.optInt(index, 0)?.takeIf { it >= 1 }
 
 /** The path to the one person of a personal chat: their row in the node's `network` reply. */
-internal data class ChatPersonReach(val path: Path?, val looking: Boolean, val reachedMs: Long?) {
+internal data class ChatPersonReach(val path: Path?, val looking: Boolean, val reachedMs: Long?, val format: String? = null) {
     /** [over] is "bluetooth", "lan", "direct_wifi", "other" or "fixed"; [fewest] and [most] are the hops, an estimate. */
     data class Path(val over: String, val fewest: Int?, val most: Int?, val transport: String? = null)
 
@@ -42,7 +42,8 @@ internal data class ChatPersonReach(val path: Path?, val looking: Boolean, val r
                     val transport = found.optNonEmptyString("transport")
                     Path(over.ifEmpty { "other" }, hop(hops, 0), hop(hops, 1), transport)
                 }
-                return ChatPersonReach(path, row.optBoolean("looking"), long(row, "reached_ms"))
+                val format = row.optString("format").takeIf { it == "older" || it == "newer" }
+                return ChatPersonReach(path, row.optBoolean("looking"), long(row, "reached_ms"), format)
             }
             return null
         }
@@ -72,6 +73,40 @@ internal data class ChatGroupReach(
 }
 
 internal class ChatTimes(val zone: ZoneId, val locale: Locale, val is24Hour: Boolean)
+
+/** The time of a message in words, as the chat bubble shows it (the clock words of [ChatTimes]). */
+internal fun chatShortTime(ms: Long, times: ChatTimes, nowMs: Long, texts: ChatTexts): String {
+    val minutes = DateTimeFormatter.ofPattern(if (times.is24Hour) "H:mm" else "h:mm a", times.locale)
+    val at = Instant.ofEpochMilli(ms).atZone(times.zone)
+    val now = Instant.ofEpochMilli(nowMs).atZone(times.zone)
+    val days = at.toLocalDate().toEpochDay() - now.toLocalDate().toEpochDay()
+    if (days <= 0) return minutes.format(at)
+    val day = chatDayName(ms, nowMs, times, texts)
+    return texts.text(ChatMsg.DAY_TIME, day, minutes.format(at))
+}
+
+/** The arrival time when it is not on the same day as sending, otherwise only the clock time. */
+internal fun chatArrivalTime(ms: Long, sent: Long, times: ChatTimes, nowMs: Long, texts: ChatTexts): String {
+    val minutes = DateTimeFormatter.ofPattern(if (times.is24Hour) "H:mm" else "h:mm a", times.locale)
+    val at = Instant.ofEpochMilli(ms).atZone(times.zone)
+    val sentAt = Instant.ofEpochMilli(sent).atZone(times.zone)
+    if (at.toLocalDate() == sentAt.toLocalDate()) return minutes.format(at)
+    return texts.text(ChatMsg.DAY_TIME, chatDayName(ms, nowMs, times, texts), minutes.format(at))
+}
+
+private fun chatDayName(ms: Long, nowMs: Long, times: ChatTimes, texts: ChatTexts): String {
+    val at = Instant.ofEpochMilli(ms).atZone(times.zone)
+    val now = Instant.ofEpochMilli(nowMs).atZone(times.zone)
+    val days = at.toLocalDate().toEpochDay() - now.toLocalDate().toEpochDay()
+    val day = DateTimeFormatter.ofPattern("d MMM", times.locale)
+    val dayAndYear = DateTimeFormatter.ofPattern("d MMM yyyy", times.locale)
+    return when (days) {
+        in Long.MIN_VALUE..0 -> texts.text(ChatMsg.DAY_TODAY)
+        1L -> texts.text(ChatMsg.DAY_YESTERDAY)
+        in 2..6 -> at.dayOfWeek.getDisplayName(java.time.format.TextStyle.FULL, times.locale)
+        else -> (if (at.year == now.year) day else dayAndYear).format(at)
+    }
+}
 
 internal data class ChatInput(
     /** The node ID of the person, or the group's ID. */
@@ -122,8 +157,8 @@ internal data class ChatInput(
 /** The message the owner is answering (0.3.23): it names the original in this chat. */
 internal data class ReplyTarget(val to: String, val mine: Boolean, val author: String, val preview: String)
 
-/** What stands above the write box while replying (0.3.23); [note] is the older-phone line, or null. */
-internal data class ReplyBar(val title: String, val preview: String, val note: String?)
+/** What stands above the write box while replying (0.3.23). */
+internal data class ReplyBar(val title: String, val preview: String)
 
 /** The six reactions (0.3.23), by their numbers 1–6; 0 is no reaction, or removing the owner's. */
 internal val REACTION_EMOJI = listOf("👍", "❤️", "😂", "😮", "😢", "🙏")
@@ -224,9 +259,6 @@ internal sealed interface ChatItem {
         /** Personal (0.3.23): holding offers the row of emoji (the other phone takes reactions, and this is
          *  not the owner's own message still on its way). */
         val reacts: Boolean = false,
-        /** Personal (0.3.23): holding shows this line instead of the emoji row (the other phone is older
-         *  or not checked yet); null when it takes reactions, or the node does not say. */
-        val reactionNote: String? = null,
         /** Personal (0.3.23): holding offers Reply (never on a retracted message, or in a group). */
         val canReply: Boolean = false,
     ) : ChatItem {
@@ -268,12 +300,12 @@ internal enum class ChatMsg {
     DESC_INTERNET,
     LINK_INTERNET,
     HEADER_DIRECT, HEADER_HOPS, HEADER_THROUGH_OTHERS, HEADER_IN_REACH, HEADER_FIXED, HEADER_WITH_LINK, HEADER_LOOKING, HEADER_NO_PATH,
-    HEADER_LAST_REACHED, HEADER_OFF, HEADER_MEMBERS, HEADER_MEMBERS_INTERNET, HEADER_ALONE, YESTERDAY,
+    HEADER_LAST_REACHED, HEADER_OFF, HEADER_MEMBERS, HEADER_MEMBERS_INTERNET, HEADER_ALONE, YESTERDAY, FORMAT_OLDER, FORMAT_NEWER,
     DESC_IN_REACH_PATH, DESC_AWAY, DESC_AWAY_LOOKING, DESC_AWAY_REACHED, DESC_OFF, DESC_GROUP, DESC_GROUP_INTERNET, DESC_GROUP_ALONE,
     PATH_DIRECT, PATH_ONE_DEVICE, PATH_OTHER_DEVICES, PATH_THROUGH_OTHERS, PATH_FIXED, PATH_WITH_LINK,
     LINK_BLUETOOTH, LINK_SAME_WIFI, LINK_WIFI_AWARE, LINK_WIFI_DIRECT, LINK_DIRECT_WIFI, LINK_OTHER,
     STATUS_WAITING, STATUS_ON_ITS_WAY, STATUS_DELIVERED, STATUS_DELIVERED_SOME, STATUS_NOT_DELIVERED, STATUS_NOT_CONFIRMED, STATUS_CANCELLED,
-    STATUS_SAVED_HERE, TIME_AND_STATUS, DAY_TIME, DAY_TODAY, DAY_YESTERDAY,
+    STATUS_SAVED_HERE, TIME_AND_STATUS, DAY_TIME, DAY_TODAY, DAY_YESTERDAY, SENT_ARRIVED,
     SENT, SENT_BLUETOOTH, SENT_WIFI, SENT_OTHER, SENT_FIXED, SENT_MAILBOX,
     THROUGH_DIRECT, THROUGH_ONE, THROUGH_MANY, THROUGH_OTHERS, THROUGH_UNKNOWN,
     CONFIRMED, NOT_CONFIRMED, WAITS_FOR_PATH, ABOUT_TO_GO_OUT, EXPIRED, GAVE_UP, CANCELLED, STATE_UNKNOWN,
@@ -282,9 +314,9 @@ internal enum class ChatMsg {
     DETAIL_SENT, DETAIL_SENT_AT, DETAIL_MAILBOX, DETAIL_MAILBOX_AT, DETAIL_THROUGH, DETAIL_CONFIRMED,
     OVER_BLUETOOTH, OVER_WIFI, OVER_OTHER, OVER_FIXED,
     SEALED, SEALED_UNKNOWN, CONFIRMED_AFTER, GOES_OUT_BY_ITSELF, RECEIVED, HISTORY_UNAVAILABLE, SAVED_HERE_ONLY,
-    RECEIPTS, RETRACTED, YOU, EMPTY, NO_PEERS, RETURN_GAP, OLDER, NEWER, HINT, HOLD_HINT, HOLD_HINT_REPLY, HOLD_HINT_NO_REACT,
+    RECEIPTS, RETRACTED, YOU, EMPTY, NO_PEERS, RETURN_GAP, OLDER, NEWER, HINT, HOLD_HINT, HOLD_HINT_REPLY,
     DESC_SAY, TAP_OPEN, TAP_CLOSE, TAP_OPEN_RECEIVED, TAP_CLOSE_RECEIVED, TAP_OPEN_LINK,
-    REPLY, REPLYING_TO, CANCEL_REPLY, REPLY_OLD_APP, REACTIONS_OLD_APP, ORIGINAL_MISSING, GO_TO_ORIGINAL,
+    REPLY, REPLYING_TO, CANCEL_REPLY, ORIGINAL_MISSING, GO_TO_ORIGINAL,
     REPLY_DESC, REPLY_DESC_OWN, REACTION_FAILED, REACTIONS, REMOVE_MINE, REACTIONS_DESC, REACTION_YOURS, CHIP_YOURS, WAITING_APPEND,
     WAITING_WORD, EMOJI_1, EMOJI_2, EMOJI_3, EMOJI_4, EMOJI_5, EMOJI_6, EMOJI_SELECTED,
     REACTION_NOT_DELIVERED, MESSAGE_GONE, REPLY_NOT_HERE,
@@ -330,19 +362,14 @@ internal object ChatModel {
     /**
      * The bar above the write box while replying (0.3.23, personal chats only). The author and the first
      * line of the original come from other people: both are direction-isolated where they are put into the
-     * words. The older-phone note stands only when the node says so; an older node (no word on the other
-     * phone) leaves the chat exactly as it was.
+     * words.
      */
     private fun replyBar(input: ChatInput, texts: ChatTexts): ReplyBar? {
         val target = input.replyTarget ?: return null
         if (input.group) return null
         val author = FeedText.bidiWrap(FeedText.clean(target.author, GroupsUse.NAME_CAP))
         val firstLine = FeedText.bidiWrap(target.preview.lineSequence().firstOrNull().orEmpty())
-        val peerTakes = input.page?.peerTakesReplies
-        // The note is about the other phone (whose app drops the quote), whoever wrote the original.
-        val peer = FeedText.bidiWrap(title(input))
-        val note = if (peerTakes != null && peerTakes != "yes") texts.text(ChatMsg.REPLY_OLD_APP, peer) else null
-        return ReplyBar(texts.text(ChatMsg.REPLYING_TO, author), firstLine, note)
+        return ReplyBar(texts.text(ChatMsg.REPLYING_TO, author), firstLine)
     }
 
     /** The parts of the reaction details of a personal message (0.3.23): "👍 You, ❤️ Ali", the owner's first
@@ -464,6 +491,16 @@ internal object ChatModel {
     private fun items(input: ChatInput, title: String, clock: Clock, texts: ChatTexts): List<ChatItem> {
         val page = input.page ?: return emptyList()
         val items = mutableListOf<ChatItem>()
+        if (!input.group) {
+            val format = page.format ?: input.person?.format
+            if (format != null) {
+                val text = when (format) {
+                    "older" -> texts.text(ChatMsg.FORMAT_OLDER, FeedText.bidiWrap(title))
+                    else -> texts.text(ChatMsg.FORMAT_NEWER, FeedText.bidiWrap(title))
+                }
+                items += ChatItem.Note("format", text)
+            }
+        }
         if (input.older) items += ChatItem.Page("older", texts.text(ChatMsg.OLDER), older = true, enabled = !input.paging)
         // Photos stand among the texts by their created_ms, and every photo belongs to exactly one page:
         // [this page's photo border, photoUntilMs) here, no lower bound on the oldest page, no upper bound on the
@@ -518,11 +555,7 @@ internal object ChatModel {
             // The hint names what holding offers (0.3.23): Reply and the emoji row, Reply alone (the other
             // phone takes no reactions, or is not known to), or neither (an older node, a group).
             val said = items.filterIsInstance<ChatItem.Say>()
-            val hint = when {
-                said.any { it.reacts } -> ChatMsg.HOLD_HINT_REPLY
-                said.any { it.canReply } -> ChatMsg.HOLD_HINT_NO_REACT
-                else -> ChatMsg.HOLD_HINT
-            }
+            val hint = if (!input.group && said.any { it.canReply }) ChatMsg.HOLD_HINT_REPLY else ChatMsg.HOLD_HINT
             items += ChatItem.Note("hold", texts.text(hint))
         }
         if (input.newer) items += ChatItem.Page("newer", texts.text(ChatMsg.NEWER), older = false, enabled = !input.paging)
@@ -543,7 +576,12 @@ internal object ChatModel {
         val mine = mine(input, message)
         val retracted = message.text == null
         val text = message.text ?: texts.text(ChatMsg.RETRACTED)
-        val time = if (message.timeMs > 0) clock.short(message.timeMs) else ""
+        val sent = message.sentAtMs?.takeIf { it > 0 }
+        val shownAt = sent ?: message.timeMs
+        val time = if (shownAt > 0) clock.short(shownAt) else ""
+        val arrived = if (sent != null && message.timeMs - sent >= 300_000L)
+            texts.text(ChatMsg.SENT_ARRIVED, time, clock.arrival(message.timeMs, sent))
+            else time
         val detail = input.internet.detail(message.id, message.state, input.id, noPath(input))
         val (status, tone) = if (!mine || retracted) null to ChatTone.SOFT
             else if (input.group) groupStatus(message.deliveries, texts, input.internet, message.id)
@@ -551,22 +589,17 @@ internal object ChatModel {
             else if (detail != null) texts.text(ChatMsg.STATUS_WAITING) to ChatTone.ATTENTION
             else personalStatus(message.state, texts, message.gaveUp || (message.state == "expired" && message.left != null), noPath(input))
         val small = when {
-            status == null -> time
-            time.isEmpty() -> status
-            else -> texts.text(ChatMsg.TIME_AND_STATUS, time, status)
+            status == null -> arrived
+            arrived.isEmpty() -> status
+            else -> texts.text(ChatMsg.TIME_AND_STATUS, arrived, status)
         }
         val name = if (mine) texts.text(ChatMsg.YOU) else if (input.group) member(message.author, input) else title
         val opens = opens(input, message)
         val open = opens && message.id in input.opened
-        // Replies and reactions (0.3.23) are personal only. An older node says nothing about the other
-        // phone (peerTakesReplies null): then no Reply, no emoji row and no note — the chat as it was.
-        val peerTakes = if (input.group) null else input.page?.peerTakesReplies
-        val nodeSays = peerTakes != null
+        // Replies and reactions (0.3.23) are personal only.
         val undeliveredOwn = mine && message.state != "delivered"
-        val canReply = !input.group && nodeSays && !retracted
-        val reacts = !input.group && peerTakes == "yes" && !retracted && !undeliveredOwn
-        val reactionNote = if (!input.group && nodeSays && peerTakes != "yes" && !retracted)
-            texts.text(ChatMsg.REACTIONS_OLD_APP, FeedText.bidiWrap(title)) else null
+        val canReply = !input.group && !retracted
+        val reacts = !input.group && !retracted && !undeliveredOwn
         val quote = if (input.group) null else message.reply?.let { found ->
             val author = if (found.authorOwn) texts.text(ChatMsg.YOU) else title
             ChatQuote(found.to, found.authorOwn, author, found.text,
@@ -598,7 +631,6 @@ internal object ChatModel {
             chips = chips,
             ownReaction = reactions?.own ?: 0,
             reacts = reacts,
-            reactionNote = reactionNote,
             canReply = canReply,
             description = sentences(spoken),
             tapName = when {
@@ -655,19 +687,17 @@ internal object ChatModel {
 
     /** The plain words for a refused reaction change (0.3.23), by the error's first name; null shows the node's own words. */
     fun reactionError(error: String): ChatMsg? = when {
-        error.startsWith("reaction_old_app") -> ChatMsg.REACTIONS_OLD_APP
         error.startsWith("reaction_not_delivered") -> ChatMsg.REACTION_NOT_DELIVERED
         error.startsWith("message_gone") -> ChatMsg.MESSAGE_GONE
         error.startsWith("reply_bad_target") -> ChatMsg.REPLY_NOT_HERE
         else -> null
     }
 
-    /** [reactionError] in words, with the other person's name where the words need it; the node's own
-     *  words when there is no plain version. Used for reaction refusals and for a reply the node refuses. */
-    fun reactionErrorText(error: String, peerName: String, texts: ChatTexts): String? {
+    /** [reactionError] in words; the node's own words when there is no plain version. Used for
+     *  reaction refusals and for a reply the node refuses. */
+    fun reactionErrorText(error: String, texts: ChatTexts): String? {
         val kind = reactionError(error) ?: return null
-        return if (kind == ChatMsg.REACTIONS_OLD_APP) texts.text(kind, FeedText.bidiWrap(peerName))
-        else texts.text(kind)
+        return texts.text(kind)
     }
 
     /** The message a row's own buttons act on. */
@@ -675,8 +705,8 @@ internal object ChatModel {
         page?.messages?.firstOrNull { it.id == id && (it.author == me) == mine }
 
     /** What is said when a reaction change is refused. */
-    fun reactionRefused(error: String, peerName: String, texts: ChatTexts): String =
-        reactionErrorText(error, peerName, texts) ?: texts.text(ChatMsg.REACTION_FAILED)
+    fun reactionRefused(error: String, texts: ChatTexts): String =
+        reactionErrorText(error, texts) ?: texts.text(ChatMsg.REACTION_FAILED)
 
     /** The person is known to have no path now: the node said so. Not known (no answer yet) is not "no path". */
     private fun noPath(input: ChatInput) = !input.group && input.person != null && input.person.path == null
@@ -735,10 +765,11 @@ internal object ChatModel {
 
     private fun trace(input: ChatInput, message: GroupChat.Message, key: String, title: String, clock: Clock, texts: ChatTexts): ChatItem.Trace? {
         if (!opens(input, message)) return null
-        val sealed = message.timeMs.takeIf { it > 0 }
+        val sealed = (message.sentAtMs?.takeIf { it > 0 } ?: message.timeMs).takeIf { it > 0 }
         val retract = input.group && message.canRetract
         if (!mine(input, message)) {
-            val footer = sentences(listOfNotNull(sealed?.let { texts.text(ChatMsg.RECEIVED, clock.precise(it)) }))
+            val arrived = message.timeMs.takeIf { it > 0 }
+            val footer = sentences(listOfNotNull(arrived?.let { texts.text(ChatMsg.RECEIVED, clock.precise(it)) }))
             return ChatItem.Trace("trace:$key", message.id, false, emptyList(), footer, retract)
         }
         val sealedText = sealed?.let { texts.text(ChatMsg.SEALED, clock.precise(it)) } ?: texts.text(ChatMsg.SEALED_UNKNOWN)
@@ -907,6 +938,11 @@ internal object ChatModel {
         /** The time of a message: the time today, otherwise with its day. */
         fun short(ms: Long): String =
             if (days(ms, now) <= 0) minutes.format(at(ms)) else texts.text(ChatMsg.DAY_TIME, dayName(ms), minutes.format(at(ms)))
+
+        /** The arrival time: the clock time on the same day as sending, otherwise with its day. */
+        fun arrival(ms: Long, sent: Long): String =
+            if (days(ms, sent) == 0L) minutes.format(at(ms))
+            else texts.text(ChatMsg.DAY_TIME, dayName(ms), minutes.format(at(ms)))
 
         /**
          * With seconds, for what happened to a message. The day is said when it is not the day of [reference]: the

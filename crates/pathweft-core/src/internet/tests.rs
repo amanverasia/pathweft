@@ -157,7 +157,11 @@ fn invitation_exchange() {
     let b = identity(2);
     let creator = descriptor(&a, &b, 3);
     let importer = descriptor(&b, &a, 4);
-    for secret in [None, Some(Zeroizing::new([7; 32]))] {
+    for secret in [
+        None,
+        Some(Zeroizing::new([0; 32])),
+        Some(Zeroizing::new([7; 32])),
+    ] {
         let mut i = InternetInvite {
             identity: a.public_key(),
             invite_id: [8; 32],
@@ -168,7 +172,13 @@ fn invitation_exchange() {
             expires: 87400,
             secret,
         };
-        let signed = i.sign(&a, 1000).unwrap();
+        let signed = i.sign(&a, 1000);
+        if i.secret.as_ref().is_none_or(|s| s.iter().all(|&b| b == 0)) {
+            assert!(signed.is_err());
+            assert!(i.export(&a, 1000).is_err());
+            continue;
+        }
+        let signed = signed.unwrap();
         let text = i.export(&a, 1000).unwrap();
         assert_eq!(
             InternetInvite::import(&text, 1000).unwrap().invite_id,
@@ -291,11 +301,11 @@ fn valid_signatures_do_not_override_record_syntax() {
         capabilities: 1,
         created: 1000,
         expires: 2000,
-        secret: None,
+        secret: Some(Zeroizing::new([7; 32])),
     };
     let signed = invite.sign(&a, 1000).unwrap();
     let end = signed.len() - 64;
-    for (offset, value) in [(end - 1, 1), (end - 1, 2), (end - 20, 2)] {
+    for (offset, value) in [(0, 2), (end - 33, 0), (end - 33, 2)] {
         let mut bad = signed[..end].to_vec();
         bad[offset] = value;
         bad.extend(a.sign(b"pathweft/internet/invite/v1", &bad).unwrap());

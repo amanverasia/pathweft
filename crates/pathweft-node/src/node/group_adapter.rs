@@ -19,11 +19,7 @@ impl State {
     /// this one link: no discovery request is flooded and a neighbour that is not the contact
     /// learns neither ID. It does see how many checks were sent.
     pub(super) async fn greet_group_contacts(&self, handle: &OutboundHandle) {
-        if !self.protected_links
-            || self.public_relay
-            || self.discovery.is_none()
-            || handle.peer_identity().is_some()
-        {
+        if self.public_relay || self.discovery.is_none() || handle.peer_identity().is_some() {
             return;
         }
         let mut turn = handle.id() as usize;
@@ -86,8 +82,7 @@ impl State {
     /// Only the anonymous check goes to an unconfirmed neighbour, never the offer.
     pub(super) async fn seek_group_adapter(&self, peer: NodeId) {
         let Some(rt) = &self.discovery else { return };
-        if !self.protected_links
-            || self.public_relay
+        if self.public_relay
             || self.links.adapter_count() == 0
             || self.links.group_adapter(peer).is_some()
             || self.router.lock().unwrap().next_hop(&peer).is_some()

@@ -588,19 +588,16 @@ class GroupChatActivity : Activity() {
             highlightedId = highlightId,
             replyTarget = if (key.group) null else replyTarget,
         ), texts)
-        // Own photos carry this chat's name, never a raw id (point 5); the button follows sendAllowed/node_ok (point 12).
+        // Own photos carry this chat's name, never a raw id (point 5); the button follows the node's kind and node_ok (point 12).
         PhotoButtons.show(write.photo, PhotoModel.photoButtonVisible(itemCanSend) && !photoSending && !photoSendUnknown && !notMember)
         val reason = itemCanSend?.takeIf { !it.nodeOk }?.nodeReason
-        val older = PhotoModel.needsUpdate(itemCanSend)
-        val reasonText = when {
-            older && key.group -> getString(R.string.photo_group_needs_update)
-            older -> getString(R.string.photo_peer_needs_update, title() ?: ChatModel.name(key.id, null))
-            reason == "queue_full" -> getString(R.string.photo_queue_full)
-            reason == "space_full" -> getString(R.string.photo_space_full)
+        val reasonText = when (reason) {
+            "queue_full" -> getString(R.string.photo_queue_full)
+            "space_full" -> getString(R.string.photo_space_full)
             else -> null
         }
         if (reasonText != null && reasonText != photoReasonShown && write.input.text.isEmpty())
-            write.note(reasonText, attention = !older)
+            write.note(reasonText, attention = true)
         // The line goes with its reason.
         else if (reasonText == null && photoReasonShown != null && write.status.text.toString() == photoReasonShown) write.note("")
         photoReasonShown = reasonText
@@ -1044,7 +1041,7 @@ class GroupChatActivity : Activity() {
                     if (answer.optBoolean("ok")) read()
                     else {
                         val error = answer.optString("error")
-                        write.note(ChatModel.reactionRefused(error, ChatModel.name(key.id, title()), texts),
+                        write.note(ChatModel.reactionRefused(error, texts),
                             attention = true)
                     }
                 }
@@ -1274,7 +1271,7 @@ class GroupChatActivity : Activity() {
             sentReplyTarget = null
             // A refused reply link is said plainly, never as the node's code; the typed text stays.
             val plain = if (key.group) null
-                else ChatModel.reactionErrorText(outcome.note, ChatModel.name(key.id, title()), texts)
+                else ChatModel.reactionErrorText(outcome.note, texts)
             write.note(plain ?: outcome.resolvedNote(this), attention = !outcome.queued)
             if (!key.group && replyTarget == sentReply &&
                 (outcome.note.startsWith("reply_bad_target") || outcome.note.startsWith("message_gone"))) {

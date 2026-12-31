@@ -473,7 +473,7 @@ class SettingsActivity : Activity() {
         val listener = snapshot.optString("listen", "")
         val found = snapshot.optJSONObject("discovery")?.takeIf { it.optBoolean("enabled") }
             ?.let { "\nRoutes found automatically: ${it.optInt("routes")}" } ?: ""
-        val modeTag = if (snapshot.optBoolean("protected_links", false)) "Protected · " else ""
+        val modeTag = "Protected · "
         status.show(
             if (NodeController.running) {
                 "Running · ${modeTag}Wi-Fi ${wifiAddress()}\nTCP $listener\nForwarded packets: ${snapshot.optInt("forwarded")} · Received: ${snapshot.optInt("delivered_texts")}$found"

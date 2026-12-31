@@ -1501,47 +1501,6 @@ async fn d142_approval_finishes_automatically_and_replay_cancel_block_are_safe()
     r.stop().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn pair_scan_accepts_legacy_026_https_link_directly() {
-    let mut a = Peer::new("LEGHTTPS_A");
-    start_synthetic_b(&mut a, Vec::new()).await;
-    let other = Identity::generate().unwrap();
-    let now = now_secs();
-    let invite = pathweft_core::internet::records::InternetInvite {
-        identity: other.public_key(),
-        invite_id: [8u8; 32],
-        dedicated_inbox_key: ikeys::public_key(&[9u8; 32]).unwrap(),
-        relays: vec![RELAY.to_owned()],
-        capabilities: 1,
-        created: now,
-        expires: now + 3600,
-        secret: None,
-    };
-    let bare = invite.export(&other, now).unwrap();
-    let body = pathweft_core::pair::extract_invite_link_parts(bare.as_str())
-        .unwrap()
-        .0
-        .to_owned();
-    let link = pathweft_core::pair::build_internet_link(&body, "Maya");
-    for source in [PairSource::Camera, PairSource::Paste] {
-        let res = pair(
-            &a,
-            Request::PairScan {
-                source,
-                text: link.clone(),
-                also_internet: Some(false),
-            },
-        )
-        .await;
-        assert_eq!(res["kind"], "legacy_internet_invite");
-        assert_eq!(res["public_key"], json!(other.public_key()));
-        assert_eq!(res["contact"], json!(other.id()));
-        assert_eq!(res["invite_id"], json!(hex::encode([8u8; 32])));
-        assert!(status(&a).await["outgoing"].is_null());
-    }
-    a.stop().await;
-}
-
 fn strip_send_consent(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(map) => {

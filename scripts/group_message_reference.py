@@ -62,7 +62,7 @@ identity is taken from the create/add events inside that closed set ("exact keys
              "fork": true when it is the second distinct valid item for its (author, seq) (conflict author_fork reported)
 
 MALFORMED codes (decode order = byte order; the first failing check wins)
-  too_short (< 75 bytes: header through n_seen), bad_version, bad_kind, zero_group_id, zero_author, wrong_group,
+  too_short (< 83 bytes: header through n_seen), bad_version, bad_kind, zero_group_id, zero_author, wrong_group,
   zero_seq, too_many_seen (n_seen > 4), bad_length (bytes end before a field does), seen_unsorted (not strictly
   ascending, duplicates included), bad_log_tips_count (0 or > 8), log_tips_unsorted, stub_not_message (stub form with
   kind 0x02), zero_target (retract), empty_text, text_too_long (> 512), trailing_bytes, bad_utf8, nul_in_text,
@@ -80,7 +80,7 @@ import identity_v2_reference as idv2  # noqa: E402
 # ======================================================================================================
 # Constants (section 2, 4, 5, 8)
 # ======================================================================================================
-VERSION = 1
+VERSION = 2
 MESSAGE, RETRACT = 1, 2
 KIND_NAME = {MESSAGE: "message", RETRACT: "retract"}
 MAX_SEEN, MAX_TIPS, TIP_PREFIX, SEEN_LEN = 4, 8, 8, 16
@@ -88,9 +88,9 @@ MAX_TIP_TRIALS = 16            # spec section 13 "Step 2 as built": trial resolu
 MAX_TEXT, SALT_LEN = 512, 16
 MAX_FORKS = 2                  # section 4: at most 2 distinct valid items per (author, seq)
 MAX_PENDING_RETRACTS = 64      # section 5 / GM-R11: a partition inside the 256 stub/tombstone budget
-DOMAIN_SIG = b"pathweft/group-msg/v1"            # Identity::sign appends the \0
-DOMAIN_ID = b"pathweft/group-msg-id/v1\0"
-DOMAIN_TEXT = b"pathweft/group-msg-text/v1\0"
+DOMAIN_SIG = b"pathweft/group-msg/v2"            # Identity::sign appends the \0
+DOMAIN_ID = b"pathweft/group-msg-id/v2\0"
+DOMAIN_TEXT = b"pathweft/group-msg-text/v2\0"
 ZERO32 = bytes(32)
 IN_FORMAT = "pathweft-group-message-transcript-input/1"
 OUT_FORMAT = "pathweft-group-message-transcript-output/1"
@@ -165,10 +165,10 @@ def msg_id_of(M):
     return hashlib.sha256(DOMAIN_ID + M).digest()
 
 
-def encode_M(kind, group_id, author, seq, seen, log_tips, body):
-    """The signed header M, exactly as section 2 lays it out. No validation (the generator uses this for malformed items)."""
-    return (bytes([VERSION, kind]) + group_id + author + seq.to_bytes(8, "big") + bytes([len(seen)])
-            + b"".join(seen) + bytes([len(log_tips)]) + b"".join(log_tips) + body)
+def encode_M(kind, group_id, author, seq, seen, log_tips, body, sent_at_ms=1):
+    """The signed header M, exactly as the v2 layout: version, kind, group, author, seq, sent_at_ms, seen, tips, body."""
+    return (bytes([VERSION, kind]) + group_id + author + seq.to_bytes(8, "big") + sent_at_ms.to_bytes(8, "big")
+            + bytes([len(seen)]) + b"".join(seen) + bytes([len(log_tips)]) + b"".join(log_tips) + body)
 
 
 def _check_fields(group_id, author, seq, seen, log_tips):
@@ -183,7 +183,7 @@ def _check_fields(group_id, author, seq, seen, log_tips):
         raise ValueError("bad log_tips")
 
 
-def build_message(signer, group_id, seq, seen, log_tips, salt, text):
+def build_message(signer, group_id, seq, seen, log_tips, salt, text, sent_at_ms=1):
     """wire = M || signature || salt || text_len (u16) || text   (honest author; rules of section 2 enforced)."""
     _check_fields(group_id, signer.node_id, seq, seen, log_tips)
     if len(salt) != SALT_LEN or not 1 <= len(text) <= MAX_TEXT:
@@ -191,16 +191,16 @@ def build_message(signer, group_id, seq, seen, log_tips, salt, text):
     text.decode("utf-8")
     if b"\x00" in text:
         raise ValueError("NUL")
-    M = encode_M(MESSAGE, group_id, signer.node_id, seq, seen, log_tips, text_commit_of(salt, text))
+    M = encode_M(MESSAGE, group_id, signer.node_id, seq, seen, log_tips, text_commit_of(salt, text), sent_at_ms)
     return M + signer.sign(DOMAIN_SIG, M) + salt + len(text).to_bytes(2, "big") + text
 
 
-def build_retract(signer, group_id, seq, seen, log_tips, target):
+def build_retract(signer, group_id, seq, seen, log_tips, target, sent_at_ms=1):
     """wire = M || signature (kind 0x02, body = target_msg_id)."""
     _check_fields(group_id, signer.node_id, seq, seen, log_tips)
     if len(target) != 32 or target == ZERO32:
         raise ValueError("bad target")
-    M = encode_M(RETRACT, group_id, signer.node_id, seq, seen, log_tips, target)
+    M = encode_M(RETRACT, group_id, signer.node_id, seq, seen, log_tips, target, sent_at_ms)
     return M + signer.sign(DOMAIN_SIG, M)
 
 
@@ -218,7 +218,7 @@ def decode(wire, form="wire", expected_group=None):
     (allowed only inside retracted_stub). The Ed25519 signature is not checked here."""
     wire = bytes(wire)
     n = len(wire)
-    if n < 75:
+    if n < 83:
         raise Malformed("too_short")
     if wire[0] != VERSION:
         raise Malformed("bad_version")
@@ -235,10 +235,11 @@ def decode(wire, form="wire", expected_group=None):
     seq = int.from_bytes(wire[66:74], "big")
     if seq == 0:
         raise Malformed("zero_seq")
-    ns = wire[74]
+    _sent_at_ms = int.from_bytes(wire[74:82], "big")
+    ns = wire[82]
     if ns > MAX_SEEN:
         raise Malformed("too_many_seen")
-    pos = 75
+    pos = 83
     if n < pos + SEEN_LEN * ns + 1:
         raise Malformed("bad_length")
     seen = [wire[pos + SEEN_LEN * i: pos + SEEN_LEN * (i + 1)] for i in range(ns)]
@@ -1067,9 +1068,9 @@ def run_scenario(sc, identities):
                 signer = identities[sg["signer"]]
                 seen, tips = [bytes.fromhex(x) for x in p["seen"]], [bytes.fromhex(x) for x in p["log_tips"]]
                 if kind == MESSAGE:
-                    w = build_message(signer, gid, p["seq"], seen, tips, bytes.fromhex(sg["salt"]), bytes.fromhex(sg["text_hex"]))
+                    w = build_message(signer, gid, p["seq"], seen, tips, bytes.fromhex(sg["salt"]), bytes.fromhex(sg["text_hex"]), 0)
                 else:
-                    w = build_retract(signer, gid, p["seq"], seen, tips, target)
+                    w = build_retract(signer, gid, p["seq"], seen, tips, target, 0)
                 it = decode(w, "wire", gid)
                 p.update(wire=w.hex(), msg_id=it.msg_id.hex(), fp=it.fp.hex())
                 if "name" in step:
@@ -1163,13 +1164,13 @@ def _unit_tests():
     seen = [bytes([1]) * 16, bytes([2]) * 16]
     tip = bytes([0x33]) * 8
     commit = bytes([0x44]) * 32
-    hand = ("01" "01" + "11" * 32 + "22" * 32 + "0000000000000005" + "02" + "01" * 16 + "02" * 16 + "01" + "33" * 8
+    hand = ("02" "01" + "11" * 32 + "22" * 32 + "0000000000000005" + "0000000000000001" + "02" + "01" * 16 + "02" * 16 + "01" + "33" * 8
             + "44" * 32)
     assert encode_M(MESSAGE, g, a, 5, seen, [tip], commit).hex() == hand
     # text commit and message id definitions
-    assert text_commit_of(b"\x01" * 16, b"hi") == hashlib.sha256(b"pathweft/group-msg-text/v1\0" + b"\x01" * 16 + b"hi").digest()
+    assert text_commit_of(b"\x01" * 16, b"hi") == hashlib.sha256(b"pathweft/group-msg-text/v2\0" + b"\x01" * 16 + b"hi").digest()
     M = bytes.fromhex(hand)
-    assert msg_id_of(M) == hashlib.sha256(b"pathweft/group-msg-id/v1\0" + M).digest()
+    assert msg_id_of(M) == hashlib.sha256(b"pathweft/group-msg-id/v2\0" + M).digest()
     # tip prefix matching is by unique prefix
     ids = sorted([bytes([1, 2, 3, 4, 5, 6, 7, 8]) + bytes(24), bytes([1, 2, 3, 4, 5, 6, 7, 8]) + bytes([9]) * 24, bytes([9]) * 32])
     assert match_state(ids, ids[0][:8]) == "ambiguous" and match_state(ids, bytes([9]) * 8) == "unique"
@@ -1203,7 +1204,7 @@ def self_test(data=None, out=None):
         for so in oc["steps"]:
             if so["op"] in ("build", "decode") and "M" in so:       # re-derive the identifiers straight from the hex
                 M = bytes.fromhex(so["M"])
-                if hashlib.sha256(b"pathweft/group-msg-id/v1\0" + M).hexdigest() != so["msg_id"] or so["msg_id"][:32] != so["fp"]:
+                if hashlib.sha256(b"pathweft/group-msg-id/v2\0" + M).hexdigest() != so["msg_id"] or so["msg_id"][:32] != so["fp"]:
                     problems.append("%s step %d: msg_id/fp" % (oc["name"], so["i"]))
                 if so["op"] == "build":
                     w = bytes.fromhex(so["wire"])
@@ -1212,7 +1213,7 @@ def self_test(data=None, out=None):
                         problems.append("%s step %d: build" % (oc["name"], so["i"]))
                     if so["kind"] == "message":
                         text = bytes.fromhex(so["text_hex"])
-                        if hashlib.sha256(b"pathweft/group-msg-text/v1\0" + bytes.fromhex(so["salt"]) + text).hexdigest() != so["text_commit"] \
+                        if hashlib.sha256(b"pathweft/group-msg-text/v2\0" + bytes.fromhex(so["salt"]) + text).hexdigest() != so["text_commit"] \
                                 or M[-32:].hex() != so["text_commit"] or len(w) != len(M) + 64 + 16 + 2 + len(text):
                             problems.append("%s step %d: text commit/length" % (oc["name"], so["i"]))
                     elif M[-32:].hex() != so["target_msg_id"] or len(w) != len(M) + 64:

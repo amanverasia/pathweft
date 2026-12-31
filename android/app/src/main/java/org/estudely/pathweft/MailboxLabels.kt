@@ -110,49 +110,6 @@ object MailboxChoice {
     }
 }
 
-data class MailboxLabelMapping(
-    val relayKey: String,
-    val contactLabels: Map<String, String>,
-) {
-    fun forRelay(activeRelayKey: String?): MailboxLabelMapping =
-        if (!activeRelayKey.isNullOrEmpty() && activeRelayKey == relayKey) this
-        else MailboxLabelMapping(activeRelayKey.orEmpty(), emptyMap())
-
-    fun toJson(): String {
-        val labelsJson = JSONObject()
-        for ((contact, label) in contactLabels) {
-            if (contact.isNotEmpty() && label.isNotEmpty()) labelsJson.put(contact, label)
-        }
-        return JSONObject()
-            .put("relay_key", relayKey)
-            .put("labels", labelsJson)
-            .toString()
-    }
-
-    companion object {
-        fun fromJson(raw: String?): MailboxLabelMapping {
-            if (raw.isNullOrBlank()) return MailboxLabelMapping("", emptyMap())
-            return try {
-                val json = JSONObject(raw)
-                val relayKey = if (json.isNull("relay_key")) "" else json.optString("relay_key", "")
-                val labelsObj = json.optJSONObject("labels")
-                val map = LinkedHashMap<String, String>()
-                if (labelsObj != null) {
-                    val keys = labelsObj.keys()
-                    while (keys.hasNext()) {
-                        val contact = keys.next()
-                        val label = if (labelsObj.isNull(contact)) "" else labelsObj.optString(contact, "")
-                        if (contact.isNotEmpty() && label.isNotEmpty()) map[contact] = label
-                    }
-                }
-                MailboxLabelMapping(relayKey, map)
-            } catch (_: Exception) {
-                MailboxLabelMapping("", emptyMap())
-            }
-        }
-    }
-}
-
 data class SyncPlan(
     val toRemove: List<String>,
     val toAdd: Map<String, String>,
@@ -279,29 +236,5 @@ object MailboxLabelStore {
         return array
     }
 
-    sealed class HandOver {
-        /** Nothing saved by an older build. */
-        object None : HandOver()
-        /** The saved map belongs to another relay, or holds nothing usable: delete it. */
-        object Discard : HandOver()
-        /** No mailbox account is active yet: keep the saved map for later. */
-        object Wait : HandOver()
-        /** Give these entries (node ID to label) to the node, then delete the saved map. */
-        data class Send(val byId: Map<String, String>) : HandOver()
-    }
 
-    /**
-     * What to do with the map an older build kept in preferences ([raw]) once the node runs.
-     * [activeRelayKey] is the redeemed account's relay key (null when there is none), [keyToId]
-     * turns the saved contact keys into node IDs; keys that are no longer contacts are dropped.
-     */
-    fun handOver(raw: String?, activeRelayKey: String?, keyToId: Map<String, String>): HandOver {
-        if (raw.isNullOrBlank()) return HandOver.None
-        if (activeRelayKey.isNullOrEmpty()) return HandOver.Wait
-        val mapping = MailboxLabelMapping.fromJson(raw)
-        if (mapping.relayKey != activeRelayKey) return HandOver.Discard
-        val byId = LinkedHashMap<String, String>()
-        for ((key, label) in mapping.contactLabels) keyToId[key]?.let { byId[it] = label }
-        return if (byId.isEmpty()) HandOver.Discard else HandOver.Send(byId)
-    }
 }

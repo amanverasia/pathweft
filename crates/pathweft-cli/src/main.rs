@@ -59,8 +59,8 @@ enum Command {
     },
     /// Run a node with explicitly configured contacts and routes.
     ///
-    /// The config's `protected_links` (encrypted links) and `forward_secrecy` (experimental,
-    /// until an outside review) switches are on unless the config sets them to `false`.
+    /// Protected Links are always used. `forward_secrecy` (experimental, until an outside
+    /// review) is on unless the config sets it to `false`.
     Node {
         #[arg(long)]
         config: PathBuf,
@@ -751,7 +751,15 @@ async fn main() -> Result<()> {
                     "message must contain 1 to 4000 UTF-8 bytes"
                 );
             } else {
-                Payload::text(message.clone(), channel.clone()).validate()?;
+                Payload::text(
+                    message.clone(),
+                    channel.clone(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0),
+                )
+                .validate()?;
             }
             anyhow::ensure!(
                 (100..=10_000).contains(&timeout_ms),

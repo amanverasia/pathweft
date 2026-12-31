@@ -131,7 +131,7 @@ def phone_outgoing(phone, message_id):
 def start_phone(phone, settings=None):
     # The foreground service may only be started while the app is in the foreground.
     phone.adb("shell", "am", "start", "-W", "-n", phone.PACKAGE + "/" + phone.SCREEN)
-    phone.control("node_choices", {"on": True})  # R and P speak plain links; the app itself never does (D-129)
+    phone.control("node_choices", {"on": True})  # debug test choices: fixed routes, in the debug app only (D-129)
     if settings is not None:
         phone.control("configure", settings)
     phone.control("start")
@@ -150,7 +150,7 @@ def exercise(proof, phone, binary, redirect_port, mailbox_key, sent):
             "name": "Android", "listen": f"0.0.0.0:{ANDROID_LISTEN_PORT}", "relay": True,
             "contacts": [net.identities["P"]["public_key"]], "routes": [],
             "links": [{"address": f"10.0.2.2:{net.addresses['R'].rsplit(':', 1)[1]}", "kind": "lan"}],
-            "discovery": True, "protected_links": False, "forward_secrecy": False,
+            "discovery": True, "forward_secrecy": False,
             "mailbox_client": {"relay": {"public_key": net.relay_key}, "pickup_labels": [net.phone_label]},
         }
         proof.until("peer_discovers_the_relay", lambda: net.status("P")["discovery"]["neighbours"] >= 1, 30)

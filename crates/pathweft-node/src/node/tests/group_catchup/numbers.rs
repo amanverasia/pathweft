@@ -411,7 +411,7 @@ fn note(peer: &Peer, group: NodeId) -> Option<Value> {
         &std::fs::read(peer.dir.0.join("control.sock.groupstate.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(data["version"], 2);
+    assert_eq!(data["version"], storage::version::ADMISSION);
     data["message_notes"]
         .as_array()?
         .iter()
@@ -797,7 +797,7 @@ async fn desktop_send_finishes_early_after_the_last_answer() {
 
     let (mut a, mut b) = (Peer::new("a"), Peer::new("b"));
     start(&mut a, &[&b]).await;
-    b.start_direct_with(&[&a], false, true, true).await;
+    b.start_direct_with(&[&a], false, true).await;
     let group = group_of(&a, &[&b]).await;
     prepare(&[&a, &b]);
     let (_, pass) = grant(&b, "test.groups", a.id).await;
@@ -831,7 +831,7 @@ async fn desktop_number_wait_holds_send_and_retract_until_saved() {
 
     let (mut a, mut b) = (Peer::new("a"), Peer::new("b"));
     start(&mut a, &[&b]).await;
-    b.start_direct_with(&[&a], false, true, true).await;
+    b.start_direct_with(&[&a], false, true).await;
     let group = group_of(&a, &[&b]).await;
     prepare(&[&a, &b]);
     let (_, pass) = grant(&b, "test.groups", a.id).await;

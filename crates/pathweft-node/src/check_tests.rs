@@ -44,6 +44,7 @@ impl TestNode {
         let identity = Identity::generate().unwrap();
         let identity_path = dir.join("identity.json");
         storage::save_identity(&identity_path, &identity).unwrap();
+        storage::start_fresh_node_stores(&dir.join("control.sock"), identity.id()).unwrap();
         Self {
             dir,
             identity_path,
@@ -121,7 +122,7 @@ impl TestNode {
             feeds: None,
             forward_secrecy: true,
             strict_contacts: Vec::new(),
-            protected_links: false,
+
             public_relay: false,
             adapter_socket: None,
             nearby: false,
@@ -578,6 +579,7 @@ async fn crash_between_save_and_forget_is_cleaned_at_start() {
         .seal(
             b.key,
             Payload::AppText {
+                sent_at_ms: 0,
                 channel: check_channel(),
                 text: wire_text("on", "ABCDEFGH", false, None, None),
             },
@@ -727,7 +729,7 @@ fn outbox_caps_keep_forty_places_for_the_person() {
     let mut outbox = Outbox::open(path.clone(), owner.id(), now).unwrap();
     let packet = |text: &str, channel: Option<AppChannel>| {
         owner
-            .seal(peer.public_key(), Payload::text(text.into(), channel))
+            .seal(peer.public_key(), Payload::text(text.into(), channel, 0))
             .unwrap()
     };
     // Sixteen check rows fill the channel's own cap (16 for this channel, 8 for
@@ -1257,45 +1259,6 @@ fn keygen_refuses_overwrite_and_open_round_trips() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn outbox_file_written_before_the_check_still_opens() {
-    let dir = PathBuf::from(format!("/tmp/pw-check-old-{}", Uuid::new_v4().simple()));
-    storage::private_directory(&dir).unwrap();
-    let owner = Identity::generate().unwrap();
-    let peer = Identity::generate().unwrap();
-    let path = dir.join("control.sock.outbox.json");
-    let now = crate::outbox::now_ms().unwrap();
-    {
-        let mut outbox = Outbox::open(path.clone(), owner.id(), now).unwrap();
-        let packet = owner
-            .seal(
-                peer.public_key(),
-                Payload::AppText {
-                    channel: check_channel(),
-                    text: "p".into(),
-                },
-            )
-            .unwrap();
-        outbox
-            .enqueue_app(packet, check_channel(), 60_000, now)
-            .unwrap();
-    }
-    // An older build's file shape: no `left`/`confirmed_ms` on the entry. It still opens, and
-    // the version stays at the shipped one (no format change for check rows).
-    let raw = std::fs::read_to_string(&path).unwrap();
-    let mut document: Value = serde_json::from_str(&raw).unwrap();
-    let version = document["version"].clone();
-    for entry in document["entries"].as_array_mut().unwrap() {
-        entry.as_object_mut().unwrap().remove("left");
-        entry.as_object_mut().unwrap().remove("confirmed_ms");
-    }
-    std::fs::write(&path, serde_json::to_string(&document).unwrap()).unwrap();
-    let reopened = Outbox::open(path.clone(), owner.id(), now).unwrap();
-    assert_eq!(reopened.list()["entries"].as_array().unwrap().len(), 1);
-    assert!(version.as_u64().is_some_and(|v| v <= 15), "{version}");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn without_an_owner_key_the_feature_is_unavailable() {
     let mut a = TestNode::new("A");
@@ -1351,6 +1314,7 @@ fn over_is_recorded_from_the_way_a_check_row_left() {
         .seal(
             peer.public_key(),
             Payload::AppText {
+                sent_at_ms: 0,
                 channel: check_channel(),
                 text: "p".into(),
             },
@@ -1919,7 +1883,8 @@ async fn send_now_outcomes_ids_zero_to_seven_then_limit_and_next_day_automatic()
     assert_eq!(a.send_now_outcome().await, "limit");
     {
         let inner = a.state().check.inner.lock().unwrap();
-        assert_eq!(inner.stored.reports_today, 8);
+        let today = day_string(a.state().check.now(), 0);
+        assert_eq!(inner.stored.report_ids_used.get(&today), Some(&8));
         let row = inner.stored.got.iter().find(|row| row.seq == 99).unwrap();
         assert!(!row.reported);
     }
@@ -2030,8 +1995,15 @@ async fn send_now_after_a_restart_never_reuses_a_report_id() {
     assert_eq!(a.send_now_outcome().await, "made");
     assert_eq!(a.report_ids(), [format!("{day}-1"), format!("{day}-2")]);
     assert_eq!(
-        a.state().check.inner.lock().unwrap().stored.reports_today,
-        3
+        a.state()
+            .check
+            .inner
+            .lock()
+            .unwrap()
+            .stored
+            .report_ids_used
+            .get(&day),
+        Some(&3)
     );
     a.stop().await;
 }
@@ -2246,7 +2218,7 @@ async fn send_now_with_two_waiting_builds_nothing_and_loses_no_report_or_row() {
             .collect();
         assert_eq!(now, full, "a waiting report changed or was pushed out");
         assert_eq!(
-            inner.stored.reports_today as usize,
+            inner.stored.report_ids_used.values().copied().sum::<u32>() as usize,
             MAX_REPORTS_WAITING_FORCED
         );
         let row = inner
@@ -2419,42 +2391,6 @@ async fn report_id_never_reused_when_the_clock_goes_forward_and_back() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn old_store_without_the_day_map_takes_over_the_old_counter() {
-    let mut a = TestNode::new("A");
-    a.start(&[]).await;
-    a.set_now_today(3600);
-    a.set_on(true).await;
-    let day = a.today();
-    a.drain_reports().await;
-    // A 0.3.15 store has no `report_ids_used` field: it still loads (serde default), and
-    // its legacy counter (here 3) is taken over so the next id is 3, not 0 again.
-    {
-        let stored = a.state().check.inner.lock().unwrap().stored.clone();
-        let mut value = serde_json::to_value(&stored).unwrap();
-        value.as_object_mut().unwrap().remove("report_ids_used");
-        value["reports_day"] = json!(day);
-        value["reports_today"] = json!(3);
-        let loaded: Stored = serde_json::from_value(value).unwrap();
-        assert_eq!(loaded.report_count_for(&day), 3);
-    }
-    {
-        let identity = storage::load_identity(&a.identity_path).unwrap();
-        let mut inner = a.state().check.inner.lock().unwrap();
-        inner.stored.report_ids_used.clear();
-        inner.stored.reports_day.clone_from(&day);
-        inner.stored.reports_today = 3;
-        a.state().check.save_locked(&identity, &mut inner);
-    }
-    a.stop().await;
-    a.start(&[]).await;
-    a.set_now_today(3600);
-    a.push_got(1);
-    assert_eq!(a.send_now_outcome().await, "made");
-    assert_eq!(a.report_ids(), [format!("{day}-3")]);
-    a.stop().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn report_id_survives_a_thirty_day_clock_jump() {
     let mut a = TestNode::new("A");
     a.start(&[]).await;
@@ -2477,50 +2413,6 @@ async fn report_id_survives_a_thirty_day_clock_jump() {
     a.push_got(2);
     assert_eq!(a.send_now_outcome().await, "waiting");
     assert_eq!(a.report_ids(), [format!("{day_d}-2")]);
-    a.stop().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn legacy_counter_taken_over_on_load_survives_the_clock_going_back() {
-    let mut a = TestNode::new("A");
-    a.start(&[]).await;
-    a.set_now_today(3600);
-    a.set_on(true).await;
-    let day_d = a.today();
-    a.drain_reports().await;
-    // As a 0.3.15 store would leave it: no map entry, legacy counter at 3 on D. Saved and
-    // restarted, the load copies the counter into the map.
-    {
-        let identity = storage::load_identity(&a.identity_path).unwrap();
-        let mut inner = a.state().check.inner.lock().unwrap();
-        inner.stored.report_ids_used.clear();
-        inner.stored.reports_day.clone_from(&day_d);
-        inner.stored.reports_today = 3;
-        a.state().check.save_locked(&identity, &mut inner);
-    }
-    a.stop().await;
-    a.start(&[]).await;
-    assert_eq!(
-        a.state()
-            .check
-            .inner
-            .lock()
-            .unwrap()
-            .stored
-            .report_ids_used
-            .get(&day_d),
-        Some(&3)
-    );
-    // First new report on D+1, then the clock back to D: the next id there is D-3.
-    a.set_now_days(1, 3600);
-    let day_d1 = a.today();
-    a.pass().await;
-    assert_eq!(a.report_ids(), [format!("{day_d1}-0")]);
-    a.drain_reports().await;
-    a.set_now_today(3600);
-    a.push_got(1);
-    assert_eq!(a.send_now_outcome().await, "waiting");
-    assert_eq!(a.report_ids(), [format!("{day_d}-3")]);
     a.stop().await;
 }
 
@@ -2709,100 +2601,6 @@ async fn both_turn_on_at_the_same_moment_never_loop() {
     assert_eq!(b.sent_count_to(a.id), b_mid, "extra `on` traffic from B");
     assert_eq!(a_mid, 2, "A sent {a_mid} ons");
     assert_eq!(b_mid, 2, "B sent {b_mid} ons");
-    a.stop().await;
-    b.stop().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn old_store_with_long_backoff_and_pending_on_loads_and_pairs_promptly() {
-    let (mut a, mut b) = pair_nodes().await;
-    a.set_on(true).await;
-    a.stop().await;
-    // Rewrite A's sealed check store in the 0.3.17 form: a pending `on` (old shape, no
-    // queued time), a retry day a week ahead and a grown retry count.
-    let identity = storage::load_identity(&a.identity_path).unwrap();
-    let now = crate::outbox::now_ms().unwrap();
-    let today = day_string(now, 0);
-    let retry_day = day_string(now + 7 * DAY_MS as u64, 0);
-    let old_plain = json!({
-        "version": 1,
-        "owner": a.id,
-        "on": true,
-        "credentials": {"tester": "7F3K92QD", "upload_key": "00".repeat(32)},
-        "pending_deletes": [],
-        "device": {"phone": "test phone", "android": "17", "app": "0.3.17", "utc_offset_secs": 0},
-        "pairs": { b.id.to_string(): {
-            "peer_tester": null,
-            // Exactly as 0.3.17 left it at queueing time: `we_on` already true,
-            // `need_on`/`on_answer` already cleared, the peer's `on` had arrived.
-            "we_on": true,
-            "peer_on": true,
-            "peer_off": false,
-            "need_on": false,
-            "on_answer": false,
-            "pending_on": {"message_id": Uuid::new_v4(), "day": today},
-            "on_retry_day": retry_day,
-            "on_retry_count": 3,
-            "next_seq": 0,
-            "prog_day": "",
-            "prog_mask": 0,
-            "waiting_probe": null
-        }},
-        "sent": [], "got": [], "phone": [], "reports": [],
-        "last_report": null, "last_report_day": null,
-        "reports_today": 0, "reports_day": "",
-        "report_ids_used": {}, "last_upload_ms": null,
-        "off_sends": [], "off_replies": {}
-    });
-    let sealed = identity
-        .seal_at_rest(STORE_LABEL, old_plain.to_string().as_bytes())
-        .unwrap();
-    use base64::Engine as _;
-    let outer = json!({
-        "version": 1,
-        "owner": a.id,
-        "sealed": base64::engine::general_purpose::STANDARD.encode(&sealed)
-    });
-    let file = a.dir.join("control.sock.check").join("state.json");
-    std::fs::write(&file, outer.to_string()).unwrap();
-    a.start(&[(b.key, b.addr)]).await;
-    // The old long wait must be gone on load.
-    let (retry_day, retry_count) = {
-        let inner = a.state().check.inner.lock().unwrap();
-        let pair = inner.stored.pairs.get(&b.id).expect("pair loaded");
-        (pair.on_retry_day.clone(), pair.on_retry_count)
-    };
-    assert!(retry_day.is_none(), "old retry day kept");
-    assert_eq!(retry_count, 0, "old retry count kept");
-    // M1: a legacy pending note always re-asks: need_on, an answer because the
-    // peer's `on` had arrived, and we_on false until really delivered.
-    let (need_on, on_answer, we_on) = {
-        let inner = a.state().check.inner.lock().unwrap();
-        let pair = inner.stored.pairs.get(&b.id).expect("pair loaded");
-        (pair.need_on, pair.on_answer, pair.we_on)
-    };
-    assert_eq!(
-        (need_on, on_answer, we_on),
-        (true, true, false),
-        "legacy pending pair not reset for a fresh answer"
-    );
-    // The fresh answer goes out while B is still off (B consumes it silently).
-    wait_passing("legacy answer resent", &[&a, &b], || {
-        a.sent_count_to(b.id) >= 1
-    })
-    .await;
-    b.set_on(true).await;
-    let mut passes = 0;
-    while !(a.taking(b.id) && b.taking(a.id)) && passes < 40 {
-        a.pass().await;
-        b.pass().await;
-        passes += 1;
-        sleep(Duration::from_millis(30)).await;
-    }
-    assert!(
-        a.taking(b.id) && b.taking(a.id),
-        "a 0.3.17 store did not pair promptly"
-    );
     a.stop().await;
     b.stop().await;
 }
@@ -5703,37 +5501,6 @@ fn telemetry_bounds_caps_allowlists_and_ascii_sanitization() {
 }
 
 #[test]
-fn telemetry_store_upgrades_from_0_3_20_without_telemetry_field() {
-    let owner = Identity::generate().unwrap().id();
-    let tester = "7F3K92QD";
-    let key = "ab".repeat(32);
-    let legacy = json!({
-        "version": 1,
-        "owner": owner,
-        "on": true,
-        "credentials": {"tester": tester, "upload_key": key},
-        "pending_deletes": [],
-        "device": {"utc_offset_secs": 19800},
-        "pairs": {},
-        "sent": [],
-        "got": [],
-        "phone": [],
-        "reports": [],
-        "reports_today": 1,
-        "reports_day": "2026-12-25",
-        "report_ids_used": {"2026-12-25": 1},
-        "off_sends": [],
-        "off_replies": {},
-        "off_waiting": {}
-    });
-    let stored: Stored = serde_json::from_value(legacy).unwrap();
-    assert_eq!(stored.version, 1);
-    assert!(stored.on);
-    assert_eq!(stored.credentials.as_ref().unwrap().tester, tester);
-    assert!(stored.telemetry.is_empty());
-}
-
-#[test]
 fn telemetry_empty_report_omits_telemetry_key() {
     let store = TelemetryStore::default();
     let counters = TelemetryCounters::default();
@@ -5932,8 +5699,6 @@ async fn telemetry_urgent_respects_on_and_limits() {
         let mut inner = a.state().check.inner.lock().unwrap();
         let today = day_string(a.state().check.now(), 0);
         inner.stored.report_ids_used.insert(today.clone(), 8);
-        inner.stored.reports_day = today;
-        inner.stored.reports_today = 8;
     }
     let over_daily = a
         .node()

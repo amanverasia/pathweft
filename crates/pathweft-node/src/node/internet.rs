@@ -1123,7 +1123,7 @@ impl State {
         let Some(key) = self.internet_peer(source) else {
             return Ok(());
         };
-        let Ok(mut body) = self.identity.open_authenticated(key, &packet) else {
+        let Ok(Some(mut body)) = self.open_incoming(key, &packet) else {
             return Ok(());
         };
         let mut retry = None;
@@ -1136,7 +1136,7 @@ impl State {
             }
             retry = Some(packet.id);
             packet = original;
-            let Ok(inner) = self.identity.open_authenticated(key, &packet) else {
+            let Ok(Some(inner)) = self.open_incoming(key, &packet) else {
                 return Ok(());
             };
             body = inner;

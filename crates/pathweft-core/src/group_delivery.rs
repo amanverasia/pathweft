@@ -117,21 +117,13 @@ impl GroupMessageReceipt {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GroupMessageCapability {
-    pub version: u8,
     pub challenge: Uuid,
     pub response: bool,
 }
 
 impl GroupMessageCapability {
-    /// Version 2 negotiates catch-up (Have/Want/Sync); version 1 peers keep live delivery.
-    /// Version 3 means replies and reactions (0.3.23 step R2): a peer that answers 3 can read
-    /// the new forms, and `min(own, asked)` keeps a 0.3.22 peer at 2, which must never be sent
-    /// them. Version 4 means photos (large items): item offers go only to a peer that answers 4.
-    /// (Longer messages are 2, replies 3, photos 4.)
-    pub const VERSION: u8 = 4;
-
     pub(crate) fn validate(&self) -> Result<(), Error> {
-        if self.version == 0 || self.challenge.is_nil() {
+        if self.challenge.is_nil() {
             return Err(Error::InvalidEnvelope("invalid group message capability"));
         }
         Ok(())
@@ -247,7 +239,6 @@ mod tests {
         let capability = GroupMessageCapability {
             challenge: id,
             response: true,
-            version: GroupMessageCapability::VERSION,
         };
         for (payload, kind) in [
             (Payload::GroupMsgReceipt(receipt), "group_msg_receipt"),
@@ -271,7 +262,7 @@ mod tests {
         }
         assert!(
             Payload::GroupMsgCapability(GroupMessageCapability {
-                version: 0,
+                challenge: Uuid::nil(),
                 ..capability
             })
             .validate()

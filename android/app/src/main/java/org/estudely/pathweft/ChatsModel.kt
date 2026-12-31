@@ -111,12 +111,14 @@ internal data class ChatsInput(
     val nearbyAsksWaiting: Int = 0,
     /** Optional follow-up text when no requests wait (e.g. yes_sent / expired yes_sent / unseen agreed). */
     val nearbyAsksNotice: String? = null,
+    /** The update cleared old chats and contacts: one line above the empty list until dismissed or someone is added. */
+    val freshNotice: Boolean = false,
 )
 
 /** The status and the review button supplied by the Chats page. */
 internal data class ChatsInternet(val model: InternetModel, val requestText: String, val review: String)
 
-internal enum class ChatAction { REVIEW_INVITATIONS, REVIEW_INTERNET_REQUESTS, REVIEW_NEARBY_ASKS, OPEN_NETWORK, ADD_PERSON, NOTIFICATION_SETTINGS }
+internal enum class ChatAction { REVIEW_INVITATIONS, REVIEW_INTERNET_REQUESTS, REVIEW_NEARBY_ASKS, OPEN_NETWORK, ADD_PERSON, NOTIFICATION_SETTINGS, DISMISS_FRESH_NOTICE }
 
 /** The colour of a short state: none, the path colour, or the attention colour. Never the only sign. */
 internal enum class Ink { SOFT, LIVE, WAIT }
@@ -182,7 +184,7 @@ internal data class ChatsScreen(val items: List<ChatsItem>, val unread: Int, val
 
 /** Every text of the place. The Android side reads them from `res/values/chats.xml` ("chats_" and the name in lower case). */
 internal enum class ChatsMsg {
-    TITLE, NEW_CHAT, NEW_GROUP, JOIN_GROUP, REVIEW, OFF, OPEN_NETWORK, READING, PARTIAL, NOBODY, ADD_PERSON, EMPTY,
+    TITLE, NEW_CHAT, NEW_GROUP, JOIN_GROUP, REVIEW, OFF, OPEN_NETWORK, READING, PARTIAL, FRESH, FRESH_DISMISS, NOBODY, ADD_PERSON, EMPTY,
     ALERTS_OFF, OPEN_SETTINGS, ON_ITS_WAY, WAITING, NOT_DELIVERED, NOT_CONFIRMED, CANCELLED, DELIVERED, YESTERDAY, IN_REACH, NO_PATH,
     MEMBERS_COUNT, GROUP, MUTED, ONLY_YOU, NO_MESSAGES, WRITE_TO, NEARBY_TITLE, NEARBY_NEW_MANY,
     // The group pages (GroupPagesModel).
@@ -246,6 +248,9 @@ internal object ChatsModel {
         input.nearby?.takeIf { it.visible && !input.nearbyHidden }?.let { items.add(0, nearbyItem(it, clock, texts)) }
         snapshot?.rows?.forEach { items += chat(it, input, clock, texts) }
         if (snapshot != null && snapshot.rows.isEmpty() && !snapshot.incomplete) {
+            if (input.freshNotice && contacts.isEmpty())
+                items += ChatsItem.Note("fresh", texts.text(ChatsMsg.FRESH), texts.text(ChatsMsg.FRESH_DISMISS),
+                    ChatAction.DISMISS_FRESH_NOTICE)
             items += if (contacts.isEmpty()) ChatsItem.Note("nobody", texts.text(ChatsMsg.NOBODY), texts.text(ChatsMsg.ADD_PERSON),
                 ChatAction.ADD_PERSON, highlighted = true)
             else ChatsItem.Note("empty", texts.text(ChatsMsg.EMPTY), texts.text(ChatsMsg.ADD_PERSON), ChatAction.ADD_PERSON)

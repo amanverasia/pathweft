@@ -555,7 +555,7 @@ class ChatUiTest {
         startNetwork()
         open(GroupChatActivity.EXTRA_CONTACT, peer.getString("id"), "Anna")
         Guide.markSeen(context)
-        val invite = InviteLink.build("Maya", QrFrameDecoder.INTERNET_INVITE_PREFIX + "AQJk9xQ2-_abcXYZ0123")!!
+        val invite = InviteLink.build("Maya", "AQJk9xQ2-_abcXYZ0123")!!
         sendOwn(invite)
         tapText(invite, 0.3, 0.25)
         assertFalse("no link sheet for an invite", device.hasObject(res("link_host")))

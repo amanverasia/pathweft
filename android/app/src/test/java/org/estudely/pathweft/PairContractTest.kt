@@ -224,45 +224,47 @@ class PairContractTest {
 
     @Test fun routesCameraAndPastedCodesCorrectly() {
         val unified = "https://pathweft.com/i#n=Maya&i=AQJk9xQ2testbody0123456789"
-        val oldInvite = QrFrameDecoder.INTERNET_INVITE_PREFIX + "AQJk"
-        val unifiedInvite = QrFrameDecoder.INTERNET_INVITE_PREFIX + "AQJk9xQ2testbody0123456789"
-        val nearby = QrFrameDecoder.CONTACT_INVITE_PREFIX + "AZlh"
+        val body = "AQJk9xQ2testbody0123456789"
+        val nearBody = "AZlh"
+        val nearby = QrFrameDecoder.CONTACT_INVITE_PREFIX + nearBody
         val card = QrFrameDecoder.CARD_PREFIX + "2/abc"
+        val oldToken = QrFrameDecoder.OLD_INVITE_PREFIX + body
         // Pasted internet links go straight to the Invite screen, keeping the link's claimed name.
-        assertEquals(EntryRoute.OpenInvite(InviteLink("Maya", unifiedInvite)), routeEntry(unified, PairScanSource.PASTE, true))
-        assertEquals(EntryRoute.OpenInvite(InviteLink(null, oldInvite)), routeEntry("Here: $oldInvite thanks", PairScanSource.PASTE, true))
-        assertEquals(EntryRoute.OpenInvite(InviteLink("Maya", unifiedInvite)), routeEntry("Share $unified now", PairScanSource.PASTE, true))
-        val unnamed = "https://pathweft.com/i#i=AQJk9xQ2testbody0123456789"
-        assertEquals(EntryRoute.OpenInvite(InviteLink(null, unifiedInvite)), routeEntry(unnamed, PairScanSource.PASTE, true))
-        // Pasted nearby code and old card go to pair_scan with source paste.
+        assertEquals(EntryRoute.OpenInvite(InviteLink("Maya", body)), routeEntry(unified, PairScanSource.PASTE, true))
+        assertEquals(EntryRoute.OpenInvite(InviteLink("Maya", body)), routeEntry("Share $unified now", PairScanSource.PASTE, true))
+        val unnamed = "https://pathweft.com/i#i=$body"
+        assertEquals(EntryRoute.OpenInvite(InviteLink(null, body)), routeEntry(unnamed, PairScanSource.PASTE, true))
+        // An old invite token is refused with the update sentence, pasted alone or in a message.
+        assertEquals(EntryRoute.Refuse(RouteRefusal.OLD_CARD), routeEntry(oldToken, PairScanSource.PASTE, true))
+        assertEquals(EntryRoute.Refuse(RouteRefusal.OLD_CARD), routeEntry("Here: $oldToken thanks", PairScanSource.PASTE, true))
+        // Pasted nearby code goes to pair_scan; an old card shows the update sentence.
         assertEquals(EntryRoute.Scan(nearby, PairScanSource.PASTE, true), routeEntry(nearby, PairScanSource.PASTE, true))
-        assertEquals(EntryRoute.Scan(card, PairScanSource.PASTE, true), routeEntry("$card please", PairScanSource.PASTE, true))
-        // Camera always uses pair_scan with source camera.
+        assertEquals(EntryRoute.Refuse(RouteRefusal.OLD_CARD), routeEntry("$card please", PairScanSource.PASTE, true))
+        // Camera uses pair_scan; an old card or old invite is refused with the same sentence.
         assertEquals(EntryRoute.Scan(unified, PairScanSource.CAMERA, true), routeEntry(unified, PairScanSource.CAMERA, true))
         assertEquals(EntryRoute.Scan(nearby, PairScanSource.CAMERA, true), routeEntry(nearby, PairScanSource.CAMERA, true))
+        assertEquals(EntryRoute.Refuse(RouteRefusal.OLD_CARD), routeEntry(card, PairScanSource.CAMERA, true))
+        assertEquals(EntryRoute.Refuse(RouteRefusal.OLD_CARD), routeEntry(oldToken, PairScanSource.CAMERA, true))
         // Refusals.
         assertEquals(EntryRoute.Refuse(RouteRefusal.EMPTY), routeEntry("   ", PairScanSource.PASTE, true))
         assertEquals(EntryRoute.Refuse(RouteRefusal.TOO_LARGE), routeEntry("x".repeat(MAX_PASTED_CHARS + 1), PairScanSource.CAMERA, true))
         assertEquals(EntryRoute.Refuse(RouteRefusal.BAD_LINK), routeEntry("https://pathweft.com/i#bad", PairScanSource.PASTE, true))
     }
 
-    @Test fun parsesScanResultsIncludingLegacyCardAndPastedInvite() {
+    @Test fun parsesScanResultsIncludingPastedInvite() {
         val pairing = PairScanResult.parse(JSONObject().put("kind", "pairing").put("format", "internet_invite")
             .put("invite_id", invite).put("contact", contact).put("public_key", key).put("name", "Ravi")
             .put("outgoing", outgoing("checking").also { it.remove("extra") }).put("extra", true)) as PairScanResult.Pairing
         assertEquals("internet_invite", pairing.format)
         assertEquals("checking", pairing.outgoing.state)
-        val legacy = PairScanResult.parse(JSONObject().put("kind", "legacy_card").put("contact", contact)
-            .put("public_key", key).put("name", JSONObject.NULL)) as PairScanResult.LegacyCard
-        assertEquals(contact, legacy.contact)
-        assertNull(legacy.name)
         val pasted = PairScanResult.parse(JSONObject().put("kind", "internet_invite").put("contact", contact)
             .put("public_key", key).put("invite_id", invite).put("relays", JSONArray(listOf("wss://nos.lol/")))
             .put("expires", 100L).put("name", "Maya")) as PairScanResult.Invite
-        assertFalse(pasted.legacy)
         assertEquals(listOf("wss://nos.lol/"), pasted.relays)
         val unknown = PairScanResult.parse(JSONObject().put("kind", "future_kind"))
         assertEquals(PairScanResult.Unknown, unknown)
+        assertEquals(PairScanResult.Unknown, PairScanResult.parse(JSONObject().put("kind", "legacy_card")))
+        assertEquals(PairScanResult.Unknown, PairScanResult.parse(JSONObject().put("kind", "legacy_internet_invite")))
     }
 
     @Test fun tooManyPairingsOnShowMyCodeIsAPlainSentenceWithoutEndlessWaiting() {
@@ -321,7 +323,7 @@ class PairContractTest {
             it is PairCard.Completed || it is PairCard.Finishing || it is PairCard.OneSided ||
                 it is PairCard.FinishingInternet
         })
-        assertFalse(ContactFlow.status(key, contact, emptyMap(), status).any)
+        assertFalse(ContactFlow.status(key, contact, status).any)
         val queued = listOf(ContactSaveRow(key, "Maya", contactSaved = false))
         assertTrue(PairSaveRetry.rowsToRetry(status, queued).isEmpty())
         assertTrue(CompletedPairs.merge(status, emptyList(), emptySet()).isEmpty())
@@ -352,7 +354,7 @@ class PairContractTest {
         // Slightly rounded corners stay inside two modules, well inside the quiet zone.
         assertEquals(28, qrCornerRadiusPx(45, 630, 100))
         assertEquals(12, qrCornerRadiusPx(45, 630, 12))
-        assertEquals(LEGACY_QR_TARGET_DP, ownQrTargetDp(920f, 1f))
+        assertEquals(240f, ownQrTargetDp(920f, 1f))
     }
 
     @Test fun stateShowsRefreshCollisionFinishingAndCompletedCorrectly() {
@@ -492,18 +494,6 @@ class PairContractTest {
         assertEquals(texts.text(PairMsg.FINISH_EXPIRED), late.cards.single().expiryText)
     }
 
-    @Test fun legacyCardSheetSaysOneSidedAndAlreadyContact() {
-        val info = LegacyCardInfo(contact, key, "Ravi", code)
-        val screen = LegacyCardModel.build(info, alreadyContact = false, texts)
-        assertEquals("Add \u2068Ravi\u2069?", screen.title)
-        assertTrue(screen.message, screen.message.contains("also have to scan your card"))
-        assertEquals("One-sided until they scan you", screen.badge)
-        assertEquals(6, screen.codeGroups.size)
-        val already = LegacyCardModel.build(info, alreadyContact = true, texts)
-        assertEquals(texts.text(PairMsg.LEGACY_ALREADY), already.message)
-        assertTrue(already.alreadyContact)
-    }
-
     @Test fun scanAndDecideAlsoInternetTriStateSendsBoolForNewAndOmitsForSavedRepair() {
         val hexKey = "abcdef0123456789".repeat(8)
         val raw = ByteArray(65)
@@ -566,9 +556,6 @@ class PairContractTest {
             PendingOutgoing.parse(JSONObject().put("pending", JSONArray().put(JSONObject().put("public_key", key)
                 .put("contact", contact).put("name", "Maya").put("code", code)))).also { },
             PairScanResult.Pairing("internet_invite", invite, contact, key, "Maya", PairOutgoing.parse(outgoing())),
-            PairScanResult.LegacyCard(contact, key, "Maya"),
-            LegacyCardInfo(contact, key, "Ravi", code),
-            LegacyCardModel.build(LegacyCardInfo(contact, key, "Ravi", code), false, texts),
             IncomingSheetModel(session, invite, "Maya", code, 0, 120000).also { it.digits.set("482917") },
             DigitsField().also { it.set("482917") },
             FinishConnectingModel.build(listOf(ReadyRow(invite, contact, key, "Maya", code, 1000L, false, "ready")), 0, texts),
@@ -590,7 +577,7 @@ class PairContractTest {
                 texts,
             ),
             EntryRoute.Scan("https://pathweft.com/i#n=Maya&i=SUPERSECRET", PairScanSource.CAMERA, true),
-            EntryRoute.OpenInvite(InviteLink(null, QrFrameDecoder.INTERNET_INVITE_PREFIX + "SUPERSECRET")),
+            EntryRoute.OpenInvite(InviteLink(null, "SUPERSECRET")),
             ContactSaveRow(key, "Maya", false),
         )
         val forbidden = listOf("SUPERSECRET", "482 917", "482917", "48213", "Maya", "Ravi", key.take(8), contact.take(8), invite.take(8))

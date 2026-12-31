@@ -48,10 +48,10 @@ const COUNTER_FILE: &str = "feed.counter";
 const LOCK_FILE: &str = "feed.lock";
 const NODE_LOCK_FILE: &str = "feed.node.lock";
 const FOLLOW_FILE: &str = "following.json";
-/// Version of the key and counter files.
-const FILE_VERSION: u8 = 1;
-/// Version of `following.json`: each item carries its hops and age.
-const FOLLOW_VERSION: u8 = 2;
+/// Version of the key and counter files (kept across the clean break: feeds stay).
+const FILE_VERSION: u8 = storage::version::FEED;
+/// Version of `following.json`: each item carries its hops and age (kept across the clean break).
+const FOLLOW_VERSION: u8 = storage::version::FEED_FOLLOW;
 const SMALL_FILE_BYTES: usize = 4096;
 
 /// JSON allowance per feed outside its items: key, name, floor, brackets and
@@ -499,68 +499,19 @@ struct FollowedItem {
     age_ms: u64,
 }
 
-/// Version 1 stored bare hex strings, with no reach or age.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FollowFileV1 {
-    version: u8,
-    feeds: Vec<FollowedFileV1>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FollowedFileV1 {
-    key: String,
-    #[serde(default)]
-    name: Option<String>,
-    floor: u64,
-    conflicts: Vec<u64>,
-    items: Vec<String>,
-}
-
-impl From<FollowFileV1> for FollowFile {
-    fn from(file: FollowFileV1) -> Self {
-        Self {
-            version: FOLLOW_VERSION,
-            saved_at_ms: None,
-            feeds: file
-                .feeds
-                .into_iter()
-                .map(|feed| FollowedFile {
-                    key: feed.key,
-                    name: feed.name,
-                    floor: feed.floor,
-                    conflicts: feed.conflicts,
-                    items: feed
-                        .items
-                        .into_iter()
-                        .map(|hex| FollowedItem {
-                            hex,
-                            hops: 0,
-                            age_ms: 0,
-                        })
-                        .collect(),
-                })
-                .collect(),
-        }
-    }
-}
-
 type Names = BTreeMap<FeedPublicKey, Option<String>>;
 
-/// Read `following.json` in either supported version. A version 1 file loads
-/// with every item at hops 0 and age 0.
+/// Read `following.json`; only the present format is accepted. Any other version or a file
+/// without a version is damaged state and is refused.
 fn read_follow_file(path: &Path) -> Result<Option<FollowFile>> {
     let Some(value) = storage::read_private_json::<Value>(path, MAX_FOLLOW_FILE_BYTES)? else {
         return Ok(None);
     };
     match value.get("version").and_then(Value::as_u64) {
-        Some(1) => {
-            let legacy: FollowFileV1 = serde_json::from_value(value)?;
-            ensure!(legacy.version == 1, "unsupported following file version");
-            Ok(Some(legacy.into()))
+        Some(version) if version == u64::from(FOLLOW_VERSION) => {
+            Ok(Some(serde_json::from_value(value)?))
         }
-        Some(_) => Ok(Some(serde_json::from_value(value)?)),
+        Some(_) => bail!("unsupported following file version"),
         None => bail!("following file has no version"),
     }
 }
@@ -1088,7 +1039,11 @@ mod tests {
         assert!(Following::open(d.path(), 0).is_err());
         fs::write(&file, b"{").unwrap();
         assert!(Following::open(d.path(), 0).is_err());
-        fs::write(&file, b"{\"version\":1,\"feeds\":[],\"extra\":1}").unwrap();
+        fs::write(
+            &file,
+            format!("{{\"version\":{FOLLOW_VERSION},\"feeds\":[],\"extra\":1}}"),
+        )
+        .unwrap();
         assert!(Following::open(d.path(), 0).is_err());
 
         fs::write(&file, &saved).unwrap();
@@ -1292,41 +1247,6 @@ mod tests {
     }
 
     #[test]
-    fn version_one_follow_file_loads_with_zero_hops_and_age_then_saves_as_two() {
-        let publisher_dir = Directory::new();
-        let card = create(publisher_dir.path());
-        let post = publisher(publisher_dir.path())
-            .publish(Post, 0, "legacy", None, NOW)
-            .unwrap();
-        let d = Directory::new();
-        storage::private_directory(d.path()).unwrap();
-        write_follow_json(
-            d.path(),
-            json!({"version": 1, "feeds": [{
-                "key": card.key.to_string(),
-                "name": "alice",
-                "floor": 0,
-                "conflicts": [],
-                "items": [encode_hex(&post.bytes)],
-            }]}),
-        );
-        let mut following = Following::open(d.path(), 0).unwrap();
-        assert_eq!(following.visible(&card.key).len(), 1);
-        let item = &following.store.export(0)[0].items[0];
-        assert_eq!((item.hops, item.age_ms), (0, 0));
-
-        // Any change rewrites the file in version 2.
-        following
-            .follow(&FeedCard::new(card.key, Some("bob".into())).unwrap(), 0)
-            .unwrap();
-        let value: Value =
-            serde_json::from_slice(&fs::read(d.path().join(FOLLOW_FILE)).unwrap()).unwrap();
-        assert_eq!(value["version"], 2);
-        assert_eq!(value["feeds"][0]["items"][0]["hops"], 0);
-        assert_eq!(value["feeds"][0]["items"][0]["age_ms"], 0);
-    }
-
-    #[test]
     fn version_two_follow_file_round_trips_hops_and_current_age() {
         let publisher_dir = Directory::new();
         let card = create(publisher_dir.path());
@@ -1337,7 +1257,7 @@ mod tests {
         storage::private_directory(d.path()).unwrap();
         write_follow_json(
             d.path(),
-            json!({"version": 2, "feeds": [{
+            json!({"version": FOLLOW_VERSION, "feeds": [{
                 "key": card.key.to_string(),
                 "name": "alice",
                 "floor": 0,
@@ -1453,7 +1373,7 @@ mod tests {
         storage::private_directory(d.path()).unwrap();
         write_follow_json(
             d.path(),
-            json!({"version": 2, "feeds": [{
+            json!({"version": FOLLOW_VERSION, "feeds": [{
                 "key": card.key.to_string(),
                 "floor": 0,
                 "conflicts": [],
@@ -1566,7 +1486,7 @@ mod tests {
         let d = Directory::new();
         storage::private_directory(d.path()).unwrap();
         let with_items = |items: Value| {
-            json!({"version": 2, "feeds": [{
+            json!({"version": FOLLOW_VERSION, "feeds": [{
                 "key": card.key.to_string(),
                 "floor": 0,
                 "conflicts": [],
@@ -1577,7 +1497,10 @@ mod tests {
             write_follow_json(d.path(), value);
             Following::open(d.path(), 0).is_err()
         };
-        assert!(rejected(json!({"version": 3, "feeds": []})));
+        // An unknown version or a file with no version is damaged.
+        assert!(rejected(
+            json!({"version": FOLLOW_VERSION + 1, "feeds": []})
+        ));
         assert!(rejected(json!({"feeds": []})));
         // A publisher's own post stores its reach, which may be 3; larger values are refused.
         assert!(rejected(with_items(
@@ -1595,7 +1518,7 @@ mod tests {
         )));
         assert!(
             rejected(with_items(json!([hex]))),
-            "a bare string is version 1 only"
+            "a bare string is not a present item"
         );
         write_follow_json(
             d.path(),

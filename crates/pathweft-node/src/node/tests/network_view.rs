@@ -737,7 +737,6 @@ async fn network_view_group_reach_and_lately_report_direct_wifi_transport() {
             "contacts": keys,
             "discovery": true,
             "forward_secrecy": false,
-            "protected_links": true,
         }))
         .unwrap();
         let events = peer.events.clone();

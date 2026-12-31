@@ -131,7 +131,6 @@ async fn only_contacts_with_waiting_messages_are_searched_for() {
 async fn frames_queue_in_the_order_of_the_decisions() {
     let mut a = Peer::new("a");
     start_peer_config(&mut a, |cfg| {
-        cfg.protected_links = true;
         cfg.discovery = true;
     })
     .await;

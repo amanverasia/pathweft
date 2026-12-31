@@ -36,7 +36,7 @@ class BleLinkNoteTest {
         val budgets = BleLinkBudgets()
         val table = BleLinkTable(BleLinkSlots(4), budgets, connectLocal = { node() },
             trace = BleTrace({ if (broken) error("broken note") else 0L }))
-        val mode = BleLinkMode.Protected("node.sock")
+        val mode = BleLinkMode("node.sock")
         broken = true
         val opened = table.attach(Radio(), mode, BleLinkBudgets.Origin.ACCEPTED)
         assertTrue("the link opens", opened is BleLinkTable.AttachResult.Opened)
@@ -55,7 +55,7 @@ class BleLinkNoteTest {
             assertEquals(6, sent.blePeakLinks)
             val budgets = BleLinkBudgets()
             val table = BleLinkTable(BleLinkSlots(4), budgets, connectLocal = { node() })
-            val mode = BleLinkMode.Protected("node.sock")
+            val mode = BleLinkMode("node.sock")
             assertTrue(table.attach(Radio(), mode, BleLinkBudgets.Origin.ACCEPTED) is BleLinkTable.AttachResult.Opened)
             table.closeAll() // The seat is released: open-now falls to zero.
             radios.commit(sent)
@@ -108,7 +108,7 @@ class BleLinkNoteTest {
             onSeatReleased = { released.countDown() },
             trace = trace,
         )
-        val opened = table.attach(radio, BleLinkMode.Protected("node.sock"), BleLinkBudgets.Origin.ACCEPTED)
+        val opened = table.attach(radio, BleLinkMode("node.sock"), BleLinkBudgets.Origin.ACCEPTED)
         assertTrue(opened is BleLinkTable.AttachResult.Opened)
         val linkId = (opened as BleLinkTable.AttachResult.Opened).link.id
         assertEquals(1, budgets.total())

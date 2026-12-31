@@ -34,7 +34,7 @@ pub(crate) const MAX_INCOMPLETE_TOTAL: usize = 8;
 pub(crate) const MAX_BYTES_PER_CHAT: u64 = 16 * 1024 * 1024;
 pub(crate) const MAX_BYTES_TOTAL: u64 = 64 * 1024 * 1024;
 pub(crate) const MAX_WAITING_TO_SEND: usize = 20;
-pub(crate) const INDEX_VERSION: u32 = 1;
+pub(crate) const INDEX_VERSION: u32 = crate::storage::version::ITEMS_INDEX;
 /// Plaintext limit of the sealed index file. This store's own limit (the general 128 KiB
 /// limit for other state files is unchanged): the 64 MiB space limit allows about 320 full
 /// photos, and group photos carry one row per recipient, so the index must hold [`MAX_ROWS`]
@@ -84,7 +84,6 @@ impl Default for ItemLimits {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OutgoingFailReason {
-    OldApp,
     NoRoom,
     Expired,
     Refused,
@@ -93,7 +92,6 @@ pub(crate) enum OutgoingFailReason {
 impl OutgoingFailReason {
     pub(crate) fn name(self) -> &'static str {
         match self {
-            Self::OldApp => "old_app",
             Self::NoRoom => "no_room",
             Self::Expired => "expired",
             Self::Refused => "refused",
@@ -101,7 +99,6 @@ impl OutgoingFailReason {
     }
     fn from_name(name: &str) -> Option<Self> {
         Some(match name {
-            "old_app" => Self::OldApp,
             "no_room" => Self::NoRoom,
             "expired" => Self::Expired,
             "refused" => Self::Refused,
@@ -306,6 +303,8 @@ pub(crate) struct IncomingRow {
     pub(crate) hash: [u8; 32],
     pub(crate) expiry_ms: u64,
     pub(crate) created_ms: u64,
+    /// The sender's time of sending from the offer (kept as sent; the app hides an implausible clock).
+    pub(crate) sent_at_ms: u64,
     /// Sealed piece key `K`; deleted when the item finishes, fails or expires.
     pub(crate) key_sealed: Option<Vec<u8>>,
     /// Sorted, non-overlapping half-open received ranges (canonical form).
@@ -387,6 +386,7 @@ pub(crate) struct AcceptIncoming {
     pub(crate) expiry_ms: u64,
     pub(crate) key: [u8; 32],
     pub(crate) created_ms: u64,
+    pub(crate) sent_at_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -624,6 +624,8 @@ struct RowFile {
     expiry_ms: u64,
     #[serde(rename = "cr")]
     created_ms: u64,
+    #[serde(rename = "sa", default, skip_serializing_if = "is_zero64")]
+    sent_at_ms: u64,
     #[serde(rename = "key", default, with = "crate::storage::optional_base64")]
     key_sealed: Option<Vec<u8>>,
     #[serde(rename = "s")]
@@ -743,6 +745,7 @@ fn row_to_file(row: &Row) -> RowFile {
                 hash: r.hash,
                 expiry_ms: r.expiry_ms,
                 created_ms: r.created_ms,
+                sent_at_ms: 0,
                 key_sealed: r.key_sealed.clone(),
                 state: r.state.encode(),
                 received: Vec::new(),
@@ -781,6 +784,7 @@ fn row_to_file(row: &Row) -> RowFile {
                 hash: r.hash,
                 expiry_ms: r.expiry_ms,
                 created_ms: r.created_ms,
+                sent_at_ms: r.sent_at_ms,
                 key_sealed: r.key_sealed.clone(),
                 state: r.state.encode(),
                 received: r
@@ -931,6 +935,7 @@ fn file_to_row(file: RowFile) -> Option<Row> {
                 hash: file.hash,
                 expiry_ms: file.expiry_ms,
                 created_ms: file.created_ms,
+                sent_at_ms: file.sent_at_ms,
                 key_sealed: file.key_sealed,
                 received,
                 state,
@@ -1466,7 +1471,7 @@ fn random_revision() -> u64 {
 }
 
 /// Associated data of the sealed index: its own label, bound to this identity's node id.
-fn index_label(owner: &NodeId) -> Vec<u8> {
+pub(crate) fn index_label(owner: &NodeId) -> Vec<u8> {
     let mut label = b"itemindex\0".to_vec();
     label.extend_from_slice(owner.as_bytes());
     label
@@ -1958,6 +1963,7 @@ impl Worker {
                     hash: req.hash,
                     expiry_ms: req.expiry_ms,
                     created_ms: req.created_ms,
+                    sent_at_ms: req.sent_at_ms,
                     key_sealed: None,
                     received: Vec::new(),
                     state: IncomingState::Failed(IncomingFailReason::SpaceFull),
@@ -2014,6 +2020,7 @@ impl Worker {
                 hash: req.hash,
                 expiry_ms: req.expiry_ms,
                 created_ms: req.created_ms,
+                sent_at_ms: req.sent_at_ms,
                 key_sealed: Some(key_sealed.clone()),
                 received: Vec::new(),
                 state: IncomingState::Receiving,
@@ -3767,6 +3774,7 @@ mod tests {
             expiry_ms: created_ms + 7 * 24 * 60 * 60 * 1000,
             key,
             created_ms,
+            sent_at_ms: created_ms,
         }
     }
 
@@ -4578,6 +4586,7 @@ mod tests {
                 expiry_ms: NOW + 100_000,
                 key: vkey,
                 created_ms: NOW,
+                sent_at_ms: NOW,
             })
             .unwrap();
         for (i, piece) in seal_pieces(&vid, &vkey, &voice_item)
@@ -4826,6 +4835,7 @@ mod tests {
             hash: [7; 32],
             expiry_ms: NOW + 100_000,
             created_ms: NOW,
+            sent_at_ms: NOW,
             key_sealed: Some(vec![9_u8; 73]),
             received,
             state: IncomingState::Receiving,

@@ -44,7 +44,7 @@ pub const OWNER_KEY: Option<&str> = Some(concat!(
 ));
 
 const STORE_LABEL: &[u8] = b"pathweft/check/v1";
-const STORE_VERSION: u8 = 1;
+const STORE_VERSION: u8 = storage::version::CHECK;
 const MAX_STORE_BYTES: usize = 2 * 1024 * 1024;
 /// Log rows (sent, got and phone together) kept at most: seven days of rows, hard-capped.
 const MAX_ROWS: usize = 4096;
@@ -312,7 +312,6 @@ struct DeviceInfo {
     android: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     app: Option<String>,
-    #[serde(default)]
     utc_offset_secs: i32,
 }
 
@@ -322,14 +321,10 @@ struct Pair {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     peer_tester: Option<String>,
     /// We have sent `on` (or an answer to one) since we last turned on.
-    #[serde(default)]
     we_on: bool,
-    #[serde(default)]
     peer_on: bool,
-    #[serde(default)]
     peer_off: bool,
     /// An `on` still has to go out (the first one, or an answer to theirs).
-    #[serde(default)]
     need_on: bool,
     /// The `on` still to send is an answer to theirs.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -337,13 +332,6 @@ struct Pair {
     /// The `on` in flight: its outbox message id and the local day it was queued.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_on: Option<PendingSend>,
-    /// Earliest local day an expired `on` may be retried (backed off: 1, 3, 7 days).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    on_retry_day: Option<String>,
-    /// Number of expired/cancelled `on` attempts in a row, for retry backoff (M2).
-    /// Kept only so a 0.3.17 store loads; cleared on load and no longer used for pacing.
-    #[serde(default)]
-    on_retry_count: u8,
     /// When the last `on` to this contact was queued (fair order: least recent first).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_on_try_ms: Option<u64>,
@@ -352,30 +340,23 @@ struct Pair {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     on_next_try_ms: Option<u64>,
     /// The local day `on_attempts_today` belongs to, and how many `on`s went out that day.
-    #[serde(default)]
     on_attempt_day: String,
-    #[serde(default)]
     on_attempts_today: u32,
     /// Whether a nearby route to this contact existed at the last pass (a false-to-true
     /// change means a nearby route newly appeared).
-    #[serde(default)]
     had_nearby_route: bool,
     /// Whether the `on` in `pending_on` is an answer (answers have their own places).
     #[serde(default, skip_serializing_if = "is_false")]
     pending_on_answer: bool,
     /// Whether any way to this contact existed at the last pass (a false-to-true change
     /// clears the retry wait, like a newly appeared nearby route).
-    #[serde(default)]
     had_way: bool,
-    #[serde(default)]
     next_seq: u64,
     /// The same for button probes, counted from `BUTTON_SEQ_BASE`.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     button_next_seq: u64,
     /// The local day `prog_mask` belongs to, and which of its windows are done.
-    #[serde(default)]
     prog_day: String,
-    #[serde(default)]
     prog_mask: u8,
     /// Due windows of `prog_day` that a waiting button test held back (D-101).
     #[serde(default, skip_serializing_if = "is_zero_u8")]
@@ -408,7 +389,6 @@ struct PendingSend {
     day: String,
     /// When it was queued. Zero in a 0.3.17 store (which stored only the day); such a
     /// pending `on` is treated as already aged out, so no old long wait survives a load.
-    #[serde(default)]
     queued_ms: u64,
 }
 
@@ -431,14 +411,12 @@ struct SentRow {
     internet_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     receipt_ms: Option<u64>,
-    #[serde(default)]
     tries: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_error: Option<String>,
     /// `delivered`, `expired` or `skipped` once final.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     result: Option<String>,
-    #[serde(default)]
     reported: bool,
     /// `button` for a test sent with the button (D-101); `queued_ms` is then the time of the
     /// press. Absent for the daily probes, whose rows stay as older versions wrote them.
@@ -489,7 +467,6 @@ struct GotRow {
     seq: u64,
     at_ms: u64,
     day: String,
-    #[serde(default)]
     reported: bool,
 }
 
@@ -502,7 +479,6 @@ struct PhoneRow {
     event: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     internet: Option<String>,
-    #[serde(default)]
     reported: bool,
 }
 
@@ -577,55 +553,36 @@ struct OffSend {
 struct Stored {
     version: u8,
     owner: NodeId,
-    #[serde(default)]
     on: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     credentials: Option<Credentials>,
     /// Deletions the server has not confirmed yet (FIFO, bounded). The number and upload key
     /// survive only while listed here, and a later switch-on or second delete keeps earlier ones.
-    #[serde(default)]
     pending_deletes: Vec<Credentials>,
-    #[serde(default)]
     device: DeviceInfo,
     /// Set when a new UTC offset moved the local date back: no daily window is planned until
     /// the local date is this day again, so none runs twice. With the time it was set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     windows_from: Option<(String, u64)>,
-    #[serde(default)]
     pairs: BTreeMap<NodeId, Pair>,
-    #[serde(default)]
     sent: Vec<SentRow>,
-    #[serde(default)]
     got: Vec<GotRow>,
-    #[serde(default)]
     phone: Vec<PhoneRow>,
-    #[serde(default)]
     reports: Vec<PendingReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_report: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_report_day: Option<String>,
-    #[serde(default)]
-    reports_today: u32,
-    #[serde(default)]
-    reports_day: String,
-    /// Report ids used per local day (`day -> count`), kept for about ten days. The legacy
-    /// `reports_today`/`reports_day` pair above is the same count for one day in older
-    /// stores; `report_count_for` takes the larger of the two, so a store saved before this
-    /// field existed still never reuses an id.
-    #[serde(default)]
+    /// Report ids used per local day (`day -> count`), kept for about ten days.
     report_ids_used: BTreeMap<String, u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_upload_ms: Option<u64>,
-    #[serde(default)]
     off_sends: Vec<OffSend>,
     /// The local day an `off` answer was last sent to a contact (the once-a-day pacing of
     /// answers from a phone whose switch is off). Kept across switch-offs; it is not a log row.
-    #[serde(default)]
     off_replies: BTreeMap<NodeId, String>,
     /// `off` notes queued in the outbox and still waiting, by contact (answers have their
     /// own places; this counts them).
-    #[serde(default)]
     off_waiting: BTreeMap<NodeId, Uuid>,
     /// Button tests not queued yet, by contact, with the time of the press (D-101): they wait
     /// for a way to the contact and a free probe place, for 24 hours.
@@ -656,8 +613,6 @@ impl Stored {
             reports: Vec::new(),
             last_report: None,
             last_report_day: None,
-            reports_today: 0,
-            reports_day: String::new(),
             report_ids_used: BTreeMap::new(),
             last_upload_ms: None,
             off_sends: Vec::new(),
@@ -739,16 +694,9 @@ impl Stored {
         self.sent.len() + self.got.len() + self.phone.len()
     }
 
-    /// How many report ids were used on `day`: the per-day map, or the legacy counter for
-    /// that day in stores saved before the map existed, whichever is larger.
+    /// How many report ids were used on `day`.
     fn report_count_for(&self, day: &str) -> u32 {
-        let from_map = self.report_ids_used.get(day).copied().unwrap_or(0);
-        let legacy = if self.reports_day == day {
-            self.reports_today
-        } else {
-            0
-        };
-        from_map.max(legacy)
+        self.report_ids_used.get(day).copied().unwrap_or(0)
     }
 
     /// Keep at most `MAX_REPORT_DAYS` days of used report ids, oldest first. There is no
@@ -765,48 +713,6 @@ impl Stored {
                 break;
             };
             self.report_ids_used.remove(&victim);
-        }
-    }
-
-    /// Older stores kept the count for one day in `reports_day`/`reports_today` only. Copy
-    /// that into the per-day map (taking the maximum) so the map is authoritative from the
-    /// first load on; called once after validation, which the copy keeps true (the cap
-    /// prune above protects the copied day).
-    fn takeover_legacy_counter(&mut self) {
-        if !self.reports_day.is_empty() && self.reports_today > 0 {
-            let entry = self
-                .report_ids_used
-                .entry(self.reports_day.clone())
-                .or_insert(0);
-            *entry = (*entry).max(self.reports_today);
-            let day = self.reports_day.clone();
-            self.prune_report_days(&day);
-        }
-    }
-
-    /// A 0.3.17 store must load without keeping its long waits: drop the 1/3/7-day retry
-    /// day and count, and drop a pending `on` that carries no queue time (the old form),
-    /// so the contact is simply tried again on the next pass that has a way to it. A
-    /// pending `on` written by this code has a queue time and is kept.
-    fn clear_legacy_on_waits(&mut self) {
-        for pair in self.pairs.values_mut() {
-            pair.on_retry_day = None;
-            pair.on_retry_count = 0;
-            if pair
-                .pending_on
-                .as_ref()
-                .is_some_and(|pending| pending.queued_ms == 0)
-            {
-                // 0.3.17 set `we_on` at queueing time, so neither it nor the cleared
-                // `need_on`/`on_answer` can be trusted for a note still pending then:
-                // always ask again, as an answer exactly when the peer's `on` had
-                // arrived (`peer_on`), and never claim `we_on` before it is delivered.
-                pair.pending_on = None;
-                pair.pending_on_answer = false;
-                pair.need_on = true;
-                pair.on_answer = pair.peer_on;
-                pair.we_on = false;
-            }
         }
     }
 
@@ -961,10 +867,8 @@ impl CheckState {
         let plain = identity
             .open_at_rest(STORE_LABEL, &outer.sealed)
             .context("check state failed authentication")?;
-        let mut stored: Stored = serde_json::from_slice(&plain)?;
+        let stored: Stored = serde_json::from_slice(&plain)?;
         stored.validate(owner)?;
-        stored.takeover_legacy_counter();
-        stored.clear_legacy_on_waits();
         Ok(Some(stored))
     }
 
@@ -1257,8 +1161,6 @@ impl State {
             "on" => {
                 // Any valid `on` proves the contact is there: clear its wait.
                 pair.on_next_try_ms = None;
-                pair.on_retry_day = None;
-                pair.on_retry_count = 0;
                 if let Some(tester) = valid_tester {
                     pair.peer_tester = Some(tester.to_owned());
                 }
@@ -1297,8 +1199,6 @@ impl State {
                 };
                 // Any valid probe proves the contact is there: clear its wait.
                 pair.on_next_try_ms = None;
-                pair.on_retry_day = None;
-                pair.on_retry_count = 0;
                 if !stored.got.iter().any(|row| {
                     row.from == source && row.from_tester == from_tester && row.seq == seq
                 }) {
@@ -1490,6 +1390,7 @@ impl State {
                 Payload::AppText {
                     channel: channel.clone(),
                     text,
+                    sent_at_ms: crate::outbox::now_ms()?,
                 },
                 ttl_ms,
                 pathweft_core::DEFAULT_HOPS,
@@ -1677,14 +1578,10 @@ impl State {
                     // expired `on` at once. Recording the change alone never saves.
                     let is_nearby = nearby.get(contact).copied().unwrap_or(false);
                     let is_way = ways.get(contact).copied().unwrap_or(false);
-                    if (is_nearby && !pair.had_nearby_route) || (is_way && !pair.had_way) {
-                        if pair.on_next_try_ms.take().is_some() {
-                            dirty = true;
-                        }
-                        if pair.on_retry_day.take().is_some() || pair.on_retry_count != 0 {
-                            dirty = true;
-                        }
-                        pair.on_retry_count = 0;
+                    if ((is_nearby && !pair.had_nearby_route) || (is_way && !pair.had_way))
+                        && pair.on_next_try_ms.take().is_some()
+                    {
+                        dirty = true;
                     }
                     pair.had_nearby_route = is_nearby;
                     pair.had_way = is_way;
@@ -2331,8 +2228,6 @@ impl State {
                 pair.need_on = true;
                 pair.on_answer = was_answer || owed;
                 pair.on_next_try_ms = (!owed).then(|| now.saturating_add(ON_RETRY_DELAY_MS));
-                pair.on_retry_day = None;
-                pair.on_retry_count = 0;
             };
             match infos.get(&pending.message_id) {
                 Some(info) if info.state == DeliveryState::Delivered => {
@@ -2345,8 +2240,6 @@ impl State {
                         pair.need_on = false;
                     }
                     pair.on_next_try_ms = None;
-                    pair.on_retry_day = None;
-                    pair.on_retry_count = 0;
                     dirty = true;
                 }
                 Some(info)
@@ -2701,8 +2594,6 @@ impl State {
                 }
                 stored.last_report = Some(value);
                 stored.last_report_day = Some(today.to_owned());
-                stored.reports_day = today.to_owned();
-                stored.reports_today = count + 1;
                 stored.report_ids_used.insert(today.to_owned(), count + 1);
                 stored.prune_report_days(today);
                 return true;
@@ -3045,13 +2936,6 @@ impl State {
                     stored.last_report = None;
                     stored.last_report_day = None;
                     stored.telemetry = TelemetryStore::default(); // testing telemetry (D-118)
-                    // The per-day report count survives a switch off and on within the same
-                    // day, so a report id (`<day>-<n>`) is never reused that day.
-                    let today = day_string(now, utc_offset_secs);
-                    if stored.reports_day != today {
-                        stored.reports_day = today;
-                        stored.reports_today = 0;
-                    }
                     stored.last_upload_ms = None;
                     stored.off_sends.clear();
                     stored.later_button.clear();
@@ -3986,56 +3870,35 @@ struct TelemetryHealth {
     switches: Option<TelemetrySwitches>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     milestones: Option<TelemetryMilestones>,
-    #[serde(default)]
     doze_entries_delta: u64,
-    #[serde(default)]
     uptime_min_delta: u64,
-    #[serde(default)]
     boot_restores_delta: u64,
-    #[serde(default)]
     boot_refusals_delta: u64,
-    #[serde(default)]
     cpu_ms_delta: u64,
-    #[serde(default)]
     tx_kb_delta: u64,
-    #[serde(default)]
     rx_kb_delta: u64,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TelemetryRadios {
-    #[serde(default)]
     ble_accepted: u64,
-    #[serde(default)]
     ble_dialled: u64,
-    #[serde(default)]
     ble_dial_fail: u64,
-    #[serde(default)]
     ble_short_drop: u64,
-    #[serde(default)]
     ble_peak_links: u32,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     ble_errors: BTreeMap<String, u64>,
-    #[serde(default)]
     lan_peers: u32,
-    #[serde(default)]
     aware_ok: u64,
-    #[serde(default)]
     aware_fail: u64,
-    #[serde(default)]
     p2p_ok: u64,
-    #[serde(default)]
     p2p_fail: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     wifi_errors: BTreeMap<String, u64>,
-    #[serde(default)]
     relay_connects: u64,
-    #[serde(default)]
     relay_disconnects: u64,
-    #[serde(default)]
     relay_429: u64,
-    #[serde(default)]
     relay_pub_fail: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     relay_qualify: BTreeMap<String, u64>,
@@ -4075,7 +3938,6 @@ struct TelemetryCrash {
     where_: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     frames: Vec<String>,
-    #[serde(default)]
     reported: bool,
 }
 
@@ -4086,7 +3948,6 @@ struct TelemetryExit {
     day: String,
     reason: String,
     importance: String,
-    #[serde(default)]
     reported: bool,
 }
 
@@ -4096,7 +3957,6 @@ struct TelemetryMark {
     at_ms: u64,
     day: String,
     tag: String,
-    #[serde(default)]
     reported: bool,
 }
 
@@ -4115,7 +3975,6 @@ struct TelemetryStore {
     exits: Vec<TelemetryExit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     marks: Vec<TelemetryMark>,
-    #[serde(default)]
     dirty: bool,
 }
 

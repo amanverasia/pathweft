@@ -73,17 +73,6 @@ class MailboxLabelsTest {
         assertEquals(mapOf(alice to l1), kept)
     }
 
-    @Test fun mappingJsonRoundTripsAndResetsWhenRelayChanges() {
-        val l1 = "11111111-1111-4111-8111-111111111111"
-        val original = MailboxLabelMapping(relayA, mapOf(alice to l1))
-        val parsed = MailboxLabelMapping.fromJson(original.toJson())
-        assertEquals(original, parsed)
-        assertEquals(original, parsed.forRelay(relayA))
-        assertTrue(parsed.forRelay(relayB).contactLabels.isEmpty())
-        assertEquals(relayB, parsed.forRelay(relayB).relayKey)
-        assertTrue(MailboxLabelMapping.fromJson("not json").contactLabels.isEmpty())
-    }
-
     @Test fun mailboxAccountParsesRedeemedAndUnconfiguredViewsSafely() {
         assertFalse(MailboxAccount.parse(null).configured)
         assertFalse(MailboxAccount.parse(JSONObject().put("configured", false)).configured)

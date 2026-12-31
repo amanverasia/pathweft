@@ -11,7 +11,7 @@ import struct
 import subprocess
 import time
 
-from demo import Network, exact
+from demo import Network, ProtectedStream, exact
 
 
 def entry(network, message_id):
@@ -125,10 +125,8 @@ def demonstrate(binary, checks):
             uncertain = queue(network, "receipt deliberately withheld")
             radio, _ = sink.accept()
             with radio:
-                radio.settimeout(2)
-                length = struct.unpack(">I", exact(radio, 4))[0]
-                assert 1 <= length <= 32768
-                received = json.loads(exact(radio, length))
+                link = ProtectedStream.accept_responder(radio)
+                received = json.loads(link.recv())
                 assert received["id"] == uncertain
             wait_state(network, uncertain, "in_flight")
             # Preserve the test sink in on-disk configuration so the restarted
@@ -146,15 +144,14 @@ def demonstrate(binary, checks):
             sink.settimeout(4)
             query, _ = sink.accept()
             with query:
-                query.settimeout(2)
-                length = struct.unpack(">I", exact(query, 4))[0]
-                assert 1 <= length <= 32768
-                request = json.loads(exact(query, length))
+                link = ProtectedStream.accept_responder(query)
+                request_bytes = link.recv()
+                request = json.loads(request_bytes)
             assert request["id"] != uncertain
             # Inject the first recovery packet, then restore the real relay path.
             # Normally this is the receipt query; a slow test host can already have
             # advanced to redelivery, which is also a valid recovery result.
-            network.inject("C", request)
+            network.inject_protected("C", request)
             route(network, "A", "C", network.addresses["B"])
             confirmed = wait_state_long(network, uncertain, "delivered", 20)
             assert confirmed["receipt_queries"] >= 1

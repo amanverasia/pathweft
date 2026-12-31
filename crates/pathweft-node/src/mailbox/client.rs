@@ -11,11 +11,8 @@ use std::{
 use uuid::Uuid;
 
 const MAX_CLIENT_FILE_BYTES: usize = 64 * 1024;
-/// Version 1 held only the account. Version 2 (E-14 follow-up, 4 Dec 2026) adds the deposit
-/// label this node issued to each contact (`contact_labels`, mapping M1) and the labels still to
-/// be removed at the relay (`pending_removals`). Version 1 files load and are written as version
-/// 2 at their next change; a newer version is refused and the file is left untouched.
-pub(crate) const CLIENT_VERSION: u8 = 2;
+/// The one saved format this store knows (clean break, E-132).
+pub(crate) const CLIENT_VERSION: u8 = storage::version::MAILBOX_CLIENT;
 /// Most labels waiting for removal at the relay. A label is removed once the relay answers, so
 /// this only fills while the relay stays unreachable. Never dropped to make room: a revoked
 /// label must stay revoked (D-9).
@@ -76,17 +73,9 @@ impl ClientStore {
         let document = match raw {
             None => None,
             Some(raw) => {
-                let version = raw.get("version").and_then(serde_json::Value::as_u64);
                 ensure!(
-                    matches!(version, Some(1..=2)),
-                    "mailbox client state version mismatch"
-                );
-                // Version 2 fields are refused by name in a version 1 file, even when empty: a
-                // version 1 build rejects the unknown names (D-18 review).
-                ensure!(
-                    version == Some(2)
-                        || (raw.get("contact_labels").is_none()
-                            && raw.get("pending_removals").is_none()),
+                    raw.get("version").and_then(serde_json::Value::as_u64)
+                        == Some(u64::from(CLIENT_VERSION)),
                     "mailbox client state version mismatch"
                 );
                 Some(serde_json::from_value::<ClientDocument>(raw)?)
@@ -101,15 +90,11 @@ impl ClientStore {
 
     fn validate(doc: &ClientDocument, owner: NodeId) -> Result<()> {
         ensure!(
-            (1..=CLIENT_VERSION).contains(&doc.version),
+            doc.version == CLIENT_VERSION,
             "mailbox client state version mismatch"
         );
         ensure!(doc.owner == owner, "{}", storage::OLDER_IDENTITY);
         doc.relay.validate(owner)?;
-        ensure!(
-            doc.version >= 2 || (doc.contact_labels.is_empty() && doc.pending_removals.is_empty()),
-            "mailbox client state version mismatch"
-        );
         let mut contacts = HashSet::new();
         let mut labels = HashSet::new();
         for entry in &doc.contact_labels {
@@ -436,7 +421,7 @@ mod tests {
     struct Fixture {
         _dir: Directory,
         control: PathBuf,
-        file: PathBuf,
+        _file: PathBuf,
         owner: NodeId,
         relay: MailboxRelay,
         key_path: PathBuf,
@@ -457,7 +442,7 @@ mod tests {
         Fixture {
             _dir: dir,
             control,
-            file,
+            _file: file,
             owner,
             relay,
             key_path,
@@ -478,79 +463,6 @@ mod tests {
             .save_active(f.owner, f.relay, f.key_path.clone(), &info(labels))
             .unwrap();
         store
-    }
-
-    #[test]
-    fn version_one_files_load_and_upgrade_and_newer_or_malformed_ones_are_refused_untouched() {
-        use std::os::unix::fs::PermissionsExt;
-        let f = fixture();
-        let label = Uuid::new_v4();
-        // A version 1 file, exactly as the earlier build wrote it.
-        let v1 = serde_json::json!({
-            "version": 1, "owner": f.owner, "relay": f.relay, "identity": f.key_path,
-            "redeemed": true, "max_labels": 8, "max_wait_ms": 60_000, "labels": [label]
-        });
-        let write = |value: &serde_json::Value| {
-            let _ = fs::remove_file(&f.file);
-            fs::write(&f.file, serde_json::to_vec(value).unwrap()).unwrap();
-            fs::set_permissions(&f.file, fs::Permissions::from_mode(0o600)).unwrap();
-        };
-        write(&v1);
-        let mut store = ClientStore::open(&f.control, f.owner).unwrap();
-        let doc = store.get().unwrap();
-        assert!(doc.contact_labels.is_empty() && doc.pending_removals.is_empty());
-        // The file is rewritten as version 2 at the next change.
-        let contact = Identity::generate().unwrap().id();
-        store.set_contact_label(contact, label).unwrap();
-        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&f.file).unwrap()).unwrap();
-        assert_eq!(saved["version"], 2);
-        assert_eq!(
-            saved["contact_labels"][0]["label"],
-            serde_json::json!(label)
-        );
-        // A newer version, a version 1 file that already holds version 2 fields, and an
-        // unknown version are refused, and the file stays as it was.
-        let mut newer = saved.clone();
-        newer["version"] = serde_json::json!(3);
-        newer["future_field"] = serde_json::json!(true);
-        let mut disguised = v1.clone();
-        disguised["contact_labels"] = saved["contact_labels"].clone();
-        for bad in [newer, disguised, serde_json::json!({"version": 0})] {
-            write(&bad);
-            let before = fs::read(&f.file).unwrap();
-            let error = ClientStore::open(&f.control, f.owner).err().unwrap();
-            assert!(!error.to_string().is_empty());
-            assert_eq!(fs::read(&f.file).unwrap(), before);
-        }
-        // Version 2 reads back what was written.
-        write(&saved);
-        let reopened = ClientStore::open(&f.control, f.owner).unwrap();
-        assert_eq!(reopened.get().unwrap().contact_labels.len(), 1);
-    }
-
-    #[test]
-    fn a_version_one_file_with_an_empty_version_two_field_is_refused() {
-        use std::os::unix::fs::PermissionsExt;
-        let f = fixture();
-        let v1 = serde_json::json!({
-            "version": 1, "owner": f.owner, "relay": f.relay, "identity": f.key_path,
-            "redeemed": true, "max_labels": 8, "max_wait_ms": 60_000, "labels": [Uuid::new_v4()]
-        });
-        for field in ["contact_labels", "pending_removals"] {
-            let mut file = v1.clone();
-            file[field] = serde_json::json!([]);
-            let _ = fs::remove_file(&f.file);
-            fs::write(&f.file, serde_json::to_vec(&file).unwrap()).unwrap();
-            fs::set_permissions(&f.file, fs::Permissions::from_mode(0o600)).unwrap();
-            let before = fs::read(&f.file).unwrap();
-            let error = ClientStore::open(&f.control, f.owner).err().unwrap();
-            assert!(error.to_string().contains("version mismatch"), "{error}");
-            assert_eq!(fs::read(&f.file).unwrap(), before, "left untouched");
-            // The same empty field is fine in a version 2 file.
-            file["version"] = serde_json::json!(2);
-            fs::write(&f.file, serde_json::to_vec(&file).unwrap()).unwrap();
-            ClientStore::open(&f.control, f.owner).unwrap();
-        }
     }
 
     #[test]

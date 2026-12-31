@@ -60,9 +60,7 @@ pub(crate) async fn other_link(
     target: &LinkTarget,
     on_closed: impl FnOnce() + Send + 'static,
 ) -> Option<OtherLink> {
-    let LinkTarget::RawPipe(config) = target else {
-        return None;
-    };
+    let config = &target.config;
     let slot = also_on(config).await?;
     let config = config.clone();
     let (mut stop, receiver) = oneshot::channel();
@@ -179,12 +177,14 @@ mod tests {
         let dir = crate::tests::TempSocketDir::new();
         let socket = dir.path("adapter.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        let target = LinkTarget::RawPipe(RawPipeConfig {
-            socket: socket.clone(),
-            slot: "dial".into(),
-            role: bridge::AdapterRole::Initiator,
-            expected_peer: None,
-        });
+        let target = LinkTarget {
+            config: RawPipeConfig {
+                socket: socket.clone(),
+                slot: "dial".into(),
+                role: bridge::AdapterRole::Initiator,
+                expected_peer: None,
+            },
+        };
         let (notify, mut closed) = oneshot::channel();
         let node = tokio::spawn(async move {
             for slot in [Some("serve"), Some("serve"), None] {
@@ -224,12 +224,14 @@ mod tests {
         let dir = crate::tests::TempSocketDir::new();
         let socket = dir.path("adapter.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        let target = LinkTarget::RawPipe(RawPipeConfig {
-            socket: socket.clone(),
-            slot: "dial".into(),
-            role: bridge::AdapterRole::Initiator,
-            expected_peer: None,
-        });
+        let target = LinkTarget {
+            config: RawPipeConfig {
+                socket: socket.clone(),
+                slot: "dial".into(),
+                role: bridge::AdapterRole::Initiator,
+                expected_peer: None,
+            },
+        };
         let node = tokio::spawn(async move {
             // Only the first query is answered: a later recheck would report the link closed.
             let (mut stream, _) = listener.accept().await.unwrap();

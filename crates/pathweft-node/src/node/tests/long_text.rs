@@ -99,7 +99,7 @@ async fn routed_pair(forward_secrecy: bool) -> (Peer, Peer) {
             via: b_addr,
             expected_peer: None,
         }];
-        config.protected_links = true;
+
         config.forward_secrecy = forward_secrecy;
     })
     .await;
@@ -110,7 +110,7 @@ async fn routed_pair(forward_secrecy: bool) -> (Peer, Peer) {
             via: a_addr,
             expected_peer: None,
         }];
-        config.protected_links = true;
+
         config.forward_secrecy = forward_secrecy;
     })
     .await;
@@ -165,6 +165,35 @@ async fn a_long_text_sent_directly_goes_as_parts_in_order() {
     let reply = response.result.unwrap();
     assert_eq!(reply["parts"], parts.len());
     assert_eq!(received_texts(&b, a.id), parts);
+    a.stop().await;
+    b.stop().await;
+}
+
+/// E-132: the parts of one personal text all carry the same sending time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_text_keeps_one_sending_time_on_every_part() {
+    let (mut a, mut b) = routed_pair(false).await;
+    let before = crate::outbox::now_ms().unwrap();
+    let text = long_text_of(1500);
+    let response = a.send(&b, &text, 4000).await;
+    assert!(response.ok, "{:?}", response.error);
+    let reply = response.result.unwrap();
+    let count = reply["parts"].as_u64().unwrap() as usize;
+    assert!(count >= 3);
+    let page = b.node().personal_messages(Some(a.id), 0).unwrap();
+    let rows = page["messages"].as_array().unwrap();
+    assert_eq!(rows.len(), count);
+    let times: Vec<u64> = rows
+        .iter()
+        .map(|row| row["sent_at_ms"].as_u64().expect("sent_at_ms on each part"))
+        .collect();
+    assert!(times.windows(2).all(|pair| pair[0] == pair[1]), "{times:?}");
+    let after = crate::outbox::now_ms().unwrap();
+    assert!(
+        times[0] >= before && times[0] <= after,
+        "{} not in {before}..={after}",
+        times[0]
+    );
     a.stop().await;
     b.stop().await;
 }
@@ -239,7 +268,6 @@ async fn parts_survive_a_sender_restart_and_still_arrive_in_order() {
                 via: b_addr,
                 expected_peer: None,
             }];
-            config.protected_links = true;
         })
         .await;
         let reply = queue_ok(&a, b.id, &text).await;
@@ -259,7 +287,6 @@ async fn parts_survive_a_sender_restart_and_still_arrive_in_order() {
                 via: b_addr,
                 expected_peer: None,
             }];
-            config.protected_links = true;
         })
         .await;
         ids
@@ -271,7 +298,6 @@ async fn parts_survive_a_sender_restart_and_still_arrive_in_order() {
             via: a_addr,
             expected_peer: None,
         }];
-        config.protected_links = true;
     })
     .await;
     for id in &ids {
@@ -295,7 +321,6 @@ async fn a_later_part_does_not_overtake_delayed_earlier_ones() {
             via: b_addr,
             expected_peer: None,
         }];
-        config.protected_links = true;
     })
     .await;
     let release = a.pause_outbox_worker().await;
@@ -322,7 +347,6 @@ async fn a_later_part_does_not_overtake_delayed_earlier_ones() {
             via: a_addr,
             expected_peer: None,
         }];
-        config.protected_links = true;
     })
     .await;
     release.notify_one();
@@ -473,7 +497,6 @@ async fn the_senders_screen_keeps_part_order_after_a_restart() {
             via: b_addr,
             expected_peer: None,
         }];
-        config.protected_links = true;
     })
     .await;
     let text = long_text_of(1500);
@@ -507,7 +530,6 @@ async fn the_senders_screen_keeps_part_order_after_a_restart() {
             via: b_addr,
             expected_peer: None,
         }];
-        config.protected_links = true;
     })
     .await;
     let own = a.node().personal_messages(Some(b.id), 0).unwrap();
@@ -724,8 +746,6 @@ async fn parts_sent_while_a_member_is_away_arrive_by_catchup() {
     for peer in [&a, &b] {
         peer.node().state.speed_up_catchup();
     }
-    a.node().state.groupmsg.set_support_version(b.id, 2);
-    b.node().state.groupmsg.set_support_version(a.id, 2);
     timeout(Duration::from_secs(30), async {
         while chat_texts(&b, group).await != parts {
             sleep(Duration::from_millis(50)).await;

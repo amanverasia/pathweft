@@ -79,7 +79,7 @@ class ContactsActivity : Activity() {
 
     private fun items(sections: ContactBlocks.Sections?, problem: String?, failed: String? = null): List<PersonModel.PeopleItem> =
         PersonModel.people(sections, problem, texts, failed, flow = { key, id ->
-            ContactFlow.status(key, id, NodeController.legacyOneSidedMarks, flowStatus)
+            ContactFlow.status(key, id, flowStatus)
         })
 
     private fun readOneSided(seq: Int) {

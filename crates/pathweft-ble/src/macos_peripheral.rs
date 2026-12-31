@@ -1,5 +1,5 @@
 //! CoreBluetooth peripheral role. Each accepted channel owns one configured
-//! loopback next-hop port or raw-pipe `--adapter-socket` slot; no process-global
+//! raw-pipe `--adapter-socket` slot; no process-global
 //! radio or computer name is changed.
 use crate::{SERVICE_UUID, advertised_name, bridge};
 use anyhow::Result;

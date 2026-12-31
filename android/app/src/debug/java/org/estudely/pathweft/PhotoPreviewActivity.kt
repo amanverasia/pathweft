@@ -30,7 +30,7 @@ class PhotoPreviewActivity : Activity() {
             PhotoItem("s1", true, "Ali", PhotoStatus.SENDING, 40, 800, 600, bytesVersion = 1),
             PhotoItem("s2", true, "Ali", PhotoStatus.WAITING_NEAR, 0, 800, 600, bytesVersion = 1),
             PhotoItem("s3", true, "Ali", PhotoStatus.SENT, 100, 800, 600, bytesVersion = 1),
-            PhotoItem("s4", true, "Ali", PhotoStatus.NOT_SENT_OLDER, 0, 800, 600, bytesVersion = 1),
+            PhotoItem("s4", true, "Ali", PhotoStatus.NOT_SENT_REFUSED, 0, 800, 600, bytesVersion = 1),
             PhotoItem("s5", true, "Ali", PhotoStatus.NOT_SENT_NO_ROOM, 0, 800, 600, bytesVersion = 1),
             PhotoItem("s6", true, "Ali", PhotoStatus.NOT_SENT_EXPIRED, 0, 800, 600, bytesVersion = 1),
             PhotoItem("s7", false, "Ali", PhotoStatus.RECEIVING, 30, 800, 600, bytesVersion = 1),
@@ -45,7 +45,7 @@ class PhotoPreviewActivity : Activity() {
                 "s15", true, "Ali", PhotoStatus.SENT, 100, 800, 600, bytesVersion = 1,
                 members = listOf(
                     PhotoMember("Ali", "sent", null, 100),
-                    PhotoMember("Mina", "failed", "old_app", 0),
+                    PhotoMember("Mina", "failed", "refused", 0),
                     PhotoMember("Jo", "waiting", null, 0),
                 ),
                 sentCount = 3, recipientsTotal = 5,

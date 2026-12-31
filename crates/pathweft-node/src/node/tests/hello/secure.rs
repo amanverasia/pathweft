@@ -338,7 +338,7 @@ async fn packet(from: &Peer, to: &Peer, text: &str) -> Envelope {
         .prepare_text(
             to.id,
             to.key,
-            Payload::text(text.into(), None),
+            Payload::text(text.into(), None, 0),
             &Destination::Direct,
         )
         .await
@@ -965,7 +965,7 @@ async fn a_plain_message_after_a_secure_one_is_stored_receipted_and_flagged() {
     let b_plain = b
         .state()
         .identity
-        .seal(a.key, Payload::text("b plain".into(), None))
+        .seal(a.key, Payload::text("b plain".into(), None, 0))
         .unwrap();
 
     // B's plain message reaches A FIRST: since slice 3b B's receipt for the Secure text is itself a
@@ -1023,7 +1023,7 @@ async fn a_plain_message_after_a_secure_one_is_stored_receipted_and_flagged() {
     let b_plain_again = b
         .state()
         .identity
-        .seal(a.key, Payload::text("b plain again".into(), None))
+        .seal(a.key, Payload::text("b plain again".into(), None, 0))
         .unwrap();
     inject(&a, &b_plain_again).await.unwrap();
     assert_eq!(counter(&a, "plain_after_secure"), 1);
@@ -1234,10 +1234,10 @@ async fn an_ascii_512_byte_first_flight_fits_a_mailbox_copy_and_a_redelivery_wra
         .parse()
         .unwrap();
     for (name, payload) in [
-        ("text", Payload::text("a".repeat(512), None)),
+        ("text", Payload::text("a".repeat(512), None, 0)),
         (
             "app text, 64-byte channel",
-            Payload::text("a".repeat(512), Some(channel)),
+            Payload::text("a".repeat(512), Some(channel), 0),
         ),
     ] {
         let (relay, label) = fake_relay();
@@ -1289,6 +1289,7 @@ async fn an_ascii_512_byte_first_flight_fits_a_mailbox_copy_and_a_redelivery_wra
     let state = a.state();
     let fits = |bytes: usize| {
         let inner = Inner::Text {
+            sent_at_ms: 0,
             id: Uuid::new_v4(),
             text: escape_heavy(bytes),
             reply: None,
@@ -1321,11 +1322,12 @@ async fn an_ascii_512_byte_first_flight_fits_a_mailbox_copy_and_a_redelivery_wra
     eprintln!(
         "escape-heavy text: a first flight with a mailbox copy fits up to {low} control characters"
     );
-    assert_eq!(low, 429, "the measured crossover moved");
+    assert_eq!(low, 424, "the measured crossover moved");
     // And for the redelivery wrapper (worst-case digits), which a direct send may need later:
     // escape-heavy first flights beyond this size can only be redelivered by receipt query.
     let wrapper_fits = |bytes: usize| {
         let inner = Inner::Text {
+            sent_at_ms: 0,
             id: Uuid::new_v4(),
             text: escape_heavy(bytes),
             reply: None,
@@ -1368,7 +1370,7 @@ async fn an_ascii_512_byte_first_flight_fits_a_mailbox_copy_and_a_redelivery_wra
     eprintln!(
         "escape-heavy text: a first flight fits a redelivery wrapper up to {low} control characters"
     );
-    assert_eq!(low, 169, "the measured crossover moved");
+    assert_eq!(low, 164, "the measured crossover moved");
     // The widest first flight of all (512 control characters in an app text with a 64-byte
     // channel, a first-flight header, every envelope byte three digits wide) fits the direct
     // frame and the discovery hop. `Frame::to_bytes` refuses a sealed hop over
@@ -1380,6 +1382,7 @@ async fn an_ascii_512_byte_first_flight_fits_a_mailbox_copy_and_a_redelivery_wra
             .parse()
             .unwrap();
     let inner = Inner::AppText {
+        sent_at_ms: 0,
         id: Uuid::new_v4(),
         channel: widest_channel,
         text: escape_heavy(512),
@@ -1436,7 +1439,7 @@ async fn concurrent_sends_to_a_contact_with_no_session_start_one_and_never_repea
             state
                 .queue_text(
                     to,
-                    Payload::text(format!("concurrent {index}"), None),
+                    Payload::text(format!("concurrent {index}"), None, 0),
                     60_000,
                     None,
                 )
@@ -1574,7 +1577,7 @@ async fn a_full_inbox_is_a_temporary_failure_and_the_redelivery_succeeds_after_r
         let plain = a
             .state()
             .identity
-            .seal(b.key, Payload::text(format!("filler {index}"), None))
+            .seal(b.key, Payload::text(format!("filler {index}"), None, 0))
             .unwrap();
         inject(&b, &plain).await.unwrap();
     }
@@ -1617,7 +1620,7 @@ async fn a_full_app_share_refuses_a_secure_message_until_the_app_makes_room() {
             .identity
             .seal(
                 b.key,
-                Payload::text(format!("filler {index}"), Some(channel.clone())),
+                Payload::text(format!("filler {index}"), Some(channel.clone()), 0),
             )
             .unwrap();
         inject(&b, &plain).await.unwrap();
@@ -1627,7 +1630,7 @@ async fn a_full_app_share_refuses_a_secure_message_until_the_app_makes_room() {
         .prepare_text(
             b.id,
             b.key,
-            Payload::text("does not fit yet".into(), Some(channel.clone())),
+            Payload::text("does not fit yet".into(), Some(channel.clone()), 0),
             &Destination::Direct,
         )
         .await
@@ -1652,7 +1655,7 @@ async fn a_full_app_share_refuses_a_secure_message_until_the_app_makes_room() {
     let own = a
         .state()
         .identity
-        .seal(b.key, Payload::text("own".into(), None))
+        .seal(b.key, Payload::text("own".into(), None, 0))
         .unwrap();
     inject(&b, &own).await.unwrap();
     sleep(Duration::from_millis(200)).await;
@@ -1708,14 +1711,14 @@ async fn app_messages_expire_after_seven_days_and_an_uninstalled_app_is_cleared(
         let plain = a
             .state()
             .identity
-            .seal(b.key, Payload::text("hi".into(), Some(channel.clone())))
+            .seal(b.key, Payload::text("hi".into(), Some(channel.clone()), 0))
             .unwrap();
         inject(&b, &plain).await.unwrap();
     }
     let own = a
         .state()
         .identity
-        .seal(b.key, Payload::text("own".into(), None))
+        .seal(b.key, Payload::text("own".into(), None, 0))
         .unwrap();
     inject(&b, &own).await.unwrap();
     // Inside the start grace an old message stays.
@@ -1762,7 +1765,7 @@ async fn app_messages_expire_after_seven_days_and_an_uninstalled_app_is_cleared(
         let plain = a
             .state()
             .identity
-            .seal(b.key, Payload::text("again".into(), Some(chat.clone())))
+            .seal(b.key, Payload::text("again".into(), Some(chat.clone()), 0))
             .unwrap();
         inject(&b, &plain).await.unwrap();
     }
@@ -2068,7 +2071,7 @@ impl Peer {
             feeds: None,
             forward_secrecy: true,
             strict_contacts: Vec::new(),
-            protected_links: false,
+
             public_relay: false,
             adapter_socket: None,
             nearby: false,
@@ -2088,6 +2091,7 @@ impl Mail {
         let mut relay = Peer::new("R");
         relay
             .start_config(|config| {
+                config.public_relay = true;
                 config.mailbox = Some(MailboxConfig {
                     max_wait_ms: 120_000,
                     trusted_wall_clock: true,

@@ -65,11 +65,11 @@ data class OutgoingList(val entries: List<OutgoingEntry>, val hidden: Int = 0, v
 
 object SavedMessages {
     /**
-     * Only an absent `kind` (an older node) or `"message"` marks an entry the person queued. Anything else,
-     * including `null`, a number or a kind this app has never heard of, is hidden: showing a key offer as a
+     * Only `"message"` marks an entry the person queued. Anything else, including an absent kind,
+     * `null`, a number or a kind this app has never heard of, is hidden: showing a key offer as a
      * cancellable message is worse than hiding a message of a future kind.
      */
-    fun isMessage(entry: JSONObject): Boolean = !entry.has("kind") || entry.opt("kind") == "message"
+    fun isMessage(entry: JSONObject): Boolean = entry.opt("kind") == "message"
 
     /** Parses an `outbox` listing's `entries`. Never throws: a hidden entry is not read beyond its kind. */
     fun parseOutgoing(entries: JSONArray?): OutgoingList {

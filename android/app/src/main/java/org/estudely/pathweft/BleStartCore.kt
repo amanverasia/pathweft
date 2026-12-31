@@ -134,20 +134,10 @@ internal class BleStartCore(
     }
 
     fun listen(request: BleStart, again: Boolean = false): JSONObject = synchronized(lock) {
-        when (val mode = request.mode) {
-            is BleLinkMode.Legacy -> require(mode.nodePort in 1..65535)
-            is BleLinkMode.Protected -> {
-                require(mode.adapterSocketPath.isNotBlank()) { "adapter_socket path must not be blank" }
-                mode.expectedPeer?.let { BleRawPipeBridge.validateExpectedPeer(it) }
-            }
-        }
-        val current = session
-        if (current != null) {
-            check(current.protectedMode == (request.mode is BleLinkMode.Protected)) {
-                "Stop Bluetooth before changing link protection mode"
-            }
-            return@synchronized status()
-        }
+        val mode = request.mode
+        require(mode.adapterSocketPath.isNotBlank()) { "adapter_socket path must not be blank" }
+        mode.expectedPeer?.let { BleRawPipeBridge.validateExpectedPeer(it) }
+        if (session != null) return@synchronized status()
         if (again) wish.renew(request)?.let { error = it } else wish.begin(request)
         status()
     }

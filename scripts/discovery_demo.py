@@ -45,7 +45,7 @@ class DiscoveryNetwork(demo.Network):
             for name in "ABC":
                 config = {"name": name, "identity": f"{name}.key", "control_socket": f"{name}.sock",
                           "listen": "127.0.0.1:0", "discovery": True,
-                          "protected_links": False, "forward_secrecy": False,
+                          "forward_secrecy": False,
                           "contacts": [self.identities[n]["public_key"] for n in contacts[name]]}
                 path = self.root / f"{name}.json"
                 path.write_text(json.dumps(config))

@@ -5,8 +5,8 @@ import org.junit.Test
 
 /** E-52: Pathweft goes on listening after Bluetooth was switched off and on, or after the network started again. */
 class BleWishTest {
-    private val phone = BleStart(BleLinkMode.Protected("/adapter.sock"), central = true)
-    private val other = BleStart(BleLinkMode.Legacy(4000), central = false)
+    private val phone = BleStart(BleLinkMode("/adapter.sock"), central = true)
+    private val other = BleStart(BleLinkMode("/other.sock"), central = false)
     private val started = ArrayList<BleStart>()
     private var listening = false
     private var problem: Exception? = null

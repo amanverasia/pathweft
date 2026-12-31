@@ -343,9 +343,6 @@ impl State {
         let Some(rejoin) = self.groups.unchecked_rejoin(group, owner) else {
             return false;
         };
-        if !self.protected_links {
-            return false;
-        }
         let eligible = self.eligible_suppliers(group, owner);
         let runtime = self.groupmsg.catchup.lock().unwrap();
         let Some(state) = runtime.groups.get(&group) else {
@@ -545,16 +542,14 @@ impl State {
             return;
         };
         let mut ready = BTreeMap::new();
-        if self.protected_links {
-            for peer in self.eligible_suppliers(group, owner) {
-                if self.supplier_ready_v2(group, peer) {
-                    let via = if self.contact(&peer).is_some() {
-                        Via::Contact
-                    } else {
-                        Via::Scoped
-                    };
-                    ready.insert(peer, via);
-                }
+        for peer in self.eligible_suppliers(group, owner) {
+            if self.supplier_ready_v2(group, peer) {
+                let via = if self.contact(&peer).is_some() {
+                    Via::Contact
+                } else {
+                    Via::Scoped
+                };
+                ready.insert(peer, via);
             }
         }
         let now = Instant::now();

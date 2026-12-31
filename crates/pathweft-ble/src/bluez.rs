@@ -364,8 +364,7 @@ where
         ));
         tokio::select! {
             result = &mut running => {
-                // Ended at once: keep scanning and retry, even after an error such as a
-                // loopback port another process took (review B-1, S-19).
+                // Ended at once: keep scanning and retry.
                 if let Err(error) = result {
                     events("link_failed", serde_json::json!({"error": format!("{error:#}")}));
                 }
@@ -815,58 +814,6 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_immediate_link_refusal_keeps_scanning_until_a_stable_replacement() {
-        let (tx, rx) = mpsc::channel(4);
-        tx.send(128).await.unwrap();
-        let closed = Arc::new(AtomicBool::new(false));
-        let (broken, gone) = tokio::io::duplex(1024);
-        drop(gone);
-        let (replacement, peer) = tokio::io::duplex(1024);
-        let mut links = std::collections::VecDeque::from([broken, replacement]);
-        let mut attempts = Vec::new();
-        let node = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let local = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = local.local_addr().unwrap();
-        drop(local);
-        let events: bridge::Events = std::sync::Arc::new(move |event, _| {
-            if event == "link_down" {
-                tx.try_send(129).unwrap();
-            }
-        });
-        let running = tokio::time::timeout(
-            Duration::from_secs(5),
-            establish_link(
-                updates(rx, Discovery(closed.clone())),
-                |psm| {
-                    assert!(!closed.load(Ordering::SeqCst));
-                    attempts.push(psm);
-                    std::future::ready(Ok(links
-                        .pop_front()
-                        .expect("unexpected retry of cached channel")))
-                },
-                Duration::from_secs(1),
-                bridge::LinkTarget::Legacy {
-                    local: address,
-                    node: node.local_addr().unwrap(),
-                },
-                events,
-                &mut Cooldowns::default(),
-            ),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(attempts, [128, 129]);
-        assert!(
-            closed.load(Ordering::SeqCst),
-            "stable link should stop discovery"
-        );
-        drop(running);
-        drop(peer);
-        assert!(tokio::net::TcpStream::connect(address).await.is_err());
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn raw_pipe_immediate_refusal_keeps_scanning_until_a_stable_replacement() {
         let dir = crate::tests::TempSocketDir::new();
         let sock = dir.path("adapter.sock");
@@ -913,12 +860,14 @@ mod tests {
                         .expect("unexpected retry of cached channel")))
                 },
                 Duration::from_secs(1),
-                bridge::LinkTarget::RawPipe(bridge::RawPipeConfig {
-                    socket: sock.clone(),
-                    role: bridge::AdapterRole::Initiator,
-                    slot: "ble-0".into(),
-                    expected_peer: None,
-                }),
+                bridge::LinkTarget {
+                    config: bridge::RawPipeConfig {
+                        socket: sock.clone(),
+                        role: bridge::AdapterRole::Initiator,
+                        slot: "ble-0".into(),
+                        expected_peer: None,
+                    },
+                },
                 events,
                 &mut Cooldowns::default(),
             ),
@@ -962,56 +911,6 @@ mod tests {
         .expect("the scan must keep going");
         assert_eq!(result.unwrap(), (128, 128));
         assert_eq!(*seen.lock().unwrap(), ["advertiser_skipped"]);
-    }
-
-    /// Security review B-1: a link whose local loopback port is taken (S-8: any local process can
-    /// bind it while the link is down) must not end the central; it keeps scanning and retries.
-    #[tokio::test(start_paused = true)]
-    async fn a_taken_local_port_does_not_end_the_central() {
-        let squatter = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let taken = squatter.local_addr().unwrap();
-        let node = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (tx, rx) = mpsc::channel(4);
-        tx.send(128).await.unwrap();
-        let closed = Arc::new(AtomicBool::new(false));
-        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut peers = Vec::new();
-        let outcome = timeout(
-            Duration::from_secs(10),
-            establish_link(
-                updates(rx, Discovery(closed.clone())),
-                |_psm| {
-                    let (link, peer) = tokio::io::duplex(1024);
-                    peers.push(peer);
-                    std::future::ready(Ok(link))
-                },
-                Duration::from_secs(1),
-                bridge::LinkTarget::Legacy {
-                    local: taken,
-                    node: node.local_addr().unwrap(),
-                },
-                recording(&seen),
-                &mut Cooldowns::default(),
-            ),
-        )
-        .await;
-        assert!(
-            outcome.is_err(),
-            "the central must still be running (retrying), not return: {:?}",
-            outcome.map(|result| result.map(|_| ()))
-        );
-        assert!(
-            peers.len() >= 2,
-            "it retried the link: {} dials",
-            peers.len()
-        );
-        assert!(
-            seen.lock()
-                .unwrap()
-                .iter()
-                .any(|event| event == "link_failed")
-        );
-        drop(tx);
     }
 
     #[tokio::test(start_paused = true)]

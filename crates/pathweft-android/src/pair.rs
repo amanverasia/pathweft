@@ -131,36 +131,10 @@ fn valid_digits(value: &str) -> bool {
     digits.len() == 6 && digits.iter().all(u8::is_ascii_digit)
 }
 
-fn percent_encode_name(name: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(name.len());
-    for byte in name.as_bytes() {
-        let b = *byte;
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push('%');
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
-        }
-    }
-    out
-}
-
-/// Wrap a stored `pathweft:internet-invite/1/<body>` token in the unified
-/// `https://pathweft.com/i#...` link with the phone's cleaned own name.
+/// Add the phone's cleaned own name to the `https://pathweft.com/i#...` link form.
 pub(super) fn unified_invite_link(name: &str, invite_text: &str) -> Result<String, &'static str> {
-    const PREFIX: &str = "pathweft:internet-invite/1/";
-    let body = invite_text.strip_prefix(PREFIX).ok_or("failed")?;
-    let name = clean_own_name(name);
-    let mut link = String::from("https://pathweft.com/i#");
-    if !name.is_empty() {
-        link.push_str("n=");
-        link.push_str(&percent_encode_name(&name));
-        link.push('&');
-    }
-    link.push_str("i=");
-    link.push_str(body);
+    let (body, _) = pathweft_core::pair::extract_invite_link_parts(invite_text).ok_or("failed")?;
+    let link = pathweft_core::pair::build_internet_link(body, &clean_own_name(name));
     if link.len() > pathweft_core::pair::MAX_INTERNET_INVITE_CHARS {
         return Err("failed");
     }
@@ -286,11 +260,8 @@ pub(super) fn refresh_backoff_ms(failures: u32) -> u64 {
 
 #[derive(Default, Serialize, Deserialize)]
 struct StoredState {
-    #[serde(default)]
     version: u32,
-    #[serde(default)]
     active_internet: Option<String>,
-    #[serde(default)]
     revoke_at_ms: Option<u64>,
 }
 
@@ -317,6 +288,7 @@ impl PairTracker {
             .and_then(|bytes| serde_json::from_slice::<StoredState>(&bytes).ok())
             .unwrap_or_default();
         if state.version != BRIDGE_PAIR_STATE_VERSION {
+            let _ = fs::remove_file(&path);
             state = StoredState {
                 version: BRIDGE_PAIR_STATE_VERSION,
                 ..StoredState::default()
@@ -762,35 +734,15 @@ fn pair_scan(bridge: &mut Bridge, payload: &str) -> Result<Value, &'static str> 
     } else {
         PairSource::Paste
     };
-    // A legacy (no-secret) invite wrapped as a unified link is still classified:
-    // the node's legacy importer expects the token form, so unwrap it here and
-    // keep the claimed name from the link.
-    let (text, claimed_name) = if request.text.starts_with("https://pathweft.com/i#")
-        && pathweft_core::pair::import_internet_invite_without_clock(&request.text).is_err()
-    {
-        match pathweft_core::pair::extract_invite_link_parts(&request.text) {
-            Some((body, name)) => (format!("pathweft:internet-invite/1/{body}"), Some(name)),
-            None => (request.text, None),
-        }
-    } else {
-        (request.text, None)
-    };
-    let result = node_request(
+    node_request(
         bridge,
         Request::PairScan {
-            text,
+            text: request.text,
             source,
             also_internet: request.also_internet,
         },
         "pair_scan",
-    )?;
-    let mut result = result;
-    if let Some(claimed_name) = claimed_name
-        && result.get("kind") == Some(&json!("legacy_internet_invite"))
-    {
-        result["name"] = json!(claimed_name);
-    }
-    Ok(result)
+    )
 }
 
 /// Normalise the node's local pairing snapshot joined with its internet-owned

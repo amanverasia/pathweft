@@ -3,11 +3,12 @@
 
 use super::protocol::Reply;
 use super::*;
+use crate::protected::ProtectedStream;
 use crate::{Config, DiscoveryLinkKind, Node, Request, Response, storage, wire};
-use pathweft_core::{FeedCard, Identity};
+use pathweft_core::{FeedCard, Identity, link::LinkAuthConfig};
 use std::{fs, path::PathBuf};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::AsyncWriteExt,
     net::TcpStream,
     time::{sleep, timeout},
 };
@@ -82,7 +83,7 @@ fn config(root: &Root, name: &str, listen: SocketAddr, feeds: Option<FeedsConfig
         feeds,
         forward_secrecy: false,
         strict_contacts: Vec::new(),
-        protected_links: false,
+
         public_relay: false,
         adapter_socket: None,
         nearby: false,
@@ -172,14 +173,18 @@ async fn post_text(node: &Node, key: &str, number: u64) -> Option<String> {
 
 /// One raw `PWF1` exchange on loopback. `None` if the node closed the connection.
 async fn raw(address: SocketAddr, body: &[u8]) -> Option<Value> {
-    let mut stream = TcpStream::connect(address).await.ok()?;
+    let tcp = TcpStream::connect(address).await.ok()?;
+    let mut link = ProtectedStream::connect_initiator(tcp, LinkAuthConfig::anonymous(None))
+        .await
+        .ok()?;
     let mut frame = PREFIX.to_vec();
     frame.extend_from_slice(body);
-    wire::write_bytes(&mut stream, &frame).await.ok()?;
-    timeout(Duration::from_secs(3), wire::read::<Value, _>(&mut stream))
+    link.send_data(&frame).await.ok()?;
+    let reply = timeout(Duration::from_secs(3), link.recv_data())
         .await
         .ok()?
-        .ok()
+        .ok()??;
+    serde_json::from_slice(&reply).ok()
 }
 
 fn push_body(hops_left: u8, age_ms: u64, post_hex: &str) -> Vec<u8> {
@@ -886,19 +891,35 @@ async fn request_flood_is_rate_limited() {
     let address = free_address();
     let node = start(&root, "A", address, Some(serving(dir, vec![]))).await;
     let _ = card;
-    let mut ok = 0_u64;
-    let mut limited = 0_u64;
     let started = Instant::now();
-    for _ in 0..300 {
-        let reply = raw(address, &list_body(&key)).await.unwrap();
-        if reply["ok"] == true {
-            ok += 1;
-        } else {
-            assert_eq!(reply["error"], "rate limited");
-            limited += 1;
-        }
+    // Protected handshakes cost time, so several clients send at once to outrun the 40/s refill.
+    const CLIENTS: usize = 4;
+    const PER_CLIENT: usize = 80;
+    let body = list_body(&key);
+    let mut clients = JoinSet::new();
+    for _ in 0..CLIENTS {
+        let body = body.clone();
+        clients.spawn(async move {
+            let (mut ok, mut limited) = (0_u64, 0_u64);
+            for _ in 0..PER_CLIENT {
+                let reply = raw(address, &body).await.unwrap();
+                if reply["ok"] == true {
+                    ok += 1;
+                } else {
+                    assert_eq!(reply["error"], "rate limited");
+                    limited += 1;
+                }
+            }
+            (ok, limited)
+        });
     }
-    assert_eq!(ok + limited, 300);
+    let (mut ok, mut limited) = (0_u64, 0_u64);
+    while let Some(result) = clients.join_next().await {
+        let (client_ok, client_limited) = result.unwrap();
+        ok += client_ok;
+        limited += client_limited;
+    }
+    assert_eq!(ok + limited, (CLIENTS * PER_CLIENT) as u64);
     // The burst of 80, plus 40 per second of the run.
     let allowed = 80.0 + 40.0 * started.elapsed().as_secs_f64() + 1.0;
     assert!(
@@ -1061,8 +1082,14 @@ async fn feed_control_requests_report_clear_errors() {
 #[tokio::test]
 async fn exchange_slots_are_bounded_and_refuse_when_busy() {
     let root = Root::new();
-    let runtime =
-        FeedRuntime::open(&feeds(root.path("busy"), vec![]), "busy", Arc::new(|_| {})).unwrap();
+    let runtime = FeedRuntime::open(
+        &feeds(root.path("busy"), vec![]),
+        Arc::new(Identity::generate().unwrap()),
+        false,
+        "busy",
+        Arc::new(|_| {}),
+    )
+    .unwrap();
     let held: Vec<_> = (0..MAX_CONCURRENT_EXCHANGES)
         .map(|_| runtime.exchanges.try_acquire().unwrap())
         .collect();
@@ -1125,18 +1152,16 @@ fn relative_feed_dirs_resolve_against_the_config_file() {
     assert_eq!(parsed.feeds.unwrap().dir, root.path("feeds"));
 }
 
-/// One raw `PWF1` exchange, returning the reply frame exactly as it arrived (length prefix included).
+/// One `PWF1` exchange over a Protected Link, returning the reply body as it arrived.
 async fn raw_frame(address: SocketAddr, body: &[u8]) -> Vec<u8> {
-    let mut stream = TcpStream::connect(address).await.unwrap();
+    let tcp = TcpStream::connect(address).await.unwrap();
+    let mut link = ProtectedStream::connect_initiator(tcp, LinkAuthConfig::anonymous(None))
+        .await
+        .unwrap();
     let mut frame = PREFIX.to_vec();
     frame.extend_from_slice(body);
-    wire::write_bytes(&mut stream, &frame).await.unwrap();
-    let length = stream.read_u32().await.unwrap();
-    let mut reply = vec![0; length as usize];
-    stream.read_exact(&mut reply).await.unwrap();
-    let mut framed = length.to_be_bytes().to_vec();
-    framed.extend(reply);
-    framed
+    link.send_data(&frame).await.unwrap();
+    link.recv_data().await.unwrap().unwrap()
 }
 
 #[tokio::test]
@@ -1177,11 +1202,13 @@ async fn default_config_answers_every_push_identically_and_refuses_catch_up() {
         raw_frame(x_address, &push_body(3, 0, &elsewhere_hex)).await, // not followed
         raw_frame(x_address, &push_body(3, 0, &tampered_hex)).await, // bad signature
     ];
-    let body = br#"{"ok":true,"outcome":"received"}"#;
-    let mut expected = (body.len() as u32).to_be_bytes().to_vec();
-    expected.extend_from_slice(body);
+    let expected = br#"{"ok":true,"outcome":"received"}"#;
     for reply in &replies {
-        assert_eq!(reply, &expected, "every push gets the same uniform reply");
+        assert_eq!(
+            reply.as_slice(),
+            expected,
+            "every push gets the same uniform reply"
+        );
     }
 
     // The node's own counters still tell the truth.
@@ -1674,8 +1701,14 @@ fn config_validation_refuses_unspecified_and_multicast_feed_targets() {
 
 fn publisher_runtime(root: &Root, neighbours: Vec<SocketAddr>) -> (Arc<FeedRuntime>, FeedCard) {
     let (dir, card) = publisher_dir(root, "publisher");
-    let runtime =
-        FeedRuntime::open(&feeds(dir, neighbours), "publisher", Arc::new(|_| {})).unwrap();
+    let runtime = FeedRuntime::open(
+        &feeds(dir, neighbours),
+        Arc::new(Identity::generate().unwrap()),
+        false,
+        "publisher",
+        Arc::new(|_| {}),
+    )
+    .unwrap();
     (runtime, card)
 }
 
@@ -1689,15 +1722,25 @@ fn publish_direct(runtime: &FeedRuntime) -> u64 {
 
 async fn receive_feed_request(
     listener: &tokio::net::TcpListener,
-) -> (TcpStream, protocol::Request) {
-    timeout(Duration::from_secs(3), async {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let raw = wire::read_bytes(&mut stream).await.unwrap();
+) -> (ProtectedStream<TcpStream>, protocol::Request) {
+    timeout(Duration::from_secs(30), async {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut link = ProtectedStream::accept_responder(tcp, LinkAuthConfig::anonymous(None))
+            .await
+            .unwrap();
+        let raw = link.recv_data().await.unwrap().unwrap();
         let request = serde_json::from_slice(raw.strip_prefix(PREFIX).unwrap()).unwrap();
-        (stream, request)
+        (link, request)
     })
     .await
     .unwrap()
+}
+
+async fn answer_feed(stream: &mut ProtectedStream<TcpStream>, reply: &Reply) {
+    stream
+        .send_data(&serde_json::to_vec(reply).unwrap())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1713,9 +1756,7 @@ async fn retries_wait_for_the_schedule_and_count_only_the_final_failure() {
     tokio::time::pause();
     let mut last_age = 0;
     for delay in [2, 8, 30] {
-        wire::write(&mut stream, &Reply::failure("rate limited"))
-            .await
-            .unwrap();
+        answer_feed(&mut stream, &Reply::failure("rate limited")).await;
         // The worker releases its exchange slot when it receives the reply.
         drop(
             runtime
@@ -1742,9 +1783,7 @@ async fn retries_wait_for_the_schedule_and_count_only_the_final_failure() {
         last_age = age_ms;
         stream = next;
     }
-    wire::write(&mut stream, &Reply::failure("refused"))
-        .await
-        .unwrap();
+    answer_feed(&mut stream, &Reply::failure("refused")).await;
     drop(
         runtime
             .exchanges
@@ -1769,9 +1808,7 @@ async fn link_down_cancels_retries_and_keeps_static_neighbours_usable() {
     publish_direct(&runtime);
     let (mut stream, _) = receive_feed_request(&relay).await;
     tokio::time::pause();
-    wire::write(&mut stream, &Reply::failure("refused"))
-        .await
-        .unwrap();
+    answer_feed(&mut stream, &Reply::failure("refused")).await;
     drop(
         runtime
             .exchanges
@@ -1794,9 +1831,7 @@ async fn link_down_cancels_retries_and_keeps_static_neighbours_usable() {
 
     publish_direct(&runtime);
     let (mut stream, _) = receive_feed_request(&relay).await;
-    wire::write(&mut stream, &Reply::outcome(Outcome::Received))
-        .await
-        .unwrap();
+    answer_feed(&mut stream, &Reply::outcome(Outcome::Received)).await;
     assert_eq!(runtime.status()["forwarded"], 2);
     jobs.shutdown().await;
 }
@@ -1821,9 +1856,7 @@ async fn a_stalled_neighbour_does_not_delay_a_healthy_neighbour() {
     publish_direct(&runtime);
     let (_stalled, _) = receive_feed_request(&slow).await;
     let (mut healthy, _) = receive_feed_request(&fast).await;
-    wire::write(&mut healthy, &Reply::outcome(Outcome::Received))
-        .await
-        .unwrap();
+    answer_feed(&mut healthy, &Reply::outcome(Outcome::Received)).await;
     assert_eq!(runtime.status()["exchanges_failed"], 0);
     jobs.shutdown().await;
 }
@@ -1855,7 +1888,14 @@ async fn a_hung_catchup_does_not_delay_the_debounced_save() {
     let dir = root.path("follower");
     let mut settings = feeds(dir.clone(), vec![]);
     settings.sync_from = vec![relay.local_addr().unwrap()];
-    let runtime = FeedRuntime::open(&settings, "follower", Arc::new(|_| {})).unwrap();
+    let runtime = FeedRuntime::open(
+        &settings,
+        Arc::new(Identity::generate().unwrap()),
+        false,
+        "follower",
+        Arc::new(|_| {}),
+    )
+    .unwrap();
     runtime.follow(&card.to_string()).unwrap();
     runtime.flush();
     let mut jobs = JoinSet::new();
@@ -1877,7 +1917,14 @@ async fn a_hung_catchup_does_not_delay_the_debounced_save() {
 async fn a_slow_reader_gets_the_feed_reply_after_two_seconds() {
     let root = Root::new();
     let (dir, card) = publisher_dir(&root, "publisher");
-    let runtime = FeedRuntime::open(&serving(dir, vec![]), "publisher", Arc::new(|_| {})).unwrap();
+    let runtime = FeedRuntime::open(
+        &serving(dir, vec![]),
+        Arc::new(Identity::generate().unwrap()),
+        false,
+        "publisher",
+        Arc::new(|_| {}),
+    )
+    .unwrap();
     runtime.follow(&card.to_string()).unwrap();
     let request = serde_json::to_vec(&protocol::Request::List {
         feed: card.key.to_string(),

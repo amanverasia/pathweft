@@ -72,7 +72,6 @@ impl State {
         ensure!(!message_id.is_nil(), "message_gone");
         self.contact(&contact).context("Contact unavailable")?;
         self.refuse_blocked(&contact)?;
-        ensure!(self.peer_takes_new_forms(contact), "reaction_old_app");
         // A received text under the id of a sent message has no reactions of its own.
         ensure!(
             mine || !self.own_sent_contains(contact, message_id),
@@ -151,10 +150,7 @@ impl State {
     /// without the screens knowing — the pending row is dropped instead.
     async fn flush_reaction(&self, contact: NodeId, message_id: Uuid, emoji: u8) {
         let chat = Self::personal_chat(contact);
-        if self.is_blocked(&contact)
-            || !self.peer_takes_new_forms(contact)
-            || self.chat_extras.blocked(chat)
-        {
+        if self.is_blocked(&contact) || self.chat_extras.blocked(chat) {
             self.reaction_dropped(contact);
             return;
         }
@@ -208,11 +204,6 @@ impl State {
             return false;
         };
         let contact = chat.id();
-        // Review M3: the gate is checked before sealing (and before spending sender budget),
-        // on every send including resends. While it is closed the row simply stays pending.
-        if !self.peer_takes_new_forms(contact) {
-            return false;
-        }
         let now = self.reactions_now();
         let postponed = {
             let mut times = self.reaction_out_times.lock().unwrap();

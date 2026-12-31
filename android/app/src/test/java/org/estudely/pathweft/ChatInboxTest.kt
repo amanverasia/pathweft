@@ -54,6 +54,33 @@ class ChatInboxTest {
         assertEquals("a late row without a time yet keeps the bottom row's", 7, unset.timeMs)
     }
 
+    @Test fun chatRowTimeUsesTheSendingTimeWhenItIsPlausible() {
+        val sent = ChatInbox.row(contact, null, JSONObject("""{"incoming":[],
+            "last":{"kind":"message","text":"hello","author":"a","received_at_ms":3600000,"sent_at_ms":0}}"""), "me", emptySet())
+        assertEquals(3600000, sent.timeMs)
+        val old = ChatInbox.row(contact, null, JSONObject("""{"incoming":[],
+            "last":{"kind":"message","text":"hello","author":"a","received_at_ms":3600000,"sent_at_ms":1}}"""), "me", emptySet())
+        assertEquals(1, old.timeMs)
+        val ahead = ChatInbox.row(contact, null, JSONObject("""{"incoming":[],"newest_ms":20,
+            "last":{"kind":"message","text":"hello","author":"a","received_at_ms":3600000,"sent_at_ms":3720001}}"""), "me", emptySet())
+        assertEquals(3600000, ahead.timeMs)
+    }
+
+    /** Review 0.3.30: the sender's clock is only displayed; a chat with a new message always comes up. */
+    @Test fun aNewMessageFromASenderClockTwoYearsBehindStillComesUp() {
+        val now = 2_000_000_000_000L
+        val twoYears = 2L * 365 * 24 * 3600 * 1000
+        val earlier = ChatInbox.row(contact, null, JSONObject("""{"incoming":["m1"],
+            "last":{"kind":"message","text":"earlier","author":"a","received_at_ms":${now - 60_000},
+            "sent_at_ms":${now - 60_000}}}"""), "me", emptySet())
+        val fresh = ChatInbox.row(group, "Team", JSONObject("""{"incoming":["m2"],
+            "last":{"kind":"message","text":"new","author":"b","received_at_ms":$now,
+            "sent_at_ms":${now - twoYears}}}"""), "me", emptySet())
+        assertEquals("the sender's time is still displayed", now - twoYears, fresh.timeMs)
+        assertEquals("the order uses arrival on this phone", now, fresh.sortMs)
+        assertEquals(listOf(group, contact), ChatInbox.sorted(listOf(earlier, fresh)).map { it.key })
+    }
+
     @Test fun storedIdsAreLocalToTheOwnerConversationAndSenderAndKeepLiveIdsOnRollover() {
         assertNotEquals(contact.storageKey, group.storageKey)
         assertNotEquals(contact.storageKey, ChatKey("b", false).storageKey)
@@ -160,107 +187,30 @@ class ChatInboxTest {
         assertEquals(1, ChatInbox.row(contact, null, next, "me", ChatInbox.readIds("me", "me", read)).unread)
     }
 
-    @Test fun updateMigratesOldPersonalReadMarksOlderThanTheOldestOnce() {
-        val incoming = (1..300).map { "m$it" }
-        // An old phone kept only the newest 64 read marks of this fully read chat.
-        val oldSeen = incoming.takeLast(64).toSet()
-        val migrated = ChatInbox.migratePersonalReads(contact, oldSeen, incoming, migrated = false)
-        assertEquals(incoming.toSet(), migrated.reads)
-        assertTrue(migrated.readsChanged)
-        assertTrue(migrated.markMigrated)
-        val activity = JSONObject().put("last", JSONObject().put("author", "peer").put("kind", "message")
-            .put("text", "hi").put("received_at_ms", 1)).put("incoming", JSONArray(incoming))
-        assertEquals(0, ChatInbox.row(contact, null, activity, "me", migrated.reads).unread)
-        // Without retained incoming IDs, a chat with 64+ marks must NOT set the migrated marker.
-        val deferred = ChatInbox.migratePersonalReads(contact, oldSeen, incoming = null, migrated = false)
-        assertEquals(oldSeen, deferred.reads)
-        assertFalse(deferred.readsChanged)
-        assertFalse(deferred.markMigrated)
-        // Once retained arrives later (even after marks grew past 64 while offline), migration runs.
-        val grewOffline = (127..200).map { "m$it" }.toSet()
-        val online = ChatInbox.migratePersonalReads(contact, grewOffline, (1..200).map { "m$it" }, migrated = false)
-        assertEquals((1..200).map { "m$it" }.toSet(), online.reads)
-        assertTrue(online.readsChanged)
-        assertTrue(online.markMigrated)
-        // The saved migration marker prevents a later read set of 64 from being expanded again.
-        val fresh = incoming.takeLast(64).toSet()
-        val skipped = ChatInbox.migratePersonalReads(contact, fresh, incoming, migrated = true)
-        assertEquals(fresh, skipped.reads)
-        assertFalse(skipped.readsChanged)
-        assertFalse(skipped.markMigrated)
-        assertEquals(236, ChatInbox.row(contact, null, activity, "me", skipped.reads).unread)
-        // A shorter saved set was not truncated by the old cap, so older messages stay unread and it marks migrated.
-        val short = incoming.takeLast(10).toSet()
-        val shortResult = ChatInbox.migratePersonalReads(contact, short, incoming = null, migrated = false)
-        assertEquals(short, shortResult.reads)
-        assertFalse(shortResult.readsChanged)
-        assertTrue(shortResult.markMigrated)
-        assertEquals(290, ChatInbox.row(contact, null, activity, "me", shortResult.reads).unread)
-        // More than 64 unread at update: marks of older messages stay as they were and newer unread stay unread.
-        val oldRead = incoming.take(64).toSet()
-        val keptUnread = ChatInbox.migratePersonalReads(contact, oldRead, incoming, migrated = false)
-        assertEquals(oldRead, keptUnread.reads)
-        assertFalse(keptUnread.readsChanged)
-        assertTrue(keptUnread.markMigrated)
-        assertEquals(236, ChatInbox.row(contact, null, activity, "me", keptUnread.reads).unread)
-        // Groups keep their 256 marks and are never migrated as personal chats.
-        val groupResult = ChatInbox.migratePersonalReads(group, oldSeen, incoming, migrated = false)
-        assertEquals(oldSeen, groupResult.reads)
-        assertFalse(groupResult.readsChanged)
-        assertFalse(groupResult.markMigrated)
-        assertEquals(256, ChatInbox.readsCap(group))
-        assertEquals(320, ChatInbox.readsCap(contact))
-    }
-
-    @Test fun markDefersMigrationWhenRetainedIsUnavailableAndNeverDoubleReadsInbox() {
-        val incoming = (1..200).map { "m$it" }
+    @Test fun planMarkKeepsTheReadCapAndReadsTheInboxOnceWhenNeeded() {
         val preUpdate = (127..190).map { "m$it" }.toSet()
-        // Finding 2 Sequence B: pre-update chat with 64 marks, mark() runs while retained() is null.
         var fetches = 0
         val offlineMark = ChatInbox.planMark(contact, preUpdate, setOf("m191"),
-            migrated = false, sameOwner = true) { fetches++; null }
-        assertEquals(1, fetches)
-        assertFalse(offlineMark.markMigrated)
+            sameOwner = true) { fetches++; null }
+        assertEquals(0, fetches)
         assertTrue(offlineMark.changed)
         val saved65 = ChatInbox.readIds("me", "me", offlineMark.reads)
         assertEquals(65, saved65.size)
-        // When the network/node returns, the 65 unmigrated marks still migrate m1..m126, leaving m192..m200 unread.
-        val afterReconnect = ChatInbox.migratePersonalReads(contact, saved65, incoming, migrated = false)
-        assertTrue(afterReconnect.markMigrated)
-        assertEquals((1..191).map { "m$it" }.toSet(), afterReconnect.reads)
 
-        // Exactly 64 marks written by the new version mark the chat migrated immediately (same or new owner).
-        val sixtyFour = (137..200).map { "m$it" }.toSet()
-        for (sameOwner in listOf(true, false)) {
-            var calls = 0
-            val written = ChatInbox.planMark(contact, emptySet(), sixtyFour,
-                migrated = false, sameOwner = sameOwner) { calls++; incoming }
-            assertEquals(0, calls)
-            assertTrue(written.markMigrated)
-            assertEquals(sixtyFour, ChatInbox.readIds("me", "me", written.reads))
-            // A later snapshot with the marker set must not expand m1..m136 as read.
-            val later = ChatInbox.migratePersonalReads(contact, sixtyFour, incoming, migrated = true)
-            assertEquals(sixtyFour, later.reads)
-            assertFalse(later.readsChanged)
-        }
-
-        // Finding 4: no double read of the inbox when marking, even when both migration and cap rollover run.
-        val full = (1..320).map { "m$it" }
-        val preCap = (257..320).map { "m$it" }.toSet()
+        val full = (1..321).map { "m$it" }
+        val preCap = (1..320).map { "m$it" }.toSet()
         var singleReads = 0
         val oneRead = ChatInbox.planMark(contact, preCap, setOf("m321"),
-            migrated = false, sameOwner = true) { singleReads++; full }
+            sameOwner = true) { singleReads++; full }
         assertEquals(1, singleReads)
-        assertTrue(oneRead.markMigrated)
         assertEquals(ChatInbox.PERSONAL_READS, ChatInbox.readIds("me", "me", oneRead.reads).size)
 
-        // When the newest page already supplied incoming IDs, mark does zero extra inbox reads.
         var zeroReads = 0
         val fromPage = ChatInbox.planMark(contact, preCap, full.toSet() + "m321",
-            migrated = false, sameOwner = true, retainedIncoming = full) { zeroReads++; full }
+            sameOwner = true, retainedIncoming = full) { zeroReads++; full }
         assertEquals(0, zeroReads)
-        assertTrue(fromPage.markMigrated)
         assertEquals(ChatInbox.PERSONAL_READS, ChatInbox.readIds("me", "me", fromPage.reads).size)
+        assertEquals(320, ChatInbox.readsCap(contact))
+        assertEquals(256, ChatInbox.readsCap(group))
     }
-
 }

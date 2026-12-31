@@ -773,7 +773,7 @@ fn group_file_rejects_unknown_version_and_fields() {
     let original: Value = storage::read_private_json(&path, STATE_BYTES)
         .unwrap()
         .unwrap();
-    for (field, value) in [("version", json!(2)), ("unknown", json!(true))] {
+    for (field, value) in [("version", json!(99)), ("unknown", json!(true))] {
         let mut changed = original.clone();
         changed[field] = value;
         storage::write_private_state(

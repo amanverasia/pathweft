@@ -13,6 +13,7 @@ Every socket is 127.0.0.1 on an ephemeral port. Files live in a temporary direct
 Each check prints PASS or FAIL. The script exits non-zero on the first failure.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import signal
 import socket
@@ -21,6 +22,8 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+
+from demo import ProtectedStream
 
 ROOT = Path(__file__).resolve().parent.parent
 MAX_FRAME = 32768
@@ -120,7 +123,7 @@ class Network:
               serve=False):
         config = {
             "name": name, "identity": f"{name}.id", "control_socket": f"{name}.sock",
-            "listen": self.address(name), "discovery": discovery, "protected_links": False, "forward_secrecy": False,
+            "listen": self.address(name), "discovery": discovery, "forward_secrecy": False,
             "feeds": {
                 "dir": f"{name}-feeds",
                 "neighbours": [self.address(other) for other in NEIGHBOURS.get(name, [])],
@@ -186,11 +189,18 @@ class Network:
         return None
 
     def frame(self, name, body):
-        """One raw PWF1 exchange on loopback. Raises RuntimeError if the node closes."""
+        """One PWF1 exchange inside a Protected Link on loopback. Raises RuntimeError if the node closes."""
         data = body if isinstance(body, bytes) else json.dumps(body).encode()
         with socket.create_connection(("127.0.0.1", self.ports[name]), timeout=8) as stream:
-            send_frame(stream, b"PWF1" + data)
-            return read_reply(stream)
+            link = ProtectedStream.connect_initiator(stream)
+            try:
+                link.send(b"PWF1" + data)
+                reply = link.recv()
+            finally:
+                link.close()
+        if reply is None:
+            raise RuntimeError("connection closed before the reply")
+        return json.loads(reply)
 
     def wait_until(self, description, predicate):
         deadline = time.monotonic() + WAIT_SECONDS
@@ -327,13 +337,22 @@ def scenario(binary):
             "A", {"command": "inbox"})["entries"])
         check(len(inbox) >= 1, "a normal text message still works on A after bad feed frames")
 
-        # 7. A flood of requests is rate limited.
-        ok = 0
-        for _ in range(300):
-            if net.frame("A", {"kind": "list", "feed": key}).get("ok"):
-                ok += 1
+        # 7. A flood of requests is rate limited. Protected handshakes cost time,
+        # so several clients send at once to outrun the 40/s refill.
+        started = time.monotonic()
+        def flood():
+            passed = 0
+            for _ in range(50):
+                if net.frame("A", {"kind": "list", "feed": key}).get("ok"):
+                    passed += 1
+            return passed
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            ok = sum(pool.map(lambda _: flood(), range(6)))
+        elapsed = time.monotonic() - started
         limited = net.feeds("A")["rate_limited"]
-        check(limited >= 100 and ok < 300, f"a request flood is rate limited ({ok} of 300 passed)")
+        allowed = 80 + 40 * elapsed + 1
+        check(limited >= 1 and ok < 300 and ok <= allowed,
+              f"a request flood is rate limited ({ok} of 300 passed, {limited} limited in {elapsed:.1f}s)")
         # Pushes are not retried, so let A's bucket refill (about 2 s at 40 per second) first.
         time.sleep(2.5)
 

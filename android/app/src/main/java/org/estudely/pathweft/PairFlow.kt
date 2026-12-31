@@ -3,21 +3,13 @@ package org.estudely.pathweft
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** A scanned URL or old invite text as the pathweft:internet-invite/1/ text the native commands take. */
-internal fun canonicalInviteText(text: String): String? {
-    val trimmed = text.trim()
-    if (trimmed.isEmpty() || trimmed.length > MAX_PASTED_CHARS) return null
-    if (trimmed.startsWith(InviteLink.PREFIX)) return InviteLink.parse(trimmed)?.inviteText
-    return InviteLink.fromInvite(null, trimmed)?.inviteText
-}
-
 /** The invite link in a pasted/scanned text, keeping the claimed name of a link or message. */
 internal fun inviteLinkFromText(text: String): InviteLink? {
     val trimmed = text.trim()
     if (trimmed.isEmpty() || trimmed.length > MAX_PASTED_CHARS) return null
     InviteLink.parse(trimmed)?.let { return it }
     InviteLink.inMessage(trimmed)?.let { return it }
-    return canonicalInviteText(trimmed)?.let { InviteLink.fromInvite(null, it) }
+    return null
 }
 
 /** The name that may be saved for a contact: only a name the person typed or saw and confirmed in the field. */
@@ -115,7 +107,6 @@ internal object ContactFlow {
     fun status(
         publicKey: String?,
         contactId: String?,
-        legacyMarks: Map<String, String>,
         pairStatus: PairStatus?,
     ): ContactFlowStatus {
         val key = publicKey?.takeIf { it.isNotEmpty() }
@@ -124,36 +115,7 @@ internal object ContactFlow {
             (key != null && rowKey == key) || (id != null && rowContact == id)
         val finishing = pairStatus?.finishing?.any { matches(it.publicKey, it.contact) } == true
         val waiting = pairStatus?.finishingInternet?.any { matches(it.publicKey, it.contact) } == true
-        val oneSided = OneSidedMarks.isOneSided(key, id, legacyMarks, pairStatus?.oneSided.orEmpty())
+        val oneSided = OneSidedMarks.isOneSided(key, id, pairStatus?.oneSided.orEmpty())
         return ContactFlowStatus(oneSided, finishing, waiting)
     }
-}
-
-/**
- * The legacy 0.3.26 card's "Also reach over the internet" switch: on when Internet is on here,
- * off otherwise until the person turns Internet on; turning it off stops internet for that person.
- */
-internal class AddInternetSwitch(internetOn: Boolean) {
-    var internetOnNow = internetOn
-        private set
-    var on = internetOn
-        private set
-
-    enum class Toggle { APPLIED, NEEDS_TURN_ON }
-    enum class AfterAdd { NOTHING, REVOKE_AFTER_ADD }
-    enum class TextKind { ON, OFF }
-    val textKind: TextKind get() = if (internetOnNow) TextKind.ON else TextKind.OFF
-
-    fun toggle(requested: Boolean): Toggle {
-        if (requested && !internetOnNow) return Toggle.NEEDS_TURN_ON
-        on = requested
-        return Toggle.APPLIED
-    }
-
-    fun turnedOn() {
-        internetOnNow = true
-        on = true
-    }
-
-    fun afterAdd(): AfterAdd = if (!on && internetOnNow) AfterAdd.REVOKE_AFTER_ADD else AfterAdd.NOTHING
 }

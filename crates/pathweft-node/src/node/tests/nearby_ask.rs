@@ -63,7 +63,6 @@ async fn start_nearby_at(
         feeds: None,
         forward_secrecy: false,
         strict_contacts: Vec::new(),
-        protected_links: true,
         public_relay: false,
         adapter_socket: None,
         nearby,
@@ -2962,7 +2961,6 @@ async fn ask_frames_use_low_lane_and_do_not_delay_private_messages() {
     let (a_addr, b_addr) = (a.addr, b.addr);
     start_peer_config(&mut b, |config| {
         config.nearby = true;
-        config.protected_links = true;
         config.discovery = true;
         config.contacts = vec![a.key];
         config.routes = vec![Route {
@@ -2979,7 +2977,6 @@ async fn ask_frames_use_low_lane_and_do_not_delay_private_messages() {
     .await;
     start_peer_config(&mut a, |config| {
         config.nearby = true;
-        config.protected_links = true;
         config.discovery = true;
         config.contacts = vec![b.key];
         config.routes = vec![Route {

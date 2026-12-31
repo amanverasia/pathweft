@@ -434,6 +434,7 @@ internal class ChatsNoteRow(context: Context, private val look: Look, private va
                 addView(made, LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = look.px(10f) })
             }
         }
+        button?.id = if (item.action == ChatAction.DISMISS_FRESH_NOTICE) R.id.inbox_fresh_dismiss else View.NO_ID
         button?.showLabel(item.button)
     }
 }

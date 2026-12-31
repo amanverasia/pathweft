@@ -12,12 +12,11 @@
 use super::*;
 use crate::PairSource;
 use pathweft_core::{
-    ContactCard,
-    internet::records::{InternetInvite, TransportDescriptor},
+    internet::records::TransportDescriptor,
     pair::{
-        INTERNET_INVITE_PREFIX, INVITE_LINK_PREFIX, NearbyInvite, PairAck, PairChallenge,
-        PairConfirm, PairFrameKind, PairRequest, Pwp1Frame, clean_own_name, confirm_tag,
-        format_match_code, match_code, request_tag, tag_eq, verify_match_code_digits,
+        INVITE_LINK_PREFIX, NearbyInvite, PairAck, PairChallenge, PairConfirm, PairFrameKind,
+        PairRequest, Pwp1Frame, clean_own_name, confirm_tag, format_match_code, match_code,
+        request_tag, tag_eq, verify_match_code_digits,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -32,7 +31,7 @@ use std::{
 
 // ---- Timing and bounds --------------------------------------------------------
 
-const PAIR_FILE_VERSION: u32 = 1;
+const PAIR_FILE_VERSION: u32 = storage::version::PAIR;
 const LEDGER_LIMIT: usize = 256 * 1024;
 const PENDING_LIMIT: usize = 256 * 1024;
 const FINISHING_LIMIT: usize = 256 * 1024;
@@ -146,11 +145,8 @@ pub(crate) struct LedgerEntry {
     pub challenged_count: u8,
     pub seen_requests: Vec<SeenRequest>,
     pub first_a_pk: Option<PublicKey>,
-    #[serde(default)]
     pub created_at_ms: u64,
-    #[serde(default)]
     pub expires_at_ms: u64,
-    #[serde(default)]
     pub consumed_by: Option<String>,
 }
 
@@ -159,7 +155,6 @@ pub(crate) struct LedgerFile {
     pub version: u32,
     pub owner: PublicKey,
     pub entries: Vec<LedgerEntry>,
-    #[serde(default)]
     pub saved_wall_ms: Option<u64>,
 }
 
@@ -645,38 +640,28 @@ struct PendingEntry {
     invite_id: String,
     secret: PairSecret,
     nonce_a: String,
-    #[serde(default)]
     sent_req_hashes: Vec<String>,
-    #[serde(default)]
     nonce_b: Option<String>,
-    #[serde(default)]
     chosen_req_hash: Option<String>,
-    #[serde(default)]
     match_code: Option<u32>,
     name: String,
     a_name: String,
-    #[serde(default)]
     a_desc: String,
-    #[serde(default)]
     also_internet: bool,
     /// Tri-state internet decision for this pairing: `Some(true)` = on, `Some(false)` = explicit
     /// off, `None` = switch not shown (repair/re-scan or legacy record; nothing declined at start).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     internet_choice: Option<bool>,
     /// True when the switch was not shown for a saved-contact repair/re-scan.
-    #[serde(default)]
     internet_unchanged: bool,
     state: PendingState,
     created_wall_ms: u64,
     expires_wall_ms: u64,
-    #[serde(default)]
     contact_saved: bool,
-    #[serde(default)]
     acked: bool,
     /// A newer scan of the same person replaced this open row. It stays hidden from
     /// `pair_status` and does not count toward the scan limit, but a late `PairConfirm` for
     /// this session still completes safely and pins the other phone's contact.
-    #[serde(default)]
     superseded: bool,
 }
 
@@ -703,7 +688,6 @@ struct FarCompletedEntry {
     name: String,
     created_wall_ms: u64,
     expires_wall_ms: u64,
-    #[serde(default)]
     contact_saved: bool,
 }
 
@@ -712,9 +696,7 @@ struct PendingFile {
     version: u32,
     owner: PublicKey,
     entries: Vec<PendingEntry>,
-    #[serde(default)]
     far_completed: Vec<FarCompletedEntry>,
-    #[serde(default)]
     saved_wall_ms: Option<u64>,
 }
 
@@ -818,21 +800,15 @@ struct FinishingEntry {
     nonce_b: String,
     req_hash: String,
     confirm_inner: String,
-    #[serde(default)]
     also_internet: bool,
     /// Tri-state internet decision for this pairing: `Some(true)` = on, `Some(false)` = explicit
     /// off, `None` = switch not shown (repair/re-scan or legacy record; nothing declined at start).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     internet_choice: Option<bool>,
-    #[serde(default)]
     name: String,
-    #[serde(default)]
     contact_saved: bool,
-    #[serde(default)]
     repair: bool,
-    #[serde(default)]
     acked: bool,
-    #[serde(default)]
     one_sided: bool,
     created_wall_ms: u64,
     expires_wall_ms: u64,
@@ -843,7 +819,6 @@ struct FinishingFile {
     version: u32,
     owner: PublicKey,
     entries: Vec<FinishingEntry>,
-    #[serde(default)]
     saved_wall_ms: Option<u64>,
 }
 
@@ -943,7 +918,6 @@ struct DeclinesFile {
     version: u32,
     owner: PublicKey,
     entries: Vec<PublicKey>,
-    #[serde(default)]
     saved_wall_ms: Option<u64>,
 }
 
@@ -1518,7 +1492,7 @@ impl State {
         ctx: &LinkContext,
         tcp: Option<DiscoveryTcpArrival>,
     ) -> bool {
-        if self.public_relay || !self.protected_links {
+        if self.public_relay {
             return false;
         }
         let Some(rt) = &self.discovery else {
@@ -1603,10 +1577,8 @@ impl State {
                         .or_else(|| self.links.inbound_tcp(address.ip()))
                     {
                         Some(handle)
-                    } else if self.protected_links {
-                        self.links.ensure_hop(*address, *expected_peer).await.ok()
                     } else {
-                        None
+                        self.links.ensure_hop(*address, *expected_peer).await.ok()
                     }
                 }
             };
@@ -1811,73 +1783,31 @@ impl State {
         let now_wall = self.pair.wall_ms();
         let now_ms = now_wall.unwrap_or(0);
 
-        // Legacy 0.3.26 contact card: recognised for the UI, never used for PWP1.
-        if text.starts_with("pathweft:contact/") {
-            let card = ContactCard::parse(text)?;
-            ensure!(
-                card.key != self.pair_owner_key(),
-                "cannot add your own key as a contact"
-            );
-            ensure!(!self.is_blocked(&card.key.node_id()), "person is blocked");
-            return Ok(json!({
-                "kind": "legacy_card",
-                "public_key": card.key,
-                "contact": card.key.node_id(),
-                "name": card.name,
-            }));
-        }
-
-        // Internet invite link/token (0.3.27 on-screen/unified or 0.3.26 legacy).
-        let is_internet =
-            text.starts_with(INTERNET_INVITE_PREFIX) || text.starts_with(INVITE_LINK_PREFIX);
+        // Internet invite link: the only internet invite form.
+        let is_internet = text.starts_with(INVITE_LINK_PREFIX);
         let (b_pk, invite_id, secret, name, format) = if is_internet {
-            let parts = pathweft_core::pair::extract_invite_link_parts(text);
-            let claimed = parts.as_ref().and_then(|(_, name)| name.clone());
-            match pathweft_core::pair::import_internet_invite_without_clock(text) {
-                Ok((invite, secret)) => {
-                    if source == PairSource::Paste {
-                        return Ok(json!({
-                            "kind": "internet_invite",
-                            "public_key": invite.identity,
-                            "contact": invite.identity.node_id(),
-                            "invite_id": hex::encode(invite.invite_id),
-                            "relays": invite.relays,
-                            "expires": invite.expires,
-                            "name": claimed.unwrap_or_default(),
-                        }));
-                    }
-                    (
-                        invite.identity,
-                        invite.invite_id,
-                        *secret,
-                        claimed.unwrap_or_default(),
-                        "internet_invite",
-                    )
-                }
-                Err(_) => {
-                    // Missing/all-zero secret (0.3.26 legacy invite): classification only.
-                    // Accept both the bare 0.3.26 token and the unified https link directly.
-                    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-                    let now_sec = now_wall.unwrap_or(0) / 1000;
-                    let body = pathweft_core::pair::extract_invite_link_parts(text)
-                        .map(|(body, _)| body)
-                        .ok_or_else(|| anyhow!("invalid pairing invite"))?;
-                    let bytes = URL_SAFE_NO_PAD
-                        .decode(body)
-                        .map_err(|_| anyhow!("invalid pairing invite"))?;
-                    let invite = InternetInvite::decode(&bytes, now_sec)
-                        .map_err(|_| anyhow!("invalid pairing invite"))?;
-                    return Ok(json!({
-                        "kind": "legacy_internet_invite",
-                        "public_key": invite.identity,
-                        "contact": invite.identity.node_id(),
-                        "invite_id": hex::encode(invite.invite_id),
-                        "relays": invite.relays,
-                        "expires": invite.expires,
-                        "name": claimed,
-                    }));
-                }
+            let claimed =
+                pathweft_core::pair::extract_invite_link_parts(text).and_then(|(_, name)| name);
+            let (invite, secret) = pathweft_core::pair::import_internet_invite_without_clock(text)
+                .map_err(|_| anyhow!("invalid pairing invite"))?;
+            if source == PairSource::Paste {
+                return Ok(json!({
+                    "kind": "internet_invite",
+                    "public_key": invite.identity,
+                    "contact": invite.identity.node_id(),
+                    "invite_id": hex::encode(invite.invite_id),
+                    "relays": invite.relays,
+                    "expires": invite.expires,
+                    "name": claimed.unwrap_or_default(),
+                }));
             }
+            (
+                invite.identity,
+                invite.invite_id,
+                *secret,
+                claimed.unwrap_or_default(),
+                "internet_invite",
+            )
         } else {
             let invite = NearbyInvite::import_without_clock(text)?;
             if source == PairSource::Paste {
