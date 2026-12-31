@@ -67,7 +67,7 @@ internal object PhotoFlow {
      */
     fun onPickResult(
         activity: Activity, requestCode: Int, resultCode: Int, data: Intent?,
-        peerName: String, nearby: Boolean,
+        peerName: String, nearby: Boolean, internetNet: PhotoModel.PhotoNet = PhotoModel.PhotoNet.WAITING,
     ): Boolean {
         if (requestCode != REQUEST_PICK) return false
         if (resultCode != Activity.RESULT_OK) return true
@@ -81,7 +81,7 @@ internal object PhotoFlow {
                     return@runOnUiThread
                 }
                 when (result) {
-                    is PhotoPrepSourceResult.Ready -> openSendPage(activity, result, peerName, nearby, texts)
+                    is PhotoPrepSourceResult.Ready -> openSendPage(activity, result, peerName, nearby, texts, internetNet)
                     is PhotoPrepSourceResult.Refused -> Toast.makeText(
                         activity, PhotoModel.failureText(result.failure, texts), Toast.LENGTH_LONG,
                     ).show()
@@ -93,9 +93,10 @@ internal object PhotoFlow {
 
     fun openSendPage(
         activity: Activity, result: PhotoPrepSourceResult.Ready, peerName: String, nearby: Boolean, texts: PhotoTexts,
+        internetNet: PhotoModel.PhotoNet = PhotoModel.PhotoNet.WAITING,
     ) {
         val token = UUID.randomUUID().toString()
-        val session = PhotoSendSession(token, result.source, result.photo, peerName, nearby, Look(activity).semibold)
+        val session = PhotoSendSession(token, result.source, result.photo, peerName, nearby, Look(activity).semibold, internetNet)
         PhotoSendHolder.install(session)
         val intent = Intent(activity, PhotoSendActivity::class.java).putExtra(PhotoSendActivity.EXTRA_TOKEN, token)
         try {

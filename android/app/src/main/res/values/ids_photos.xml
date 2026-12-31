@@ -60,4 +60,12 @@
     <item name="photo_send_hide_paint" type="id" />
     <item name="photo_send_hide_box" type="id" />
     <item name="photo_send_hide_done" type="id" />
+    <item name="photo_send_shapes_tool" type="id" />
+    <item name="photo_send_shape_arrow" type="id" />
+    <item name="photo_send_shape_circle" type="id" />
+    <item name="photo_send_shape_box" type="id" />
+    <item name="photo_send_crop_rotate" type="id" />
+    <item name="photo_send_crop_mirror" type="id" />
+    <item name="photo_send_straighten_slider" type="id" />
+    <item name="photo_send_angle" type="id" />
 </resources>

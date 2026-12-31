@@ -2,8 +2,11 @@
     <!-- Photos in chats (design sections 4 and 7). Short plain words, in the style of chat_screen.xml. -->
     <string name="photo_add">Add photo</string>
     <string name="photo_sending" tools:ignore="PluralsCandidate">sending %1$d%%</string>
+    <string name="photo_sending_internet">sending over the internet</string>
     <string name="photo_waits_near_you">waits until you are near %1$s</string>
     <string name="photo_waits_near_each_other">waits until you are near each other</string>
+    <string name="photo_waiting_to_send">waits to send</string>
+    <string name="photo_waiting_phone">waiting for %1$s’s phone</string>
     <string name="photo_sent">delivered</string>
     <string name="photo_sent_to_n_of_m" tools:ignore="PluralsCandidate">delivered to %1$d of %2$d</string>
     <string name="photo_not_sent">not sent</string>
@@ -11,8 +14,10 @@
     <string name="photo_not_sent_room_full_for_you">A photo from %1$s was not taken: photo space full. Delete photos in Settings.</string>
     <string name="photo_not_sent_after_7_days">not sent after 7 days</string>
     <string name="photo_receiving" tools:ignore="PluralsCandidate">receiving %1$d%%</string>
+    <string name="photo_receiving_internet">receiving over the internet</string>
     <string name="photo_paused_out_of_reach">paused: %1$s is out of reach</string>
     <string name="photo_received">received</string>
+    <string name="photo_received_internet">received over the internet</string>
     <string name="photo_failed_receive">photo could not be received</string>
     <string name="photo_failed_ask_again">photo could not be received. Ask %1$s to send it again.</string>
     <string name="photo_failed_space_full">a photo from %1$s was not taken: photo space full. Delete photos in Settings.</string>
@@ -30,7 +35,9 @@
     <string name="photo_notice_from" tools:ignore="PluralsCandidate">%1$s from %2$s</string>
     <string name="photo_retry">Retry</string>
     <string name="photo_preview_details" tools:ignore="PluralsCandidate">About %1$s. Location and other details are removed.</string>
-    <string name="photo_preview_waits_near">Photos go only nearby. It waits until you are near %1$s.</string>
+    <string name="photo_preview_waits_near">It waits until you are near %1$s.</string>
+    <string name="photo_preview_internet">It goes over the internet if you are not near %1$s.</string>
+    <string name="photo_preview_waits_off">It waits until you are near %1$s, or turn on Internet.</string>
     <string name="photo_send">Send</string>
     <string name="photo_cancel">Cancel</string>
     <string name="photo_save_to_gallery">Save to gallery</string>
@@ -98,4 +105,16 @@
     <string name="photo_colour_red">Red</string>
     <string name="photo_colour_orange">Orange</string>
     <string name="photo_colour_blue">Blue</string>
+    <string name="photo_shapes">Shapes</string>
+    <string name="photo_shapes_desc">Draw a shape on photo</string>
+    <string name="photo_shape_arrow">Arrow</string>
+    <string name="photo_shape_arrow_desc">Arrow shape</string>
+    <string name="photo_shape_circle">Circle</string>
+    <string name="photo_shape_circle_desc">Circle or oval shape</string>
+    <string name="photo_shape_box">Box</string>
+    <string name="photo_shape_box_desc">Box shape</string>
+    <string name="photo_mirror">Mirror</string>
+    <string name="photo_mirror_desc">Mirror photo left to right</string>
+    <string name="photo_straighten_desc">Straighten angle</string>
+    <string name="photo_angle_reset_desc">Reset angle to 0 degrees, now %1$s</string>
 </resources>

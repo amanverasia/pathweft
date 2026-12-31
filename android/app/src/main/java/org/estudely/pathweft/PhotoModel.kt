@@ -1,6 +1,7 @@
 package org.estudely.pathweft
 
 import android.content.res.Resources
+import org.json.JSONObject
 import java.util.Base64
 import java.util.Locale
 
@@ -19,7 +20,10 @@ internal enum class PhotoStatus {
 }
 
 /** One recipient of an own group item (`item_recipients`): the personal words for that member. */
-internal data class PhotoMember(val member: String, val state: String, val reason: String?, val progress: Int = 0)
+internal data class PhotoMember(
+    val member: String, val state: String, val reason: String?, val progress: Int = 0,
+    val store: String? = null, val over: String? = null,
+)
 
 /** The `item_can_send` answer (contract): which kinds this node takes, and whether this chat may send one now. */
 internal data class ItemCanSend(
@@ -61,6 +65,12 @@ internal data class PhotoItem(
     val sentAtMs: Long = 0,
     /** The row's `thumbnail_ready`: no picture bytes may be read before it is true (point 9). */
     val thumbnailReady: Boolean = true,
+    /** Stored-copy stage from the row (`waiting`, `uploading`, `stored`, `downloading`), null when nearby only. */
+    val store: String? = null,
+    /** How an arrived photo came (`internet`), null for nearby or when absent. */
+    val over: String? = null,
+    /** True when Internet is usable for photos now (state `on`); used for the waiting words. */
+    val internetOn: Boolean = false,
 ) {
     val key: String get() = "photo:$id"
     val clampedPercent: Int get() = percent.coerceIn(0, 100)
@@ -70,9 +80,12 @@ internal data class PhotoItem(
 
 /** The words of the photo screens, from `res/values/photos.xml`. */
 internal enum class PhotoMsg {
-    ADD_PHOTO, SENDING, WAITS_NEAR_YOU, WAITS_NEAR_EACH_OTHER, SENT, SENT_TO_N_OF_M, NOT_SENT_NO_ROOM,
-    NOT_SENT_ROOM_FULL_FOR_YOU, NOT_SENT_AFTER_7_DAYS, NOT_SENT, RECEIVING, PAUSED_OUT_OF_REACH, RECEIVED,
-    FAILED_RECEIVE, FAILED_ASK_AGAIN, FAILED_SPACE_FULL, QUEUE_FULL, SPACE_FULL, CANNOT_SHOW, RETRY, PREVIEW_DETAILS, PREVIEW_WAITS_NEAR, SEND, CANCEL, COULD_NOT_SAVE, COULD_NOT_DELETE,
+    ADD_PHOTO, SENDING, SENDING_INTERNET, WAITS_NEAR_YOU, WAITS_NEAR_EACH_OTHER, WAITING_TO_SEND, WAITING_PHONE,
+    SENT, SENT_TO_N_OF_M, NOT_SENT_NO_ROOM,
+    NOT_SENT_ROOM_FULL_FOR_YOU, NOT_SENT_AFTER_7_DAYS, NOT_SENT, RECEIVING, RECEIVING_INTERNET, PAUSED_OUT_OF_REACH,
+    RECEIVED, RECEIVED_INTERNET,
+    FAILED_RECEIVE, FAILED_ASK_AGAIN, FAILED_SPACE_FULL, QUEUE_FULL, SPACE_FULL, CANNOT_SHOW, RETRY, PREVIEW_DETAILS,
+    PREVIEW_INTERNET, PREVIEW_WAITS_OFF, PREVIEW_WAITS_NEAR, SEND, CANCEL, COULD_NOT_SAVE, COULD_NOT_DELETE,
     SAVE_TO_GALLERY, SAVED_TO_GALLERY, DELETE, DELETE_ASK_TITLE, DELETE_ASK_BODY, CLOSE, ZOOM,
     SPACE_USED, DELETE_ALL_PHOTOS, DELETE_ALL_ASK, PHOTOS_DELETED, TOO_LARGE, NOT_A_PHOTO,
     DESC_PHOTO_FROM, DESC_PHOTO_TO_SENDING, DESC_PHOTO_TO, DESC_PHOTO_RECEIVING, OPEN_PHOTO,
@@ -81,8 +94,11 @@ internal enum class PhotoMsg {
 internal val PHOTO_STRINGS: Map<PhotoMsg, Int> = mapOf(
     PhotoMsg.ADD_PHOTO to R.string.photo_add,
     PhotoMsg.SENDING to R.string.photo_sending,
+    PhotoMsg.SENDING_INTERNET to R.string.photo_sending_internet,
     PhotoMsg.WAITS_NEAR_YOU to R.string.photo_waits_near_you,
     PhotoMsg.WAITS_NEAR_EACH_OTHER to R.string.photo_waits_near_each_other,
+    PhotoMsg.WAITING_TO_SEND to R.string.photo_waiting_to_send,
+    PhotoMsg.WAITING_PHONE to R.string.photo_waiting_phone,
     PhotoMsg.SENT to R.string.photo_sent,
     PhotoMsg.SENT_TO_N_OF_M to R.string.photo_sent_to_n_of_m,
     PhotoMsg.NOT_SENT to R.string.photo_not_sent,
@@ -96,12 +112,16 @@ internal val PHOTO_STRINGS: Map<PhotoMsg, Int> = mapOf(
     PhotoMsg.NOT_SENT_ROOM_FULL_FOR_YOU to R.string.photo_not_sent_room_full_for_you,
     PhotoMsg.NOT_SENT_AFTER_7_DAYS to R.string.photo_not_sent_after_7_days,
     PhotoMsg.RECEIVING to R.string.photo_receiving,
+    PhotoMsg.RECEIVING_INTERNET to R.string.photo_receiving_internet,
     PhotoMsg.PAUSED_OUT_OF_REACH to R.string.photo_paused_out_of_reach,
     PhotoMsg.RECEIVED to R.string.photo_received,
+    PhotoMsg.RECEIVED_INTERNET to R.string.photo_received_internet,
     PhotoMsg.FAILED_RECEIVE to R.string.photo_failed_receive,
     PhotoMsg.CANNOT_SHOW to R.string.photo_cannot_show,
     PhotoMsg.RETRY to R.string.photo_retry,
     PhotoMsg.PREVIEW_DETAILS to R.string.photo_preview_details,
+    PhotoMsg.PREVIEW_INTERNET to R.string.photo_preview_internet,
+    PhotoMsg.PREVIEW_WAITS_OFF to R.string.photo_preview_waits_off,
     PhotoMsg.PREVIEW_WAITS_NEAR to R.string.photo_preview_waits_near,
     PhotoMsg.SEND to R.string.photo_send,
     PhotoMsg.CANCEL to R.string.photo_cancel,
@@ -163,21 +183,40 @@ internal object PhotoModel {
             }
         }
 
+    /** Group photo member lines: the saved name, else the same short ID the chat title uses. */
+    fun namedMembers(members: List<PhotoMember>, names: Map<String, String>): List<PhotoMember> =
+        members.map { it.copy(member = ChatModel.name(it.member, names[it.member])) }
+
     /**
      * The status line under the photo (section 7). For a group photo the sender's own bubble says the short words;
      * [PhotoItem.memberLines] carry each member's line for the details.
      */
     fun statusLine(item: PhotoItem, texts: PhotoTexts): String = when (item.status) {
-        PhotoStatus.SENDING -> texts.text(PhotoMsg.SENDING, item.clampedPercent)
-        PhotoStatus.WAITING_NEAR -> texts.text(PhotoMsg.WAITS_NEAR_EACH_OTHER)
+        PhotoStatus.SENDING ->
+            if (photoGoesOverInternet(item) && item.store == "uploading") texts.text(PhotoMsg.SENDING_INTERNET)
+            else texts.text(PhotoMsg.SENDING, item.clampedPercent)
+        PhotoStatus.WAITING_NEAR -> when {
+            photoGoesOverInternet(item) && item.store == "stored" -> texts.text(PhotoMsg.WAITING_PHONE, item.peerName)
+            photoGoesOverInternet(item) && item.store == "uploading" -> texts.text(PhotoMsg.SENDING_INTERNET)
+            photoGoesOverInternet(item) -> texts.text(PhotoMsg.WAITING_TO_SEND)
+            else -> texts.text(PhotoMsg.WAITS_NEAR_EACH_OTHER)
+        }
         PhotoStatus.SENT -> if (item.recipientsTotal > 0 && item.sentCount in 0 until item.recipientsTotal)
             texts.text(PhotoMsg.SENT_TO_N_OF_M, item.sentCount, item.recipientsTotal) else texts.text(PhotoMsg.SENT)
         PhotoStatus.NOT_SENT_NO_ROOM -> texts.text(PhotoMsg.NOT_SENT_NO_ROOM, item.peerName)
         PhotoStatus.NOT_SENT_EXPIRED -> texts.text(PhotoMsg.NOT_SENT_AFTER_7_DAYS)
         PhotoStatus.NOT_SENT_REFUSED -> texts.text(PhotoMsg.NOT_SENT)
-        PhotoStatus.RECEIVING -> texts.text(PhotoMsg.RECEIVING, item.clampedPercent)
-        PhotoStatus.PAUSED_OUT_OF_REACH -> texts.text(PhotoMsg.PAUSED_OUT_OF_REACH, item.peerName)
-        PhotoStatus.RECEIVED -> texts.text(PhotoMsg.RECEIVED)
+        PhotoStatus.RECEIVING ->
+            if (item.kind == "photo" && item.store in setOf("waiting", "downloading"))
+                texts.text(PhotoMsg.RECEIVING_INTERNET)
+            else texts.text(PhotoMsg.RECEIVING, item.clampedPercent)
+        PhotoStatus.PAUSED_OUT_OF_REACH ->
+            if (item.kind == "photo" && item.store in setOf("waiting", "downloading"))
+                texts.text(PhotoMsg.RECEIVING_INTERNET)
+            else texts.text(PhotoMsg.PAUSED_OUT_OF_REACH, item.peerName)
+        PhotoStatus.RECEIVED ->
+            if (item.kind == "photo" && item.over == "internet") texts.text(PhotoMsg.RECEIVED_INTERNET)
+            else texts.text(PhotoMsg.RECEIVED)
         PhotoStatus.FAILED_RECEIVE -> texts.text(PhotoMsg.FAILED_RECEIVE)
         PhotoStatus.FAILED_ASK_AGAIN -> texts.text(PhotoMsg.FAILED_ASK_AGAIN, item.peerName)
         PhotoStatus.FAILED_SPACE_FULL -> texts.text(PhotoMsg.FAILED_SPACE_FULL, item.peerName)
@@ -207,11 +246,19 @@ internal object PhotoModel {
     private fun upperFirst(text: String): String = text.replaceFirstChar { it.uppercase(Locale.ENGLISH) }
 
     /** One recipient's line in a group photo's details, with the personal words for that member. */
-    fun memberLine(member: PhotoMember, texts: PhotoTexts): String {
+    fun memberLine(member: PhotoMember, texts: PhotoTexts, internetOn: Boolean = false, kind: String = "photo"): String {
         val name = member.member
+        val memberInternet = kind == "photo" && (internetOn || member.store != null)
         val line = when (member.state) {
-            "sending" -> "$name: ${texts.text(PhotoMsg.SENDING, member.progress.coerceIn(0, 100))}"
-            "waiting" -> "$name: ${texts.text(PhotoMsg.WAITS_NEAR_EACH_OTHER)}"
+            "sending" ->
+                if (memberInternet && member.store == "uploading") "$name: ${texts.text(PhotoMsg.SENDING_INTERNET)}"
+                else "$name: ${texts.text(PhotoMsg.SENDING, member.progress.coerceIn(0, 100))}"
+            "waiting" -> when {
+                memberInternet && member.store == "stored" -> "$name: ${texts.text(PhotoMsg.WAITING_PHONE, name)}"
+                memberInternet && member.store == "uploading" -> "$name: ${texts.text(PhotoMsg.SENDING_INTERNET)}"
+                memberInternet -> "$name: ${texts.text(PhotoMsg.WAITING_TO_SEND)}"
+                else -> "$name: ${texts.text(PhotoMsg.WAITS_NEAR_EACH_OTHER)}"
+            }
             "sent", "received" -> "$name: ${texts.text(PhotoMsg.SENT)}"
             "failed" -> when (member.reason) {
                 "no_room" -> "$name: ${texts.text(PhotoMsg.NOT_SENT_NO_ROOM, name)}"
@@ -290,9 +337,60 @@ internal object PhotoModel {
     fun previewDetails(bytes: Int, texts: PhotoTexts): String =
         texts.text(PhotoMsg.PREVIEW_DETAILS, sizeWords(bytes))
 
-    /** "Photos go only nearby. It waits until you are near Ali." Shown before sending with no nearby route. */
-    fun previewWaitsNear(peerName: String, texts: PhotoTexts): String =
-        texts.text(PhotoMsg.PREVIEW_WAITS_NEAR, peerName)
+    /** How photos can travel right now, for the page before sending. */
+    enum class PhotoNet { ONLINE, OFF, WAITING }
+
+    /** The photo preview's Internet case: on and usable, off, or on but not usable now (roaming, no network). */
+    fun netMode(model: InternetModel): PhotoNet = when {
+        model.state == "on" -> PhotoNet.ONLINE
+        !model.enabled || model.state in setOf("off", "stopped", "needs_enrollment") -> PhotoNet.OFF
+        else -> PhotoNet.WAITING
+    }
+
+    /** True when this photo (not a voice message) can use the internet at all right now. */
+    private fun photoGoesOverInternet(item: PhotoItem): Boolean =
+        item.kind == "photo" && (item.internetOn || item.store != null)
+
+    /**
+     * The line before sending with no nearby route: goes over the internet, waits with Internet off, or
+     * waits nearby while Internet is on but not usable (roaming or no network).
+     */
+    fun previewWaitsNear(peerName: String, texts: PhotoTexts, net: PhotoNet = PhotoNet.WAITING): String =
+        when (net) {
+            PhotoNet.ONLINE -> texts.text(PhotoMsg.PREVIEW_INTERNET, peerName)
+            PhotoNet.OFF -> texts.text(PhotoMsg.PREVIEW_WAITS_OFF, peerName)
+            PhotoNet.WAITING -> texts.text(PhotoMsg.PREVIEW_WAITS_NEAR, peerName)
+        }
+
+    /** One item row from the node (`item_list`), including the stored-copy fields. Pure, so JVM tests parse rows. */
+    fun parseRow(row: JSONObject, peerId: String, internetOn: Boolean = false): PhotoItem {
+        val own = row.optBoolean("own", false)
+        val author = row.optString("author")
+        val store = row.optString("store").takeIf { it in setOf("waiting", "uploading", "stored", "downloading") }
+        val over = row.optString("over").takeIf { it == "internet" }
+        return PhotoItem(
+            id = row.optString("id"),
+            mine = own,
+            peerName = if (own) peerId else author,
+            status = statusFor(own, row.optString("state"), row.optString("reason").takeIf { it.isNotEmpty() }),
+            percent = row.optInt("progress", 0),
+            width = row.optInt("width", 0),
+            height = row.optInt("height", 0),
+            durationMs = row.optLong("duration_ms", 0),
+            bytesVersion = row.optLong("size", 0) * 31 + row.optLong("thumbnail_size", 0),
+            kind = row.optString("kind").ifEmpty { "photo" },
+            authorId = author,
+            retryFromNode = row.optBoolean("retry", false),
+            sentCount = row.optInt("recipients_sent", 0),
+            recipientsTotal = row.optInt("recipients_total", 0),
+            createdMs = row.optLong("created_ms", 0),
+            sentAtMs = row.optLong("sent_at_ms", 0),
+            thumbnailReady = row.optBoolean("thumbnail_ready", false),
+            store = store,
+            over = over,
+            internetOn = internetOn,
+        )
+    }
 
     /** Settings: "Photos use 3.2 MB on this phone" style words; 0 is "No photos" through the same resource. */
     fun spaceText(bytes: Long, texts: PhotoTexts): String =

@@ -2671,6 +2671,7 @@ dependencies = [
  "constant_time_eq 0.6.1",
  "futures-util",
  "hex",
+ "httparse",
  "libc",
  "pathweft-core",
  "rustls",
@@ -2678,9 +2679,26 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "uuid",
+ "webpki-roots 0.26.11",
  "zeroize",
+]
+
+[[package]]
+name = "pathweft-store"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "constant_time_eq 0.6.1",
+ "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rustix",
+ "sha2 0.10.9",
+ "tokio",
 ]
 
 [[package]]

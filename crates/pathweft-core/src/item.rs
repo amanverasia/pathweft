@@ -96,6 +96,49 @@ pub struct PhotoMeta {
     pub height: u32,
 }
 
+/// Where a stored copy of the sealed item lives (Decision 3, 6 and 8): only the object id and
+/// delete token, never a URL. Both are 32 lower-case hex digits from 16 random bytes; strict
+/// parsing like the other offer fields, and zero values are refused by validation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StorePlace {
+    #[serde(with = "hex16")]
+    pub object_id: [u8; 16],
+    #[serde(with = "hex16")]
+    pub delete_token: [u8; 16],
+}
+
+impl StorePlace {
+    pub fn validate(&self) -> Result<(), Error> {
+        if self.object_id == [0; 16] || self.delete_token == [0; 16] {
+            return Err(invalid("invalid item store place"));
+        }
+        Ok(())
+    }
+}
+
+mod hex16 {
+    use serde::{Deserialize, Deserializer, Serializer, de};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8; 16], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&hex::encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 16], D::Error> {
+        let text = String::deserialize(deserializer)?;
+        if text.len() != 32
+            || !text
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(de::Error::custom("expected 32 lowercase hex characters"));
+        }
+        let mut out = [0_u8; 16];
+        hex::decode_to_slice(&text, &mut out).map_err(de::Error::custom)?;
+        Ok(out)
+    }
+}
+
 /// Voice-only offer fields, nested like [`PhotoMeta`]: required for `voice`, forbidden for
 /// every other kind. A voice note has a waveform (the contract's voice `thumbnail`) instead of
 /// photo dimensions; its `duration_ms` and `codec` are top-level offer fields (below).
@@ -127,6 +170,9 @@ pub enum ItemRefuseReason {
     Blocked,
     TooLarge,
     Bad,
+    /// The stored copy is gone or damaged (404, wrong tag or hash): the sender may store a
+    /// fresh copy under the same key before the offer expires.
+    Gone,
 }
 
 /// Whether an `ItemWant` asks for pieces, reports completion, or refuses the item.
@@ -235,6 +281,7 @@ pub fn validate_item_offer(
     voice: Option<&VoiceMeta>,
     duration_ms: Option<u32>,
     codec: Option<ItemCodec>,
+    store: Option<&StorePlace>,
 ) -> Result<(), Error> {
     if item_id.is_nil() {
         return Err(invalid("nil item id"));
@@ -257,6 +304,9 @@ pub fn validate_item_offer(
     }
     if expiry_ms == 0 {
         return Err(invalid("invalid item expiry"));
+    }
+    if let Some(store) = store {
+        store.validate()?;
     }
     // `duration_ms` and `codec` are required for voice and refused for photo (the other way
     // round from `width`/`height`, which live in the photo metadata checked below).
@@ -769,6 +819,7 @@ mod tests {
                 } else {
                     None
                 },
+                None,
             )
         };
         assert!(ok(ItemKind::Photo, MAX_PHOTO_ITEM_BYTES, 69, Some(photo)).is_ok());
@@ -852,6 +903,7 @@ mod tests {
                 Some(&VoiceMeta { waveform_len }),
                 Some(5000),
                 Some(ItemCodec::AacLcMp4),
+                None,
             )
         };
         assert!(short_voice(16).is_ok());
@@ -871,7 +923,8 @@ mod tests {
                 None,
                 None,
                 None,
-                None
+                None,
+                None,
             )
             .is_err()
         );
@@ -888,7 +941,8 @@ mod tests {
                 None,
                 None,
                 None,
-                None
+                None,
+                None,
             )
             .is_err()
         );
@@ -905,7 +959,8 @@ mod tests {
                 None,
                 None,
                 None,
-                None
+                None,
+                None,
             )
             .is_err()
         );
@@ -922,7 +977,8 @@ mod tests {
                 None,
                 None,
                 None,
-                None
+                None,
+                None,
             )
             .is_err()
         );
@@ -939,7 +995,8 @@ mod tests {
                 None,
                 None,
                 None,
-                None
+                None,
+                None,
             )
             .is_err()
         );
@@ -956,7 +1013,8 @@ mod tests {
                 None,
                 None,
                 None,
-                None
+                None,
+                None,
             )
             .is_err()
         );
@@ -973,7 +1031,8 @@ mod tests {
                 None,
                 None,
                 None,
-                None
+                None,
+                None,
             )
             .is_err()
         );
@@ -990,7 +1049,8 @@ mod tests {
                 None,
                 None,
                 None,
-                None
+                None,
+                None,
             )
             .is_err()
         );
@@ -1110,6 +1170,7 @@ mod tests {
             voice: None,
             duration_ms: None,
             codec: None,
+            store: None,
         };
         let bytes = offer.to_bytes().unwrap();
         assert!(bytes.len() <= crate::MAX_INNER_BYTES);
@@ -1276,6 +1337,93 @@ mod tests {
             .validate()
             .is_err()
         );
+    }
+
+    #[test]
+    fn store_place_wire_is_strict_and_gone_is_known() {
+        let (item_id, key, count, total, hash, _) = fixed();
+        let make = |store: Option<StorePlace>| Inner::ItemOffer {
+            item_id,
+            item_kind: ItemKind::Photo,
+            group_id: None,
+            total_len: total,
+            piece_size: ITEM_PIECE_BYTES as u32,
+            piece_count: count,
+            hash,
+            expiry_ms: 1_800_000_000_000,
+            sent_at_ms: 0,
+            key,
+            photo: Some(PhotoMeta {
+                thumbnail_len: 10,
+                width: 1280,
+                height: 720,
+            }),
+            voice: None,
+            duration_ms: None,
+            codec: None,
+            store,
+        };
+        let place = StorePlace {
+            object_id: [0x11; 16],
+            delete_token: [0x22; 16],
+        };
+        let offer = make(Some(place));
+        let bytes = offer.to_bytes().unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            value["store"],
+            serde_json::json!({
+                "object_id": "11111111111111111111111111111111",
+                "delete_token": "22222222222222222222222222222222",
+            })
+        );
+        assert!(value["store"].get("url").is_none());
+        assert_eq!(Inner::from_bytes(&bytes).unwrap(), offer);
+        // A 0.3.31 offer has no store part and still reads.
+        let legacy = make(None);
+        let mut legacy_json = serde_json::to_value(&legacy).unwrap();
+        legacy_json.as_object_mut().unwrap().remove("store");
+        legacy_json["version"] = serde_json::json!(crate::FORMAT);
+        assert_eq!(
+            Inner::from_bytes(&serde_json::to_vec(&legacy_json).unwrap()).unwrap(),
+            legacy
+        );
+        // Strict store parsing: no URL or extra field, lower-case 32 hex only, non-zero values.
+        for mutate in [
+            serde_json::json!({"object_id": "11111111111111111111111111111111", "delete_token": "22222222222222222222222222222222", "url": "https://store.pathweft.com"}),
+            serde_json::json!({"object_id": "11111111111111111111111111111111"}),
+            serde_json::json!({"object_id": "11111111111111111111111111111111", "delete_token": "22222222222222222222222222222222", "extra": 1}),
+            serde_json::json!({"object_id": "1111111111111111111111111111111A", "delete_token": "22222222222222222222222222222222"}),
+            serde_json::json!({"object_id": "11", "delete_token": "22222222222222222222222222222222"}),
+            serde_json::json!({"object_id": "zz111111111111111111111111111111", "delete_token": "22222222222222222222222222222222"}),
+        ] {
+            let mut bad = value.clone();
+            bad["store"] = mutate;
+            assert!(serde_json::from_slice::<Inner>(&serde_json::to_vec(&bad).unwrap()).is_err());
+        }
+        for place in [
+            StorePlace {
+                object_id: [0; 16],
+                delete_token: [1; 16],
+            },
+            StorePlace {
+                object_id: [1; 16],
+                delete_token: [0; 16],
+            },
+        ] {
+            assert!(make(Some(place)).to_bytes().is_err());
+        }
+        // The refusal reason for a gone or damaged stored copy is on the wire as `gone`.
+        let refused = Inner::ItemWant {
+            item_id,
+            status: ItemWantStatus::Refused,
+            ranges: Vec::new(),
+            reason: Some(ItemRefuseReason::Gone),
+        };
+        let bytes = refused.to_bytes().unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["reason"], serde_json::json!("gone"));
+        assert_eq!(Inner::from_bytes(&bytes).unwrap(), refused);
     }
 
     fn payload_data(payload: &Payload) -> String {

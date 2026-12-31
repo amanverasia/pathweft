@@ -15,8 +15,8 @@ import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 
-/** The page tools used with the photo: none, pen, hide brush, hide box, or moving/sizing selected text. */
-internal enum class PhotoTool { NONE, PEN, HIDE_PAINT, HIDE_BOX, TEXT }
+/** The page tools used with the photo: none, pen, shapes, hide brush, hide box, or moving/sizing selected text. */
+internal enum class PhotoTool { NONE, PEN, SHAPES, HIDE_PAINT, HIDE_BOX, TEXT }
 
 /*
  * The dark photo area of the send page: the whole picture fitted inside the free space, never cropped and never
@@ -66,7 +66,14 @@ internal class PhotoStageView(context: Context) : View(context) {
             }
         }
     var drawColor: PhotoInk = PhotoInk.RED
+        set(value) { field = value }
     var drawWidth: PhotoStrokeWidth = PhotoStrokeWidth.THICK
+        set(value) { field = value }
+    var shapeKind: PhotoShape = PhotoShape.ARROW
+        set(value) { field = value }
+    /** Strong grid over the whole picture while the straighten slider is being dragged. */
+    var straightenGuide: Boolean = false
+        set(value) { if (field != value) { field = value; invalidate() } }
     var selectedText: Int? = null
         set(value) { field = value; invalidate() }
     var textPreview: PhotoOp.Text? = null
@@ -112,6 +119,8 @@ internal class PhotoStageView(context: Context) : View(context) {
     private var draftOp: PhotoOp? = null
     private val strokePoints = mutableListOf<PhotoPoint>()
     private var boxStart: PhotoPoint? = null
+    private var shapeStart: PhotoPoint? = null
+    private var shapeStartOut: PhotoPoint? = null
     private var lastViewX = 0f
     private var lastViewY = 0f
     private var textGestureStart: PhotoOp.Text? = null
@@ -178,7 +187,21 @@ internal class PhotoStageView(context: Context) : View(context) {
         if (cropMode) {
             val rect = cropRect
             if (rect != null) drawCrop(canvas, fit, rect)
+            if (straightenGuide) drawStraightenGrid(canvas, fit)
         }
+    }
+
+    private fun drawStraightenGrid(canvas: Canvas, fit: PhotoRect) {
+        val l = fit.left.toFloat(); val t = fit.top.toFloat()
+        val r = fit.right.toFloat(); val b = fit.bottom.toFloat()
+        gridPaint.alpha = 210
+        for (i in 1..2) {
+            val x = l + (r - l) * i / 3f
+            val y = t + (b - t) * i / 3f
+            canvas.drawLine(x, t, x, b, gridPaint)
+            canvas.drawLine(l, y, r, y, gridPaint)
+        }
+        gridPaint.alpha = 130
     }
 
     private fun drawOperations(canvas: Canvas, fit: PhotoRect) {
@@ -265,6 +288,8 @@ internal class PhotoStageView(context: Context) : View(context) {
         draftOp = null
         strokePoints.clear()
         boxStart = null
+        shapeStart = null
+        shapeStartOut = null
         textGestureStart = null
         pinchActive = false
         pinchStartText = null
@@ -277,6 +302,16 @@ internal class PhotoStageView(context: Context) : View(context) {
         if (fit.width <= 0.0 || fit.height <= 0.0) return null
         return PhotoGeometry.viewToSource(
             x.toDouble(), y.toDouble(), fit, photoW, photoH, transform, sourceW, sourceH, clampToPhoto,
+        )
+    }
+
+    /** A touch point in output pixels (what the person sees), clamped to the picture when asked. */
+    private fun pointOutput(x: Float, y: Float, clampToPhoto: Boolean): PhotoPoint? {
+        if (sourceW <= 0 || sourceH <= 0 || photoW <= 0.0 || photoH <= 0.0) return null
+        val fit = fitRect()
+        if (fit.width <= 0.0 || fit.height <= 0.0) return null
+        return PhotoGeometry.viewToOutput(
+            x.toDouble(), y.toDouble(), fit, photoW, photoH, clampToPhoto,
         )
     }
 
@@ -316,7 +351,7 @@ internal class PhotoStageView(context: Context) : View(context) {
         if (tool == PhotoTool.NONE) return false
         when (tool) {
             PhotoTool.TEXT -> return onTextTouch(event)
-            PhotoTool.PEN, PhotoTool.HIDE_PAINT, PhotoTool.HIDE_BOX -> return onDrawTouch(event)
+            PhotoTool.PEN, PhotoTool.SHAPES, PhotoTool.HIDE_PAINT, PhotoTool.HIDE_BOX -> return onDrawTouch(event)
             else -> return false
         }
     }
@@ -324,21 +359,33 @@ internal class PhotoStageView(context: Context) : View(context) {
     private fun onDrawTouch(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                val point = pointSource(event.x, event.y, clampToPhoto = true) ?: return false
-                parent?.requestDisallowInterceptTouchEvent(true)
                 if (tool == PhotoTool.HIDE_BOX) {
+                    val point = pointOutput(event.x, event.y, clampToPhoto = true) ?: return false
+                    parent?.requestDisallowInterceptTouchEvent(true)
                     boxStart = point
                     draftOp = null
+                } else if (tool == PhotoTool.SHAPES && shapeKind != PhotoShape.ARROW) {
+                    val point = pointOutput(event.x, event.y, clampToPhoto = true) ?: return false
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                    shapeStartOut = point
+                    draftOp = null
                 } else {
-                    strokePoints.clear()
-                    strokePoints += point
-                    draftOp = if (tool == PhotoTool.PEN) {
-                        PhotoOp.Draw(strokePoints, drawColor, drawWidth)
+                    val point = pointSource(event.x, event.y, clampToPhoto = true) ?: return false
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                    if (tool == PhotoTool.SHAPES) {
+                        shapeStart = point
+                        draftOp = null
                     } else {
-                        PhotoOp.HidePaint(
-                            strokePoints,
-                            PhotoGeometry.hideBrushWidth(sourceW.toDouble(), sourceH.toDouble()),
-                        )
+                        strokePoints.clear()
+                        strokePoints += point
+                        draftOp = if (tool == PhotoTool.PEN) {
+                            PhotoOp.Draw(strokePoints, drawColor, drawWidth)
+                        } else {
+                            PhotoOp.HidePaint(
+                                strokePoints,
+                                PhotoGeometry.hideBrushWidth(sourceW.toDouble(), sourceH.toDouble()),
+                            )
+                        }
                     }
                 }
                 invalidate()
@@ -348,9 +395,30 @@ internal class PhotoStageView(context: Context) : View(context) {
                 val start = boxStart
                 if (tool == PhotoTool.HIDE_BOX) {
                     if (start == null) return false
-                    val point = pointSource(event.x, event.y, clampToPhoto = true) ?: return false
-                    val rect = PhotoGeometry.hideBoxFrom(start, point, sourceW.toDouble(), sourceH.toDouble())
-                    draftOp = rect?.let { PhotoOp.HideBox(it) }
+                    val point = pointOutput(event.x, event.y, clampToPhoto = true) ?: return false
+                    draftOp = PhotoGeometry.hideBoxFromOutputDrag(
+                        start, point, photoW, photoH, sourceW, sourceH, transform,
+                    )
+                    invalidate()
+                    return true
+                }
+                if (tool == PhotoTool.SHAPES) {
+                    val widthPx = PhotoGeometry.strokeWidthPx(drawWidth, sourceW.toDouble(), sourceH.toDouble())
+                    if (shapeKind == PhotoShape.ARROW) {
+                        val startSource = shapeStart ?: return false
+                        val point = pointSource(event.x, event.y, clampToPhoto = true) ?: return false
+                        draftOp = PhotoGeometry.shapeFrom(
+                            PhotoShape.ARROW, startSource, point, sourceW.toDouble(), sourceH.toDouble(),
+                            widthPx, drawColor, drawWidth,
+                        )
+                    } else {
+                        val startOut = shapeStartOut ?: return false
+                        val point = pointOutput(event.x, event.y, clampToPhoto = true) ?: return false
+                        draftOp = PhotoGeometry.shapeFromOutputDrag(
+                            shapeKind, startOut, point, photoW, photoH, sourceW, sourceH, transform,
+                            widthPx, drawColor, drawWidth,
+                        )
+                    }
                     invalidate()
                     return true
                 }
@@ -374,6 +442,7 @@ internal class PhotoStageView(context: Context) : View(context) {
                 parent?.requestDisallowInterceptTouchEvent(false)
                 val op: PhotoOp? = when (tool) {
                     PhotoTool.HIDE_BOX -> (draftOp as? PhotoOp.HideBox)
+                    PhotoTool.SHAPES -> (draftOp as? PhotoOp.Shape)
                     PhotoTool.PEN -> if (strokePoints.isNotEmpty()) {
                         PhotoOp.Draw(strokePoints.toList(), drawColor, drawWidth)
                     } else null

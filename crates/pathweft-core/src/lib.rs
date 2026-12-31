@@ -53,9 +53,10 @@ pub use item::{
     MAX_OFFER_DURATION_GROUP_MS, MAX_OFFER_DURATION_PERSONAL_MS, MAX_PHOTO_DIMENSION_PX,
     MAX_PHOTO_ITEM_BYTES, MAX_PHOTO_THUMBNAIL_BYTES, MAX_VOICE_DURATION_MS, MAX_VOICE_ITEM_BYTES,
     MAX_VOICE_WAVEFORM_BYTES, MIN_VOICE_DURATION_MS, MIN_VOICE_WAVEFORM_BYTES, PhotoMeta,
-    PieceRange, VoiceMeta, decode_item_piece, encode_item_piece, expected_piece_len, item_hash,
-    item_piece_ad, item_piece_nonce, missing_item_ranges, open_item_piece, seal_item_piece,
-    validate_item_offer, validate_item_offer_expiry, validate_item_ranges, validate_item_want,
+    PieceRange, StorePlace, VoiceMeta, decode_item_piece, encode_item_piece, expected_piece_len,
+    item_hash, item_piece_ad, item_piece_nonce, missing_item_ranges, open_item_piece,
+    seal_item_piece, validate_item_offer, validate_item_offer_expiry, validate_item_ranges,
+    validate_item_want,
 };
 pub use scoped_group::{ScopedGroup, ScopedGroupKind};
 pub use secure::{

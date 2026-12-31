@@ -43,12 +43,14 @@ internal object PhotoRender {
         }
     }
 
-    /** The whole turned picture (no crop), scaled down to at most [targetLongSide] for the crop tool. */
-    fun renderPreviewFull(source: Bitmap, turns: Int, targetLongSide: Int): Bitmap? {
+    /** The whole oriented picture (turns, mirror, straighten; no crop), scaled for the crop tool. */
+    fun renderPreviewFull(source: Bitmap, transform: PhotoTransform, targetLongSide: Int): Bitmap? {
         if (source.isRecycled) return null
         val longSide = maxOf(source.width, source.height).toDouble()
         val scale = if (longSide > 0.0) min(1.0, targetLongSide / longSide) else 1.0
-        val state = PhotoEditState(PhotoTransform(turns = turns, crop = null))
-        return render(source, state, scale)
+        val full = transform.copy(
+            turns = transform.normalizedTurns, crop = null, straighten = transform.normalizedStraighten,
+        )
+        return render(source, PhotoEditState(full), scale)
     }
 }

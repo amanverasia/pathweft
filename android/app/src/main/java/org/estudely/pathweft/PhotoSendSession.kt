@@ -23,6 +23,7 @@ internal class PhotoSendSession(
     val peerName: String,
     val nearby: Boolean,
     typeface: Typeface,
+    val internetNet: PhotoModel.PhotoNet = PhotoModel.PhotoNet.WAITING,
 ) {
     val sourceW: Int get() = source.width
     val sourceH: Int get() = source.height
@@ -58,7 +59,9 @@ internal class PhotoSendSession(
 
     fun clearFailure() { lastFailure = null }
 
-    private fun canonical(transform: PhotoTransform) = PhotoTransform(transform.normalizedTurns, transform.crop)
+    private fun canonical(transform: PhotoTransform) = PhotoTransform(
+        transform.normalizedTurns, transform.crop, transform.mirror, transform.normalizedStraighten,
+    )
 
     /** Main thread: one undoable step (rotate, crop done, a new operation, a text change). */
     fun commit(newState: PhotoEditState) {
@@ -117,7 +120,10 @@ internal class PhotoSendSession(
         var newBase: PreparedPhoto = cachedBase
         var newBaseTransform: PhotoTransform = oldBaseTransform
         if (wantBase) {
-            val baseResult: PhotoPrepResult = if (wantedTransform.turns == 0 && wantedTransform.crop == null) {
+            val baseResult: PhotoPrepResult = if (
+                wantedTransform.turns == 0 && wantedTransform.crop == null &&
+                !wantedTransform.mirror && wantedTransform.straighten == 0.0
+            ) {
                 PhotoPrepResult.Ready(initial)
             } else {
                 renderAndEncode(PhotoEditState(wantedTransform, emptyList()))
@@ -190,8 +196,8 @@ internal class PhotoSendSession(
         }
     }
 
-    /** The full turned picture for the crop tool, scaled to the screen; delivered on the main thread. */
-    fun fullPreview(turns: Int, targetLongSide: Int, deliver: (Bitmap?) -> Unit) {
+    /** The whole oriented picture for the crop tool, scaled to the screen; delivered on the main thread. */
+    fun fullPreview(transform: PhotoTransform, targetLongSide: Int, deliver: (Bitmap?) -> Unit) {
         val token: Int
         synchronized(lock) {
             if (released) {
@@ -202,11 +208,10 @@ internal class PhotoSendSession(
             token = previewGeneration
         }
         executor.execute {
-            if (released) {
-                main.post { deliver(null) }
-                return@execute
-            }
-            val bitmap = PhotoRender.renderPreviewFull(source, turns, targetLongSide)
+            // A fast slider drag queues several previews; drop the old ones before spending time rendering them.
+            val stale = synchronized(lock) { released || token != previewGeneration }
+            if (stale) return@execute
+            val bitmap = PhotoRender.renderPreviewFull(source, transform, targetLongSide)
             main.post {
                 val active: Boolean
                 synchronized(lock) { active = !released && token == previewGeneration }

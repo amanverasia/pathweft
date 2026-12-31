@@ -208,9 +208,7 @@ class GroupChatActivity : Activity() {
                 var named = PhotoModel.namedPhotos(listOf(item), title(), names).single()
                 if (named.mine && named.recipientsTotal > 0) {
                     val members = try { node.recipients(named.id) } catch (_: Exception) { emptyList() }
-                    named = named.copy(members = members.map { member ->
-                        member.copy(member = names[member.member] ?: member.member)
-                    })
+                    named = named.copy(members = PhotoModel.namedMembers(members, names))
                 }
                 named
             }.sortedBy { it.createdMs }
@@ -1259,7 +1257,8 @@ class GroupChatActivity : Activity() {
         }
         if (PhotoFlow.onPickResult(this, code, resultCode, data,
                 peerName = title() ?: ChatModel.name(key.id, null),
-                nearby = itemCanSend?.let { if (key.group) it.membersNearby > 0 else it.nearby } == true)) return
+                nearby = itemCanSend?.let { if (key.group) it.membersNearby > 0 else it.nearby } == true,
+                internetNet = PhotoModel.netMode(NodeController.internet))) return
         if (code == PhotoFlow.REQUEST_SEND) {
             PhotoFlow.takeSendResult(resultCode, data)?.let { sendPrepared(it) }
         }

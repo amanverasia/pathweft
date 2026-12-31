@@ -14,9 +14,9 @@ class TermsTest {
     }
 
     @Test fun everybodyWhoAgreedBeforeIsAskedOnceMore() {
-        assertEquals(4, Terms.VERSION)
-        for (old in 0..3) assertFalse("agreed $old", Terms.covers(old))
-        assertTrue(Terms.covers(4))
+        assertEquals(5, Terms.VERSION)
+        for (old in 0..4) assertFalse("agreed $old", Terms.covers(old))
+        assertTrue(Terms.covers(5))
     }
 
     /** Saved 0 (never agreed, or withdrawn) is not an older agreement; the current one is not older. */
@@ -25,8 +25,9 @@ class TermsTest {
         assertTrue(Terms.agreedToOlder(1))
         assertTrue(Terms.agreedToOlder(2))
         assertTrue("0.3.24 and 0.3.25 (D-128)", Terms.agreedToOlder(3))
-        assertFalse("current version", Terms.agreedToOlder(4))
-        assertFalse("newer version", Terms.agreedToOlder(5))
+        assertTrue("0.3.26 to 0.3.32 (photo store)", Terms.agreedToOlder(4))
+        assertFalse("current version", Terms.agreedToOlder(5))
+        assertFalse("newer version", Terms.agreedToOlder(6))
     }
 
     /**

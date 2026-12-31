@@ -149,7 +149,7 @@ internal class PhotoBubbleRow(
         val line = PhotoModel.bubbleLine(photo.photo, texts, times, System.currentTimeMillis(), ResourceChatTexts(resources))
         if (status.text.toString() != line) status.text = line
         status.visibility = VISIBLE
-        val memberText = photo.photo.members.joinToString("\n") { PhotoModel.memberLine(it, texts) }
+        val memberText = photo.photo.members.joinToString("\n") { PhotoModel.memberLine(it, texts, photo.photo.internetOn, photo.photo.kind) }
         if (memberText.isEmpty()) members.visibility = GONE else {
             members.visibility = VISIBLE
             if (members.text.toString() != memberText) members.text = memberText

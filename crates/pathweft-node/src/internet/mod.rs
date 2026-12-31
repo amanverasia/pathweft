@@ -23,4 +23,5 @@ pub mod bindings;
 pub mod descriptors;
 pub mod invites;
 pub mod offers;
+pub mod photo_store;
 pub mod transport_store;

@@ -5,7 +5,7 @@
 use crate::{
     AppChannel, Error, FORMAT, GroupMessageCopy, GroupMessageReceipt, GroupMsgHave, GroupMsgSync,
     GroupMsgWant, ItemCodec, ItemKind, ItemRefuseReason, ItemWantStatus, MAX_TEXT_BYTES, NodeId,
-    Payload, PhotoMeta, PieceRange, VoiceMeta, ratchet::Header,
+    Payload, PhotoMeta, PieceRange, StorePlace, VoiceMeta, ratchet::Header,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
@@ -333,6 +333,9 @@ pub enum Inner {
         duration_ms: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         codec: Option<ItemCodec>,
+        /// Stored-copy place for the internet path (never a URL). Nearby offers carry none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        store: Option<StorePlace>,
     },
     /// Which pieces of an item are still missing, or `done`, or a refusal with its reason.
     /// Never stored and never receipted, like `SessionAck`. Ranges are half-open
@@ -483,6 +486,7 @@ impl Inner {
                 voice,
                 duration_ms,
                 codec,
+                store,
                 ..
             } => {
                 return crate::item::validate_item_offer(
@@ -498,6 +502,7 @@ impl Inner {
                     voice.as_ref(),
                     *duration_ms,
                     *codec,
+                    store.as_ref(),
                 );
             }
             Inner::ItemWant {

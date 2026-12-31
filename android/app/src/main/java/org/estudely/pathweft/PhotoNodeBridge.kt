@@ -189,40 +189,17 @@ internal object PhotoNodeBridge : PhotoNode {
         if (answer.has("total")) totals = totals + ((if (group) "g:" else "p:") + peerId to answer.optInt("total"))
         val rows = answer.optJSONArray("items") ?: return emptyList()
         val items = mutableListOf<PhotoItem>()
+        val internetOn = PhotoModel.netMode(NodeController.internet) == PhotoModel.PhotoNet.ONLINE
         for (index in 0 until rows.length()) {
             val row = rows.optJSONObject(index) ?: continue
             if (!isPhotoItemRow(row)) continue
-            items += parseItem(row, peerId)
+            items += PhotoModel.parseRow(row, peerId, internetOn)
         }
         return items.asReversed()
     }
 
     override fun totalPhotos(peerId: String, group: Boolean): Int =
         totals[(if (group) "g:" else "p:") + peerId] ?: -1
-
-    private fun parseItem(row: JSONObject, peerId: String): PhotoItem {
-        val own = row.optBoolean("own", false)
-        val author = row.optString("author")
-        return PhotoItem(
-            id = row.optString("id"),
-            mine = own,
-            peerName = if (own) peerId else author,
-            status = PhotoModel.statusFor(own, row.optString("state"), row.optString("reason").takeIf { it.isNotEmpty() }),
-            percent = row.optInt("progress", 0),
-            width = row.optInt("width", 0),
-            height = row.optInt("height", 0),
-            durationMs = row.optLong("duration_ms", 0),
-            bytesVersion = row.optLong("size", 0) * 31 + row.optLong("thumbnail_size", 0),
-            kind = row.optString("kind").ifEmpty { "photo" },
-            authorId = author,
-            retryFromNode = row.optBoolean("retry", false),
-            sentCount = row.optInt("recipients_sent", 0),
-            recipientsTotal = row.optInt("recipients_total", 0),
-            createdMs = row.optLong("created_ms", 0),
-            sentAtMs = row.optLong("sent_at_ms", 0),
-            thumbnailReady = row.optBoolean("thumbnail_ready", false),
-        )
-    }
 
     override fun recipients(itemId: String): List<PhotoMember> {
         if (!mayCall()) return emptyList()
@@ -234,6 +211,8 @@ internal object PhotoNodeBridge : PhotoNode {
             else PhotoMember(
                 row.optString("member"), row.optString("state"),
                 row.optString("reason").takeIf { it.isNotEmpty() }, row.optInt("progress", 0),
+                row.optString("store").takeIf { it in setOf("waiting", "uploading", "stored", "downloading") },
+                row.optString("over").takeIf { it == "internet" },
             )
         }
     }

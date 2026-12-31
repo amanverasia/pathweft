@@ -670,6 +670,7 @@ async fn third_offer_from_one_sender_waits_for_a_place() {
             voice: None,
             duration_ms: None,
             codec: None,
+            store: None,
         };
         let sessions = a.node().state.sessions.as_ref().unwrap();
         let sealed = {
@@ -1388,6 +1389,7 @@ fn offer(wire: Uuid, item: &[u8], hash: [u8; 32], expires_in_days: u64) -> Inner
         voice: None,
         duration_ms: None,
         codec: None,
+        store: None,
     }
 }
 
@@ -2029,6 +2031,7 @@ async fn a_preview_that_is_not_a_plain_jpeg_is_not_handed_out() {
             key: [7; 32],
             created_ms: now,
             sent_at_ms: now,
+            store: None,
         })
         .await
         .unwrap();

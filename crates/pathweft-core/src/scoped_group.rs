@@ -419,6 +419,7 @@ mod tests {
             voice: None,
             duration_ms: None,
             codec: None,
+            store: None,
         };
         let verify = |inner: &Inner| wrapper.verify_inner(&inner.to_bytes().unwrap());
         assert!(verify(&offer(Some(group))).is_ok());

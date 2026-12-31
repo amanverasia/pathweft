@@ -1818,6 +1818,7 @@ impl State {
                 voice,
                 duration_ms,
                 codec,
+                store,
             } => {
                 self.item_offer_received(
                     key,
@@ -1838,6 +1839,7 @@ impl State {
                         voice,
                         duration_ms,
                         codec,
+                        store,
                     },
                 )
                 .await;

@@ -43,9 +43,11 @@ class PhotoModelTest {
     private fun item(
         status: PhotoStatus, mine: Boolean = true, percent: Int = 0, peer: String = "Ali",
         sentCount: Int = 0, recipientsTotal: Int = 0, retry: Boolean = false, kind: String = "photo",
+        store: String? = null, over: String? = null, internetOn: Boolean = false,
     ) = PhotoItem(
         "id1", mine, peer, status, percent, 800, 600, kind = kind, retryFromNode = retry,
         sentCount = sentCount, recipientsTotal = recipientsTotal,
+        store = store, over = over, internetOn = internetOn,
     )
 
     @Test fun everyContractRowMapsToItsStatus() {
@@ -152,6 +154,18 @@ class PhotoModelTest {
         assertEquals("Mina: not sent", PhotoModel.memberLine(PhotoMember("Mina", "failed", "refused"), texts))
         assertEquals("Jo: not sent: no room on Jo’s phone", PhotoModel.memberLine(PhotoMember("Jo", "failed", "no_room"), texts))
         assertEquals("Sam: sending 40%", PhotoModel.memberLine(PhotoMember("Sam", "sending", null, 40), texts))
+    }
+
+    @Test fun groupMemberWithoutNameUsesTheChatTitleShortForm() {
+        val id = "d4603d76a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6fc83"
+        val named = PhotoModel.namedMembers(listOf(
+            PhotoMember(id, "sent", null, 100),
+            PhotoMember("key-ravi", "sent", null, 100),
+        ), mapOf("key-ravi" to "Ravi"))
+        assertEquals(ChatModel.name(id, null), named[0].member)
+        assertEquals("d4603d76a1b2…", named[0].member)
+        assertEquals("Ravi", named[1].member)
+        assertEquals("${named[0].member}: delivered", PhotoModel.memberLine(named[0], texts))
     }
 
     @Test fun talkBackAndAnnouncements() {
@@ -264,13 +278,160 @@ class PhotoModelTest {
             PhotoModel.previewDetails(180 * 1024, texts),
         )
         assertEquals(
-            "Photos go only nearby. It waits until you are near Ali.",
-            PhotoModel.previewWaitsNear("Ali", texts),
+            "It goes over the internet if you are not near Ali.",
+            PhotoModel.previewWaitsNear("Ali", texts, PhotoModel.PhotoNet.ONLINE),
         )
+        assertEquals(
+            "It waits until you are near Ali, or turn on Internet.",
+            PhotoModel.previewWaitsNear("Ali", texts, PhotoModel.PhotoNet.OFF),
+        )
+        assertEquals(
+            "It waits until you are near Ali.",
+            PhotoModel.previewWaitsNear("Ali", texts, PhotoModel.PhotoNet.WAITING),
+        )
+        assertEquals(PhotoModel.PhotoNet.ONLINE, PhotoModel.netMode(InternetModel(JSONObject().put("enabled", true).put("state", "on"))))
+        assertEquals(PhotoModel.PhotoNet.OFF, PhotoModel.netMode(InternetModel(JSONObject().put("enabled", false).put("state", "off"))))
+        assertEquals(PhotoModel.PhotoNet.OFF, PhotoModel.netMode(InternetModel(JSONObject())))
+        assertEquals(PhotoModel.PhotoNet.WAITING, PhotoModel.netMode(InternetModel(
+            JSONObject().put("enabled", true).put("state", "waiting_network").put("network", JSONObject().put("reason", "roaming")))))
+        assertEquals(PhotoModel.PhotoNet.WAITING, PhotoModel.netMode(InternetModel(
+            JSONObject().put("enabled", true).put("state", "checking"))))
         assertEquals("Photos use 0 B on this phone.", PhotoModel.spaceText(0, texts))
         assertEquals("3.2 MB", PhotoModel.sizeWords(3_355_443))
         assertEquals("512 B", PhotoModel.sizeWords(512))
         assertEquals("2 KB", PhotoModel.sizeWords(2048))
+    }
+
+    @Test fun storeAndInternetWordsForOwnPhotos() {
+        // Internet on: waiting before the store copy or a retry, uploading, then stored.
+        assertEquals("waits to send",
+            PhotoModel.statusLine(item(PhotoStatus.WAITING_NEAR, internetOn = true), texts))
+        assertEquals("sending over the internet",
+            PhotoModel.statusLine(item(PhotoStatus.WAITING_NEAR, store = "uploading"), texts))
+        assertEquals("sending over the internet",
+            PhotoModel.statusLine(item(PhotoStatus.SENDING, store = "uploading", percent = 40), texts))
+        assertEquals("waiting for Ali’s phone",
+            PhotoModel.statusLine(item(PhotoStatus.WAITING_NEAR, store = "stored"), texts))
+        // A stored copy can be fetched any time: no "near" words.
+        assertEquals("waiting for Ali’s phone",
+            PhotoModel.statusLine(item(PhotoStatus.WAITING_NEAR, store = "stored", internetOn = true), texts))
+        // Voice messages stay nearby only, even with Internet on.
+        assertEquals("waits until you are near each other",
+            PhotoModel.statusLine(item(PhotoStatus.WAITING_NEAR, kind = "voice", internetOn = true), texts))
+        // Internet off or not usable now (roaming, no network): today's waiting words.
+        assertEquals("waits until you are near each other",
+            PhotoModel.statusLine(item(PhotoStatus.WAITING_NEAR, internetOn = false), texts))
+        assertEquals("sending 40%",
+            PhotoModel.statusLine(item(PhotoStatus.SENDING, percent = 40), texts))
+    }
+
+    @Test fun storeAndInternetWordsForIncomingPhotos() {
+        assertEquals("receiving over the internet",
+            PhotoModel.statusLine(item(PhotoStatus.RECEIVING, mine = false, percent = 30, store = "downloading"), texts))
+        // A stored copy accepted but not being fetched now: not "Ali out of reach".
+        assertEquals("receiving over the internet",
+            PhotoModel.statusLine(item(PhotoStatus.PAUSED_OUT_OF_REACH, mine = false, store = "waiting"), texts))
+        assertEquals("receiving over the internet",
+            PhotoModel.statusLine(item(PhotoStatus.PAUSED_OUT_OF_REACH, mine = false, store = "downloading"), texts))
+        assertEquals("paused: Ali is out of reach",
+            PhotoModel.statusLine(item(PhotoStatus.PAUSED_OUT_OF_REACH, mine = false), texts))
+        assertEquals("received over the internet",
+            PhotoModel.statusLine(item(PhotoStatus.RECEIVED, mine = false, over = "internet"), texts))
+        assertEquals("received", PhotoModel.statusLine(item(PhotoStatus.RECEIVED, mine = false), texts))
+        // Voice stays nearby and has no internet arrival words.
+        assertEquals("receiving 30%",
+            PhotoModel.statusLine(item(PhotoStatus.RECEIVING, mine = false, percent = 30, kind = "voice"), texts))
+        assertEquals("received",
+            PhotoModel.statusLine(item(PhotoStatus.RECEIVED, mine = false, kind = "voice", over = "internet"), texts))
+    }
+
+    @Test fun groupWordingStaysRightOverTheInternet() {
+        // Direct and group both keep "delivered to N of M"; a store upload does not change it.
+        assertEquals("delivered to 2 of 5",
+            PhotoModel.statusLine(item(PhotoStatus.SENT, sentCount = 2, recipientsTotal = 5, store = "stored", internetOn = true), texts))
+        assertEquals("delivered",
+            PhotoModel.statusLine(item(PhotoStatus.SENT, sentCount = 5, recipientsTotal = 5), texts))
+        assertEquals("delivered",
+            PhotoModel.statusLine(item(PhotoStatus.SENT, sentCount = 1, recipientsTotal = 1), texts))
+        assertEquals("delivered",
+            PhotoModel.statusLine(item(PhotoStatus.SENT, mine = false, over = "internet"), texts))
+        assertEquals("Ali: waits to send",
+            PhotoModel.memberLine(PhotoMember("Ali", "waiting", null, 0), texts, internetOn = true))
+        assertEquals("Ali: waits to send",
+            PhotoModel.memberLine(PhotoMember("Ali", "waiting", null, 0, store = "waiting"), texts))
+        assertEquals("Ali: waits until you are near each other",
+            PhotoModel.memberLine(PhotoMember("Ali", "waiting", null, 0), texts))
+        assertEquals("Ali: waits until you are near each other",
+            PhotoModel.memberLine(PhotoMember("Ali", "waiting", null, 0), texts, internetOn = true, kind = "voice"))
+        assertEquals("Ali: sending over the internet",
+            PhotoModel.memberLine(PhotoMember("Ali", "sending", null, 40, store = "uploading"), texts))
+        assertEquals("Ali: waiting for Ali’s phone",
+            PhotoModel.memberLine(PhotoMember("Ali", "waiting", null, 0, store = "stored"), texts))
+        assertEquals("Ali: delivered", PhotoModel.memberLine(PhotoMember("Ali", "sent", null, 100), texts))
+    }
+
+    @Test fun storeFieldsParsedFromTheNodeRow() {
+        val sentStored = PhotoModel.parseRow(JSONObject()
+            .put("id", "p1").put("kind", "photo").put("own", true).put("author", "me")
+            .put("state", "waiting").put("store", "stored").put("recipients_total", 1), "Ali", internetOn = true)
+        assertEquals("stored", sentStored.store)
+        assertNull(sentStored.over)
+        assertEquals("waiting for Ali’s phone", PhotoModel.statusLine(sentStored, texts))
+        val sentUploading = PhotoModel.parseRow(JSONObject()
+            .put("id", "p2").put("kind", "photo").put("own", true)
+            .put("state", "waiting").put("store", "uploading"), "Ali", internetOn = true)
+        assertEquals("sending over the internet", PhotoModel.statusLine(sentUploading, texts))
+        val nearbyWaiting = PhotoModel.parseRow(JSONObject()
+            .put("id", "p3").put("kind", "photo").put("own", true).put("state", "waiting"), "Ali", internetOn = false)
+        assertNull(nearbyWaiting.store)
+        assertEquals("waits until you are near each other", PhotoModel.statusLine(nearbyWaiting, texts))
+        val internetWaiting = PhotoModel.parseRow(JSONObject()
+            .put("id", "p4").put("kind", "photo").put("own", true).put("state", "waiting"), "Ali", internetOn = true)
+        assertEquals("waits to send", PhotoModel.statusLine(internetWaiting, texts))
+        val downloading = PhotoModel.parseRow(JSONObject()
+            .put("id", "p5").put("kind", "photo").put("own", false).put("author", "ali")
+            .put("state", "paused").put("store", "downloading"), "Ali")
+        assertEquals("downloading", downloading.store)
+        assertEquals("receiving over the internet", PhotoModel.statusLine(downloading, texts))
+        val receivedInternet = PhotoModel.parseRow(JSONObject()
+            .put("id", "p6").put("kind", "photo").put("own", false).put("author", "ali")
+            .put("state", "received").put("over", "internet"), "Ali")
+        assertEquals("internet", receivedInternet.over)
+        assertEquals("received over the internet", PhotoModel.statusLine(receivedInternet, texts))
+        val receivedNear = PhotoModel.parseRow(JSONObject()
+            .put("id", "p7").put("kind", "photo").put("own", false).put("author", "ali")
+            .put("state", "received"), "Ali")
+        assertNull(receivedNear.over)
+        assertEquals("received", PhotoModel.statusLine(receivedNear, texts))
+        // Unknown values are ignored, never shown raw.
+        val odd = PhotoModel.parseRow(JSONObject()
+            .put("id", "p8").put("kind", "photo").put("own", false).put("state", "received")
+            .put("over", "store").put("store", "secret-token"), "Ali")
+        assertNull(odd.store)
+        assertNull(odd.over)
+        assertEquals("received", PhotoModel.statusLine(odd, texts))
+    }
+
+    @Test fun bubbleLineShowsInternetWordsAfterTheTime() {
+        val times = ChatTimes(ZoneId.of("UTC"), Locale.ENGLISH, true)
+        val now = Instant.parse("2026-12-30T12:00:00Z").toEpochMilli()
+        val ten = Instant.parse("2026-12-30T10:00:00Z").toEpochMilli()
+        fun timed(status: PhotoStatus, mine: Boolean, store: String? = null, over: String? = null, internetOn: Boolean = false) =
+            item(status, mine = mine, store = store, over = over, internetOn = internetOn)
+                .copy(sentAtMs = ten, createdMs = ten)
+        assertEquals("10:00, sending over the internet",
+            PhotoModel.bubbleLine(timed(PhotoStatus.WAITING_NEAR, true, store = "uploading"), texts, times, now, ChatXmlTexts))
+        assertEquals("10:00, waiting for Ali’s phone",
+            PhotoModel.bubbleLine(timed(PhotoStatus.WAITING_NEAR, true, store = "stored"), texts, times, now, ChatXmlTexts))
+        assertEquals("10:00, waits to send",
+            PhotoModel.bubbleLine(timed(PhotoStatus.WAITING_NEAR, true, internetOn = true), texts, times, now, ChatXmlTexts))
+        assertEquals("10:00, receiving over the internet",
+            PhotoModel.bubbleLine(timed(PhotoStatus.RECEIVING, false, store = "downloading"), texts, times, now, ChatXmlTexts))
+        assertEquals("10:00, received over the internet",
+            PhotoModel.bubbleLine(timed(PhotoStatus.RECEIVED, false, over = "internet"), texts, times, now, ChatXmlTexts))
+        assertEquals("10:00, arrived 10:05, received over the internet",
+            PhotoModel.bubbleLine(timed(PhotoStatus.RECEIVED, false, over = "internet").copy(createdMs = ten + 300_000L),
+                texts, times, now, ChatXmlTexts))
     }
 
     @Test fun everyPhotoTextIsInTheResourceFile() {

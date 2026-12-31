@@ -3342,6 +3342,7 @@ async fn item_offer_and_want_are_ignored_without_rejection() {
         voice: None,
         duration_ms: None,
         codec: None,
+        store: None,
     };
     let want = Inner::ItemWant {
         item_id,

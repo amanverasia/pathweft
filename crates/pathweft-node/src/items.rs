@@ -288,6 +288,8 @@ pub(crate) struct OutgoingRow {
     pub(crate) state: OutgoingState,
     pub(crate) pieces_sent: u32,
     progress_reported: u8,
+    /// Stored-copy place for the internet path (E-134), if this row uses it.
+    pub(crate) store: Option<StoreRef>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -313,10 +315,16 @@ pub(crate) struct IncomingRow {
     pub(crate) completed_ms: Option<u64>,
     pub(crate) failed_at_ms: Option<u64>,
     /// Trusted time of the last new piece (or of the offer); 0 once ended.
-    piece_ms: u64,
+    pub(crate) piece_ms: u64,
     progress_reported: u8,
     /// Pieces in `received` not yet in a saved index (memory only, never persisted).
     uncommitted: u32,
+    /// Stored-copy place for the internet path (E-134), if this row waits on one.
+    pub(crate) store: Option<IncomingStoreRef>,
+    /// How many stored places this item has had (max [`MAX_INCOMING_STORE_PLACES`]).
+    pub(crate) store_places: u8,
+    /// True when the item was completed from a stored copy (E-134).
+    pub(crate) store_received: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -387,6 +395,8 @@ pub(crate) struct AcceptIncoming {
     pub(crate) key: [u8; 32],
     pub(crate) created_ms: u64,
     pub(crate) sent_at_ms: u64,
+    /// Stored-copy place when the offer carried one (E-134).
+    pub(crate) store: Option<pathweft_core::StorePlace>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -447,6 +457,8 @@ pub(crate) struct StoreSnapshot {
     pub(crate) skipped_rows: usize,
     pub(crate) rows: Vec<Row>,
     pub(crate) deleted: Vec<Tombstone>,
+    /// Stored objects still to delete (E-134).
+    pub(crate) store_deletes: Vec<PendingDelete>,
     pub(crate) space: SpaceSnapshot,
     pub(crate) per_kind: Vec<(ItemKind, u64, usize)>,
 }
@@ -478,6 +490,126 @@ pub(crate) struct DeleteOutcome {
     pub(crate) count: usize,
     pub(crate) revision: u64,
     pub(crate) found: bool,
+}
+
+/// Stored-copy reference of one outgoing recipient (E-134). The whole index is sealed at rest;
+/// the object id and delete token are never exposed in events, status or errors. The node saves
+/// this row before it starts the upload, so a crash can never leave an undeletable object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StoreRef {
+    #[serde(rename = "i", with = "hex16_store")]
+    pub(crate) object_id: [u8; 16],
+    #[serde(rename = "t", with = "hex16_store")]
+    pub(crate) delete_token: [u8; 16],
+    #[serde(rename = "u", default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) uploaded: bool,
+    /// Next upload/offer attempt, Unix milliseconds (the node's item clock).
+    #[serde(rename = "n", default, skip_serializing_if = "is_zero64")]
+    pub(crate) next_ms: u64,
+    #[serde(rename = "a", default, skip_serializing_if = "is_zero8")]
+    pub(crate) attempts: u8,
+    /// Fresh copies made after a `gone` refusal (max 3), durable so a restart cannot make more.
+    #[serde(rename = "c", default, skip_serializing_if = "is_zero8")]
+    pub(crate) copies: u8,
+    /// No more store copies: wait for a nearby route only (after 3 fresh copies were refused).
+    #[serde(rename = "x", default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) stopped: bool,
+}
+
+/// Incoming stored-copy place and retry state (E-134 receiving side). Sealed with the
+/// rest of the index; the object id and delete token are never exposed in row JSON.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct IncomingStoreRef {
+    #[serde(rename = "i", with = "hex16_store")]
+    pub(crate) object_id: [u8; 16],
+    #[serde(rename = "t", with = "hex16_store")]
+    pub(crate) delete_token: [u8; 16],
+    /// Next fetch attempt, Unix milliseconds (the node's store clock).
+    #[serde(rename = "n", default, skip_serializing_if = "is_zero64")]
+    pub(crate) next_ms: u64,
+    /// Last fetch attempt start, Unix milliseconds (rate limit for wake retries).
+    #[serde(rename = "l", default, skip_serializing_if = "is_zero64")]
+    pub(crate) last_ms: u64,
+    /// Consecutive offline/slow/bad-server failures.
+    #[serde(rename = "a", default, skip_serializing_if = "is_zero8")]
+    pub(crate) attempts: u8,
+    /// Not-found/wrong-bytes failures (0 or 1; the second refuses `gone`).
+    #[serde(rename = "b", default, skip_serializing_if = "is_zero8")]
+    pub(crate) bad_tries: u8,
+    /// A fetch is running now; shown as `"downloading"`.
+    #[serde(rename = "d", default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) downloading: bool,
+}
+
+/// The most stored places accepted for one incoming item before it comes only nearby.
+pub(crate) const MAX_INCOMING_STORE_PLACES: u8 = 4;
+
+/// Retry waits after an offline, slow or bad-server store fetch (the fifth and later use 6 h).
+pub(crate) const STORE_TRANSFER_RETRY_MS: [u64; 5] =
+    [30_000, 120_000, 600_000, 3_600_000, 21_600_000];
+/// A not-found/wrong-bytes store retry waits this long once before refusing `gone`.
+pub(crate) const STORE_BAD_RETRY_MS: u64 = 60_000;
+/// After policy refused a store fetch, look again after this long (no attempt counted).
+pub(crate) const STORE_POLICY_RETRY_MS: u64 = 60_000;
+/// Store DELETE retry waits: 1 min, 10 min, 1 h, 6 h.
+pub(crate) const STORE_DELETE_RETRY_MS: [u64; 4] = [60_000, 600_000, 3_600_000, 21_600_000];
+
+/// What a not-found/wrong-bytes failure did to the place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IncomingStoreBadOutcome {
+    /// First failure: keep the place, retry after 60 s.
+    Retry,
+    /// Second failure: the place was dropped and refused.
+    Dropped,
+}
+
+/// A stored object waiting for DELETE. Kept in the same sealed index as the rows so removing a
+/// row and queueing its deletion commit together. Given up after 8 days (the object expires on
+/// the server after 7 days anyway).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PendingDelete {
+    #[serde(rename = "i", with = "hex16_store")]
+    pub(crate) object_id: [u8; 16],
+    #[serde(rename = "t", with = "hex16_store")]
+    pub(crate) delete_token: [u8; 16],
+    /// Trusted time (see `TrustedClock`), persisted with the index.
+    #[serde(rename = "c")]
+    pub(crate) created_ms: u64,
+    #[serde(rename = "n", default, skip_serializing_if = "is_zero64")]
+    pub(crate) next_ms: u64,
+    #[serde(rename = "a", default, skip_serializing_if = "is_zero8")]
+    pub(crate) attempts: u8,
+}
+
+/// Bound on pending stored-object deletions held in the index. When full the oldest is dropped
+/// (its object expires on the server within 7 days regardless).
+pub(crate) const MAX_PENDING_STORE_DELETES: usize = 1024;
+/// Pending stored-object deletions are given up after this long (trusted time).
+pub(crate) const STORE_DELETE_GIVE_UP_MS: u64 = 8 * 24 * 60 * 60 * 1000;
+
+mod hex16_store {
+    use serde::{Deserialize, Deserializer, Serializer, de};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8; 16], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&hex::encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 16], D::Error> {
+        let text = String::deserialize(deserializer)?;
+        if text.len() != 32
+            || !text
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(de::Error::custom("expected 32 lowercase hex characters"));
+        }
+        let mut out = [0_u8; 16];
+        hex::decode_to_slice(&text, &mut out).map_err(de::Error::custom)?;
+        Ok(out)
+    }
 }
 
 /// What is kept of a deleted incoming item (sealed with the index).
@@ -576,6 +708,9 @@ struct IndexFile {
     rows: Vec<RowFile>,
     #[serde(rename = "x", skip_serializing_if = "Vec::is_empty")]
     deleted: Vec<Tombstone>,
+    /// Pending stored-object deletes (E-134); absent in files saved by 0.3.31.
+    #[serde(rename = "sd", default, skip_serializing_if = "Vec::is_empty")]
+    store_deletes: Vec<PendingDelete>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -643,6 +778,18 @@ struct RowFile {
     failed_at_ms: Option<u64>,
     #[serde(rename = "lp", default, skip_serializing_if = "is_zero64")]
     piece_ms: u64,
+    /// Stored-copy reference for an outgoing row (E-134); absent in 0.3.31 files.
+    #[serde(rename = "so", default, skip_serializing_if = "Option::is_none")]
+    store: Option<StoreRef>,
+    /// Stored-copy place for an incoming row (E-134); absent in 0.3.31 files.
+    #[serde(rename = "si", default, skip_serializing_if = "Option::is_none")]
+    incoming_store: Option<IncomingStoreRef>,
+    /// Places an incoming item has used (0..=4).
+    #[serde(rename = "sp", default, skip_serializing_if = "is_zero8")]
+    store_places: u8,
+    /// An incoming item arrived from a stored copy (E-134); absent in 0.3.31 files.
+    #[serde(rename = "sr", default, skip_serializing_if = "std::ops::Not::not")]
+    store_received: bool,
 }
 
 fn is_zero64(value: &u64) -> bool {
@@ -754,6 +901,10 @@ fn row_to_file(row: &Row) -> RowFile {
                 completed_ms: None,
                 failed_at_ms: None,
                 piece_ms: 0,
+                store: r.store,
+                incoming_store: None,
+                store_places: 0,
+                store_received: false,
             }
         }
         Row::Incoming(r) => {
@@ -797,6 +948,10 @@ fn row_to_file(row: &Row) -> RowFile {
                 completed_ms: r.completed_ms,
                 failed_at_ms: r.failed_at_ms,
                 piece_ms: r.piece_ms,
+                store: None,
+                incoming_store: r.store,
+                store_places: r.store_places,
+                store_received: r.store_received,
             }
         }
     }
@@ -826,6 +981,7 @@ fn check_row_shape(
         meta.voice().as_ref(),
         meta.duration_ms(),
         meta.codec(),
+        None,
     )
     .is_ok()
 }
@@ -871,6 +1027,13 @@ fn file_to_row(file: RowFile) -> Option<Row> {
             {
                 return None;
             }
+            if let Some(store) = &file.store
+                && (!state.is_waiting()
+                    || store.object_id == [0; 16]
+                    || store.delete_token == [0; 16])
+            {
+                return None;
+            }
             if state.is_ended() && file.key_sealed.is_some() {
                 return None;
             }
@@ -897,10 +1060,24 @@ fn file_to_row(file: RowFile) -> Option<Row> {
                 state,
                 pieces_sent: file.pieces_sent,
                 progress_reported: file.progress_reported,
+                store: file.store,
             }))
         }
         "incoming" => {
+            if file.store.is_some() || file.store_places > MAX_INCOMING_STORE_PLACES {
+                return None;
+            }
+            if let Some(store) = &file.incoming_store
+                && (store.object_id == [0; 16]
+                    || store.delete_token == [0; 16]
+                    || !IncomingState::decode(&file.state)?.is_incomplete())
+            {
+                return None;
+            }
             let state = IncomingState::decode(&file.state)?;
+            if file.store_received && state != IncomingState::Received {
+                return None;
+            }
             let received: Vec<PieceRange> = file
                 .received
                 .iter()
@@ -944,6 +1121,9 @@ fn file_to_row(file: RowFile) -> Option<Row> {
                 piece_ms: file.piece_ms,
                 progress_reported: file.progress_reported,
                 uncommitted: 0,
+                store: file.incoming_store,
+                store_places: file.store_places,
+                store_received: file.store_received,
             }))
         }
         _ => None,
@@ -1222,7 +1402,7 @@ static FAIL_INDEX_SAVE: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, us
     std::sync::OnceLock::new();
 
 #[cfg(test)]
-fn arm_fail_index_save(path: &Path, times: usize) {
+pub(crate) fn arm_fail_index_save(path: &Path, times: usize) {
     FAIL_INDEX_SAVE
         .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
         .lock()
@@ -1231,7 +1411,7 @@ fn arm_fail_index_save(path: &Path, times: usize) {
 }
 
 #[cfg(test)]
-fn disarm_fail_index_save(path: &Path) {
+pub(crate) fn disarm_fail_index_save(path: &Path) {
     if let Some(rows) = FAIL_INDEX_SAVE.get() {
         rows.lock().unwrap().remove(path);
     }
@@ -1435,6 +1615,8 @@ struct Worker {
     rows: Vec<Row>,
     /// Deleted incoming items, oldest deletion first.
     deleted: Vec<Tombstone>,
+    /// Pending stored-object deletes, oldest first (E-134).
+    store_deletes: Vec<PendingDelete>,
     moved_aside: Option<PathBuf>,
     /// Rows+revision as of the last successful index save, while pieces are accumulating
     /// toward the next batched save; restored if that save fails.
@@ -1581,6 +1763,7 @@ impl Worker {
             },
             rows: self.rows.iter().map(row_to_file).collect(),
             deleted: self.deleted.clone(),
+            store_deletes: self.store_deletes.clone(),
         };
         let plain = serde_json::to_vec(&file).map_err(|e| ItemStoreError::Io(e.to_string()))?;
         if plain.len() > INDEX_LIMIT {
@@ -1650,12 +1833,535 @@ impl Worker {
             skipped_rows: self.skipped_rows,
             rows: self.rows.clone(),
             deleted: self.deleted.clone(),
+            store_deletes: self.store_deletes.clone(),
             space: space_snapshot(&self.rows, &self.limits),
             per_kind: per_kind_map
                 .into_iter()
                 .map(|(k, (u, c))| (k, u, c))
                 .collect(),
         }
+    }
+
+    fn push_store_delete(&mut self, store: StoreRef, created_ms: u64) {
+        self.push_pending_delete(store.object_id, store.delete_token, created_ms);
+    }
+
+    fn push_incoming_store_delete(&mut self, store: IncomingStoreRef, created_ms: u64) {
+        self.push_pending_delete(store.object_id, store.delete_token, created_ms);
+    }
+
+    fn push_pending_delete(
+        &mut self,
+        object_id: [u8; 16],
+        delete_token: [u8; 16],
+        created_ms: u64,
+    ) {
+        if object_id == [0; 16]
+            || delete_token == [0; 16]
+            || self
+                .store_deletes
+                .iter()
+                .any(|old| old.object_id == object_id && old.delete_token == delete_token)
+        {
+            return;
+        }
+        while self.store_deletes.len() >= MAX_PENDING_STORE_DELETES {
+            self.store_deletes.remove(0);
+        }
+        self.store_deletes.push(PendingDelete {
+            object_id,
+            delete_token,
+            created_ms,
+            next_ms: 0,
+            attempts: 0,
+        });
+    }
+
+    fn set_incoming_store_place(
+        &mut self,
+        item_id: Uuid,
+        sender: NodeId,
+        object_id: [u8; 16],
+        delete_token: [u8; 16],
+        now_ms: u64,
+    ) -> ItemResult<u64> {
+        let saved_rows = self.rows.clone();
+        let saved_revision = self.revision;
+        let saved_store_deletes = self.store_deletes.clone();
+        let at = self
+            .incoming_index(&item_id)
+            .ok_or(ItemStoreError::NotFound)?;
+        let (previous, places) = match &self.rows[at] {
+            Row::Incoming(r) => {
+                if r.sender != sender || !r.state.is_incomplete() {
+                    return Err(ItemStoreError::NotReady);
+                }
+                (r.store, r.store_places)
+            }
+            Row::Outgoing(_) => return Err(ItemStoreError::NotFound),
+        };
+        if object_id == [0; 16] || delete_token == [0; 16] {
+            return Err(ItemStoreError::Invalid("invalid item store place"));
+        }
+        if previous
+            .is_some_and(|old| old.object_id == object_id && old.delete_token == delete_token)
+        {
+            return Ok(self.revision);
+        }
+        if places >= MAX_INCOMING_STORE_PLACES {
+            return Ok(self.revision);
+        }
+        let old = previous;
+        if let Row::Incoming(r) = &mut self.rows[at] {
+            r.store = Some(IncomingStoreRef {
+                object_id,
+                delete_token,
+                next_ms: 0,
+                last_ms: 0,
+                attempts: 0,
+                bad_tries: 0,
+                downloading: false,
+            });
+            r.store_places = places.saturating_add(1);
+        }
+        if let Some(old) = old {
+            self.push_incoming_store_delete(old, now_ms);
+        }
+        self.bump();
+        if let Err(error) = self.save_index() {
+            self.rows = saved_rows;
+            self.revision = saved_revision;
+            self.store_deletes = saved_store_deletes;
+            return Err(error);
+        }
+        self.clear_uncommitted();
+        self.pending_checkpoint = None;
+        Ok(self.revision)
+    }
+
+    fn begin_incoming_store_get(
+        &mut self,
+        item_id: Uuid,
+        object_id: [u8; 16],
+        now_ms: u64,
+    ) -> ItemResult<u64> {
+        let saved_rows = self.rows.clone();
+        let saved_revision = self.revision;
+        let at = self
+            .incoming_index(&item_id)
+            .ok_or(ItemStoreError::NotFound)?;
+        let mut changed = false;
+        if let Row::Incoming(r) = &mut self.rows[at] {
+            let Some(store) = &mut r.store else {
+                return Err(ItemStoreError::NotReady);
+            };
+            if !r.state.is_incomplete() || store.object_id != object_id {
+                return Err(ItemStoreError::NotReady);
+            }
+            if !store.downloading {
+                store.downloading = true;
+                changed = true;
+            }
+            if store.last_ms != now_ms {
+                store.last_ms = now_ms;
+                changed = true;
+            }
+        } else {
+            return Err(ItemStoreError::NotFound);
+        }
+        if !changed {
+            return Ok(self.revision);
+        }
+        self.bump();
+        if let Err(error) = self.save_index() {
+            self.rows = saved_rows;
+            self.revision = saved_revision;
+            return Err(error);
+        }
+        self.clear_uncommitted();
+        self.pending_checkpoint = None;
+        Ok(self.revision)
+    }
+
+    fn incoming_store_get_succeeded(
+        &mut self,
+        item_id: Uuid,
+        object_id: [u8; 16],
+        now_ms: u64,
+    ) -> ItemResult<u64> {
+        let saved_rows = self.rows.clone();
+        let saved_revision = self.revision;
+        let at = self
+            .incoming_index(&item_id)
+            .ok_or(ItemStoreError::NotFound)?;
+        let mut changed = false;
+        if let Row::Incoming(r) = &mut self.rows[at] {
+            let Some(store) = &mut r.store else {
+                return Err(ItemStoreError::NotReady);
+            };
+            if !r.state.is_incomplete() || store.object_id != object_id {
+                return Err(ItemStoreError::NotReady);
+            }
+            // bad_tries stays until the copy actually completes (or a new place
+            // replaces it): a fetched-but-wrong copy must not get endless retries.
+            if store.attempts != 0 || store.next_ms != 0 || store.last_ms != now_ms {
+                store.attempts = 0;
+                store.next_ms = 0;
+                store.last_ms = now_ms;
+                changed = true;
+            }
+        } else {
+            return Err(ItemStoreError::NotFound);
+        }
+        if !changed {
+            return Ok(self.revision);
+        }
+        self.bump();
+        if let Err(error) = self.save_index() {
+            self.rows = saved_rows;
+            self.revision = saved_revision;
+            return Err(error);
+        }
+        self.clear_uncommitted();
+        self.pending_checkpoint = None;
+        Ok(self.revision)
+    }
+
+    fn incoming_store_transient_failure(
+        &mut self,
+        item_id: Uuid,
+        object_id: [u8; 16],
+        now_ms: u64,
+    ) -> ItemResult<(u64, u8, u64)> {
+        let saved_rows = self.rows.clone();
+        let saved_revision = self.revision;
+        let at = self
+            .incoming_index(&item_id)
+            .ok_or(ItemStoreError::NotFound)?;
+        let mut result = None;
+        if let Row::Incoming(r) = &mut self.rows[at] {
+            let Some(store) = &mut r.store else {
+                return Err(ItemStoreError::NotReady);
+            };
+            if !r.state.is_incomplete() || store.object_id != object_id {
+                return Err(ItemStoreError::NotReady);
+            }
+            store.attempts = store.attempts.saturating_add(1);
+            store.next_ms = now_ms.saturating_add(
+                STORE_TRANSFER_RETRY_MS[usize::from(store.attempts.saturating_sub(1))
+                    .min(STORE_TRANSFER_RETRY_MS.len() - 1)],
+            );
+            store.last_ms = now_ms;
+            store.downloading = false;
+            result = Some((store.attempts, store.next_ms));
+        }
+        let Some((attempts, next_ms)) = result else {
+            return Err(ItemStoreError::NotFound);
+        };
+        self.bump();
+        if let Err(error) = self.save_index() {
+            self.rows = saved_rows;
+            self.revision = saved_revision;
+            return Err(error);
+        }
+        self.clear_uncommitted();
+        self.pending_checkpoint = None;
+        Ok((self.revision, attempts, next_ms))
+    }
+
+    fn incoming_store_not_allowed(
+        &mut self,
+        item_id: Uuid,
+        object_id: [u8; 16],
+        now_ms: u64,
+    ) -> ItemResult<u64> {
+        let saved_rows = self.rows.clone();
+        let saved_revision = self.revision;
+        let at = self
+            .incoming_index(&item_id)
+            .ok_or(ItemStoreError::NotFound)?;
+        if let Row::Incoming(r) = &mut self.rows[at] {
+            let Some(store) = &mut r.store else {
+                return Err(ItemStoreError::NotReady);
+            };
+            if !r.state.is_incomplete() || store.object_id != object_id {
+                return Err(ItemStoreError::NotReady);
+            }
+            store.downloading = false;
+            store.last_ms = now_ms;
+            store.next_ms = now_ms.saturating_add(STORE_POLICY_RETRY_MS);
+            // Not allowed by policy: no attempt is counted.
+        } else {
+            return Err(ItemStoreError::NotFound);
+        }
+        self.bump();
+        if let Err(error) = self.save_index() {
+            self.rows = saved_rows;
+            self.revision = saved_revision;
+            return Err(error);
+        }
+        self.clear_uncommitted();
+        self.pending_checkpoint = None;
+        Ok(self.revision)
+    }
+
+    fn incoming_store_bad_failure(
+        &mut self,
+        item_id: Uuid,
+        object_id: [u8; 16],
+        now_ms: u64,
+        queue_delete: bool,
+    ) -> ItemResult<(u64, IncomingStoreBadOutcome)> {
+        let saved_rows = self.rows.clone();
+        let saved_revision = self.revision;
+        let saved_store_deletes = self.store_deletes.clone();
+        let at = self
+            .incoming_index(&item_id)
+            .ok_or(ItemStoreError::NotFound)?;
+        let outcome = match &mut self.rows[at] {
+            Row::Incoming(r) => {
+                let Some(store) = &mut r.store else {
+                    return Err(ItemStoreError::NotReady);
+                };
+                if !r.state.is_incomplete() || store.object_id != object_id {
+                    return Err(ItemStoreError::NotReady);
+                }
+                // Every piece of a wrong copy is thrown away before the second try
+                // (and before falling back to nearby after the second).
+                r.received.clear();
+                r.uncommitted = 0;
+                r.progress_reported = 0;
+                r.piece_ms = now_ms;
+                if store.bad_tries == 0 {
+                    store.bad_tries = 1;
+                    store.attempts = 0;
+                    store.next_ms = now_ms.saturating_add(STORE_BAD_RETRY_MS);
+                    store.last_ms = now_ms;
+                    store.downloading = false;
+                    IncomingStoreBadOutcome::Retry
+                } else {
+                    let dropped = r.store.take();
+                    if queue_delete && let Some(store) = dropped {
+                        self.push_incoming_store_delete(store, now_ms);
+                    }
+                    IncomingStoreBadOutcome::Dropped
+                }
+            }
+            Row::Outgoing(_) => return Err(ItemStoreError::NotFound),
+        };
+        self.bump();
+        if let Err(error) = self.save_index() {
+            self.rows = saved_rows;
+            self.revision = saved_revision;
+            self.store_deletes = saved_store_deletes;
+            return Err(error);
+        }
+        self.clear_uncommitted();
+        self.pending_checkpoint = None;
+        // The wrong copy's part file goes too, after its row change is durable.
+        remove_quiet(&self.part_path(&item_id));
+        Ok((self.revision, outcome))
+    }
+
+    fn set_outgoing_store(
+        &mut self,
+        logical_id: Uuid,
+        recipient: NodeId,
+        store: Option<StoreRef>,
+    ) -> ItemResult<u64> {
+        let saved_rows = self.rows.clone();
+        let saved_revision = self.revision;
+        let saved_store_deletes = self.store_deletes.clone();
+        let mut found = false;
+        let mut changed = false;
+        let mut replaced: Vec<StoreRef> = Vec::new();
+        for row in &mut self.rows {
+            if let Row::Outgoing(r) = row
+                && r.logical_id == logical_id
+                && r.recipient == recipient
+            {
+                found = true;
+                if !r.state.is_waiting() {
+                    return Err(ItemStoreError::NotRetryable);
+                }
+                if r.store != store {
+                    if let Some(old) = r.store {
+                        let queue_old = match store {
+                            None => true,
+                            Some(new) => {
+                                old.object_id != new.object_id
+                                    || old.delete_token != new.delete_token
+                                    || (new.stopped && !old.stopped)
+                            }
+                        };
+                        if queue_old {
+                            replaced.push(old);
+                        }
+                    }
+                    r.store = store;
+                    changed = true;
+                }
+            }
+        }
+        if !found {
+            return Err(ItemStoreError::NotFound);
+        }
+        if !changed {
+            return Ok(self.revision);
+        }
+        let now = self.current_trusted();
+        for old in replaced {
+            self.push_store_delete(old, now);
+        }
+        self.bump();
+        if let Err(error) = self.save_index() {
+            self.rows = saved_rows;
+            self.revision = saved_revision;
+            self.store_deletes = saved_store_deletes;
+            return Err(error);
+        }
+        self.clear_uncommitted();
+        self.pending_checkpoint = None;
+        Ok(self.revision)
+    }
+
+    /// Compare-and-set the stored copy of a waiting outgoing row. Only changes the row
+    /// when its current object id is still `expected`; otherwise the stale update is
+    /// dropped and, when `queue_if_stale` is set, the object the work created is queued
+    /// for deletion. Returns false when the row was no longer the one the work started
+    /// with.
+    fn compare_and_set_outgoing_store(
+        &mut self,
+        logical_id: Uuid,
+        recipient: NodeId,
+        expected: Option<[u8; 16]>,
+        store: StoreRef,
+        queue_if_stale: bool,
+    ) -> ItemResult<bool> {
+        let saved_rows = self.rows.clone();
+        let saved_revision = self.revision;
+        let saved_store_deletes = self.store_deletes.clone();
+        let mut found = false;
+        let mut matches = false;
+        for row in &self.rows {
+            if let Row::Outgoing(r) = row
+                && r.logical_id == logical_id
+                && r.recipient == recipient
+            {
+                found = true;
+                matches = r.state.is_waiting() && r.store.map(|s| s.object_id) == expected;
+                break;
+            }
+        }
+        if !found || !matches {
+            if queue_if_stale {
+                let now = self.current_trusted();
+                self.push_store_delete(store, now);
+                self.bump();
+                if let Err(error) = self.save_index() {
+                    self.rows = saved_rows;
+                    self.revision = saved_revision;
+                    self.store_deletes = saved_store_deletes;
+                    return Err(error);
+                }
+                self.clear_uncommitted();
+                self.pending_checkpoint = None;
+            }
+            return Ok(false);
+        }
+        let mut replaced: Vec<StoreRef> = Vec::new();
+        let mut changed = false;
+        for row in &mut self.rows {
+            if let Row::Outgoing(r) = row
+                && r.logical_id == logical_id
+                && r.recipient == recipient
+            {
+                if r.store != Some(store) {
+                    if let Some(old) = r.store {
+                        let queue_old = old.object_id != store.object_id
+                            || old.delete_token != store.delete_token
+                            || (store.stopped && !old.stopped);
+                        if queue_old {
+                            replaced.push(old);
+                        }
+                    }
+                    r.store = Some(store);
+                    changed = true;
+                }
+                break;
+            }
+        }
+        if !changed {
+            return Ok(true);
+        }
+        let now = self.current_trusted();
+        for old in replaced {
+            self.push_store_delete(old, now);
+        }
+        self.bump();
+        if let Err(error) = self.save_index() {
+            self.rows = saved_rows;
+            self.revision = saved_revision;
+            self.store_deletes = saved_store_deletes;
+            return Err(error);
+        }
+        self.clear_uncommitted();
+        self.pending_checkpoint = None;
+        Ok(true)
+    }
+
+    fn store_delete_done(&mut self, object_id: [u8; 16]) -> ItemResult<u64> {
+        let saved_rows = self.rows.clone();
+        let saved_revision = self.revision;
+        let saved_store_deletes = self.store_deletes.clone();
+        let before = self.store_deletes.len();
+        self.store_deletes.retain(|d| d.object_id != object_id);
+        if self.store_deletes.len() == before {
+            return Ok(self.revision);
+        }
+        self.bump();
+        if let Err(error) = self.save_index() {
+            self.rows = saved_rows;
+            self.revision = saved_revision;
+            self.store_deletes = saved_store_deletes;
+            return Err(error);
+        }
+        self.clear_uncommitted();
+        self.pending_checkpoint = None;
+        Ok(self.revision)
+    }
+
+    fn reschedule_store_delete(
+        &mut self,
+        object_id: [u8; 16],
+        next_ms: u64,
+        attempts: u8,
+    ) -> ItemResult<u64> {
+        let saved_rows = self.rows.clone();
+        let saved_revision = self.revision;
+        let saved_store_deletes = self.store_deletes.clone();
+        let mut changed = false;
+        for delete in &mut self.store_deletes {
+            if delete.object_id == object_id {
+                delete.next_ms = next_ms;
+                delete.attempts = attempts;
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            return Ok(self.revision);
+        }
+        self.bump();
+        if let Err(error) = self.save_index() {
+            self.rows = saved_rows;
+            self.revision = saved_revision;
+            self.store_deletes = saved_store_deletes;
+            return Err(error);
+        }
+        self.clear_uncommitted();
+        self.pending_checkpoint = None;
+        Ok(self.revision)
     }
 
     fn incoming_index(&self, item_id: &Uuid) -> Option<usize> {
@@ -1674,6 +2380,15 @@ impl Worker {
     /// Mark an incoming row failed and clear its data references. The part file is
     /// deleted by the caller only after the index save that records this (finding F5).
     fn fail_incoming(&mut self, index: usize, reason: IncomingFailReason, now_ms: u64) {
+        let store = match &mut self.rows[index] {
+            Row::Incoming(row) => row.store.take(),
+            Row::Outgoing(_) => None,
+        };
+        if let Some(store) = store
+            && reason != IncomingFailReason::Stalled
+        {
+            self.push_incoming_store_delete(store, now_ms);
+        }
         if let Row::Incoming(row) = &mut self.rows[index] {
             row.key_sealed = None;
             row.received = Vec::new();
@@ -1692,6 +2407,7 @@ impl Worker {
     fn commit<T>(&mut self, change: impl FnOnce(&mut Self) -> ItemResult<T>) -> ItemResult<T> {
         let saved_rows = self.rows.clone();
         let saved_revision = self.revision;
+        let saved_store_deletes = self.store_deletes.clone();
         match change(self) {
             Ok(value) => {
                 if self.revision == saved_revision {
@@ -1700,6 +2416,7 @@ impl Worker {
                 if let Err(error) = self.save_index() {
                     self.rows = saved_rows;
                     self.revision = saved_revision;
+                    self.store_deletes = saved_store_deletes;
                     self.pending_file_deletes.clear();
                     return Err(error);
                 }
@@ -1710,6 +2427,7 @@ impl Worker {
             Err(error) => {
                 self.rows = saved_rows;
                 self.revision = saved_revision;
+                self.store_deletes = saved_store_deletes;
                 self.pending_file_deletes.clear();
                 Err(error)
             }
@@ -1865,6 +2583,7 @@ impl Worker {
             req.meta.voice().as_ref(),
             req.meta.duration_ms(),
             req.meta.codec(),
+            req.store.as_ref(),
         )
         .map_err(|_| ItemStoreError::TooLarge)?;
         // The sender's expiry may not claim an unlimited lifetime: at most 30 days for a
@@ -1972,6 +2691,9 @@ impl Worker {
                     piece_ms: 0,
                     progress_reported: 0,
                     uncommitted: 0,
+                    store: None,
+                    store_places: 0,
+                    store_received: false,
                 }));
                 this.prune_failed(req.sender);
                 this.bump();
@@ -2002,6 +2724,10 @@ impl Worker {
                 this.rows
                     .retain(|row| !matches!(row, Row::Incoming(r) if r.item_id == req.item_id));
             }
+            if let Some(place) = req.store {
+                this.store_deletes
+                    .retain(|delete| delete.object_id != place.object_id);
+            }
             if let Some((sender, item_id)) = quiet
                 && let Some(at) = this.incoming_index(&item_id)
             {
@@ -2029,6 +2755,17 @@ impl Worker {
                 piece_ms: trusted,
                 progress_reported: 0,
                 uncommitted: 0,
+                store: req.store.map(|place| IncomingStoreRef {
+                    object_id: place.object_id,
+                    delete_token: place.delete_token,
+                    next_ms: 0,
+                    last_ms: 0,
+                    attempts: 0,
+                    bad_tries: 0,
+                    downloading: false,
+                }),
+                store_places: u8::from(req.store.is_some()),
+                store_received: false,
             }));
             this.bump();
             Ok(this.revision)
@@ -2046,21 +2783,48 @@ impl Worker {
     }
 
     fn write_piece(&mut self, item_id: Uuid, index: u32, sealed: &[u8]) -> ItemResult<u64> {
+        self.write_piece_checked(item_id, index, sealed, None)
+    }
+
+    fn write_piece_store(
+        &mut self,
+        item_id: Uuid,
+        object_id: [u8; 16],
+        index: u32,
+        sealed: &[u8],
+    ) -> ItemResult<u64> {
+        self.write_piece_checked(item_id, index, sealed, Some(object_id))
+    }
+
+    fn write_piece_checked(
+        &mut self,
+        item_id: Uuid,
+        index: u32,
+        sealed: &[u8],
+        expected_object: Option<[u8; 16]>,
+    ) -> ItemResult<u64> {
         let at = self
             .incoming_index(&item_id)
             .ok_or(ItemStoreError::NotFound)?;
         let (key_sealed, total_len, _piece_size, piece_count, hash, already) = match &self.rows[at]
         {
-            Row::Incoming(r) if r.state.is_incomplete() => (
-                r.key_sealed.clone().ok_or(ItemStoreError::NotReady)?,
-                r.total_len,
-                r.piece_size,
-                r.piece_count,
-                r.hash,
-                r.received
-                    .iter()
-                    .any(|range| range.start <= index && index < range.end),
-            ),
+            Row::Incoming(r) if r.state.is_incomplete() => {
+                if let Some(object_id) = expected_object
+                    && r.store.is_none_or(|store| store.object_id != object_id)
+                {
+                    return Err(ItemStoreError::NotReady);
+                }
+                (
+                    r.key_sealed.clone().ok_or(ItemStoreError::NotReady)?,
+                    r.total_len,
+                    r.piece_size,
+                    r.piece_count,
+                    r.hash,
+                    r.received
+                        .iter()
+                        .any(|range| range.start <= index && index < range.end),
+                )
+            }
             _ => return Err(ItemStoreError::NotReady),
         };
         let key = self.open_key(&item_id, &key_sealed)?;
@@ -2130,13 +2894,38 @@ impl Worker {
     }
 
     fn complete_incoming(&mut self, item_id: Uuid, now_ms: u64) -> ItemResult<u64> {
+        self.complete_incoming_impl(item_id, now_ms, false, None)
+    }
+
+    fn complete_incoming_store(
+        &mut self,
+        item_id: Uuid,
+        object_id: [u8; 16],
+        now_ms: u64,
+    ) -> ItemResult<u64> {
+        self.complete_incoming_impl(item_id, now_ms, true, Some(object_id))
+    }
+
+    fn complete_incoming_impl(
+        &mut self,
+        item_id: Uuid,
+        now_ms: u64,
+        store_bad_keeps_row: bool,
+        expected_object: Option<[u8; 16]>,
+    ) -> ItemResult<u64> {
         let saved_rows = self.rows.clone();
         let saved_revision = self.revision;
+        let saved_store_deletes = self.store_deletes.clone();
         let at = self
             .incoming_index(&item_id)
             .ok_or(ItemStoreError::NotFound)?;
         let (key_sealed, total_len, piece_count, hash) = match &self.rows[at] {
             Row::Incoming(r) if r.state.is_incomplete() => {
+                if let Some(object_id) = expected_object
+                    && r.store.is_none_or(|store| store.object_id != object_id)
+                {
+                    return Err(ItemStoreError::NotReady);
+                }
                 if received_count(&r.received) != u32::from(r.piece_count) {
                     return Err(ItemStoreError::NotReady);
                 }
@@ -2161,16 +2950,20 @@ impl Worker {
         }
         let part = fs::read(self.part_path(&item_id)).map_err(ioerr)?;
         let mut plain = Vec::with_capacity(total_len as usize);
+        let mut bad_piece = false;
         for index in 0..u32::from(piece_count) {
-            let want =
+            let Some(want) =
                 expected_piece_len(total_len, piece_size_of(&self.rows, at), piece_count, index)
-                    .ok_or(ItemStoreError::InvalidPiece)?
-                    + pathweft_core::ITEM_PIECE_TAG_BYTES;
+            else {
+                bad_piece = true;
+                break;
+            };
+            let want = want + pathweft_core::ITEM_PIECE_TAG_BYTES;
             let start = index as usize * pathweft_core::MAX_ITEM_PIECE_BYTES;
             if part.len() < start + want {
                 return Err(ItemStoreError::NotReady);
             }
-            let piece = open_item_piece(
+            match open_item_piece(
                 &key,
                 &item_id,
                 index,
@@ -2178,9 +2971,13 @@ impl Worker {
                 total_len,
                 &hash,
                 &part[start..start + want],
-            )
-            .map_err(|_| ItemStoreError::InvalidPiece)?;
-            plain.extend_from_slice(&piece);
+            ) {
+                Ok(piece) => plain.extend_from_slice(&piece),
+                Err(_) => {
+                    bad_piece = true;
+                    break;
+                }
+            }
         }
         // A photo is shown by a decoder, so it must be what the sender's own check
         // lets through: the preview and the picture, each a plain JPEG.
@@ -2193,15 +2990,30 @@ impl Worker {
             }
             _ => true,
         };
-        if plain.len() != total_len as usize || item_hash(&plain) != hash || !plain_photo {
+        if bad_piece
+            || plain.len() != total_len as usize
+            || item_hash(&plain) != hash
+            || !plain_photo
+        {
             let now = self.refresh_trusted(now_ms);
-            self.fail_incoming(at, IncomingFailReason::Broken, now);
+            if store_bad_keeps_row {
+                // Wrong bytes from the store: keep the row, its key and its place so the
+                // second try can fetch it again; start its pieces over.
+                if let Row::Incoming(row) = &mut self.rows[at] {
+                    row.received.clear();
+                    row.uncommitted = 0;
+                    row.progress_reported = 0;
+                }
+            } else {
+                self.fail_incoming(at, IncomingFailReason::Broken, now);
+            }
             self.bump();
             match self.save_index() {
                 Ok(()) => remove_quiet(&self.part_path(&item_id)),
                 Err(_) => {
                     self.rows = saved_rows;
                     self.revision = saved_revision;
+                    self.store_deletes = saved_store_deletes;
                 }
             }
             return Err(ItemStoreError::HashMismatch);
@@ -2213,13 +3025,21 @@ impl Worker {
         write_file_atomic(&self.final_path(&item_id), &sealed_final)
             .map_err(|e| ItemStoreError::Io(format!("{e:#}")))?;
         let completed_at = self.refresh_trusted(now_ms);
-        if let Row::Incoming(row) = &mut self.rows[at] {
-            row.key_sealed = None;
-            row.state = IncomingState::Received;
-            row.completed_ms = Some(completed_at);
-            row.failed_at_ms = None;
-            row.piece_ms = 0;
-            row.uncommitted = 0;
+        let moved_store = match &mut self.rows[at] {
+            Row::Incoming(row) => {
+                row.key_sealed = None;
+                row.state = IncomingState::Received;
+                row.completed_ms = Some(completed_at);
+                row.failed_at_ms = None;
+                row.piece_ms = 0;
+                row.uncommitted = 0;
+                row.store_received = expected_object.is_some();
+                row.store.take()
+            }
+            Row::Outgoing(_) => None,
+        };
+        if let Some(store) = moved_store {
+            self.push_incoming_store_delete(store, completed_at);
         }
         self.bump();
         // Save the index as received (key removed) FIRST; only then delete the part file.
@@ -2228,6 +3048,7 @@ impl Worker {
         if let Err(error) = self.save_index() {
             self.rows = saved_rows;
             self.revision = saved_revision;
+            self.store_deletes = saved_store_deletes;
             self.pending_file_deletes.clear();
             return Err(error);
         }
@@ -2271,6 +3092,7 @@ impl Worker {
                 req.meta.voice().as_ref(),
                 req.meta.duration_ms(),
                 req.meta.codec(),
+                None,
             )
             .map_err(|_| ItemStoreError::TooLarge)?;
         }
@@ -2328,6 +3150,7 @@ impl Worker {
                     state: OutgoingState::Waiting,
                     pieces_sent: 0,
                     progress_reported: 0,
+                    store: None,
                 })),
                 Err(error) => {
                     fail = Some(error);
@@ -2426,6 +3249,7 @@ impl Worker {
                     r.pieces_sent = 0;
                     r.progress_reported = 0;
                     r.expiry_ms = expiry_ms;
+                    r.store = None;
                     changed = true;
                 }
             }
@@ -2455,8 +3279,10 @@ impl Worker {
     ) -> ItemResult<u64> {
         let saved_rows = self.rows.clone();
         let saved_revision = self.revision;
+        let saved_store_deletes = self.store_deletes.clone();
         let mut found = false;
         let mut changed = false;
+        let mut pending: Vec<StoreRef> = Vec::new();
         for row in &mut self.rows {
             if let Row::Outgoing(r) = row
                 && r.logical_id == logical_id
@@ -2477,17 +3303,28 @@ impl Worker {
                 if state.is_ended() {
                     // Both sides delete the key when an item ends (design section 6).
                     r.key_sealed = None;
+                    if let Some(store) = r.store.take() {
+                        pending.push(store);
+                        changed = true;
+                    }
                 }
             }
         }
         if !found {
             return Err(ItemStoreError::NotFound);
         }
+        if !pending.is_empty() {
+            let now = self.current_trusted();
+            for store in pending {
+                self.push_store_delete(store, now);
+            }
+        }
         if changed {
             self.bump();
             if let Err(error) = self.save_index() {
                 self.rows = saved_rows;
                 self.revision = saved_revision;
+                self.store_deletes = saved_store_deletes;
                 return Err(error);
             }
             self.clear_uncommitted();
@@ -2626,8 +3463,12 @@ impl Worker {
         let saved_rows = self.rows.clone();
         let saved_revision = self.revision;
         let saved_deleted = self.deleted.clone();
+        let saved_store_deletes = self.store_deletes.clone();
         self.deleted.retain(|gone| !gone.over(raw_ms));
         let forgot = self.deleted.len() != saved_deleted.len();
+        self.store_deletes
+            .retain(|delete| now_ms < delete.created_ms.saturating_add(STORE_DELETE_GIVE_UP_MS));
+        let forgot_store = self.store_deletes.len() != saved_store_deletes.len();
         #[derive(PartialEq)]
         enum Action {
             None,
@@ -2654,6 +3495,7 @@ impl Worker {
                 }
                 Row::Incoming(r)
                     if r.state.is_incomplete()
+                        && r.store.is_none()
                         && now_ms >= r.piece_ms.saturating_add(STALLED_AFTER_MS) =>
                 {
                     Action::StallIncoming
@@ -2680,9 +3522,14 @@ impl Worker {
             match action {
                 Action::None => index += 1,
                 Action::ExpireOutgoing => {
+                    let mut store = None;
                     if let Row::Outgoing(row) = &mut self.rows[index] {
                         row.state = OutgoingState::Failed(OutgoingFailReason::Expired);
                         row.key_sealed = None;
+                        store = row.store.take();
+                    }
+                    if let Some(store) = store {
+                        self.push_store_delete(store, now_ms);
                     }
                     changed += 1;
                     index += 1;
@@ -2692,6 +3539,13 @@ impl Worker {
                         Row::Outgoing(row) => row.logical_id,
                         _ => unreachable!(),
                     };
+                    let store = match &mut self.rows[index] {
+                        Row::Outgoing(row) => row.store.take(),
+                        _ => None,
+                    };
+                    if let Some(store) = store {
+                        self.push_store_delete(store, now_ms);
+                    }
                     self.rows.remove(index);
                     changed += 1;
                     if !self
@@ -2730,6 +3584,9 @@ impl Worker {
                     if row.state == IncomingState::Received {
                         delete_after_save.push(self.final_path(&row.item_id));
                     }
+                    if let Some(store) = row.store {
+                        self.push_incoming_store_delete(store, now_ms);
+                    }
                     // Its offer may still be live: it must not be fetched again.
                     let tombstone = tombstone_of(&row);
                     if !tombstone.over(raw_ms) {
@@ -2753,6 +3610,7 @@ impl Worker {
                 self.rows = saved_rows;
                 self.revision = saved_revision;
                 self.deleted = saved_deleted;
+                self.store_deletes = saved_store_deletes;
                 self.pending_file_deletes.clear();
                 return Err(error);
             }
@@ -2761,13 +3619,14 @@ impl Worker {
             for path in delete_after_save {
                 remove_quiet(&path);
             }
-        } else if forgot || self.current_trusted() != self.saved_trusted_ms {
+        } else if forgot || forgot_store || self.current_trusted() != self.saved_trusted_ms {
             // Persist trusted time at least once per sweep,
             // so a restart does not lose a day of trusted progress.
             if let Err(error) = self.save_index() {
                 self.rows = saved_rows;
                 self.revision = saved_revision;
                 self.deleted = saved_deleted;
+                self.store_deletes = saved_store_deletes;
                 self.pending_file_deletes.clear();
                 return Err(error);
             }
@@ -2778,6 +3637,7 @@ impl Worker {
     fn delete_matching<F: Fn(&Row) -> bool>(&mut self, pred: F) -> ItemResult<DeleteOutcome> {
         let backup_rows = self.rows.clone();
         let backup_revision = self.revision;
+        let backup_store_deletes = self.store_deletes.clone();
         let before = space_used(&self.rows);
         let mut removed: Vec<Row> = Vec::new();
         let mut kept: Vec<Row> = Vec::new();
@@ -2815,9 +3675,18 @@ impl Worker {
         if found {
             self.rows = kept;
             let backup_deleted = self.deleted.clone();
+            let now = self.current_trusted();
             for row in &removed {
                 if let Row::Incoming(row) = row {
                     remember_deleted(&mut self.deleted, tombstone_of(row));
+                    if let Some(store) = row.store {
+                        self.push_incoming_store_delete(store, now);
+                    }
+                }
+                if let Row::Outgoing(row) = row
+                    && let Some(store) = row.store
+                {
+                    self.push_store_delete(store, now);
                 }
             }
             self.bump();
@@ -2847,6 +3716,7 @@ impl Worker {
                     self.rows = backup_rows;
                     self.revision = backup_revision;
                     self.deleted = backup_deleted;
+                    self.store_deletes = backup_store_deletes;
                     return Err(error);
                 }
                 // The files are gone, so the deletion must stand even though the index
@@ -2950,6 +3820,121 @@ impl Worker {
                 reply,
             } => {
                 let _ = reply.send(self.mark_outgoing(logical_id, recipient, state, pieces_sent));
+            }
+            Job::SetOutgoingStore {
+                logical_id,
+                recipient,
+                store,
+                reply,
+            } => {
+                let _ = reply.send(self.set_outgoing_store(logical_id, recipient, store));
+            }
+            Job::CompareAndSetOutgoingStore {
+                logical_id,
+                recipient,
+                expected,
+                store,
+                queue_if_stale,
+                reply,
+            } => {
+                let _ = reply.send(self.compare_and_set_outgoing_store(
+                    logical_id,
+                    recipient,
+                    expected,
+                    store,
+                    queue_if_stale,
+                ));
+            }
+            Job::StoreDeleteDone { object_id, reply } => {
+                let _ = reply.send(self.store_delete_done(object_id));
+            }
+            Job::RescheduleStoreDelete {
+                object_id,
+                next_ms,
+                attempts,
+                reply,
+            } => {
+                let _ = reply.send(self.reschedule_store_delete(object_id, next_ms, attempts));
+            }
+            Job::SetIncomingStorePlace {
+                item_id,
+                sender,
+                object_id,
+                delete_token,
+                now_ms,
+                reply,
+            } => {
+                let _ = reply.send(self.set_incoming_store_place(
+                    item_id,
+                    sender,
+                    object_id,
+                    delete_token,
+                    now_ms,
+                ));
+            }
+            Job::BeginIncomingStoreGet {
+                item_id,
+                object_id,
+                now_ms,
+                reply,
+            } => {
+                let _ = reply.send(self.begin_incoming_store_get(item_id, object_id, now_ms));
+            }
+            Job::IncomingStoreGetSucceeded {
+                item_id,
+                object_id,
+                now_ms,
+                reply,
+            } => {
+                let _ = reply.send(self.incoming_store_get_succeeded(item_id, object_id, now_ms));
+            }
+            Job::IncomingStoreTransientFailure {
+                item_id,
+                object_id,
+                now_ms,
+                reply,
+            } => {
+                let _ =
+                    reply.send(self.incoming_store_transient_failure(item_id, object_id, now_ms));
+            }
+            Job::IncomingStoreNotAllowed {
+                item_id,
+                object_id,
+                now_ms,
+                reply,
+            } => {
+                let _ = reply.send(self.incoming_store_not_allowed(item_id, object_id, now_ms));
+            }
+            Job::IncomingStoreBadFailure {
+                item_id,
+                object_id,
+                now_ms,
+                queue_delete,
+                reply,
+            } => {
+                let _ = reply.send(self.incoming_store_bad_failure(
+                    item_id,
+                    object_id,
+                    now_ms,
+                    queue_delete,
+                ));
+            }
+            Job::WritePieceStore {
+                item_id,
+                object_id,
+                index,
+                sealed,
+                reply,
+            } => {
+                let _ = reply.send(self.write_piece_store(item_id, object_id, index, &sealed));
+            }
+            Job::CompleteIncomingStore {
+                item_id,
+                object_id,
+                now_ms,
+                reply,
+            } => {
+                let _ = reply.send(self.complete_incoming_store(item_id, object_id, now_ms));
             }
             Job::MarkFailedIncoming {
                 item_id,
@@ -3102,6 +4087,82 @@ enum Job {
         pieces_sent: Option<u32>,
         reply: Reply<ItemResult<u64>>,
     },
+    SetOutgoingStore {
+        logical_id: Uuid,
+        recipient: NodeId,
+        store: Option<StoreRef>,
+        reply: Reply<ItemResult<u64>>,
+    },
+    CompareAndSetOutgoingStore {
+        logical_id: Uuid,
+        recipient: NodeId,
+        expected: Option<[u8; 16]>,
+        store: StoreRef,
+        queue_if_stale: bool,
+        reply: Reply<ItemResult<bool>>,
+    },
+    StoreDeleteDone {
+        object_id: [u8; 16],
+        reply: Reply<ItemResult<u64>>,
+    },
+    RescheduleStoreDelete {
+        object_id: [u8; 16],
+        next_ms: u64,
+        attempts: u8,
+        reply: Reply<ItemResult<u64>>,
+    },
+    SetIncomingStorePlace {
+        item_id: Uuid,
+        sender: NodeId,
+        object_id: [u8; 16],
+        delete_token: [u8; 16],
+        now_ms: u64,
+        reply: Reply<ItemResult<u64>>,
+    },
+    BeginIncomingStoreGet {
+        item_id: Uuid,
+        object_id: [u8; 16],
+        now_ms: u64,
+        reply: Reply<ItemResult<u64>>,
+    },
+    IncomingStoreGetSucceeded {
+        item_id: Uuid,
+        object_id: [u8; 16],
+        now_ms: u64,
+        reply: Reply<ItemResult<u64>>,
+    },
+    IncomingStoreTransientFailure {
+        item_id: Uuid,
+        object_id: [u8; 16],
+        now_ms: u64,
+        reply: Reply<ItemResult<(u64, u8, u64)>>,
+    },
+    IncomingStoreNotAllowed {
+        item_id: Uuid,
+        object_id: [u8; 16],
+        now_ms: u64,
+        reply: Reply<ItemResult<u64>>,
+    },
+    IncomingStoreBadFailure {
+        item_id: Uuid,
+        object_id: [u8; 16],
+        now_ms: u64,
+        queue_delete: bool,
+        reply: Reply<ItemResult<(u64, IncomingStoreBadOutcome)>>,
+    },
+    WritePieceStore {
+        item_id: Uuid,
+        object_id: [u8; 16],
+        index: u32,
+        sealed: Vec<u8>,
+        reply: Reply<ItemResult<u64>>,
+    },
+    CompleteIncomingStore {
+        item_id: Uuid,
+        object_id: [u8; 16],
+        now_ms: u64,
+        reply: Reply<ItemResult<u64>>,
+    },
     MarkFailedIncoming {
         item_id: Uuid,
         reason: IncomingFailReason,
@@ -3173,6 +4234,7 @@ fn load_worker(
     let mut moved_aside: Option<PathBuf> = None;
     let mut skipped_rows: usize = 0;
     let mut deleted: Vec<Tombstone> = Vec::new();
+    let mut store_deletes: Vec<PendingDelete> = Vec::new();
     let mut saved_clock = TrustedClock::default();
     match fs::symlink_metadata(&index_path) {
         Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
@@ -3180,7 +4242,12 @@ fn load_worker(
             // shape) still moves the file aside below. Anything less than that is a
             // per-row problem: a bad, duplicate or over-cap row is skipped and counted,
             // and the rest of the index (and its items) survives.
-            type LoadedIndex = (Vec<serde_json::Value>, TrustedClock, Vec<serde_json::Value>);
+            type LoadedIndex = (
+                Vec<serde_json::Value>,
+                TrustedClock,
+                Vec<serde_json::Value>,
+                Vec<serde_json::Value>,
+            );
             let row_values: Option<LoadedIndex> = (|| {
                 if meta.len() > INDEX_FILE_LIMIT as u64 || meta.permissions().mode() & 0o077 != 0 {
                     return None;
@@ -3195,18 +4262,32 @@ fn load_worker(
                 // A damaged clock only starts over (later deletion, never sooner).
                 let clock = TrustedClock::deserialize(&value).unwrap_or_default();
                 let gone = object.get("x").and_then(|x| x.as_array()).cloned();
+                let store_gone = object.get("sd").and_then(|x| x.as_array()).cloned();
                 Some((
                     object.get("rows")?.as_array()?.clone(),
                     clock,
                     gone.unwrap_or_default(),
+                    store_gone.unwrap_or_default(),
                 ))
             })();
             match row_values {
-                Some((values, clock, gone)) => {
+                Some((values, clock, gone, store_gone)) => {
                     saved_clock = clock;
                     for value in gone.into_iter().take(MAX_TOMBSTONES) {
                         if let Ok(tombstone) = serde_json::from_value(value) {
                             remember_deleted(&mut deleted, tombstone);
+                        }
+                    }
+                    for value in store_gone.into_iter().take(MAX_PENDING_STORE_DELETES) {
+                        if let Ok(delete) = serde_json::from_value::<PendingDelete>(value)
+                            && delete.object_id != [0; 16]
+                            && delete.delete_token != [0; 16]
+                            && !store_deletes.iter().any(|old| {
+                                old.object_id == delete.object_id
+                                    && old.delete_token == delete.delete_token
+                            })
+                        {
+                            store_deletes.push(delete);
                         }
                     }
                     let mut seen_incoming = HashSet::new();
@@ -3253,8 +4334,19 @@ fn load_worker(
     // remove the row and remember an incoming one as deleted, instead of asking for it
     // again or bringing it back. Every accepted incomplete row has a part file already.
     let mut adjusted = false;
+    let mut lost_stores: Vec<StoreRef> = Vec::new();
     let mut reconciled = Vec::with_capacity(rows.len());
-    for row in rows.drain(..) {
+    for mut row in rows.drain(..) {
+        if let Row::Incoming(r) = &mut row
+            && let Some(store) = &mut r.store
+        {
+            // A fetch never survives a restart: the row is waiting again until it is
+            // picked up with the saved pieces and the saved place.
+            if store.downloading {
+                store.downloading = false;
+                adjusted = true;
+            }
+        }
         let keep = match &row {
             Row::Incoming(r) if r.state.is_incomplete() => {
                 if dir.join(format!("{}.part", r.item_id)).exists() {
@@ -3275,6 +4367,9 @@ fn load_worker(
                 }
             }
             Row::Outgoing(r) if !dir.join(format!("{}.final", r.logical_id)).exists() => {
+                if let Some(store) = r.store {
+                    lost_stores.push(store);
+                }
                 adjusted = true;
                 false
             }
@@ -3328,6 +4423,26 @@ fn load_worker(
     let boot0 = clock.now_ms();
     let saved_trusted_ms = saved_clock.trusted_ms;
     let trusted = saved_clock.resume(boot0, raw_now_ms);
+    let lost_at = trusted.trusted_ms;
+    for store in lost_stores {
+        if store.object_id != [0; 16]
+            && store.delete_token != [0; 16]
+            && !store_deletes.iter().any(|old| {
+                old.object_id == store.object_id && old.delete_token == store.delete_token
+            })
+        {
+            while store_deletes.len() >= MAX_PENDING_STORE_DELETES {
+                store_deletes.remove(0);
+            }
+            store_deletes.push(PendingDelete {
+                object_id: store.object_id,
+                delete_token: store.delete_token,
+                created_ms: lost_at,
+                next_ms: 0,
+                attempts: 0,
+            });
+        }
+    }
     let mut worker = Worker {
         dir: dir.to_path_buf(),
         identity,
@@ -3336,6 +4451,7 @@ fn load_worker(
         revision: random_revision(),
         rows,
         deleted,
+        store_deletes,
         moved_aside,
         pending_checkpoint: None,
         clock,
@@ -3580,6 +4696,172 @@ impl ItemStore {
             reply,
         })
     }
+    pub(crate) fn set_outgoing_store(
+        &self,
+        logical_id: Uuid,
+        recipient: NodeId,
+        store: Option<StoreRef>,
+    ) -> ItemResult<u64> {
+        self.call(|reply| Job::SetOutgoingStore {
+            logical_id,
+            recipient,
+            store,
+            reply,
+        })
+    }
+    pub(crate) fn compare_and_set_outgoing_store(
+        &self,
+        logical_id: Uuid,
+        recipient: NodeId,
+        expected: Option<[u8; 16]>,
+        store: StoreRef,
+        queue_if_stale: bool,
+    ) -> ItemResult<bool> {
+        self.call(|reply| Job::CompareAndSetOutgoingStore {
+            logical_id,
+            recipient,
+            expected,
+            store,
+            queue_if_stale,
+            reply,
+        })
+    }
+    pub(crate) fn store_delete_done(&self, object_id: [u8; 16]) -> ItemResult<u64> {
+        self.call(|reply| Job::StoreDeleteDone { object_id, reply })
+    }
+    pub(crate) fn reschedule_store_delete(
+        &self,
+        object_id: [u8; 16],
+        next_ms: u64,
+        attempts: u8,
+    ) -> ItemResult<u64> {
+        self.call(|reply| Job::RescheduleStoreDelete {
+            object_id,
+            next_ms,
+            attempts,
+            reply,
+        })
+    }
+    pub(crate) async fn set_incoming_store_place_async(
+        &self,
+        item_id: Uuid,
+        sender: NodeId,
+        object_id: [u8; 16],
+        delete_token: [u8; 16],
+        now_ms: u64,
+    ) -> ItemResult<u64> {
+        self.call_async(|reply| Job::SetIncomingStorePlace {
+            item_id,
+            sender,
+            object_id,
+            delete_token,
+            now_ms,
+            reply,
+        })
+        .await
+    }
+    pub(crate) async fn begin_incoming_store_get_async(
+        &self,
+        item_id: Uuid,
+        object_id: [u8; 16],
+        now_ms: u64,
+    ) -> ItemResult<u64> {
+        self.call_async(|reply| Job::BeginIncomingStoreGet {
+            item_id,
+            object_id,
+            now_ms,
+            reply,
+        })
+        .await
+    }
+    pub(crate) async fn incoming_store_get_succeeded_async(
+        &self,
+        item_id: Uuid,
+        object_id: [u8; 16],
+        now_ms: u64,
+    ) -> ItemResult<u64> {
+        self.call_async(|reply| Job::IncomingStoreGetSucceeded {
+            item_id,
+            object_id,
+            now_ms,
+            reply,
+        })
+        .await
+    }
+    pub(crate) async fn incoming_store_transient_failure_async(
+        &self,
+        item_id: Uuid,
+        object_id: [u8; 16],
+        now_ms: u64,
+    ) -> ItemResult<(u64, u8, u64)> {
+        self.call_async(|reply| Job::IncomingStoreTransientFailure {
+            item_id,
+            object_id,
+            now_ms,
+            reply,
+        })
+        .await
+    }
+    pub(crate) async fn incoming_store_not_allowed_async(
+        &self,
+        item_id: Uuid,
+        object_id: [u8; 16],
+        now_ms: u64,
+    ) -> ItemResult<u64> {
+        self.call_async(|reply| Job::IncomingStoreNotAllowed {
+            item_id,
+            object_id,
+            now_ms,
+            reply,
+        })
+        .await
+    }
+    pub(crate) async fn incoming_store_bad_failure_async(
+        &self,
+        item_id: Uuid,
+        object_id: [u8; 16],
+        now_ms: u64,
+        queue_delete: bool,
+    ) -> ItemResult<(u64, IncomingStoreBadOutcome)> {
+        self.call_async(|reply| Job::IncomingStoreBadFailure {
+            item_id,
+            object_id,
+            now_ms,
+            queue_delete,
+            reply,
+        })
+        .await
+    }
+    pub(crate) async fn write_piece_store_async(
+        &self,
+        item_id: Uuid,
+        object_id: [u8; 16],
+        index: u32,
+        sealed: Vec<u8>,
+    ) -> ItemResult<u64> {
+        self.call_async(|reply| Job::WritePieceStore {
+            item_id,
+            object_id,
+            index,
+            sealed,
+            reply,
+        })
+        .await
+    }
+    pub(crate) async fn complete_incoming_store_async(
+        &self,
+        item_id: Uuid,
+        object_id: [u8; 16],
+        now_ms: u64,
+    ) -> ItemResult<u64> {
+        self.call_async(|reply| Job::CompleteIncomingStore {
+            item_id,
+            object_id,
+            now_ms,
+            reply,
+        })
+        .await
+    }
     pub(crate) fn mark_failed_incoming(
         &self,
         item_id: Uuid,
@@ -3775,6 +5057,7 @@ mod tests {
             key,
             created_ms,
             sent_at_ms: created_ms,
+            store: None,
         }
     }
 
@@ -4587,6 +5870,7 @@ mod tests {
                 key: vkey,
                 created_ms: NOW,
                 sent_at_ms: NOW,
+                store: None,
             })
             .unwrap();
         for (i, piece) in seal_pieces(&vid, &vkey, &voice_item)
@@ -4844,6 +6128,17 @@ mod tests {
             piece_ms: NOW,
             progress_reported: 0,
             uncommitted: 0,
+            store: Some(IncomingStoreRef {
+                object_id: [1; 16],
+                delete_token: [2; 16],
+                next_ms: u64::MAX,
+                last_ms: u64::MAX,
+                attempts: u8::MAX,
+                bad_tries: 1,
+                downloading: true,
+            }),
+            store_places: MAX_INCOMING_STORE_PLACES,
+            store_received: false,
         })
     }
 
@@ -6277,5 +7572,297 @@ mod tests {
             assert!(start >= 1 << 61, "{start}");
             assert!(start < 1 << 62, "{start}");
         }
+    }
+    fn store_ref(seed: u8, uploaded: bool, next_ms: u64, attempts: u8) -> StoreRef {
+        StoreRef {
+            object_id: [seed; 16],
+            delete_token: [seed.wrapping_add(0x80); 16],
+            uploaded,
+            next_ms,
+            attempts,
+            copies: 0,
+            stopped: false,
+        }
+    }
+
+    #[test]
+    fn stored_ref_persists_through_restart_and_ending_queues_delete() {
+        let dir = TempDir::new("storeref");
+        let identity = Arc::new(Identity::generate().unwrap());
+        let item = make_item(7000);
+        let logical = Uuid::new_v4();
+        let wire = Uuid::new_v4();
+        let alice = peer();
+        let saved = store_ref(0x11, false, NOW + 30_000, 2);
+        {
+            let store = open(&dir, &identity);
+            add_outgoing_for(&store, logical, alice, wire, &item, [4; 32]).unwrap();
+            assert!(outgoing(&store, &logical)[0].store.is_none());
+            // Set before upload, as the sender does: durable before the PUT starts.
+            store
+                .set_outgoing_store(logical, alice, Some(saved))
+                .unwrap();
+            let row = outgoing(&store, &logical);
+            assert_eq!(row[0].store, Some(saved));
+            store.close();
+        }
+        {
+            let store = open(&dir, &identity);
+            // Still there after a restart, with token/state/retry fields intact.
+            assert_eq!(outgoing(&store, &logical)[0].store, Some(saved));
+            // Upload succeeded: state Sending keeps the store ref and updates it.
+            let mut uploaded = saved;
+            uploaded.uploaded = true;
+            uploaded.next_ms = NOW + 120_000;
+            uploaded.attempts = 3;
+            store
+                .mark_outgoing(logical, alice, OutgoingState::Sending, Some(1))
+                .unwrap();
+            store
+                .set_outgoing_store(logical, alice, Some(uploaded))
+                .unwrap();
+            assert_eq!(outgoing(&store, &logical)[0].store, Some(uploaded));
+            // Done: the row ends, its key and store ref go, and the delete is queued.
+            store
+                .mark_outgoing(logical, alice, OutgoingState::Sent, Some(3))
+                .unwrap();
+            let row = outgoing(&store, &logical);
+            assert!(row[0].key_sealed.is_none());
+            assert!(row[0].store.is_none());
+            let snap = store.snapshot().unwrap();
+            assert_eq!(snap.store_deletes.len(), 1);
+            assert_eq!(snap.store_deletes[0].object_id, saved.object_id);
+            assert_eq!(snap.store_deletes[0].delete_token, saved.delete_token);
+            assert_eq!(snap.store_deletes[0].next_ms, 0);
+            assert_eq!(snap.store_deletes[0].attempts, 0);
+            store.close();
+        }
+        {
+            let store = open(&dir, &identity);
+            // Pending delete survives a restart and can be rescheduled.
+            let snap = store.snapshot().unwrap();
+            assert_eq!(snap.store_deletes.len(), 1);
+            store
+                .reschedule_store_delete(saved.object_id, NOW + 500_000, 4)
+                .unwrap();
+            store.close();
+        }
+        {
+            let store = open(&dir, &identity);
+            let snap = store.snapshot().unwrap();
+            assert_eq!(snap.store_deletes[0].next_ms, NOW + 500_000);
+            assert_eq!(snap.store_deletes[0].attempts, 4);
+            store.store_delete_done(saved.object_id).unwrap();
+            assert!(store.snapshot().unwrap().store_deletes.is_empty());
+            store.close();
+        }
+        let store = open(&dir, &identity);
+        assert!(store.snapshot().unwrap().store_deletes.is_empty());
+        store.close();
+    }
+
+    #[test]
+    fn every_removal_path_queues_a_pending_delete() {
+        let dir = TempDir::new("storedeletes");
+        let identity = Arc::new(Identity::generate().unwrap());
+        let store = open(&dir, &identity);
+        let item = make_item(7000);
+        let alice = peer();
+        let bob = peer();
+        let group = peer();
+        let mut expected: Vec<[u8; 16]> = Vec::new();
+
+        let add = |logical: Uuid, peer: NodeId, group_id: Option<NodeId>, expiry: u64| {
+            let wire = Uuid::new_v4();
+            store
+                .add_outgoing(AddOutgoing {
+                    logical_id: logical,
+                    kind: ItemKind::Photo,
+                    meta: photo_meta(100),
+                    group_id,
+                    recipients: vec![OutgoingRecipient {
+                        recipient: peer,
+                        wire_item_id: wire,
+                        key: [5; 32],
+                    }],
+                    item: item.clone(),
+                    created_ms: NOW,
+                    expiry_ms: expiry,
+                })
+                .unwrap();
+            logical
+        };
+        // Cancel / delete own item.
+        let deleted = add(Uuid::new_v4(), alice, None, NOW + 7 * DAY_MS);
+        let r1 = store_ref(0x31, false, NOW, 0);
+        store.set_outgoing_store(deleted, alice, Some(r1)).unwrap();
+        store.delete_item(deleted).unwrap();
+        expected.push(r1.object_id);
+        // Block cancels waiting outgoing rows.
+        let blocked = add(Uuid::new_v4(), bob, None, NOW + 7 * DAY_MS);
+        let r2 = store_ref(0x32, true, NOW, 1);
+        store.set_outgoing_store(blocked, bob, Some(r2)).unwrap();
+        store.delete_for_peer(bob, true).unwrap();
+        expected.push(r2.object_id);
+        // Contact removal.
+        let removed = add(Uuid::new_v4(), bob, None, NOW + 7 * DAY_MS);
+        let r3 = store_ref(0x33, false, NOW, 0);
+        store.set_outgoing_store(removed, bob, Some(r3)).unwrap();
+        store.delete_for_peer(bob, false).unwrap();
+        expected.push(r3.object_id);
+        // Leaving/forgetting a group removes its rows.
+        let group_item = add(Uuid::new_v4(), alice, Some(group), NOW + 7 * DAY_MS);
+        let r4 = store_ref(0x34, true, NOW, 2);
+        store
+            .set_outgoing_store(group_item, alice, Some(r4))
+            .unwrap();
+        store.delete_for_group(group).unwrap();
+        expected.push(r4.object_id);
+        // Expiry after 7 days marks the row failed and queues its delete.
+        let expiring = add(Uuid::new_v4(), alice, None, NOW + 1_000);
+        let r5 = store_ref(0x35, false, NOW, 0);
+        store.set_outgoing_store(expiring, alice, Some(r5)).unwrap();
+        store.sweep(NOW + 1_000).unwrap();
+        assert_eq!(
+            outgoing(&store, &expiring)[0].state,
+            OutgoingState::Failed(OutgoingFailReason::Expired)
+        );
+        assert!(outgoing(&store, &expiring)[0].store.is_none());
+        expected.push(r5.object_id);
+
+        let snap = store.snapshot().unwrap();
+        let got: Vec<[u8; 16]> = snap.store_deletes.iter().map(|d| d.object_id).collect();
+        for id in &expected {
+            assert!(got.contains(id), "missing pending delete for {id:?}");
+        }
+        assert_eq!(got.len(), expected.len());
+        store.close();
+        // All pending deletes survive the restart.
+        let store = open(&dir, &identity);
+        let snap = store.snapshot().unwrap();
+        assert_eq!(snap.store_deletes.len(), expected.len());
+        store.close();
+    }
+
+    #[test]
+    fn a_reoffered_place_drops_its_pending_delete_and_stall_keeps_the_copy() {
+        let dir = TempDir::new("stalledplace");
+        let identity = Arc::new(Identity::generate().unwrap());
+        let store = open(&dir, &identity);
+        let item = make_item(4000);
+        let alice = peer();
+        let logical = Uuid::new_v4();
+        let place_ref = store_ref(0x51, true, NOW, 0);
+        add_outgoing_for(&store, logical, alice, Uuid::new_v4(), &item, [5; 32]).unwrap();
+        store
+            .set_outgoing_store(logical, alice, Some(place_ref))
+            .unwrap();
+        store.delete_item(logical).unwrap();
+        assert_eq!(store.snapshot().unwrap().store_deletes.len(), 1);
+        let id = Uuid::new_v4();
+        let mut req = accept_for(id, alice, &item, [6; 32], NOW);
+        req.store = Some(pathweft_core::StorePlace {
+            object_id: place_ref.object_id,
+            delete_token: place_ref.delete_token,
+        });
+        store.accept_incoming(req).unwrap();
+        assert!(
+            store.snapshot().unwrap().store_deletes.is_empty(),
+            "pending delete kept for the place taken again"
+        );
+        store
+            .mark_failed_incoming(id, IncomingFailReason::Stalled, NOW + 1)
+            .unwrap();
+        let snap = store.snapshot().unwrap();
+        assert!(
+            snap.store_deletes.is_empty(),
+            "stalled row queued a delete of an unreceived copy"
+        );
+        let row = incoming(&store, &id);
+        assert!(row.store.is_none());
+        assert_eq!(
+            row.state,
+            IncomingState::Failed(IncomingFailReason::Stalled)
+        );
+        store.close();
+    }
+
+    #[test]
+    fn pending_deletes_are_given_up_after_eight_days() {
+        let dir = TempDir::new("storegiveup");
+        let identity = Arc::new(Identity::generate().unwrap());
+        let boot = std::sync::Arc::new(std::sync::Mutex::new(NOW));
+        let item = make_item(7000);
+        let alice = peer();
+        let logical = Uuid::new_v4();
+        let store = open_sim(&dir, &identity, &boot, NOW);
+        add_outgoing_for(&store, logical, alice, Uuid::new_v4(), &item, [4; 32]).unwrap();
+        let r = store_ref(0x44, false, NOW, 0);
+        store.set_outgoing_store(logical, alice, Some(r)).unwrap();
+        store.delete_item(logical).unwrap();
+        // One millisecond short of eight days: still kept.
+        *boot.lock().unwrap() = NOW + STORE_DELETE_GIVE_UP_MS - 1;
+        store.sweep(NOW + STORE_DELETE_GIVE_UP_MS - 1).unwrap();
+        assert_eq!(store.snapshot().unwrap().store_deletes.len(), 1);
+        // At eight days: given up.
+        *boot.lock().unwrap() = NOW + STORE_DELETE_GIVE_UP_MS + 1;
+        store.sweep(NOW + STORE_DELETE_GIVE_UP_MS + 1).unwrap();
+        assert!(store.snapshot().unwrap().store_deletes.is_empty());
+        store.close();
+    }
+
+    #[test]
+    fn a_0_3_31_item_index_without_store_fields_still_loads() {
+        let dir = TempDir::new("oldindex");
+        let identity = Arc::new(Identity::generate().unwrap());
+        let item = make_item(7000);
+        let alice = peer();
+        let key = [6; 32];
+        let logical = Uuid::new_v4();
+        let (incoming_id, _sent) = {
+            let store = open(&dir, &identity);
+            add_outgoing_for(
+                &store,
+                logical,
+                alice,
+                Uuid::new_v4(),
+                &item[..1000],
+                [4; 32],
+            )
+            .unwrap();
+            let incoming_id = complete_incoming_for(&store, alice, &item, key);
+            let sent = store.snapshot().unwrap().revision;
+            store.close();
+            (incoming_id, sent)
+        };
+        // Simulate a file written by 0.3.31: no outgoing `so` store field and no `sd` list.
+        let index = dir.items().join("index.json");
+        let sealed = fs::read(&index).unwrap();
+        let plain = identity
+            .open_at_rest(&index_label(&identity.id()), &sealed)
+            .unwrap();
+        let mut value: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+        assert!(value.get("sd").is_none(), "no deletes in this fixture");
+        for row in value["rows"].as_array().unwrap() {
+            assert!(row.get("so").is_none());
+            assert!(row.get("d").is_some());
+        }
+        value.as_object_mut().unwrap().remove("sd");
+        let old_plain = serde_json::to_vec(&value).unwrap();
+        let old_sealed = identity
+            .seal_at_rest(&index_label(&identity.id()), &old_plain)
+            .unwrap();
+        crate::storage::write_private_state(&index, identity.id(), &old_sealed, INDEX_FILE_LIMIT)
+            .unwrap();
+        // Loads without damage; both rows and the photo bytes are intact.
+        let store = open(&dir, &identity);
+        assert!(store.moved_aside.is_none());
+        assert_eq!(store.skipped_rows, 0);
+        let snap = store.snapshot().unwrap();
+        assert_eq!(snap.rows.len(), 2);
+        assert!(snap.store_deletes.is_empty());
+        assert!(outgoing(&store, &logical)[0].store.is_none());
+        assert_eq!(store.read_incoming_data(incoming_id).unwrap(), item);
+        store.close();
     }
 }

@@ -63,6 +63,8 @@ mod groupmsg;
 mod groupnet;
 mod invitations;
 pub(crate) mod items;
+pub(crate) mod items_store_in;
+pub(crate) mod items_store_out;
 mod lan;
 mod long_text;
 mod nearby;
@@ -73,6 +75,7 @@ pub(crate) mod personal_chat;
 mod reactions;
 mod scoped;
 mod scoped_routes;
+pub(crate) mod store_slot;
 // delivery check (D-94)
 #[path = "check.rs"]
 pub(crate) mod check;
@@ -594,7 +597,7 @@ enum Body {
     /// An item offer (step P4): carried out and handled only after the session
     /// commit, so no store call happens under the session lock.
     ItemOffer {
-        offer: items::ItemOfferMsg,
+        offer: Box<items::ItemOfferMsg>,
     },
     /// An item want (step P4), handled like `ItemOffer` above.
     ItemWant {
@@ -1300,6 +1303,12 @@ pub(crate) struct State {
     pub(super) items_rt: Mutex<items::ItemRuntime>,
     /// Wakes the item transfer tick (a want arrived, a piece was written, a send saved).
     pub(super) items_wake: Arc<Notify>,
+    /// Stored-copy receiving state (node/items_store_in.rs), memory only.
+    pub(crate) store_in: Arc<Mutex<items_store_in::StoreIn>>,
+    /// Stored-copy sending state (node/items_store_out.rs), memory only.
+    pub(crate) store_out: Arc<Mutex<items_store_out::StoreOut>>,
+    /// The one shared store HTTPS transfer slot (sending and receiving).
+    pub(crate) store_slot: Arc<store_slot::StoreSlot>,
     /// Owner reaction intents waiting out their 2 s of rest (step R5): (emoji, generation)
     /// per (contact, message). Memory only; a restart drops an unsent intent.
     reaction_intents: Mutex<HashMap<(NodeId, Uuid), (u8, u64)>>,
@@ -1690,6 +1699,8 @@ impl State {
         chat_extras.reconcile(&groups.held_groups().into_iter().collect());
         let groupmsg = groupmsg::Runtime::new(Arc::clone(&groups.message_outboxes));
         let pair_runtime = pair::PairRuntime::new(&config.control_socket, identity.public_key())?;
+        let items_wake: Arc<Notify> = Arc::new(Notify::new());
+        let store_slot = Arc::new(store_slot::StoreSlot::new(Arc::clone(&items_wake)));
         Ok(Self {
             name: config.name.clone(),
             group_network: groupnet::Network::open(
@@ -1749,7 +1760,10 @@ impl State {
             items,
             item_keys,
             items_rt: Mutex::new(items::ItemRuntime::default()),
-            items_wake: Arc::default(),
+            items_wake,
+            store_in: Arc::new(Mutex::new(items_store_in::StoreIn::default())),
+            store_out: Arc::new(Mutex::new(items_store_out::StoreOut::default())),
+            store_slot,
             reaction_intents: Mutex::new(HashMap::new()),
             reaction_out_times: Mutex::new(std::collections::VecDeque::new()),
             reaction_in_times: Mutex::new(HashMap::new()),
@@ -2166,6 +2180,7 @@ impl State {
         }
         self.groupmsg.catchup_wake.notify_one();
         self.outbox_wake.notify_one();
+        self.item_route_found();
         Ok(json!({"contact": contact, "blocked": false, "removed": removed}))
     }
 
@@ -2333,6 +2348,7 @@ impl State {
             }
         }
         if added {
+            self.item_route_found();
             self.emit("contact_added", json!({"id":id}));
         }
     }
@@ -4089,6 +4105,9 @@ impl State {
             if is_new {
                 self.pair_real_contact_traffic(key, "text").await;
             }
+            if internet_origin() {
+                self.item_store_note_internet_message(packet.source);
+            }
             self.issue_receipt(key, packet.id).await?;
         }
         Ok(is_new)
@@ -5500,6 +5519,9 @@ impl State {
         let outcome = self
             .accept_secure_store(key, packet, payload, redelivery_id, link, arrival)
             .await?;
+        if internet_origin() {
+            self.item_store_note_internet_message(packet.source);
+        }
         if let SecureOutcome::GroupMessage {
             answer,
             via,
@@ -5548,7 +5570,11 @@ impl State {
             return Ok(());
         }
         if let SecureOutcome::ItemWant { want, ack_due } = outcome {
-            self.item_want_received(packet.source, None, want);
+            if internet_origin() {
+                self.item_want_received_internet(packet.source, None, want);
+            } else {
+                self.item_want_received(packet.source, None, want);
+            }
             if let Some(record_id) = ack_due {
                 self.send_session_ack(key, packet.source, record_id).await?;
             }
@@ -5891,7 +5917,7 @@ impl State {
                         ack_due: ack_due_session,
                     }),
                     Body::ItemOffer { offer } => Ok(SecureOutcome::ItemOffer {
-                        offer,
+                        offer: *offer,
                         ack_due: ack_due_session,
                     }),
                     Body::ItemWant { want } => Ok(SecureOutcome::ItemWant {
@@ -6276,7 +6302,9 @@ impl State {
                                 | Inner::Receipt { .. }
                                 | Inner::ReceiptRequest { .. }
                                 | Inner::Reaction { .. }
-                                | Inner::SessionAck {})
+                                | Inner::SessionAck {}
+                                | Inner::ItemOffer { .. }
+                                | Inner::ItemWant { .. })
                         ) && !(self.check.hook2_allows()
                             && self.receive_contact(&packet.source).is_some()
                             && matches!(
@@ -6608,7 +6636,8 @@ impl State {
                 voice,
                 duration_ms,
                 codec,
-            } if internet::internet_origin() || self.is_blocked(&packet.source) => {
+                store,
+            } if self.is_blocked(&packet.source) => {
                 let _ = (
                     item_id,
                     item_kind,
@@ -6624,6 +6653,7 @@ impl State {
                     voice,
                     duration_ms,
                     codec,
+                    store,
                 );
                 Body::Ignored
             }
@@ -6642,8 +6672,9 @@ impl State {
                 voice,
                 duration_ms,
                 codec,
+                store,
             } => Body::ItemOffer {
-                offer: items::ItemOfferMsg {
+                offer: Box::new(items::ItemOfferMsg {
                     item_id,
                     kind: item_kind,
                     group_id,
@@ -6658,14 +6689,15 @@ impl State {
                     voice,
                     duration_ms,
                     codec,
-                },
+                    store,
+                }),
             },
             Inner::ItemWant {
                 item_id,
                 status,
                 ranges,
                 reason,
-            } if internet::internet_origin() || self.is_blocked(&packet.source) => {
+            } if self.is_blocked(&packet.source) => {
                 let _ = (item_id, status, ranges, reason);
                 Body::Ignored
             }
@@ -11555,6 +11587,8 @@ pub struct Node {
     state: Arc<State>,
     stop: Option<oneshot::Sender<()>>,
     job: Option<tokio::task::JoinHandle<Result<()>>>,
+    /// The item transfer tick task; stopped with the node before the store work ends.
+    items_tick: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Config {
@@ -11978,7 +12012,7 @@ impl Node {
         .await??;
         // Item transfers (step P4): one task ticks offers, wants and pieces;
         // every pass goes through the store's async or blocking calls.
-        {
+        let items_tick = {
             let items_state = state.clone();
             let mut shutdown = state.links.shutdown_receiver();
             tokio::spawn(async move {
@@ -11996,8 +12030,8 @@ impl Node {
                     }
                     wait = items_state.items_tick().await;
                 }
-            });
-        }
+            })
+        };
         let (stop, receive) = oneshot::channel();
         let served = state.clone();
         let job = tokio::spawn(async move {
@@ -12025,6 +12059,7 @@ impl Node {
             state,
             stop: Some(stop),
             job: Some(job),
+            items_tick: Some(items_tick),
         })
     }
 
@@ -12285,6 +12320,14 @@ impl Node {
     }
 
     pub async fn shutdown(mut self) -> Result<()> {
+        // Stop the item tick first so it cannot start new store work, then stop
+        // every spawned store transfer (fetch, upload, delete) before the node ends.
+        if let Some(items_tick) = self.items_tick.take() {
+            items_tick.abort();
+            let _ = items_tick.await;
+        }
+        self.state.item_store_in_stop().await;
+        self.state.item_store_out_stop().await;
         self.state.direct_stop_all(); // iroh trial (D-97): stop a runner call (M10)
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
@@ -19610,6 +19653,10 @@ mod tests {
     mod group_state;
     mod group_status;
     mod items;
+    mod items_store_common;
+    mod items_store_e2e;
+    mod items_store_in;
+    mod items_store_out;
     mod lan_neighbours;
     mod long_text;
     mod moves;

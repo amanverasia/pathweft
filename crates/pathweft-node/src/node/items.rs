@@ -128,7 +128,7 @@ pub(super) enum ChatRef {
 }
 
 impl ChatRef {
-    fn json_fields(self) -> Value {
+    pub(super) fn json_fields(self) -> Value {
         match self {
             ChatRef::Contact(contact) => json!({"contact": contact}),
             ChatRef::Group(group) => json!({"group": group}),
@@ -181,6 +181,8 @@ struct Answer {
     tries: u8,
     last: Option<Instant>,
     since: Instant,
+    /// A stored-copy answer may go over the internet when no nearby link is up.
+    internet_ok: bool,
 }
 
 /// Transfer pacing and serving state (memory only; the store rows are the truth).
@@ -215,7 +217,7 @@ pub(crate) struct ItemRuntime {
     pub(super) lose_done: bool,
     /// Wants as they arrived, for the tick to apply: the sender's row, the
     /// group it arrived in over a group-only session, and the want.
-    inbox: VecDeque<(NodeId, Option<NodeId>, ItemWantMsg)>,
+    inbox: VecDeque<(NodeId, Option<NodeId>, ItemWantMsg, bool)>,
     /// By transfer id.
     serving: HashMap<Uuid, Serving>,
     answers: HashMap<Uuid, Answer>,
@@ -255,6 +257,18 @@ impl ItemRuntime {
         status: ItemWantStatus,
         reason: Option<ItemRefuseReason>,
     ) {
+        self.answer_routed(item_id, peer, group, status, reason, false);
+    }
+
+    pub(super) fn answer_routed(
+        &mut self,
+        item_id: Uuid,
+        peer: NodeId,
+        group: Option<NodeId>,
+        status: ItemWantStatus,
+        reason: Option<ItemRefuseReason>,
+        internet_ok: bool,
+    ) {
         let now = Instant::now();
         self.answers
             .retain(|_, answer| now.duration_since(answer.since) < ANSWER_WAIT_MAX);
@@ -286,6 +300,7 @@ impl ItemRuntime {
                 tries: 0,
                 last: None,
                 since: now,
+                internet_ok,
             },
         );
     }
@@ -520,7 +535,7 @@ fn parse_kind(name: &str) -> Result<ItemKind> {
     }
 }
 
-fn kind_name(kind: ItemKind) -> &'static str {
+pub(super) fn kind_name(kind: ItemKind) -> &'static str {
     match kind {
         ItemKind::Photo => "photo",
         ItemKind::Voice => "voice",
@@ -700,8 +715,24 @@ impl State {
         Ok(list)
     }
 
-    fn item_wake(&self) {
+    pub(crate) fn item_wake(&self) {
         self.items_wake.notify_one();
+    }
+
+    /// Nearby first (E-134): a nearby route is live and nearby pieces are coming
+    /// (or the offer was just accepted nearby). A stored fetch waits meanwhile.
+    pub(super) fn item_store_in_nearby_coming(&self, row: &IncomingRow, now_ms: u64) -> bool {
+        if !self.item_live(row.sender, row.group_id) {
+            return false;
+        }
+        let rt = self.items_rt.lock().unwrap();
+        let want_active = rt
+            .incoming_wants
+            .get(&row.item_id)
+            .is_some_and(|want| want.active.is_some_and(|at| at.elapsed() < WANT_STALL));
+        let recent = row.piece_ms != 0
+            && now_ms.saturating_sub(row.piece_ms) < WANT_STALL.as_millis() as u64;
+        want_active || recent
     }
 
     pub(super) async fn item_can_send(
@@ -790,6 +821,9 @@ impl State {
         if state == "sending" {
             out["progress"] = json!(progress_of(row.pieces_sent, u32::from(row.piece_count)));
         }
+        if let Some(store) = self.outgoing_store_state(row) {
+            out["store"] = json!(store);
+        }
         if let Some(sent) = storage::visible_sent_at_ms(row.created_ms, row.created_ms) {
             out["sent_at_ms"] = json!(sent);
         }
@@ -809,6 +843,9 @@ impl State {
 
     fn incoming_row_json(&self, row: &IncomingRow) -> Value {
         let (state, reason) = incoming_state(row);
+        // A stored copy is shown only after the whole item passed its checks.
+        let show_thumb =
+            thumbnail_ready(row) && !(row.store_places > 0 && row.state.is_incomplete());
         let mut out = json!({
             "id": row.item_id,
             "kind": kind_name(row.kind),
@@ -817,8 +854,14 @@ impl State {
             "created_ms": row.created_ms,
             "size": row.total_len,
             "state": state,
-            "thumbnail_ready": thumbnail_ready(row),
+            "thumbnail_ready": show_thumb,
         });
+        if let Some(store) = items_store_in::incoming_store_state(row) {
+            out["store"] = json!(store);
+        }
+        if row.state == IncomingState::Received && row.store_received {
+            out["over"] = json!("internet");
+        }
         meta_fields(row.meta, out.as_object_mut().unwrap());
         if let Some(sent) = storage::visible_sent_at_ms(row.sent_at_ms, row.created_ms) {
             out["sent_at_ms"] = json!(sent);
@@ -1022,12 +1065,14 @@ impl State {
         let mut own_meta: Option<StoredMeta> = None;
         let mut incoming_grand: Option<StoredMeta> = None;
         let mut incoming_state_name: Option<&'static str> = None;
+        let mut incoming_store_places = 0_u8;
         for row in &snapshot.rows {
             match row {
                 Row::Outgoing(row) if row.logical_id == id => own_meta = Some(row.meta),
                 Row::Incoming(row) if row.item_id == id => {
                     incoming_grand = Some(row.meta);
                     incoming_state_name = Some(incoming_state(row).0);
+                    incoming_store_places = row.store_places;
                 }
                 _ => {}
             }
@@ -1044,6 +1089,9 @@ impl State {
             (part_bytes, total)
         } else if let Some(meta) = incoming_grand {
             if part == "thumbnail" {
+                if incoming_store_places > 0 && incoming_state_name != Some("received") {
+                    bail!("item_not_ready: the whole photo has not arrived yet");
+                }
                 let bytes = self
                     .items_call(move |store| store.read_incoming_thumbnail(id))
                     .await?;
@@ -1144,6 +1192,7 @@ impl State {
         if wires.is_empty() {
             bail!("item_not_found: no such item");
         }
+        self.item_store_in_cancel_item(id);
         let outcome: DeleteOutcome = self.items_call(move |store| store.delete_item(id)).await?;
         if !outcome.found {
             bail!("item_not_found: no such item");
@@ -1175,6 +1224,7 @@ impl State {
                 wires.push(wire);
             }
         }
+        self.item_store_in_cancel_all();
         let outcome: DeleteOutcome = self.items_call(move |store| store.delete_all(kind)).await?;
         let mut changed = false;
         for wire in &wires {
@@ -1194,12 +1244,12 @@ impl State {
     // ----- nearby-only transmit -----
 
     /// Whether `peer` is reached over the group-only path of `group`.
-    fn item_scoped(&self, peer: NodeId, group: Option<NodeId>) -> Option<NodeId> {
+    pub(super) fn item_scoped(&self, peer: NodeId, group: Option<NodeId>) -> Option<NodeId> {
         group.filter(|_| self.contact(&peer).is_none())
     }
 
     /// Both this phone and `peer` are members of `group` right now.
-    fn item_in_group(&self, group: NodeId, peer: NodeId) -> bool {
+    pub(super) fn item_in_group(&self, group: NodeId, peer: NodeId) -> bool {
         self.groups
             .group_members(group)
             .is_some_and(|members| members.contains(&peer) && members.contains(&self.identity.id()))
@@ -1235,7 +1285,7 @@ impl State {
 
     /// Whether a link toward `peer` is up right now. Transfers run and ratchet
     /// messages are sealed only while this holds.
-    fn item_live(&self, peer: NodeId, group: Option<NodeId>) -> bool {
+    pub(super) fn item_live(&self, peer: NodeId, group: Option<NodeId>) -> bool {
         if let Some(group) = self.item_scoped(peer, group) {
             return self.has_scoped_route(group, peer) && self.scoped_proven(group, peer);
         }
@@ -1384,7 +1434,7 @@ impl State {
     /// session, or over the scoped session of a group-only member, and send
     /// it nearby. Nothing is queued anywhere: a failure here is retried by the
     /// transfer tick.
-    async fn item_secure_send(
+    pub(super) async fn item_secure_send(
         &self,
         peer: NodeId,
         group: Option<NodeId>,
@@ -1594,6 +1644,9 @@ pub(super) struct ItemOfferMsg {
     pub(super) duration_ms: Option<u32>,
     #[allow(dead_code)] // read by the voice step
     pub(super) codec: Option<pathweft_core::ItemCodec>,
+    /// Stored-copy place when this offer came over the internet path.
+    #[allow(dead_code)] // read by the store receiving step
+    pub(super) store: Option<pathweft_core::StorePlace>,
 }
 
 /// One want as it arrived over a session.
@@ -1604,25 +1657,27 @@ pub(super) struct ItemWantMsg {
     pub(super) reason: Option<ItemRefuseReason>,
 }
 
-fn row_signature(row: &Row) -> String {
+fn row_signature(row: &Row, store: Option<&str>) -> String {
     match row {
         Row::Outgoing(row) => {
             let (state, reason) = outgoing_state(row);
             format!(
-                "o:{}:{:?}:{}",
+                "o:{}:{:?}:{}:{}",
                 state,
                 reason,
-                progress_of(row.pieces_sent, u32::from(row.piece_count)) / 5
+                progress_of(row.pieces_sent, u32::from(row.piece_count)) / 5,
+                store.unwrap_or("")
             )
         }
         Row::Incoming(row) => {
             let (state, reason) = incoming_state(row);
             format!(
-                "i:{}:{:?}:{}:{}",
+                "i:{}:{:?}:{}:{}:{}",
                 state,
                 reason,
                 thumbnail_ready(row),
-                progress_of(received_count(&row.received), u32::from(row.piece_count)) / 5
+                progress_of(received_count(&row.received), u32::from(row.piece_count)) / 5,
+                store.unwrap_or("")
             )
         }
     }
@@ -1643,7 +1698,7 @@ impl State {
     /// held across either.
     /// One pass, and how long to sleep after it: `None` until something wakes
     /// it (no photo rows and nothing to answer).
-    pub(super) async fn items_tick(&self) -> Option<Duration> {
+    pub(super) async fn items_tick(self: &Arc<Self>) -> Option<Duration> {
         let wait = self.items_tick_pass().await;
         #[cfg(test)]
         {
@@ -1654,7 +1709,7 @@ impl State {
         wait
     }
 
-    async fn items_tick_pass(&self) -> Option<Duration> {
+    async fn items_tick_pass(self: &Arc<Self>) -> Option<Duration> {
         let raw_now = item_now_ms();
         let sweep = {
             let mut rt = self.items_rt.lock().unwrap();
@@ -1678,6 +1733,8 @@ impl State {
         self.items_incoming_pass(&snapshot).await;
         self.items_answer_pass().await;
         self.items_outgoing_pass(&snapshot).await;
+        self.items_store_in_pass(&snapshot).await;
+        self.items_store_out_pass(&snapshot).await;
         self.items_next_wait(&snapshot)
     }
 
@@ -1696,61 +1753,92 @@ impl State {
         let answering = answers
             .iter()
             .any(|(peer, group)| self.item_live(*peer, *group));
-        let mut rt = self.items_rt.lock().unwrap();
-        let rt = &mut *rt;
-        rt.waiting = !answers.is_empty();
-        let (mut open, mut live, mut serving) = (false, false, false);
-        let mut retry = None;
-        let mut away = HashSet::new();
-        for row in &snapshot.rows {
-            let (peer, wire) = match row {
-                Row::Outgoing(row) if row.state.is_waiting() => {
-                    (row.recipient, Some(row.wire_item_id))
+        let has_other_rows = snapshot.rows.iter().any(|row| {
+            !matches!(
+                row,
+                Row::Incoming(row)
+                    if row.state.is_incomplete()
+                        && row.store.is_some()
+                        && !self.item_live(row.sender, row.group_id)
+            )
+        });
+        let base = {
+            let mut rt = self.items_rt.lock().unwrap();
+            let rt = &mut *rt;
+            rt.waiting = !answers.is_empty();
+            let (mut open, mut live, mut serving) = (false, false, false);
+            let mut retry = None;
+            let mut away = HashSet::new();
+            for row in &snapshot.rows {
+                let (peer, wire) = match row {
+                    Row::Outgoing(row) if row.state.is_waiting() => {
+                        (row.recipient, Some(row.wire_item_id))
+                    }
+                    // A store-only incoming row with no nearby route waits for the
+                    // store receiver wake, not a periodic tick.
+                    Row::Incoming(row)
+                        if row.state.is_incomplete()
+                            && (row.store.is_none()
+                                || self.item_live(row.sender, row.group_id)) =>
+                    {
+                        (row.sender, None)
+                    }
+                    _ => continue,
+                };
+                open = true;
+                if !rt.link_marks.contains_key(&peer) {
+                    away.insert(peer);
+                    let gone = rt
+                        .away
+                        .entry(peer)
+                        .or_insert_with(|| {
+                            // Just lost: a dial from before the loss holds nothing back.
+                            rt.sought.remove(&peer);
+                            rt.dialled.clear();
+                            Instant::now()
+                        })
+                        .elapsed();
+                    if let Some(mark) = AWAY_RETRIES.iter().find(|mark| **mark > gone) {
+                        let left = *mark - gone;
+                        retry = Some(retry.map_or(left, |sooner: Duration| sooner.min(left)));
+                    }
+                } else {
+                    live = true;
+                    serving |= wire.is_some_and(|wire| {
+                        rt.serving
+                            .get(&wire)
+                            .is_some_and(|serving| !serving.queue.is_empty())
+                    });
                 }
-                Row::Incoming(row) if row.state.is_incomplete() => (row.sender, None),
-                _ => continue,
-            };
-            open = true;
-            if !rt.link_marks.contains_key(&peer) {
-                away.insert(peer);
-                let gone = rt
-                    .away
-                    .entry(peer)
-                    .or_insert_with(|| {
-                        // Just lost: a dial from before the loss holds nothing back.
-                        rt.sought.remove(&peer);
-                        rt.dialled.clear();
-                        Instant::now()
-                    })
-                    .elapsed();
-                if let Some(mark) = AWAY_RETRIES.iter().find(|mark| **mark > gone) {
-                    let left = *mark - gone;
-                    retry = Some(retry.map_or(left, |sooner: Duration| sooner.min(left)));
-                }
-            } else {
-                live = true;
-                serving |= wire.is_some_and(|wire| {
-                    rt.serving
-                        .get(&wire)
-                        .is_some_and(|serving| !serving.queue.is_empty())
-                });
             }
-        }
-        rt.waiting |= open;
-        rt.away.retain(|peer, _| away.contains(peer));
-        if answering
-            || serving
-            || !rt.pending_chats.is_empty()
-            || !rt.inbox.is_empty()
-            || !rt.incoming_wants.is_empty()
-        {
-            Some(TICK_BUSY)
-        } else if live || (open && !rt.back.is_empty()) {
-            Some(TICK_WAITING)
-        } else if rt.waiting || !snapshot.rows.is_empty() {
-            Some(retry.unwrap_or(TICK_IDLE))
-        } else {
-            None
+            rt.waiting |= open;
+            rt.away.retain(|peer, _| away.contains(peer));
+            if answering
+                || serving
+                || !rt.pending_chats.is_empty()
+                || !rt.inbox.is_empty()
+                || !rt.incoming_wants.is_empty()
+            {
+                Some(TICK_BUSY)
+            } else if live || (open && !rt.back.is_empty()) {
+                Some(TICK_WAITING)
+            } else if rt.waiting || has_other_rows {
+                Some(retry.unwrap_or(TICK_IDLE))
+            } else {
+                None
+            }
+        };
+        let wait = match (base, self.items_store_in_wait(snapshot)) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        match (wait, self.items_store_out_wait(snapshot)) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
         }
     }
 
@@ -1791,7 +1879,11 @@ impl State {
                     }
                 };
                 seen_keys.insert(key.clone());
-                let sig = signature_hash(&row_signature(row));
+                let store = match row {
+                    Row::Outgoing(row) => self.outgoing_store_state(row),
+                    Row::Incoming(row) => items_store_in::incoming_store_state(row),
+                };
+                let sig = signature_hash(&row_signature(row, store));
                 if rt.signatures.get(&key).is_none_or(|(old, _)| *old != sig) {
                     rt.signatures.insert(key, (sig, chat));
                     rt.note_changed(chat);
@@ -1827,7 +1919,7 @@ impl State {
         }
     }
 
-    async fn items_incoming_pass(&self, snapshot: &StoreSnapshot) {
+    async fn items_incoming_pass(self: &Arc<Self>, snapshot: &StoreSnapshot) {
         // Pieces on their way from each sender, over all their items.
         let mut outstanding: HashMap<NodeId, usize> = HashMap::new();
         {
@@ -1953,7 +2045,11 @@ impl State {
     }
 
     /// Every piece is in: completion first, `done` and the event only after it.
-    async fn item_complete(&self, row: &IncomingRow) {
+    async fn item_complete(self: &Arc<Self>, row: &IncomingRow) {
+        if row.store.is_some() {
+            self.item_store_in_complete(row).await;
+            return;
+        }
         let item_id = row.item_id;
         match self
             .items
@@ -2007,13 +2103,13 @@ impl State {
                 .collect()
         };
         for item_id in due {
-            let Some((peer, group, status, reason)) = self
+            let Some((peer, group, status, reason, internet_ok)) = self
                 .items_rt
                 .lock()
                 .unwrap()
                 .answers
                 .get(&item_id)
-                .map(|a| (a.peer, a.group, a.status, a.reason))
+                .map(|a| (a.peer, a.group, a.status, a.reason, a.internet_ok))
             else {
                 continue;
             };
@@ -2021,7 +2117,9 @@ impl State {
                 self.items_rt.lock().unwrap().answers.remove(&item_id);
                 continue;
             }
-            if !self.item_live(peer, group) {
+            if !self.item_live(peer, group)
+                && !(internet_ok && self.item_store_in_ready_internet(peer, group))
+            {
                 self.item_seek(peer, group).await;
                 continue;
             }
@@ -2031,18 +2129,8 @@ impl State {
                 continue;
             }
             let sent = self
-                .item_secure_send(
-                    peer,
-                    group,
-                    Inner::ItemWant {
-                        item_id,
-                        status,
-                        ranges: Vec::new(),
-                        reason,
-                    },
-                )
-                .await
-                .is_ok();
+                .item_store_in_send_answer(item_id, peer, group, status, reason, internet_ok)
+                .await;
             let mut rt = self.items_rt.lock().unwrap();
             if let Some(answer) = rt.answers.get_mut(&item_id) {
                 answer.tries += 1;
@@ -2062,7 +2150,8 @@ impl State {
     /// Apply the wants that arrived. Only the tick changes outgoing rows.
     async fn items_apply_wants(&self) {
         loop {
-            let Some((source, scope, want)) = self.items_rt.lock().unwrap().inbox.pop_front()
+            let Some((source, scope, want, internet)) =
+                self.items_rt.lock().unwrap().inbox.pop_front()
             else {
                 return;
             };
@@ -2090,19 +2179,45 @@ impl State {
                 continue;
             }
             let (logical, recipient, wire) = (row.logical_id, row.recipient, row.wire_item_id);
+            // Answers from the internet accept only an uploaded stored copy and only a
+            // final done or refused; a piece request over the internet is ignored. A
+            // `gone` is taken only for a copy that was actually offered (attempts > 0),
+            // so a late answer for an older copy cannot use up a fresh one.
+            if internet {
+                let Some(store) = row.store else {
+                    continue;
+                };
+                if !store.uploaded || store.stopped {
+                    continue;
+                }
+                if !matches!(want.status, ItemWantStatus::Done | ItemWantStatus::Refused) {
+                    continue;
+                }
+                if want.status == ItemWantStatus::Refused
+                    && want.reason == Some(ItemRefuseReason::Gone)
+                    && store.attempts == 0
+                {
+                    continue;
+                }
+            }
             match want.status {
                 ItemWantStatus::Done => {
                     self.item_end_outgoing(logical, recipient, wire, OutgoingState::Sent)
                         .await;
                 }
                 ItemWantStatus::Refused => {
-                    let reason = match want.reason {
-                        Some(ItemRefuseReason::Full) => OutgoingFailReason::NoRoom,
-                        _ => OutgoingFailReason::Refused,
-                    };
-                    let state = OutgoingState::Failed(reason);
-                    self.item_end_outgoing(logical, recipient, wire, state)
-                        .await;
+                    if internet && want.reason == Some(ItemRefuseReason::Gone) {
+                        self.item_store_gone(logical, recipient, wire, row.store)
+                            .await;
+                    } else {
+                        let reason = match want.reason {
+                            Some(ItemRefuseReason::Full) => OutgoingFailReason::NoRoom,
+                            _ => OutgoingFailReason::Refused,
+                        };
+                        let state = OutgoingState::Failed(reason);
+                        self.item_end_outgoing(logical, recipient, wire, state)
+                            .await;
+                    }
                 }
                 ItemWantStatus::Missing => {
                     if want.ranges.is_empty()
@@ -2299,6 +2414,7 @@ impl State {
                 voice,
                 duration_ms,
                 codec,
+                store: None,
             };
             let _ = self.item_secure_send(recipient, group, offer).await;
         }
@@ -2385,7 +2501,11 @@ impl State {
         scope: Option<NodeId>,
         offer: ItemOfferMsg,
     ) {
+        let internet_origin = internet::internet_origin();
         if self.is_blocked(&source) {
+            return;
+        }
+        if !self.item_store_in_offer_allowed(key, source, scope, &offer) {
             return;
         }
         let fits = match (scope, offer.group_id) {
@@ -2425,15 +2545,24 @@ impl State {
             if row.sender != source || row.group_id != offer.group_id {
                 return;
             }
-            let mut rt = self.items_rt.lock().unwrap();
-            let (status, reason) = match row.state {
-                IncomingState::Received => (ItemWantStatus::Done, None),
-                IncomingState::Failed(IncomingFailReason::SpaceFull) => {
-                    (ItemWantStatus::Refused, Some(ItemRefuseReason::Full))
+            let allow_internet = offer.store.is_some() || internet_origin || row.store_places > 0;
+            match row.state {
+                IncomingState::Received => {
+                    self.item_store_in_repeat_done(
+                        offer.item_id,
+                        source,
+                        offer.group_id,
+                        allow_internet,
+                    )
+                    .await;
+                    return;
                 }
-                IncomingState::Failed(_) => (ItemWantStatus::Refused, Some(ItemRefuseReason::Bad)),
                 IncomingState::Receiving | IncomingState::Paused => {
+                    if let Some(place) = offer.store {
+                        self.item_store_in_update_place(row, place).await;
+                    }
                     // The sender is asking: say again what is missing, now.
+                    let mut rt = self.items_rt.lock().unwrap();
                     if let Some(want) = rt.incoming_wants.get_mut(&offer.item_id) {
                         want.ask_again();
                     }
@@ -2441,9 +2570,27 @@ impl State {
                     self.item_wake();
                     return;
                 }
-            };
-            rt.answer(offer.item_id, source, offer.group_id, status, reason);
-            drop(rt);
+                IncomingState::Failed(IncomingFailReason::SpaceFull) => {
+                    self.items_rt.lock().unwrap().answer_routed(
+                        offer.item_id,
+                        source,
+                        offer.group_id,
+                        ItemWantStatus::Refused,
+                        Some(ItemRefuseReason::Full),
+                        allow_internet,
+                    );
+                }
+                IncomingState::Failed(_) => {
+                    self.items_rt.lock().unwrap().answer_routed(
+                        offer.item_id,
+                        source,
+                        offer.group_id,
+                        ItemWantStatus::Refused,
+                        Some(ItemRefuseReason::Bad),
+                        allow_internet,
+                    );
+                }
+            }
             self.item_wake();
             return;
         }
@@ -2453,14 +2600,9 @@ impl State {
                 && gone.item_id == offer.item_id
                 && gone.group_id == offer.group_id
         }) {
-            self.items_rt.lock().unwrap().answer(
-                offer.item_id,
-                source,
-                offer.group_id,
-                ItemWantStatus::Done,
-                None,
-            );
-            self.item_wake();
+            let allow_internet = offer.store.is_some() || internet_origin;
+            self.item_store_in_repeat_done(offer.item_id, source, offer.group_id, allow_internet)
+                .await;
             return;
         }
         {
@@ -2478,6 +2620,7 @@ impl State {
             arrivals.push_back(Instant::now());
         }
         let now = item_now_ms();
+        let store_allowed = self.item_store_in_store_allowed(source);
         let refused = if validate_item_offer_expiry(offer.expiry_ms, now, offer.group_id.is_some())
             .is_err()
         {
@@ -2511,6 +2654,7 @@ impl State {
                     key: offer.key,
                     created_ms: now,
                     sent_at_ms: offer.sent_at_ms,
+                    store: offer.store.filter(|_| store_allowed),
                 })
                 .await;
             match accepted {
@@ -2519,24 +2663,46 @@ impl State {
             }
         };
         if let Some(reason) = refused {
-            self.items_rt.lock().unwrap().answer(
+            let allow_internet = offer.store.is_some() || internet_origin;
+            self.items_rt.lock().unwrap().answer_routed(
                 offer.item_id,
                 source,
                 offer.group_id,
                 ItemWantStatus::Refused,
                 Some(reason),
+                allow_internet,
             );
         }
         self.item_wake();
     }
 
     /// A want arrived (its ratchet step already committed): hand it to the
-    /// tick, which checks it against the row and applies it.
+    /// tick, which checks it against the row and applies it. Nearby wants use the
+    /// piece path; internet wants follow the stored-copy answer rules.
     pub(super) fn item_want_received(
         &self,
         source: NodeId,
         scope: Option<NodeId>,
         want: ItemWantMsg,
+    ) {
+        self.item_want_received_as(source, scope, want, false);
+    }
+
+    pub(super) fn item_want_received_internet(
+        &self,
+        source: NodeId,
+        scope: Option<NodeId>,
+        want: ItemWantMsg,
+    ) {
+        self.item_want_received_as(source, scope, want, true);
+    }
+
+    fn item_want_received_as(
+        &self,
+        source: NodeId,
+        scope: Option<NodeId>,
+        want: ItemWantMsg,
+        internet: bool,
     ) {
         if self.is_blocked(&source) {
             return;
@@ -2549,7 +2715,7 @@ impl State {
             {
                 return;
             }
-            rt.inbox.push_back((source, scope, want));
+            rt.inbox.push_back((source, scope, want, internet));
         }
         self.item_wake();
     }
@@ -2773,6 +2939,7 @@ impl State {
     /// once (design section 4.7). Blocked rows go with `block_only`;
     /// forgotten contacts take everything.
     pub(super) async fn item_peer_removed(&self, peer: NodeId, block_only: bool) {
+        self.item_store_in_cancel_peer(peer);
         let store = Arc::clone(&self.items);
         let _ = tokio::task::spawn_blocking(move || store.delete_for_peer(peer, block_only)).await;
         self.item_wake();
@@ -2783,6 +2950,7 @@ impl State {
     /// own, because the store's blocking calls panic on an async one, and a
     /// deletion left over from before a stop is finished while the node starts.
     pub(super) fn item_chat_removed(&self, peer: NodeId) -> Result<()> {
+        self.item_store_in_cancel_peer(peer);
         std::thread::scope(|scope| {
             scope
                 .spawn(|| {
@@ -2815,6 +2983,7 @@ impl State {
 
     /// A group was forgotten here: its items leave with it.
     pub(super) async fn item_group_removed(&self, group: NodeId) {
+        self.item_store_in_cancel_group(group);
         let store = Arc::clone(&self.items);
         let _ = tokio::task::spawn_blocking(move || store.delete_for_group(group)).await;
         self.item_wake();

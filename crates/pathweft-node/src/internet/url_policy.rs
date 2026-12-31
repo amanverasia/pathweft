@@ -183,7 +183,17 @@ impl ApprovedRelay {
         }
     }
 }
-fn global(ip: &IpAddr) -> bool {
+/// Resolve a fixed host under the same public-address rule as relays.
+pub(super) async fn resolve_global(host: &str, port: u16) -> Result<SocketAddr> {
+    let ips = tokio::net::lookup_host((format!("{host}.").as_str(), port))
+        .await
+        .map_err(|_| anyhow::anyhow!("DNS"))?
+        .map(|a| a.ip())
+        .collect::<Vec<_>>();
+    ensure!(!ips.is_empty() && ips.iter().all(global), "address policy");
+    Ok(SocketAddr::new(ips[0], port))
+}
+pub(super) fn global(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v) => {
             !v.is_private()

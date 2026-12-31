@@ -16,6 +16,26 @@ class PhotoEditModelTest {
         assertEquals(expected.bottom, actual.bottom, delta)
     }
 
+    private fun pointInPolygon(poly: List<PhotoPoint>, p: PhotoPoint): Boolean {
+        var inside = false
+        var j = poly.lastIndex
+        for (i in poly.indices) {
+            val a = poly[i]
+            val b = poly[j]
+            // A point on an edge counts as inside.
+            val cross = (a.x - p.x) * (b.y - p.y) - (a.y - p.y) * (b.x - p.x)
+            if (kotlin.math.abs(cross) <= 1e-6 &&
+                p.x >= minOf(a.x, b.x) - 1e-6 && p.x <= maxOf(a.x, b.x) + 1e-6 &&
+                p.y >= minOf(a.y, b.y) - 1e-6 && p.y <= maxOf(a.y, b.y) + 1e-6
+            ) return true
+            if ((a.y > p.y) != (b.y > p.y) &&
+                p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x
+            ) inside = !inside
+            j = i
+        }
+        return inside
+    }
+
     @Test fun tallWideSquareAndTinyPicturesFitWithoutCropping() {
         // Tall 1080x2400 in a 1080x1500 area: fitted by height, centred left to right.
         val tall = PhotoGeometry.fit(1080.0, 2400.0, 1080.0, 1500.0)
@@ -570,5 +590,401 @@ class PhotoEditModelTest {
         assertEquals(3, PhotoTransform(-1).normalizedTurns)
         // Reset clears the crop and turns.
         assertFalse(PhotoGeometry.reset(partial).hasEdits)
+    }
+
+    @Test fun shapesMirrorAndStraightenAreSeparateUndoSteps() {
+        // Shape limits and values: clamped to the photo, too-small drags ignored, colour and width kept.
+        val arrow = PhotoGeometry.shapeFrom(
+            PhotoShape.ARROW, PhotoPoint(-20.0, 10.0), PhotoPoint(120.0, 90.0), 100.0, 80.0,
+            4.0, PhotoInk.BLUE, PhotoStrokeWidth.THICK,
+        )!!
+        assertEquals(PhotoShape.ARROW, arrow.kind)
+        assertEquals(PhotoPoint(0.0, 10.0), arrow.from)
+        assertEquals(PhotoPoint(100.0, 80.0), arrow.to)
+        assertEquals(PhotoInk.BLUE, arrow.color)
+        assertEquals(PhotoStrokeWidth.THICK, arrow.width)
+        assertEquals(null, PhotoGeometry.shapeFrom(
+            PhotoShape.ARROW, PhotoPoint(10.0, 10.0), PhotoPoint(10.2, 10.2), 100.0, 80.0, 4.0,
+        ))
+        assertEquals(null, PhotoGeometry.shapeFrom(
+            PhotoShape.BOX, PhotoPoint(10.0, 10.0), PhotoPoint(100.0, 10.5), 100.0, 80.0, 4.0,
+        ))
+        val circle = PhotoGeometry.shapeFrom(
+            PhotoShape.CIRCLE, PhotoPoint(20.0, 20.0), PhotoPoint(70.0, 60.0), 100.0, 80.0, 4.0,
+        )!!
+        val box = PhotoGeometry.shapeFrom(
+            PhotoShape.BOX, PhotoPoint(10.0, 5.0), PhotoPoint(90.0, 75.0), 100.0, 80.0, 4.0,
+        )!!
+        // Straighten clamps to -45..+45, normalizes tiny values and NaN, and marks edits.
+        assertEquals(45.0, clampStraighten(90.0), eps)
+        assertEquals(-45.0, clampStraighten(-90.0), eps)
+        assertEquals(0.0, clampStraighten(Double.NaN), eps)
+        assertEquals(0.0, clampStraighten(-1e-12), eps)
+        val tilted = PhotoGeometry.withStraighten(PhotoEditState(), 12.5)
+        assertEquals(12.5, tilted.transform.straighten, eps)
+        assertTrue(tilted.hasEdits)
+        val mirrored = PhotoGeometry.mirrorTransform(PhotoEditState(), 400, 300)
+        assertEquals(true, mirrored.transform.mirror)
+        assertTrue(mirrored.hasEdits)
+        val tiltedMirrored = PhotoGeometry.mirrorTransform(tilted, 400, 300)
+        assertEquals(-12.5, tiltedMirrored.transform.straighten, eps)
+        assertTrue(tiltedMirrored.hasEdits)
+        // Each shape, mirror and one committed slider value is its own undo step.
+        var history = PhotoHistory()
+        history = history.commit(history.current.withOp(arrow))
+        history = history.commit(history.current.withOp(circle))
+        history = history.commit(history.current.withOp(box))
+        history = history.commit(PhotoGeometry.mirrorTransform(history.current, 400, 300))
+        // A slider drag previews without committing; its single release commits one step.
+        val beforeDrag = history.current
+        var preview = beforeDrag
+        for (deg in listOf(2.0, 5.0, 9.0, 14.0)) {
+            preview = PhotoGeometry.withStraighten(beforeDrag, deg)
+            assertEquals(beforeDrag, history.current)
+            assertEquals(4, history.past.size)
+        }
+        history = history.commit(preview)
+        assertEquals(5, history.past.size)
+        val steps = history.past.size
+        history = history.undo()
+        assertEquals(0.0, history.current.transform.normalizedStraighten, eps)
+        assertEquals(true, history.current.transform.mirror)
+        assertEquals(3, history.current.ops.size)
+        history = history.undo()
+        assertEquals(false, history.current.transform.mirror)
+        assertEquals(3, history.current.ops.size)
+        history = history.undo()
+        assertEquals(listOf<PhotoOp>(arrow, circle), history.current.ops)
+        history = history.undo()
+        assertEquals(listOf<PhotoOp>(arrow), history.current.ops)
+        history = history.undo()
+        assertFalse(history.canUndo)
+        assertEquals(0, history.current.ops.size)
+        assertTrue(steps > 0)
+    }
+
+    @Test fun mirrorRotateStraightenComposeAsDisplayed() {
+        val w = 400
+        val h = 300
+        // A source mirror flips left-right at even turns and top-bottom at odd turns on screen.
+        for (turn in 0..3) {
+            val state = PhotoEditState(PhotoTransform(turns = turn, crop = null, mirror = true))
+            val plan = PhotoRenderPlan.of(w, h, state)
+            val plain = PhotoRenderPlan.of(w, h, PhotoEditState(PhotoTransform(turns = turn)))
+            val src = PhotoPoint(10.0, 20.0)
+            val p = PhotoRenderPlan.mapPoint(plan, src.x, src.y)
+            val q = PhotoRenderPlan.mapPoint(plain, src.x, src.y)
+            val (ow, oh) = PhotoGeometry.rotatedSize(w.toDouble(), h.toDouble(), turn)
+            if (turn % 2 == 0) {
+                assertEquals(ow - q.x, p.x, 1e-6)
+                assertEquals(q.y, p.y, 1e-6)
+            } else {
+                assertEquals(q.x, p.x, 1e-6)
+                assertEquals(oh - q.y, p.y, 1e-6)
+            }
+        }
+        // Mirroring twice returns the exact transform and mapping.
+        val base = PhotoEditState(PhotoTransform(1, PhotoRect(20.0, 30.0, 180.0, 150.0)))
+        val once = PhotoGeometry.mirrorTransform(base, w, h)
+        val twice = PhotoGeometry.mirrorTransform(once, w, h)
+        assertEquals(base, twice)
+        // Rotate then mirror is a left-right flip of the displayed rotated photo (turns +2 when odd).
+        val rotated = PhotoGeometry.rotateClockwise(PhotoEditState(), w, h)
+        val rotMirror = PhotoGeometry.mirrorTransform(rotated, w, h)
+        assertEquals(3, rotMirror.transform.normalizedTurns)
+        assertEquals(true, rotMirror.transform.mirror)
+        val oldPlan = PhotoRenderPlan.of(w, h, rotated)
+        val newPlan = PhotoRenderPlan.of(w, h, rotMirror)
+        val oldPoint = PhotoRenderPlan.mapPoint(oldPlan, 10.0, 20.0)
+        val newPoint = PhotoRenderPlan.mapPoint(newPlan, 10.0, 20.0)
+        assertEquals(300.0 - oldPoint.x, newPoint.x, 1e-6)
+        assertEquals(oldPoint.y, newPoint.y, 1e-6)
+        // Mirroring flips the straighten angle and mirrors the crop inside its oriented bounds.
+        val tilted = PhotoEditState(PhotoTransform(0, PhotoRect(20.0, 30.0, 180.0, 150.0), false, 18.0))
+        val flipped = PhotoGeometry.mirrorTransform(tilted, w, h)
+        assertEquals(-18.0, flipped.transform.straighten, eps)
+        assertRect(PhotoRect(220.0, 30.0, 380.0, 150.0), flipped.transform.crop!!)
+        val cropBefore = PhotoGeometry.cropInBounds(tilted, w, h)
+        val cropAfter = PhotoGeometry.cropInBounds(flipped, w, h)
+        assertEquals(w - cropBefore.left, cropAfter.right, eps)
+        assertEquals(w - cropBefore.right, cropAfter.left, eps)
+        // Quarter turn keeps mirror and straighten attached to the same picture.
+        val turned = PhotoGeometry.rotateClockwise(tilted, w, h)
+        assertEquals(false, turned.transform.mirror)
+        assertEquals(18.0, turned.transform.straighten, eps)
+        // Rotating a mirrored photo still carries its angle and mirror.
+        val turnedFlipped = PhotoGeometry.rotateClockwise(flipped, w, h)
+        assertEquals(true, turnedFlipped.transform.mirror)
+        assertEquals(-18.0, turnedFlipped.transform.straighten, eps)
+    }
+
+    private fun transformCombinations(): List<PhotoTransform> {
+        val angles = listOf(-45.0, -30.0, -12.5, -0.5, 0.0, 8.0, 45.0)
+        val result = mutableListOf<PhotoTransform>()
+        for (turn in 0..3) for (mirror in listOf(false, true)) for (angle in angles) {
+            result += PhotoTransform(turn, null, mirror, angle)
+            val (ow, oh) = PhotoGeometry.rotatedSize(400.0, 300.0, turn)
+            val crop = PhotoRect(ow * 0.12, oh * 0.16, ow * 0.86, oh * 0.82)
+            result += PhotoTransform(turn, crop, mirror, angle)
+        }
+        return result
+    }
+
+    @Test fun everyTransformCoversItsFrameAndMapsBackExactly() {
+        val w = 400
+        val h = 300
+        for (t in transformCombinations()) {
+            val state = PhotoEditState(t)
+            val plan = PhotoRenderPlan.of(w, h, state)
+            val crop = PhotoGeometry.cropInBounds(state, w, h)
+            assertEquals(maxOf(1, kotlin.math.round(crop.width).toInt()), plan.outWidth)
+            assertEquals(maxOf(1, kotlin.math.round(crop.height).toInt()), plan.outHeight)
+            val mirrorDet = plan.values[0] * plan.values[4] - plan.values[1] * plan.values[3]
+            // No empty corners: every output corner comes from inside the source photo.
+            val outCorners = listOf(
+                PhotoPoint(0.0, 0.0), PhotoPoint(crop.width, 0.0),
+                PhotoPoint(crop.width, crop.height), PhotoPoint(0.0, crop.height),
+            )
+            for (c in outCorners) {
+                val src = PhotoRenderPlan.unmapPoint(plan, c.x, c.y)
+                assertTrue("$t corner $c -> $src", src.x >= -1e-5 && src.x <= w + 1e-5)
+                assertTrue("$t corner $c -> $src", src.y >= -1e-5 && src.y <= h + 1e-5)
+            }
+            // Source points and output points map there and back exactly.
+            for (p in listOf(
+                PhotoPoint(0.0, 0.0), PhotoPoint(w.toDouble(), 0.0),
+                PhotoPoint(0.0, h.toDouble()), PhotoPoint(w.toDouble(), h.toDouble()),
+                PhotoPoint(123.4, 56.7),
+            )) {
+                val out = PhotoRenderPlan.mapPoint(plan, p.x, p.y)
+                val back = PhotoRenderPlan.unmapPoint(plan, out.x, out.y)
+                assertEquals(p.x, back.x, 1e-5)
+                assertEquals(p.y, back.y, 1e-5)
+                val output = PhotoGeometry.outputPoint(p, w, h, t)
+                val source = PhotoGeometry.outputToSource(output, w, h, t)
+                assertEquals(p.x, source.x, 1e-5)
+                assertEquals(p.y, source.y, 1e-5)
+            }
+            // A mirrored plan has negative determinant; the text renderer still draws upright (positive size).
+            if (t.mirror) assertTrue("$t det $mirrorDet", mirrorDet < 0.0)
+            else assertTrue("$t det $mirrorDet", mirrorDet > 0.0)
+        }
+        // Straighten zoom is at least 1 and covers at 45 degrees for extreme aspect ratios too.
+        for ((pw, ph) in listOf(400.0 to 300.0, 300.0 to 400.0, 1000.0 to 50.0, 50.0 to 1000.0)) {
+            for (deg in listOf(-45.0, -10.0, 0.0, 10.0, 45.0)) {
+                val z = PhotoGeometry.straightenZoom(pw, ph, deg)
+                assertTrue(z >= 1.0 - 1e-9)
+                for (mirror in listOf(false, true)) {
+                    val state = PhotoEditState(PhotoTransform(0, null, mirror, deg))
+                    val plan = PhotoRenderPlan.of(pw.toInt(), ph.toInt(), state)
+                    val corners = listOf(
+                        PhotoPoint(0.0, 0.0), PhotoPoint(pw, 0.0), PhotoPoint(pw, ph), PhotoPoint(0.0, ph),
+                    )
+                    for (c in corners) {
+                        val src = PhotoRenderPlan.unmapPoint(plan, c.x, c.y)
+                        assertTrue(
+                            "cover $pw x $ph $deg $mirror $c -> $src",
+                            src.x >= -1e-4 && src.x <= pw + 1e-4 && src.y >= -1e-4 && src.y <= ph + 1e-4,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    @Test fun hideBoxCoversWhatItCoveredForEveryTransformPair() {
+        val w = 400
+        val h = 300
+        val transforms = transformCombinations()
+        val plans = transforms.map { PhotoRenderPlan.of(w, h, PhotoEditState(it), 1.0) }
+        for (ai in transforms.indices) {
+            val a = transforms[ai]
+            val planA = plans[ai]
+            val outAW = planA.outWidth.toDouble()
+            val outAH = planA.outHeight.toDouble()
+            val dragLeft = outAW * 0.22
+            val dragRight = outAW * 0.78
+            val dragTop = outAH * 0.25
+            val dragBottom = outAH * 0.75
+            // Make the box by the same function the touch code uses, from an output-axis drag under A.
+            val box = PhotoGeometry.hideBoxFromOutputDrag(
+                PhotoPoint(dragLeft, dragTop), PhotoPoint(dragRight, dragBottom),
+                outAW, outAH, w, h, a,
+            )
+            assertTrue("A=$a box not made", box != null)
+            val hide = box!!
+            // The four corners map back to the exact dragged output rectangle under A, as today.
+            val back = hide.quad.corners.map { PhotoGeometry.outputPoint(it, w, h, a) }
+            val expected = listOf(
+                PhotoPoint(dragLeft, dragTop), PhotoPoint(dragRight, dragTop),
+                PhotoPoint(dragRight, dragBottom), PhotoPoint(dragLeft, dragBottom),
+            )
+            for (i in 0..3) {
+                assertEquals("A=$a corner $i x", expected[i].x, back[i].x, 1e-4)
+                assertEquals("A=$a corner $i y", expected[i].y, back[i].y, 1e-4)
+            }
+            // Collect the source points under the whole dragged area.
+            val samples = mutableListOf<PhotoPoint>()
+            for (ix in 0..4) for (iy in 0..4) {
+                val ox = dragLeft + (dragRight - dragLeft) * ix / 4.0
+                val oy = dragTop + (dragBottom - dragTop) * iy / 4.0
+                samples += PhotoGeometry.outputToSource(PhotoPoint(ox, oy), w, h, a)
+            }
+            // With no straighten the painted polygon is the dragged output rectangle grown by the margin.
+            if (a.normalizedStraighten == 0.0) {
+                val margin = PhotoGeometry.hideMargin(w, h, planA.values)
+                val painted = PhotoGeometry.hidePaintedPolygon(hide.quad, planA.values, margin)
+                assertEquals(4, painted.size)
+                assertEquals(dragLeft - margin, painted.minOf { it.x }, 1e-4)
+                assertEquals(dragRight + margin, painted.maxOf { it.x }, 1e-4)
+                assertEquals(dragTop - margin, painted.minOf { it.y }, 1e-4)
+                assertEquals(dragBottom + margin, painted.maxOf { it.y }, 1e-4)
+            }
+            for (bi in transforms.indices) {
+                val b = transforms[bi]
+                val planB = plans[bi]
+                val outBW = planB.outWidth.toDouble()
+                val outBH = planB.outHeight.toDouble()
+                val margin = PhotoGeometry.hideMargin(w, h, planB.values)
+                // The very same polygon function the renderer fills.
+                val painted = PhotoGeometry.hidePaintedPolygon(hide.quad, planB.values, margin)
+                assertEquals(4, painted.size)
+                for (src in samples) {
+                    val mapped = PhotoRenderPlan.mapPoint(planB, src.x, src.y)
+                    val visible = mapped.x >= 0.0 && mapped.x <= outBW &&
+                        mapped.y >= 0.0 && mapped.y <= outBH
+                    if (visible) {
+                        assertTrue(
+                            "A=$a B=$b hidden $src -> $mapped outside painted $painted",
+                            pointInPolygon(painted, mapped),
+                        )
+                    }
+                }
+            }
+        }
+        // Hide paint points map to the same picture spot as the photo under mirror and straighten.
+        val hidePoint = PhotoPoint(123.0, 77.0)
+        for (t in listOf(
+            PhotoTransform(0, null, true, 0.0),
+            PhotoTransform(0, null, false, 17.0),
+            PhotoTransform(2, null, true, -23.0),
+            PhotoTransform(1, PhotoRect(20.0, 30.0, 300.0, 260.0), true, 31.0),
+        )) {
+            val plan = PhotoRenderPlan.of(w, h, PhotoEditState(t), 1.0)
+            val mapped = PhotoRenderPlan.mapPoint(plan, hidePoint.x, hidePoint.y)
+            val original = PhotoGeometry.outputPoint(hidePoint, w, h, t)
+            assertEquals(original.x, mapped.x, 1e-6)
+            assertEquals(original.y, mapped.y, 1e-6)
+        }
+    }
+
+    @Test fun squareDragAt45DegreesGivesBoxAndCircleAndOneUndoStepEach() {
+        val w = 400
+        val h = 300
+        val tilted = PhotoTransform(0, null, false, 45.0)
+        val plan = PhotoRenderPlan.of(w, h, PhotoEditState(tilted), 1.0)
+        val outW = plan.outWidth.toDouble()
+        val outH = plan.outHeight.toDouble()
+        val side = 80.0
+        val left = (outW - side) / 2.0
+        val top = (outH - side) / 2.0
+        val a = PhotoPoint(left, top)
+        val b = PhotoPoint(left + side, top + side)
+        val hide = PhotoGeometry.hideBoxFromOutputDrag(a, b, outW, outH, w, h, tilted)
+        assertTrue("hide box at 45", hide != null)
+        val widthPx = PhotoGeometry.strokeWidthPx(PhotoStrokeWidth.THICK, w.toDouble(), h.toDouble())
+        val box = PhotoGeometry.shapeFromOutputDrag(
+            PhotoShape.BOX, a, b, outW, outH, w, h, tilted, widthPx, PhotoInk.RED, PhotoStrokeWidth.THICK,
+        )
+        val circle = PhotoGeometry.shapeFromOutputDrag(
+            PhotoShape.CIRCLE, a, b, outW, outH, w, h, tilted, widthPx, PhotoInk.BLUE, PhotoStrokeWidth.THIN,
+        )
+        assertTrue("box at 45", box != null)
+        assertTrue("circle at 45", circle != null)
+        val expected = listOf(
+            PhotoPoint(left, top), PhotoPoint(left + side, top),
+            PhotoPoint(left + side, top + side), PhotoPoint(left, top + side),
+        )
+        for (shape in listOf(box!!, circle!!)) {
+            val quad = shape.quad ?: error("quad missing")
+            // The four source corners still map back to the dragged output square at +45.
+            val back = quad.corners.map { PhotoGeometry.outputPoint(it, w, h, tilted) }
+            for (i in 0..3) {
+                assertEquals(expected[i].x, back[i].x, 1e-4)
+                assertEquals(expected[i].y, back[i].y, 1e-4)
+            }
+            val ux = quad.p1.x - quad.p0.x
+            val uy = quad.p1.y - quad.p0.y
+            val vx = quad.p3.x - quad.p0.x
+            val vy = quad.p3.y - quad.p0.y
+            assertTrue("${shape.kind} source quad area", kotlin.math.abs(ux * vy - uy * vx) > 1.0)
+        }
+        // Both shapes plus the hide box are non-degenerate in source pixels, not a collapsed strip.
+        val hq = hide!!.quad
+        val hux = hq.p1.x - hq.p0.x
+        val huy = hq.p1.y - hq.p0.y
+        val hvx = hq.p3.x - hq.p0.x
+        val hvy = hq.p3.y - hq.p0.y
+        assertTrue("hide quad area", kotlin.math.abs(hux * hvy - huy * hvx) > 100.0)
+        // Each shape, circle and hide box is its own undo step.
+        var history = PhotoHistory()
+        history = history.commit(history.current.withOp(hide))
+        history = history.commit(history.current.withOp(box))
+        history = history.commit(history.current.withOp(circle))
+        assertEquals(3, history.past.size)
+        history = history.undo()
+        assertEquals(listOf<PhotoOp>(hide, box), history.current.ops)
+        history = history.undo()
+        assertEquals(listOf<PhotoOp>(hide), history.current.ops)
+        history = history.undo()
+        assertTrue(history.current.ops.isEmpty())
+        assertFalse(history.canUndo)
+        // A drag too small as seen is refused in output pixels, even at 45 degrees.
+        assertEquals(null, PhotoGeometry.hideBoxFromOutputDrag(
+            PhotoPoint(outW / 2, outH / 2), PhotoPoint(outW / 2 + 0.4, outH / 2 + 0.4),
+            outW, outH, w, h, tilted,
+        ))
+        assertEquals(null, PhotoGeometry.shapeFromOutputDrag(
+            PhotoShape.CIRCLE, PhotoPoint(outW / 2, outH / 2), PhotoPoint(outW / 2 + 2, outH / 2 + 2),
+            outW, outH, w, h, tilted, widthPx, PhotoInk.RED, PhotoStrokeWidth.THICK,
+        ))
+    }
+
+    @Test fun textStaysOnThePictureAndInsideAfterMirrorAndStraighten() {
+        val w = 400
+        val h = 300
+        val at = PhotoPoint(100.0, 80.0)
+        // Placing text, then mirroring the photo moves the anchor with the picture to the mirrored spot.
+        val mirrored = PhotoGeometry.mirrorTransform(PhotoEditState(), w, h).transform
+        val mappedMirror = PhotoGeometry.outputPoint(at, w, h, mirrored)
+        assertEquals(w - at.x, mappedMirror.x, 1e-6)
+        assertEquals(at.y, mappedMirror.y, 1e-6)
+        // Output-to-source is the inverse for text placement under every combination.
+        for (t in transformCombinations()) {
+            val anchor = PhotoGeometry.clampTextAnchor(PhotoPoint(900.0, -900.0), w, h, t)
+            val out = PhotoGeometry.outputPoint(anchor, w, h, t)
+            val (ow, oh) = PhotoGeometry.editedSize(PhotoEditState(t), w, h)
+            assertTrue("$t anchor $out", out.x >= -1e-4 && out.x <= ow + 1e-4 &&
+                out.y >= -1e-4 && out.y <= oh + 1e-4)
+            // A text box clamped in the output stays inside (or centred when wider than the picture).
+            val halfW = 30.0
+            val halfH = 8.0
+            val clamped = PhotoGeometry.clampTextBox(at, halfW, halfH, w, h, t)
+            val corners = listOf(-halfW to -halfH, halfW to -halfH, halfW to halfH, -halfW to halfH).map { (dx, dy) ->
+                PhotoGeometry.outputPoint(PhotoPoint(clamped.x + dx, clamped.y + dy), w, h, t)
+            }
+            val minX = corners.minOf { it.x }; val maxX = corners.maxOf { it.x }
+            val minY = corners.minOf { it.y }; val maxY = corners.maxOf { it.y }
+            if (maxX - minX <= ow + 1e-4) {
+                assertTrue("$t text x $minX $maxX", minX >= -1e-3 && maxX <= ow + 1e-3)
+            } else {
+                assertEquals("$t text wide x", ow / 2.0, (minX + maxX) / 2.0, 1e-3)
+            }
+            if (maxY - minY <= oh + 1e-4) {
+                assertTrue("$t text y $minY $maxY", minY >= -1e-3 && maxY <= oh + 1e-3)
+            } else {
+                assertEquals("$t text wide y", oh / 2.0, (minY + maxY) / 2.0, 1e-3)
+            }
+        }
     }
 }

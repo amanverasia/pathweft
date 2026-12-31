@@ -44,6 +44,18 @@ class DebugControlProvider : ContentProvider() {
                 val args = JSONObject(payload.toString()).apply { remove("command") }
                 NodeController.pairAsk(payload.getString("command"), args) { reply.complete(it) }
                 reply.get(30, TimeUnit.SECONDS)
+            } else if (method == "internet") {
+                // Phone scripts only: the app's own internet commands, off the main thread as the screens call them.
+                val reply = java.util.concurrent.CompletableFuture<JSONObject>()
+                val args = JSONObject(payload.toString()).apply { remove("command") }
+                NodeController.internetAsk(payload.getString("command"), args) { reply.complete(it) }
+                reply.get(90, TimeUnit.SECONDS)
+            } else if (method == "request") {
+                // Phone scripts only: one owner command through the same request path the photo bridge uses.
+                val reply = java.util.concurrent.CompletableFuture<JSONObject>()
+                val args = JSONObject(payload.toString()).apply { remove("command") }
+                NodeController.ask(payload.getString("command"), args) { reply.complete(it) }
+                reply.get(90, TimeUnit.SECONDS)
             } else if (method.startsWith("direct_") || method == "check_set") {
                 JSONObject(NativeBridge.call(
                     File(requireNotNull(context).filesDir, "pathweft").absolutePath, method, payload.toString()))

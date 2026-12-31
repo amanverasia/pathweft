@@ -70,17 +70,6 @@ class PhotoHideAndroidTest {
         val sx = decodedW / plan.outWidth.toDouble()
         val sy = decodedH / plan.outHeight.toDouble()
         val hit = mutableListOf<Int>()
-        fun inBox(rect: PhotoRect, px: Double, py: Double): Boolean {
-            val a = PhotoRenderPlan.mapPoint(plan, rect.left, rect.top)
-            val b = PhotoRenderPlan.mapPoint(plan, rect.right, rect.top)
-            val c = PhotoRenderPlan.mapPoint(plan, rect.right, rect.bottom)
-            val d = PhotoRenderPlan.mapPoint(plan, rect.left, rect.bottom)
-            val left = min(min(a.x, b.x), min(c.x, d.x)) * sx
-            val right = max(max(a.x, b.x), max(c.x, d.x)) * sx
-            val top = min(min(a.y, b.y), min(c.y, d.y)) * sy
-            val bottom = max(max(a.y, b.y), max(c.y, d.y)) * sy
-            return px >= left - 1e-9 && px <= right + 1e-9 && py >= top - 1e-9 && py <= bottom + 1e-9
-        }
         fun distSeg(px: Double, py: Double, ax: Double, ay: Double, bx: Double, by: Double): Double {
             val dx = bx - ax; val dy = by - ay
             val len2 = dx * dx + dy * dy
@@ -88,7 +77,20 @@ class PhotoHideAndroidTest {
             val cx = ax + t * dx; val cy = ay + t * dy
             return sqrt((px - cx) * (px - cx) + (py - cy) * (py - cy))
         }
-        val boxes = state.ops.filterIsInstance<PhotoOp.HideBox>()
+        val boxes = state.ops.filterIsInstance<PhotoOp.HideBox>().map { op ->
+            PhotoGeometry.hidePaintedPolygon(op.quad, plan.values, 0.0).map { it.x * sx to it.y * sy }
+        }
+        fun inPolygon(poly: List<Pair<Double, Double>>, px: Double, py: Double): Boolean {
+            var inside = false
+            var j = poly.lastIndex
+            for (i in poly.indices) {
+                val (xi, yi) = poly[i]
+                val (xj, yj) = poly[j]
+                if ((yi > py) != (yj > py) && px < (xj - xi) * (py - yi) / (yj - yi) + xi) inside = !inside
+                j = i
+            }
+            return inside
+        }
         val mappedPaint = state.ops.filterIsInstance<PhotoOp.HidePaint>().map { op ->
             val pts = op.points.map { p -> PhotoRenderPlan.mapPoint(plan, p.x, p.y).let { it.x * sx to it.y * sy } }
             op.width / 2.0 * sx to pts
@@ -96,7 +98,7 @@ class PhotoHideAndroidTest {
         for (y in 0 until decodedH) for (x in 0 until decodedW) {
             val px = x + 0.5
             val py = y + 0.5
-            var inside = boxes.any { inBox(it.rect, px, py) }
+            var inside = boxes.any { inPolygon(it, px, py) }
             if (!inside) {
                 for ((radius, pts) in mappedPaint) {
                     if (pts.size == 1) {

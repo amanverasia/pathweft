@@ -145,6 +145,8 @@ impl State {
     ) {
         *self.group_endpoint.lock().unwrap() = Arc::downgrade(endpoint);
         self.groupmsg.wake.notify_one();
+        self.item_store_in_note_policy_changed();
+        self.item_wake();
         self.internet_reachable_changed();
     }
     pub(crate) fn internet_group(&self, group: NodeId, peer: NodeId) -> bool {
@@ -1157,6 +1159,10 @@ impl State {
             };
             body = inner;
         }
+        // Authenticated internet message: wake an early stored-copy retry when this
+        // is the first one after a quiet period, and look at stored-copy offers now.
+        self.item_store_in_note_internet_message();
+        self.item_store_note_internet_message(source);
         match body {
             Payload::GroupMsg(ref c) => {
                 if self.internet_take(self.internet_group_answer(c.group_id, source))? {

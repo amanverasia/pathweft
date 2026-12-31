@@ -1,6 +1,7 @@
 use super::relay_pool::Generation;
 use super::{FRAME, url_policy::ApprovedRelay};
 use anyhow::{Result, anyhow, bail, ensure};
+use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -86,13 +87,15 @@ impl RelayConnector for TorRequiredConnector {
         bail!("WaitingForTor")
     }
 }
-async fn pinned(r: &ApprovedRelay) -> Result<TcpStream> {
-    let addr = r.resolve().await?;
+pub(super) async fn connect_pinned(addr: SocketAddr) -> Result<TcpStream> {
     let tcp = TcpStream::connect(addr)
         .await
         .map_err(|_| anyhow!("connect"))?;
     ensure!(tcp.peer_addr()? == addr, "peer");
     Ok(tcp)
+}
+async fn pinned(r: &ApprovedRelay) -> Result<TcpStream> {
+    connect_pinned(r.resolve().await?).await
 }
 impl RelayConnector for DirectConnector {
     async fn connect(
@@ -219,6 +222,18 @@ impl DirectConnector {
 
 // Phase 1 deliberately selects ring for the Android build, without AWS-LC.
 #[expect(deprecated, reason = "ring does not provide post-quantum algorithms")]
-fn provider() -> rustls::crypto::CryptoProvider {
+pub(super) fn provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()
+}
+
+/// The relay TLS settings: ring provider, safe default versions, webpki roots.
+pub(super) fn webpki_tls_config() -> Result<std::sync::Arc<rustls::ClientConfig>> {
+    let _ = provider().install_default();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let cfg = rustls::ClientConfig::builder_with_provider(provider().into())
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(std::sync::Arc::new(cfg))
 }

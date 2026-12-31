@@ -54,7 +54,7 @@ class PhotoSendActivity : Activity() {
         private const val KEY_BOTTOM = "crop_bottom"
     }
 
-    private enum class EditTool { NONE, DRAW, TEXT, HIDE }
+    private enum class EditTool { NONE, DRAW, SHAPES, TEXT, HIDE }
 
     private lateinit var look: Look
     private lateinit var session: PhotoSendSession
@@ -71,13 +71,22 @@ class PhotoSendActivity : Activity() {
     private lateinit var cropTool: View
     private lateinit var rotateTool: View
     private lateinit var drawTool: View
+    private lateinit var shapesTool: View
     private lateinit var textTool: View
     private lateinit var hideTool: View
     private lateinit var cropFree: Button
     private lateinit var cropSquare: Button
     private lateinit var cropReset: Button
+    private lateinit var cropRotate: Button
+    private lateinit var cropMirror: Button
     private lateinit var cropCancel: Button
     private lateinit var cropDone: Button
+    private lateinit var straightenSlider: SeekBar
+    private lateinit var angleButton: Button
+    private lateinit var shapeRow: LinearLayout
+    private lateinit var shapeArrowButton: Button
+    private lateinit var shapeCircleButton: Button
+    private lateinit var shapeBoxButton: Button
     private lateinit var sendButton: Button
     private lateinit var bottomBar: LinearLayout
     private lateinit var toolPanel: LinearLayout
@@ -109,7 +118,7 @@ class PhotoSendActivity : Activity() {
     private var pageH = 0
     private var pageTransform = PhotoTransform()
     private var cropBitmap: Bitmap? = null
-    private var cropBitmapTurns = -1
+    private var cropBitmapTransform: PhotoTransform? = null
     private var displayGen = 0
     private var cropPreviewGen = 0
     private var displayedBase: PreparedPhoto? = null
@@ -119,9 +128,13 @@ class PhotoSendActivity : Activity() {
     private var hidePaintMode = true
     private var drawInk = PhotoInk.RED
     private var drawWidth = PhotoStrokeWidth.THICK
+    private var shapeKind = PhotoShape.ARROW
     private var selectedTextIndex: Int? = null
     private var textPreview: PhotoOp.Text? = null
     private var suppressSlider = false
+    private var straightenPreview: Double? = null
+    private var straightenDragging = false
+    private var suppressAngleSlider = false
 
     private val listener: () -> Unit = {
         if (!isFinishing && !isDestroyed) {
@@ -140,7 +153,9 @@ class PhotoSendActivity : Activity() {
         syncBaseDisplay()
         updateControls()
         applyModeViews()
+        if (cropMode) syncStraightenUi(session.state.transform.normalizedStraighten)
         refreshStage()
+        if (cropMode) loadCropPreview()
     }
 
     override fun onCreate(state: Bundle?) {
@@ -195,6 +210,7 @@ class PhotoSendActivity : Activity() {
         applyModeViews()
         updateInfo()
         updateControls()
+        if (cropMode) syncStraightenUi(straightenPreview ?: session.state.transform.normalizedStraighten)
         refreshStage()
         if (cropMode) loadCropPreview()
     }
@@ -377,6 +393,8 @@ class PhotoSendActivity : Activity() {
             R.id.photo_send_rotate_tool) { rotateClockwise() }
         drawTool = toolTile(R.drawable.ic_photo_draw, R.string.photo_draw, R.string.photo_draw_desc,
             R.id.photo_send_draw_tool) { enterTool(EditTool.DRAW) }
+        shapesTool = toolTile(R.drawable.ic_photo_shapes, R.string.photo_shapes, R.string.photo_shapes_desc,
+            R.id.photo_send_shapes_tool) { enterTool(EditTool.SHAPES) }
         textTool = toolTile(R.drawable.ic_photo_text, R.string.photo_text, R.string.photo_text_desc,
             R.id.photo_send_text_tool) { enterTextTool() }
         hideTool = toolTile(R.drawable.ic_photo_hide, R.string.photo_hide, R.string.photo_hide_desc,
@@ -384,7 +402,7 @@ class PhotoSendActivity : Activity() {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(look.px(8f), look.px(4f), look.px(8f), look.px(4f))
-            val tiles = listOf(cropTool, rotateTool, drawTool, textTool, hideTool)
+            val tiles = listOf(cropTool, rotateTool, drawTool, shapesTool, textTool, hideTool)
             tiles.forEachIndexed { index, tile ->
                 addView(
                     tile,
@@ -481,6 +499,27 @@ class PhotoSendActivity : Activity() {
                     .apply { marginStart = look.px(8f) },
             )
         }
+        shapeArrowButton = toolButton(R.string.photo_shape_arrow, R.string.photo_shape_arrow_desc, R.id.photo_send_shape_arrow)
+        shapeCircleButton = toolButton(R.string.photo_shape_circle, R.string.photo_shape_circle_desc, R.id.photo_send_shape_circle)
+        shapeBoxButton = toolButton(R.string.photo_shape_box, R.string.photo_shape_box_desc, R.id.photo_send_shape_box)
+        shapeArrowButton.setOnClickListener { shapeKind = PhotoShape.ARROW; styleToolPanel(); refreshStage() }
+        shapeCircleButton.setOnClickListener { shapeKind = PhotoShape.CIRCLE; styleToolPanel(); refreshStage() }
+        shapeBoxButton.setOnClickListener { shapeKind = PhotoShape.BOX; styleToolPanel(); refreshStage() }
+        shapeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            visibility = View.GONE
+            addView(shapeArrowButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(
+                shapeCircleButton,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { marginStart = look.px(8f) },
+            )
+            addView(
+                shapeBoxButton,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { marginStart = look.px(8f) },
+            )
+        }
         drawPanel = LinearLayout(this).apply {
             this.id = R.id.photo_send_panel_draw
             orientation = LinearLayout.VERTICAL
@@ -488,6 +527,11 @@ class PhotoSendActivity : Activity() {
             addView(buildSwatches(forText = false), LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
             ))
+            addView(
+                shapeRow,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                    .apply { topMargin = look.px(6f) },
+            )
             addView(
                 drawRow2,
                 LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
@@ -628,13 +672,78 @@ class PhotoSendActivity : Activity() {
         cropFree = toolButton(R.string.photo_crop_free, R.string.photo_crop_free, R.id.photo_send_crop_free)
         cropSquare = toolButton(R.string.photo_crop_square, R.string.photo_crop_square, R.id.photo_send_crop_square)
         cropReset = toolButton(R.string.photo_crop_reset, R.string.photo_crop_reset, R.id.photo_send_crop_reset)
+        cropRotate = toolButton(R.string.photo_rotate, R.string.photo_rotate_desc, R.id.photo_send_crop_rotate)
+        cropMirror = toolButton(R.string.photo_mirror, R.string.photo_mirror_desc, R.id.photo_send_crop_mirror)
         cropCancel = toolButton(R.string.photo_cancel, R.string.photo_cancel, R.id.photo_send_crop_cancel)
         cropDone = toolButton(R.string.photo_crop_done, R.string.photo_crop_done, R.id.photo_send_crop_done, filled = true)
         cropFree.setOnClickListener { setAspect(PhotoAspect.FREE) }
         cropSquare.setOnClickListener { setAspect(PhotoAspect.SQUARE) }
         cropReset.setOnClickListener { resetCrop() }
+        cropRotate.setOnClickListener { rotateInCrop() }
+        cropMirror.setOnClickListener { mirrorInCrop() }
         cropCancel.setOnClickListener { cancelCrop() }
         cropDone.setOnClickListener { doneCrop() }
+        straightenSlider = SeekBar(this).apply {
+            id = R.id.photo_send_straighten_slider
+            max = 90
+            minimumHeight = look.px(48f)
+            contentDescription = getString(R.string.photo_straighten_desc)
+            progressTintList = ColorStateList.valueOf(getColor(R.color.photo_send_fill))
+            thumbTintList = ColorStateList.valueOf(getColor(R.color.photo_page_ink))
+            progressBackgroundTintList = ColorStateList.valueOf(getColor(R.color.photo_tool_bg))
+            setPadding(look.px(4f), 0, look.px(4f), 0)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (suppressAngleSlider || !fromUser || !cropMode) return
+                    val degrees = progressToStraighten(progress)
+                    straightenPreview = degrees
+                    updateAngleLabel(degrees)
+                    if (::stage.isInitialized) {
+                        stage.straightenGuide = straightenDragging
+                    }
+                    loadCropPreview(previewTransform())
+                }
+
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {
+                    if (!cropMode) return
+                    straightenDragging = true
+                    if (::stage.isInitialized) {
+                        stage.straightenGuide = true
+                        stage.invalidate()
+                    }
+                }
+
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                    if (!cropMode) return
+                    straightenDragging = false
+                    if (::stage.isInitialized) stage.straightenGuide = false
+                    val degrees = straightenPreview ?: session.state.transform.normalizedStraighten
+                    straightenPreview = null
+                    if (kotlin.math.abs(degrees - session.state.transform.normalizedStraighten) > 1e-6) {
+                        session.commit(PhotoGeometry.withStraighten(session.state, degrees))
+                    } else {
+                        updateAngleLabel(session.state.transform.normalizedStraighten)
+                        refreshStage()
+                        loadCropPreview()
+                    }
+                }
+            })
+        }
+        angleButton = Button(this).apply {
+            id = R.id.photo_send_angle
+            isAllCaps = false
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            typeface = look.medium
+            setTextColor(getColor(R.color.photo_page_ink))
+            background = roundBackground(getColor(R.color.photo_tool_bg), 10f)
+            minimumWidth = look.px(64f)
+            minimumHeight = look.px(48f)
+            setPadding(look.px(8f), look.px(8f), look.px(8f), look.px(8f))
+            includeFontPadding = false
+            stateListAnimator = null
+            setOnClickListener { resetStraightenAngle() }
+        }
+        updateAngleLabel(0.0)
         val row1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             addView(cropFree, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -650,6 +759,26 @@ class PhotoSendActivity : Activity() {
             )
         }
         val row2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(cropRotate, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(
+                cropMirror,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { marginStart = look.px(8f) },
+            )
+        }
+        val row3 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(angleButton, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, look.px(48f),
+            ))
+            addView(
+                straightenSlider,
+                LinearLayout.LayoutParams(0, look.px(48f), 1f).apply { marginStart = look.px(8f) },
+            )
+        }
+        val row4 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             addView(cropCancel, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             addView(
@@ -667,7 +796,39 @@ class PhotoSendActivity : Activity() {
                 LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
                     .apply { topMargin = look.px(8f) },
             )
+            addView(
+                row3,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                    .apply { topMargin = look.px(4f) },
+            )
+            addView(
+                row4,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                    .apply { topMargin = look.px(8f) },
+            )
         }
+    }
+
+    private fun progressToStraighten(progress: Int): Double =
+        clampStraighten((progress.coerceIn(0, 90) - 45).toDouble())
+
+    private fun updateAngleLabel(degrees: Double) {
+        if (!::angleButton.isInitialized) return
+        val shown = when {
+            degrees > 0.04 -> "+${degrees.roundToInt()}°"
+            degrees < -0.04 -> "${degrees.roundToInt()}°"
+            else -> "0°"
+        }
+        angleButton.text = shown
+        angleButton.contentDescription = getString(R.string.photo_angle_reset_desc, shown)
+    }
+
+    private fun syncStraightenUi(degrees: Double) {
+        if (!::straightenSlider.isInitialized) return
+        suppressAngleSlider = true
+        straightenSlider.progress = (degrees.roundToInt() + 45).coerceIn(0, 90)
+        suppressAngleSlider = false
+        updateAngleLabel(degrees)
     }
 
     private fun buildDetails(): TextView = look.label(14f, getColor(R.color.photo_page_soft)).apply {
@@ -900,7 +1061,11 @@ class PhotoSendActivity : Activity() {
         if (!::toolPanel.isInitialized) return
         val show = !cropMode && activeTool != EditTool.NONE
         toolPanel.visibility = if (show) View.VISIBLE else View.GONE
-        drawPanel.visibility = if (show && activeTool == EditTool.DRAW) View.VISIBLE else View.GONE
+        val drawShown = show && (activeTool == EditTool.DRAW || activeTool == EditTool.SHAPES)
+        drawPanel.visibility = if (drawShown) View.VISIBLE else View.GONE
+        if (::shapeRow.isInitialized) {
+            shapeRow.visibility = if (show && activeTool == EditTool.SHAPES) View.VISIBLE else View.GONE
+        }
         textPanel.visibility = if (show && activeTool == EditTool.TEXT) View.VISIBLE else View.GONE
         hidePanel.visibility = if (show && activeTool == EditTool.HIDE) View.VISIBLE else View.GONE
         val inks = PhotoInk.entries
@@ -913,6 +1078,11 @@ class PhotoSendActivity : Activity() {
         }
         styleToggle(thinButton, drawWidth == PhotoStrokeWidth.THIN)
         styleToggle(thickButton, drawWidth == PhotoStrokeWidth.THICK)
+        if (::shapeArrowButton.isInitialized) {
+            styleToggle(shapeArrowButton, shapeKind == PhotoShape.ARROW)
+            styleToggle(shapeCircleButton, shapeKind == PhotoShape.CIRCLE)
+            styleToggle(shapeBoxButton, shapeKind == PhotoShape.BOX)
+        }
         styleToggle(hidePaintButton, hidePaintMode)
         styleToggle(hideBoxButton, !hidePaintMode)
         val hasText = activeTool == EditTool.TEXT && selectedTextOp() != null
@@ -936,7 +1106,7 @@ class PhotoSendActivity : Activity() {
             waits.visibility = View.GONE
         } else {
             waits.visibility = View.VISIBLE
-            waits.text = PhotoModel.previewWaitsNear(session.peerName, texts)
+            waits.text = PhotoModel.previewWaitsNear(session.peerName, texts, session.internetNet)
         }
     }
 
@@ -970,7 +1140,7 @@ class PhotoSendActivity : Activity() {
         cropTool.alpha = if (toolsOn) 1f else 0.5f
         rotateTool.alpha = if (toolsOn) 1f else 0.5f
         if (::undoButton.isInitialized) {
-            val undoOn = session.canUndo && !cropMode && !sending
+            val undoOn = session.canUndo && !sending && !straightenDragging
             val resetOn = session.state.hasEdits && !cropMode && !sending
             undoButton.isEnabled = undoOn
             resetButton.isEnabled = resetOn
@@ -992,25 +1162,30 @@ class PhotoSendActivity : Activity() {
         if (cropMode) {
             val turns = state.transform.normalizedTurns
             val (rw, rh) = PhotoGeometry.rotatedSize(session.sourceW.toDouble(), session.sourceH.toDouble(), turns)
+            val shown = if (cropBitmap != null && cropBitmapTransform != null) {
+                cropBitmapTransform ?: previewTransform()
+            } else previewTransform()
             stage.photoW = rw
             stage.photoH = rh
             stage.cropBounds = PhotoGeometry.fullBounds(session.sourceW.toDouble(), session.sourceH.toDouble(), turns)
             stage.minCropSide = PhotoGeometry.minCropSide(rw, rh)
             stage.aspect = aspect
             stage.cropRect = cropDraft
-            stage.transform = PhotoTransform(turns, null)
+            stage.transform = shown.copy(crop = null)
             stage.tool = PhotoTool.NONE
             stage.cropMode = true
-            val preview = if (cropBitmapTurns == turns) cropBitmap else null
-            stage.bitmap = preview ?: if (state.transform.crop == null) pageBitmap else null
+            stage.bitmap = cropBitmap ?: if (state.transform.crop == null) pageBitmap else null
         } else {
             stage.cropMode = false
             stage.bitmap = pageBitmap
             stage.photoW = pageW.toDouble()
             stage.photoH = pageH.toDouble()
             stage.transform = pageTransform
+            stage.straightenGuide = false
+            stage.shapeKind = shapeKind
             stage.tool = when (activeTool) {
                 EditTool.DRAW -> PhotoTool.PEN
+                EditTool.SHAPES -> PhotoTool.SHAPES
                 EditTool.HIDE -> if (hidePaintMode) PhotoTool.HIDE_PAINT else PhotoTool.HIDE_BOX
                 EditTool.TEXT -> PhotoTool.TEXT
                 EditTool.NONE -> PhotoTool.NONE
@@ -1052,30 +1227,93 @@ class PhotoSendActivity : Activity() {
         refreshStage()
     }
 
-    private fun setCropBitmap(newBitmap: Bitmap, turns: Int) {
+    private fun setCropBitmap(newBitmap: Bitmap, key: PhotoTransform) {
         val old = cropBitmap
         cropBitmap = newBitmap
-        cropBitmapTurns = turns
+        cropBitmapTransform = key
         if (stage.bitmap === old) stage.bitmap = newBitmap
         if (old != null && old !== newBitmap && old !== stage.bitmap && !old.isRecycled) old.recycle()
         refreshStage()
     }
 
+    private fun clearCropPreview() {
+        val old = cropBitmap
+        cropBitmap = null
+        cropBitmapTransform = null
+        if (::stage.isInitialized && stage.bitmap === old) stage.bitmap = null
+        if (old != null && !old.isRecycled) old.recycle()
+    }
+
+    /** The crop-tool preview transform: mirror, turns, straighten preview or committed angle, no crop. */
+    private fun previewTransform(): PhotoTransform {
+        val t = session.state.transform
+        val deg = straightenPreview ?: t.normalizedStraighten
+        return t.copy(turns = t.normalizedTurns, crop = null, straighten = clampStraighten(deg))
+    }
+
     private fun rotateClockwise() {
-        if (cropMode || sending || session.preparing) return
+        if (sending || session.preparing) return
+        if (cropMode) {
+            rotateInCrop()
+            return
+        }
         if (activeTool != EditTool.NONE) exitTool()
         val next = PhotoGeometry.rotateClockwise(session.state, session.sourceW, session.sourceH)
         session.commit(next)
+    }
+
+    private fun rotateInCrop() {
+        if (!cropMode || sending || session.preparing) return
+        val oldTurns = session.state.transform.normalizedTurns
+        val (rw, rh) = PhotoGeometry.rotatedSize(session.sourceW.toDouble(), session.sourceH.toDouble(), oldTurns)
+        cropDraft = cropDraft?.let { PhotoGeometry.rotateRectClockwise(it, rw, rh) }
+        straightenPreview = null
+        straightenDragging = false
+        if (::stage.isInitialized) stage.straightenGuide = false
+        clearCropPreview()
+        val next = PhotoGeometry.rotateClockwise(session.state, session.sourceW, session.sourceH)
+        session.commit(next)
+    }
+
+    private fun mirrorInCrop() {
+        if (!cropMode || sending || session.preparing) return
+        val oldTurns = session.state.transform.normalizedTurns
+        val (rw, _) = PhotoGeometry.rotatedSize(session.sourceW.toDouble(), session.sourceH.toDouble(), oldTurns)
+        cropDraft = cropDraft?.let { PhotoRect(rw - it.right, it.top, rw - it.left, it.bottom) }
+        straightenPreview = null
+        straightenDragging = false
+        if (::stage.isInitialized) stage.straightenGuide = false
+        clearCropPreview()
+        val next = PhotoGeometry.mirrorTransform(session.state, session.sourceW, session.sourceH)
+        session.commit(next)
+    }
+
+    private fun resetStraightenAngle() {
+        if (!cropMode) return
+        straightenPreview = null
+        straightenDragging = false
+        if (::stage.isInitialized) stage.straightenGuide = false
+        syncStraightenUi(0.0)
+        if (kotlin.math.abs(session.state.transform.normalizedStraighten) > 1e-6) {
+            session.commit(PhotoGeometry.withStraighten(session.state, 0.0))
+        } else {
+            refreshStage()
+            loadCropPreview()
+        }
     }
 
     private fun enterCrop(keepDraft: Boolean) {
         if (!keepDraft && (sending || session.preparing || cropMode)) return
         if (!keepDraft && activeTool != EditTool.NONE) exitTool()
         cropMode = true
+        straightenPreview = null
+        straightenDragging = false
         if (!keepDraft) {
             aspect = PhotoAspect.FREE
             cropDraft = PhotoGeometry.cropInBounds(session.state, session.sourceW, session.sourceH)
         }
+        if (::stage.isInitialized) stage.straightenGuide = false
+        syncStraightenUi(session.state.transform.normalizedStraighten)
         applyModeViews()
         styleAspectButtons()
         updateControls()
@@ -1083,19 +1321,21 @@ class PhotoSendActivity : Activity() {
         loadCropPreview()
     }
 
-    private fun loadCropPreview() {
-        val turns = session.state.transform.normalizedTurns
-        if (cropBitmap != null && cropBitmapTurns == turns) {
+    private fun loadCropPreview(transformOverride: PhotoTransform? = null) {
+        val base = transformOverride ?: previewTransform()
+        val key = base.copy(
+            turns = base.normalizedTurns, crop = null,
+            straighten = clampStraighten(base.normalizedStraighten),
+        )
+        if (cropBitmap != null && cropBitmapTransform == key) {
             refreshStage()
             return
         }
         val gen = ++cropPreviewGen
         val target = max(resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels)
             .coerceIn(256, 2048)
-        session.fullPreview(turns, target) { bitmap ->
-            if (gen != cropPreviewGen || isFinishing || isDestroyed || !cropMode ||
-                session.state.transform.normalizedTurns != turns
-            ) {
+        session.fullPreview(key, target) { bitmap ->
+            if (gen != cropPreviewGen || isFinishing || isDestroyed || !cropMode) {
                 bitmap?.recycle()
                 return@fullPreview
             }
@@ -1104,13 +1344,16 @@ class PhotoSendActivity : Activity() {
                 leaveCrop()
                 return@fullPreview
             }
-            setCropBitmap(bitmap, turns)
+            setCropBitmap(bitmap, key)
         }
     }
 
     private fun leaveCrop() {
         cropMode = false
+        straightenPreview = null
+        straightenDragging = false
         cropPreviewGen++
+        if (::stage.isInitialized) stage.straightenGuide = false
         applyModeViews()
         refreshStage()
         updateControls()
@@ -1372,10 +1615,25 @@ class PhotoSendActivity : Activity() {
     }
 
     private fun undoLast() {
-        if (cropMode || sending) return
+        if (sending || (cropMode && straightenDragging)) return
         textPreview = null
         if (::stage.isInitialized) stage.textPreview = null
+        if (!cropMode) {
+            session.undo()
+            return
+        }
+        val before = session.state.transform
+        straightenPreview = null
         session.undo()
+        val after = session.state.transform
+        if (after.normalizedTurns != before.normalizedTurns || after.mirror != before.mirror ||
+            after.crop != before.crop
+        ) {
+            cropDraft = PhotoGeometry.cropInBounds(session.state, session.sourceW, session.sourceH)
+        }
+        syncStraightenUi(after.normalizedStraighten)
+        refreshStage()
+        loadCropPreview()
     }
 
     private fun resetAll() {

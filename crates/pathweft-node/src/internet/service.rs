@@ -274,6 +274,7 @@ impl InternetService {
             let _ = stopped.await;
         }
         *self.snapshot.lock().unwrap() = Snapshot::default();
+        self.node.item_wake();
     }
     /// Flush due publications. Each connected reader independently scans
     /// history and maintains its live subscription.
