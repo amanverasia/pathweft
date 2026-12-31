@@ -544,7 +544,7 @@ class NetworkModelTest {
 
     @Test fun nobodyAddedYetShowsOneSentenceAndTheHighlightedButtons() {
         val shown = screen(input(reply(), contacts = emptyList()))
-        assertEquals("Nobody added yet. Meet in person and scan each other’s card.", shown.all<Item.Note>().single { it.key == "nobody-added" }.text)
+        assertEquals("Nobody added yet. Meet in person and scan each other’s code.", shown.all<Item.Note>().single { it.key == "nobody-added" }.text)
         assertTrue(shown.all<Item.Actions>().single().highlightFirst)
         assertTrue(shown.all<Item.Heading>().none { it.key == "no-path" })
     }
@@ -569,6 +569,17 @@ class NetworkModelTest {
         val shown = screen(input(reply(person(anna))))
         assertFalse(shown.all<Item.Actions>().single().highlightFirst)
         assertTrue(shown.all<Item.Note>().none { it.key == "nobody-added" })
+    }
+
+    @Test fun theNetworkActionsAreOnlyTheFullWidthAddPersonButton() {
+        val shown = screen(input(reply(person(anna))))
+        assertEquals("one action row only", 1, shown.all<Item.Actions>().size)
+        val xml = File("src/main/res/values/network.xml").readText()
+        assertFalse("the removed My card text is gone", xml.contains("network_my_card"))
+        assertFalse(xml.contains(">My card<"))
+        val ids = File("src/main/res/values/ids.xml").readText()
+        assertFalse("the removed My card id is gone", ids.contains("network_my_card"))
+        assertEquals("a text in the table for each id", Msg.values().toSet(), NETWORK_STRINGS.keys)
     }
 
     // Passing messages on.

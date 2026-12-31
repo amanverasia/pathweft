@@ -363,14 +363,18 @@ internal class InternetRequestsActivity : InternetPage() {
                     return
                 }
             }
-            fun succeeded(result: JSONObject) {
+            fun saveApproved(result: JSONObject): Pair<String, String?> {
+                val key = result.optString("public_key").ifEmpty { requestKey }
+                val label = PairNames.requestApprovedName(name, ContactNames.read(applicationContext)[key])
+                NodeController.savePairedContact(key, label, explicitName = label != null) {}
+                return key to label
+            }
+            fun succeeded(result: JSONObject, saved: Pair<String, String?>? = null) {
                 if (!approve) {
                     notice(R.string.pair_request_declined)
                     loadRequests(forceList = true)
                 } else {
-                    val key = result.optString("public_key").ifEmpty { requestKey }
-                    val label = PairNames.requestApprovedName(name, ContactNames.read(applicationContext)[key])
-                    NodeController.savePairedContact(key, label, explicitName = label != null) {}
+                    val (key, label) = saved ?: saveApproved(result)
                     notice(if (label != null) pairTexts.text(PairMsg.REQUEST_APPROVED, FeedText.bidiWrap(label))
                         else pairTexts.text(PairMsg.REQUEST_APPROVED_UNNAMED))
                     finishingSeen = true
@@ -401,12 +405,14 @@ internal class InternetRequestsActivity : InternetPage() {
             val payload = JSONObject().put("id", row.getString("id")).put("approve", approve)
             NodeController.internetAsk("internet_request_decide", payload) { reply ->
                 val ok = reply.optBoolean("ok")
+                var saved: Pair<String, String?>? = null
                 if (ok && approve) {
                     val contact = SafetyCodeMarks.approvedContact(reply, row.optString("contact"))
                     SafetyCodeMarks.markUncheckedIfAbsent(applicationContext, contact)
+                    saved = saveApproved(reply.getJSONObject("result"))
                 }
                 ifOpen {
-                    if (ok) succeeded(reply.getJSONObject("result"))
+                    if (ok) succeeded(reply.getJSONObject("result"), saved)
                     else {
                         failed()
                         notice(internetError(reply.optString("error")))

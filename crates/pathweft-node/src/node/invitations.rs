@@ -2470,11 +2470,18 @@ mod tests {
             // Model the empty number reply from a member (D-50). The retained
             // message store alone must still advance the next sequence.
             let groups = &recipient.node().state.groups;
-            if let Some(check) = groups.unchecked_rejoin(group, recipient.id) {
-                groups
+            if let Some(check) = groups.unchecked_rejoin(group, recipient.id)
+                && let Err(error) = groups
                     .complete_number_check(group, recipient.id, check, 0)
                     .await
-                    .unwrap();
+            {
+                // The node's own number-check worker may have finished this check
+                // between the read and the locked commit. Accept only that outcome;
+                // the next send below still proves the sequence advanced above the
+                // retained history.
+                if groups.unchecked_rejoin(group, recipient.id).is_some() {
+                    panic!("complete_number_check failed: {error}");
+                }
             }
             assert_eq!(post(&recipient, group, "after").await, 2);
             let rows = owner(recipient.node(), Request::GroupMessages { group, start: 0 }).await;

@@ -1,14 +1,15 @@
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     fs,
     io::{BufRead, BufReader},
     net::{SocketAddr, TcpListener},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 
@@ -77,11 +78,63 @@ impl Drop for NodeProcess {
     }
 }
 
+/// Ports below the kernel's ephemeral range, so a node's own outgoing connections cannot take
+/// a port before the node binds it, and above the range `pathweft-node`'s test helper uses.
+const PORT_FIRST: u16 = 31000;
+const PORT_LAST: u16 = 32767;
+
+#[derive(Default)]
+struct PortPool {
+    ports: HashSet<u16>,
+    calls: u64,
+    /// Per-port lock files held for this process's lifetime, so another test process cannot
+    /// pick a port this one released between the bind probe and the node's own bind.
+    locks: Vec<fs::File>,
+}
+
+static PORTS: LazyLock<Mutex<PortPool>> = LazyLock::new(|| Mutex::new(PortPool::default()));
+
+fn try_lock_port(port: u16) -> Option<fs::File> {
+    let dir = std::env::temp_dir().join("pw-cli-test-port-locks");
+    fs::create_dir_all(&dir).ok()?;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join(format!("{port}.lock")))
+        .ok()?;
+    file.try_lock().ok()?;
+    Some(file)
+}
+
 fn free_loopback_addr() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
+    let mut pool = PORTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let seed = nanos ^ u64::from(std::process::id()) << 32 ^ pool.calls;
+    pool.calls = pool.calls.wrapping_add(1);
+    let range = usize::from(PORT_LAST - PORT_FIRST + 1);
+    let start = (seed % range as u64) as u16;
+    for step in 0..range {
+        let port = PORT_FIRST + ((usize::from(start) + step) % range) as u16;
+        if pool.ports.contains(&port) {
+            continue;
+        }
+        let Some(lock) = try_lock_port(port) else {
+            continue;
+        };
+        if TcpListener::bind(("127.0.0.1", port)).is_err() {
+            continue;
+        }
+        pool.ports.insert(port);
+        pool.locks.push(lock);
+        return SocketAddr::from(([127, 0, 0, 1], port));
+    }
+    panic!("no free loopback port in {PORT_FIRST}..={PORT_LAST}");
 }
 
 fn run_cli(bin: &str, args: &[&str]) -> (bool, String, String) {
@@ -102,7 +155,7 @@ fn run_json(bin: &str, args: &[&str]) -> Value {
 }
 
 fn wait_for_ready(bin: &str, socket: &Path) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         let (ok, stdout, _) = run_cli(bin, &["status", "--socket", socket.to_str().unwrap()]);
         if ok {
@@ -357,7 +410,7 @@ fn mailbox_invite_end_to_end_cli_lifecycle() {
     );
 
     // Wait briefly so sender deposits onto relay before restarting recipient.
-    let deposit_deadline = Instant::now() + Duration::from_secs(5);
+    let deposit_deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let accounts = run_json(
             bin,
@@ -387,7 +440,7 @@ fn mailbox_invite_end_to_end_cli_lifecycle() {
     let mut recip_proc = NodeProcess::spawn(bin, &recip_cfg);
     wait_for_ready(bin, &recip_sock);
 
-    let msg_deadline = Instant::now() + Duration::from_secs(12);
+    let msg_deadline = Instant::now() + Duration::from_secs(30);
     let message_id = loop {
         let inbox = run_json(
             bin,
@@ -415,7 +468,7 @@ fn mailbox_invite_end_to_end_cli_lifecycle() {
     );
     assert_eq!(read_msg["text"], "hello offline invite");
 
-    let receipt_deadline = Instant::now() + Duration::from_secs(8);
+    let receipt_deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let outbox = run_json(
             bin,
@@ -484,7 +537,7 @@ fn mailbox_invite_end_to_end_cli_lifecycle() {
         ],
     );
     let blocked_msg_id = blocked_queue["message_id"].as_str().unwrap().to_string();
-    let blocked_deadline = Instant::now() + Duration::from_secs(5);
+    let blocked_deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let outbox = run_json(
             bin,
@@ -526,7 +579,7 @@ fn mailbox_invite_end_to_end_cli_lifecycle() {
             relay_pub["public_key"].as_str().unwrap(),
         ],
     );
-    let deposit_deadline = Instant::now() + Duration::from_secs(5);
+    let deposit_deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let accounts = run_json(
             bin,

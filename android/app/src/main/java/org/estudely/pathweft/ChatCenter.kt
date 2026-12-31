@@ -148,6 +148,12 @@ internal class ChatCenter(
         if (store.markSeen(key, ids)) revision++
     }
 
+    /** Opening a chat clears its received photo/voice unread marks, also for arrivals not on the first page. */
+    fun markChatPhotosRead(key: ChatKey) {
+        val store = photoArrivals ?: return
+        if (store.markReceivedSeen(key)) revision++
+    }
+
     /** A deleted photo leaves no stale preview or unread count behind. */
     fun photoDeleted(itemId: String) {
         photoArrivals?.forgetItem(itemId)
@@ -240,29 +246,20 @@ internal class ChatCenter(
             start = next
         }
         // Arrived photos stand in the chat list like a last message (point 4): "Photo" preview, its time,
-        // and its unseen ids in the unread count until the owner opens the chat.
-        photoArrivals?.let { store ->
-            for (index in rows.indices) {
-                val row = rows[index]
-                val last = store.last(row.key) ?: continue
-                var merged = row.copy(unread = row.unread + store.unseen(row.key, store.seenIds(row.key)).size)
-                if (last.timeMs > row.sortMs || row.preview == "No messages yet") {
-                    merged = merged.copy(
-                        preview = PhotoEventWords.preview(last, app.getString(R.string.photo_notice),
-                            app.getString(R.string.photo_notice_voice), app.getString(R.string.photo_you_prefix)),
-                        timeMs = maxOf(row.timeMs, last.timeMs),
-                        sortMs = maxOf(row.sortMs, last.timeMs),
-                        mine = last.own,
-                        author = last.author.takeIf { row.key.group && !last.own && it.isNotEmpty() } ?: row.author,
-                    )
-                }
-                rows[index] = merged
+        // and its unseen ids in the unread count until the owner opens the chat. A direct chat with only
+        // photos/voice notes and no text gets a row of its own, for a contact still saved and not blocked.
+        val contactIds = ChatInbox.ids(contacts?.optJSONArray("contacts")).toList()
+        val withPhotos = photoArrivals?.let { store ->
+            val blocked = runCatching { blockedIds() }.getOrDefault(emptySet())
+            ChatPhotoArrivals.merge(rows, contactIds, blocked, muted, store,
+                app.getString(R.string.photo_notice), app.getString(R.string.photo_notice_voice)) { word ->
+                app.getString(R.string.photo_you, word)
             }
-        }
+        } ?: rows
         val invites = ready()
         // Chats seen here exist again: a late reply failure may keep text for them once more.
-        if (rows.isNotEmpty()) ReplyDrafts.unforget(app, rows.map { it.key })
-        return ChatInbox.Snapshot(ChatInbox.sorted(rows), ChatInbox.ids(contacts?.optJSONArray("contacts")).toList(),
+        if (withPhotos.isNotEmpty()) ReplyDrafts.unforget(app, withPhotos.map { it.key })
+        return ChatInbox.Snapshot(ChatInbox.sorted(withPhotos), contactIds,
             invites?.size ?: 0, incomplete || invites == null)
     }
 
@@ -284,13 +281,18 @@ internal class ChatCenter(
         photoArrivals?.let { store ->
             if (arrivals.items.isNotEmpty()) {
                 val now = System.currentTimeMillis()
+                fun ownArrival(arrival: ChatInbox.ItemArrival) =
+                    arrival.author.isNotEmpty() && arrival.author == owner
                 for ((key, list) in arrivals.items) for (arrival in list)
-                    store.record(key, PhotoArrivalStore.Stored(arrival.id, arrival.kind, arrival.author, false, now))
+                    store.record(key, PhotoArrivalStore.Stored(arrival.id, arrival.kind, arrival.author,
+                        ownArrival(arrival), now))
                 val names = runCatching { contactNames() }.getOrDefault(emptyMap())
                 val blocked = runCatching { blockedIds() }.getOrDefault(emptySet())
                 outer@ for ((key, list) in arrivals.items) {
                     if (ChatNotifications.focused == key || key in muted) continue
                     for (arrival in list) {
+                        // An own item is never an arrival from the other phone: never ring for it.
+                        if (ownArrival(arrival)) continue
                         if (arrival.author.isNotEmpty() && arrival.author in blocked) continue
                         ChatNotifications.postPhoto(app, name = names[arrival.author],
                             silent = !ChatNotifications.wouldRing(key), ringKey = key, kind = arrival.kind)

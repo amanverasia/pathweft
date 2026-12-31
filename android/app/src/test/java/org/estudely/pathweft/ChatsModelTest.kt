@@ -168,7 +168,7 @@ class ChatsModelTest {
     @Test fun nobodyToWriteToOffersToAddAPerson() {
         val shown = screen(input(snapshot(rows = emptyList(), contacts = emptyList())))
         val note = shown.notes().single()
-        assertEquals("No chats yet. Add someone with a one-tap link, or scan each other’s cards.", note.text)
+        assertEquals("No chats yet. Add someone with a one-tap link, or scan each other’s codes.", note.text)
         assertEquals("Add a person", note.button)
         assertEquals(ChatAction.ADD_PERSON, note.action)
         assertTrue(note.highlighted)

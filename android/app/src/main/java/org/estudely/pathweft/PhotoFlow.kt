@@ -9,12 +9,8 @@ import android.provider.MediaStore
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore.Images
-import android.view.View
-import android.widget.Button
-import android.widget.ImageView
-import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.Toast
+import java.util.UUID
 import java.util.concurrent.Executors
 
 /*
@@ -26,6 +22,7 @@ import java.util.concurrent.Executors
 
 internal object PhotoFlow {
     const val REQUEST_PICK = 0x5068 // "Ph"
+    const val REQUEST_SEND = 0x506A // the full-screen send page
 
     private val worker = Executors.newSingleThreadExecutor { task ->
         Thread(task, "photo-prepare").apply { isDaemon = true }
@@ -64,10 +61,13 @@ internal object PhotoFlow {
         }
     }
 
-    /** A picker answer: prepare the photo off the main thread, then show the preview. True when it was ours. */
+    /**
+     * A picker answer: prepare the photo off the main thread (keeping the good-resolution source for the editor),
+     * install the in-process session and open the full-screen send page. True when it was our picker request.
+     */
     fun onPickResult(
         activity: Activity, requestCode: Int, resultCode: Int, data: Intent?,
-        peerName: String, nearby: Boolean, onSend: (PreparedPhoto) -> Unit,
+        peerName: String, nearby: Boolean,
     ): Boolean {
         if (requestCode != REQUEST_PICK) return false
         if (resultCode != Activity.RESULT_OK) return true
@@ -76,10 +76,13 @@ internal object PhotoFlow {
         worker.execute {
             val result = prepareFrom(activity, uri)
             activity.runOnUiThread {
-                if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+                if (activity.isFinishing || activity.isDestroyed) {
+                    (result as? PhotoPrepSourceResult.Ready)?.source?.let { if (!it.isRecycled) it.recycle() }
+                    return@runOnUiThread
+                }
                 when (result) {
-                    is PhotoPrepResult.Ready -> showPreview(activity, result.photo, peerName, nearby, texts, onSend)
-                    is PhotoPrepResult.Refused -> Toast.makeText(
+                    is PhotoPrepSourceResult.Ready -> openSendPage(activity, result, peerName, nearby, texts)
+                    is PhotoPrepSourceResult.Refused -> Toast.makeText(
                         activity, PhotoModel.failureText(result.failure, texts), Toast.LENGTH_LONG,
                     ).show()
                 }
@@ -88,7 +91,29 @@ internal object PhotoFlow {
         return true
     }
 
-    private fun prepareFrom(activity: Activity, uri: Uri): PhotoPrepResult {
+    fun openSendPage(
+        activity: Activity, result: PhotoPrepSourceResult.Ready, peerName: String, nearby: Boolean, texts: PhotoTexts,
+    ) {
+        val token = UUID.randomUUID().toString()
+        val session = PhotoSendSession(token, result.source, result.photo, peerName, nearby, Look(activity).semibold)
+        PhotoSendHolder.install(session)
+        val intent = Intent(activity, PhotoSendActivity::class.java).putExtra(PhotoSendActivity.EXTRA_TOKEN, token)
+        try {
+            activity.startActivityForResult(intent, REQUEST_SEND)
+        } catch (_: Exception) {
+            PhotoSendHolder.cancel(token)
+            Toast.makeText(activity, texts.text(PhotoMsg.CANNOT_SHOW), Toast.LENGTH_LONG).show()
+        }
+    }
+
+    /** The send page's answer: the edited photo prepared for sending, taken once. Only the token crosses in the Intent. */
+    fun takeSendResult(resultCode: Int, data: Intent?): PreparedPhoto? {
+        if (resultCode != Activity.RESULT_OK) return null
+        val token = data?.getStringExtra(PhotoSendActivity.EXTRA_TOKEN) ?: return null
+        return PhotoSendHolder.takeResult(token)
+    }
+
+    private fun prepareFrom(activity: Activity, uri: Uri): PhotoPrepSourceResult {
         return try {
             val resolver = activity.contentResolver
             var orientation = ExifInterface.ORIENTATION_NORMAL
@@ -110,86 +135,18 @@ internal object PhotoFlow {
                     val read = input.read(buffer)
                     if (read < 0) break
                     total += read
-                    if (total > PhotoLimits.PICK_MAX_BYTES) return PhotoPrepResult.Refused(PhotoPrepFailure.TOO_LARGE)
+                    if (total > PhotoLimits.PICK_MAX_BYTES) {
+                        return PhotoPrepSourceResult.Refused(PhotoPrepFailure.TOO_LARGE)
+                    }
                     out.write(buffer, 0, read)
                 }
                 out.toByteArray()
-            } ?: return PhotoPrepResult.Refused(PhotoPrepFailure.NOT_A_PHOTO)
-            PhotoPrep.prepare(bytes, orientation)
+            } ?: return PhotoPrepSourceResult.Refused(PhotoPrepFailure.NOT_A_PHOTO)
+            PhotoPrep.prepareWithSource(bytes, orientation)
         } catch (_: OutOfMemoryError) {
-            PhotoPrepResult.Refused(PhotoPrepFailure.TOO_LARGE)
+            PhotoPrepSourceResult.Refused(PhotoPrepFailure.TOO_LARGE)
         } catch (_: Exception) {
-            PhotoPrepResult.Refused(PhotoPrepFailure.NOT_A_PHOTO)
-        }
-    }
-
-    /** Before sending (section 7): the shrunk photo, its size in plain words, Send and Cancel. */
-    fun showPreview(
-        activity: Activity, prepared: PreparedPhoto, peerName: String, nearby: Boolean,
-        texts: PhotoTexts, onSend: (PreparedPhoto) -> Unit,
-    ) {
-        val look = Look(activity)
-        val column = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(look.px(20f), look.px(16f), look.px(20f), look.px(16f))
-        }
-        val image = ImageView(activity).apply {
-            id = R.id.photo_preview_image
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            adjustViewBounds = true
-            setBackgroundColor(look.tint)
-        }
-        column.addView(image, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-        val details = look.label(15f, look.soft).apply {
-            id = R.id.photo_preview_details
-            text = PhotoModel.previewDetails(prepared.photoBytes.size, texts)
-            setPadding(0, look.px(10f), 0, 0)
-        }
-        column.addView(details)
-        if (!nearby) {
-            val waits = look.label(15f, look.wait).apply {
-                text = PhotoModel.previewWaitsNear(peerName, texts)
-                setPadding(0, look.px(6f), 0, 0)
-            }
-            column.addView(waits)
-        }
-        val buttons = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, look.px(12f), 0, 0)
-        }
-        val cancel = Button(activity).apply {
-            id = R.id.photo_preview_cancel
-            setText(R.string.photo_cancel)
-            isAllCaps = false
-            minimumHeight = look.px(48f)
-        }
-        val send = Button(activity).apply {
-            id = R.id.photo_preview_send
-            setText(R.string.photo_send)
-            isAllCaps = false
-            minimumHeight = look.px(48f)
-        }
-        buttons.addView(cancel, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        buttons.addView(send, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = look.px(10f) })
-        column.addView(buttons)
-        val dialog = AlertDialog.Builder(activity)
-            .setView(ScrollView(activity).apply { addView(column) })
-            .create()
-        send.setOnClickListener {
-            dialog.dismiss()
-            onSend(prepared)
-        }
-        cancel.setOnClickListener { dialog.dismiss() }
-        dialog.show()
-        // Show the prepared JPEG itself (already re-encoded, metadata-free), sampled to the screen. Off the main thread.
-        PhotoBitmaps.decodeUncached(decode = {
-            PhotoPrep.decodeReceived(prepared.photoBytes, activity.resources.displayMetrics.widthPixels)
-        }) { bitmap ->
-            if (bitmap != null && dialog.isShowing) image.setImageBitmap(bitmap)
-            else if (bitmap == null && dialog.isShowing) {
-                image.visibility = View.GONE
-                details.text = texts.text(PhotoMsg.CANNOT_SHOW)
-            }
+            PhotoPrepSourceResult.Refused(PhotoPrepFailure.NOT_A_PHOTO)
         }
     }
 

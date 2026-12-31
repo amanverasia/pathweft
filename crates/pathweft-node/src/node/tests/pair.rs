@@ -2703,6 +2703,88 @@ async fn ten_broken_off_scans_of_one_person_with_restart_then_a_good_one() {
     b.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pair_status_offers_a_saved_pending_name_for_a_contact_still_on_the_phone() {
+    let (mut a, mut b) = (Peer::new("NAME_A"), Peer::new("NAME_B"));
+    start_pair_peer(&mut a, &b, Vec::new()).await;
+    start_pair_peer(&mut b, &a, Vec::new()).await;
+    pair(
+        &a,
+        Request::PairSetOwnName {
+            name: "Redmi".into(),
+        },
+    )
+    .await;
+    pair(&b, Request::PairSetOwnName { name: "Pix".into() }).await;
+    let qr = pair(
+        &b,
+        Request::PairQrCreate {
+            internet_invite: None,
+        },
+    )
+    .await;
+    pair(
+        &a,
+        Request::PairScan {
+            source: PairSource::Camera,
+            text: qr["text"].as_str().unwrap().to_owned(),
+            also_internet: Some(false),
+        },
+    )
+    .await;
+    wait_for("B incoming request", || async {
+        status(&b).await["incoming"].is_object()
+    })
+    .await;
+    let b_status = status(&b).await;
+    let session_id = b_status["incoming"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let a_status = wait_status_state(&a, "state", "outgoing", "challenged").await;
+    assert_eq!(a_status["outgoing"]["name"], "Pix");
+    let code = a_status["outgoing"]["match_code"]
+        .as_str()
+        .unwrap()
+        .replace(' ', "");
+    pair(
+        &b,
+        Request::PairDecide {
+            session_id,
+            digits: code,
+            also_internet: Some(false),
+            name: None,
+        },
+    )
+    .await;
+    wait_for("A completed", || async {
+        status(&a).await["completed"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["name"] == "Pix"))
+    })
+    .await;
+    pair(&a, Request::PairSaved { public_key: b.key }).await;
+    let after = status(&a).await;
+    assert!(after["completed"].as_array().unwrap().is_empty());
+    let names = after["saved_names"].as_array().unwrap();
+    assert!(
+        names
+            .iter()
+            .any(|row| row["public_key"] == json!(b.key) && row["name"] == "Pix"),
+        "saved pending name missing: {names:?}"
+    );
+    // A deleted contact is never offered a name back.
+    pair(&a, Request::ContactForget { contact: b.id }).await;
+    assert!(
+        status(&a).await["saved_names"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    a.stop().await;
+    b.stop().await;
+}
+
 mod far;
 mod security;
 mod security2;

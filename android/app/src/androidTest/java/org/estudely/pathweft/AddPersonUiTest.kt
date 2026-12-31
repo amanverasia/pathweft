@@ -1,5 +1,6 @@
 package org.estudely.pathweft
 
+import android.Manifest
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -110,6 +111,13 @@ class AddPersonUiTest {
         return activity
     }
 
+    private fun openScan(): Activity {
+        instrumentation.uiAutomation.grantRuntimePermission(packageName, Manifest.permission.CAMERA)
+        val activity = open()
+        find(res("pair_tab_scan"), "Scan tab").click()
+        return activity
+    }
+
     @Test fun normalScreenShowsOwnCodeActionsAndNoLegacyLink() {
         online()
         open()
@@ -122,8 +130,9 @@ class AddPersonUiTest {
         assertEquals("Maya", find(res("pair_name"), "own name").text)
         find(By.text("Change name"), "Change name")
         find(By.text("One-time code · expires 15 min after closing"), "badge")
-        val scan = find(res("pair_scan"), "scan button")
-        assertEquals("Scan their code", scan.text)
+        assertEquals("My code", find(res("pair_tab_my_code"), "My code tab").text)
+        assertEquals("Scan", find(res("pair_tab_scan"), "Scan tab").text)
+        assertTrue("My code is selected first", find(res("pair_tab_my_code"), "My code tab").isSelected)
         val share = find(res("pair_share"), "share")
         assertEquals("Share link", share.text)
         assertTrue(share.isEnabled)
@@ -235,7 +244,7 @@ class AddPersonUiTest {
         online()
         context.getSystemService(ClipboardManager::class.java)
             .setPrimaryClip(ClipData.newPlainText("test", "just some words"))
-        open()
+        openScan()
         for (old in listOf("pathweft:contact/2/legacy-card-test",
                 QrFrameDecoder.OLD_INVITE_PREFIX + "AQJk9xQ2testbody0123456789")) {
             find(res("pair_paste"), "paste").click()
@@ -252,7 +261,7 @@ class AddPersonUiTest {
         AddPersonActivity.pictureScanError = "scan_in_person"
         context.getSystemService(ClipboardManager::class.java)
             .setPrimaryClip(ClipData.newPlainText("test", QrFrameDecoder.CONTACT_INVITE_PREFIX + "AZlh"))
-        open()
+        openScan()
         find(res("pair_paste"), "paste").click()
         find(By.text("Scan this code with the camera, next to the other person."), "in-person message")
         assertEquals(1, AddPersonActivity.pictureScanCount)

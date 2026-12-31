@@ -38,7 +38,13 @@ class DebugControlProvider : ContentProvider() {
             // iroh trial (D-97) step 3: direct_* and check_set go straight to the
             // native bridge (the debug build only); NodeController gets no new
             // operation (section 4.4).
-            if (method.startsWith("direct_") || method == "check_set") {
+            if (method == "pair") {
+                // Phone scripts only: feed a decoded camera QR text through the same pair_ask the screen uses.
+                val reply = java.util.concurrent.CompletableFuture<JSONObject>()
+                val args = JSONObject(payload.toString()).apply { remove("command") }
+                NodeController.pairAsk(payload.getString("command"), args) { reply.complete(it) }
+                reply.get(30, TimeUnit.SECONDS)
+            } else if (method.startsWith("direct_") || method == "check_set") {
                 JSONObject(NativeBridge.call(
                     File(requireNotNull(context).filesDir, "pathweft").absolutePath, method, payload.toString()))
             } else if (method == "node_choices") {

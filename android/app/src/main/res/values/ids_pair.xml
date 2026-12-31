@@ -9,7 +9,13 @@
     <item name="pair_name" type="id" />
     <item name="pair_change" type="id" />
     <item name="pair_badge" type="id" />
-    <item name="pair_scan" type="id" />
+    <item name="pair_tab_my_code" type="id" />
+    <item name="pair_tab_scan" type="id" />
+    <item name="pair_camera" type="id" />
+    <item name="pair_camera_frame" type="id" />
+    <item name="pair_camera_hint" type="id" />
+    <item name="pair_camera_state" type="id" />
+    <item name="pair_camera_action" type="id" />
     <item name="pair_share" type="id" />
     <item name="pair_share_hint" type="id" />
     <item name="pair_paste" type="id" />

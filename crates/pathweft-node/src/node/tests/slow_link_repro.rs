@@ -1509,7 +1509,12 @@ async fn look_during_traffic(
         }
     })
     .await
-    .expect("the direct route settles back after the Look");
+    .unwrap_or_else(|_| {
+        panic!(
+            "the direct route settles back after the Look: {}",
+            route_summary(&a, b.id)
+        )
+    });
     let end_ev = EventSnap::take(&a, &b, Some(&c));
     assert_eq!(refused, 0, "all texts accepted");
     assert_eq!(ids.len(), total);

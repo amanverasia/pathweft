@@ -534,7 +534,8 @@ class GroupChatActivity : Activity() {
 
     // What is shown.
 
-    private fun title(): String? = if (key.group) intent.getStringExtra("name") else names[key.id] ?: intent.getStringExtra("name")
+    private fun title(): String? = if (key.group) intent.getStringExtra("name")
+        else ChatTitles.direct(names, key.id, intent.getStringExtra("name"))
 
     /**
      * The names the owner gave; with [thenRead] the page is read when they are there. When 16 requests already wait for
@@ -734,6 +735,8 @@ class GroupChatActivity : Activity() {
                 val changed = page != next
                 photoUntilMs = newer?.let { GroupChat.photoBorder(it) } ?: Long.MAX_VALUE
                 page = next
+                // Opening the newest page clears photo unread marks, also for a received photo on an older page.
+                if (start == 0) NodeController.markChatPhotosRead(key)
                 opened.retainAll(next.messages.map { it.id }.toSet())
                 render()
                 loadPhotos()
@@ -1226,15 +1229,13 @@ class GroupChatActivity : Activity() {
         }
     }
 
-    // Photos (P6): the picker answer; the preview and the sending happen in PhotoFlow, off the main thread.
+    // Photos (P6): the picker answer opens the full-screen send page; the sending happens here, off the main thread.
     @Deprecated("Plain Activity result API; this app has no AndroidX dependency.")
     override fun onActivityResult(code: Int, resultCode: Int, data: Intent?) {
         @Suppress("DEPRECATION") super.onActivityResult(code, resultCode, data)
         val node = PhotoNodeHolder.node()
-        PhotoFlow.onPickResult(this, code, resultCode, data,
-            peerName = title() ?: ChatModel.name(key.id, null),
-            nearby = itemCanSend?.let { if (key.group) it.membersNearby > 0 else it.nearby } == true) { prepared ->
-            if (photoSending || photoSendUnknown) return@onPickResult
+        fun sendPrepared(prepared: PreparedPhoto) {
+            if (photoSending || photoSendUnknown) return
             photoSending = true
             render()
             photoWorker.execute {
@@ -1255,6 +1256,12 @@ class GroupChatActivity : Activity() {
                     }
                 }
             }
+        }
+        if (PhotoFlow.onPickResult(this, code, resultCode, data,
+                peerName = title() ?: ChatModel.name(key.id, null),
+                nearby = itemCanSend?.let { if (key.group) it.membersNearby > 0 else it.nearby } == true)) return
+        if (code == PhotoFlow.REQUEST_SEND) {
+            PhotoFlow.takeSendResult(resultCode, data)?.let { sendPrepared(it) }
         }
     }
 

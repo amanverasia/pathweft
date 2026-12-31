@@ -543,7 +543,10 @@ async fn failed_scrub_blocks_pruning_and_final_admission_retries_it() {
     })
     .await;
     assert_scrubbed(&a, group, &target);
-    assert!(messages(&b, group).await.is_empty());
+    // The failed scrub left the retract saved for retry, so catch-up may already carry
+    // the retract and its text-free stub to B; the withdrawn text itself must never
+    // have arrived as a message.
+    assert_withdrawn_not_shown(&b, group, &target).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

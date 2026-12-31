@@ -23,7 +23,7 @@ internal object PhotoXmlTexts : PhotoTexts {
             .parse(File("src/main/res/values/photos.xml")).documentElement
         for (index in 0 until root.childNodes.length) {
             val node = root.childNodes.item(index) as? Element ?: continue
-            if (node.tagName == "string") strings[node.getAttribute("name")] = node.textContent
+            if (node.tagName == "string") strings[node.getAttribute("name")] = node.textContent.trim()
         }
     }
 
@@ -35,6 +35,10 @@ internal object PhotoXmlTexts : PhotoTexts {
 
 class PhotoModelTest {
     private val texts = PhotoXmlTexts
+    /** The real format string from photos.xml, as Android would hand it to getString after trimming. */
+    private val youFormat = { word: String ->
+        String.format(Locale.ENGLISH, PhotoXmlTexts.strings.getValue("photo_you"), word)
+    }
 
     private fun item(
         status: PhotoStatus, mine: Boolean = true, percent: Int = 0, peer: String = "Ali",
@@ -64,24 +68,24 @@ class PhotoModelTest {
     }
 
     @Test fun everyStatusLineSaysTheContractWords() {
-        assertEquals("Sending 40%", PhotoModel.statusLine(item(PhotoStatus.SENDING, percent = 40), texts))
-        assertEquals("Waits until you are near each other", PhotoModel.statusLine(item(PhotoStatus.WAITING_NEAR), texts))
-        assertEquals("Sent", PhotoModel.statusLine(item(PhotoStatus.SENT), texts))
-        assertEquals("Sent to 3 of 5", PhotoModel.statusLine(item(PhotoStatus.SENT, sentCount = 3, recipientsTotal = 5), texts))
-        assertEquals("Sent", PhotoModel.statusLine(item(PhotoStatus.SENT, sentCount = 5, recipientsTotal = 5), texts))
-        assertEquals("Not sent: no room on Ali’s phone", PhotoModel.statusLine(item(PhotoStatus.NOT_SENT_NO_ROOM), texts))
-        assertEquals("Not sent after 7 days", PhotoModel.statusLine(item(PhotoStatus.NOT_SENT_EXPIRED), texts))
-        assertEquals("Not sent", PhotoModel.statusLine(item(PhotoStatus.NOT_SENT_REFUSED), texts))
-        assertEquals("Receiving 30%", PhotoModel.statusLine(item(PhotoStatus.RECEIVING, mine = false, percent = 30), texts))
-        assertEquals("Paused: Ali is out of reach", PhotoModel.statusLine(item(PhotoStatus.PAUSED_OUT_OF_REACH, mine = false), texts))
-        assertEquals("Received", PhotoModel.statusLine(item(PhotoStatus.RECEIVED, mine = false), texts))
-        assertEquals("Photo could not be received", PhotoModel.statusLine(item(PhotoStatus.FAILED_RECEIVE, mine = false), texts))
+        assertEquals("sending 40%", PhotoModel.statusLine(item(PhotoStatus.SENDING, percent = 40), texts))
+        assertEquals("waits until you are near each other", PhotoModel.statusLine(item(PhotoStatus.WAITING_NEAR), texts))
+        assertEquals("delivered", PhotoModel.statusLine(item(PhotoStatus.SENT), texts))
+        assertEquals("delivered to 3 of 5", PhotoModel.statusLine(item(PhotoStatus.SENT, sentCount = 3, recipientsTotal = 5), texts))
+        assertEquals("delivered", PhotoModel.statusLine(item(PhotoStatus.SENT, sentCount = 5, recipientsTotal = 5), texts))
+        assertEquals("not sent: no room on Ali’s phone", PhotoModel.statusLine(item(PhotoStatus.NOT_SENT_NO_ROOM), texts))
+        assertEquals("not sent after 7 days", PhotoModel.statusLine(item(PhotoStatus.NOT_SENT_EXPIRED), texts))
+        assertEquals("not sent", PhotoModel.statusLine(item(PhotoStatus.NOT_SENT_REFUSED), texts))
+        assertEquals("receiving 30%", PhotoModel.statusLine(item(PhotoStatus.RECEIVING, mine = false, percent = 30), texts))
+        assertEquals("paused: Ali is out of reach", PhotoModel.statusLine(item(PhotoStatus.PAUSED_OUT_OF_REACH, mine = false), texts))
+        assertEquals("received", PhotoModel.statusLine(item(PhotoStatus.RECEIVED, mine = false), texts))
+        assertEquals("photo could not be received", PhotoModel.statusLine(item(PhotoStatus.FAILED_RECEIVE, mine = false), texts))
         assertEquals(
-            "Photo could not be received. Ask Ali to send it again.",
+            "photo could not be received. Ask Ali to send it again.",
             PhotoModel.statusLine(item(PhotoStatus.FAILED_ASK_AGAIN, mine = false), texts),
         )
         assertEquals(
-            "A photo from Ali was not taken: photo space full. Delete photos in Settings.",
+            "a photo from Ali was not taken: photo space full. Delete photos in Settings.",
             PhotoModel.statusLine(item(PhotoStatus.FAILED_SPACE_FULL, mine = false), texts),
         )
         assertEquals("Photo cannot be shown.", PhotoModel.statusLine(item(PhotoStatus.CANNOT_SHOW, mine = false), texts))
@@ -93,26 +97,61 @@ class PhotoModelTest {
         val ten = Instant.parse("2026-12-30T10:00:00Z").toEpochMilli()
         fun timed(status: PhotoStatus, mine: Boolean, sent: Long, created: Long) =
             item(status, mine = mine).copy(sentAtMs = sent, createdMs = created)
-        assertEquals("10:00, Sent",
+        assertEquals("10:00, delivered",
             PhotoModel.bubbleLine(timed(PhotoStatus.SENT, true, ten, ten), texts, times, now, ChatXmlTexts))
-        assertEquals("10:00, Received",
+        assertEquals("10:00, received",
             PhotoModel.bubbleLine(timed(PhotoStatus.RECEIVED, false, ten, ten), texts, times, now, ChatXmlTexts))
-        assertEquals("10:00, arrived 10:05, Received",
+        assertEquals("10:00, arrived 10:05, received",
             PhotoModel.bubbleLine(timed(PhotoStatus.RECEIVED, false, ten, ten + 300_000L), texts, times, now, ChatXmlTexts))
-        assertEquals("10:00, Received",
+        assertEquals("10:00, received",
             PhotoModel.bubbleLine(timed(PhotoStatus.RECEIVED, false, ten, ten + 299_999L), texts, times, now, ChatXmlTexts))
         // A hidden or absent sending time falls back to the arrival time, as for a text.
-        assertEquals("10:05, Received",
+        assertEquals("10:05, received",
             PhotoModel.bubbleLine(timed(PhotoStatus.RECEIVED, false, 0, ten + 300_000L), texts, times, now, ChatXmlTexts))
-        assertEquals("10:00, Sent",
+        assertEquals("10:00, delivered",
             PhotoModel.bubbleLine(timed(PhotoStatus.SENT, true, ten, ten).copy(sentAtMs = 0), texts, times, now, ChatXmlTexts))
+        // The other states read naturally after a comma: one small first letter, like the texts' state words.
+        assertEquals("10:00, delivered to 3 of 5",
+            PhotoModel.bubbleLine(timed(PhotoStatus.SENT, true, ten, ten).copy(sentCount = 3, recipientsTotal = 5),
+                texts, times, now, ChatXmlTexts))
+        assertEquals("10:00, sending 40%",
+            PhotoModel.bubbleLine(timed(PhotoStatus.SENDING, true, ten, ten).copy(percent = 40),
+                texts, times, now, ChatXmlTexts))
+        assertEquals("10:00, waits until you are near each other",
+            PhotoModel.bubbleLine(timed(PhotoStatus.WAITING_NEAR, true, ten, ten), texts, times, now, ChatXmlTexts))
+        assertEquals("10:00, not sent",
+            PhotoModel.bubbleLine(timed(PhotoStatus.NOT_SENT_REFUSED, true, ten, ten), texts, times, now, ChatXmlTexts))
+        assertEquals("10:00, not sent: no room on Ali’s phone",
+            PhotoModel.bubbleLine(timed(PhotoStatus.NOT_SENT_NO_ROOM, true, ten, ten), texts, times, now, ChatXmlTexts))
+        assertEquals("10:00, not sent after 7 days",
+            PhotoModel.bubbleLine(timed(PhotoStatus.NOT_SENT_EXPIRED, true, ten, ten), texts, times, now, ChatXmlTexts))
+        assertEquals("10:00, receiving 30%",
+            PhotoModel.bubbleLine(timed(PhotoStatus.RECEIVING, false, ten, ten).copy(percent = 30),
+                texts, times, now, ChatXmlTexts))
+        assertEquals("10:00, paused: Ali is out of reach",
+            PhotoModel.bubbleLine(timed(PhotoStatus.PAUSED_OUT_OF_REACH, false, ten, ten), texts, times, now, ChatXmlTexts))
+        assertEquals("10:00, photo could not be received",
+            PhotoModel.bubbleLine(timed(PhotoStatus.FAILED_RECEIVE, false, ten, ten), texts, times, now, ChatXmlTexts))
+        assertEquals("10:00, photo could not be received. Ask Ali to send it again.",
+            PhotoModel.bubbleLine(timed(PhotoStatus.FAILED_ASK_AGAIN, false, ten, ten), texts, times, now, ChatXmlTexts))
+        assertEquals("10:00, a photo from Ali was not taken: photo space full. Delete photos in Settings.",
+            PhotoModel.bubbleLine(timed(PhotoStatus.FAILED_SPACE_FULL, false, ten, ten), texts, times, now, ChatXmlTexts))
+        // Standing on a line of its own (no time), a status keeps its capital.
+        assertEquals("Not sent",
+            PhotoModel.bubbleLine(timed(PhotoStatus.NOT_SENT_REFUSED, true, 0, 0), texts, times, now, ChatXmlTexts))
+        assertEquals("Photo could not be received",
+            PhotoModel.bubbleLine(timed(PhotoStatus.FAILED_RECEIVE, false, 0, 0), texts, times, now, ChatXmlTexts))
+        assertEquals("Sending 40%",
+            PhotoModel.bubbleLine(timed(PhotoStatus.SENDING, true, 0, 0).copy(percent = 40), texts, times, now, ChatXmlTexts))
+        assertEquals("Photo cannot be shown.",
+            PhotoModel.bubbleLine(timed(PhotoStatus.CANNOT_SHOW, false, 0, 0), texts, times, now, ChatXmlTexts))
     }
 
     @Test fun memberLinesUseThePersonalWords() {
-        assertEquals("Ali: Sent", PhotoModel.memberLine(PhotoMember("Ali", "sent", null, 100), texts))
-        assertEquals("Mina: Not sent", PhotoModel.memberLine(PhotoMember("Mina", "failed", "refused"), texts))
-        assertEquals("Jo: Not sent: no room on Jo’s phone", PhotoModel.memberLine(PhotoMember("Jo", "failed", "no_room"), texts))
-        assertEquals("Sam: Sending 40%", PhotoModel.memberLine(PhotoMember("Sam", "sending", null, 40), texts))
+        assertEquals("Ali: delivered", PhotoModel.memberLine(PhotoMember("Ali", "sent", null, 100), texts))
+        assertEquals("Mina: not sent", PhotoModel.memberLine(PhotoMember("Mina", "failed", "refused"), texts))
+        assertEquals("Jo: not sent: no room on Jo’s phone", PhotoModel.memberLine(PhotoMember("Jo", "failed", "no_room"), texts))
+        assertEquals("Sam: sending 40%", PhotoModel.memberLine(PhotoMember("Sam", "sending", null, 40), texts))
     }
 
     @Test fun talkBackAndAnnouncements() {
@@ -237,6 +276,9 @@ class PhotoModelTest {
     @Test fun everyPhotoTextIsInTheResourceFile() {
         for (id in PhotoMsg.values()) assertTrue(id.name, PhotoXmlTexts.has(photoTextName(id)))
         assertEquals(PhotoMsg.values().size, PHOTO_STRINGS.size)
+        assertEquals("Photo cannot be shown.", PhotoXmlTexts.strings.getValue("photo_cannot_show"))
+        assertEquals("waits until you are near Ali",
+            String.format(Locale.ENGLISH, PhotoXmlTexts.strings.getValue("photo_waits_near_you"), "Ali"))
     }
 
     @Test fun fakeNodeFollowsTheContract() {
@@ -304,7 +346,7 @@ class PhotoModelTest {
         store.record(key, PhotoArrivalStore.Stored("p1", "photo", "ali-id", false, 100)) // a repeat drain
         store.record(key, PhotoArrivalStore.Stored("p2", "photo", "ali-id", false, 200))
         assertEquals("p2", store.last(key)?.id)
-        assertEquals("Photo", PhotoEventWords.preview(store.last(key)!!, "Photo", "Voice message", "You: "))
+        assertEquals("Photo", PhotoEventWords.preview(store.last(key)!!, "Photo", "Voice message", youFormat))
         assertEquals(2, store.unseen(key, emptySet()).size)
         assertEquals(listOf("p2"), store.unseen(key, setOf("p1")).map { it.id })
         // Seen photo ids are kept here (point 2): marking twice is a no-op the second time.
@@ -317,9 +359,83 @@ class PhotoModelTest {
         assertEquals(PhotoArrivalStore.MAX_SEEN, store.seenIds(key).size)
         assertFalse("s1" in store.seenIds(key))
         store.record(ChatKey("g", true), PhotoArrivalStore.Stored("v1", "voice", "minan", true, 300))
-        assertEquals("You: Voice message", PhotoEventWords.preview(store.last(ChatKey("g", true))!!, "Photo", "Voice message", "You: "))
+        assertEquals("You: Voice message", PhotoEventWords.preview(store.last(ChatKey("g", true))!!, "Photo", "Voice message", youFormat))
         store.forget(key)
         assertNull(store.last(key))
+    }
+
+    @Test fun ownPhotoAndOwnVoiceNeverAddToUnread() {
+        val store = PhotoArrivalStore(FakePrefs())
+        val personal = ChatKey("ali-id", false)
+        val group = ChatKey("g-id", true)
+        store.record(personal, PhotoArrivalStore.Stored("p1", "photo", "", true, 100))
+        store.record(personal, PhotoArrivalStore.Stored("v1", "voice", "", true, 110))
+        store.record(group, PhotoArrivalStore.Stored("gp", "photo", "", true, 120))
+        store.record(group, PhotoArrivalStore.Stored("gv", "voice", "", true, 130))
+        assertTrue(store.unseen(personal, store.seenIds(personal)).isEmpty())
+        assertTrue(store.unseen(group, store.seenIds(group)).isEmpty())
+        // The preview still shows the owner's own last item.
+        assertEquals("You: Voice message", PhotoEventWords.preview(store.last(group)!!, "Photo", "Voice message", youFormat))
+    }
+
+    @Test fun oneReceivedAddsOneUntilTheChatIsOpened() {
+        val store = PhotoArrivalStore(FakePrefs())
+        val key = ChatKey("ali-id", false)
+        store.record(key, PhotoArrivalStore.Stored("p1", "photo", "ali-id", false, 100))
+        assertEquals(1, store.unseen(key, store.seenIds(key)).size)
+        // Opening the chat clears it, also an older received row that is not on the first page.
+        store.record(key, PhotoArrivalStore.Stored("old", "photo", "ali-id", false, 50))
+        store.record(key, PhotoArrivalStore.Stored("v1", "voice", "ali-id", false, 120))
+        assertEquals(3, store.unseen(key, store.seenIds(key)).size)
+        assertTrue(store.markReceivedSeen(key))
+        assertTrue(store.unseen(key, store.seenIds(key)).isEmpty())
+        assertFalse(store.markReceivedSeen(key))
+        val group = ChatKey("g-id", true)
+        store.record(group, PhotoArrivalStore.Stored("gv", "voice", "minan", false, 200))
+        assertEquals(1, store.unseen(group, store.seenIds(group)).size)
+        assertTrue(store.markReceivedSeen(group))
+        assertTrue(store.unseen(group, store.seenIds(group)).isEmpty())
+    }
+
+    @Test fun stuckOldOwnRowsAreHealed() {
+        val prefs = FakePrefs()
+        val key = ChatKey("ali-id", false)
+        val rows = org.json.JSONArray()
+            .put(JSONObject().put("id", "stuck-photo").put("kind", "photo").put("author", "").put("own", true).put("time", 100))
+            .put(JSONObject().put("id", "stuck-voice").put("kind", "voice").put("author", "").put("own", true).put("time", 110))
+            .put(JSONObject().put("id", "real").put("kind", "photo").put("author", "ali-id").put("own", false).put("time", 120))
+        prefs.map["rows"] = JSONObject().put(key.storageKey, rows).toString()
+        val store = PhotoArrivalStore(prefs)
+        assertEquals(listOf("real"), store.unseen(key, store.seenIds(key)).map { it.id })
+        assertTrue(store.markReceivedSeen(key))
+        assertTrue(store.unseen(key, store.seenIds(key)).isEmpty())
+    }
+
+    @Test fun previewReadsYouPhotoFromTheRealResource() {
+        val store = PhotoArrivalStore(FakePrefs())
+        val key = ChatKey("ali-id", false)
+        val photoWord = PhotoXmlTexts.strings.getValue("photo_notice")
+        val voiceWord = PhotoXmlTexts.strings.getValue("photo_notice_voice")
+        store.record(key, PhotoArrivalStore.Stored("p1", "photo", "", true, 100))
+        assertEquals("You: Photo", PhotoEventWords.preview(store.last(key)!!, photoWord, voiceWord, youFormat))
+        store.record(key, PhotoArrivalStore.Stored("v1", "voice", "", true, 200))
+        assertEquals("You: Voice message", PhotoEventWords.preview(store.last(key)!!, photoWord, voiceWord, youFormat))
+    }
+
+    @Test fun noValueTextIsTrimmedByAndroid() {
+        val values = File("src/main/res").listFiles { file -> file.isDirectory && file.name.startsWith("values") }.orEmpty()
+        val parser = DocumentBuilderFactory.newInstance().newDocumentBuilder()
+        for (dir in values) for (file in dir.listFiles { f -> f.extension == "xml" }.orEmpty()) {
+            val root = parser.parse(file).documentElement
+            for (tag in listOf("string", "item")) {
+                val nodes = root.getElementsByTagName(tag)
+                for (i in 0 until nodes.length) {
+                    val element = nodes.item(i) as Element
+                    val text = element.textContent
+                    assertEquals("${file.name}: ${element.getAttribute("name")}", text.trim(), text)
+                }
+            }
+        }
     }
 
     @Test fun onlyUnknownCommandTurnsPhotosOff() {

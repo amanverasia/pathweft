@@ -21,6 +21,7 @@
     <string name="chat_screen_header_members_internet" tools:ignore="PluralsCandidate">%1$d of %2$d in reach · %3$d by internet</string>
     <string name="chat_screen_header_alone">No other members yet</string>
     <string name="chat_screen_yesterday">yesterday</string>
+    <string name="chat_screen_unnamed_person">Unnamed person</string>
     <string name="chat_screen_sent_arrived">%1$s, arrived %2$s</string>
 
     <!-- What TalkBack says for the top. -->

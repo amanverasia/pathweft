@@ -32,8 +32,8 @@ Pathweft now also works while you use other apps. Android shows a notification a
 
 **Both of you must add the other.** Otherwise messages go in one direction only.
 
-1. On the first phone, tap **My card**. The first time, type the name your friends should see. A QR code appears.
-2. On the second phone, tap **Add a person**, then **Scan**, and point the camera at the code.
+1. On the first phone, open **Add a person** on Network. **My code** opens first. The first time, type the name your friends should see. A QR code appears.
+2. On the second phone, open **Add a person**, tap **Scan**, and point the camera at the code.
 3. Choose what to call this person and tap **Add contact**.
 4. Swap phones and do the same the other way around.
 

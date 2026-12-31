@@ -119,6 +119,7 @@ internal val CHAT_STRINGS: Map<ChatMsg, Int> = mapOf(
     ChatMsg.FORMAT_NEWER to R.string.chat_screen_format_newer,
     ChatMsg.HOLD_HINT to R.string.chat_screen_hold_hint,
     ChatMsg.HOLD_HINT_REPLY to R.string.chat_screen_hold_hint_reply,
+    ChatMsg.UNNAMED_PERSON to R.string.chat_screen_unnamed_person,
     ChatMsg.DESC_SAY to R.string.chat_screen_desc_say,
     ChatMsg.TAP_OPEN to R.string.chat_screen_tap_open,
     ChatMsg.TAP_CLOSE to R.string.chat_screen_tap_close,

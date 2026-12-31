@@ -137,17 +137,22 @@ class NetworkUiTest {
         assertFalse(device.hasObject(res("network_switch").checked(true)))
     }
 
-    @Test fun c_withNobodyAddedYetOneSentenceAndTwoButtons() {
+    @Test fun c_withNobodyAddedYetOneSentenceAndOneFullWidthAddPersonButton() {
         launch()
-        find(By.text("Nobody added yet. Meet in person and scan each other’s card."), "the sentence")
-        find(res("network_my_card"), "My card").click()
-        // "My card" and "Add a person" open the same unified Add a person screen (E-121).
+        find(By.text("Nobody added yet. Meet in person and scan each other’s code."), "the sentence")
+        assertFalse("My card is gone from Network", device.hasObject(res("network_my_card")))
+        val add = find(res("network_add_person"), "Add a person")
+        val gutters = (40f * context.resources.displayMetrics.density).toInt()
+        assertTrue("the button spans the content width: ${add.visibleBounds}",
+            add.visibleBounds.width() >= device.displayWidth - gutters - 2)
+        add.click()
+        // My code opens first, with the Scan tab right there.
         find(By.text("Add a person"), "the title")
         find(By.text("Let them scan your code, or send your link. Works in person and far apart."), "the intro")
-        device.pressBack()
-        find(res("network_add_person"), "Add a person").click()
-        find(By.text("Add a person"), "the title again")
-        find(res("pair_intro"), "the intro again")
+        find(res("pair_tab_my_code"), "My code tab")
+        find(res("pair_tab_scan"), "Scan tab")
+        find(res("pair_qr"), "own code first")
+        assertFalse(device.hasObject(res("pair_paste")))
         assertFalse(device.hasObject(res("pair_legacy_link")))
         device.pressBack()
     }

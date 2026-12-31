@@ -519,11 +519,14 @@ async fn unanswered_query_reseals_plain_and_the_text_still_arrives() {
     let mut resealed = false;
     let _ = timeout(Duration::from_secs(25), async {
         loop {
+            // Sample the counter before checking the envelope: under load the worker can
+            // finish the whole recovery pass before this loop first runs, and the counter
+            // it kept is still in the entry after the reseal.
+            before = before.max(attempts(&a, message_id).0);
             if stored_envelope_id(&a, message_id).is_some_and(|id| id != message_id) {
                 resealed = true;
                 break;
             }
-            before = attempts(&a, message_id).0;
             nudge(&a, message_id);
             sleep(Duration::from_millis(50)).await;
         }

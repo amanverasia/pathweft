@@ -197,11 +197,14 @@ internal object PhotoModel {
             chatTexts.text(ChatMsg.SENT_ARRIVED, time, chatArrivalTime(item.createdMs, sent, times, nowMs, chatTexts))
             else time
         return when {
-            arrived.isEmpty() -> status
+            arrived.isEmpty() -> upperFirst(status)
             status.isEmpty() -> arrived
             else -> chatTexts.text(ChatMsg.TIME_AND_STATUS, arrived, status)
         }
     }
+
+    /** A status standing on a line of its own keeps its capital; after a comma the resource's small first letter stays. */
+    private fun upperFirst(text: String): String = text.replaceFirstChar { it.uppercase(Locale.ENGLISH) }
 
     /** One recipient's line in a group photo's details, with the personal words for that member. */
     fun memberLine(member: PhotoMember, texts: PhotoTexts): String {
@@ -247,11 +250,11 @@ internal object PhotoModel {
         Failure.SAVE -> texts.text(PhotoMsg.COULD_NOT_SAVE)
         Failure.DELETE -> texts.text(PhotoMsg.COULD_NOT_DELETE)
         Failure.SEND -> when {
-            error == null -> texts.text(PhotoMsg.NOT_SENT)
+            error == null -> upperFirst(texts.text(PhotoMsg.NOT_SENT))
             error.startsWith("item_queue_full") -> texts.text(PhotoMsg.QUEUE_FULL)
             error.startsWith("item_space_full") -> texts.text(PhotoMsg.SPACE_FULL)
             error.startsWith("item_too_large") -> texts.text(PhotoMsg.TOO_LARGE)
-            else -> texts.text(PhotoMsg.NOT_SENT)
+            else -> upperFirst(texts.text(PhotoMsg.NOT_SENT))
         }
     }
 

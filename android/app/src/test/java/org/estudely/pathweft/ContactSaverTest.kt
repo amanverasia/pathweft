@@ -15,7 +15,7 @@ class ContactSaverTest {
         var failAck = false
         var saveCalls = 0
 
-        override fun save(publicKey: String, name: String?): Boolean {
+        override fun save(publicKey: String, name: String?, explicit: Boolean): Boolean {
             saveCalls++
             if (failSave) return false
             saved.putIfAbsent(publicKey, name)
@@ -50,10 +50,12 @@ class ContactSaverTest {
         assertTrue(rows.any { it.publicKey == "e".repeat(128) && !it.contactSaved })
         assertFalse(rows.any { it.publicKey == other })
         assertFalse(rows.any { it.publicKey == "f".repeat(128) })
-        // Redacted; one-sided rows never save a claimed name.
+        // The claimed names travel with every row; toString stays redacted.
         assertFalse(rows.joinToString().contains("Maya"))
         assertFalse(rows.joinToString().contains(key.take(8)))
-        assertTrue(rows.single { it.publicKey == "d".repeat(128) }.name == null)
+        assertEquals("Maya", rows.single { it.publicKey == key }.name)
+        assertEquals("Sam", rows.single { it.publicKey == "c".repeat(128) }.name)
+        assertEquals("Lee", rows.single { it.publicKey == "d".repeat(128) }.name)
     }
 
     @Test fun failedSaveNeverCallsPairSavedAndIsTriedAgainLater() {

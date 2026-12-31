@@ -541,7 +541,7 @@ class PersonModelTest {
 
     @Test fun anEmptyListSaysHowToAddSomebodyAndAProblemComesFirst() {
         val empty = PersonModel.people(ContactBlocks.Sections(emptyList(), emptyList()), null, PersonXmlTexts)
-        assertEquals(listOf(PersonModel.PeopleItem.Note("empty", "Nobody added yet. Meet in person and scan each other’s card.")), empty)
+        assertEquals(listOf(PersonModel.PeopleItem.Note("empty", "Nobody added yet. Meet in person and scan each other’s code.")), empty)
         val problem = PersonModel.people(ContactBlocks.Sections(listOf(entry(anna, "Anna")), emptyList()), "old key", PersonXmlTexts)
         assertEquals(PersonModel.PeopleItem.Note("problem", "old key"), problem.first())
         assertEquals(2, problem.size)
@@ -550,7 +550,7 @@ class PersonModelTest {
     @Test fun onlyBlockedStrangersStillSayThatNobodyWasAdded() {
         val items = PersonModel.people(ContactBlocks.Sections(emptyList(), listOf(entry(anna, null, blocked = true, key = null))), null, PersonXmlTexts)
         assertEquals(listOf("empty", "blocked", "blocked-note", "blocked:$anna"), items.map { it.key })
-        assertEquals("Nobody added yet. Meet in person and scan each other’s card.", (items.first() as PersonModel.PeopleItem.Note).text)
+        assertEquals("Nobody added yet. Meet in person and scan each other’s code.", (items.first() as PersonModel.PeopleItem.Note).text)
     }
 
     // What the page asks the node.

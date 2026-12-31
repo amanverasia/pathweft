@@ -203,6 +203,25 @@ fn advance_mono(peer: &Peer, delta_ms: u64) {
     }
 }
 
+/// Wait for a spawned or ticked save to finish (no write in progress and nothing dirty).
+async fn wait_nearby_save_idle(peer: &Peer) {
+    let rt = peer.node().state.nearby_arc().unwrap();
+    timeout(Duration::from_secs(25), async {
+        loop {
+            let done = {
+                let inner = rt.inner.lock().unwrap();
+                !inner.saving && !inner.dirty
+            };
+            if done {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("nearby save did not settle");
+}
+
 fn nearby_writes(peer: &Peer) -> usize {
     peer.node()
         .state
@@ -3271,6 +3290,9 @@ async fn ask_failed_save_offers_step_again_and_change_during_save_not_counted() 
         .days
         .current_public_key(t0)
         .unwrap();
+    // `nearby_set_name` saves in the background; let that write settle before a test
+    // hook takes over `before_write`.
+    wait_nearby_save_idle(&node).await;
 
     // 1. Outgoing ask: the save fails, so the command says not saved and the step is
     // not inserted into spreading; after the next successful save it is offered.
@@ -3306,7 +3328,7 @@ async fn ask_failed_save_offers_step_again_and_change_during_save_not_counted() 
     // offers the saved step again.
     advance_mono(&node, 11_000);
     node.node().state.nearby_tick().await;
-    sleep(Duration::from_millis(150)).await;
+    wait_nearby_save_idle(&node).await;
     node.node().state.nearby_tick().await;
     {
         let inner = rt.inner.lock().unwrap();
@@ -3372,7 +3394,7 @@ async fn ask_failed_save_offers_step_again_and_change_during_save_not_counted() 
     };
     advance_mono(&node, 11_000);
     node.node().state.nearby_tick().await;
-    sleep(Duration::from_millis(150)).await;
+    wait_nearby_save_idle(&node).await;
     node.node().state.nearby_tick().await;
     assert!(rt.inner.lock().unwrap().ask.spreader.has_held(&yes_id));
 

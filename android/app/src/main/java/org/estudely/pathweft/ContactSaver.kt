@@ -1,19 +1,29 @@
 package org.estudely.pathweft
 
+import org.json.JSONObject
+
 /** One local pairing record that still needs saving by the app before `pair_saved`. */
 internal data class ContactSaveRow(
     val publicKey: String,
     val name: String?,
     val contactSaved: Boolean,
+    /** True only for a name the owner typed or confirmed; a claimed name fills an empty name only. */
+    val explicit: Boolean = false,
 ) {
     override fun toString(): String = "ContactSaveRow(contactSaved=$contactSaved, redacted)"
 
     companion object {
         fun from(status: PairStatus): List<ContactSaveRow> =
-            (status.finishing.map { ContactSaveRow(it.publicKey, null, it.contactSaved) } +
-                status.completed.map { ContactSaveRow(it.publicKey, null, it.contactSaved) } +
-                status.oneSided.map { ContactSaveRow(it.publicKey, null, it.contactSaved) })
+            (status.finishing.map { ContactSaveRow(it.publicKey, it.name, it.contactSaved) } +
+                status.completed.map { ContactSaveRow(it.publicKey, it.name, it.contactSaved) } +
+                status.oneSided.map { ContactSaveRow(it.publicKey, it.name, it.contactSaved) })
                 .filter { it.publicKey.isNotEmpty() && !it.contactSaved }
+
+        fun fromEvent(key: String, details: JSONObject): ContactSaveRow = ContactSaveRow(
+            publicKey = key,
+            name = details.optString("name").takeIf { it.isNotBlank() },
+            contactSaved = false,
+        )
     }
 }
 
@@ -25,7 +35,7 @@ internal object PairSaveRetry {
             .filter { it.isNotEmpty() }.toSet()
         val rows = LinkedHashMap<String, ContactSaveRow>()
         for (row in queued) if (row.publicKey in live && !row.contactSaved) rows[row.publicKey] = row
-        // Fresh service rows carry no name; they only add a row not queued, or fill a missing name.
+        // Fresh service rows carry the claimed name; they add an unqueued row or fill a missing name.
         for (row in ContactSaveRow.from(status)) {
             val queuedRow = rows[row.publicKey]
             if (queuedRow == null || queuedRow.name.isNullOrEmpty()) {
@@ -42,7 +52,7 @@ internal object PairSaveRetry {
  */
 internal interface PairContactStore {
     /** Save the key and name; false when the write failed. Must be idempotent. */
-    fun save(publicKey: String, name: String?): Boolean
+    fun save(publicKey: String, name: String?, explicit: Boolean = false): Boolean
     /** Call `pair_saved {"public_key": ...}`; false when it did not answer ok. */
     fun acknowledge(publicKey: String): Boolean
 }
@@ -60,16 +70,23 @@ internal class PairContactSaver(private val store: PairContactStore) {
     fun savePending(rows: List<ContactSaveRow>): SaveOutcome {
         val pending = rows.filter { !it.contactSaved && it.publicKey.isNotEmpty() }
         if (pending.isEmpty()) return SaveOutcome(0, 0, 0, 0)
-        // One attempt per key, keeping the first non-empty name.
-        val byKey = LinkedHashMap<String, String?>()
+        // One attempt per key, keeping the first non-empty name and any explicit choice.
+        val byKey = LinkedHashMap<String, Pair<String?, Boolean>>()
         for (row in pending) {
-            if (row.publicKey !in byKey || byKey[row.publicKey].isNullOrEmpty()) byKey[row.publicKey] = row.name
+            val old = byKey[row.publicKey]
+            byKey[row.publicKey] = if (old == null) {
+                row.name to row.explicit
+            } else {
+                val name = if (!old.first.isNullOrEmpty()) old.first else row.name
+                name to (old.second || row.explicit)
+            }
         }
         var saved = 0
         var acknowledged = 0
         var failed = 0
-        for ((key, name) in byKey) {
-            val savedOk = runCatching { store.save(key, name) }.getOrDefault(false)
+        for ((key, choice) in byKey) {
+            val (name, explicit) = choice
+            val savedOk = runCatching { store.save(key, name, explicit) }.getOrDefault(false)
             if (!savedOk) { failed++; continue }
             saved++
             val ackOk = runCatching { store.acknowledge(key) }.getOrDefault(false)
@@ -79,9 +96,9 @@ internal class PairContactSaver(private val store: PairContactStore) {
     }
 
     /** Phone B after Confirm & add, or a completed row: save one key and then acknowledge it. */
-    fun saveOne(publicKey: String, name: String?): SaveOutcome {
+    fun saveOne(publicKey: String, name: String?, explicit: Boolean = false): SaveOutcome {
         if (publicKey.isEmpty()) return SaveOutcome(0, 0, 0, 0)
-        val row = ContactSaveRow(publicKey, name, contactSaved = false)
+        val row = ContactSaveRow(publicKey, name, contactSaved = false, explicit = explicit)
         return savePending(listOf(row))
     }
 }

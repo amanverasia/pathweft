@@ -1,17 +1,22 @@
 package org.estudely.pathweft
 
+import android.Manifest
 import android.app.Activity
 import android.content.ClipboardManager
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
+import android.provider.Settings
 import android.text.InputFilter
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -26,8 +31,9 @@ import org.json.JSONObject
 internal class AddPersonActivity : InternetPage() {
     private val texts by lazy { PairResourceTexts(resources) }
     private val dialogs by lazy { ContactDialogs(this) }
-    private val cards = CardScan(this)
     private val start = StartFlow(this) { if (active) refresh() }
+    private var tabs = AddPersonTabsState()
+    private val scanGate = ScanRepeatGate()
 
     private var active = false
     private var reading = false
@@ -102,10 +108,19 @@ internal class AddPersonActivity : InternetPage() {
     private lateinit var nameView: TextView
     private lateinit var changeButton: TextView
     private lateinit var badgeView: TextView
-    private lateinit var scanButton: TextView
     private lateinit var shareButton: TextView
     private lateinit var shareHint: TextView
     private lateinit var pasteButton: TextView
+    private lateinit var myCodePanel: LinearLayout
+    private lateinit var scanPanel: LinearLayout
+    private lateinit var tabMyCode: TextView
+    private lateinit var tabScan: TextView
+    private lateinit var cameraView: QrCameraView
+    private lateinit var cameraOverlay: ScanFrameView
+    private lateinit var cameraHint: TextView
+    private lateinit var cameraStateBox: LinearLayout
+    private lateinit var cameraStateText: TextView
+    private lateinit var cameraStateButton: TextView
     private lateinit var activeLinksRow: LinearLayout
     private lateinit var activeLinksTitle: TextView
     private lateinit var activeLinksDetail: TextView
@@ -144,11 +159,13 @@ internal class AddPersonActivity : InternetPage() {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        tabs = restoreTabs(state)
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
         NodeController.initialize(this)
         setHeadTitle(R.string.network_add_person)
         column.setPadding(0, 0, 0, look.px(24f))
         buildViews()
+        updateTabsUi()
         renderCurrent()
         if (state == null && intent.getBooleanExtra(START, false)) {
             launchedStart = true
@@ -171,6 +188,15 @@ internal class AddPersonActivity : InternetPage() {
         pendingActing = false
         completingActing = false
         fallbacking = false
+        tabs = AddPersonTabs.resume(tabs)
+        tabs = AddPersonTabs.syncPermission(
+            tabs,
+            checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED,
+            shouldShowRequestPermissionRationale(Manifest.permission.CAMERA),
+        )
+        updateTabsUi()
+        requestCameraIfNeeded()
+        syncCamera()
         if (fakeMode()) {
             applyFake()
             renderCurrent()
@@ -190,6 +216,9 @@ internal class AddPersonActivity : InternetPage() {
         reading = false
         // A create reply from this screen visit is dropped; never leave the loading flag stuck.
         qrCreating = false
+        tabs = AddPersonTabs.pause(tabs)
+        scanGate.reset()
+        syncCamera()
         column.removeCallbacks(tick)
         super.onPause()
     }
@@ -218,25 +247,47 @@ internal class AddPersonActivity : InternetPage() {
 
     override fun onDestroy() {
         column.removeCallbacks(tick)
+        if (::cameraView.isInitialized) cameraView.stop()
         incomingDialog?.dismiss()
         incomingDialog = null
         super.onDestroy()
     }
 
     // State comes from the native node; never save names, codes or links in saved instance state.
-    override fun onSaveInstanceState(outState: Bundle) {}
-
-
-    override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
-        if (start.onPermissionResult(code, permissions, results)) { if (active) refresh(); return }
-        if (cards.onPermissionResult(code, results)) return
-        super.onRequestPermissionsResult(code, permissions, results)
+    // The chosen tab and camera permission state are not sensitive and survive turning the phone.
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString("pair_tab", tabs.tab.name)
+        outState.putString("pair_permission", tabs.permission.name)
+        outState.putBoolean("pair_asked", tabs.asked)
+        outState.putBoolean("pair_stopped_after_read", tabs.stoppedAfterRead)
     }
 
-    @Deprecated("Plain Activity result API")
-    override fun onActivityResult(code: Int, resultCode: Int, data: Intent?) {
-        @Suppress("DEPRECATION") super.onActivityResult(code, resultCode, data)
-        cards.onActivityResult(code, resultCode, data) { _, card -> handleInput(card, PairScanSource.CAMERA) }
+    private fun restoreTabs(saved: Bundle?): AddPersonTabsState {
+        if (saved == null) return AddPersonTabsState()
+        val tab = runCatching { AddPersonTab.valueOf(saved.getString("pair_tab").orEmpty()) }
+            .getOrDefault(AddPersonTab.MY_CODE)
+        val permission = runCatching { CameraPermission.valueOf(saved.getString("pair_permission").orEmpty()) }
+            .getOrDefault(CameraPermission.UNKNOWN)
+        val asked = saved.getBoolean("pair_asked")
+        val stopped = saved.getBoolean("pair_stopped_after_read")
+        val base = AddPersonTabsState(tab = tab, permission = permission, asked = asked, stoppedAfterRead = stopped)
+        // A prompt interrupted by turning the phone asks again instead of staying unanswered.
+        return if (permission == CameraPermission.UNKNOWN && asked) base.copy(asked = false) else base
+    }
+
+    override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
+        if (code == CAMERA_REQUEST) {
+            val granted = results.firstOrNull() == PackageManager.PERMISSION_GRANTED
+            tabs = if (results.isEmpty()) AddPersonTabs.permissionInterrupted(tabs)
+                else AddPersonTabs.permissionResult(
+                    tabs, granted,
+                    shouldShowRequestPermissionRationale(Manifest.permission.CAMERA),
+                )
+            afterTabsChanged()
+            return
+        }
+        if (start.onPermissionResult(code, permissions, results)) { if (active) refresh(); return }
+        super.onRequestPermissionsResult(code, permissions, results)
     }
 
     // ---- Views -------------------------------------------------------------
@@ -325,21 +376,27 @@ internal class AddPersonActivity : InternetPage() {
             }
             addView(badgeView)
         }
-        contentBox.addView(qrCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
-            setMargins(look.px(20f), look.px(8f), look.px(20f), look.px(6f))
-        })
-
-        scanButton = look.pairButton(this, getString(R.string.pair_scan)) { actionNotice = null; scan() }.apply {
-            id = R.id.pair_scan
-        }
-        contentBox.addView(scanButton, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
-            setMargins(look.px(20f), look.px(6f), look.px(20f), look.px(4f))
-        })
-
-        val actions = LinearLayout(this).apply {
+        val tabRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.TOP
+            setPadding(look.px(4f), look.px(4f), look.px(4f), look.px(4f))
+            background = look.internetRounded(look.bar, 14f)
         }
+        tabMyCode = look.pairTab(this, getString(R.string.pair_tab_my_code)) { selectTab(AddPersonTab.MY_CODE) }.apply {
+            id = R.id.pair_tab_my_code
+        }
+        tabScan = look.pairTab(this, getString(R.string.pair_tab_scan)) { selectTab(AddPersonTab.SCAN) }.apply {
+            id = R.id.pair_tab_scan
+        }
+        tabRow.addView(tabMyCode, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = look.px(2f) })
+        tabRow.addView(tabScan, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = look.px(2f) })
+        contentBox.addView(tabRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+            setMargins(look.px(20f), look.px(8f), look.px(20f), look.px(4f))
+        })
+
+        myCodePanel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        myCodePanel.addView(qrCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+            setMargins(look.px(20f), look.px(4f), look.px(20f), look.px(6f))
+        })
         val shareColumn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         shareButton = look.pairButton(this, getString(R.string.pair_share), primary = false) { shareLink() }.apply {
             id = R.id.pair_share
@@ -351,16 +408,66 @@ internal class AddPersonActivity : InternetPage() {
             setPadding(look.px(4f), look.px(4f), look.px(4f), 0)
         }
         shareColumn.addView(shareHint, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        val pasteColumn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        myCodePanel.addView(shareColumn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+            setMargins(look.px(20f), look.px(4f), look.px(20f), look.px(4f))
+        })
+        contentBox.addView(myCodePanel, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+        scanPanel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val cameraBox = FrameLayout(this).apply {
+            background = look.internetRounded(look.bar, 16f)
+            clipToOutline = true
+        }
+        cameraView = QrCameraView(this).apply {
+            id = R.id.pair_camera
+            decoder = QrFrameDecoder.forAddPerson()
+            onCode = { text, kind -> onScanned(text, kind) }
+            onUnavailable = {
+                tabs = AddPersonTabs.cameraMissing(tabs)
+                updateTabsUi()
+                syncCamera()
+            }
+        }
+        cameraBox.addView(cameraView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        cameraOverlay = ScanFrameView(this, look).apply { id = R.id.pair_camera_frame }
+        cameraBox.addView(cameraOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        cameraStateBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(look.px(20f), look.px(16f), look.px(20f), look.px(16f))
+        }
+        cameraStateText = look.internetRunning(look.ink).apply {
+            id = R.id.pair_camera_state
+            gravity = Gravity.CENTER
+        }
+        cameraStateBox.addView(cameraStateText, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        cameraStateButton = look.pairButton(this, "", primary = true) { onCameraAction() }.apply {
+            id = R.id.pair_camera_action
+        }
+        cameraStateBox.addView(cameraStateButton, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+            topMargin = look.px(12f)
+            gravity = Gravity.CENTER_HORIZONTAL
+        })
+        cameraBox.addView(cameraStateBox, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        cameraHint = look.label(14.5f, 0xFFFFFFFF.toInt(), look.semibold).apply {
+            id = R.id.pair_camera_hint
+            text = getString(R.string.pair_scan_point)
+            gravity = Gravity.CENTER
+            setBackgroundColor(0x99000000.toInt())
+            setPadding(look.px(20f), look.px(10f), look.px(20f), look.px(10f))
+        }
+        cameraBox.addView(cameraHint, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM))
+        val cameraHeightDp = if (resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE) 220f else 320f
+        scanPanel.addView(cameraBox, LinearLayout.LayoutParams(MATCH_PARENT, look.px(cameraHeightDp)).apply {
+            setMargins(look.px(20f), look.px(4f), look.px(20f), look.px(6f))
+        })
         pasteButton = look.pairButton(this, getString(R.string.pair_paste), primary = false) { pasteCode() }.apply {
             id = R.id.pair_paste
         }
-        pasteColumn.addView(pasteButton, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        actions.addView(shareColumn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = look.px(6f) })
-        actions.addView(pasteColumn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = look.px(6f) })
-        contentBox.addView(actions, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+        scanPanel.addView(pasteButton, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
             setMargins(look.px(20f), look.px(4f), look.px(20f), look.px(4f))
         })
+        contentBox.addView(scanPanel, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
         activeLinksRow = LinearLayout(this).apply {
             id = R.id.pair_active_links
@@ -388,6 +495,99 @@ internal class AddPersonActivity : InternetPage() {
             setMargins(look.px(20f), look.px(8f), look.px(20f), look.px(4f))
         })
         column.addView(contentBox, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+    }
+
+    // ---- Tabs and camera ---------------------------------------------------
+
+    private fun selectTab(tab: AddPersonTab) {
+        tabs = AddPersonTabs.select(tabs, tab)
+        if (tab == AddPersonTab.SCAN) scanGate.reset()
+        afterTabsChanged()
+    }
+
+    private fun afterTabsChanged() {
+        updateTabsUi()
+        requestCameraIfNeeded()
+        syncCamera()
+    }
+
+    private fun requestCameraIfNeeded() {
+        if (!tabs.shouldAskNow) return
+        askCamera()
+    }
+
+    private fun askCamera() {
+        tabs = AddPersonTabs.markAsked(tabs)
+        requestPermissions(arrayOf(Manifest.permission.CAMERA), CAMERA_REQUEST)
+    }
+
+    private fun syncCamera() {
+        if (tabs.cameraLive) cameraView.start() else cameraView.stop()
+    }
+
+    private fun onCameraAction() {
+        when (tabs.cameraState) {
+            AddPersonCameraState.NEED_PERMISSION -> askCamera()
+            AddPersonCameraState.BLOCKED -> openCameraSettings()
+            AddPersonCameraState.STOPPED_AFTER_SCAN -> restartScan()
+            else -> {}
+        }
+    }
+
+    private fun openCameraSettings() {
+        runCatching {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
+        }
+    }
+
+    private fun restartScan() {
+        actionNotice = null
+        scanGate.reset()
+        tabs = AddPersonTabs.scanAgain(tabs)
+        afterTabsChanged()
+    }
+
+    private fun updateTabsUi() {
+        val scan = tabs.tab == AddPersonTab.SCAN
+        myCodePanel.visibility = if (scan) View.GONE else View.VISIBLE
+        scanPanel.visibility = if (scan) View.VISIBLE else View.GONE
+        introView.setText(if (scan) R.string.pair_intro_scan else R.string.pair_intro)
+        look.stylePairTab(tabMyCode, !scan)
+        look.stylePairTab(tabScan, scan)
+        val state = tabs.cameraState
+        val live = state == AddPersonCameraState.LIVE
+        cameraView.visibility = if (live) View.VISIBLE else View.GONE
+        cameraOverlay.visibility = if (live) View.VISIBLE else View.GONE
+        cameraHint.visibility = if (live) View.VISIBLE else View.GONE
+        cameraStateBox.visibility = if (scan && !live) View.VISIBLE else View.GONE
+        when (state) {
+            AddPersonCameraState.NEED_PERMISSION -> {
+                cameraStateText.setText(R.string.pair_camera_denied)
+                cameraStateText.visibility = View.VISIBLE
+                cameraStateButton.setText(R.string.pair_camera_allow)
+                cameraStateButton.contentDescription = getString(R.string.pair_camera_allow)
+                cameraStateButton.visibility = View.VISIBLE
+            }
+            AddPersonCameraState.BLOCKED -> {
+                cameraStateText.setText(R.string.pair_camera_denied)
+                cameraStateText.visibility = View.VISIBLE
+                cameraStateButton.setText(R.string.pair_camera_settings)
+                cameraStateButton.contentDescription = getString(R.string.pair_camera_settings)
+                cameraStateButton.visibility = View.VISIBLE
+            }
+            AddPersonCameraState.MISSING -> {
+                cameraStateText.setText(R.string.pair_camera_missing)
+                cameraStateText.visibility = View.VISIBLE
+                cameraStateButton.visibility = View.GONE
+            }
+            AddPersonCameraState.STOPPED_AFTER_SCAN -> {
+                cameraStateText.visibility = View.GONE
+                cameraStateButton.setText(R.string.pair_scan_again)
+                cameraStateButton.contentDescription = getString(R.string.pair_scan_again)
+                cameraStateButton.visibility = View.VISIBLE
+            }
+            else -> cameraStateBox.visibility = View.GONE
+        }
     }
 
     private fun ownQrSlotPx(): Int {
@@ -827,7 +1027,7 @@ internal class AddPersonActivity : InternetPage() {
         updateSheetUi()
         val payload = pairDecidePayload(
             session, model.digits.text, model.alsoInternetShown, model.alsoInternet, typed)
-        val savingName = typed
+        val (savingName, explicitName) = PairNames.incomingSavingName(typed, sheetClaimedName)
         val fallbackKey = key
         fun markDecided(reply: JSONObject) {
             val contact = SafetyCodeMarks.approvedContact(reply)
@@ -837,17 +1037,17 @@ internal class AddPersonActivity : InternetPage() {
             pictureDecideCount++
             val reply = if (pictureDecideError != null) JSONObject().put("ok", false).put("error", pictureDecideError)
                 else JSONObject().put("ok", true).put("result", pictureDecideResult)
-            val run = { markDecided(reply); ifOpen { handleDecideReply(reply, session, savingName, fallbackKey) } }
+            val run = { markDecided(reply); ifOpen { handleDecideReply(reply, session, savingName, explicitName, fallbackKey) } }
             if (pictureDecideDelayMs > 0) column.postDelayed(run, pictureDecideDelayMs) else column.post(run)
             return
         }
         NodeController.pairAsk("pair_decide", payload) { reply ->
             markDecided(reply)
-            ifOpen { handleDecideReply(reply, session, savingName, fallbackKey) }
+            ifOpen { handleDecideReply(reply, session, savingName, explicitName, fallbackKey) }
         }
     }
 
-    private fun handleDecideReply(reply: JSONObject, session: String, savingName: String?, fallbackKey: String) {
+    private fun handleDecideReply(reply: JSONObject, session: String, savingName: String?, explicitName: Boolean, fallbackKey: String) {
         val current = sheetModel
         if (current == null || current.sessionId != session) return
         if (reply.optBoolean("ok")) {
@@ -862,7 +1062,7 @@ internal class AddPersonActivity : InternetPage() {
                 renderCurrent()
                 return
             }
-            NodeController.savePairedContact(savedKey, savingName, explicitName = savingName != null) { ok ->
+            NodeController.savePairedContact(savedKey, savingName, explicitName = explicitName) { ok ->
                 ifOpen {
                     if (!ok) actionNotice = getString(R.string.pair_error_store_failed)
                     renderCurrent()
@@ -957,7 +1157,6 @@ internal class AddPersonActivity : InternetPage() {
         badgeView.background = look.internetRounded(if (nearby) look.waitTint else look.tint, 14f)
         badgeView.visibility = if (screen.qrRows.isEmpty() && screen.loadingQr) View.GONE else View.VISIBLE
 
-        scanButton.text = screen.scanLabel
         shareButton.text = screen.shareLabel
         shareButton.isEnabled = screen.shareEnabled
         shareButton.contentDescription = if (screen.shareEnabled) screen.shareLabel else screen.shareLabel + ". " + screen.shareHint
@@ -1093,8 +1292,7 @@ internal class AddPersonActivity : InternetPage() {
                 reachOverInternet(card)
             }.apply { id = R.id.pair_fallback; visibility = View.GONE }
             val scanAgain = look.pairButton(this, first.scanAgainLabel ?: "", primary = false) {
-                actionNotice = null
-                scan()
+                restartScan()
             }.apply { id = R.id.pair_scan_again; visibility = View.GONE }
             val cancel = look.internetTextButton(this, first.cancelLabel, look.wait) {
                 val card = currentCard(view) as? PairCard.Checking ?: return@internetTextButton
@@ -1424,9 +1622,27 @@ internal class AddPersonActivity : InternetPage() {
 
     // ---- Actions -----------------------------------------------------------
 
-    private fun scan() {
-        if (!active) return
-        cards.scan(ScannerActivity.KIND_PERSON)
+    private fun onScanned(text: String, kind: String) {
+        if (!active || !tabs.cameraLive) return
+        val now = SystemClock.elapsedRealtime()
+        if (!scanGate.shouldHandle(text, now)) return
+        val isPersonCode = kind == ScannerActivity.KIND_CONTACT || kind == ScannerActivity.KIND_PERSON ||
+            kind == ScannerActivity.KIND_INTERNET_INVITE
+        if (!isPersonCode) {
+            actionNotice = getString(R.string.pair_error_bad_invite)
+            renderCurrent()
+            return
+        }
+        if (!handleInput(text, PairScanSource.CAMERA)) return
+        // The code was handed to the existing flow: close the camera at once, progress shows above the tabs.
+        tabs = AddPersonTabs.codeRead(tabs)
+        afterTabsChanged()
+        renderCurrent()
+    }
+
+    private fun resumeCameraScan() {
+        tabs = AddPersonTabs.cameraDone(tabs)
+        if (tabs.tab == AddPersonTab.SCAN) afterTabsChanged()
     }
 
     private fun pasteCode() {
@@ -1444,11 +1660,14 @@ internal class AddPersonActivity : InternetPage() {
         }
     }
 
-    private fun handleInput(text: String, source: PairScanSource) {
+    private fun handleInput(text: String, source: PairScanSource): Boolean {
         actionNotice = null
         val savedKeys = savedContactKeysOf(this).toSet()
-        when (val route = routeEntry(text, source, alsoInternet = scanAlsoInternet(text, savedKeys))) {
-            is EntryRoute.OpenInvite -> openInvite(route.link, fromClipboard = source == PairScanSource.PASTE)
+        return when (val route = routeEntry(text, source, alsoInternet = scanAlsoInternet(text, savedKeys))) {
+            is EntryRoute.OpenInvite -> {
+                openInvite(route.link, fromClipboard = source == PairScanSource.PASTE)
+                true
+            }
             is EntryRoute.Refuse -> {
                 actionNotice = getString(when (route.reason) {
                     RouteRefusal.EMPTY, RouteRefusal.BAD_LINK -> R.string.invite_link_bad
@@ -1456,6 +1675,7 @@ internal class AddPersonActivity : InternetPage() {
                     RouteRefusal.OLD_CARD -> R.string.pair_error_old_card
                 })
                 renderCurrent()
+                false
             }
             is EntryRoute.Scan -> startPairScan(route.text, route.source, route.alsoInternet)
         }
@@ -1473,28 +1693,31 @@ internal class AddPersonActivity : InternetPage() {
         } else openInviteLink(link, fromClipboard = fromClipboard)
     }
 
-    private fun startPairScan(text: String, source: PairScanSource, alsoInternet: Boolean?) {
-        if (scanning) return
+    private fun startPairScan(text: String, source: PairScanSource, alsoInternet: Boolean?): Boolean {
+        if (scanning) return false
         scanning = true
         actionNotice = null
+        val fromCamera = source == PairScanSource.CAMERA
         val payload = pairScanPayload(text, source, alsoInternet)
         if (BuildConfig.DEBUG && (pictureScanResult != null || pictureScanError != null)) {
             pictureScanCount++
             val reply = if (pictureScanError != null) JSONObject().put("ok", false).put("error", pictureScanError)
                 else JSONObject().put("ok", true).put("result", pictureScanResult)
-            column.post { ifOpen { handlePairScanReply(reply, text) } }
-            return
+            column.post { ifOpen { handlePairScanReply(reply, text, fromCamera) } }
+            return true
         }
         NodeController.pairAsk("pair_scan", payload) { reply ->
-            ifOpen { handlePairScanReply(reply, text) }
+            ifOpen { handlePairScanReply(reply, text, fromCamera) }
         }
+        return true
     }
 
-    private fun handlePairScanReply(reply: JSONObject, text: String) {
+    private fun handlePairScanReply(reply: JSONObject, text: String, fromCamera: Boolean = false) {
         scanning = false
         if (!reply.optBoolean("ok")) {
             val code = reply.optString("error")
             actionNotice = plainError(code)
+            if (fromCamera) resumeCameraScan()
             renderCurrent()
             return
         }
@@ -1511,6 +1734,7 @@ internal class AddPersonActivity : InternetPage() {
             is PairScanResult.Invite -> openInvite(text)
             PairScanResult.Unknown -> {
                 actionNotice = pairErrorText(resources, "failed")
+                if (fromCamera) resumeCameraScan()
                 renderCurrent()
             }
         }
@@ -1716,6 +1940,7 @@ internal class AddPersonActivity : InternetPage() {
     companion object {
         /** Extra: start Pathweft when the screen opens (the first-run guide). */
         const val START = "start"
+        private const val CAMERA_REQUEST = 62
 
         /** Only for instrumented tests, in debug builds. Null in the app. */
         @Volatile internal var pictureInternet: JSONObject? = null

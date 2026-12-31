@@ -121,8 +121,6 @@
     <string name="internet_request_for_named">Someone used your invite for %1$s and asks to connect.</string>
     <string name="internet_request_match_named">Approve only if %1$s sees the same digits. Ask on a call if you can.</string>
     <string name="internet_done">Done</string>
-    <string name="add_person_point">Point the camera at a Pathweft QR code: a contact card or an internet invite</string>
-    <string name="add_person_camera">Camera access is needed only to scan a QR code. You can paste the card or invite instead.</string>
     <string name="internet_point">Point the camera at the internet invite QR code</string>
     <string name="internet_camera">Camera access is needed only to scan an internet invite QR code. You can paste the invite instead.</string>
     <string name="internet_bad_invite">This invite may be damaged or expired. Ask for a new one.</string>

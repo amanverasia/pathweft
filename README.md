@@ -12,16 +12,20 @@ Pathweft is an open-source network that brings every path between devices togeth
 
 Devices pass sealed messages on for each other and cannot read them. This is always on in the Android app and on by default on computers and relay devices.
 
-## Status (0.3.31)
+## Status (0.3.32)
 
 Pathweft is an active early-stage release for testing. Verified current capabilities are listed separately from future direction below.
 
-- **Android `0.3.31` (test version: by invitation on Google Play, or as an [app file on GitHub](https://github.com/amanverasia/pathweft/releases); needs no Google Play Services; [getting started](docs/getting-started.md)):**
-  - Adding someone by link is tried again by itself when the last step fails for a moment. Corrected help texts and button names. Testing reports keep message and connection counts across a restart and count internet as internet; message details say "First sent over the internet". No format change: chats and contacts stay, and 0.3.30 and 0.3.31 work together.
+- **Android `0.3.32` (test version: by invitation on Google Play, or as an [app file on GitHub](https://github.com/amanverasia/pathweft/releases); needs no Google Play Services; [getting started](docs/getting-started.md)):**
+  - Names are saved on both phones when you add someone by code or link, and shown in the chat title, Chats and Network; a name you typed yourself is not overwritten. A photo as the first message makes a chat with the name on both phones, a preview and an unread count. No format change: chats and contacts stay, and 0.3.31 and 0.3.32 work together.
+  - Network keeps one **Add a person** button, with the tabs **My code** and **Scan**; the camera is inside Scan, with Paste link or code below, and camera permission is asked only when you open Scan.
+  - Direct Bluetooth connections stay direct more reliably.
+  - Before sending, a photo opens full screen with Crop (free or square), Rotate, Draw, Text and Hide, and Undo. **Hide covers it for good**: the black part is in the photo that is sent. Your own photos no longer count as unread, and photo status words are short and clear.
+  - Adding someone by link is tried again by itself when the last step fails for a moment. Corrected help texts and button names. Testing reports keep message and connection counts across a restart and count internet as internet; message details say "First sent over the internet".
   - Clean break: old saved chats, contacts and groups are cleared at the first start after the update, and people you had blocked are no longer blocked; identity, own name, terms and settings stay. Phones on 0.3.29 or older cannot exchange messages with it until both are updated. Messages show the time they were sent, also when they arrive late; replies, reactions and photos always work without checking the other phone first; every connection between phones uses Protected Links only.
   - Photos in chats: pick a photo, it is shrunk and its location details are removed. Photos go between phones near each other, also through a phone in between, not over internet chat; one waits until you are near. Tap a photo to open it full screen, **Save to gallery**, **Delete** on this phone only, or **Delete all photos** in Settings.
   - Ask to chat in Nearby: ask the writer of a note to chat; if they say yes both phones get each other's contact card and can write, and either can say not now. The request lasts 6 hours and **Let people ask to chat** can be turned off in Nearby settings.
-  - A new way of adding people: one screen shows your code, **Scan their code**, **Share link** and **Paste link or code**. Near each other, one scan and 6 digits connects both phones and sets up the internet path. Far apart, one tap each by link finishes the connection by itself, with an optional 30-digit safety code that can be marked checked on each phone.
+  - Adding people: **Add a person** shows your code under **My code**, and scanning on the **Scan** tab; **Share link** and **Paste link or code** are there too. Near each other, one scan and 6 digits connects both phones and sets up the internet path. Far apart, one tap each by link finishes the connection by itself, with an optional 30-digit safety code that can be marked checked on each phone.
   - The unread counter of a one-to-one chat goes past 64; opening a chat on its newest message marks the whole chat read.
   - Bluetooth tries again after it is switched off and on or when a start did not finish; slow links no longer send texts twice, and a third Pathweft phone in reach no longer slows private texts to a minute.
   - From this version on, Pathweft tells you when an update is out (through Google Play, for apps installed from Play).
@@ -41,7 +45,7 @@ Pathweft is an active early-stage release for testing. Verified current capabili
 
 ## Where Pathweft is heading
 
-*Planned direction — not yet built in `0.3.31`.*
+*Planned direction — not yet built in `0.3.32`.*
 
 - **Discover:** finding things and people nearby, building on Nearby.
 - **More apps on one network:** Pathweft stays the shared network service on the device, so that independent community apps (starting with Estudely) can build on it with their own look, larger messages and community rooms.

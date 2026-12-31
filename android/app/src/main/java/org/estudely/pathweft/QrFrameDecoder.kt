@@ -61,6 +61,15 @@ class QrFrameDecoder(private val prefixes: List<String>) {
     companion object {
         internal fun person() = QrFrameDecoder(listOf(CARD_PREFIX, OLD_INVITE_PREFIX, INVITE_LINK_PREFIX, CONTACT_INVITE_PREFIX))
 
+        /**
+         * The inline Scan tab: reads every Pathweft QR kind so a code of the wrong kind can show the
+         * existing plain message instead of silently doing nothing.
+         */
+        internal fun forAddPerson() = QrFrameDecoder(listOf(
+            CARD_PREFIX, OLD_INVITE_PREFIX, INVITE_LINK_PREFIX, CONTACT_INVITE_PREFIX,
+            FEED_PREFIX, INVITE_PREFIX, GROUP_INVITE_PREFIX,
+        ))
+
         /** An invite scan: the invite link shown as a QR code by another app. */
         internal fun invite() = QrFrameDecoder(listOf(INVITE_LINK_PREFIX))
 

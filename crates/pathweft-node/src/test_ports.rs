@@ -4,11 +4,12 @@
 //! 49152), never from the kernel's ephemeral pool: a handed-out port released at once could
 //! otherwise be taken as the source port of another test's outgoing connection before the
 //! node binds it. A pseudo-random start (clock, pid, call count) is scanned for a port that
-//! binds right now. This helper never hands out a port it handed out among the last
-//! [`REMEMBERED`] reservations in this test process. It cannot stop another process from
-//! explicitly binding a released port.
+//! binds right now. A per-port file lock held for the process lifetime and a set of ports
+//! already handed out keep both this test process and other test processes from choosing a
+//! port whose node has not bound it yet.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
+use std::fs::{File, OpenOptions};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -18,20 +19,34 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const FIRST: u16 = 12000;
 const LAST: u16 = 30000;
 const RANGE_LEN: u16 = LAST - FIRST + 1;
-/// Well under the range size and far more than the tests hold at once.
-const REMEMBERED: usize = 4096;
-
 #[derive(Default)]
 struct Given {
     ports: HashSet<u16>,
-    order: VecDeque<u16>,
     calls: u64,
+    /// Lock files for every port handed out in this process. The OS releases the locks when
+    /// the process exits; holding them until then keeps another test process from choosing
+    /// the same released port before this process's node has bound it.
+    locks: Vec<File>,
+}
+
+fn try_lock_port(port: u16) -> Option<File> {
+    let dir = std::env::temp_dir().join("pw-test-port-locks");
+    std::fs::create_dir_all(&dir).ok()?;
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join(format!("{port}.lock")))
+        .ok()?;
+    file.try_lock().ok()?;
+    Some(file)
 }
 
 static GIVEN: LazyLock<Mutex<Given>> = LazyLock::new(Mutex::default);
 
 /// A loopback address in [`FIRST`]..=[`LAST`] whose port binds right now and was not handed
-/// out recently in this process.
+/// out before in this process or claimed by another test process.
 pub(crate) fn free_loopback_addr() -> SocketAddr {
     let mut given = GIVEN
         .lock()
@@ -48,16 +63,14 @@ pub(crate) fn free_loopback_addr() -> SocketAddr {
         if given.ports.contains(&port) {
             continue;
         }
+        let Some(lock) = try_lock_port(port) else {
+            continue;
+        };
         if TcpListener::bind(("127.0.0.1", port)).is_err() {
             continue;
         }
         given.ports.insert(port);
-        given.order.push_back(port);
-        if given.order.len() > REMEMBERED
-            && let Some(oldest) = given.order.pop_front()
-        {
-            given.ports.remove(&oldest);
-        }
+        given.locks.push(lock);
         return SocketAddr::from(([127, 0, 0, 1], port));
     }
     panic!("no free loopback port in {FIRST}..={LAST}");
@@ -68,8 +81,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn no_port_is_handed_out_twice_among_recent_reservations() {
-        let count = REMEMBERED / 4;
+    fn no_port_is_handed_out_twice_in_one_process() {
+        let count = 256;
         let ports: HashSet<u16> = (0..count).map(|_| free_loopback_addr().port()).collect();
         assert_eq!(ports.len(), count);
     }

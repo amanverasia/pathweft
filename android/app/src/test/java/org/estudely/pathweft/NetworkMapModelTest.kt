@@ -427,7 +427,7 @@ class NetworkMapModelTest {
         val empty = screen(emptyList(), emptyList(), contacts = emptyList(),
             internet = internetModel(state = "off", enabled = false))
         assertEquals("Nobody added yet", empty.graph.emptyTitle)
-        assertEquals("Meet in person and scan each other’s card, or send an internet invite.", empty.graph.emptyBody)
+        assertEquals("Meet in person and scan each other’s code, or send an internet invite.", empty.graph.emptyBody)
         assertEquals("Internet is off", empty.graph.cloud!!.title)
     }
 

@@ -388,7 +388,7 @@ internal class FinishConnectingActivity : InternetPage() {
                     render()
                     return
                 }
-                NodeController.savePairedContact(key, null, explicitName = false) { ok ->
+                NodeController.savePairedContact(key, card.name, explicitName = false) { ok ->
                     ifOpen {
                         if (!ok) actionNotice = getString(R.string.pair_error_store_failed)
                         finishedName = doneName

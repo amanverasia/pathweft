@@ -53,9 +53,37 @@ internal class PhotoArrivalStore(private val prefs: SharedPreferences) {
 
     @Synchronized fun last(key: ChatKey): Stored? = all()[key.storageKey]?.lastOrNull()
 
-    /** Arrivals of this chat the owner has not read yet (not in [seen]). */
+    /** Arrivals from the other side this chat has not read yet (never the owner's own items). */
     @Synchronized fun unseen(key: ChatKey, seen: Set<String>): List<Stored> =
-        all()[key.storageKey].orEmpty().filter { it.id !in seen }
+        all()[key.storageKey].orEmpty().filter { !it.own && it.id !in seen }
+
+    /** The last stored item and the unseen count for each chat, read in one pass for a whole snapshot. */
+    data class Summary(val last: Stored, val unseen: Int)
+
+    @Synchronized fun summaries(): Map<ChatKey, Summary> {
+        val rows = all()
+        if (rows.isEmpty()) return emptyMap()
+        val seen = seenAll()
+        val out = HashMap<ChatKey, Summary>(rows.size)
+        for ((storage, list) in rows) {
+            val key = when {
+                storage.startsWith("group:") -> ChatKey(storage.removePrefix("group:"), true)
+                storage.startsWith("contact:") -> ChatKey(storage.removePrefix("contact:"), false)
+                else -> continue
+            }
+            val last = list.lastOrNull() ?: continue
+            val seenHere = seen[storage]?.toSet().orEmpty()
+            out[key] = Summary(last, list.count { !it.own && it.id !in seenHere })
+        }
+        return out
+    }
+
+    /** Opening a chat marks all its received items seen, also one not on the first page. True when anything was new. */
+    @Synchronized fun markReceivedSeen(key: ChatKey): Boolean {
+        val seen = seenAll()[key.storageKey]?.toSet().orEmpty()
+        val ids = all()[key.storageKey].orEmpty().filter { !it.own && it.id !in seen }.map { it.id }.toSet()
+        return markSeen(key, ids)
+    }
 
     // Seen photo ids live here, not in the texts' read set (whose trimming drops them first in busy chats).
     private fun seenAll(): MutableMap<String, MutableList<String>> {
@@ -124,6 +152,62 @@ internal class PhotoArrivalStore(private val prefs: SharedPreferences) {
 
 internal object PhotoEventWords {
     /** The chat-list preview for an arrived item standing last in its chat (words from resources, point 12). */
-    fun preview(stored: PhotoArrivalStore.Stored, photoWord: String, voiceWord: String, youPrefix: String): String =
-        (if (stored.own) youPrefix else "") + if (stored.kind == "voice") voiceWord else photoWord
+    fun preview(stored: PhotoArrivalStore.Stored, photoWord: String, voiceWord: String, you: (String) -> String): String {
+        val word = if (stored.kind == "voice") voiceWord else photoWord
+        return if (stored.own) you(word) else word
+    }
+}
+
+/**
+ * Puts stored photo/voice arrivals into the chat rows of a snapshot: into every row that already exists (text
+ * conversation or group) as before, and as a row of its own for a direct contact whose chat has only photos or voice
+ * notes and no text yet. A new row is made only for somebody who is still a contact and not blocked, never for a
+ * group (its row comes from group_status) and never for a key with no stored item. Pure, so JVM tests cover every
+ * case; [ChatCenter.snapshot] supplies the rows, the node's contacts and the blocked IDs.
+ */
+internal object ChatPhotoArrivals {
+    fun merge(
+        rows: List<ChatInbox.Row>,
+        contacts: Collection<String>,
+        blocked: Set<String>,
+        muted: Set<ChatKey>,
+        store: PhotoArrivalStore,
+        photoWord: String,
+        voiceWord: String,
+        you: (String) -> String,
+    ): List<ChatInbox.Row> {
+        fun preview(last: PhotoArrivalStore.Stored) =
+            PhotoEventWords.preview(last, photoWord, voiceWord, you)
+        val stored = store.summaries()
+        val known = rows.mapTo(HashSet()) { it.key }
+        val merged = ArrayList<ChatInbox.Row>(rows.size + contacts.size)
+        for (row in rows) {
+            val summary = stored[row.key]
+            var next = row.copy(unread = row.unread + (summary?.unseen ?: 0))
+            val last = summary?.last
+            if (last != null && (last.timeMs > row.sortMs || row.preview == "No messages yet")) {
+                next = next.copy(
+                    preview = preview(last),
+                    timeMs = maxOf(row.timeMs, last.timeMs),
+                    sortMs = maxOf(row.sortMs, last.timeMs),
+                    mine = last.own,
+                    author = last.author.takeIf { row.key.group && !last.own && it.isNotEmpty() } ?: row.author,
+                )
+            }
+            merged += next
+        }
+        for (id in contacts) {
+            if (id in blocked) continue
+            val key = ChatKey(id, false)
+            if (!known.add(key)) continue
+            val summary = stored[key] ?: continue
+            val last = summary.last
+            merged += ChatInbox.Row(
+                key = key, name = null, preview = preview(last), timeMs = last.timeMs,
+                unread = summary.unseen,
+                mine = last.own, muted = key in muted, sortMs = last.timeMs,
+            )
+        }
+        return merged
+    }
 }

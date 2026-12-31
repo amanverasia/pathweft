@@ -2,6 +2,15 @@
     <!-- E-121: Add a person, together and far apart. -->
 
     <string name="pair_intro">Let them scan your code, or send your link. Works in person and far apart.</string>
+    <string name="pair_intro_scan">Scan their code, or paste their link.</string>
+    <string name="pair_tab_my_code">My code</string>
+    <string name="pair_tab_scan">Scan</string>
+    <string name="pair_tab_selected">Selected</string>
+    <string name="pair_scan_point">Point at their code</string>
+    <string name="pair_camera_denied">Camera is off. Allow camera access to scan their code.</string>
+    <string name="pair_camera_allow">Allow camera</string>
+    <string name="pair_camera_settings">Open settings</string>
+    <string name="pair_camera_missing">This phone has no camera. Paste a link instead.</string>
     <string name="pair_qr_description">Your code to add you</string>
     <string name="pair_badge_on_screen">One-time code · expires 15 min after closing</string>
     <string name="pair_badge_nearby">Nearby only · Internet is off</string>
@@ -11,7 +20,6 @@
     <string name="pair_no_code_refreshed">This code was replaced. Make a new code to show them.</string>
     <string name="pair_no_code_action">Make a new code</string>
     <string name="pair_change_name">Change name</string>
-    <string name="pair_scan">Scan their code</string>
     <string name="pair_share">Share link</string>
     <string name="pair_share_hint">Creates a separate remote-only link</string>
     <string name="pair_share_disabled_off">Internet is off. Turn Internet on in Settings to share invite links.</string>

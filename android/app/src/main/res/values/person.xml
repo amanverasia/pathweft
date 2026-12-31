@@ -108,7 +108,7 @@
     <string name="person_waiting_for_phone_unnamed">Waiting for their phone</string>
     <string name="person_people_blocked">Blocked</string>
     <string name="person_people_blocked_note">Messages from blocked contacts are dropped before any app sees them, with no receipt.</string>
-    <string name="person_people_empty">Nobody added yet. Meet in person and scan each other’s card.</string>
+    <string name="person_people_empty">Nobody added yet. Meet in person and scan each other’s code.</string>
     <string name="person_people_all_blocked">Everybody you added is blocked.</string>
     <string name="person_people_not_contact">Not among your contacts</string>
     <string name="person_people_blocked_description">%1$s, blocked</string>

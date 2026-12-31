@@ -1,0 +1,13 @@
+<resources>
+    <!-- The photo send page is always dark (the owner's choice), in day and night alike. -->
+    <color name="photo_page_ground">#0E1417</color>
+    <color name="photo_page_bar">#182226</color>
+    <color name="photo_page_ink">#F1F6F7</color>
+    <color name="photo_page_soft">#B9C7CB</color>
+    <color name="photo_page_wait">#F3C98F</color>
+    <color name="photo_tool_bg">#26343A</color>
+    <color name="photo_send_fill">#0C6B63</color>
+    <color name="photo_send_ink">#FFFFFF</color>
+    <color name="photo_crop_dim">#99000000</color>
+    <color name="photo_crop_line">#FFFFFF</color>
+</resources>

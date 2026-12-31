@@ -2133,6 +2133,7 @@ impl State {
         )?;
         let mut outgoing = Value::Null;
         let mut completed = Vec::new();
+        let mut saved_names = Vec::new();
         for entry in &pending.entries {
             let id = entry.b_pk.node_id();
             if self.is_blocked(&id) || forgotten.contains(&id) {
@@ -2144,9 +2145,15 @@ impl State {
             let deadline = invite_id.and_then(|id| inner.digit_visible_until.get(&id).copied());
             let value = pending_json(entry, self.pair_owner_key(), now_mono, now_wall, deadline);
             if entry.state == PendingState::Completed {
-                // Saved completed rows are kept only for answering a lost PairAck again.
+                // Saved completed rows are kept only for answering a lost PairAck again. A name
+                // still on file lets an updated app fill in a contact saved without one.
                 if !entry.contact_saved {
                     completed.push(value);
+                } else if !entry.name.is_empty() && self.contact(&id) == Some(entry.b_pk) {
+                    saved_names.push(json!({
+                        "public_key": entry.b_pk,
+                        "name": entry.name,
+                    }));
                 }
             } else if !entry.superseded {
                 // The newest open scan is the one the screen shows; older Challenged rows
@@ -2178,6 +2185,15 @@ impl State {
             let id = entry.a_pk.node_id();
             if self.is_blocked(&id) || forgotten.contains(&id) {
                 continue;
+            }
+            if entry.contact_saved
+                && !entry.name.is_empty()
+                && self.contact(&id) == Some(entry.a_pk)
+            {
+                saved_names.push(json!({
+                    "public_key": entry.a_pk,
+                    "name": entry.name,
+                }));
             }
             if entry.one_sided {
                 one_sided.push(json!({
@@ -2215,6 +2231,7 @@ impl State {
             "finishing": finishing,
             "one_sided": one_sided,
             "finishing_internet": finishing_internet,
+            "saved_names": saved_names,
             "rate_dropped": counters.rate_dropped,
             "invalid_dropped": counters.invalid_dropped,
             "replay_retransmits": counters.replay_retransmits,

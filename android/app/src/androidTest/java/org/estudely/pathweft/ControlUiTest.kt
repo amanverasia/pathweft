@@ -416,11 +416,11 @@ class ControlUiTest {
         launchMain()
         view("network_switch").click()
         assertRunning(true)
-        view("network_my_card").click()
+        view("network_add_person").click()
         settled(By.text(context.getString(R.string.network_add_person)), "Add a person")
         settled(By.res(packageName, "pair_change"), "Change name").click()
         settled(By.res(packageName, "contact_name"), "own name").text = "Test Phone"
-        settled(By.res("android", "button1"), "Show my card").click()
+        settled(By.res("android", "button1"), "Show my code").click()
         assertTrue(device.wait(Until.hasObject(By.res(packageName, "pair_qr")), 10_000))
         assertFalse(device.hasObject(By.res(packageName, "pair_legacy_link")))
         // Turning the phone keeps the page and its controls.
@@ -439,19 +439,21 @@ class ControlUiTest {
         assertFalse(JSONObject(NodeController.settings()).getJSONArray("contacts").toString().contains(TEST_CONTACT_KEY))
     }
 
-    /** Scan on Add a person opens the camera scanner, and Back returns without adding anything. */
-    @Test fun g_scanOpensCameraAndReturns() {
+    /** The Scan tab shows the camera inside Add a person, and Back leaves without adding anything. */
+    @Test fun g_scanTabOpensInlineCameraAndBackReturns() {
         instrumentation.uiAutomation.grantRuntimePermission(packageName, Manifest.permission.CAMERA)
         grantStartPermissions()
         launchMain()
         view("network_switch").click()
         assertRunning(true)
         view("network_add_person").click()
-        settled(By.res(packageName, "pair_scan"), "Scan their code").click()
-        assertTrue("scanner did not open", device.wait(Until.hasObject(By.res(packageName, "scanner_hint")), 5000))
+        settled(By.res(packageName, "pair_tab_scan"), "Scan tab").click()
+        assertTrue("inline camera did not open",
+            device.wait(Until.hasObject(By.res(packageName, "pair_camera_hint").text("Point at their code")), 5000))
+        settled(By.res(packageName, "pair_paste"), "Paste link or code")
         device.pressBack()
-        assertTrue("scanner did not return to Add a person",
-            device.wait(Until.hasObject(By.res(packageName, "pair_scan")), 5000))
+        assertTrue("Back did not return to Network",
+            device.wait(Until.hasObject(By.res(packageName, "network_switch")), 5000))
         assertFalse(device.hasObject(By.res(packageName, "pair_legacy_code")))
     }
 

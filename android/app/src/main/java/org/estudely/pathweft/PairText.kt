@@ -4,7 +4,8 @@ import android.content.res.Resources
 
 /** The texts of Add a person (E-121), from `res/values/pair.xml`. A JVM test checks every entry. */
 internal enum class PairMsg {
-    INTRO, QR_DESCRIPTION, BADGE_ON_SCREEN, BADGE_NEARBY, BADGE_NO_CODE, CHANGE_NAME, SCAN, SHARE, SHARE_HINT,
+    INTRO, INTRO_SCAN, QR_DESCRIPTION, BADGE_ON_SCREEN, BADGE_NEARBY, BADGE_NO_CODE, CHANGE_NAME, SHARE, SHARE_HINT,
+    TAB_MY_CODE, TAB_SCAN, SCAN_POINT, CAMERA_DENIED, CAMERA_ALLOW, CAMERA_SETTINGS, CAMERA_MISSING,
     SHARE_DISABLED_OFF, SHARE_DISABLED_REASON, PASTE, ACTIVE_LINKS,
     NETWORK_OFF_TITLE, NETWORK_OFF_TEXT, TURN_ON, STARTING, LOADING_QR,
     NOTICE_COLLISION, NOTICE_ROTATED, REQUESTS_DETAIL_NAMED, REQUESTS_DETAIL,
@@ -57,12 +58,19 @@ internal interface PairTexts {
 
 internal val PAIR_STRINGS: Map<PairMsg, Int> = mapOf(
     PairMsg.INTRO to R.string.pair_intro,
+    PairMsg.INTRO_SCAN to R.string.pair_intro_scan,
     PairMsg.QR_DESCRIPTION to R.string.pair_qr_description,
     PairMsg.BADGE_ON_SCREEN to R.string.pair_badge_on_screen,
     PairMsg.BADGE_NEARBY to R.string.pair_badge_nearby,
     PairMsg.BADGE_NO_CODE to R.string.pair_badge_no_code,
     PairMsg.CHANGE_NAME to R.string.pair_change_name,
-    PairMsg.SCAN to R.string.pair_scan,
+    PairMsg.TAB_MY_CODE to R.string.pair_tab_my_code,
+    PairMsg.TAB_SCAN to R.string.pair_tab_scan,
+    PairMsg.SCAN_POINT to R.string.pair_scan_point,
+    PairMsg.CAMERA_DENIED to R.string.pair_camera_denied,
+    PairMsg.CAMERA_ALLOW to R.string.pair_camera_allow,
+    PairMsg.CAMERA_SETTINGS to R.string.pair_camera_settings,
+    PairMsg.CAMERA_MISSING to R.string.pair_camera_missing,
     PairMsg.SHARE to R.string.pair_share,
     PairMsg.SHARE_HINT to R.string.pair_share_hint,
     PairMsg.SHARE_DISABLED_OFF to R.string.pair_share_disabled_off,

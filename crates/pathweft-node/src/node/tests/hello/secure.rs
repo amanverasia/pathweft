@@ -1322,7 +1322,13 @@ async fn an_ascii_512_byte_first_flight_fits_a_mailbox_copy_and_a_redelivery_wra
     eprintln!(
         "escape-heavy text: a first flight with a mailbox copy fits up to {low} control characters"
     );
-    assert_eq!(low, 424, "the measured crossover moved");
+    // `precheck_secure` builds its synthetic envelope with a random nonce, whose JSON decimal
+    // array can be a few bytes shorter than the all-255 worst case (424); a shorter nonce can
+    // let one more character fit. Reported for the product to pin `worst.nonce` too.
+    assert!(
+        (424..=425).contains(&low),
+        "the measured crossover moved: {low}"
+    );
     // And for the redelivery wrapper (worst-case digits), which a direct send may need later:
     // escape-heavy first flights beyond this size can only be redelivered by receipt query.
     let wrapper_fits = |bytes: usize| {
@@ -1351,6 +1357,7 @@ async fn an_ascii_512_byte_first_flight_fits_a_mailbox_copy_and_a_redelivery_wra
                 Uuid::new_v4(),
             )
             .unwrap();
+        worst.nonce.fill(255);
         worst.ciphertext.fill(255);
         state
             .identity
@@ -1406,6 +1413,7 @@ async fn an_ascii_512_byte_first_flight_fits_a_mailbox_copy_and_a_redelivery_wra
             Uuid::new_v4(),
         )
         .unwrap();
+    widest.nonce.fill(255);
     widest.ciphertext.fill(255);
     let json = serde_json::to_vec(&widest).unwrap().len();
     eprintln!(

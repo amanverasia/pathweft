@@ -27,7 +27,6 @@ internal interface NetworkActions {
     fun openPerson(id: String)
     fun writeTo(id: String, name: String)
     fun addPerson()
-    fun showMyCard()
 }
 
 /** One row of the screen. It is built once and bound again only when its [Item] changed. */
@@ -337,20 +336,16 @@ internal class ActionButton(context: Context, private val look: Look, label: Int
     }
 }
 
-/** "Add a person" and "My card". With nobody added yet the first one is highlighted. */
+/** "Add a person", full width. With nobody added yet it is highlighted. */
 internal class ActionsRow(context: Context, private val look: Look, private val actions: NetworkActions) : LinearLayout(context), RowView {
     private val add = ActionButton(context, look, R.string.network_add_person, R.drawable.ic_plus)
-    private val card = ActionButton(context, look, R.string.network_my_card, R.drawable.ic_card)
     private var highlighted: Boolean? = null
 
     init {
         setPadding(look.px(20f), look.px(12f), look.px(20f), 0)
-        addView(add, LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = look.px(5f) })
-        addView(card, LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = look.px(5f) })
+        addView(add, LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         add.id = R.id.network_add_person
-        card.id = R.id.network_my_card
         add.setOnClickListener { actions.addPerson() }
-        card.setOnClickListener { actions.showMyCard() }
     }
 
     override fun accepts(item: Item) = item is Item.Actions

@@ -1,0 +1,21 @@
+[package]
+name = "pathweft-store"
+description = "Small Pathweft sealed-photo store: HTTP/1.1 behind a TLS proxy, files on disk, no database"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes = "1"
+constant_time_eq = "0.6"
+hex = "0.4"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+rustix = { version = "1.1.6", features = ["fs"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "fs", "sync", "time", "signal"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

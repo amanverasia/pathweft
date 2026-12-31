@@ -388,9 +388,16 @@ class ChatModelTest {
     @Test fun aNameThatIsMissingOrBlankIsTheStartOfTheId() {
         val screen = ChatModel.build(ChatInput(anna, false, "  ", me, names, null, true, nowMs = now, times = times,
             internet = InternetModel()), ChatXmlTexts)
-        assertEquals(SavedMessages.shortId(anna), screen.header.title)
+        assertEquals("Unnamed person", screen.header.title)
+        assertEquals(SavedMessages.shortId(anna), screen.header.text)
+        assertEquals("Unnamed person", screen.header.description)
         assertEquals("Message ${SavedMessages.shortId(anna)}", screen.hint)
         assertEquals("Message Anna", personal().hint)
+        // With a path, the short id stands below the readable title, before the path words.
+        val withPath = ChatModel.build(ChatInput(anna, false, "  ", me, names, null, true, person = noPath,
+            nowMs = now, times = times, internet = InternetModel()), ChatXmlTexts)
+        assertEquals("Unnamed person", withPath.header.title)
+        assertTrue(withPath.header.text!!.startsWith("${SavedMessages.shortId(anna)} · "))
     }
 
     // The top of a group.

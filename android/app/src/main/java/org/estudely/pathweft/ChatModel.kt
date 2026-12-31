@@ -314,7 +314,7 @@ internal enum class ChatMsg {
     DETAIL_SENT, DETAIL_SENT_AT, DETAIL_MAILBOX, DETAIL_MAILBOX_AT, DETAIL_THROUGH, DETAIL_CONFIRMED,
     OVER_BLUETOOTH, OVER_WIFI, OVER_OTHER, OVER_FIXED, OVER_INTERNET,
     SEALED, SEALED_UNKNOWN, CONFIRMED_AFTER, GOES_OUT_BY_ITSELF, RECEIVED, HISTORY_UNAVAILABLE, SAVED_HERE_ONLY,
-    RECEIPTS, RETRACTED, YOU, EMPTY, NO_PEERS, RETURN_GAP, OLDER, NEWER, HINT, HOLD_HINT, HOLD_HINT_REPLY,
+    RECEIPTS, RETRACTED, YOU, EMPTY, NO_PEERS, RETURN_GAP, OLDER, NEWER, HINT, HOLD_HINT, HOLD_HINT_REPLY, UNNAMED_PERSON,
     DESC_SAY, TAP_OPEN, TAP_CLOSE, TAP_OPEN_RECEIVED, TAP_CLOSE_RECEIVED, TAP_OPEN_LINK,
     REPLY, REPLYING_TO, CANCEL_REPLY, ORIGINAL_MISSING, GO_TO_ORIGINAL,
     REPLY_DESC, REPLY_DESC_OWN, REACTION_FAILED, REACTIONS, REMOVE_MINE, REACTIONS_DESC, REACTION_YOURS, CHIP_YOURS, WAITING_APPEND,
@@ -344,6 +344,16 @@ internal enum class ChatPlural { SECONDS, MINUTES, HOURS, DAYS, EARLIER }
 internal interface ChatTexts {
     fun text(id: ChatMsg, vararg args: Any): String
     fun plural(id: ChatPlural, count: Int, vararg args: Any): String
+}
+
+/** The title of a chat page, shared by the header and the photo page ("To <name>"). */
+internal object ChatTitles {
+    /**
+     * A direct chat's name: the contact's saved name once loaded, else the name passed when the chat was opened
+     * (a Chats or Network row, a person page). Saved names win over a short ID passed by an older row.
+     */
+    fun direct(names: Map<String, String>, id: String, passed: String?): String? =
+        names[id]?.takeIf { it.isNotBlank() } ?: passed?.takeIf { it.isNotBlank() }
 }
 
 internal object ChatModel {
@@ -408,32 +418,43 @@ internal object ChatModel {
     // The top.
 
     private fun header(input: ChatInput, title: String, clock: Clock, texts: ChatTexts): ChatHeader {
-        if (!input.running) return ChatHeader(title, ChatHeaderLine.Away, texts.text(ChatMsg.HEADER_OFF), texts.text(ChatMsg.DESC_OFF, title))
-        if (input.group) {
-            val reach = input.members ?: return ChatHeader(title, ChatHeaderLine.None, null, title)
-            if (reach.total == 0) return ChatHeader(title, ChatHeaderLine.None, texts.text(ChatMsg.HEADER_ALONE), texts.text(ChatMsg.DESC_GROUP_ALONE, title))
-            val dots = if (reach.total <= MOST_DOTS) List(reach.total) { it < reach.inReach } else emptyList()
-            if (reach.byInternet > 0) return ChatHeader(title, ChatHeaderLine.Members(dots),
-                texts.text(ChatMsg.HEADER_MEMBERS_INTERNET, reach.inReach, reach.total, reach.byInternet),
-                texts.text(ChatMsg.DESC_GROUP_INTERNET, title, reach.inReach, reach.total, reach.byInternet))
-            return ChatHeader(title, ChatHeaderLine.Members(dots), texts.text(ChatMsg.HEADER_MEMBERS, reach.inReach, reach.total),
-                texts.text(ChatMsg.DESC_GROUP, title, reach.inReach, reach.total))
+        val unnamed = !input.group &&
+            input.name?.let { FeedText.clean(it, GroupsUse.NAME_CAP) }?.takeIf { it.isNotBlank() } == null
+        val shownTitle = if (unnamed) texts.text(ChatMsg.UNNAMED_PERSON) else title
+        fun withId(text: String?): String? = if (!unnamed) text else {
+            val id = SavedMessages.shortId(input.id)
+            if (text.isNullOrEmpty()) id else texts.text(ChatMsg.HEADER_WITH_LINK, id, text)
         }
-        val person = input.person ?: return ChatHeader(title, ChatHeaderLine.None, null, title)
+        if (!input.running) return ChatHeader(shownTitle, ChatHeaderLine.Away, withId(texts.text(ChatMsg.HEADER_OFF)),
+            texts.text(ChatMsg.DESC_OFF, shownTitle))
+        if (input.group) {
+            val reach = input.members ?: return ChatHeader(shownTitle, ChatHeaderLine.None, null, shownTitle)
+            if (reach.total == 0) return ChatHeader(shownTitle, ChatHeaderLine.None, texts.text(ChatMsg.HEADER_ALONE),
+                texts.text(ChatMsg.DESC_GROUP_ALONE, shownTitle))
+            val dots = if (reach.total <= MOST_DOTS) List(reach.total) { it < reach.inReach } else emptyList()
+            if (reach.byInternet > 0) return ChatHeader(shownTitle, ChatHeaderLine.Members(dots),
+                texts.text(ChatMsg.HEADER_MEMBERS_INTERNET, reach.inReach, reach.total, reach.byInternet),
+                texts.text(ChatMsg.DESC_GROUP_INTERNET, shownTitle, reach.inReach, reach.total, reach.byInternet))
+            return ChatHeader(shownTitle, ChatHeaderLine.Members(dots), texts.text(ChatMsg.HEADER_MEMBERS, reach.inReach, reach.total),
+                texts.text(ChatMsg.DESC_GROUP, shownTitle, reach.inReach, reach.total))
+        }
+        val person = input.person ?: return ChatHeader(shownTitle, ChatHeaderLine.None, withId(null), shownTitle)
         val path = person.path
         if (path == null) {
-            if (input.internet.reaches(input.id)) return ChatHeader(title, ChatHeaderLine.Away,
-                texts.text(ChatMsg.LINK_INTERNET), texts.text(ChatMsg.DESC_INTERNET, title))
+            if (input.internet.reaches(input.id)) return ChatHeader(shownTitle, ChatHeaderLine.Away,
+                withId(texts.text(ChatMsg.LINK_INTERNET)), texts.text(ChatMsg.DESC_INTERNET, shownTitle))
             val reached = person.reachedMs?.let { clock.whenReached(it) }
             return when {
-                person.looking -> ChatHeader(title, ChatHeaderLine.Away, texts.text(ChatMsg.HEADER_LOOKING), texts.text(ChatMsg.DESC_AWAY_LOOKING, title))
-                reached != null -> ChatHeader(title, ChatHeaderLine.Away, texts.text(ChatMsg.HEADER_LAST_REACHED, reached),
-                    texts.text(ChatMsg.DESC_AWAY_REACHED, title, reached))
-                else -> ChatHeader(title, ChatHeaderLine.Away, texts.text(ChatMsg.HEADER_NO_PATH), texts.text(ChatMsg.DESC_AWAY, title))
+                person.looking -> ChatHeader(shownTitle, ChatHeaderLine.Away, withId(texts.text(ChatMsg.HEADER_LOOKING)),
+                    texts.text(ChatMsg.DESC_AWAY_LOOKING, shownTitle))
+                reached != null -> ChatHeader(shownTitle, ChatHeaderLine.Away, withId(texts.text(ChatMsg.HEADER_LAST_REACHED, reached)),
+                    texts.text(ChatMsg.DESC_AWAY_REACHED, shownTitle, reached))
+                else -> ChatHeader(shownTitle, ChatHeaderLine.Away, withId(texts.text(ChatMsg.HEADER_NO_PATH)),
+                    texts.text(ChatMsg.DESC_AWAY, shownTitle))
             }
         }
-        return ChatHeader(title, ChatHeaderLine.Path(rings(path)), pathText(path, texts),
-            texts.text(ChatMsg.DESC_IN_REACH_PATH, title, pathDescription(path, texts)))
+        return ChatHeader(shownTitle, ChatHeaderLine.Path(rings(path)), withId(pathText(path, texts)),
+            texts.text(ChatMsg.DESC_IN_REACH_PATH, shownTitle, pathDescription(path, texts)))
     }
 
     private fun hops(fewest: Int?, most: Int?): Pair<Int, Int>? {

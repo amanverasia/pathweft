@@ -79,14 +79,14 @@ class PairReviewTest {
         assertNull(PairNames.requestApprovedName("", null))
         assertEquals("Ravi", PairNames.requestApprovedName("", "Ravi"))
         assertEquals("Sam", PairNames.requestApprovedName("Sam", null))
-        // Service rows from pair_status carry no name at all.
+        // A claimed name in a service row travels with the row and is checked when saved.
         val status = PairStatus.parse(JSONObject().put("finishing", JSONArray().put(JSONObject()
             .put("public_key", key).put("name", "Claimed").put("contact_saved", false))))
-        assertNull(ContactSaveRow.from(status).single().name)
+        assertEquals("Claimed", ContactSaveRow.from(status).single().name)
         // A small store using the same rule saves the key but leaves a clashing name empty.
         val savedNames = HashMap<String, String>()
         val nameStore = object : PairContactStore {
-            override fun save(publicKey: String, name: String?): Boolean {
+            override fun save(publicKey: String, name: String?, explicit: Boolean): Boolean {
                 val safe = PairNames.safeNameToSave(name, publicKey, contacts, savedNames + names, "Maya")
                 if (safe != null) savedNames[publicKey] = safe
                 return true
@@ -228,7 +228,7 @@ class PairReviewTest {
         val saved = mutableListOf<String>()
         val acked = mutableListOf<String>()
         val store = object : PairContactStore {
-            override fun save(publicKey: String, name: String?): Boolean { saved += publicKey; return true }
+            override fun save(publicKey: String, name: String?, explicit: Boolean): Boolean { saved += publicKey; return true }
             override fun acknowledge(publicKey: String): Boolean { acked += publicKey; return true }
         }
         val outcome = PairContactSaver(store).savePending(rows)
@@ -309,7 +309,7 @@ class PairReviewTest {
         val store = object : PairContactStore {
             val saved = mutableListOf<String>()
             val acked = mutableListOf<String>()
-            override fun save(publicKey: String, name: String?): Boolean { saved += publicKey; return true }
+            override fun save(publicKey: String, name: String?, explicit: Boolean): Boolean { saved += publicKey; return true }
             override fun acknowledge(publicKey: String): Boolean { acked += publicKey; return true }
         }
         val outcome = PairContactSaver(store).savePending(PairSaveRetry.rowsToRetry(gone, queued))

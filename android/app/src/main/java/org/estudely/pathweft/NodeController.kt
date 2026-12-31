@@ -438,6 +438,7 @@ object NodeController {
             synchronized(history) { history.addAll(events) }
             var needPairSave = false
             var completedKey: String? = null
+            var completedDetails: JSONObject? = null
             for (index in 0 until (events?.length() ?: 0)) {
                 val event = events?.optJSONObject(index) ?: continue
                 if (SecureSessions.triggersRefresh(event)) sessionsDirty = true
@@ -469,6 +470,7 @@ object NodeController {
                         }
                         if (key.isNotEmpty() && completedKey == null) {
                             completedKey = key
+                            completedDetails = details
                         }
                     }
                     "pair_request_received", "pair_challenge_ready" -> pairRevision++
@@ -489,7 +491,7 @@ object NodeController {
                 }
             }
             if (needPairSave) {
-                val extra = completedKey?.let { ContactSaveRow(it, null, contactSaved = false) }
+                val extra = completedKey?.let { ContactSaveRow.fromEvent(it, completedDetails ?: JSONObject()) }
                 runCatching { runPairSavingPass(extra) }
             }
             // Notification work is best-effort. Never turn a successful network call into an error.
@@ -599,7 +601,7 @@ object NodeController {
 
     /** The app's own durable save of a paired contact, before `pair_saved`. Fails closed. */
     private val pairContactStore = object : PairContactStore {
-        override fun save(publicKey: String, name: String?): Boolean {
+        override fun save(publicKey: String, name: String?, explicit: Boolean): Boolean {
             if (publicKey.isEmpty()) return false
             // Fail closed: if the node cannot say who is blocked, or cannot resolve this key, do not save.
             val blocks = native("contact_blocks")
@@ -615,10 +617,11 @@ object NodeController {
                 savedArray.optString(index, "").takeIf { it.isNotEmpty() }
             }
             if (publicKey !in saved) return false
-            // Only a name the person typed or saw and confirmed in the field is ever saved.
-            if (!name.isNullOrBlank()) {
-                val safe = PairNames.safeNameToSave(name, publicKey, saved,
-                    ContactNames.read(app), ContactNames.own(app))
+            // A claimed name fills only an empty name; only a name the owner typed replaces one.
+            val names = ContactNames.read(app)
+            val existing = names[publicKey]?.takeIf { it.isNotBlank() }
+            if (!name.isNullOrBlank() && (explicit || existing == null)) {
+                val safe = PairNames.safeNameToSave(name, publicKey, saved, names, ContactNames.own(app))
                 if (safe != null && !ContactNames.save(app, publicKey, safe, now = true)) return false
             }
             return true
@@ -627,6 +630,27 @@ object NodeController {
         override fun acknowledge(publicKey: String): Boolean {
             val reply = native("pair_saved", JSONObject().put("public_key", publicKey))
             return reply.optBoolean("ok")
+        }
+    }
+
+    /** Fill a contact saved without a name from a verified pairing name the node still has on file. */
+    private fun applySavedNames(status: PairStatus) {
+        if (status.savedNames.isEmpty()) return
+        val savedContacts = settingsContacts(saved = true)
+        val saved = savedContacts.toSet()
+        if (saved.isEmpty()) return
+        val names = ContactNames.read(app).toMutableMap()
+        val blocks = native("contact_blocks")
+        if (!blocks.optBoolean("ok")) return
+        val blocked = ContactBlocks.parseBlockedIds(blocks)
+        for (row in status.savedNames) {
+            val key = row.publicKey
+            if (key.isEmpty() || key !in saved || !names[key].isNullOrBlank()) continue
+            val claim = row.name?.takeIf { it.isNotBlank() } ?: continue
+            val safe = PairNames.safeNameToSave(claim, key, savedContacts, names, ContactNames.own(app)) ?: continue
+            val id = resolveKeys(JSONArray().put(key)).firstOrNull()?.id ?: continue
+            if (id in blocked) continue
+            if (ContactNames.save(app, key, safe, now = true)) names[key] = safe
         }
     }
 
@@ -642,6 +666,7 @@ object NodeController {
         lastPairSaveAttempt = android.os.SystemClock.elapsedRealtime()
         if (!reply.optBoolean("ok")) { pairSaveQueue = emptyList(); return SaveOutcome(0, 0, 0, 0) }
         val status = reply.optJSONObject("result")?.let(PairStatus::parse) ?: PairStatus.EMPTY
+        applySavedNames(status)
         val rows = if (retry) PairSaveRetry.rowsToRetry(status, pairSaveQueue)
             else (ContactSaveRow.from(status) + listOfNotNull(extra))
                 .filter { it.publicKey.isNotEmpty() && !it.contactSaved }
@@ -656,14 +681,14 @@ object NodeController {
     /**
      * Save one contact in the app's own storage and then call `pair_saved`. [explicitName] is a
      * name the person chose here (Confirm & add, Invite name) and replaces any earlier name;
-     * otherwise an existing saved name stays and the row's name fills only an empty one.
+     * otherwise the claimed [name] only fills an empty name and an existing saved one stays.
      */
     internal fun savePairedContact(publicKey: String, name: String?, explicitName: Boolean,
                                    done: (Boolean) -> Unit = {}) {
         if (publicKey.isEmpty()) { done(false); return }
         try {
             worker().execute {
-                val row = ContactSaveRow(publicKey, if (explicitName) name else null, false)
+                val row = ContactSaveRow(publicKey, name, false, explicit = explicitName)
                 val outcome = PairContactSaver(pairContactStore).savePending(listOf(row))
                 if (!outcome.ok) pairSaveQueue = listOf(row)
                 if (outcome.acknowledged > 0 || outcome.failed > 0) pairRevision++
@@ -1108,6 +1133,11 @@ object NodeController {
     /** Photos seen on screen (point 2): kept with the arrivals, no native call. */
     internal fun markPhotosRead(key: ChatKey, ids: Set<String>) {
         runCatching { chats.markPhotosRead(key, ids) }
+    }
+
+    /** Opening the newest chat page clears received photo/voice unread marks, also off the first page. */
+    internal fun markChatPhotosRead(key: ChatKey) {
+        runCatching { chats.markChatPhotosRead(key) }
     }
 
     /** A just-sent item previews in the chat list (point 4); runs on the caller's worker. */

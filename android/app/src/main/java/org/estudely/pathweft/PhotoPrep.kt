@@ -289,6 +289,12 @@ internal sealed interface PhotoPrepResult {
     data class Refused(val failure: PhotoPrepFailure) : PhotoPrepResult
 }
 
+/** A picked photo ready to send, with the good-resolution source bitmap the editor works on. */
+internal sealed interface PhotoPrepSourceResult {
+    data class Ready(val photo: PreparedPhoto, val source: Bitmap) : PhotoPrepSourceResult
+    data class Refused(val failure: PhotoPrepFailure) : PhotoPrepSourceResult
+}
+
 /**
  * Decode a picked image off the main thread, turn its pixels by the EXIF orientation, shrink and re-encode it.
  * Only pixels survive `Bitmap.compress`; the output is still scanned and refused if a metadata segment appears.
@@ -327,6 +333,64 @@ internal object PhotoPrep {
         } catch (_: Exception) {
             return PhotoPrepResult.Refused(PhotoPrepFailure.NOT_A_PHOTO)
         }
+    }
+
+    /**
+     * Like [prepare], but keeps the oriented decoded bitmap (at the same MEM_CAP_PX size) for the editor. The caller
+     * owns [PhotoPrepSourceResult.Ready.source] and recycles it. OOM becomes TOO_LARGE, never a crash.
+     */
+    fun prepareWithSource(pickedBytes: ByteArray, exifOrientation: Int): PhotoPrepSourceResult {
+        var source: Bitmap? = null
+        try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(pickedBytes, 0, pickedBytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0 || bounds.outMimeType == null) {
+                if (bounds.outMimeType?.startsWith("image/") != true) {
+                    return PhotoPrepSourceResult.Refused(PhotoPrepFailure.NOT_A_PHOTO)
+                }
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                    return PhotoPrepSourceResult.Refused(PhotoPrepFailure.NOT_A_PHOTO)
+                }
+            }
+            val orientation = PhotoOrientation.of(exifOrientation)
+            val options = BitmapFactory.Options().apply {
+                inSampleSize = PhotoSizes.inSampleSize(bounds.outWidth, bounds.outHeight)
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val decoded = BitmapFactory.decodeByteArray(pickedBytes, 0, pickedBytes.size, options)
+                ?: return PhotoPrepSourceResult.Refused(PhotoPrepFailure.NOT_A_PHOTO)
+            clearGainmap(decoded)
+            val oriented = applyOrientation(decoded, orientation)
+            if (oriented !== decoded) decoded.recycle()
+            source = oriented
+            return when (val result = encodeSteps(oriented)) {
+                is PhotoPrepResult.Ready -> {
+                    val keep = oriented
+                    source = null
+                    PhotoPrepSourceResult.Ready(result.photo, keep)
+                }
+                is PhotoPrepResult.Refused -> {
+                    source = null
+                    oriented.recycle()
+                    PhotoPrepSourceResult.Refused(result.failure)
+                }
+            }
+        } catch (_: OutOfMemoryError) {
+            source?.recycle()
+            return PhotoPrepSourceResult.Refused(PhotoPrepFailure.TOO_LARGE)
+        } catch (_: Exception) {
+            source?.recycle()
+            return PhotoPrepSourceResult.Refused(PhotoPrepFailure.NOT_A_PHOTO)
+        }
+    }
+
+    /** Encode an edited bitmap through the same size steps, metadata strip, scan and thumbnail as a picked one. */
+    fun encodeBitmap(source: Bitmap): PhotoPrepResult = try {
+        encodeSteps(source)
+    } catch (_: OutOfMemoryError) {
+        PhotoPrepResult.Refused(PhotoPrepFailure.TOO_LARGE)
+    } catch (_: Exception) {
+        PhotoPrepResult.Refused(PhotoPrepFailure.NOT_A_PHOTO)
     }
 
     private fun encodeSteps(source: Bitmap): PhotoPrepResult {

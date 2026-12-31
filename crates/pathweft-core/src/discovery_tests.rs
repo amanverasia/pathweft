@@ -1178,6 +1178,337 @@ fn shared_relay_look_keeps_reply_as_target_route() {
     }
 }
 
+/// E-127 leftover: a Look answered over a relay because the direct request missed TARGET_WAIT
+/// must not move a live direct link onto the detour. The requester's direct route label has not
+/// yet been heard back from the contact (slow link, first receipt not arrived), while the link
+/// itself carries traffic and the contact has heard this side. The guard must count frames
+/// heard on the link, not refuse because this one label has no heard time yet.
+#[test]
+fn relay_look_answer_keeps_a_live_direct_link() {
+    let mut net = Net::simple(3);
+    net.pin(0, 1);
+    let (direct_a, _) = net.connect(0, 1, LinkKind::Ble);
+    net.discover(0, 1);
+    let ids = [net.nodes[0].id, net.nodes[1].id];
+    let direct_label = net.nodes[0].d.routes[&ids[1]];
+    assert_eq!(net.nodes[1].d.routes[&ids[0]], direct_label);
+    let to_b = net.send(0, 1);
+    assert_eq!(net.nodes[1].delivered.last(), Some(&to_b));
+    let to_a = net.send(1, 0);
+    assert_eq!(net.nodes[0].delivered.last(), Some(&to_a));
+    // The contact has just heard this side on the direct label; this side's own direct label
+    // has never been heard back yet (the slow BLE link's first receipt is still coming).
+    for n in [0, 1] {
+        net.nodes[n].d.labels.get_mut(&direct_label).unwrap().cost = (4, 4);
+    }
+    net.nodes[0]
+        .d
+        .labels
+        .get_mut(&direct_label)
+        .unwrap()
+        .heard_at = None;
+    net.nodes[1]
+        .d
+        .labels
+        .get_mut(&direct_label)
+        .unwrap()
+        .heard_at = Some(net.now);
+
+    let (via_a, _) = net.connect(0, 2, LinkKind::Ble);
+    net.connect(2, 1, LinkKind::Ble);
+    net.advance(1_000);
+
+    // The direct Look request arrives after TARGET_WAIT (dropped here), so the relay answer
+    // is the one the contact answers. The direct link stays bound and alive the whole time.
+    net.mute.insert((0, direct_a));
+    net.look(0, 1);
+    net.advance(1_000);
+    net.mute.remove(&(0, direct_a));
+
+    // This side's next text goes on the answer it installed (the relay label), which makes
+    // the contact follow it onto the detour too. The live direct link stays in use.
+    let forward = net.send(0, 1);
+    assert_eq!(net.nodes[1].delivered.last(), Some(&forward));
+    let back = net.send(1, 0);
+    assert_eq!(net.nodes[0].delivered.last(), Some(&back));
+    assert_eq!(
+        net.path(0, 1).link,
+        direct_a,
+        "live direct link must stay in use"
+    );
+    assert_eq!(net.path(0, 1).hops, (1, 1));
+    net.advance(20_000);
+    assert_eq!(
+        net.path(0, 1).link,
+        direct_a,
+        "no timer moves the direct link onto {via_a:?}"
+    );
+}
+
+/// A direct BLE link with both sides heard, a relay path beside it, and the direct cost known.
+fn direct_link_with_relay() -> (Net, LinkId, LinkId, [NodeId; 2]) {
+    let mut net = Net::simple(3);
+    net.pin(0, 1);
+    let (direct_a, _) = net.connect(0, 1, LinkKind::Ble);
+    net.discover(0, 1);
+    let ids = [net.nodes[0].id, net.nodes[1].id];
+    let direct_label = net.nodes[0].d.routes[&ids[1]];
+    assert_eq!(net.nodes[1].d.routes[&ids[0]], direct_label);
+    for n in [0, 1] {
+        net.nodes[n].d.labels.get_mut(&direct_label).unwrap().cost = (4, 4);
+    }
+    let to_b = net.send(0, 1);
+    assert_eq!(net.nodes[1].delivered.last(), Some(&to_b));
+    let to_a = net.send(1, 0);
+    assert_eq!(net.nodes[0].delivered.last(), Some(&to_a));
+    let (via_a, _) = net.connect(0, 2, LinkKind::Ble);
+    net.connect(2, 1, LinkKind::Ble);
+    net.advance(1_000);
+    (net, direct_a, via_a, ids)
+}
+
+/// E-127 leftover: a never-heard direct label on a silent link is dead; the relay answer wins.
+#[test]
+fn relay_answer_wins_when_direct_link_is_silent() {
+    let (mut net, direct_a, via_a, ids) = direct_link_with_relay();
+    let direct_label = net.nodes[0].d.routes[&ids[1]];
+    net.nodes[0]
+        .d
+        .labels
+        .get_mut(&direct_label)
+        .unwrap()
+        .heard_at = None;
+    net.nodes[1]
+        .d
+        .labels
+        .get_mut(&direct_label)
+        .unwrap()
+        .heard_at = Some(net.now);
+    net.nodes[0].d.links.get_mut(&direct_a).unwrap().heard_at = 0;
+    net.advance(10_000);
+    assert!(
+        net.now - net.nodes[0].d.links[&direct_a].heard_at >= 10_000,
+        "the direct link is silent"
+    );
+    let direct_b = net.peers[&(0, direct_a)].1;
+    net.mute.insert((0, direct_a));
+    net.mute.insert((1, direct_b));
+    net.look(0, 1);
+    net.advance(1_000);
+    net.mute.remove(&(0, direct_a));
+    net.mute.remove(&(1, direct_b));
+    assert_eq!(net.path(0, 1).link, via_a);
+    assert_eq!(net.path(0, 1).hops, (2, 2));
+}
+
+/// E-127 leftover: a direct label never heard for 60 s is dead even if its link still greets.
+#[test]
+fn relay_answer_wins_when_direct_label_never_heard_for_a_minute() {
+    let (mut net, direct_a, via_a, ids) = direct_link_with_relay();
+    let direct_label = net.nodes[0].d.routes[&ids[1]];
+    net.nodes[0]
+        .d
+        .labels
+        .get_mut(&direct_label)
+        .unwrap()
+        .heard_at = None;
+    net.nodes[1]
+        .d
+        .labels
+        .get_mut(&direct_label)
+        .unwrap()
+        .heard_at = None;
+    net.advance(60_000);
+    assert!(
+        net.now - net.nodes[0].d.labels[&direct_label].installed_at >= 60_000,
+        "label must be at least 60 s old"
+    );
+    assert!(
+        net.now - net.nodes[0].d.links[&direct_a].heard_at < 10_000,
+        "the direct link is still alive"
+    );
+    net.mute.insert((0, direct_a));
+    net.look(0, 1);
+    net.advance(1_000);
+    net.mute.remove(&(0, direct_a));
+    assert_eq!(net.path(0, 1).link, via_a);
+    assert_eq!(net.path(0, 1).hops, (2, 2));
+}
+
+/// E-127 leftover: a spare heard since the direct label was installed makes the relay answer win.
+#[test]
+fn relay_answer_wins_when_spare_was_heard_later() {
+    let (mut net, direct_a, via_a, ids) = direct_link_with_relay();
+    let direct_label = net.nodes[0].d.routes[&ids[1]];
+    net.nodes[0]
+        .d
+        .labels
+        .get_mut(&direct_label)
+        .unwrap()
+        .heard_at = None;
+    net.nodes[1]
+        .d
+        .labels
+        .get_mut(&direct_label)
+        .unwrap()
+        .heard_at = Some(net.now);
+    let spare = Code([0xAB; 16]);
+    let mut spare_entry = LabelEntry::new(
+        Role::Endpoint {
+            link: via_a,
+            peer: ids[1],
+            dir: Direction::TowardTarget,
+        },
+        net.now,
+    );
+    spare_entry.cost = (8, 8);
+    spare_entry.heard_at = Some(net.now);
+    net.nodes[0].d.spares.insert(ids[1], spare);
+    net.nodes[0].d.labels.insert(spare, spare_entry);
+    net.mute.insert((0, direct_a));
+    net.look(0, 1);
+    net.advance(1_000);
+    net.mute.remove(&(0, direct_a));
+    assert_eq!(net.path(0, 1).link, via_a);
+    assert_eq!(net.path(0, 1).hops, (2, 2));
+}
+
+/// E-127 leftover: both phones discovering and looking at the same moment end on the direct link.
+#[test]
+fn both_phones_discovering_and_looking_together_end_on_direct() {
+    let mut net = Net::simple(3);
+    net.pin(0, 1);
+    let (direct_a, direct_b) = net.connect(0, 1, LinkKind::Ble);
+    let ids = [net.nodes[0].id, net.nodes[1].id];
+    for n in [0, 1] {
+        net.input(
+            n,
+            Input::Want {
+                destination: ids[1 - n],
+            },
+        );
+    }
+    net.drain();
+    net.advance(1_000);
+    for n in [0, 1] {
+        let label = net.nodes[n].d.routes[&ids[1 - n]];
+        net.nodes[n].d.labels.get_mut(&label).unwrap().cost = (4, 4);
+    }
+    net.connect(0, 2, LinkKind::Ble);
+    net.connect(2, 1, LinkKind::Ble);
+    net.advance(1_000);
+    net.mute.insert((0, direct_a));
+    net.mute.insert((1, direct_b));
+    net.input(
+        0,
+        Input::Look {
+            destination: ids[1],
+        },
+    );
+    net.input(
+        1,
+        Input::Look {
+            destination: ids[0],
+        },
+    );
+    net.drain();
+    net.advance(1_000);
+    net.mute.remove(&(0, direct_a));
+    net.mute.remove(&(1, direct_b));
+    assert_eq!(net.path(0, 1).link, direct_a);
+    assert_eq!(net.path(1, 0).link, direct_b);
+    assert_eq!(net.path(0, 1).hops, (1, 1));
+    assert_eq!(net.path(1, 0).hops, (1, 1));
+    assert_sending_labels_open(&net, &ids);
+    for (from, to) in [(0, 1), (1, 0)] {
+        let envelope = net.send(from, to);
+        assert_eq!(net.nodes[to].delivered.last(), Some(&envelope));
+    }
+}
+
+/// E-127 leftover: both phones looking at the same moment stay on one shared direct route.
+#[test]
+fn both_phones_looking_at_once_end_on_the_same_direct_route() {
+    let mut net = Net::simple(3);
+    net.pin(0, 1);
+    let (direct_a, direct_b) = net.connect(0, 1, LinkKind::Ble);
+    let ids = [net.nodes[0].id, net.nodes[1].id];
+    net.discover(0, 1);
+    let direct_label = net.nodes[0].d.routes[&ids[1]];
+    assert_eq!(net.nodes[1].d.routes[&ids[0]], direct_label);
+    for n in [0, 1] {
+        let entry = net.nodes[n].d.labels.get_mut(&direct_label).unwrap();
+        entry.cost = (4, 4);
+        entry.heard_at = None;
+    }
+    net.connect(0, 2, LinkKind::Ble);
+    net.connect(2, 1, LinkKind::Ble);
+    net.advance(1_000);
+    net.mute.insert((0, direct_a));
+    net.mute.insert((1, direct_b));
+    net.input(
+        0,
+        Input::Look {
+            destination: ids[1],
+        },
+    );
+    net.input(
+        1,
+        Input::Look {
+            destination: ids[0],
+        },
+    );
+    net.drain();
+    net.advance(1_000);
+    net.mute.remove(&(0, direct_a));
+    net.mute.remove(&(1, direct_b));
+    assert_eq!(net.path(0, 1).link, direct_a);
+    assert_eq!(net.path(1, 0).link, direct_b);
+    assert_eq!(net.path(0, 1).hops, (1, 1));
+    assert_eq!(net.path(1, 0).hops, (1, 1));
+    assert_eq!(
+        net.nodes[0].d.routes[&ids[1]],
+        net.nodes[1].d.routes[&ids[0]]
+    );
+    for (from, to) in [(0, 1), (1, 0)] {
+        let envelope = net.send(from, to);
+        assert_eq!(net.nodes[to].delivered.last(), Some(&envelope));
+    }
+}
+
+/// E-127 leftover: if the kept direct link breaks at once, the relay route takes over quickly.
+#[test]
+fn kept_direct_link_breaking_falls_back_to_relay_without_losing_text() {
+    let (mut net, direct_a, via_a, ids) = direct_link_with_relay();
+    let direct_label = net.nodes[0].d.routes[&ids[1]];
+    net.nodes[0]
+        .d
+        .labels
+        .get_mut(&direct_label)
+        .unwrap()
+        .heard_at = None;
+    net.nodes[1]
+        .d
+        .labels
+        .get_mut(&direct_label)
+        .unwrap()
+        .heard_at = Some(net.now);
+    net.mute.insert((0, direct_a));
+    net.look(0, 1);
+    net.advance(1_000);
+    net.mute.remove(&(0, direct_a));
+    assert_eq!(net.path(0, 1).link, direct_a, "direct route was kept");
+    net.disconnect(0, direct_a);
+    net.look(0, 1);
+    net.advance(1_000);
+    assert_eq!(net.path(0, 1).link, via_a);
+    assert_eq!(net.path(0, 1).hops, (2, 2));
+    let forward = net.send(0, 1);
+    assert_eq!(net.nodes[1].delivered.last(), Some(&forward));
+    let back = net.send(1, 0);
+    assert_eq!(net.nodes[0].delivered.last(), Some(&back));
+}
+
 /// E-127 (3): a spare refused after a RouteError must not stay open.
 #[test]
 fn drop_label_refused_spare_closes_its_label() {
@@ -4687,4 +5018,391 @@ fn with_nearby_off_a_signed_greeting_is_not_looked_at() {
         },
     );
     assert!(!net.nodes[0].d.nearby_capable(la));
+}
+
+struct LateTriangle {
+    net: Net,
+    direct_a: LinkId,
+    direct_b: LinkId,
+    via_a: LinkId,
+    via_b: LinkId,
+    ids: [NodeId; 2],
+}
+
+/// A pinned pair with a direct BLE link and a relay path through node 2.
+fn late_triangle() -> LateTriangle {
+    let mut net = Net::simple(3);
+    net.pin(0, 1);
+    let (direct_a, direct_b) = net.connect(0, 1, LinkKind::Ble);
+    let (via_a, _) = net.connect(0, 2, LinkKind::Ble);
+    let (_c_to_b, via_b) = net.connect(2, 1, LinkKind::Ble);
+    net.advance(1_000);
+    let ids = [net.nodes[0].id, net.nodes[1].id];
+    LateTriangle {
+        net,
+        direct_a,
+        direct_b,
+        via_a,
+        via_b,
+        ids,
+    }
+}
+
+fn request_sent_on(net: &Net, n: usize, link: LinkId) -> Frame {
+    net.nodes[n]
+        .sent
+        .iter()
+        .rev()
+        .find(|(l, f)| *l == link && is_request(f))
+        .expect("a route request was sent on the link")
+        .1
+        .clone()
+}
+
+fn deliver_frame(net: &mut Net, to: usize, link: LinkId, frame: Frame) {
+    net.input(
+        to,
+        Input::Frame {
+            link: Some(link),
+            frame,
+        },
+    );
+    net.drain();
+}
+
+/// T/R: the relay copy is answered first; a late, strictly cheaper direct copy gets one more
+/// answer and both ends move to the direct route.
+#[test]
+fn late_cheaper_copy_moves_both_ends_to_the_direct_route() {
+    let mut t = late_triangle();
+    t.net.mute.insert((0, t.direct_a));
+    t.net.look(0, 1);
+    let direct_request = request_sent_on(&t.net, 0, t.direct_a);
+    t.net.advance(1_000);
+    assert_eq!(t.net.path(0, 1).link, t.via_a);
+    assert_eq!(t.net.path(1, 0).link, t.via_b);
+    assert_eq!(t.net.count_sent(1, is_reply), 1);
+
+    t.net.mute.remove(&(0, t.direct_a));
+    deliver_frame(&mut t.net, 1, t.direct_b, direct_request.clone());
+    assert_eq!(t.net.count_sent(1, is_reply), 2, "one late answer");
+    assert_eq!(t.net.path(0, 1).link, t.direct_a);
+    assert_eq!(t.net.path(1, 0).link, t.direct_b);
+    assert_eq!(t.net.path(0, 1).hops, (1, 1));
+    assert_eq!(t.net.path(1, 0).hops.0, 1);
+    assert_eq!(
+        t.net.nodes[0].d.routes[&t.ids[1]],
+        t.net.nodes[1].d.routes[&t.ids[0]]
+    );
+    let forward = t.net.send(0, 1);
+    assert_eq!(t.net.nodes[1].delivered.last(), Some(&forward));
+    let back = t.net.send(1, 0);
+    assert_eq!(t.net.nodes[0].delivered.last(), Some(&back));
+}
+
+/// T: a late copy that costs the same or more gets no second answer.
+#[test]
+fn late_dearer_or_equal_copy_gets_no_second_answer() {
+    let mut t = late_triangle();
+    t.net.look(0, 1);
+    let direct_request = request_sent_on(&t.net, 0, t.direct_a);
+    let relayed_request = t.net.nodes[2]
+        .sent
+        .iter()
+        .rev()
+        .find(|(_, f)| is_request(f))
+        .expect("the relay forwarded the request")
+        .1
+        .clone();
+    t.net.advance(1_000);
+    assert_eq!(t.net.path(0, 1).link, t.direct_a);
+    assert_eq!(t.net.count_sent(1, is_reply), 1);
+
+    // Same link and same cost as the first copy: equal arrival cost.
+    deliver_frame(&mut t.net, 1, t.direct_b, direct_request);
+    assert_eq!(t.net.count_sent(1, is_reply), 1, "equal copy ignored");
+    // The relayed copy has the same request with a higher cost: dearer.
+    deliver_frame(&mut t.net, 1, t.via_b, relayed_request);
+    assert_eq!(t.net.count_sent(1, is_reply), 1, "dearer copy ignored");
+}
+
+/// T: at most one late answer per request; a third copy gets nothing.
+#[test]
+fn third_copy_gets_no_third_answer() {
+    let mut t = late_triangle();
+    t.net.mute.insert((0, t.direct_a));
+    t.net.look(0, 1);
+    let direct_request = request_sent_on(&t.net, 0, t.direct_a);
+    t.net.advance(1_000);
+    t.net.mute.remove(&(0, t.direct_a));
+    deliver_frame(&mut t.net, 1, t.direct_b, direct_request.clone());
+    assert_eq!(t.net.count_sent(1, is_reply), 2);
+    deliver_frame(&mut t.net, 1, t.direct_b, direct_request);
+    assert_eq!(t.net.count_sent(1, is_reply), 2, "only one late answer");
+}
+
+/// T: after 30 s the answered request is forgotten; a cheaper copy gets nothing.
+#[test]
+fn copy_after_thirty_seconds_gets_no_answer() {
+    let mut t = late_triangle();
+    t.net.mute.insert((0, t.direct_a));
+    t.net.look(0, 1);
+    let direct_request = request_sent_on(&t.net, 0, t.direct_a);
+    t.net.advance(1_000);
+    assert_eq!(t.net.count_sent(1, is_reply), 1);
+    t.net.advance(ANSWERED_TTL_MS + 1_000);
+    assert!(t.net.nodes[1].d.target_answers.is_empty());
+    deliver_frame(&mut t.net, 1, t.direct_b, direct_request);
+    assert_eq!(t.net.count_sent(1, is_reply), 1, "nothing after 30 s");
+}
+
+/// T: a replayed old request stays silent after the cache expired; the counter rule remains.
+#[test]
+fn replayed_old_request_after_late_answer_gets_nothing() {
+    let mut t = late_triangle();
+    t.net.mute.insert((0, t.direct_a));
+    t.net.look(0, 1);
+    let direct_request = request_sent_on(&t.net, 0, t.direct_a);
+    t.net.advance(1_000);
+    t.net.mute.remove(&(0, t.direct_a));
+    deliver_frame(&mut t.net, 1, t.direct_b, direct_request.clone());
+    assert_eq!(t.net.count_sent(1, is_reply), 2);
+    t.net.advance(REQUEST_CACHE_TTL_MS + 1_000);
+    deliver_frame(&mut t.net, 1, t.direct_b, direct_request);
+    assert_eq!(t.net.count_sent(1, is_reply), 2, "replay is silent");
+    assert_eq!(t.net.nodes[1].d.counters().highest_seen[&t.ids[0]], 1);
+}
+
+/// R/T with a relay in between: the cheaper copy arrives through the relay and the relay
+/// forwards the second answer back to the requester.
+#[test]
+fn relay_in_between_handles_the_second_answer() {
+    let mut net = Net::simple(3);
+    net.pin(0, 1);
+    let (direct_a, _) = net.connect(0, 1, LinkKind::Ble);
+    let (via_a, c_from_a) = net.connect(0, 2, LinkKind::Lan);
+    let (_c_to_b, via_b) = net.connect(2, 1, LinkKind::Lan);
+    net.advance(1_000);
+    let ids = [net.nodes[0].id, net.nodes[1].id];
+    net.mute.insert((0, via_a));
+    net.look(0, 1);
+    let relay_request = request_sent_on(&net, 0, via_a);
+    net.advance(1_000);
+    assert_eq!(net.path(0, 1).link, direct_a);
+    assert_eq!(net.count_sent(1, is_reply), 1);
+
+    net.mute.remove(&(0, via_a));
+    deliver_frame(&mut net, 2, c_from_a, relay_request);
+    assert_eq!(net.count_sent(1, is_reply), 2, "second answer over relay");
+    assert_eq!(net.path(0, 1).link, via_a);
+    assert_eq!(net.path(0, 1).hops, (2, 2));
+    assert_eq!(net.path(1, 0).link, via_b);
+    assert_eq!(
+        net.nodes[0].d.routes[&ids[1]],
+        net.nodes[1].d.routes[&ids[0]]
+    );
+    let forward = net.send(0, 1);
+    assert_eq!(net.nodes[1].delivered.last(), Some(&forward));
+    let back = net.send(1, 0);
+    assert_eq!(net.nodes[0].delivered.last(), Some(&back));
+}
+
+/// T/R: both phones look at the same moment; both answer over the relay first and then over
+/// the direct link when the cheaper direct copies arrive late.
+#[test]
+fn both_phones_looking_at_once_take_the_late_direct_answers() {
+    let mut t = late_triangle();
+    t.net.mute.insert((0, t.direct_a));
+    t.net.mute.insert((1, t.direct_b));
+    t.net.input(
+        0,
+        Input::Look {
+            destination: t.ids[1],
+        },
+    );
+    let from_a = request_sent_on(&t.net, 0, t.direct_a);
+    t.net.input(
+        1,
+        Input::Look {
+            destination: t.ids[0],
+        },
+    );
+    let from_b = request_sent_on(&t.net, 1, t.direct_b);
+    t.net.drain();
+    t.net.advance(1_000);
+    assert_eq!(t.net.path(0, 1).link, t.via_a);
+    assert_eq!(t.net.path(1, 0).link, t.via_b);
+    t.net.mute.remove(&(0, t.direct_a));
+    t.net.mute.remove(&(1, t.direct_b));
+    deliver_frame(&mut t.net, 1, t.direct_b, from_a);
+    deliver_frame(&mut t.net, 0, t.direct_a, from_b);
+    assert_eq!(t.net.path(0, 1).link, t.direct_a);
+    assert_eq!(t.net.path(1, 0).link, t.direct_b);
+    assert_eq!(t.net.path(0, 1).hops, (1, 1));
+    assert_eq!(t.net.path(1, 0).hops, (1, 1));
+    assert_sending_labels_open(&t.net, &t.ids);
+    for (from, to) in [(0, 1), (1, 0)] {
+        let envelope = t.net.send(from, to);
+        assert_eq!(t.net.nodes[to].delivered.last(), Some(&envelope));
+    }
+}
+
+/// R/T: the direct link breaks right after the late answer; the relay route heard a moment
+/// before takes over and no text is lost.
+#[test]
+fn direct_link_break_after_late_answer_falls_back_to_relay() {
+    let mut t = late_triangle();
+    t.net.mute.insert((0, t.direct_a));
+    t.net.look(0, 1);
+    let direct_request = request_sent_on(&t.net, 0, t.direct_a);
+    t.net.advance(1_000);
+    // Traffic on the first (relay) answer makes that label heard at both ends.
+    let first = t.net.send(0, 1);
+    assert_eq!(t.net.nodes[1].delivered.last(), Some(&first));
+    let first_back = t.net.send(1, 0);
+    assert_eq!(t.net.nodes[0].delivered.last(), Some(&first_back));
+    t.net.mute.remove(&(0, t.direct_a));
+    deliver_frame(&mut t.net, 1, t.direct_b, direct_request);
+    assert_eq!(t.net.path(0, 1).link, t.direct_a);
+    assert_eq!(t.net.path(1, 0).link, t.direct_b);
+
+    t.net.disconnect(0, t.direct_a);
+    t.net.drain();
+    assert_eq!(t.net.path(0, 1).link, t.via_a);
+    assert_eq!(t.net.path(1, 0).link, t.via_b);
+    let forward = t.net.send(0, 1);
+    assert_eq!(t.net.nodes[1].delivered.last(), Some(&forward));
+    let back = t.net.send(1, 0);
+    assert_eq!(t.net.nodes[0].delivered.last(), Some(&back));
+}
+
+/// T: the target remembers a bounded number of answered requests; 1000 requests keep it bounded.
+#[test]
+fn many_answered_requests_keep_memory_bounded() {
+    let mut net = Net::simple(2);
+    net.pin(0, 1);
+    let requester = net.nodes[0].ident.public_key();
+    let now = net.now;
+    for i in 0..1000_u32 {
+        let mut bytes = [0_u8; 16];
+        bytes[..4].copy_from_slice(&i.to_be_bytes());
+        net.nodes[1]
+            .d
+            .remember_target_answer(now, Code(bytes), requester, 4);
+        assert!(
+            net.nodes[1].d.target_answers.len() <= MAX_TARGET_ANSWERS,
+            "answered request memory is bounded"
+        );
+    }
+    assert_eq!(net.nodes[1].d.target_answers.len(), MAX_TARGET_ANSWERS);
+    assert!(!net.nodes[1].d.target_answers.contains_key(&Code([0; 16])));
+}
+
+/// S: a label left open when the spare pointer moves stays open for the contact's traffic, ends
+/// by the normal idle expiry, and counts towards the label limits.
+#[test]
+fn label_left_open_by_spare_swap_expires_idle_and_counts_for_limits() {
+    let mut net = Net::simple(2);
+    net.pin(0, 1);
+    let (link, _) = net.connect(0, 1, LinkKind::Ble);
+    net.discover(0, 1);
+    let ids = [net.nodes[0].id, net.nodes[1].id];
+    let now = net.now;
+    let old = Code([0xA1; 16]);
+    let new = Code([0xB2; 16]);
+    {
+        let d = &mut net.nodes[0].d;
+        let role = Role::Endpoint {
+            link,
+            peer: ids[1],
+            dir: Direction::TowardTarget,
+        };
+        d.labels.insert(old, LabelEntry::new(role, now));
+        d.spares.insert(ids[1], old);
+        d.set_spare_leaving_old_open(ids[1], new);
+        let mut entry = LabelEntry::new(
+            Role::Endpoint {
+                link,
+                peer: ids[1],
+                dir: Direction::TowardTarget,
+            },
+            now,
+        );
+        entry.cost = (4, 4);
+        d.labels.insert(new, entry);
+        assert!(d.labels.contains_key(&old), "earlier label stays open");
+        assert_eq!(d.spares[&ids[1]], new);
+        assert_eq!(d.labels.len(), 3, "route + earlier label + new spare");
+
+        // Fill the neighbour's table to the limit; the open labels count and the spare gives way.
+        let mut n = 0_u128;
+        while d.labels.values().filter(|l| l.neighbour() == link).count() < MAX_LABELS_PER_NEIGHBOUR
+        {
+            let code = Code((n + 1).to_be_bytes());
+            n += 1;
+            if d.labels.contains_key(&code) {
+                continue;
+            }
+            let role = Role::Endpoint {
+                link,
+                peer: ids[1],
+                dir: Direction::TowardTarget,
+            };
+            d.labels.insert(code, LabelEntry::new(role, now));
+        }
+        let before = d.labels.len();
+        let mut outs = Vec::new();
+        assert!(d.make_room(link, Some(ids[1]), &mut outs));
+        assert_eq!(d.labels.len(), before - 1);
+        assert!(
+            d.labels.contains_key(&old),
+            "the earlier open label is still one of the limits"
+        );
+    }
+    net.advance(LABEL_IDLE_MS + 2_000);
+    assert!(
+        !net.nodes[0].d.labels.contains_key(&old),
+        "the label left open ends by the normal idle expiry"
+    );
+    assert!(!net.nodes[0].d.labels.contains_key(&new));
+}
+
+/// R: when a newer request was answered in between, a late cheaper answer to the older request
+/// is not taken as the route, but its fresh label stays open for the contact's sends, so the
+/// target's route does not break; a late answer to the newest request still restores direct.
+#[test]
+fn newer_answer_in_between_keeps_the_newer_route_and_the_late_label_open() {
+    let mut t = late_triangle();
+    t.net.mute.insert((0, t.direct_a));
+    t.net.look(0, 1);
+    let first_direct = request_sent_on(&t.net, 0, t.direct_a);
+    t.net.advance(1_000);
+    assert_eq!(t.net.path(0, 1).link, t.via_a);
+    t.net.look(0, 1);
+    let second_direct = request_sent_on(&t.net, 0, t.direct_a);
+    t.net.advance(1_000);
+    assert_eq!(t.net.path(0, 1).link, t.via_a);
+    assert_eq!(t.net.count_sent(1, is_reply), 2);
+    t.net.mute.remove(&(0, t.direct_a));
+    deliver_frame(&mut t.net, 1, t.direct_b, first_direct);
+    assert_eq!(t.net.count_sent(1, is_reply), 3, "late answer still sent");
+    assert_eq!(
+        t.net.path(0, 1).link,
+        t.via_a,
+        "the newer answered request keeps the route"
+    );
+    let target_route = t.net.nodes[1].d.routes[&t.ids[0]];
+    assert!(
+        t.net.nodes[0].d.labels.contains_key(&target_route),
+        "the late label is open for the target's sends"
+    );
+    let forward = t.net.send(0, 1);
+    assert_eq!(t.net.nodes[1].delivered.last(), Some(&forward));
+    let back = t.net.send(1, 0);
+    assert_eq!(t.net.nodes[0].delivered.last(), Some(&back));
+
+    deliver_frame(&mut t.net, 1, t.direct_b, second_direct);
+    assert_eq!(t.net.count_sent(1, is_reply), 4);
+    assert_eq!(t.net.path(0, 1).link, t.direct_a);
+    assert_eq!(t.net.path(1, 0).link, t.direct_b);
 }

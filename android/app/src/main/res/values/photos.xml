@@ -1,21 +1,21 @@
 <resources xmlns:tools="http://schemas.android.com/tools">
     <!-- Photos in chats (design sections 4 and 7). Short plain words, in the style of chat_screen.xml. -->
     <string name="photo_add">Add photo</string>
-    <string name="photo_sending" tools:ignore="PluralsCandidate">Sending %1$d%%</string>
-    <string name="photo_waits_near_you">Waits until you are near %1$s</string>
-    <string name="photo_waits_near_each_other">Waits until you are near each other</string>
-    <string name="photo_sent">Sent</string>
-    <string name="photo_sent_to_n_of_m" tools:ignore="PluralsCandidate">Sent to %1$d of %2$d</string>
-    <string name="photo_not_sent">Not sent</string>
-    <string name="photo_not_sent_no_room">Not sent: no room on %1$s’s phone</string>
+    <string name="photo_sending" tools:ignore="PluralsCandidate">sending %1$d%%</string>
+    <string name="photo_waits_near_you">waits until you are near %1$s</string>
+    <string name="photo_waits_near_each_other">waits until you are near each other</string>
+    <string name="photo_sent">delivered</string>
+    <string name="photo_sent_to_n_of_m" tools:ignore="PluralsCandidate">delivered to %1$d of %2$d</string>
+    <string name="photo_not_sent">not sent</string>
+    <string name="photo_not_sent_no_room">not sent: no room on %1$s’s phone</string>
     <string name="photo_not_sent_room_full_for_you">A photo from %1$s was not taken: photo space full. Delete photos in Settings.</string>
-    <string name="photo_not_sent_after_7_days">Not sent after 7 days</string>
-    <string name="photo_receiving" tools:ignore="PluralsCandidate">Receiving %1$d%%</string>
-    <string name="photo_paused_out_of_reach">Paused: %1$s is out of reach</string>
-    <string name="photo_received">Received</string>
-    <string name="photo_failed_receive">Photo could not be received</string>
-    <string name="photo_failed_ask_again">Photo could not be received. Ask %1$s to send it again.</string>
-    <string name="photo_failed_space_full">A photo from %1$s was not taken: photo space full. Delete photos in Settings.</string>
+    <string name="photo_not_sent_after_7_days">not sent after 7 days</string>
+    <string name="photo_receiving" tools:ignore="PluralsCandidate">receiving %1$d%%</string>
+    <string name="photo_paused_out_of_reach">paused: %1$s is out of reach</string>
+    <string name="photo_received">received</string>
+    <string name="photo_failed_receive">photo could not be received</string>
+    <string name="photo_failed_ask_again">photo could not be received. Ask %1$s to send it again.</string>
+    <string name="photo_failed_space_full">a photo from %1$s was not taken: photo space full. Delete photos in Settings.</string>
     <string name="photo_queue_full">Too many photos are waiting to send. Wait or delete some.</string>
     <string name="photo_space_full">Photo space is full. Delete photos in Settings.</string>
     <string name="photo_cannot_show">Photo cannot be shown.</string>
@@ -24,7 +24,7 @@
     <string name="photo_zoom">Zoom</string>
     <!-- A received photo's notice: the kind's word only, never the content (contract). -->
     <string name="photo_notice">Photo</string>
-    <string name="photo_you_prefix">You: </string>
+    <string name="photo_you">You: %1$s</string>
     <string name="photo_loading">Loading…</string>
     <string name="photo_notice_voice">Voice message</string>
     <string name="photo_notice_from" tools:ignore="PluralsCandidate">%1$s from %2$s</string>
@@ -50,4 +50,52 @@
     <string name="photo_desc_to">Photo to %1$s</string>
     <string name="photo_desc_receiving" tools:ignore="PluralsCandidate">Photo from %1$s, receiving, %2$d percent</string>
     <string name="photo_open">Open photo</string>
+    <!-- The full-screen send page and its crop tool. -->
+    <string name="photo_to">To %1$s</string>
+    <string name="photo_preparing">Preparing…</string>
+    <string name="photo_crop">Crop</string>
+    <string name="photo_rotate">Rotate</string>
+    <string name="photo_crop_desc">Crop photo</string>
+    <string name="photo_rotate_desc">Rotate 90 degrees</string>
+    <string name="photo_crop_free">Free</string>
+    <string name="photo_crop_square">Square</string>
+    <string name="photo_crop_reset">Reset</string>
+    <string name="photo_crop_done">Done</string>
+    <string name="photo_discard_title">Discard changes?</string>
+    <string name="photo_discard">Discard</string>
+    <string name="photo_keep_editing">Keep editing</string>
+    <string name="photo_send_details" tools:ignore="PluralsCandidate">About %1$s. Location is removed.</string>
+    <!-- Draw, text and hide tools on the photo page. -->
+    <string name="photo_draw">Draw</string>
+    <string name="photo_text">Text</string>
+    <string name="photo_hide">Hide</string>
+    <string name="photo_undo">Undo</string>
+    <string name="photo_reset">Reset</string>
+    <string name="photo_draw_desc">Draw on photo</string>
+    <string name="photo_text_desc">Add text</string>
+    <string name="photo_hide_desc">Hide part of photo</string>
+    <string name="photo_undo_desc">Undo last change</string>
+    <string name="photo_reset_desc">Reset all edits</string>
+    <string name="photo_done">Done</string>
+    <string name="photo_done_desc">Done editing</string>
+    <string name="photo_thin">Thin</string>
+    <string name="photo_thick">Thick</string>
+    <string name="photo_line_thin_desc">Thin line</string>
+    <string name="photo_line_thick_desc">Thick line</string>
+    <string name="photo_hide_paint">Paint</string>
+    <string name="photo_hide_box">Box</string>
+    <string name="photo_hide_paint_desc">Hide with paint</string>
+    <string name="photo_hide_box_desc">Hide with box</string>
+    <string name="photo_text_size_desc">Text size</string>
+    <string name="photo_text_ask_title">Add text</string>
+    <string name="photo_text_edit_title">Edit text</string>
+    <string name="photo_text_input_hint">Type text</string>
+    <string name="photo_text_add">Add</string>
+    <string name="photo_text_save">Save</string>
+    <string name="photo_edit">Edit</string>
+    <string name="photo_colour_white">White</string>
+    <string name="photo_colour_black">Black</string>
+    <string name="photo_colour_red">Red</string>
+    <string name="photo_colour_orange">Orange</string>
+    <string name="photo_colour_blue">Blue</string>
 </resources>

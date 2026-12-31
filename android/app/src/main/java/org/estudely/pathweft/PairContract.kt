@@ -199,6 +199,17 @@ internal data class PairFinishingInternet(
     }
 }
 
+internal data class PairSavedName(val publicKey: String, val name: String?) {
+    override fun toString(): String = "PairSavedName(redacted)"
+
+    companion object {
+        fun parse(json: JSONObject): PairSavedName = PairSavedName(
+            publicKey = json.stringOrEmpty("public_key"),
+            name = json.nameOrNull("name"),
+        )
+    }
+}
+
 internal data class PairStatus(
     val qr: PairQr?,
     val refresh: Boolean,
@@ -208,11 +219,12 @@ internal data class PairStatus(
     val finishing: List<PairFinishing>,
     val oneSided: List<OneSidedContact>,
     val finishingInternet: List<PairFinishingInternet>,
+    val savedNames: List<PairSavedName> = emptyList(),
 ) {
     override fun toString(): String =
         "PairStatus(refresh=$refresh, hasQr=${qr != null}, incoming=${incoming != null}, " +
             "outgoing=${outgoing != null}, completed=${completed.size}, finishing=${finishing.size}, " +
-            "oneSided=${oneSided.size}, finishingInternet=${finishingInternet.size})"
+            "oneSided=${oneSided.size}, finishingInternet=${finishingInternet.size}, savedNames=${savedNames.size})"
 
     companion object {
         val EMPTY = PairStatus(null, false, null, null, emptyList(), emptyList(), emptyList(), emptyList())
@@ -230,6 +242,7 @@ internal data class PairStatus(
                 finishing = json.rows("finishing").map(PairFinishing::parse),
                 oneSided = json.rows("one_sided").map(OneSidedContact::parse),
                 finishingInternet = json.rows("finishing_internet").map(PairFinishingInternet::parse),
+                savedNames = json.rows("saved_names").map(PairSavedName::parse),
             )
         }
     }

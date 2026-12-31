@@ -22,6 +22,7 @@ import android.text.style.TtsSpan
 import android.view.ActionMode
 import android.view.Gravity
 import android.view.View
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.inputmethod.EditorInfo
@@ -70,6 +71,39 @@ internal fun Look.pairButton(
         isFocusable = true
         setOnClickListener { onClick() }
     }
+}
+
+/** One tab of Add a person: a 48 dp touch target that tells TalkBack its selected state. */
+private class PairTabView(context: Context, private val selectedWord: String) : TextView(context) {
+    override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+        super.onInitializeAccessibilityNodeInfo(info)
+        info.className = "android.widget.Button"
+        info.isSelected = isSelected
+        if (isSelected && Build.VERSION.SDK_INT >= 30) info.stateDescription = selectedWord
+    }
+}
+
+internal fun Look.pairTab(context: Context, words: String, onClick: () -> Unit): TextView =
+    PairTabView(context, context.getString(R.string.pair_tab_selected)).apply {
+        text = words
+        contentDescription = words
+        setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15.5f)
+        typeface = semibold
+        fontFeatureSettings = "tnum"
+        includeFontPadding = false
+        letterSpacing = -0.01f
+        gravity = Gravity.CENTER
+        minimumHeight = px(48f)
+        setPadding(px(10f), px(8f), px(10f), px(8f))
+        isClickable = true
+        isFocusable = true
+        setOnClickListener { onClick() }
+    }
+
+internal fun Look.stylePairTab(view: TextView, selected: Boolean) {
+    view.isSelected = selected
+    view.setTextColor(if (selected) onLive else ink)
+    view.background = if (selected) internetPressed(internetRounded(live, 11f)) else internetPressed(null)
 }
 
 internal fun Look.pairPill(context: Context, text: String, fill: Int, inkColor: Int, id: Int = View.NO_ID): TextView =

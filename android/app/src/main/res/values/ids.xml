@@ -103,7 +103,6 @@
     <item name="network_list" type="id" />
     <item name="network_scroll" type="id" />
     <item name="network_add_person" type="id" />
-    <item name="network_my_card" type="id" />
     <item name="network_relay" type="id" />
     <item name="nav_network" type="id" />
     <item name="nav_chats" type="id" />

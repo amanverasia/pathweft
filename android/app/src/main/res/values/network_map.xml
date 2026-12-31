@@ -27,7 +27,7 @@
     <string name="network_map_nobody_near_body_both">Your phone keeps looking over %1$s and %2$s.</string>
     <string name="network_map_nobody_near_body_nothing">Your phone is not looking nearby right now.</string>
     <string name="network_map_nobody_added_title">Nobody added yet</string>
-    <string name="network_map_nobody_added_body">Meet in person and scan each other’s card, or send an internet invite.</string>
+    <string name="network_map_nobody_added_body">Meet in person and scan each other’s code, or send an internet invite.</string>
     <string name="network_map_relay_sentence">Relays do not tell who is online. Messages wait there until the other phone looks.</string>
     <string name="network_map_cloud_title">Internet relays</string>
     <string name="network_map_cloud_off">Internet is off</string>

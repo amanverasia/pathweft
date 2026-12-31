@@ -30,6 +30,12 @@ internal object PairNames {
     /** The request screen's field is the only source; a claimed invite name is never a fallback. */
     fun requestApprovedName(fieldText: String?, savedName: String?): String? =
         Contacts.label(fieldText.orEmpty()) ?: savedName
+
+    /** A name the owner typed on the incoming sheet, otherwise the cleaned claim from the request. */
+    fun incomingSavingName(typed: String?, claimed: String?): Pair<String?, Boolean> {
+        Contacts.label(typed.orEmpty())?.let { return it to true }
+        return Contacts.label(claimed.orEmpty())?.let { it to false } ?: (null to false)
+    }
 }
 
 /** One completed local pairing kept in memory only, so the node's pair_saved removal does not hide it. */

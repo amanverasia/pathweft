@@ -17,4 +17,47 @@
     <item name="settings_photos_delete" type="id" />
     <item name="photo_preview_details" type="id" />
     <item name="photo_full_status" type="id" />
+    <item name="photo_send_close" type="id" />
+    <item name="photo_send_title" type="id" />
+    <item name="photo_send_stage" type="id" />
+    <item name="photo_send_details" type="id" />
+    <item name="photo_send_waits" type="id" />
+    <item name="photo_send_crop_tool" type="id" />
+    <item name="photo_send_rotate_tool" type="id" />
+    <item name="photo_send_crop_free" type="id" />
+    <item name="photo_send_crop_square" type="id" />
+    <item name="photo_send_crop_reset" type="id" />
+    <item name="photo_send_crop_cancel" type="id" />
+    <item name="photo_send_crop_done" type="id" />
+    <item name="photo_send_button" type="id" />
+    <item name="photo_send_draw_tool" type="id" />
+    <item name="photo_send_text_tool" type="id" />
+    <item name="photo_send_hide_tool" type="id" />
+    <item name="photo_send_undo" type="id" />
+    <item name="photo_send_reset" type="id" />
+    <item name="photo_send_panel" type="id" />
+    <item name="photo_send_panel_draw" type="id" />
+    <item name="photo_send_panel_text" type="id" />
+    <item name="photo_send_panel_hide" type="id" />
+    <item name="photo_send_draw_colour_0" type="id" />
+    <item name="photo_send_draw_colour_1" type="id" />
+    <item name="photo_send_draw_colour_2" type="id" />
+    <item name="photo_send_draw_colour_3" type="id" />
+    <item name="photo_send_draw_colour_4" type="id" />
+    <item name="photo_send_text_colour_0" type="id" />
+    <item name="photo_send_text_colour_1" type="id" />
+    <item name="photo_send_text_colour_2" type="id" />
+    <item name="photo_send_text_colour_3" type="id" />
+    <item name="photo_send_text_colour_4" type="id" />
+    <item name="photo_send_thin" type="id" />
+    <item name="photo_send_thick" type="id" />
+    <item name="photo_send_draw_done" type="id" />
+    <item name="photo_send_text_slider" type="id" />
+    <item name="photo_send_text_done" type="id" />
+    <item name="photo_send_text_add" type="id" />
+    <item name="photo_send_text_edit" type="id" />
+    <item name="photo_send_text_delete" type="id" />
+    <item name="photo_send_hide_paint" type="id" />
+    <item name="photo_send_hide_box" type="id" />
+    <item name="photo_send_hide_done" type="id" />
 </resources>

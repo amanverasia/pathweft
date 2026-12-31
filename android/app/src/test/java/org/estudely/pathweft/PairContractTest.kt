@@ -330,7 +330,7 @@ class PairContractTest {
         val store = object : PairContactStore {
             val saved = mutableListOf<String>()
             val acked = mutableListOf<String>()
-            override fun save(publicKey: String, name: String?): Boolean { saved += publicKey; return true }
+            override fun save(publicKey: String, name: String?, explicit: Boolean): Boolean { saved += publicKey; return true }
             override fun acknowledge(publicKey: String): Boolean { acked += publicKey; return true }
         }
         val outcome = PairContactSaver(store).savePending(PairSaveRetry.rowsToRetry(status, queued))

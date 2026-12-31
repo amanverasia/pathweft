@@ -365,9 +365,6 @@ class MainActivity : Activity() {
             .putExtra(GroupChatActivity.EXTRA_CONTACT, id).putExtra("name", name))
 
         override fun addPerson() = startActivity(Intent(this@MainActivity, AddPersonActivity::class.java))
-
-        override fun showMyCard() =
-            startActivity(Intent(this@MainActivity, AddPersonActivity::class.java))
     }
 
     /** Android asks the owner itself; the phone needs the permission for Nearby devices to be allowed to ask. */

@@ -865,9 +865,23 @@ fn group_entries_locked(outbox: &Outbox, to: NodeId) -> Vec<Uuid> {
 }
 
 async fn converged_pair() -> (Peer, Peer, NodeId) {
+    converged_pair_with_summaries(false).await
+}
+
+/// A converged pair whose background membership summaries are held from the start, so a test
+/// that counts group-log resolutions observes only its own operations.
+async fn converged_pair_without_summaries() -> (Peer, Peer, NodeId) {
+    converged_pair_with_summaries(true).await
+}
+
+async fn converged_pair_with_summaries(hold_summaries: bool) -> (Peer, Peer, NodeId) {
     let (mut a, mut b) = (Peer::new("a"), Peer::new("b"));
     start(&mut a, &[&b], true).await;
     start(&mut b, &[&a], true).await;
+    if hold_summaries {
+        a.node().state.group_network.hold_announces_test(true);
+        b.node().state.group_network.hold_announces_test(true);
+    }
     let group = create(&a).await;
     seed(&a, &b, group).await;
     add(&a, &b, group).await;
@@ -1214,7 +1228,7 @@ async fn group_network_removed_member_gets_only_its_removal_from_a_summary() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn group_network_refuses_non_direct_unpinned_and_blocked_secure_payloads() {
     // A packet that still had hops left is not accepted as a direct group message.
-    let (a, b, group) = converged_pair().await;
+    let (a, b, group) = converged_pair_without_summaries().await;
     let wire = events(&a, group).await.pop().unwrap();
     let before = a.node().state.groups.resolve_count();
     let id = raw_hops(&b, &a, batch(group, &wire), 1).await;
@@ -2231,8 +2245,11 @@ fn clear_activity(peer: &Peer) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn group_control_copy_in_the_slow_phase_is_resent_at_once() {
     let (a, b, group) = converged_pair().await;
-    clear_activity(&a);
     let id = slow_control_copy(&a, &b, group).await;
+    // Forget earlier link activity after the slow row exists, as the comment on
+    // `clear_activity` says: a background reconnect during the fixture request above must not
+    // consume this contact's new-link bypass before the test's own reconnect.
+    clear_activity(&a);
     a.node().state.contact_reconnected(b.id, None, true);
     wait_confirmed(&a, id).await;
 }

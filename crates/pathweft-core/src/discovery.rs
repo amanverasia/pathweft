@@ -21,6 +21,9 @@ pub const REQUEST_CACHE_CAPACITY: usize = 1024;
 pub const REQUEST_CACHE_TTL_MS: u64 = 60_000;
 pub const MAX_FORWARDED_COPIES: usize = 3;
 pub const TARGET_WAIT_MS: u64 = 300;
+/// How long an answered request may still take one strictly cheaper answer.
+pub const ANSWERED_TTL_MS: u64 = 30_000;
+pub const MAX_TARGET_ANSWERS: usize = 256;
 pub const MAX_LABELS: usize = 256;
 pub const MAX_LABELS_PER_REQ: u8 = 3;
 pub const MAX_LABELS_PER_NEIGHBOUR: usize = 32;
@@ -565,18 +568,36 @@ struct ReqEntry {
 struct Pending {
     destination: NodeId,
     asked: u64,
-    /// The search has failed without an answer, or another one has replaced it.
+    /// The search has failed without an answer, another one has replaced it, or it was answered.
     over: bool,
     /// A contact answers its requests only in this order.
     counter: u64,
     /// What the cost of the request started with, so that nobody sees who asks.
     start: u32,
+    /// Kept for 30 s after an answer, for at most one strictly cheaper second answer.
+    answered: Option<AnsweredRequest>,
+}
+#[derive(Clone, Copy)]
+struct AnsweredRequest {
+    cost: u32,
+    at: u64,
+    label: Code,
+    second_taken: bool,
+    /// A newer request to the same contact was answered meanwhile.
+    superseded: bool,
 }
 struct TargetPending {
     requester: PublicKey,
     in_link: LinkId,
     cost: u32,
     due: u64,
+}
+/// A request this node answered, kept for 30 s for at most one late, strictly cheaper copy.
+struct TargetAnswer {
+    requester: PublicKey,
+    cost: u32,
+    at: u64,
+    late_answered: bool,
 }
 enum Role {
     Relay {
@@ -661,6 +682,7 @@ pub struct Discovery {
     cache: BTreeMap<Code, ReqEntry>,
     pending: BTreeMap<Code, Pending>,
     targets: BTreeMap<Code, TargetPending>,
+    target_answers: BTreeMap<Code, TargetAnswer>,
     labels: BTreeMap<Code, LabelEntry>,
     /// The label we send on, per contact.
     routes: HashMap<NodeId, Code>,
@@ -784,6 +806,7 @@ impl Discovery {
             cache: BTreeMap::new(),
             pending: BTreeMap::new(),
             targets: BTreeMap::new(),
+            target_answers: BTreeMap::new(),
             labels: BTreeMap::new(),
             routes: HashMap::new(),
             spares: HashMap::new(),
@@ -1066,7 +1089,10 @@ impl Discovery {
             Role::Endpoint {
                 dir: Direction::TowardRequester,
                 ..
-            } => self.pending.values().any(|p| p.destination == peer),
+            } => self
+                .pending
+                .values()
+                .any(|p| p.destination == peer && !p.over),
             Role::Endpoint {
                 dir: Direction::TowardTarget,
                 ..
@@ -1212,23 +1238,28 @@ impl Discovery {
             self.spares.insert(peer, prev);
         }
     }
+    /// Make `label` the spare for `peer` and leave the earlier spare label open: the contact may
+    /// still send on it. It stays in `labels` until the normal idle expiry and counts towards the
+    /// label limits.
+    fn set_spare_leaving_old_open(&mut self, peer: NodeId, label: Code) {
+        self.spares.insert(peer, label);
+    }
     /// A live shared route may be kept instead of a more expensive answer only when its own
-    /// label was really heard within 10 s and later than the spare.
+    /// label was really heard within 10 s and later than the spare. A route whose label was
+    /// never heard is kept while its link was heard within 10 s, it was installed less than
+    /// 60 s ago, and the spare was not heard since then.
     fn can_keep_route(&self, peer: NodeId, new_cost: u32, now: u64) -> bool {
         #[cfg(test)]
         if self.legacy == 26 {
             return false;
         }
-        let Some((label, _, _)) = self.endpoint_route(peer) else {
+        let Some((label, link, _)) = self.endpoint_route(peer) else {
             return false;
         };
         let Some(existing) = self.labels.get(&label) else {
             return false;
         };
-        let Some(heard) = existing.heard_at else {
-            return false;
-        };
-        if now.saturating_sub(heard) >= 10_000 || existing.cost.1 >= new_cost {
+        if existing.cost.1 >= new_cost {
             return false;
         }
         let spare_heard = self
@@ -1236,7 +1267,20 @@ impl Discovery {
             .get(&peer)
             .and_then(|spare| self.labels.get(spare))
             .and_then(|entry| entry.heard_at);
-        spare_heard.is_none_or(|spare| heard > spare)
+        match existing.heard_at {
+            Some(heard) => {
+                now.saturating_sub(heard) < 10_000 && spare_heard.is_none_or(|spare| heard > spare)
+            }
+            None => {
+                let link_heard = self
+                    .links
+                    .get(&link)
+                    .is_some_and(|state| now.saturating_sub(state.heard_at) < 10_000);
+                link_heard
+                    && now.saturating_sub(existing.installed_at) < 60_000
+                    && spare_heard.is_none_or(|spare| spare < existing.installed_at)
+            }
+        }
     }
     /// Two crossed labels on one link work, but each side can straighten them into the shared
     /// label the contact already sends on. The smaller id moves after 2 s, the larger after 10 s.
@@ -1347,8 +1391,10 @@ impl Discovery {
             .map(|(r, _)| *r)
             .collect();
         for req in due {
-            if let Some(t) = self.targets.remove(&req) {
-                self.reply_as_target(now, req, t, outs);
+            if let Some(t) = self.targets.remove(&req)
+                && self.reply_as_target(now, req, t.requester, t.in_link, t.cost, false, outs)
+            {
+                self.remember_target_answer(now, req, t.requester, t.cost);
             }
         }
         let expired: Vec<NodeId> = self
@@ -1522,8 +1568,12 @@ impl Discovery {
         self.bindings.retain(|_, b| b.expires > now);
         self.cache
             .retain(|_, e| now.saturating_sub(e.born) < REQUEST_CACHE_TTL_MS);
-        self.pending
-            .retain(|_, p| now.saturating_sub(p.asked) < REQUEST_CACHE_TTL_MS);
+        self.target_answers
+            .retain(|_, a| now.saturating_sub(a.at) < ANSWERED_TTL_MS);
+        self.pending.retain(|_, p| match p.answered {
+            Some(a) => now.saturating_sub(a.at) < ANSWERED_TTL_MS,
+            None => now.saturating_sub(p.asked) < REQUEST_CACHE_TTL_MS,
+        });
         self.heard
             .retain(|(_, t)| now.saturating_sub(*t) < BINDING_TTL_MS);
         let idle: Vec<Code> = self
@@ -2168,35 +2218,46 @@ impl Discovery {
             if e.own {
                 return;
             }
-            if e.target
-                && let Some(t) = self.targets.get_mut(&req)
-                && arrive_cost < t.cost
-            {
-                t.cost = arrive_cost;
-                t.in_link = from;
+            let mut late = None;
+            if e.target {
+                if let Some(t) = self.targets.get_mut(&req) {
+                    if arrive_cost < t.cost {
+                        t.cost = arrive_cost;
+                        t.in_link = from;
+                    }
+                } else if let Some(a) = self.target_answers.get_mut(&req)
+                    && now.saturating_sub(a.at) < ANSWERED_TTL_MS
+                    && !a.late_answered
+                    && arrive_cost < a.cost
+                {
+                    a.late_answered = true;
+                    late = Some(a.requester);
+                }
             }
             // A target forwards later copies exactly like a relay (see the target branch below).
-            if !self.relay {
-                return;
-            }
-            let e = self.cache.get(&req).expect("checked above");
-            let fwd_cost = self.forward_cost(arrive_cost);
-            let better = e.copies.iter().all(|(_, c)| fwd_cost < *c);
-            if e.copies.len() < MAX_FORWARDED_COPIES && better {
-                self.forward_request(
-                    now,
-                    from,
-                    req,
-                    tag,
-                    sealed,
-                    hops_left,
-                    fwd_cost,
-                    powered_path,
-                    outs,
-                );
-                if let Some(e) = self.cache.get_mut(&req) {
-                    e.copies.push((from, fwd_cost));
+            if self.relay {
+                let e = self.cache.get(&req).expect("checked above");
+                let fwd_cost = self.forward_cost(arrive_cost);
+                let better = e.copies.iter().all(|(_, c)| fwd_cost < *c);
+                if e.copies.len() < MAX_FORWARDED_COPIES && better {
+                    self.forward_request(
+                        now,
+                        from,
+                        req,
+                        tag,
+                        sealed,
+                        hops_left,
+                        fwd_cost,
+                        powered_path,
+                        outs,
+                    );
+                    if let Some(e) = self.cache.get_mut(&req) {
+                        e.copies.push((from, fwd_cost));
+                    }
                 }
+            }
+            if let Some(requester) = late {
+                self.reply_as_target(now, req, requester, from, arrive_cost, true, outs);
             }
             return;
         }
@@ -2353,11 +2414,50 @@ impl Discovery {
         Some(key)
     }
 
-    fn reply_as_target(&mut self, now: u64, req: Code, t: TargetPending, outs: &mut Vec<Output>) {
-        if !self.links.contains_key(&t.in_link)
-            || !self.make_room(t.in_link, Some(t.requester.node_id()), outs)
-        {
-            return;
+    fn remember_target_answer(&mut self, now: u64, req: Code, requester: PublicKey, cost: u32) {
+        self.target_answers
+            .retain(|_, a| now.saturating_sub(a.at) < ANSWERED_TTL_MS);
+        self.target_answers.remove(&req);
+        while self.target_answers.len() >= MAX_TARGET_ANSWERS {
+            let Some(oldest) = self
+                .target_answers
+                .iter()
+                .min_by_key(|(_, a)| a.at)
+                .map(|(code, _)| *code)
+            else {
+                break;
+            };
+            self.target_answers.remove(&oldest);
+        }
+        self.target_answers.insert(
+            req,
+            TargetAnswer {
+                requester,
+                cost,
+                at: now,
+                late_answered: false,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reply_as_target(
+        &mut self,
+        now: u64,
+        req: Code,
+        requester: PublicKey,
+        in_link: LinkId,
+        req_cost: u32,
+        late: bool,
+        outs: &mut Vec<Output>,
+    ) -> bool {
+        #[cfg(test)]
+        let legacy = self.legacy;
+        #[cfg(not(test))]
+        let legacy = 0;
+        let peer = requester.node_id();
+        if !self.links.contains_key(&in_link) || !self.make_room(in_link, Some(peer), outs) {
+            return false;
         }
         let label = loop {
             let c = self.rand16();
@@ -2367,48 +2467,60 @@ impl Discovery {
         };
         let Ok(proof) = self
             .me
-            .box_to(t.requester, &proof_plain(&req, &label, t.cost))
+            .box_to(requester, &proof_plain(&req, &label, req_cost))
         else {
-            return;
+            return false;
         };
-        let peer = t.requester.node_id();
         let role = Role::Endpoint {
-            link: t.in_link,
+            link: in_link,
             peer,
             dir: Direction::TowardRequester,
         };
-        let mut cost = (t.cost.saturating_sub(u32::from(START_COSTS) - 1), t.cost);
+        let mut cost = (
+            req_cost.saturating_sub(u32::from(START_COSTS) - 1),
+            req_cost,
+        );
         // It is most likely the path whose cost we found out ourselves.
         if let Some((before, link, _)) = self.endpoint_route(peer)
             && let Some(known) = self.labels.get(&before).map(|entry| entry.cost)
-            && self.link_kind(link) == self.link_kind(t.in_link)
+            && self.link_kind(link) == self.link_kind(in_link)
             && known.0 == known.1
             && (cost.0..=cost.1).contains(&known.0)
         {
             cost = known;
         }
-        #[cfg(test)]
-        let legacy = self.legacy;
-        #[cfg(not(test))]
-        let legacy = 0;
         if legacy == 0 && self.can_keep_route(peer, cost.0, now) {
-            if let Some(old_spare) = self.spares.insert(peer, label) {
-                self.labels.remove(&old_spare);
-            }
+            self.set_spare_leaving_old_open(peer, label);
             let mut entry = LabelEntry::new(role, now);
             entry.cost = cost;
             self.labels.insert(label, entry);
         } else {
-            self.install_path(now, peer, label, role, cost);
+            let old = self
+                .endpoint_route(peer)
+                .map(|(old_label, old_link, _)| (old_label, old_link));
+            // A late answer may be ignored by the requester, and a reply over another link
+            // leaves the old route in use by the contact; keep earlier labels open for the idle
+            // expiry and the label limits in those cases.
+            if (late || old.is_some_and(|(_, old_link)| old_link != in_link))
+                && let Some((old_label, _)) = old
+            {
+                self.routes.insert(peer, label);
+                self.set_spare_leaving_old_open(peer, old_label);
+                let mut entry = LabelEntry::new(role, now);
+                entry.cost = cost;
+                self.labels.insert(label, entry);
+            } else {
+                self.install_path(now, peer, label, role, cost);
+            }
         }
-        let cost = t.cost;
-        self.send(outs, t.in_link, |link| Frame::RouteReply {
+        self.send(outs, in_link, |link| Frame::RouteReply {
             req,
             link,
             label,
-            cost,
+            cost: req_cost,
             proof,
         });
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2423,7 +2535,7 @@ impl Discovery {
         outs: &mut Vec<Output>,
     ) {
         if let Some(p) = self.pending.get(&req) {
-            let (dest, start, counter) = (p.destination, p.start, p.counter);
+            let (dest, start, counter, answered) = (p.destination, p.start, p.counter, p.answered);
             let Some(&target) = self.by_id.get(&dest) else {
                 return;
             };
@@ -2439,6 +2551,49 @@ impl Discovery {
             let legacy = self.legacy;
             #[cfg(not(test))]
             let legacy = 0;
+            if let Some(first) = answered {
+                let role = Role::Endpoint {
+                    link: from,
+                    peer: dest,
+                    dir: Direction::TowardTarget,
+                };
+                if first.second_taken || first.superseded || cost >= first.cost {
+                    if !self.make_room(from, Some(dest), outs) {
+                        self.send(outs, from, |link| Frame::RouteError { link, label });
+                        return;
+                    }
+                    // Not taken as the route, but the contact may send on this fresh label.
+                    let mut entry = LabelEntry::new(role, now);
+                    entry.cost = (cost, cost);
+                    self.labels.insert(label, entry);
+                    return;
+                }
+                let keep_route = legacy != 26 && self.can_keep_route(dest, cost, now);
+                if !self.make_room(from, Some(dest), outs) {
+                    self.send(outs, from, |link| Frame::RouteError { link, label });
+                    return;
+                }
+                if let Some(p) = self.pending.get_mut(&req)
+                    && let Some(a) = p.answered.as_mut()
+                {
+                    a.second_taken = true;
+                }
+                if keep_route {
+                    self.set_spare_leaving_old_open(dest, label);
+                } else {
+                    self.routes.insert(dest, label);
+                    self.set_spare_leaving_old_open(dest, first.label);
+                }
+                let mut entry = LabelEntry::new(role, now);
+                entry.cost = (cost, cost);
+                self.labels.insert(label, entry);
+                if !keep_route {
+                    let a = self.attempts.entry(dest).or_default();
+                    *a = Attempt::default();
+                    outs.push(Output::RouteFound { destination: dest });
+                }
+                return;
+            }
             let keep_route = legacy != 26 && self.can_keep_route(dest, cost, now);
             if !self.make_room(from, Some(dest), outs) {
                 self.send(outs, from, |link| Frame::RouteError { link, label });
@@ -2453,18 +2608,41 @@ impl Discovery {
                     })
                 })
                 .flatten();
-            // The contact has left the labels of its earlier answers.
-            self.pending
-                .retain(|_, p| p.destination != dest || p.counter > counter);
+            // The contact has left the labels of its earlier answers. Keep answered requests for
+            // 30 s for at most one strictly cheaper second answer; a newer answer supersedes
+            // earlier ones.
+            self.pending.retain(|&k, p| {
+                if k == req || p.destination != dest || p.counter > counter {
+                    return true;
+                }
+                p.answered.is_some()
+            });
+            for p in self
+                .pending
+                .values_mut()
+                .filter(|p| p.destination == dest && p.counter < counter && p.answered.is_some())
+            {
+                if let Some(a) = p.answered.as_mut() {
+                    a.superseded = true;
+                }
+            }
+            if let Some(p) = self.pending.get_mut(&req) {
+                p.over = true;
+                p.answered = Some(AnsweredRequest {
+                    cost,
+                    at: now,
+                    label,
+                    second_taken: false,
+                    superseded: false,
+                });
+            }
             let role = Role::Endpoint {
                 link: from,
                 peer: dest,
                 dir: Direction::TowardTarget,
             };
             if keep_route {
-                if let Some(old_spare) = self.spares.insert(dest, label) {
-                    self.labels.remove(&old_spare);
-                }
+                self.set_spare_leaving_old_open(dest, label);
                 let mut entry = LabelEntry::new(role, now);
                 entry.cost = (cost, cost);
                 #[cfg(test)]
@@ -2742,6 +2920,7 @@ impl Discovery {
                 over: false,
                 counter,
                 start: cost,
+                answered: None,
             },
         );
         let tag = request_tag(&target, &req);

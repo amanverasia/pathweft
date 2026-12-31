@@ -84,9 +84,8 @@
     </plurals>
     <string name="network_waiting_go_out">Waiting messages go out by themselves as soon as there is a path.</string>
 
-    <string name="network_nobody_added">Nobody added yet. Meet in person and scan each other’s card.</string>
+    <string name="network_nobody_added">Nobody added yet. Meet in person and scan each other’s code.</string>
     <string name="network_add_person">Add a person</string>
-    <string name="network_my_card">My card</string>
 
     <string name="network_relay_title">Passed on for others</string>
     <plurals name="network_relay_count">

@@ -21,6 +21,19 @@ class PhotoPreviewActivity : Activity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         NodeController.initialize(this)
+        val pickW = intent.getIntExtra("pick_w", 0)
+        if (pickW > 0) {
+            // Debug only: feed a generated picture through the real picker-result path.
+            val pickH = intent.getIntExtra("pick_h", pickW)
+            val file = java.io.File(cacheDir, "debug-picked.jpg")
+            file.writeBytes(testJpeg(pickW, pickH))
+            PhotoFlow.onPickResult(
+                this, PhotoFlow.REQUEST_PICK, RESULT_OK,
+                Intent().setData(android.net.Uri.fromFile(file)), "Ali",
+                intent.getBooleanExtra("nearby", false),
+            )
+            return
+        }
         val look = Look(this)
         val colors = ChatColors(this)
         val jpeg = testJpeg(800, 600)
@@ -122,8 +135,11 @@ class PhotoPreviewActivity : Activity() {
             minimumHeight = look.px(48f)
             setOnClickListener {
                 val prepared = PreparedPhoto(thumb + jpeg, thumb, jpeg, 800, 600)
-                PhotoFlow.showPreview(this@PhotoPreviewActivity, prepared, "Ali", nearby = false,
-                    ResourcePhotoTexts(resources)) { }
+                val source = android.graphics.BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
+                if (source != null) {
+                    PhotoFlow.openSendPage(this@PhotoPreviewActivity, PhotoPrepSourceResult.Ready(prepared, source),
+                        "Ali", nearby = false, ResourcePhotoTexts(resources))
+                }
             }
         }
         column.addView(previewButton)
@@ -180,6 +196,19 @@ class PhotoPreviewActivity : Activity() {
             addView(column, android.widget.FrameLayout.LayoutParams(
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT))
         })
+    }
+
+    @Deprecated("Debug-only result check.")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        @Suppress("DEPRECATION") super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == PhotoFlow.REQUEST_SEND) {
+            val prepared = PhotoFlow.takeSendResult(resultCode, data)
+            android.widget.Toast.makeText(
+                this,
+                if (prepared == null) "Send page closed" else "Prepared ${prepared.width}x${prepared.height}",
+                android.widget.Toast.LENGTH_LONG,
+            ).show()
+        }
     }
 
     private fun testJpeg(width: Int, height: Int): ByteArray {
