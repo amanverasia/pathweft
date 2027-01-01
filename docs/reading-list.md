@@ -2,7 +2,7 @@
 
 This list is for someone new to peer-to-peer networking who will work on Pathweft. Start with the first-week path. Each later section says which part of Pathweft it helps with, so you can read the code beside it.
 
-Times are rough reading or watching estimates. Links were checked on 14 December 2026.
+Times are rough reading or watching estimates. Links were checked on 14 December 2026, with section 4 additions checked on 1 January 2027.
 
 ## How Pathweft fits together
 
@@ -80,6 +80,10 @@ Helps with: the outbox, inbox, delivery receipts and the relay mailbox.
 | [Delay-Tolerant Networking Architecture, RFC 4838](https://www.rfc-editor.org/rfc/rfc4838) | Spec | 2 h | Custody, bundles and routing when no end-to-end path exists right now |
 | [Efficient Routing in Intermittently Connected Mobile Networks: The Multiple-Copy Case](https://www.cs.uoi.gr/~epap/L05/downloads/lt/spyropoulos-multi.pdf), Spyropoulos, Psounis, Raghavendra (copy on a University of Ioannina course page) | Paper | 1.5 h | Spray and Wait, the copy-budget idea behind bitchat's couriers |
 | bitchat whitepaper, section 6 | Whitepaper | 30 min | Outbox, couriers, gossip sync and Nostr mailboxes side by side |
+| [Coordinating Disaster Relief Operations Using Smart Phone/PDA Based Peer-to-Peer Communication](https://airccse.net/journal/jwmn/1212wmn03.pdf), Das Deb, Bose and Bandyopadhyay (2012) | Paper | 1 h | Disconnected operation with relief workers as message ferries, virtual star topology and peer exchange of field information |
+| [Post-Disaster Resource Management using Peer-to-Peer Opportunistic Networks](https://stafflive.iimcal.ac.in/sites/all/files/sirg/4-3-post-disaster-post-disaster-resource.pdf), Das Deb and Bandyopadhyay (2014) | Paper | 1 h | Phones store offline information, form a virtual opportunistic network and update stored information when connectivity is detected |
+| [Introducing participatory fairness in emergency communication can support self-organization for survival](https://www.nature.com/articles/s41598-021-86635-y) (2021) | Paper | 1.5 h | Peer-to-peer emergency communication where battery fairness decides who can carry and forward |
+| [Mapping Palestine](https://www.levinger.net/josh/category/travel/mapping-palestine), Josh Levinger | Blog | 20 min | Field notes from an Iraq and Middle East mobile data conference, including a delay tolerant network pitched as a data mule |
 
 ## 5. Encryption, identity and trust
 
