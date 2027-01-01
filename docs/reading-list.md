@@ -56,8 +56,8 @@ Pathweft does **not** use a distributed hash table (DHT), gossipsub or the Noise
 
 If you are new to networking and want the big picture before touching any code or academic papers, do just these six items in order:
 
-1. **Watch:** [This App Works WITHOUT Internet?! (Jack Dorsey's BitChat)](https://www.youtube.com/watch?v=hdRn3DQ_C_Y), Better Stack (10 min) — quick visual intro to phone-to-phone Bluetooth messaging.
-2. **Read:** [What is libp2p](https://docs.libp2p.io/concepts/introduction/overview/) (20 min) — why peer-to-peer differs from client-server and what problems every P2P system has to solve.
+1. **Watch:** [This App Works Without Internet? (Jack Dorsey's BitChat)](https://www.youtube.com/watch?v=hdRn3DQ_C_Y), Better Stack (4 min) — quick visual intro to phone-to-phone Bluetooth messaging.
+2. **Read:** [What is libp2p](https://docs.libp2p.io/concepts/introduction/overview/) ([GitHub mirror](https://github.com/libp2p/docs/blob/master/content/concepts/introduction/overview.md)) (15 min) — why peer-to-peer differs from client-server and what problems every P2P system has to solve.
 3. **Read & run:** Pathweft's [README](../README.md) and [Protocol overview](protocol.md) (30 min), then run `python3 scripts/demo.py` and `python3 scripts/discovery_demo.py` so you see three real nodes relaying encrypted text in your terminal.
 4. **Read:** [Meshtastic mesh broadcast algorithm](https://meshtastic.org/docs/overview/mesh-algo/) (20 min) and [Briar: how it works](https://briarproject.org/how-it-works/) (15 min) — two clear, real-world designs for multi-hop meshes and offline mailboxes.
 5. **Read:** Pathweft's [Sessions guide](sessions.md) (15 min) and Signal's [Safety number updates](https://signal.org/blog/safety-number-updates/) (10 min) — how forward secrecy and in-person key checks work in plain terms.
@@ -68,7 +68,7 @@ If you are new to networking and want the big picture before touching any code o
 For someone ramping up to contribute to Pathweft. Each day moves from concrete intuition to the matching code and one deeper reading:
 
 1. **Day 1 — Big picture & live demos (2.5 h):**
-   - Watch [Better Stack on BitChat](https://www.youtube.com/watch?v=hdRn3DQ_C_Y) (10 min) and read [What is libp2p](https://docs.libp2p.io/concepts/introduction/overview/) (20 min).
+   - Watch [Better Stack on BitChat](https://www.youtube.com/watch?v=hdRn3DQ_C_Y) (4 min) and read [What is libp2p](https://docs.libp2p.io/concepts/introduction/overview/) ([GitHub mirror](https://github.com/libp2p/docs/blob/master/content/concepts/introduction/overview.md)) (15 min).
    - Read Pathweft's [README](../README.md) and [Protocol overview](protocol.md) (30 min), then run `python3 scripts/demo.py` and `python3 scripts/discovery_demo.py`.
    - Read the [bitchat whitepaper](https://github.com/permissionlesstech/bitchat/blob/main/WHITEPAPER.md) (1.5 h) — the closest public design to Pathweft (phones relaying encrypted messages over BLE with hop limits, store-and-forward and pinned identities).
 2. **Day 2 — Multi-hop routing (2.5 to 3 h):**
@@ -97,7 +97,7 @@ For someone ramping up to contribute to Pathweft. Each day moves from concrete i
 
 | Item | Level | Type | Time | Focus & why it matters |
 |---|---|---|---|---|
-| [What is libp2p](https://docs.libp2p.io/concepts/introduction/overview/) | `Intro` | Docs | 20 min | Plain overview of how P2P differs from client-server and the core problems every P2P stack has to solve |
+| [What is libp2p](https://docs.libp2p.io/concepts/introduction/overview/) ([GitHub mirror](https://github.com/libp2p/docs/blob/master/content/concepts/introduction/overview.md)) | `Intro` | Docs | 15 min | Plain overview of how P2P differs from client-server and the core problems every P2P stack has to solve |
 | [Network protocols, sans I/O](https://sans-io.readthedocs.io/) | `Core` | Article | 20 min | Explains why [`discovery.rs`](../crates/pathweft-core/src/discovery.rs) takes explicit timestamps and returns outputs instead of touching sockets or clocks |
 | [The BitTorrent Protocol Specification, BEP 3](https://www.bittorrent.org/beps/bep_0003.html) | `Core` | Spec | 30 min | A small, successful P2P protocol that shows peers, trackers and piece exchange clearly |
 | [Distributed Systems lecture series](https://www.youtube.com/playlist?list=PLeKd45zvjcDFUEv_ohr_HdUFe97RItdiB), Martin Kleppmann | `Deep dive` | Video | 7 h | Watch selectively: lectures on system models, clocks, broadcast and retries fit Pathweft best |
@@ -111,7 +111,7 @@ For someone ramping up to contribute to Pathweft. Each day moves from concrete i
 
 | Item | Level | Type | Time | Focus & why it matters |
 |---|---|---|---|---|
-| [This App Works WITHOUT Internet?! (Jack Dorsey's BitChat)](https://www.youtube.com/watch?v=hdRn3DQ_C_Y), Better Stack | `Intro` | Video | 10 min | Quick visual tour of bitchat running on phones — watch before reading the whitepaper |
+| [This App Works Without Internet? (Jack Dorsey's BitChat)](https://www.youtube.com/watch?v=hdRn3DQ_C_Y), Better Stack | `Intro` | Video | 4 min | Quick visual tour of bitchat running on phones — watch before reading the whitepaper |
 | [Briar: how it works](https://briarproject.org/how-it-works/) | `Intro` | Docs | 15 min | Messaging over Bluetooth, Wi-Fi and Tor with a mailbox for peers that are offline at different times |
 | [Meshtastic mesh broadcast algorithm](https://meshtastic.org/docs/overview/mesh-algo/) | `Intro` | Docs | 20 min | Managed flooding, hop limits and next-hop learning for direct messages |
 | [What is Meshtastic?](https://app.media.ccc.de/v/what-is-meshtastic), CCC | `Intro` | Video | 35 min | A hands-on view of an off-grid mesh in real use |
@@ -225,8 +225,8 @@ For someone ramping up to contribute to Pathweft. Each day moves from concrete i
 |---|---|---|---|---|
 | [Nostr NIPs](https://github.com/nostr-protocol/nips) ([NIP-01](https://github.com/nostr-protocol/nips/blob/master/01.md), [NIP-44](https://github.com/nostr-protocol/nips/blob/master/44.md), [NIP-59](https://github.com/nostr-protocol/nips/blob/master/59.md)) | `Core` | Spec | 30 min | Public relay protocol Pathweft uses for its internet path (read beside [Internet over Nostr](internet-nostr-spec.md); NIP-17 is also useful for comparing with bitchat) |
 | [Introduction to WebRTC protocols](https://developer.mozilla.org/en-US/docs/Web/API/WebRTC_API/Protocols) (MDN) | `Intro` | Docs | 20 min | ICE, STUN and TURN explained in a few plain pages |
-| [Hole punching with libp2p](https://www.youtube.com/watch?v=MCEEMrIRks8), Max Inden, Paris P2P Festival #1 | `Intro` | Video | 30 min | Visual walkthrough of decentralised hole punching by one of its implementers |
-| [libp2p hole punching](https://docs.libp2p.io/concepts/nat/hole-punching/) | `Core` | Docs | 20 min | AutoNAT, circuit relays and DCUtR in written form |
+| [Hole punching with libp2p](https://www.youtube.com/watch?v=MCEEMrIRks8), Max Inden, Paris P2P Festival #1 | `Intro` | Video | 28 min | Visual walkthrough of decentralised hole punching by one of its implementers |
+| [libp2p hole punching](https://docs.libp2p.io/concepts/nat/hole-punching/) ([GitHub mirror](https://github.com/libp2p/docs/blob/master/content/concepts/nat/hole-punching.md)) | `Core` | Docs | 20 min | AutoNAT, circuit relays and DCUtR in written form |
 | [How NAT traversal works](https://tailscale.com/blog/how-nat-traversal-works), David Anderson | `Core` | Article | 1 h | STUN, simultaneous dials and relay fallback from a production system (very clear diagrams) |
 | [Peer-to-Peer Communication Across Network Address Translators](https://bford.info/pub/net/p2pnat/), Ford, Srisuresh, Kegel | `Deep dive` | Paper | 1.5 h | The classic paper on UDP and TCP hole punching |
 
@@ -238,13 +238,13 @@ For someone ramping up to contribute to Pathweft. Each day moves from concrete i
 
 | Item | Level | Type | Time | Focus & why it matters |
 |---|---|---|---|---|
-| [Kademlia, Explained](https://www.youtube.com/watch?v=1QdKhNpsj8M), by YouTube channel "number 0" | `Intro` | Video | 20 min | Watch first: a visual walk through XOR lookups and k-buckets |
-| [libp2p Kademlia DHT](https://docs.libp2p.io/concepts/discovery-routing/kaddht/) | `Intro` | Docs | 20 min | A modern Kademlia used for peer and content routing |
+| [Kademlia, Explained](https://www.youtube.com/watch?v=1QdKhNpsj8M), by YouTube channel "number 0" | `Intro` | Video | 24 min | Watch first: a visual walk through XOR lookups and k-buckets |
+| [libp2p Kademlia DHT](https://docs.libp2p.io/concepts/discovery-routing/kaddht/) ([GitHub mirror](https://github.com/libp2p/docs/blob/master/content/concepts/discovery-routing/kaddht.md)) | `Intro` | Docs | 20 min | A modern Kademlia used for peer and content routing |
 | [DHT Protocol, BEP 5](https://www.bittorrent.org/beps/bep_0005.html) | `Core` | Spec | 45 min | Kademlia as BitTorrent's Mainline DHT runs it, with KRPC messages |
 | [Kademlia paper](https://pdos.csail.mit.edu/~petar/papers/maymounkov-kademlia-lncs.pdf), Maymounkov and Mazières | `Deep dive` | Paper | 1.5 h | XOR distance and k-buckets, the foundation of most DHTs in use |
 | [Chord paper](https://pdos.csail.mit.edu/papers/chord:sigcomm01/chord_sigcomm.pdf), Stoica et al. | `Deep dive` | Paper | 1.5 h | Consistent hashing on a ring, the other classic DHT |
-| [What is Publish/Subscribe](https://docs.libp2p.io/concepts/pubsub/overview/) (libp2p) | `Intro` | Docs | 30 min | Simple flooding versus a gossip mesh, explained step by step |
-| [Gossipsub: A Gossip-Based Pubsub Protocol](https://www.youtube.com/watch?v=VEEEaf8B35w), Yiannis Psaras, Paris P2P #1 | `Intro` | Video | 30 min | Watch before the spec: an introduction from one of the paper's authors |
+| [What is Publish/Subscribe](https://docs.libp2p.io/concepts/pubsub/overview/) ([GitHub mirror](https://github.com/libp2p/docs/blob/master/content/concepts/pubsub/overview.md)) (libp2p) | `Intro` | Docs | 30 min | Simple flooding versus a gossip mesh, explained step by step |
+| [Gossipsub: A Gossip-Based Pubsub Protocol](https://www.youtube.com/watch?v=VEEEaf8B35w), Yiannis Psaras, Paris P2P #1 | `Intro` | Video | 34 min | Watch before the spec: an introduction from one of the paper's authors |
 | [gossipsub v1.1 spec](https://github.com/libp2p/specs/blob/master/pubsub/gossipsub/gossipsub-v1.1.md) | `Deep dive` | Spec | 1.5 h | Peer scoring, backoff and other defences for an open relay network |
 | [GossipSub: Attack-Resilient Message Propagation in the Filecoin and ETH2.0 Networks](https://arxiv.org/abs/2007.02754), Vyzovitis et al. | `Deep dive` | Paper | 1.5 h | The design and evaluation behind gossipsub v1.1 |
 
