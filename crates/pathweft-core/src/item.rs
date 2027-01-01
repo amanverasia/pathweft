@@ -24,6 +24,10 @@ pub const ITEM_PIECE_TAG_BYTES: usize = 16;
 pub const MAX_ITEM_PIECE_BYTES: usize = ITEM_PIECE_BYTES + ITEM_PIECE_TAG_BYTES;
 /// Photo item limit: 200 KiB JPEG plus at most 6 KiB of thumbnail (section 4.2).
 pub const MAX_PHOTO_ITEM_BYTES: u32 = 200 * 1024 + 6 * 1024;
+/// Longest caption, in Unicode scalar values, sent together with a photo. It lives in the
+/// photo's offer (inside the encrypted item message), so a 500-character caption of 4-byte
+/// characters is 2,000 bytes of UTF-8 and still fits every message size bound.
+pub const MAX_CAPTION_CHARS: usize = 500;
 /// Largest photo thumbnail, in bytes.
 pub const MAX_PHOTO_THUMBNAIL_BYTES: u32 = 6 * 1024;
 /// Largest width or height a photo offer may claim. The sender sends at most 1,280 px; the
@@ -88,12 +92,57 @@ pub enum ItemCodec {
 /// Photo-only offer fields, nested so other kinds do not carry them: required for `photo`,
 /// forbidden for every other kind. A future kind adds its own optional nested field here or
 /// beside it without changing the fields above.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PhotoMeta {
     pub thumbnail_len: u32,
     pub width: u32,
     pub height: u32,
+    /// Optional text shown under the photo, cleaned like message text. Absent when there is no
+    /// caption. Part of the encrypted offer, never stored in the clear.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+}
+
+/// Whether a character is invisible or changes text direction: the same set the app's message
+/// text cleaning removes (`FeedText.hidden`).
+fn is_hidden_in_caption(c: char) -> bool {
+    matches!(c,
+        '\u{00AD}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{200B}' | '\u{200E}' |
+        '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{3164}' | '\u{FEFF}' | '\u{FFA0}' |
+        '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Clean a photo caption the same way message text is cleaned when shown: remove ISO control
+/// characters and hidden/direction characters, turn tabs into spaces, keep line breaks (at most
+/// one blank line in a row), trim lines and cap at [`MAX_CAPTION_CHARS`] Unicode scalar values.
+/// Used on receipt so a bad caption never stops the photo; returns `None` when nothing remains.
+pub fn clean_caption(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len().min(4 * MAX_CAPTION_CHARS));
+    for c in raw.chars() {
+        match c {
+            '\n' => out.push('\n'),
+            '\t' => out.push(' '),
+            c if c.is_control() || is_hidden_in_caption(c) => {}
+            c => out.push(c),
+        }
+    }
+    let mut lines: Vec<&str> = Vec::new();
+    for line in out.split('\n') {
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() && (lines.is_empty() || lines.last().is_some_and(|l| l.is_empty())) {
+            continue;
+        }
+        lines.push(trimmed);
+    }
+    let text = lines.join("\n");
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let capped: String = text.chars().take(MAX_CAPTION_CHARS).collect();
+    let capped = capped.trim_end();
+    (!capped.is_empty()).then(|| capped.to_string())
 }
 
 /// Where a stored copy of the sealed item lives (Decision 3, 6 and 8): only the object id and
@@ -791,6 +840,7 @@ mod tests {
             thumbnail_len: 100,
             width: 1280,
             height: 960,
+            caption: None,
         };
         let voice_meta = VoiceMeta { waveform_len: 32 };
         let ok = |kind, total, count, photo: Option<PhotoMeta>| {
@@ -822,8 +872,24 @@ mod tests {
                 None,
             )
         };
-        assert!(ok(ItemKind::Photo, MAX_PHOTO_ITEM_BYTES, 69, Some(photo)).is_ok());
-        assert!(ok(ItemKind::Photo, MAX_PHOTO_ITEM_BYTES + 1, 70, Some(photo)).is_err());
+        assert!(
+            ok(
+                ItemKind::Photo,
+                MAX_PHOTO_ITEM_BYTES,
+                69,
+                Some(photo.clone())
+            )
+            .is_ok()
+        );
+        assert!(
+            ok(
+                ItemKind::Photo,
+                MAX_PHOTO_ITEM_BYTES + 1,
+                70,
+                Some(photo.clone())
+            )
+            .is_err()
+        );
         assert!(ok(ItemKind::Photo, 1000, 1, None).is_err());
         assert!(
             ok(
@@ -832,7 +898,7 @@ mod tests {
                 1,
                 Some(PhotoMeta {
                     thumbnail_len: 0,
-                    ..photo
+                    ..photo.clone()
                 })
             )
             .is_err()
@@ -844,7 +910,7 @@ mod tests {
                 1,
                 Some(PhotoMeta {
                     thumbnail_len: 6 * 1024 + 1,
-                    ..photo
+                    ..photo.clone()
                 })
             )
             .is_err()
@@ -854,7 +920,10 @@ mod tests {
                 ItemKind::Photo,
                 1000,
                 1,
-                Some(PhotoMeta { width: 0, ..photo })
+                Some(PhotoMeta {
+                    width: 0,
+                    ..photo.clone()
+                })
             )
             .is_err()
         );
@@ -865,7 +934,7 @@ mod tests {
                 1,
                 Some(PhotoMeta {
                     height: 2049,
-                    ..photo
+                    ..photo.clone()
                 })
             )
             .is_err()
@@ -877,7 +946,7 @@ mod tests {
                 1,
                 Some(PhotoMeta {
                     thumbnail_len: 1000,
-                    ..photo
+                    ..photo.clone()
                 })
             )
             .is_err()
@@ -1166,6 +1235,7 @@ mod tests {
                 thumbnail_len: 10,
                 width: 1280,
                 height: 720,
+                caption: None,
             }),
             voice: None,
             duration_ms: None,
@@ -1357,6 +1427,7 @@ mod tests {
                 thumbnail_len: 10,
                 width: 1280,
                 height: 720,
+                caption: None,
             }),
             voice: None,
             duration_ms: None,
@@ -1424,6 +1495,94 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(value["reason"], serde_json::json!("gone"));
         assert_eq!(Inner::from_bytes(&bytes).unwrap(), refused);
+    }
+
+    #[test]
+    fn caption_cleaning_limits_and_max_offer_size() {
+        // 500 different 4-byte characters (emoji block): 2,000 bytes of UTF-8.
+        let max: String = (0..MAX_CAPTION_CHARS)
+            .map(|i| char::from_u32(0x1F300 + i as u32).unwrap())
+            .collect();
+        assert_eq!(max.chars().count(), MAX_CAPTION_CHARS);
+        assert_eq!(max.len(), 2_000);
+        assert_eq!(clean_caption(&max).as_deref(), Some(max.as_str()));
+        // Overlong input is capped at 500 characters, not rejected.
+        let over = format!("{max}extra");
+        assert_eq!(clean_caption(&over).as_deref(), Some(max.as_str()));
+        // Control, hidden and direction characters are removed; tabs become spaces; lines stay.
+        let dirty = "  hi\u{0007}\u{202E}\u{200B} there\r\n\n\nline2\t\u{2066}x  ";
+        assert_eq!(clean_caption(dirty).as_deref(), Some("hi there\n\nline2 x"));
+        assert_eq!(clean_caption(" \u{0000}\u{202E}\t\n "), None);
+        assert_eq!(clean_caption(""), None);
+
+        // The largest offer (photo with the max caption) stays inside MAX_INNER_BYTES,
+        // with or without a stored-copy place.
+        let (item_id, key, count, total, hash, _item) = fixed();
+        let offer = |store: Option<StorePlace>| Inner::ItemOffer {
+            item_id,
+            item_kind: ItemKind::Photo,
+            group_id: None,
+            total_len: total,
+            piece_size: ITEM_PIECE_BYTES as u32,
+            piece_count: count,
+            hash,
+            expiry_ms: 1_800_000_000_000,
+            sent_at_ms: 0,
+            key,
+            photo: Some(PhotoMeta {
+                thumbnail_len: 512,
+                width: 1280,
+                height: 960,
+                caption: Some(max.clone()),
+            }),
+            voice: None,
+            duration_ms: None,
+            codec: None,
+            store,
+        };
+        for (name, inner) in [
+            ("nearby", offer(None)),
+            (
+                "store",
+                offer(Some(StorePlace {
+                    object_id: [5; 16],
+                    delete_token: [6; 16],
+                })),
+            ),
+        ] {
+            let bytes = inner.to_bytes().unwrap();
+            eprintln!("max caption offer {name}: {} bytes", bytes.len());
+            assert!(
+                bytes.len() <= crate::MAX_INNER_BYTES,
+                "{name}: {}",
+                bytes.len()
+            );
+            assert_eq!(Inner::from_bytes(&bytes).unwrap(), inner);
+        }
+        // The offer validator accepts the max caption too.
+        assert!(
+            validate_item_offer(
+                item_id,
+                ItemKind::Photo,
+                total,
+                ITEM_PIECE_BYTES as u32,
+                count,
+                &hash,
+                1_800_000_000_000,
+                &key,
+                Some(&PhotoMeta {
+                    thumbnail_len: 512,
+                    width: 1280,
+                    height: 960,
+                    caption: Some(max),
+                }),
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_ok()
+        );
     }
 
     fn payload_data(payload: &Payload) -> String {

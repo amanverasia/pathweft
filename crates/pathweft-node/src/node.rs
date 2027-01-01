@@ -65,7 +65,7 @@ mod invitations;
 pub(crate) mod items;
 pub(crate) mod items_store_in;
 pub(crate) mod items_store_out;
-mod lan;
+pub(crate) mod lan;
 mod long_text;
 mod nearby;
 mod nearby_ask;
@@ -765,6 +765,9 @@ struct DiscoveryRuntime {
     /// Tests only: milliseconds that the engine's clock is ahead.
     #[cfg(test)]
     skew: std::sync::atomic::AtomicU64,
+    /// Tests only: turn off the local multi-process demo exception.
+    #[cfg(test)]
+    local_demo_off: std::sync::atomic::AtomicBool,
 }
 
 impl DiscoveryRuntime {
@@ -836,6 +839,8 @@ impl DiscoveryRuntime {
             started: std::time::Instant::now(),
             #[cfg(test)]
             skew: Default::default(),
+            #[cfg(test)]
+            local_demo_off: Default::default(),
         })
     }
 
@@ -888,6 +893,10 @@ impl DiscoveryRuntime {
     // A local multi-process demo has several ports on the same loopback IP.
     // Permit its legacy echo matching only inside a loopback-only topology.
     fn local_demo(&self, from: DiscoveryTcpArrival) -> bool {
+        #[cfg(test)]
+        if self.local_demo_off.load(Ordering::Relaxed) {
+            return false;
+        }
         let DiscoveryTcpArrival::Accepted(ip) = from else {
             return false;
         };
@@ -3281,6 +3290,9 @@ impl State {
     /// the rest of its pause.
     fn contacts_reached(&self, contacts: &[NodeId]) {
         self.item_route_found();
+        for contact in contacts {
+            self.poke_group_message_rows_for_route(*contact);
+        }
         let Ok(now) = outbox::now_ms() else {
             return;
         };
@@ -13132,6 +13144,9 @@ async fn serve(
                 node.discover(Input::Tick).await;
                 node.nearby_tick().await;
                 if let Some(destination) = node.next_to_look_for() {
+                    node.discover(Input::Look { destination }).await;
+                }
+                if let Some(destination) = node.next_direct_look() {
                     node.discover(Input::Look { destination }).await;
                 }
             }

@@ -47,6 +47,7 @@ async fn send_photo(
             Some(2),
             Some(2),
             None,
+            None,
         )
         .await;
     (response, raw)
@@ -213,6 +214,222 @@ async fn personal_photo_arrives_and_reads_back() {
     assert!(!b.events_named("items_changed").is_empty());
     a.stop().await;
     b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn photo_caption_travels_nearby_person_and_group_and_bad_captions_never_stall() {
+    // Person nearby: cleaned caption on both rows, in the event, and after a receiver restart.
+    let (mut a, mut b) = (Peer::new("QCA"), Peer::new("QCB"));
+    a.start_direct(&[&b], true).await;
+    b.start_direct(&[&a], true).await;
+    let raw = "  Line one\n\n\nLine two \u{1F600} \u{1F680}\t\u{202E}  ";
+    let cleaned = "Line one\n\nLine two \u{1F600} \u{1F680}";
+    let (thumbnail, data, _, _) = photo(12_000);
+    let response = a
+        .node()
+        .item_send(
+            Some(b.id),
+            None,
+            "photo",
+            &thumbnail,
+            &data,
+            Some(2),
+            Some(2),
+            None,
+            Some(raw.to_string()),
+        )
+        .await;
+    assert!(response.ok, "{:?}", response.error);
+    let id: Uuid = response.result.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let row = wait_incoming(&b, a.id).await;
+    assert_eq!(row["caption"], json!(cleaned));
+    let own = wait_row_state(&a, Some(b.id), None, id, "sent").await;
+    assert_eq!(own["caption"], json!(cleaned));
+    assert!(
+        b.events_named("item_received")
+            .iter()
+            .any(|event| event["details"]["caption"] == json!(cleaned)),
+        "item_received lacks the caption"
+    );
+    // A longer caption than 500 characters is refused cleanly, never saved or stuck.
+    let overlong = "\u{1F600}".repeat(501);
+    let refused = a
+        .node()
+        .item_send(
+            Some(b.id),
+            None,
+            "photo",
+            &thumbnail,
+            &data,
+            Some(2),
+            Some(2),
+            None,
+            Some(overlong),
+        )
+        .await;
+    assert!(!refused.ok);
+    assert!(
+        refused
+            .error
+            .unwrap_or_default()
+            .starts_with("item_bad_request"),
+        "overlong caption was not refused as a bad request"
+    );
+    // The sealed index keeps the caption across a restart.
+    b.stop().await;
+    b.start_direct(&[&a], true).await;
+    let after = wait_incoming(&b, a.id).await;
+    assert_eq!(after["caption"], json!(cleaned));
+
+    // A hostile offer whose caption is overlong and full of control and direction characters:
+    // the photo still completes and the caption is cleaned and capped at 500 characters.
+    let item = {
+        let mut bytes = jpeg(512);
+        bytes.extend_from_slice(&jpeg(1_500));
+        bytes
+    };
+    let hash = pathweft_core::item_hash(&item);
+    let wire = Uuid::new_v4();
+    let bad_caption = format!(
+        "\u{202E}\u{0007}{}\u{2066}\u{200B}",
+        "\u{1F600}".repeat(600)
+    );
+    let bad = match offer(wire, &item, hash, 1) {
+        Inner::ItemOffer {
+            item_id,
+            item_kind,
+            group_id,
+            total_len,
+            piece_size,
+            piece_count,
+            hash,
+            expiry_ms,
+            sent_at_ms,
+            key,
+            voice,
+            duration_ms,
+            codec,
+            store,
+            ..
+        } => Inner::ItemOffer {
+            item_id,
+            item_kind,
+            group_id,
+            total_len,
+            piece_size,
+            piece_count,
+            hash,
+            expiry_ms,
+            sent_at_ms,
+            key,
+            photo: Some(pathweft_core::PhotoMeta {
+                thumbnail_len: 512,
+                width: 2,
+                height: 2,
+                caption: Some(bad_caption),
+            }),
+            voice,
+            duration_ms,
+            codec,
+            store,
+        },
+        _ => unreachable!(),
+    };
+    deliver(&a, &b, bad).await;
+    let pieces = item.len().div_ceil(pathweft_core::ITEM_PIECE_BYTES);
+    assert_eq!(pieces, 1);
+    let sealed =
+        pathweft_core::seal_item_piece(&[7_u8; 32], &wire, 0, 1, item.len() as u32, &hash, &item)
+            .unwrap();
+    let packet = a
+        .node()
+        .state
+        .identity
+        .seal(
+            b.key,
+            Payload::ItemPiece {
+                item_id: wire,
+                index: 0,
+                data: pathweft_core::encode_item_piece(&sealed),
+            },
+        )
+        .unwrap();
+    let _ = b.node().state.received(packet).await;
+    let bad_row = timeout(Duration::from_secs(30), async {
+        loop {
+            let list = list_of(&b, Some(a.id), None).await;
+            if let Some(row) = find_row(&list, wire)
+                && row["state"] == "received"
+            {
+                return row.clone();
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("hostile caption stalled the photo");
+    assert_eq!(bad_row["caption"], json!("\u{1F600}".repeat(500)));
+    a.stop().await;
+    b.stop().await;
+
+    // Group nearby: all members get the cleaned caption as part of the same photo item.
+    let (mut a, mut b, mut c) = (Peer::new("QGA"), Peer::new("QGB"), Peer::new("QGC"));
+    a.start_direct(&[&b, &c], true).await;
+    b.start_direct(&[&a, &c], true).await;
+    c.start_direct(&[&a, &b], true).await;
+    let group = group_of(&a, &[&b, &c]).await;
+    let group_raw = "Group\ncaption\u{202E}\u{0007} \u{1F600}";
+    let group_cleaned = "Group\ncaption \u{1F600}";
+    let (thumbnail, data, _, _) = photo(15_600);
+    let response = a
+        .node()
+        .item_send(
+            None,
+            Some(group),
+            "photo",
+            &thumbnail,
+            &data,
+            Some(2),
+            Some(2),
+            None,
+            Some(group_raw.to_string()),
+        )
+        .await;
+    assert!(response.ok, "{:?}", response.error);
+    let logical: Uuid = response.result.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    for peer in [&b, &c] {
+        let row = timeout(Duration::from_secs(60), async {
+            loop {
+                let list = list_of(peer, None, Some(group)).await;
+                if let Some(row) = list["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["own"] == false && row["state"] == "received")
+                {
+                    return row.clone();
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("group member never received the captioned photo");
+        assert_eq!(row["caption"], json!(group_cleaned));
+    }
+    let own = wait_row_state(&a, None, Some(group), logical, "sent").await;
+    assert_eq!(own["caption"], json!(group_cleaned));
+    assert_eq!(own["recipients_sent"], 2);
+    a.stop().await;
+    b.stop().await;
+    c.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -666,6 +883,7 @@ async fn third_offer_from_one_sender_waits_for_a_place() {
                 thumbnail_len: thumbnail.len() as u32,
                 width: 2,
                 height: 2,
+                caption: None,
             }),
             voice: None,
             duration_ms: None,
@@ -802,6 +1020,7 @@ async fn contract_shapes_and_error_prefixes() {
             &B64.encode(&app1),
             Some(2),
             Some(2),
+            None,
             None,
         )
         .await;
@@ -1385,6 +1604,7 @@ fn offer(wire: Uuid, item: &[u8], hash: [u8; 32], expires_in_days: u64) -> Inner
             thumbnail_len: 512,
             width: 2,
             height: 2,
+            caption: None,
         }),
         voice: None,
         duration_ms: None,
@@ -1684,6 +1904,7 @@ async fn fill(peer: &Peer) {
                         thumbnail_len: 512,
                         width: 2,
                         height: 2,
+                        caption: None,
                     },
                     group_id: None,
                     recipients: vec![crate::items::OutgoingRecipient {
@@ -2022,6 +2243,7 @@ async fn a_preview_that_is_not_a_plain_jpeg_is_not_handed_out() {
                 thumbnail_len: 512,
                 width: 2,
                 height: 2,
+                caption: None,
             },
             total_len: item.len() as u32,
             piece_size: pathweft_core::ITEM_PIECE_BYTES as u32,

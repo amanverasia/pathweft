@@ -51,6 +51,28 @@ object NodeController {
         ChatCenter(app, { native("personal_messages") }, { chatRequest(it) },
             { native("request", JSONObject().put("command", "group_invitations")) },
             photoArrivals = PhotoArrivalStore(app), blockedIds = { blockedNodeIds() },
+            photoCaption = { key, itemId ->
+                // Cold start: captions live in memory only, so read the newest item rows once for a preview.
+                val answer = runCatching {
+                    native("request", JSONObject().put("command", "item_list")
+                        .put(if (key.group) "group" else "contact", key.id)
+                        .put("start", 0).put("limit", 100))
+                }.getOrNull()
+                val items = answer?.takeIf { it.optBoolean("ok") }
+                    ?.optJSONObject("result")?.optJSONArray("items")
+                if (items == null) null
+                else {
+                    var found: String? = null
+                    for (i in 0 until items.length()) {
+                        val row = items.optJSONObject(i) ?: continue
+                        if (row.optString("id") == itemId) {
+                            found = PhotoModel.cleanCaption(row.optString("caption"))
+                            break
+                        }
+                    }
+                    found
+                }
+            },
             contactNames = {
                 // The owner's names for contacts, by node ID (as the Chats list shows them); runs on the worker.
                 val saved = ContactNames.read(app)
@@ -1141,8 +1163,8 @@ object NodeController {
     }
 
     /** A just-sent item previews in the chat list (point 4); runs on the caller's worker. */
-    internal fun recordOwnPhoto(key: ChatKey, id: String, kind: String) {
-        runCatching { chats.recordOwnItem(key, id, kind) }
+    internal fun recordOwnPhoto(key: ChatKey, id: String, kind: String, caption: String? = null) {
+        runCatching { chats.recordOwnItem(key, id, kind, caption) }
     }
 
     internal fun markRead(key: ChatKey, ids: Set<String>, retained: List<String>? = null): Boolean {

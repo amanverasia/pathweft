@@ -54,6 +54,17 @@ pub(crate) const ANNOUNCE_EVERY: Duration = Duration::from_secs(20);
 const ANNOUNCE_JITTER_MS: u64 = 2_000;
 /// Never two announcements closer than this, also when new neighbours ask for an early one.
 pub(crate) const MIN_GAP: Duration = Duration::from_secs(2);
+/// Extra announcements so long after joining a network. Wi-Fi drops many multicast datagrams, and a
+/// lost first one must not cost a returning phone a whole [`ANNOUNCE_EVERY`].
+const EARLY: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+];
+/// Neighbours of earlier networks that are greeted by unicast after joining.
+const MAX_REMEMBERED: usize = MAX_LAN_LINKS;
+/// A known neighbour that is not bound yet gets a unicast answer at most this often.
+const ANSWER_GAP: Duration = Duration::from_secs(5);
 /// A neighbour not heard for three announcements is gone.
 pub(crate) const PEER_TTL: Duration = Duration::from_secs(65);
 /// Give an unbound link with a failed dial or handshake this long before freeing its place.
@@ -71,6 +82,9 @@ const UNBOUND_DIAL_GAP: Duration = Duration::from_secs(10);
 pub(crate) const MAX_LAN_LINKS: usize = 8;
 /// Reserve places for other devices even when one address advertises several listening ports.
 const MAX_LAN_LINKS_PER_IP: usize = 2;
+/// Newcomers held pending while older listings on their address are checked: at most one per
+/// address (the newest wins), and this many in total.
+const MAX_PENDING_NEWCOMERS: usize = 4;
 /// Datagrams looked at: 20 a second, burst 40. More are read and dropped unparsed.
 const RECEIVE_RATE: (f64, f64) = (20.0, 40.0);
 /// New neighbours taken: one every 2 seconds, burst 4.
@@ -84,6 +98,11 @@ const INBOUND_RATE: (f64, f64) = (1.0, 8.0);
 const INBOUND_ADDRESSES: usize = 256;
 /// After the socket failed, try again this much later unless the host names the network again.
 const RETRY_AFTER: Duration = Duration::from_secs(10);
+/// A quick check of an older listing on the same address when a new port appears there.
+const CHECK_TIMEOUT: Duration = Duration::from_millis(1500);
+/// TCP_USER_TIMEOUT on LAN protected connections (Linux and Android only): 15 seconds.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) const LAN_USER_TIMEOUT_MS: u32 = 15_000;
 /// So many announcements in a row that could not be sent end the run: the network has gone.
 const SEND_FAILURES: u32 = 3;
 
@@ -234,8 +253,13 @@ pub(crate) enum Heard {
     Ignored(&'static str),
     /// A neighbour we know is still there.
     Known,
+    /// A neighbour we know keeps announcing without a binding: it may have missed our answer.
+    Unanswered(SocketAddr),
     /// A new neighbour: list it as a link.
     New(SocketAddr),
+    /// A new neighbour with older listings on its address: answer it once, but list it only
+    /// after the liveness checks of those listings finish.
+    Pending(SocketAddr),
     /// A neighbour whose link we listed said that it leaves: drop that link.
     Left(SocketAddr, LinkId),
 }
@@ -248,6 +272,15 @@ struct Peer {
     link: Option<LinkId>,
     /// The neighbour answered on the link at least once.
     bound: bool,
+    /// Our last unicast answer to it.
+    answered: Instant,
+}
+
+/// A newcomer held while older listings on its address are checked.
+struct Pending {
+    address: SocketAddr,
+    heard: Instant,
+    added: Instant,
 }
 
 /// The most recent actual connection result for a LAN discovery link.
@@ -255,19 +288,52 @@ struct Peer {
 pub(super) struct Dial {
     failed: AtomicBool,
     last_attempt: Mutex<Option<Instant>>,
+    /// A started connection ended by error; the next redial is watched for a refusal.
+    ended_by_error: AtomicBool,
+    /// The listing is to be dropped because its redial after an error was refused.
+    pub(super) drop_now: AtomicBool,
 }
 
 impl Dial {
     pub(super) async fn open(
-        &self,
+        self: &Arc<Self>,
         pool: &Arc<LinkPool>,
         key: PoolKey,
         bound: bool,
     ) -> Result<OutboundHandle, HandshakeError> {
-        pool.ensure_lan(key, &|| self.try_start(Instant::now(), bound), |worked| {
-            self.failed.store(!worked, Ordering::Relaxed)
-        })
+        let dial = Arc::clone(self);
+        let ended = Box::new(move || dial.note_error_end()) as Box<dyn FnOnce() + Send>;
+        pool.ensure_lan(
+            key,
+            &|| self.try_start(Instant::now(), bound),
+            |result| self.record_attempt(result),
+            Some(ended),
+        )
         .await
+    }
+
+    pub(crate) fn note_error_end(&self) {
+        self.ended_by_error.store(true, Ordering::SeqCst);
+    }
+
+    fn record_attempt(&self, result: crate::protected::DialReport) {
+        match result {
+            crate::protected::DialReport::Completed => {
+                self.failed.store(false, Ordering::Relaxed);
+                self.ended_by_error.store(false, Ordering::SeqCst);
+            }
+            crate::protected::DialReport::Refused => {
+                self.failed.store(true, Ordering::Relaxed);
+                if self.ended_by_error.swap(false, Ordering::SeqCst) {
+                    self.drop_now.store(true, Ordering::SeqCst);
+                }
+            }
+            crate::protected::DialReport::Failed => {
+                self.failed.store(true, Ordering::Relaxed);
+                // A timeout keeps today's rules instead of dropping the listing at once.
+                self.ended_by_error.store(false, Ordering::SeqCst);
+            }
+        }
     }
 
     fn try_start(&self, now: Instant, bound: bool) -> bool {
@@ -294,6 +360,10 @@ pub(crate) struct Peers {
     new_peers: Bucket,
     /// The last announcement: when by the running clock, and by the wall clock in milliseconds.
     last_sent: Option<(Instant, u64)>,
+    /// Older listings on an address to check with a short fresh TCP connection.
+    checks: Vec<(SocketAddr, LinkId)>,
+    /// Newcomers waiting for those checks, at most one per address (the newest wins).
+    pending: HashMap<Ipv4Addr, Pending>,
 }
 
 impl Peers {
@@ -308,16 +378,27 @@ impl Peers {
             receive: Bucket::new(RECEIVE_RATE, now),
             new_peers: Bucket::new(NEW_PEER_RATE, now),
             last_sent: None,
+            checks: Vec::new(),
+            pending: HashMap::new(),
         }
     }
 
     /// An announcement went out now, with this nonce.
     pub(crate) fn sent(&mut self, nonce: [u8; 8], now: Instant, wall_ms: u64) {
+        self.remember_own(nonce);
+        self.last_sent = Some((now, wall_ms));
+    }
+
+    /// Remember a unicast announcement without changing the multicast schedule.
+    pub(crate) fn sent_unicast(&mut self, nonce: [u8; 8]) {
+        self.remember_own(nonce);
+    }
+
+    fn remember_own(&mut self, nonce: [u8; 8]) {
         if self.own.len() >= OWN_NONCES {
             self.own.pop_front();
         }
         self.own.push_back(nonce);
-        self.last_sent = Some((now, wall_ms));
     }
 
     /// The earliest time the next announcement may go out.
@@ -356,6 +437,11 @@ impl Peers {
         let address = SocketAddr::V4(SocketAddrV4::new(ip, announcement.port));
         if announcement.leaving {
             self.unreachable.remove(&address);
+            let pending_removed = self
+                .pending
+                .get(&ip)
+                .is_some_and(|pending| pending.address == address)
+                && self.pending.remove(&ip).is_some();
             return match self.peers.remove(&address) {
                 Some(Peer {
                     link: Some(link), ..
@@ -365,6 +451,7 @@ impl Peers {
                     self.peers.insert(address, peer);
                     Heard::Ignored("not ours")
                 }
+                None if pending_removed => Heard::Ignored("pending"),
                 None => Heard::Ignored("unknown"),
             };
         }
@@ -373,6 +460,21 @@ impl Peers {
         }
         if let Some(peer) = self.peers.get_mut(&address) {
             peer.heard = now;
+            if !peer.bound && now.saturating_duration_since(peer.answered) >= ANSWER_GAP {
+                peer.answered = now;
+                return Heard::Unanswered(address);
+            }
+            return Heard::Known;
+        }
+        let was_pending = self
+            .pending
+            .get(&ip)
+            .is_some_and(|pending| pending.address == address);
+        if was_pending {
+            if let Some(pending) = self.pending.get_mut(&ip) {
+                pending.heard = now;
+            }
+            self.check_older_on_ip(address);
             return Heard::Known;
         }
         if self
@@ -382,44 +484,162 @@ impl Peers {
         {
             return Heard::Ignored("cooldown");
         }
-        if self.peers.len() >= MAX_LAN_LINKS {
-            return Heard::Ignored("full");
+        let older_on_ip = self.peers.keys().any(|peer| peer.ip() == address.ip());
+        if !older_on_ip {
+            if self.peers.len() >= MAX_LAN_LINKS {
+                return Heard::Ignored("full");
+            }
+            if !self.new_peers.take(now) {
+                return Heard::Ignored("rate");
+            }
+            self.check_older_on_ip(address);
+            self.pending.remove(&ip);
+            self.cooldown.remove(&address);
+            self.peers.insert(
+                address,
+                Peer {
+                    heard: now,
+                    added: now,
+                    link: None,
+                    bound: false,
+                    answered: now,
+                },
+            );
+            return Heard::New(address);
         }
-        if self
-            .peers
-            .keys()
-            .filter(|peer| peer.ip() == address.ip())
-            .count()
-            >= MAX_LAN_LINKS_PER_IP
-        {
-            return Heard::Ignored("address full");
+        // Older listings on this address: hold the newcomer while they are checked, and let
+        // the checks decide whether its place is free.
+        if !self.pending.contains_key(&ip) && self.pending.len() >= MAX_PENDING_NEWCOMERS {
+            return Heard::Ignored("pending full");
         }
         if !self.new_peers.take(now) {
             return Heard::Ignored("rate");
         }
+        self.check_older_on_ip(address);
+        self.cooldown.remove(&address);
+        self.pending.insert(
+            ip,
+            Pending {
+                address,
+                heard: now,
+                added: now,
+            },
+        );
+        Heard::Pending(address)
+    }
+
+    /// List the older listed ports on this address for a quick liveness check.
+    fn check_older_on_ip(&mut self, newcomer: SocketAddr) {
+        for (address, peer) in &self.peers {
+            if address.ip() != newcomer.ip() || *address == newcomer {
+                continue;
+            }
+            let Some(link) = peer.link else {
+                continue;
+            };
+            if !self
+                .checks
+                .iter()
+                .any(|(seen, seen_link)| *seen == *address && *seen_link == link)
+            {
+                self.checks.push((*address, link));
+            }
+        }
+        self.checks.sort();
+    }
+
+    /// Hand out the checks queued so far.
+    pub(crate) fn take_checks(&mut self) -> Vec<(SocketAddr, LinkId)> {
+        std::mem::take(&mut self.checks)
+    }
+
+    /// A quick check found this listing dead: remove only that same listing.
+    pub(crate) fn check_dead(&mut self, address: SocketAddr, link: LinkId) -> bool {
+        if self
+            .peers
+            .get(&address)
+            .is_some_and(|peer| peer.link == Some(link))
+        {
+            self.peers.remove(&address);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Addresses that have a pending newcomer.
+    pub(crate) fn pending_ips(&self) -> Vec<Ipv4Addr> {
+        self.pending.keys().copied().collect()
+    }
+
+    /// List a pending newcomer on `ip` if a place is free now. Otherwise forget it: its next
+    /// announcement can try again.
+    pub(crate) fn list_pending(&mut self, ip: Ipv4Addr, now: Instant) -> Option<SocketAddr> {
+        let pending = self.pending.get(&ip)?;
+        let address = pending.address;
+        let full = self.peers.len() >= MAX_LAN_LINKS
+            || self.peers.keys().filter(|peer| peer.ip() == ip).count() >= MAX_LAN_LINKS_PER_IP;
+        if full
+            || self.peers.contains_key(&address)
+            || self
+                .cooldown
+                .get(&address)
+                .is_some_and(|until| now < *until)
+        {
+            self.pending.remove(&ip);
+            return None;
+        }
+        let pending = self.pending.remove(&ip).unwrap();
         self.cooldown.remove(&address);
         self.peers.insert(
             address,
             Peer {
-                heard: now,
-                added: now,
+                heard: pending.heard,
+                added: pending.added,
                 link: None,
                 bound: false,
+                answered: pending.added,
             },
         );
-        Heard::New(address)
+        Some(address)
     }
 
     /// The neighbour's link was listed.
     pub(crate) fn listed(&mut self, address: SocketAddr, link: LinkId) {
         if let Some(peer) = self.peers.get_mut(&address) {
             peer.link = Some(link);
+        } else if let IpAddr::V4(ip) = address.ip()
+            && self
+                .pending
+                .get(&ip)
+                .is_some_and(|pending| pending.address == address)
+        {
+            let pending = self.pending.remove(&ip).unwrap();
+            self.cooldown.remove(&address);
+            self.peers.insert(
+                address,
+                Peer {
+                    heard: pending.heard,
+                    added: pending.added,
+                    link: Some(link),
+                    bound: false,
+                    answered: pending.added,
+                },
+            );
         }
     }
 
     /// The link could not be listed: forget the neighbour, so its next announcement tries again.
     pub(crate) fn failed(&mut self, address: SocketAddr) {
         self.peers.remove(&address);
+        if let IpAddr::V4(ip) = address.ip()
+            && self
+                .pending
+                .get(&ip)
+                .is_some_and(|pending| pending.address == address)
+        {
+            self.pending.remove(&ip);
+        }
     }
 
     /// The address was listed by somebody else already: keep hearing it, never drop that link.
@@ -504,9 +724,45 @@ impl Peers {
         gone
     }
 
+    /// The addresses heard on this network, for a unicast greeting after the next join: the
+    /// neighbours of now first, then earlier ones, at most [`MAX_REMEMBERED`].
+    pub(crate) fn remember(&self, remembered: &mut Vec<Ipv4Addr>) {
+        let mut now: Vec<_> = self
+            .peers
+            .keys()
+            .filter_map(|address| match address.ip() {
+                IpAddr::V4(ip) => Some(ip),
+                IpAddr::V6(_) => None,
+            })
+            .chain(self.pending.keys().copied())
+            .collect();
+        now.sort();
+        let earlier = std::mem::take(remembered);
+        for ip in now.into_iter().chain(earlier) {
+            if !remembered.contains(&ip) && remembered.len() < MAX_REMEMBERED {
+                remembered.push(ip);
+            }
+        }
+    }
+
+    /// Those of `remembered` that are on this network and have not been heard on it yet.
+    pub(crate) fn missing(&self, remembered: &[Ipv4Addr]) -> Vec<Ipv4Addr> {
+        remembered
+            .iter()
+            .copied()
+            .filter(|ip| {
+                *ip != self.interface.address
+                    && self.interface.host(*ip)
+                    && !self.pending.contains_key(ip)
+                    && !self.peers.keys().any(|peer| peer.ip() == IpAddr::V4(*ip))
+            })
+            .collect()
+    }
+
     /// The network goes: every link listed from here.
     pub(crate) fn take_all(&mut self) -> Vec<(SocketAddr, LinkId)> {
         self.unreachable.clear();
+        self.pending.clear();
         let mut all: Vec<_> = self
             .peers
             .drain()
@@ -514,6 +770,12 @@ impl Peers {
             .collect();
         all.sort();
         all
+    }
+
+    /// How many newcomers are held pending.
+    #[cfg(test)]
+    fn pending_count(&self) -> usize {
+        self.pending.len()
     }
 
     pub(crate) fn unreachable_count(&self) -> usize {
@@ -585,6 +847,15 @@ pub(crate) struct Lan {
     announced: AtomicU64,
     heard: AtomicU64,
     inbound_refused: AtomicU64,
+    /// Tests only: end the network without the leaving announcement (a phone whose Wi-Fi is gone).
+    #[cfg(test)]
+    silent_leaving: AtomicBool,
+    /// Tests only: make the next unicast receive fail once.
+    #[cfg(test)]
+    fail_unicast: AtomicBool,
+    /// Tests only: lose every multicast datagram on the way in.
+    #[cfg(test)]
+    multicast_lost: AtomicBool,
 }
 
 impl Lan {
@@ -596,6 +867,48 @@ impl Lan {
             announced: AtomicU64::new(0),
             heard: AtomicU64::new(0),
             inbound_refused: AtomicU64::new(0),
+            #[cfg(test)]
+            silent_leaving: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_unicast: AtomicBool::new(false),
+            #[cfg(test)]
+            multicast_lost: AtomicBool::new(false),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn silence_leaving(&self) {
+        self.silent_leaving.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn lose_multicast(&self, lost: bool) {
+        self.multicast_lost.store(lost, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_unicast_once(&self) {
+        self.fail_unicast.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    fn take_fail_unicast(&self) -> bool {
+        self.fail_unicast.swap(false, Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_unicast_pending(&self) -> bool {
+        self.fail_unicast.load(Ordering::Relaxed)
+    }
+
+    fn says_leaving(&self) -> bool {
+        #[cfg(test)]
+        {
+            !self.silent_leaving.load(Ordering::Relaxed)
+        }
+        #[cfg(not(test))]
+        {
+            true
         }
     }
 
@@ -644,6 +957,74 @@ enum Listed {
     Taken,
     /// The node has no room for another discovery link.
     Full,
+}
+
+struct CheckResult {
+    address: SocketAddr,
+    link: LinkId,
+    alive: bool,
+}
+
+/// Background liveness checks of older listings on one address. One at a time per address, and
+/// every result dies with the network generation it started in.
+struct Checks {
+    active: HashMap<SocketAddr, LinkId>,
+    results: tokio::sync::mpsc::UnboundedSender<CheckResult>,
+    lifetime: Lifetime,
+}
+
+impl Checks {
+    fn new(lifetime: Lifetime) -> (Self, tokio::sync::mpsc::UnboundedReceiver<CheckResult>) {
+        let (results, receiver) = tokio::sync::mpsc::unbounded_channel();
+        (
+            Self {
+                active: HashMap::new(),
+                results,
+                lifetime,
+            },
+            receiver,
+        )
+    }
+
+    fn schedule(&mut self, peers: &mut Peers) {
+        for (address, link) in peers.take_checks() {
+            if self.active.get(&address) == Some(&link) {
+                continue;
+            }
+            self.active.insert(address, link);
+            let lifetime = self.lifetime.clone();
+            let results = self.results.clone();
+            tokio::spawn(async move {
+                let check = tokio::time::timeout(CHECK_TIMEOUT, TcpStream::connect(address));
+                tokio::pin!(check);
+                let alive = tokio::select! {
+                    _ = ended(Some(lifetime.clone())) => return,
+                    result = &mut check => matches!(result, Ok(Ok(_))),
+                };
+                if lifetime.has_changed().unwrap_or(true) {
+                    return;
+                }
+                let _ = results.send(CheckResult {
+                    address,
+                    link,
+                    alive,
+                });
+            });
+        }
+    }
+
+    fn finish(&mut self, result: &CheckResult) {
+        if self.active.get(&result.address) == Some(&result.link) {
+            self.active.remove(&result.address);
+        }
+    }
+
+    /// Whether a check of some listing on `ip` is still running.
+    fn active_on(&self, ip: Ipv4Addr) -> bool {
+        self.active
+            .keys()
+            .any(|address| address.ip() == IpAddr::V4(ip))
+    }
 }
 
 impl State {
@@ -773,11 +1154,12 @@ impl State {
             return std::future::pending().await;
         };
         let mut setting = rt.lan.setting.subscribe();
+        let mut remembered = Vec::new();
         loop {
             let current = *setting.borrow_and_update();
             let mut retry = false;
             if let Some(current) = current {
-                match Socket::open(current, self.listen.port()) {
+                match Socket::open(current, self.listen.port(), rt.lan.says_leaving()) {
                     Ok(socket) => {
                         rt.lan.show(|shown| {
                             shown.on = true;
@@ -789,7 +1171,14 @@ impl State {
                             json!({"interface": current.interface.to_string()}),
                         );
                         let result = self
-                            .serve_lan(rt, &mut setting, socket, current, &incoming)
+                            .serve_lan(
+                                rt,
+                                &mut setting,
+                                socket,
+                                current,
+                                &incoming,
+                                &mut remembered,
+                            )
                             .await;
                         rt.lan.show(|shown| {
                             shown.on = false;
@@ -840,76 +1229,151 @@ impl State {
         mut socket: Socket,
         current: Setting,
         incoming: &Incoming,
+        remembered: &mut Vec<Ipv4Addr>,
     ) -> Result<()> {
         let (generation, lifetime) = watch::channel(());
+        let (mut checks, mut check_results) = Checks::new(lifetime.clone());
         let mut peers = Peers::new(current.interface, socket.port, Instant::now());
-        let mut next = tokio::time::Instant::now();
+        let joined = tokio::time::Instant::now();
+        let mut next = joined;
         let mut ticks = tokio::time::interval(Duration::from_secs(1));
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut buffer = [0_u8; 64];
+        let mut multicast = [0_u8; 64];
+        let mut unicast = [0_u8; 64];
         let mut failures = 0_u32;
         let result = loop {
             tokio::select! {
                 _ = tokio::time::sleep_until(next) => {
-                    if !self.lan_announce(rt, &socket, &mut peers).await {
+                    let sent = self.lan_announce(rt, &socket, &mut peers).await;
+                    let now = tokio::time::Instant::now();
+                    let early = EARLY.iter().map(|after| joined + *after).find(|at| *at > now);
+                    if joined + EARLY[EARLY.len() - 1] + MIN_GAP > now {
+                        // Unicast is repeated by the radio and passes a closed multicast window.
+                        for ip in peers.missing(remembered) {
+                            self.lan_answer(rt, &socket, &mut peers, ip).await;
+                        }
+                    }
+                    if sent {
+                        failures = 0;
+                    } else if early.is_none() {
                         failures += 1;
                         if failures >= SEND_FAILURES {
                             break Err(anyhow::anyhow!("announcements could not be sent"));
                         }
-                    } else {
-                        failures = 0;
                     }
-                    next = tokio::time::Instant::now() + ANNOUNCE_EVERY + jitter();
+                    next = early.unwrap_or_else(|| now + ANNOUNCE_EVERY + jitter());
                 }
                 // Use the ordinary protected TCP handler and its global limits.
                 accepted = async { socket.listener.as_ref().unwrap().accept().await }, if socket.listener.is_some() => {
                     match accepted {
-                        Ok((stream, addr)) => { let _ = incoming.try_send((stream, addr, lifetime.clone())); }
+                        Ok((stream, addr)) => {
+                            set_lan_user_timeout(&stream);
+                            let _ = incoming.try_send((stream, addr, lifetime.clone()));
+                        }
                         Err(error) => break Err(error).context("local TCP accept failed"),
                     }
                 }
-                received = socket.udp.recv_from(&mut buffer) => {
+                received = socket.udp.recv_from(&mut multicast) => {
                     let (length, from) = match received {
                         Ok(received) => received,
                         Err(error) => break Err(error).context("the local network socket failed"),
                     };
-                    let now = Instant::now();
-                    let heard = peers.heard(now, from, &buffer[..length]);
-                    if matches!(heard, Heard::Known | Heard::New(_) | Heard::Left(..)) {
-                        rt.lan.heard.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(test)]
+                    if rt.lan.multicast_lost.load(Ordering::Relaxed) {
+                        continue;
                     }
-                    match heard {
-                        Heard::New(address) => match self.lan_link_up(rt, address) {
-                            Listed::Link(link) => {
-                                peers.listed(address, link);
-                                // Tell the newcomer about us soon, so its link to us comes up
-                                // without waiting for our next regular announcement.
-                                let soon = peers.may_send_at().map_or(now, |at| at.max(now));
-                                next = next.min(tokio::time::Instant::from_std(soon));
+                    self.lan_datagram(
+                        rt,
+                        &socket,
+                        &mut peers,
+                        &mut next,
+                        &mut checks,
+                        from,
+                        &multicast[..length],
+                    )
+                    .await;
+                }
+                received = async {
+                    match socket.unicast.as_ref() {
+                        Some(unicast_socket) => {
+                            #[cfg(test)]
+                            if rt.lan.take_fail_unicast() {
+                                return Err(std::io::Error::other("test unicast receive error"));
                             }
-                            Listed::Taken => peers.not_owned(address),
-                            Listed::Full => peers.failed(address),
-                        },
-                        Heard::Left(address, link) => self.lan_link_down(rt, address, link),
-                        Heard::Known | Heard::Ignored(_) => {}
+                            unicast_socket.recv_from(&mut unicast).await
+                        }
+                        None => std::future::pending().await,
                     }
-                    if heard != Heard::Ignored("rate") {
-                        rt.lan.show(|shown| shown.unreachable = peers.unreachable_count());
-                        if peers.overdue(crate::outbox::now_ms().unwrap_or(0)) {
-                            // Awake for a moment after a sleep: announce now (E-53).
-                            next = tokio::time::Instant::now();
+                } => {
+                    match received {
+                        Ok((length, from)) => {
+                            self.lan_datagram(
+                                rt,
+                                &socket,
+                                &mut peers,
+                                &mut next,
+                                &mut checks,
+                                from,
+                                &unicast[..length],
+                            )
+                            .await;
+                        }
+                        Err(_) => {
+                            // The unicast socket is optional: close only it and go on with multicast.
+                            socket.unicast = None;
                         }
                     }
                 }
+                Some(done) = check_results.recv() => {
+                    checks.finish(&done);
+                    if !done.alive && peers.check_dead(done.address, done.link) {
+                        self.lan_link_down(rt, done.address, done.link);
+                    }
+                    if let IpAddr::V4(ip) = done.address.ip() {
+                        self.resolve_pending(
+                            rt,
+                            &mut peers,
+                            &checks,
+                            &mut next,
+                            ip,
+                            Instant::now(),
+                        );
+                    }
+                }
                 _ = ticks.tick() => {
+                    let drop_now: Vec<(SocketAddr, LinkId)> = {
+                        let links = rt.links.lock().unwrap();
+                        links
+                            .iter()
+                            .filter_map(|entry| {
+                                let dial = entry.lan_dial.as_ref()?;
+                                if !dial.drop_now.swap(false, Ordering::SeqCst) {
+                                    return None;
+                                }
+                                match &entry.target {
+                                    DiscoveryTarget::Tcp { address, .. } => Some((*address, entry.id)),
+                                    _ => None,
+                                }
+                            })
+                            .collect()
+                    };
+                    for (address, link) in drop_now {
+                        if peers.check_dead(address, link) {
+                            self.lan_link_down(rt, address, link);
+                        }
+                    }
+                    let now = Instant::now();
                     let bound = rt.engine.lock().unwrap().bound_links(rt.now());
                     let failed: Vec<_> = rt.links.lock().unwrap().iter()
                         .filter(|entry| entry.lan_dial.as_ref().is_some_and(|dial| dial.failed.load(Ordering::Relaxed)))
                         .map(|entry| entry.id)
                         .collect();
                     let unreachable_before = peers.unreachable_count(); // testing telemetry (D-118)
-                    for (address, link) in peers.expire(Instant::now(), &bound, &failed) {
+                    for (address, link) in peers.expire(now, &bound, &failed) {
                         self.lan_link_down(rt, address, link);
+                    }
+                    for ip in peers.pending_ips() {
+                        self.resolve_pending(rt, &mut peers, &checks, &mut next, ip, now);
                     }
                     let unreachable_after = peers.unreachable_count();
                     if unreachable_after > unreachable_before {
@@ -923,14 +1387,120 @@ impl State {
             }
         };
         drop(generation);
+        peers.remember(remembered);
         // The network changed or went: say so once, and drop every link found on it.
-        if socket.announce(true).await.is_some() {
+        if socket.leaving_enabled && socket.announce(true).await.is_some() {
             socket.said_leaving();
         }
         for (address, link) in peers.take_all() {
             self.lan_link_down(rt, address, link);
         }
         result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn lan_datagram(
+        self: &Arc<Self>,
+        rt: &DiscoveryRuntime,
+        socket: &Socket,
+        peers: &mut Peers,
+        next: &mut tokio::time::Instant,
+        checks: &mut Checks,
+        from: SocketAddr,
+        bytes: &[u8],
+    ) {
+        let now = Instant::now();
+        let heard = peers.heard(now, from, bytes);
+        if matches!(
+            heard,
+            Heard::Known
+                | Heard::Unanswered(_)
+                | Heard::New(_)
+                | Heard::Pending(_)
+                | Heard::Left(..)
+        ) {
+            rt.lan.heard.fetch_add(1, Ordering::Relaxed);
+        }
+        match heard {
+            Heard::New(address) | Heard::Pending(address) | Heard::Unanswered(address) => {
+                // One unicast answer for a new neighbour at once. A known one gets another only
+                // while unbound and after ANSWER_GAP, so two nodes cannot ping-pong.
+                if let IpAddr::V4(ip) = address.ip() {
+                    self.lan_answer(rt, socket, peers, ip).await;
+                }
+                if matches!(heard, Heard::New(_)) {
+                    self.list_newcomer(rt, peers, next, address, now);
+                }
+            }
+            Heard::Left(address, link) => self.lan_link_down(rt, address, link),
+            Heard::Known | Heard::Ignored(_) => {}
+        }
+        checks.schedule(peers);
+        for ip in peers.pending_ips() {
+            self.resolve_pending(rt, peers, checks, next, ip, now);
+        }
+        if heard != Heard::Ignored("rate") {
+            rt.lan
+                .show(|shown| shown.unreachable = peers.unreachable_count());
+            if peers.overdue(crate::outbox::now_ms().unwrap_or(0)) {
+                // Awake for a moment after a sleep: announce now (E-53).
+                *next = tokio::time::Instant::now();
+            }
+        }
+    }
+
+    /// List a pending newcomer on `ip` once its checks finished, if a place is free now.
+    fn resolve_pending(
+        self: &Arc<Self>,
+        rt: &DiscoveryRuntime,
+        peers: &mut Peers,
+        checks: &Checks,
+        next: &mut tokio::time::Instant,
+        ip: Ipv4Addr,
+        now: Instant,
+    ) {
+        if checks.active_on(ip) {
+            return;
+        }
+        if let Some(address) = peers.list_pending(ip, now) {
+            self.list_newcomer(rt, peers, next, address, now);
+        }
+    }
+
+    /// A newcomer's place is free: list it as a LAN link and tell it about us soon.
+    fn list_newcomer(
+        self: &Arc<Self>,
+        rt: &DiscoveryRuntime,
+        peers: &mut Peers,
+        next: &mut tokio::time::Instant,
+        address: SocketAddr,
+        now: Instant,
+    ) {
+        match self.lan_link_up(rt, address) {
+            Listed::Link(link) => {
+                peers.listed(address, link);
+                // Tell the newcomer about us soon, so its link to us comes up without waiting
+                // for our next regular announcement.
+                let soon = peers.may_send_at().map_or(now, |at| at.max(now));
+                *next = (*next).min(tokio::time::Instant::from_std(soon));
+            }
+            Listed::Taken => peers.not_owned(address),
+            Listed::Full => peers.failed(address),
+        }
+    }
+
+    /// Our announcement by unicast to one neighbour.
+    async fn lan_answer(
+        &self,
+        rt: &DiscoveryRuntime,
+        socket: &Socket,
+        peers: &mut Peers,
+        ip: Ipv4Addr,
+    ) {
+        if let Some(nonce) = socket.announce_unicast(ip).await {
+            peers.sent_unicast(nonce);
+            rt.lan.announced.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// One regular announcement. Whether it went out.
@@ -966,23 +1536,29 @@ fn nonce() -> [u8; 8] {
 struct Socket {
     listener: Option<TcpListener>,
     udp: tokio::net::UdpSocket,
+    /// A second socket bound to the interface address and announcement port, for unicast.
+    unicast: Option<tokio::net::UdpSocket>,
     to: SocketAddr,
+    announce_port: u16,
     /// The node's own TCP port, which the announcements carry.
     port: u16,
     /// A second handle of the same socket, for one "leaving" announcement when the task ends
     /// without having said it (the node stops). `None` once it was said.
     leave: Option<std::net::UdpSocket>,
+    /// False only in a test that models a network disappearing without a goodbye.
+    leaving_enabled: bool,
 }
 
 impl Socket {
     /// A UDP socket bound to the group and port, member of the group on the interface only,
     /// sending there with TTL 1. Several nodes on one machine can share the port.
-    fn open(setting: Setting, port: u16) -> Result<Self> {
+    fn open(setting: Setting, port: u16, leaving_enabled: bool) -> Result<Self> {
         let listener = if cfg!(target_os = "android") {
             Some(Self::private_listener(setting.interface.address)?)
         } else {
             None
         };
+        let announce_port = setting.port;
         let port = match &listener {
             Some(tcp) => tcp.local_addr()?.port(),
             None => port,
@@ -991,12 +1567,20 @@ impl Socket {
         let leave = std.try_clone().context("open the local network socket")?;
         std.set_nonblocking(true)?;
         let udp = tokio::net::UdpSocket::from_std(std)?;
+        // A second socket is optional: without it announcements stay multicast only.
+        let unicast = open_unicast(setting).ok().and_then(|socket| {
+            socket.set_nonblocking(true).ok()?;
+            tokio::net::UdpSocket::from_std(socket).ok()
+        });
         Ok(Self {
             udp,
+            unicast,
             listener,
-            to: SocketAddr::V4(SocketAddrV4::new(GROUP, setting.port)),
+            to: SocketAddr::V4(SocketAddrV4::new(GROUP, announce_port)),
+            announce_port,
             port,
             leave: Some(leave),
+            leaving_enabled,
         })
     }
 
@@ -1023,6 +1607,18 @@ impl Socket {
         sent.ok().map(|_| announcement.nonce)
     }
 
+    /// Sends our announcement by unicast to a neighbour on the announcement port.
+    async fn announce_unicast(&self, to: Ipv4Addr) -> Option<[u8; 8]> {
+        let unicast = self.unicast.as_ref()?;
+        let announcement = self.announcement(false);
+        let target = SocketAddr::V4(SocketAddrV4::new(to, self.announce_port));
+        unicast
+            .send_to(&announcement.to_bytes(), target)
+            .await
+            .ok()
+            .map(|_| announcement.nonce)
+    }
+
     fn said_leaving(&mut self) {
         self.leave = None;
     }
@@ -1030,7 +1626,9 @@ impl Socket {
 
 impl Drop for Socket {
     fn drop(&mut self) {
-        if let Some(socket) = self.leave.take() {
+        if self.leaving_enabled
+            && let Some(socket) = self.leave.take()
+        {
             let announcement = self.announcement(true);
             let _ = socket.set_nonblocking(true);
             let _ = socket.send_to(&announcement.to_bytes(), self.to);
@@ -1096,6 +1694,68 @@ pub(super) fn open_multicast(setting: Setting) -> Result<std::net::UdpSocket> {
         bail!(std::io::Error::last_os_error());
     }
     Ok(socket)
+}
+
+/// A second UDP socket on the interface address and announcement port for unicast
+/// announcements, sharing the port with other nodes as the multicast socket does.
+pub(super) fn open_unicast(setting: Setting) -> Result<std::net::UdpSocket> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: plain socket(2); the descriptor is owned by `socket` right after.
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+    if fd < 0 {
+        bail!(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a fresh, valid descriptor that nothing else owns.
+    let socket = unsafe { std::net::UdpSocket::from_raw_fd(fd) };
+    // SAFETY: valid descriptor; FD_CLOEXEC so a host's child process never inherits it.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+        bail!(std::io::Error::last_os_error());
+    }
+    set_int(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)?;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    set_int(fd, libc::SOL_SOCKET, libc::SO_REUSEPORT, 1)?;
+    let address = libc::sockaddr_in {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        sin_len: std::mem::size_of::<libc::sockaddr_in>() as u8,
+        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_port: setting.port.to_be(),
+        sin_addr: in_addr(setting.interface.address),
+        sin_zero: [0; 8],
+    };
+    // SAFETY: `address` is a valid sockaddr_in of the given size.
+    let bound = unsafe {
+        libc::bind(
+            fd,
+            (&address as *const libc::sockaddr_in).cast(),
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        )
+    };
+    if bound != 0 {
+        bail!(std::io::Error::last_os_error());
+    }
+    Ok(socket)
+}
+
+/// Set TCP_USER_TIMEOUT on a LAN protected connection (Linux and Android only).
+pub(crate) fn set_lan_user_timeout(stream: &TcpStream) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+        let value: libc::c_uint = LAN_USER_TIMEOUT_MS;
+        // SAFETY: valid descriptor and a valid unsigned int of the given size.
+        let set = unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT,
+                (&value as *const libc::c_uint).cast(),
+                std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+            )
+        };
+        let _ = set;
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = stream;
 }
 
 fn in_addr(ip: Ipv4Addr) -> libc::in_addr {
@@ -1389,18 +2049,30 @@ mod tests {
         let now = Instant::now();
         let mut peers = Peers::new(interface("10.0.0.1/8"), 39000, now);
         let sender = from("10.0.0.2");
-        for port in [41000, 41001] {
-            let address = SocketAddr::new(sender.ip(), port);
-            assert_eq!(
-                peers.heard(now, sender, &bytes(port, 1, false)),
-                Heard::New(address)
-            );
-            peers.listed(address, LinkId(u32::from(port)));
-        }
+        let ip: Ipv4Addr = "10.0.0.2".parse().unwrap();
+        let first = SocketAddr::new(sender.ip(), 41000);
+        assert_eq!(
+            peers.heard(now, sender, &bytes(41000, 1, false)),
+            Heard::New(first)
+        );
+        peers.listed(first, LinkId(41000));
+        // A second port on the same address waits for the check of the first.
+        let second = SocketAddr::new(sender.ip(), 41001);
+        assert_eq!(
+            peers.heard(now, sender, &bytes(41001, 1, false)),
+            Heard::Pending(second)
+        );
+        assert_eq!(peers.take_checks(), vec![(first, LinkId(41000))]);
+        assert_eq!(peers.list_pending(ip, now), Some(second));
+        peers.listed(second, LinkId(41001));
+        // A third port on a full address is held pending, then dropped when no place is free.
+        let third = SocketAddr::new(sender.ip(), 41002);
         assert_eq!(
             peers.heard(now, sender, &bytes(41002, 2, false)),
-            Heard::Ignored("address full")
+            Heard::Pending(third)
         );
+        assert_eq!(peers.list_pending(ip, now), None);
+        assert_eq!(peers.pending_count(), 0);
         assert!(matches!(
             peers.heard(now, from("10.0.0.3"), &bytes(41002, 3, false)),
             Heard::New(_)
@@ -1409,10 +2081,12 @@ mod tests {
             peers.heard(now, sender, &bytes(41000, 4, true)),
             Heard::Left(..)
         ));
-        assert!(matches!(
-            peers.heard(now, sender, &bytes(41002, 5, false)),
-            Heard::New(_)
-        ));
+        let later = now + Duration::from_secs(2);
+        assert_eq!(
+            peers.heard(later, sender, &bytes(41002, 5, false)),
+            Heard::Pending(third)
+        );
+        assert_eq!(peers.list_pending(ip, later), Some(third));
     }
 
     #[test]
@@ -1490,7 +2164,7 @@ mod tests {
         assert_eq!(announce(&mut peers, start, 1), Heard::New(a));
         peers.listed(a, LinkId(7));
         let end = start + PEER_TTL;
-        assert_eq!(announce(&mut peers, end, 2), Heard::Known);
+        assert_eq!(announce(&mut peers, end, 2), Heard::Unanswered(a));
         assert_eq!(peers.expire(end, &[], &[]), vec![(a, LinkId(7))]);
         assert_eq!(announce(&mut peers, end, 3), Heard::New(a));
     }
@@ -1518,7 +2192,7 @@ mod tests {
         b.listed(a_address, LinkId(0));
         assert_eq!(
             a.heard(later, b_address, &bytes(39001, 3, false)),
-            Heard::Known
+            Heard::Unanswered(b_address)
         );
         assert!(a.expire(later, &[LinkId(0)], &[]).is_empty());
         assert!(b.expire(later, &[LinkId(0)], &[]).is_empty());
@@ -1626,10 +2300,14 @@ mod tests {
         let mut now = start;
         while now < start + BIND_WITHIN {
             now += Duration::from_secs(1);
-            assert_eq!(
-                peers.heard(now, from("192.168.1.66"), &bytes(4000, 2, false)),
+            let heard = peers.heard(now, from("192.168.1.66"), &bytes(4000, 2, false));
+            let seconds = now.duration_since(start).as_secs();
+            let expected = if seconds.is_multiple_of(ANSWER_GAP.as_secs()) {
+                Heard::Unanswered(blocked)
+            } else {
                 Heard::Known
-            );
+            };
+            assert_eq!(heard, expected);
             peers.expire(now, &[], &[LinkId(1)]);
         }
         assert_eq!(peers.unreachable_count(), 1);
@@ -1774,7 +2452,7 @@ mod tests {
                 now += Duration::from_millis(60);
                 assert_eq!(
                     peers.heard(now, from(ip), &bytes(4000, 2, false)),
-                    Heard::Known
+                    Heard::Unanswered(addr(&format!("{ip}:4000")))
                 );
             }
             peers.expire(
@@ -1800,5 +2478,265 @@ mod tests {
                 "expected {recent} kept"
             );
         }
+    }
+    #[test]
+    fn a_new_port_checks_older_ports_on_the_same_ip_and_only_removes_the_same_listing() {
+        let now = Instant::now();
+        let mut peers = Peers::new(interface("192.168.1.20/24"), 39_000, now);
+        let ip: Ipv4Addr = "192.168.1.31".parse().unwrap();
+        let (old, second) = (addr("192.168.1.31:4000"), addr("192.168.1.31:4001"));
+        assert_eq!(
+            peers.heard(now, from("192.168.1.31"), &bytes(4000, 0, false)),
+            Heard::New(old)
+        );
+        peers.listed(old, LinkId(10));
+        assert!(peers.take_checks().is_empty());
+        // A second port on the same address is held pending and asks for the older one.
+        assert_eq!(
+            peers.heard(now, from("192.168.1.31"), &bytes(4001, 1, false)),
+            Heard::Pending(second)
+        );
+        assert_eq!(peers.take_checks(), vec![(old, LinkId(10))]);
+        assert_eq!(peers.list_pending(ip, now), Some(second));
+        peers.listed(second, LinkId(11));
+        // A third port on the full address is held pending and checks both older ones.
+        let third = addr("192.168.1.31:4002");
+        assert_eq!(
+            peers.heard(now, from("192.168.1.31"), &bytes(4002, 3, false)),
+            Heard::Pending(third)
+        );
+        assert_eq!(
+            peers.take_checks(),
+            vec![(old, LinkId(10)), (second, LinkId(11))]
+        );
+        // The first is dead: its place is free and the pending third is listed.
+        assert!(peers.check_dead(old, LinkId(10)));
+        assert_eq!(peers.list_pending(ip, now), Some(third));
+        peers.listed(third, LinkId(12));
+        assert!(peers.take_checks().is_empty());
+        // A late result for the old listing never removes the newer one (or another link).
+        assert!(!peers.check_dead(old, LinkId(10)));
+        assert!(!peers.check_dead(old, LinkId(99)));
+        assert!(!peers.check_dead(third, LinkId(10)));
+        assert_eq!(
+            peers.peers.get(&third).and_then(|p| p.link),
+            Some(LinkId(12))
+        );
+        // A new port on another IP never checks this address.
+        assert_eq!(
+            peers.heard(now, from("192.168.1.32"), &bytes(4000, 5, false)),
+            Heard::New(addr("192.168.1.32:4000"))
+        );
+        assert!(peers.take_checks().is_empty());
+    }
+
+    #[test]
+    fn quick_returns_do_not_stay_full_on_one_address() {
+        let start = Instant::now();
+        let mut peers = Peers::new(interface("10.0.0.1/8"), 39_000, start);
+        let sender = from("10.0.0.2");
+        let ip: Ipv4Addr = "10.0.0.2".parse().unwrap();
+        let mut now = start;
+        // First return: port2 waits for the check of port1, which is found dead.
+        let first = SocketAddr::new(sender.ip(), 41000);
+        assert_eq!(
+            peers.heard(now, sender, &bytes(41000, 0, false)),
+            Heard::New(first)
+        );
+        peers.listed(first, LinkId(0));
+        let second = SocketAddr::new(sender.ip(), 41001);
+        assert_eq!(
+            peers.heard(now, sender, &bytes(41001, 1, false)),
+            Heard::Pending(second)
+        );
+        let checks = peers.take_checks();
+        assert_eq!(checks, vec![(first, LinkId(0))]);
+        assert!(peers.check_dead(checks[0].0, checks[0].1));
+        assert_eq!(peers.list_pending(ip, now), Some(second));
+        peers.listed(second, LinkId(1));
+        // Second return right away: port2 is the only one left, so port3 becomes the pending
+        // newcomer after port2's check, and is listed when port2 is dead.
+        now += MIN_GAP;
+        let third = SocketAddr::new(sender.ip(), 41002);
+        assert_eq!(
+            peers.heard(now, sender, &bytes(41002, 3, false)),
+            Heard::Pending(third)
+        );
+        let checks = peers.take_checks();
+        assert_eq!(checks, vec![(second, LinkId(1))]);
+        assert!(peers.check_dead(checks[0].0, checks[0].1));
+        assert_eq!(peers.list_pending(ip, now), Some(third));
+        peers.listed(third, LinkId(3));
+        assert_eq!(peers.peers.len(), 1);
+        assert!(peers.peers.contains_key(&third));
+        assert_eq!(peers.pending_count(), 0);
+    }
+
+    #[test]
+    fn pending_newcomers_keep_the_newest_obey_the_cap_and_drop_on_leaving() {
+        let start = Instant::now();
+        let mut peers = Peers::new(interface("10.0.0.1/8"), 39000, start);
+        let mut now = start;
+        let mut olds = Vec::new();
+        for i in 0..=MAX_PENDING_NEWCOMERS {
+            now += Duration::from_secs(4);
+            let ip = Ipv4Addr::new(10, 0, 1, (i + 1) as u8);
+            let sender = from(&ip.to_string());
+            let old = SocketAddr::new(IpAddr::V4(ip), 42000);
+            assert_eq!(
+                peers.heard(now, sender, &bytes(42000, i as u8, false)),
+                Heard::New(old)
+            );
+            peers.listed(old, LinkId(i as u32 * 2));
+            olds.push((ip, old));
+            let newcomer = SocketAddr::new(IpAddr::V4(ip), 42001);
+            let heard = peers.heard(now, sender, &bytes(42001, i as u8, false));
+            if i < MAX_PENDING_NEWCOMERS {
+                assert_eq!(heard, Heard::Pending(newcomer));
+            } else {
+                assert_eq!(heard, Heard::Ignored("pending full"));
+            }
+        }
+        assert_eq!(peers.pending_count(), MAX_PENDING_NEWCOMERS);
+        // The newest port on an address replaces its older pending newcomer.
+        let (ip, _old) = olds[0];
+        let sender = from(&ip.to_string());
+        now += Duration::from_secs(4);
+        let newest = SocketAddr::new(IpAddr::V4(ip), 42002);
+        assert_eq!(
+            peers.heard(now, sender, &bytes(42002, 9, false)),
+            Heard::Pending(newest)
+        );
+        assert_eq!(peers.pending_count(), MAX_PENDING_NEWCOMERS);
+        assert_eq!(peers.pending.get(&ip).unwrap().address, newest);
+        // A leaving announcement for the pending address removes it.
+        assert_eq!(
+            peers.heard(now, sender, &bytes(42002, 10, true)),
+            Heard::Ignored("pending")
+        );
+        assert_eq!(peers.pending_count(), MAX_PENDING_NEWCOMERS - 1);
+        assert!(!peers.pending.contains_key(&ip));
+        // The network generation clears every pending newcomer and listed link.
+        let _ = peers.take_all();
+        assert_eq!(peers.pending_count(), 0);
+        assert_eq!(peers.peers.len(), 0);
+        assert!(peers.list_pending(ip, now).is_none());
+    }
+
+    #[test]
+    fn an_unbound_neighbour_is_answered_again_after_the_gap_and_a_bound_one_never() {
+        let now = Instant::now();
+        let mut peers = Peers::new(interface("192.168.1.10/24"), 9000, now);
+        let b = from("192.168.1.11");
+        let address = addr("192.168.1.11:9001");
+        assert_eq!(
+            peers.heard(now, b, &bytes(9001, 1, false)),
+            Heard::New(address)
+        );
+        peers.listed(address, LinkId(1));
+        let soon = now + Duration::from_secs(4);
+        assert_eq!(peers.heard(soon, b, &bytes(9001, 2, false)), Heard::Known);
+        let later = now + ANSWER_GAP;
+        assert_eq!(
+            peers.heard(later, b, &bytes(9001, 3, false)),
+            Heard::Unanswered(address)
+        );
+        assert_eq!(peers.heard(later, b, &bytes(9001, 4, false)), Heard::Known);
+        peers.expire(later, &[LinkId(1)], &[]);
+        let bound = later + ANSWER_GAP;
+        assert_eq!(peers.heard(bound, b, &bytes(9001, 5, false)), Heard::Known);
+    }
+
+    #[test]
+    fn remembered_neighbours_are_bounded_local_and_only_greeted_while_missing() {
+        let now = Instant::now();
+        let mut peers = Peers::new(interface("192.168.1.10/24"), 9000, now);
+        peers.heard(now, from("192.168.1.11"), &bytes(9001, 1, false));
+        let mut remembered: Vec<Ipv4Addr> =
+            (20..30).map(|i| Ipv4Addr::new(192, 168, 1, i)).collect();
+        peers.remember(&mut remembered);
+        assert_eq!(remembered.len(), MAX_REMEMBERED);
+        assert_eq!(remembered[0], Ipv4Addr::new(192, 168, 1, 11));
+
+        let known = [
+            Ipv4Addr::new(192, 168, 1, 10), // this phone's own address now
+            Ipv4Addr::new(192, 168, 1, 11), // heard already
+            Ipv4Addr::new(192, 168, 1, 12),
+            Ipv4Addr::new(10, 0, 0, 5), // another network
+        ];
+        assert_eq!(peers.missing(&known), [Ipv4Addr::new(192, 168, 1, 12)]);
+    }
+
+    #[test]
+    fn a_late_check_result_only_finishes_its_own_listing() {
+        let (_tx, rx) = watch::channel(());
+        let (mut checks, _results) = Checks::new(rx);
+        let address = addr("192.168.1.31:4000");
+        checks.active.insert(address, LinkId(1));
+        // A result for an older link of the same address is ignored while a newer link is checked.
+        checks.finish(&CheckResult {
+            address,
+            link: LinkId(0),
+            alive: false,
+        });
+        assert_eq!(checks.active.get(&address), Some(&LinkId(1)));
+        assert!(checks.active_on(Ipv4Addr::new(192, 168, 1, 31)));
+        checks.finish(&CheckResult {
+            address,
+            link: LinkId(1),
+            alive: true,
+        });
+        assert!(!checks.active_on(Ipv4Addr::new(192, 168, 1, 31)));
+    }
+
+    #[test]
+    fn a_refused_redial_after_an_error_drops_the_listing_at_once() {
+        let dial = Dial::default();
+        dial.record_attempt(crate::protected::DialReport::Completed);
+        assert!(!dial.failed.load(Ordering::Relaxed));
+        dial.ended_by_error.store(true, Ordering::SeqCst);
+        dial.record_attempt(crate::protected::DialReport::Refused);
+        assert!(dial.failed.load(Ordering::Relaxed));
+        assert!(dial.drop_now.load(Ordering::SeqCst));
+        assert!(!dial.ended_by_error.load(Ordering::SeqCst));
+        // A timeout instead of a refusal keeps today's rules.
+        let timed_out = Dial::default();
+        timed_out.record_attempt(crate::protected::DialReport::Completed);
+        timed_out.ended_by_error.store(true, Ordering::SeqCst);
+        timed_out.record_attempt(crate::protected::DialReport::Failed);
+        assert!(timed_out.failed.load(Ordering::Relaxed));
+        assert!(!timed_out.drop_now.load(Ordering::SeqCst));
+        assert!(!timed_out.ended_by_error.load(Ordering::SeqCst));
+        // An initial refusal without an earlier error also keeps today's rules.
+        let initial = Dial::default();
+        initial.record_attempt(crate::protected::DialReport::Refused);
+        assert!(initial.failed.load(Ordering::Relaxed));
+        assert!(!initial.drop_now.load(Ordering::SeqCst));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn lan_connections_get_the_fifteen_second_user_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        set_lan_user_timeout(&client);
+        use std::os::fd::AsRawFd;
+        let mut value: libc::c_uint = 0;
+        let mut length = std::mem::size_of::<libc::c_uint>() as libc::socklen_t;
+        // SAFETY: valid descriptor and valid output buffer of the given size.
+        let got = unsafe {
+            libc::getsockopt(
+                client.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT,
+                (&mut value as *mut libc::c_uint).cast(),
+                &mut length,
+            )
+        };
+        assert_eq!(got, 0);
+        assert_eq!(value, LAN_USER_TIMEOUT_MS);
+        assert_eq!(value, 15_000);
     }
 }

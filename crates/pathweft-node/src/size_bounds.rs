@@ -1654,3 +1654,176 @@ fn item_piece_sizes_through_every_route() {
     );
     assert_eq!((last_json, total), (11424, 1_119_008));
 }
+
+/// E-139 caption: a 500-character caption of 4-byte characters (2,000 UTF-8 bytes) in a
+/// photo offer still fits every route: a person's ratchet envelope (Bluetooth/direct frame
+/// and internet carrier), a group's scoped envelope, and the store offer with its place.
+#[test]
+fn max_caption_photo_offer_fits_every_route() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use pathweft_core::internet::carrier::{MAX_SIZE as CARRIER_MAX, encode_carrier};
+    use pathweft_core::{
+        Inner, ItemKind, MAX_CAPTION_CHARS, MAX_INNER_BYTES, PhotoMeta, StorePlace, ratchet,
+    };
+
+    let (a, b) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+    let caption: String = (0..MAX_CAPTION_CHARS)
+        .map(|i| char::from_u32(0x1F300 + i as u32).unwrap())
+        .collect();
+    assert_eq!(caption.len(), 2_000);
+    let item_id = Uuid::new_v4();
+    let offer = |store: Option<StorePlace>| Inner::ItemOffer {
+        item_id,
+        item_kind: ItemKind::Photo,
+        group_id: None,
+        total_len: 206_000,
+        piece_size: 3072,
+        piece_count: 68,
+        hash: [9; 32],
+        expiry_ms: 1_800_000_000_000,
+        sent_at_ms: 0,
+        key: [3; 32],
+        photo: Some(PhotoMeta {
+            thumbnail_len: 512,
+            width: 1280,
+            height: 960,
+            caption: Some(caption.clone()),
+        }),
+        voice: None,
+        duration_ms: None,
+        codec: None,
+        store,
+    };
+
+    // Person: ratchet-encrypted offer in a protected envelope.
+    let hello = ratchet::x25519_public_key(&pathweft_core::random_secret());
+    let session = ratchet::start_session(
+        &a,
+        b.public_key(),
+        Some((u64::MAX, hello)),
+        *pathweft_core::random_secret(),
+        *pathweft_core::random_secret(),
+    )
+    .unwrap();
+    for (name, inner) in [
+        ("nearby", offer(None)),
+        (
+            "store",
+            offer(Some(StorePlace {
+                object_id: [5; 16],
+                delete_token: [6; 16],
+            })),
+        ),
+    ] {
+        let inner_bytes = inner.to_bytes().unwrap();
+        assert!(
+            inner_bytes.len() <= MAX_INNER_BYTES,
+            "{name}: {}",
+            inner_bytes.len()
+        );
+        let (_, header, ciphertext) = session.encrypt(&inner_bytes).unwrap();
+        let envelope = a
+            .seal(b.public_key(), Payload::secure(&header, &ciphertext))
+            .unwrap();
+        assert!(envelope.ciphertext.len() <= MAX_CIPHERTEXT_BYTES);
+        let worst = synthetic(&a, &b, envelope.ciphertext.len());
+        let frame = json_len(&worst);
+        assert!(frame <= wire::MAX_FRAME_BYTES, "{name} frame: {frame}");
+        assert!(frame <= HOP_ENVELOPE_JSON_BYTES, "{name} hop: {frame}");
+        let carrier = encode_carrier(&envelope).unwrap();
+        assert!(
+            carrier.len() <= CARRIER_MAX,
+            "{name} carrier: {}",
+            carrier.len()
+        );
+        eprintln!(
+            "max caption offer {name}: inner={} ciphertext={} frame={} carrier={}",
+            inner_bytes.len(),
+            envelope.ciphertext.len(),
+            frame,
+            carrier.len()
+        );
+    }
+
+    // Group fan-out: the same offer (nearby and with a store place) inside the scoped
+    // group ratchet and signature, every bound as for the person routes above.
+    let group: pathweft_core::NodeId = "07".repeat(32).parse().unwrap();
+    let group_hello = *pathweft_core::random_secret();
+    let group_session = ratchet::start_group_session(
+        &a,
+        b.public_key(),
+        group,
+        Some((u64::MAX, ratchet::x25519_public_key(&group_hello))),
+        *pathweft_core::random_secret(),
+        *pathweft_core::random_secret(),
+    )
+    .unwrap();
+    for (name, mut scoped_offer) in [
+        ("nearby", offer(None)),
+        (
+            "store",
+            offer(Some(StorePlace {
+                object_id: [5; 16],
+                delete_token: [6; 16],
+            })),
+        ),
+    ] {
+        if let Inner::ItemOffer { group_id, .. } = &mut scoped_offer {
+            *group_id = Some(group);
+        }
+        let inner_bytes = scoped_offer.to_bytes().unwrap();
+        assert!(
+            inner_bytes.len() <= MAX_INNER_BYTES,
+            "group {name}: inner={}",
+            inner_bytes.len()
+        );
+        let (_, header, ciphertext) = group_session.encrypt(&inner_bytes).unwrap();
+        let body = serde_json::to_vec(&Payload::secure(&header, &ciphertext)).unwrap();
+        let scoped = pathweft_core::ScopedGroup::sign(
+            &a,
+            b.public_key(),
+            group,
+            pathweft_core::ScopedGroupKind::Secure,
+            &body,
+        )
+        .unwrap();
+        let envelope = a
+            .seal(b.public_key(), Payload::ScopedGroup(scoped))
+            .unwrap();
+        assert!(
+            envelope.ciphertext.len() <= MAX_CIPHERTEXT_BYTES,
+            "group {name}: ciphertext={}",
+            envelope.ciphertext.len()
+        );
+        let worst = synthetic(&a, &b, envelope.ciphertext.len());
+        let frame = json_len(&worst);
+        assert!(
+            frame <= wire::MAX_FRAME_BYTES,
+            "group {name} frame: {frame}"
+        );
+        assert!(
+            frame <= HOP_ENVELOPE_JSON_BYTES,
+            "group {name} hop: {frame}"
+        );
+        let carrier = encode_carrier(&envelope).unwrap();
+        assert!(
+            carrier.len() <= CARRIER_MAX,
+            "group {name} carrier: {}",
+            carrier.len()
+        );
+        let scoped_body = URL_SAFE_NO_PAD.encode(&body);
+        assert!(
+            scoped_body.len() <= MAX_PLAINTEXT_BYTES / 4 * 3,
+            "group {name} scoped body: {}",
+            scoped_body.len()
+        );
+        eprintln!(
+            "max caption group offer {name}: inner={} scoped body={} ciphertext={} frame={} carrier={}",
+            inner_bytes.len(),
+            scoped_body.len(),
+            envelope.ciphertext.len(),
+            frame,
+            carrier.len()
+        );
+    }
+}

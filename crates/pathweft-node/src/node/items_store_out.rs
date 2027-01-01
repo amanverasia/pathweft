@@ -301,16 +301,18 @@ impl State {
     }
 
     fn store_offer_inner(row: &OutgoingRow, key: [u8; 32], place: StorePlace) -> Inner {
-        let (photo, voice, duration_ms, codec) = match row.meta {
+        let (photo, voice, duration_ms, codec) = match &row.meta {
             crate::items::StoredMeta::Photo {
                 thumbnail_len,
                 width,
                 height,
+                caption,
             } => (
                 Some(pathweft_core::PhotoMeta {
-                    thumbnail_len,
-                    width,
-                    height,
+                    thumbnail_len: *thumbnail_len,
+                    width: *width,
+                    height: *height,
+                    caption: caption.clone(),
                 }),
                 None,
                 None,
@@ -321,8 +323,10 @@ impl State {
                 duration_ms,
             } => (
                 None,
-                Some(pathweft_core::VoiceMeta { waveform_len }),
-                Some(duration_ms),
+                Some(pathweft_core::VoiceMeta {
+                    waveform_len: *waveform_len,
+                }),
+                Some(*duration_ms),
                 Some(pathweft_core::ItemCodec::AacLcMp4),
             ),
         };

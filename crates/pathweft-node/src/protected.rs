@@ -71,6 +71,14 @@ pub(crate) const MAX_ATTACH_HEADER_BYTES: usize = 1024;
 pub(crate) const ATTACH_VERSION: u8 = 1;
 const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// What one LAN dial attempt did, for the link's failure bookkeeping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DialReport {
+    Completed,
+    Refused,
+    Failed,
+}
+
 #[derive(Debug)]
 pub(crate) enum HandshakeError {
     Io(std::io::Error),
@@ -1637,6 +1645,8 @@ impl LinkPool {
             },
             allow,
             |_| {},
+            false,
+            None,
         )
         .await
     }
@@ -1678,7 +1688,7 @@ impl LinkPool {
         self: &Arc<Self>,
         key: PoolKey,
     ) -> std::result::Result<OutboundHandle, HandshakeError> {
-        self.ensure_tcp_if(key, &|| true, |_| {}).await
+        self.ensure_tcp_if(key, &|| true, |_| {}, false, None).await
     }
 
     /// Reports the result only when a socket dial or handshake was actually attempted.
@@ -1686,16 +1696,20 @@ impl LinkPool {
         self: &Arc<Self>,
         key: PoolKey,
         allow: &(dyn Fn() -> bool + Send + Sync),
-        report: impl FnOnce(bool) + Send,
+        report: impl FnOnce(DialReport) + Send,
+        on_error_end: Option<Box<dyn FnOnce() + Send>>,
     ) -> std::result::Result<OutboundHandle, HandshakeError> {
-        self.ensure_tcp_if(key, allow, report).await
+        self.ensure_tcp_if(key, allow, report, true, on_error_end)
+            .await
     }
 
     async fn ensure_tcp_if(
         self: &Arc<Self>,
         key: PoolKey,
         allow: &(dyn Fn() -> bool + Send + Sync),
-        report: impl FnOnce(bool) + Send,
+        report: impl FnOnce(DialReport) + Send,
+        lan: bool,
+        on_error_end: Option<Box<dyn FnOnce() + Send>>,
     ) -> std::result::Result<OutboundHandle, HandshakeError> {
         if self.is_shutting_down() {
             return Err(HandshakeError::Io(std::io::Error::new(
@@ -1750,12 +1764,24 @@ impl LinkPool {
 
         let stream_res = timeout(TCP_HANDSHAKE_TIMEOUT, async {
             let stream = TcpStream::connect(key.addr).await?;
+            if lan {
+                crate::node::lan::set_lan_user_timeout(&stream);
+            }
             ProtectedStream::connect_initiator(stream, self.auth_config_outbound(key.expected_peer))
                 .await
         })
         .await;
         drop(hs_permit);
-        report(matches!(stream_res, Ok(Ok(_))));
+        let dial_report = match &stream_res {
+            Ok(Ok(_)) => DialReport::Completed,
+            Ok(Err(HandshakeError::Io(err)))
+                if err.kind() == std::io::ErrorKind::ConnectionRefused =>
+            {
+                DialReport::Refused
+            }
+            _ => DialReport::Failed,
+        };
+        report(dial_report);
 
         let protected = match stream_res {
             Ok(Ok(p)) => p,
@@ -1800,6 +1826,7 @@ impl LinkPool {
         let pool_arc = self.clone();
         let shutdown = self.shutdown_receiver();
         let state_weak = self.state.get().cloned().unwrap_or_default();
+        let state_on_end = state_weak.clone();
         let peer_desc = key.addr.to_string();
         let task = tokio::spawn(async move {
             let _permit = est_permit;
@@ -1841,6 +1868,10 @@ impl LinkPool {
             if let DuplexOutcome::Aborted(err) = outcome
                 && !pool_arc.is_shutting_down()
             {
+                drop(state_on_end);
+                if let Some(on_error_end) = on_error_end {
+                    on_error_end();
+                }
                 pool_arc.record_aborted(&peer_desc, &err);
             }
         });

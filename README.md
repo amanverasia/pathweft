@@ -12,13 +12,17 @@ Pathweft is an open-source network that brings every path between devices togeth
 
 Devices pass sealed messages on for each other and cannot read them. This is always on in the Android app and on by default on computers and relay devices.
 
-## Status (0.3.33)
+## Status (0.3.34)
 
 Pathweft is an active early-stage release for testing. Verified current capabilities are listed separately from future direction below.
 
-- **Android `0.3.33` (test version: by invitation on Google Play, or as an [app file on GitHub](https://github.com/amanverasia/pathweft/releases); needs no Google Play Services; [getting started](docs/getting-started.md)):**
-  - Photos over the internet: with Internet on, a photo to a contact who is not near goes through our encrypted photo store. An encrypted copy waits for up to 7 days and is deleted when their phone collects it; in a group, one copy waits for each member who is not near. We cannot open it. Both phones need 0.3.33 for photos over the internet. With Internet off, or while roaming, a photo waits until you are near; voice messages stay nearby only.
-  - The privacy policy and terms now describe the encrypted photo store and its 7-day limit; everyone is asked to agree again.
+- **Android `0.3.34` (test version: by invitation on Google Play, or as an [app file on GitHub](https://github.com/amanverasia/pathweft/releases); needs no Google Play Services; [getting started](docs/getting-started.md)):**
+  - A phone that returns to the same Wi-Fi is found again within seconds, and messages that waited are sent when the link is back. Both phones need 0.3.34 for the fast return.
+  - When phones can reach each other directly while a route goes through other people, they switch back from the route through others to the direct connection by themselves.
+  - A photo can carry a caption under it (up to 500 characters): it is sent inside the encrypted photo, shown under the photo on both phones, in the chat list and in notifications, and copied by holding the photo. Both phones need 0.3.34 for captions.
+  - The app's Arm engine file is smaller, so the download and update are smaller.
+  - Photos over the internet: with Internet on, a photo to a contact who is not near goes through our encrypted photo store. An encrypted copy waits for up to 7 days and is deleted when their phone collects it; in a group, one copy waits for each member who is not near. We cannot open it. Both phones need 0.3.33 or later for photos over the internet. With Internet off, or while roaming, a photo waits until you are near; voice messages stay nearby only.
+  - The privacy policy and terms are unchanged since 0.3.33 (Terms version 5).
   - The photo editor adds arrows, circles and boxes, straighten from -45° to +45°, and mirror. Before sending, a photo opens full screen with Crop (free or square), Rotate, Draw, Text, Hide and Undo. **Hide covers it for good**: the black part is in the photo that is sent.
   - Group photo details show a saved name, or the same short form as the chat title when a member has no saved name. Chats and contacts stay after the update.
   - Names are saved on both phones when you add someone by code or link, and shown in the chat title, Chats and Network; a name you typed yourself is not overwritten. A photo as the first message makes a chat with the name on both phones, a preview and an unread count. Network keeps one **Add a person** button, with the tabs **My code** and **Scan**; the camera is inside Scan, with Paste link or code below, and camera permission is asked only when you open Scan.
@@ -40,7 +44,7 @@ Pathweft is an active early-stage release for testing. Verified current capabili
 
 ## Where Pathweft is heading
 
-*Planned direction — not yet built in `0.3.33`.*
+*Planned direction — not yet built in `0.3.34`.*
 
 - **Discover:** finding things and people nearby, building on Nearby.
 - **More apps on one network:** Pathweft stays the shared network service on the device, so that independent community apps (starting with Estudely) can build on it with their own look, larger messages and community rooms.

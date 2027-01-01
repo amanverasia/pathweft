@@ -470,6 +470,26 @@ impl Delivery {
                 .is_some_and(|at| now < at.saturating_add(self.reseal_pause()))
     }
 
+    /// When a row that could not reach the member may try again now that a route was found, if
+    /// that is sooner than planned. A row that gave up packets still waits out a quarter of its
+    /// pause: a link that comes and goes would otherwise use up all the reseals within a minute,
+    /// and the copy would never be sent. So the whole schedule is at most four times as fast.
+    fn after_route_found(&self, now: u64) -> Option<u64> {
+        if self.state.terminal()
+            || self.packet.is_some()
+            || self.exhausted()
+            || !matches!(self.reason, Some(Reason::NoRoute | Reason::ConnectFailed))
+        {
+            return None;
+        }
+        let at = match self.last_attempt_ms {
+            Some(last) if self.reseals > 0 && last <= now => last + self.reseal_pause() / 4,
+            _ => 0,
+        };
+        let at = if at <= now { 0 } else { at };
+        (at < self.next_attempt_ms).then_some(at)
+    }
+
     /// Give up the cached packet and with it the place in the window. The next seal uses a fresh
     /// ratchet step and the same delivery ID, after a pause that grows with every give-up. After
     /// [`MAX_RESEALS`] reseals the row is exhausted: it is no longer chased (see
@@ -2088,6 +2108,35 @@ impl GroupOutboxes {
         })
     }
 
+    /// A new route to `recipient` was found: a row whose last try could not reach the member
+    /// tries again sooner. It still waits out a quarter of its pause (see
+    /// [`Row::after_route_found`]). Only the clock of such a waiting row changes.
+    pub(crate) fn poke_route(&mut self, group: NodeId, recipient: NodeId) -> Result<usize> {
+        let now = crate::outbox::now_ms().unwrap_or(0);
+        let waiting = self.groups.get(&group).is_some_and(|outbox| {
+            outbox.records.iter().any(|record| {
+                record
+                    .row(recipient)
+                    .is_some_and(|row| row.after_route_found(now).is_some())
+            })
+        });
+        if !waiting {
+            return Ok(0);
+        }
+        self.mutate(group, |outbox| {
+            let mut count = 0;
+            for record in &mut outbox.records {
+                if let Some(row) = record.row_mut(recipient)
+                    && let Some(at) = row.after_route_found(now)
+                {
+                    row.next_attempt_ms = at;
+                    count += 1;
+                }
+            }
+            Ok(count)
+        })
+    }
+
     /// Members that have a live row in any group, for the sweep that ends a scope's rows.
     pub(crate) fn live_recipients(&self) -> Vec<(NodeId, NodeId)> {
         let mut found = std::collections::BTreeSet::new();
@@ -3639,6 +3688,53 @@ mod tests {
             row_of(&boxes, group, &message, people[0]).next_attempt_ms,
             now + RESEAL_PAUSES_MS[0]
         );
+    }
+
+    #[test]
+    fn a_found_route_shortens_the_pause_to_a_quarter_and_never_skips_it() {
+        let dir = Dir::new("route-found-pace");
+        let me = identity();
+        let group = me.id();
+        let people = peers(1);
+        let mut boxes = GroupOutboxes::open(&dir.control(), me.id()).unwrap();
+        let message = queue(&mut boxes, &me, group, 1, &people);
+        let now = crate::outbox::now_ms().unwrap();
+        let set = |boxes: &mut GroupOutboxes, reseals: u32, last: u64, reason: Reason| {
+            boxes
+                .mutate(group, |outbox| {
+                    let row = outbox.records[0].row_mut(people[0]).unwrap();
+                    row.reseals = reseals;
+                    row.last_attempt_ms = Some(last);
+                    row.next_attempt_ms = last + RESEAL_PAUSES_MS[reseals as usize - 1];
+                    row.reason = Some(reason);
+                    Ok(())
+                })
+                .unwrap();
+        };
+        let next =
+            |boxes: &GroupOutboxes| row_of(boxes, group, &message, people[0]).next_attempt_ms;
+        // Just failed in the 120 s pause: 30 s are left, however often the route comes back.
+        set(&mut boxes, 4, now, Reason::NoRoute);
+        assert_eq!(boxes.poke_route(group, people[0]).unwrap(), 1);
+        assert_eq!(next(&boxes), now + 30_000);
+        assert_eq!(boxes.poke_route(group, people[0]).unwrap(), 0);
+        assert_eq!(next(&boxes), now + 30_000);
+        // More than a quarter of the pause is over: now.
+        set(&mut boxes, 4, now - 31_000, Reason::ConnectFailed);
+        assert_eq!(boxes.poke_route(group, people[0]).unwrap(), 1);
+        assert_eq!(next(&boxes), 0);
+        // A copy that waits for something else than a path keeps its pause.
+        set(&mut boxes, 4, now - 31_000, Reason::ReceiptTimeout);
+        assert_eq!(boxes.poke_route(group, people[0]).unwrap(), 0);
+        // All reseals used: nothing starts it again.
+        set(&mut boxes, MAX_RESEALS, now, Reason::NoRoute);
+        boxes
+            .mutate(group, |outbox| {
+                outbox.records[0].row_mut(people[0]).unwrap().reseals = MAX_RESEALS + 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(boxes.poke_route(group, people[0]).unwrap(), 0);
     }
 
     #[test]

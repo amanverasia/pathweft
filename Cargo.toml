@@ -15,3 +15,8 @@ license = "Apache-2.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
+
+[profile.release]
+# E-140: smaller app (0.3.34). LTO and one codegen unit; unwinding stays on (the JNI layer catches errors).
+lto = "fat"
+codegen-units = 1

@@ -140,8 +140,8 @@ internal object ChatInbox {
     fun sorted(rows: List<Row>) = rows.sortedWith(compareByDescending<Row> { it.sortMs }
         .thenBy { it.name.orEmpty().lowercase() }.thenBy { it.key.storageKey })
 
-    /** One arrived item (`item_received`): its row id, its kind (`photo`, later `voice`) and its writer. */
-    data class ItemArrival(val id: String, val kind: String, val author: String)
+    /** One arrived item (`item_received`): its row id, its kind (`photo`, later `voice`), writer and caption. */
+    data class ItemArrival(val id: String, val kind: String, val author: String, val caption: String = "")
 
     /** Only newly drained receive events can notify. Reconcile with the visible IDs, since
      * membership, blocking, a retraction or a forget can change before the worker runs. */
@@ -202,7 +202,8 @@ internal object ChatInbox {
                     val id = details.optString("id")
                     if (key != null && id.isNotEmpty()) {
                         items.getOrPut(key) { mutableListOf() } += ItemArrival(
-                            id, details.optString("kind").ifEmpty { "photo" }, details.optString("author"))
+                            id, details.optString("kind").ifEmpty { "photo" }, details.optString("author"),
+                            details.optString("caption"))
                     }
                 }
                 "items_changed" -> { changed = true; itemsChanged = true }

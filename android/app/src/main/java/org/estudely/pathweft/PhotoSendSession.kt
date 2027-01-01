@@ -241,6 +241,9 @@ internal class PhotoSendSession(
     }
 }
 
+/** One finished send page: the prepared photo and its optional cleaned caption (one item with the photo). */
+internal data class PhotoSendResult(val photo: PreparedPhoto, val caption: String)
+
 /**
  * The one open send page's session and its finished result (in process memory only). Keyed by a random token that
  * travels in the Intent in place of any image bytes. A missing token after process death means quiet close.
@@ -248,24 +251,24 @@ internal class PhotoSendSession(
 internal object PhotoSendHolder {
     private var session: PhotoSendSession? = null
     private var resultToken: String? = null
-    private var resultPhoto: PreparedPhoto? = null
+    private var result: PhotoSendResult? = null
 
     @Synchronized fun install(newSession: PhotoSendSession) {
         session?.release()
         session = newSession
         resultToken = null
-        resultPhoto = null
+        result = null
     }
 
     @Synchronized fun session(token: String): PhotoSendSession? = session?.takeIf { it.token == token }
 
-    @Synchronized fun complete(token: String, photo: PreparedPhoto) {
+    @Synchronized fun complete(token: String, photo: PreparedPhoto, caption: String) {
         val current = session ?: return
         if (current.token != token) return
         current.release()
         session = null
         resultToken = token
-        resultPhoto = photo
+        result = PhotoSendResult(photo, caption)
     }
 
     @Synchronized fun cancel(token: String) {
@@ -275,11 +278,11 @@ internal object PhotoSendHolder {
         session = null
     }
 
-    @Synchronized fun takeResult(token: String?): PreparedPhoto? {
+    @Synchronized fun takeResult(token: String?): PhotoSendResult? {
         if (token == null || token != resultToken) return null
-        val photo = resultPhoto
-        resultPhoto = null
+        val finished = result
+        result = null
         resultToken = null
-        return photo
+        return finished
     }
 }

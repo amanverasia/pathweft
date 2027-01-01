@@ -413,6 +413,8 @@ impl Bridge {
                 height: Option<u32>,
                 #[serde(default)]
                 duration_ms: Option<u32>,
+                #[serde(default)]
+                caption: Option<String>,
             }
             ensure!(
                 payload.len() <= 320 * 1024,
@@ -431,6 +433,7 @@ impl Bridge {
                 request.width,
                 request.height,
                 request.duration_ms,
+                request.caption,
             )));
         }
         ensure!(

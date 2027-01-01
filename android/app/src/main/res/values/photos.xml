@@ -33,12 +33,14 @@
     <string name="photo_loading">Loading…</string>
     <string name="photo_notice_voice">Voice message</string>
     <string name="photo_notice_from" tools:ignore="PluralsCandidate">%1$s from %2$s</string>
+    <string name="photo_notice_from_caption" tools:ignore="PluralsCandidate">Photo from %1$s: %2$s</string>
     <string name="photo_retry">Retry</string>
     <string name="photo_preview_details" tools:ignore="PluralsCandidate">About %1$s. Location and other details are removed.</string>
     <string name="photo_preview_waits_near">It waits until you are near %1$s.</string>
     <string name="photo_preview_internet">It goes over the internet if you are not near %1$s.</string>
     <string name="photo_preview_waits_off">It waits until you are near %1$s, or turn on Internet.</string>
     <string name="photo_send">Send</string>
+    <string name="photo_caption_hint">Add a caption</string>
     <string name="photo_cancel">Cancel</string>
     <string name="photo_save_to_gallery">Save to gallery</string>
     <string name="photo_saved_to_gallery">Saved to gallery</string>

@@ -355,6 +355,7 @@ async fn send_photo(peer: &Peer, contact: NodeId, data_len: usize) -> Uuid {
             Some(2),
             Some(2),
             None,
+            None,
         )
         .await;
     assert!(response.ok, "{:?}", response.error);
@@ -1813,6 +1814,7 @@ async fn voice_rows_are_never_uploaded_or_offered() {
             Some(2),
             Some(2),
             Some(1_000),
+            None,
         )
         .await;
     assert!(!response.ok, "voice send should be refused in this build");
@@ -1859,6 +1861,7 @@ async fn group_members_with_and_without_an_internet_way() {
             &B64.encode(jpeg(2_500)),
             Some(2),
             Some(2),
+            None,
             None,
         )
         .await;

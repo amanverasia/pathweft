@@ -29,7 +29,9 @@
     <item name="photo_send_crop_reset" type="id" />
     <item name="photo_send_crop_cancel" type="id" />
     <item name="photo_send_crop_done" type="id" />
+    <item name="photo_send_caption" type="id" />
     <item name="photo_send_button" type="id" />
+    <item name="photo_caption" type="id" />
     <item name="photo_send_draw_tool" type="id" />
     <item name="photo_send_text_tool" type="id" />
     <item name="photo_send_hide_tool" type="id" />

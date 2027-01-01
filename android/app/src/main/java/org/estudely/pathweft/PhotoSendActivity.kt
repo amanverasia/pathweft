@@ -12,6 +12,8 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.os.Build
 import android.os.Bundle
+import android.text.InputFilter
+import android.text.InputType
 import android.text.TextPaint
 import android.text.TextUtils
 import android.util.TypedValue
@@ -66,6 +68,8 @@ class PhotoSendActivity : Activity() {
     private lateinit var resetButton: ImageButton
     private lateinit var details: TextView
     private lateinit var waits: TextView
+    private lateinit var captionField: EditText
+    private var captionDraft = ""
     private lateinit var toolsRow: View
     private lateinit var cropRow: LinearLayout
     private lateinit var cropTool: View
@@ -205,6 +209,7 @@ class PhotoSendActivity : Activity() {
     }
 
     private fun rebuildLayout() {
+        if (::captionField.isInitialized) captionDraft = captionField.text.toString()
         buildUi()
         validateTextSelection()
         applyModeViews()
@@ -842,6 +847,40 @@ class PhotoSendActivity : Activity() {
         visibility = View.GONE
     }
 
+    /** Optional caption sent with the photo; at most 500 Unicode characters, several lines allowed. */
+    private fun buildCaptionField(): EditText = EditText(this).apply {
+        id = R.id.photo_send_caption
+        hint = getString(R.string.photo_caption_hint)
+        background = roundBackground(getColor(R.color.photo_tool_bg), 12f)
+        setPadding(look.px(14f), look.px(10f), look.px(14f), look.px(10f))
+        minHeight = look.px(46f)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+        typeface = look.text
+        setTextColor(getColor(R.color.photo_page_ink))
+        setHintTextColor(getColor(R.color.photo_page_soft))
+        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or
+            InputType.TYPE_TEXT_FLAG_MULTI_LINE
+        maxLines = 4
+        gravity = Gravity.TOP or Gravity.START
+        filters = arrayOf(InputFilter { source, start, end, dest, dstart, dend ->
+            val prefix = dest.subSequence(0, dstart).toString()
+            val suffix = dest.subSequence(dend, dest.length).toString()
+            val base = prefix.codePointCount(0, prefix.length) + suffix.codePointCount(0, suffix.length)
+            val room = PhotoModel.MAX_CAPTION_CHARS - base
+            val incoming = source.subSequence(start, end).toString()
+            val count = incoming.codePointCount(0, incoming.length)
+            if (room <= 0) "" else if (count <= room) null
+            else incoming.substring(0, incoming.offsetByCodePoints(0, room))
+        })
+        setText(captionDraft)
+        setSelection(text.length)
+        addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) { captionDraft = s?.toString().orEmpty() }
+        })
+    }
+
     private fun buildSendButton(): Button = Button(this).apply {
         id = R.id.photo_send_button
         text = getString(R.string.photo_send)
@@ -933,6 +972,7 @@ class PhotoSendActivity : Activity() {
         }
         toolsRow = buildToolsRow()
         toolPanel = buildToolPanel()
+        captionField = buildCaptionField()
         val detailsSend = buildDetailsSendRow(screenWidth)
         detailsSendRow = detailsSend
         cropRow = buildCropRow()
@@ -945,6 +985,12 @@ class PhotoSendActivity : Activity() {
         bottomBar.addView(waits, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
         ))
+        bottomBar.addView(captionField, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply {
+            val side = look.px(12f)
+            setMargins(side, look.px(2f), side, look.px(2f))
+        })
         bottomBar.addView(detailsSend, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
         ))
@@ -954,7 +1000,7 @@ class PhotoSendActivity : Activity() {
         root.addView(bottomBar, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
         ))
-        setScreen(root)
+        setScreen(root, keyboard = true)
     }
 
     private fun buildWideLayout() {
@@ -981,6 +1027,7 @@ class PhotoSendActivity : Activity() {
         toolsRow = buildToolsRow()
         toolPanel = buildToolPanel()
         cropRow = buildCropRow()
+        captionField = buildCaptionField()
         sendButton = buildSendButton()
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1016,6 +1063,9 @@ class PhotoSendActivity : Activity() {
         val sendArea = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(look.px(12f), look.px(8f), look.px(12f), look.px(12f))
+            addView(captionField, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = look.px(8f) })
             addView(sendButton, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
             ))
@@ -1025,7 +1075,7 @@ class PhotoSendActivity : Activity() {
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
         ))
         root.addView(column, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.4f))
-        setScreen(root)
+        setScreen(root, keyboard = true)
     }
 
     /** Open in any tool (crop, draw, text or hide): Send is hidden there, as in crop. */
@@ -1038,6 +1088,7 @@ class PhotoSendActivity : Activity() {
         cropRow.visibility = if (cropMode) View.VISIBLE else View.GONE
         toolsRow.visibility = if (cropMode) View.GONE else View.VISIBLE
         val toolMode = inToolMode()
+        if (::captionField.isInitialized) captionField.visibility = if (toolMode) View.GONE else View.VISIBLE
         if (wideLayout) {
             details.visibility = if (toolMode) View.GONE else View.VISIBLE
             sendContainer?.visibility = if (toolMode) View.GONE else View.VISIBLE
@@ -1669,7 +1720,8 @@ class PhotoSendActivity : Activity() {
         updateControls()
         val photo = session.prepared
         val token = session.token
-        PhotoSendHolder.complete(token, photo)
+        val rawCaption = if (::captionField.isInitialized) captionField.text.toString() else ""
+        PhotoSendHolder.complete(token, photo, PhotoModel.cleanCaption(rawCaption))
         setResult(RESULT_OK, Intent().putExtra(EXTRA_TOKEN, token))
         finish()
     }

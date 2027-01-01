@@ -898,6 +898,13 @@ impl Discovery {
             ),
         })
     }
+    /// Whether our path to `destination` was installed by our own search (so we are the
+    /// requester on it). A new Look from us keeps the endpoint direction, so a later
+    /// fallback to the spare label still matches it (E-137).
+    pub fn route_toward_target(&self, destination: NodeId) -> bool {
+        self.endpoint_route(destination)
+            .is_some_and(|(_, _, dir)| dir == Direction::TowardTarget)
+    }
     /// Whether a search for this contact is running.
     pub fn is_searching(&self, destination: NodeId) -> bool {
         self.attempts
@@ -1243,6 +1250,19 @@ impl Discovery {
     /// label limits.
     fn set_spare_leaving_old_open(&mut self, peer: NodeId, label: Code) {
         self.spares.insert(peer, label);
+    }
+    /// Keep an already-open spare that was heard more recently than `candidate` as the
+    /// fallback label; both labels stay open in `labels` until the idle expiry. Used when an
+    /// earlier answer becomes a spare after a late or other-link answer, so a relay label
+    /// that carried traffic is not replaced by a fresh label nobody has heard (E-127/E-137).
+    fn set_spare_prefer_heard(&mut self, peer: NodeId, candidate: Code) {
+        let heard = |c: &Code| self.labels.get(c).and_then(|l| l.heard_at).unwrap_or(0);
+        match self.spares.get(&peer) {
+            Some(spare) if heard(spare) > heard(&candidate) => {}
+            _ => {
+                self.spares.insert(peer, candidate);
+            }
+        }
     }
     /// A live shared route may be kept instead of a more expensive answer only when its own
     /// label was really heard within 10 s and later than the spare. A route whose label was
@@ -2505,7 +2525,7 @@ impl Discovery {
                 && let Some((old_label, _)) = old
             {
                 self.routes.insert(peer, label);
-                self.set_spare_leaving_old_open(peer, old_label);
+                self.set_spare_prefer_heard(peer, old_label);
                 let mut entry = LabelEntry::new(role, now);
                 entry.cost = cost;
                 self.labels.insert(label, entry);

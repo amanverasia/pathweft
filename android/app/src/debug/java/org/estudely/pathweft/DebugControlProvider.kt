@@ -69,6 +69,26 @@ class DebugControlProvider : ContentProvider() {
                 val name = payload.optString("name").takeIf { it.isNotEmpty() }
                 check(ContactNames.save(requireNotNull(context), key, name, now = true)) { "Could not save contact name" }
                 JSONObject().put("ok", true).put("result", JSONObject())
+            } else if (method == "clipboard") {
+                // Phone scripts only: put a caption (including emoji) on the clipboard for the paste key.
+                val latch = java.util.concurrent.CountDownLatch(1)
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    val cm = requireNotNull(context).getSystemService(android.content.ClipboardManager::class.java)
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText("caption", payload.getString("text")))
+                    latch.countDown()
+                }
+                latch.await(5, TimeUnit.SECONDS)
+                JSONObject().put("ok", true).put("result", JSONObject())
+            } else if (method == "clipboard_get") {
+                val latch = java.util.concurrent.CountDownLatch(1)
+                var copied: String? = null
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    val cm = requireNotNull(context).getSystemService(android.content.ClipboardManager::class.java)
+                    copied = cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
+                    latch.countDown()
+                }
+                latch.await(5, TimeUnit.SECONDS)
+                JSONObject().put("ok", true).put("result", JSONObject().put("text", copied ?: ""))
             } else if (method == "nearby_switch") {
                 val on = payload.getBoolean("on")
                 NearbyPrefs.setNearbyOn(requireNotNull(context), on)

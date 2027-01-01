@@ -38,12 +38,24 @@ pub(crate) const INDEX_VERSION: u32 = crate::storage::version::ITEMS_INDEX;
 /// Plaintext limit of the sealed index file. This store's own limit (the general 128 KiB
 /// limit for other state files is unchanged): the 64 MiB space limit allows about 320 full
 /// photos, and group photos carry one row per recipient, so the index must hold [`MAX_ROWS`]
-/// worst-case rows (see the `worst_case_row_fits_index_cap` test). Sealing adds 41 bytes.
-pub(crate) const INDEX_LIMIT: usize = 8 * 1024 * 1024;
+/// worst-case rows (see the `worst_case_row_fits_index_cap` test) plus the caption budget
+/// below. Sealing adds 41 bytes.
+pub(crate) const INDEX_LIMIT: usize =
+    WORST_ROW_BYTES * MAX_ROWS + INDEX_OVERHEAD + CAPTION_TOTAL_MAX as usize;
 const INDEX_FILE_LIMIT: usize = INDEX_LIMIT + 4096;
 /// Hard row cap. At [`MAX_ROWS`] rows the store answers `space_full` for new items; the cap
 /// times the worst-case row size stays under [`INDEX_LIMIT`].
 pub(crate) const MAX_ROWS: usize = 8192;
+/// Largest plaintext row (without a caption), measured by `worst_case_row_fits_index_cap`.
+const WORST_ROW_BYTES: usize = 979;
+/// Fixed room around the rows: separators, the index envelope, the at most
+/// [`MAX_TOMBSTONES`] tombstones and [`MAX_PENDING_STORE_DELETES`] pending store deletes.
+const INDEX_OVERHEAD: usize = 512 * 1024;
+/// E-139 caption budgets, counted as the caption occupies the saved row JSON (`,"cap":"..."`,
+/// escapes included). Captions have their own fixed room so one contact cannot fill the index:
+/// an over-budget caption is refused `space_full` like a full photo space.
+pub(crate) const CAPTION_TOTAL_MAX: u64 = 2 * 1024 * 1024;
+pub(crate) const CAPTION_CHAT_MAX: u64 = 256 * 1024;
 /// Failed incoming rows kept per sender (they hold no data, but a row each): refusals past
 /// this many keep no row at all, and older failed rows are dropped first.
 pub(crate) const MAX_FAILED_PER_SENDER: usize = 4;
@@ -207,12 +219,14 @@ impl OutgoingState {
 }
 
 /// Per-kind metadata kept with a row: photo thumbnail/dimensions, or voice waveform/duration.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum StoredMeta {
     Photo {
         thumbnail_len: u32,
         width: u32,
         height: u32,
+        /// Optional caption, already cleaned when stored (sealed with the index).
+        caption: Option<String>,
     },
     Voice {
         waveform_len: u32,
@@ -221,45 +235,55 @@ pub(crate) enum StoredMeta {
 }
 
 impl StoredMeta {
-    pub(crate) fn thumbnail_len(self) -> u32 {
+    pub(crate) fn thumbnail_len(&self) -> u32 {
         match self {
-            Self::Photo { thumbnail_len, .. } => thumbnail_len,
-            Self::Voice { waveform_len, .. } => waveform_len,
+            Self::Photo { thumbnail_len, .. } => *thumbnail_len,
+            Self::Voice { waveform_len, .. } => *waveform_len,
         }
     }
-    pub(crate) fn kind(self) -> ItemKind {
+    pub(crate) fn kind(&self) -> ItemKind {
         match self {
             Self::Photo { .. } => ItemKind::Photo,
             Self::Voice { .. } => ItemKind::Voice,
         }
     }
-    fn photo(self) -> Option<PhotoMeta> {
+    pub(crate) fn caption(&self) -> Option<&str> {
+        match self {
+            Self::Photo { caption, .. } => caption.as_deref(),
+            Self::Voice { .. } => None,
+        }
+    }
+    fn photo(&self) -> Option<PhotoMeta> {
         match self {
             Self::Photo {
                 thumbnail_len,
                 width,
                 height,
+                caption,
             } => Some(PhotoMeta {
-                thumbnail_len,
-                width,
-                height,
+                thumbnail_len: *thumbnail_len,
+                width: *width,
+                height: *height,
+                caption: caption.clone(),
             }),
             Self::Voice { .. } => None,
         }
     }
-    fn voice(self) -> Option<VoiceMeta> {
+    fn voice(&self) -> Option<VoiceMeta> {
         match self {
-            Self::Voice { waveform_len, .. } => Some(VoiceMeta { waveform_len }),
+            Self::Voice { waveform_len, .. } => Some(VoiceMeta {
+                waveform_len: *waveform_len,
+            }),
             Self::Photo { .. } => None,
         }
     }
-    fn duration_ms(self) -> Option<u32> {
+    fn duration_ms(&self) -> Option<u32> {
         match self {
-            Self::Voice { duration_ms, .. } => Some(duration_ms),
+            Self::Voice { duration_ms, .. } => Some(*duration_ms),
             Self::Photo { .. } => None,
         }
     }
-    fn codec(self) -> Option<pathweft_core::ItemCodec> {
+    fn codec(&self) -> Option<pathweft_core::ItemCodec> {
         match self {
             Self::Voice { .. } => Some(pathweft_core::ItemCodec::AacLcMp4),
             Self::Photo { .. } => None,
@@ -743,6 +767,9 @@ struct RowFile {
     width: Option<u32>,
     #[serde(rename = "h", default, skip_serializing_if = "Option::is_none")]
     height: Option<u32>,
+    /// Photo caption (cleaned), in the sealed index like the rest of the photo's record.
+    #[serde(rename = "cap", default, skip_serializing_if = "Option::is_none")]
+    caption: Option<String>,
     #[serde(rename = "wv", default, skip_serializing_if = "Option::is_none")]
     waveform_len: Option<u32>,
     #[serde(rename = "du", default, skip_serializing_if = "Option::is_none")]
@@ -812,16 +839,17 @@ struct MetaFileFields {
     duration_ms: Option<u32>,
 }
 
-fn meta_to_file(meta: StoredMeta) -> MetaFileFields {
+fn meta_to_file(meta: &StoredMeta) -> MetaFileFields {
     match meta {
         StoredMeta::Photo {
             thumbnail_len,
             width,
             height,
+            ..
         } => MetaFileFields {
-            thumbnail_len: Some(thumbnail_len),
-            width: Some(width),
-            height: Some(height),
+            thumbnail_len: Some(*thumbnail_len),
+            width: Some(*width),
+            height: Some(*height),
             waveform_len: None,
             duration_ms: None,
         },
@@ -832,8 +860,8 @@ fn meta_to_file(meta: StoredMeta) -> MetaFileFields {
             thumbnail_len: None,
             width: None,
             height: None,
-            waveform_len: Some(waveform_len),
-            duration_ms: Some(duration_ms),
+            waveform_len: Some(*waveform_len),
+            duration_ms: Some(*duration_ms),
         },
     }
 }
@@ -844,15 +872,21 @@ fn meta_from_file(file: &RowFile) -> Option<StoredMeta> {
             thumbnail_len,
             width,
             height,
+            caption: None,
         }),
         (None, None, None) => None,
         _ => return None,
     };
     match (file.kind, photo, file.waveform_len, file.duration_ms) {
+        // A damaged or tampered caption is cleaned on load and never blocks the row.
         (ItemKind::Photo, Some(meta), None, None) => Some(StoredMeta::Photo {
             thumbnail_len: meta.thumbnail_len,
             width: meta.width,
             height: meta.height,
+            caption: file
+                .caption
+                .as_deref()
+                .and_then(pathweft_core::clean_caption),
         }),
         (ItemKind::Voice, None, Some(waveform_len), Some(duration_ms)) => Some(StoredMeta::Voice {
             waveform_len,
@@ -865,7 +899,7 @@ fn meta_from_file(file: &RowFile) -> Option<StoredMeta> {
 fn row_to_file(row: &Row) -> RowFile {
     match row {
         Row::Outgoing(r) => {
-            let meta = meta_to_file(r.meta);
+            let meta = meta_to_file(&r.meta);
             let (thumbnail_len, width, height, waveform_len, duration_ms) = (
                 meta.thumbnail_len,
                 meta.width,
@@ -884,6 +918,7 @@ fn row_to_file(row: &Row) -> RowFile {
                 thumbnail_len,
                 width,
                 height,
+                caption: r.meta.caption().map(str::to_owned),
                 waveform_len,
                 duration_ms,
                 total_len: r.total_len,
@@ -908,7 +943,7 @@ fn row_to_file(row: &Row) -> RowFile {
             }
         }
         Row::Incoming(r) => {
-            let meta = meta_to_file(r.meta);
+            let meta = meta_to_file(&r.meta);
             let (thumbnail_len, width, height, waveform_len, duration_ms) = (
                 meta.thumbnail_len,
                 meta.width,
@@ -927,6 +962,7 @@ fn row_to_file(row: &Row) -> RowFile {
                 thumbnail_len,
                 width,
                 height,
+                caption: r.meta.caption().map(str::to_owned),
                 waveform_len,
                 duration_ms,
                 total_len: r.total_len,
@@ -959,7 +995,7 @@ fn row_to_file(row: &Row) -> RowFile {
 
 fn check_row_shape(
     kind: ItemKind,
-    meta: StoredMeta,
+    meta: &StoredMeta,
     total_len: u32,
     piece_size: u32,
     piece_count: u16,
@@ -1009,7 +1045,7 @@ fn file_to_row(file: RowFile) -> Option<Row> {
     let meta = meta_from_file(&file)?;
     if !check_row_shape(
         file.kind,
-        meta,
+        &meta,
         file.total_len,
         file.piece_size,
         file.piece_count,
@@ -1262,6 +1298,58 @@ fn row_weight(row: &Row, logical_counts: &HashMap<Uuid, u64>) -> u64 {
     }
 }
 
+/// Bytes a caption occupies in the saved row JSON: `,"cap":"..."` with JSON escapes counted
+/// exactly as serde_json writes the string. None costs nothing.
+pub(crate) fn caption_json_bytes(caption: Option<&str>) -> u64 {
+    let Some(text) = caption else {
+        return 0;
+    };
+    let quoted = serde_json::to_string(text)
+        .map(|quoted| quoted.len() as u64)
+        .unwrap_or(text.len() as u64 + 2);
+    // Comma before the field + `"cap":`.
+    quoted + 7
+}
+
+fn row_caption(row: &Row) -> Option<&str> {
+    match row {
+        Row::Outgoing(r) => r.meta.caption(),
+        Row::Incoming(r) => r.meta.caption(),
+    }
+}
+
+fn row_chat_key(row: &Row) -> ChatKey {
+    match row {
+        Row::Outgoing(r) => match r.group_id {
+            Some(group) => ChatKey::Group(group),
+            None => ChatKey::Peer(r.recipient),
+        },
+        Row::Incoming(r) => match r.group_id {
+            Some(group) => ChatKey::Group(group),
+            None => ChatKey::Peer(r.sender),
+        },
+    }
+}
+
+/// Caption bytes in all rows (except an incoming row being replaced by a retry).
+fn caption_used(rows: &[Row], skip_incoming: Option<Uuid>) -> u64 {
+    rows.iter()
+        .filter(|row| !matches!(row, Row::Incoming(r) if Some(r.item_id) == skip_incoming))
+        .map(|row| caption_json_bytes(row_caption(row)))
+        .sum()
+}
+
+/// Caption bytes in one chat (except an incoming row being replaced).
+fn chat_caption_used(rows: &[Row], chat: ChatKey, skip_incoming: Option<Uuid>) -> u64 {
+    rows.iter()
+        .filter(|row| {
+            !matches!(row, Row::Incoming(r) if Some(r.item_id) == skip_incoming)
+                && row_chat_key(row) == chat
+        })
+        .map(|row| caption_json_bytes(row_caption(row)))
+        .sum()
+}
+
 /// Bytes counted for `rows` under the limits (see `row_weight`).
 fn space_used(rows: &[Row]) -> u64 {
     let counts = logical_recipient_counts(rows);
@@ -1272,17 +1360,7 @@ fn chat_used(rows: &[Row], chat: ChatKey) -> u64 {
     let counts = logical_recipient_counts(rows);
     let mut used = 0_u64;
     for row in rows {
-        let key = match row {
-            Row::Outgoing(r) => match r.group_id {
-                Some(group) => ChatKey::Group(group),
-                None => ChatKey::Peer(r.recipient),
-            },
-            Row::Incoming(r) => match r.group_id {
-                Some(group) => ChatKey::Group(group),
-                None => ChatKey::Peer(r.sender),
-            },
-        };
-        if key == chat {
+        if row_chat_key(row) == chat {
             used += row_weight(row, &counts);
         }
     }
@@ -2656,9 +2734,16 @@ impl Worker {
         // Projected with the per-row minimum (finding F3): a tiny item still counts
         // MIN_ROW_SPACE against both limits, exactly as it will once stored.
         let projected = u64::from(req.total_len).max(MIN_ROW_SPACE);
+        let skip = if again { Some(req.item_id) } else { None };
+        let caption_bytes = caption_json_bytes(req.meta.caption());
+        let caption_full = caption_bytes > 0
+            && (caption_used(&self.rows, skip).saturating_add(caption_bytes) > CAPTION_TOTAL_MAX
+                || chat_caption_used(&self.rows, chat, skip).saturating_add(caption_bytes)
+                    > CAPTION_CHAT_MAX);
         let full = space_used(&self.rows).saturating_add(projected) > self.limits.max_bytes_total
             || chat_used(&self.rows, chat).saturating_add(projected)
-                > self.limits.max_bytes_per_chat;
+                > self.limits.max_bytes_per_chat
+            || caption_full;
         if full {
             // Keep a failed row for the bubble only while this sender has few: past the
             // per-sender failed cap a refusal adds no row at all, so refusals cannot fill
@@ -2668,6 +2753,17 @@ impl Worker {
                     revision: self.revision,
                 });
             }
+            // The placeholder is a new row too: never let its caption break the budgets.
+            let mut failed_meta = req.meta.clone();
+            if caption_bytes > 0
+                && (caption_used(&self.rows, None).saturating_add(caption_bytes)
+                    > CAPTION_TOTAL_MAX
+                    || chat_caption_used(&self.rows, chat, None).saturating_add(caption_bytes)
+                        > CAPTION_CHAT_MAX)
+                && let StoredMeta::Photo { caption, .. } = &mut failed_meta
+            {
+                *caption = None;
+            }
             let stamp = self.refresh_trusted(req.created_ms);
             let revision = self.commit(|this| {
                 this.rows.push(Row::Incoming(IncomingRow {
@@ -2675,7 +2771,7 @@ impl Worker {
                     sender: req.sender,
                     group_id: req.group_id,
                     kind: req.kind,
-                    meta: req.meta,
+                    meta: failed_meta,
                     total_len: req.total_len,
                     piece_size: req.piece_size,
                     piece_count: req.piece_count,
@@ -2739,7 +2835,7 @@ impl Worker {
                 sender: req.sender,
                 group_id: req.group_id,
                 kind: req.kind,
-                meta: req.meta,
+                meta: req.meta.clone(),
                 total_len: req.total_len,
                 piece_size: req.piece_size,
                 piece_count: req.piece_count,
@@ -3117,9 +3213,18 @@ impl Worker {
         // and the shared total_len split across recipients (see row_weight).
         let share = u64::from(total_len).div_ceil(req.recipients.len() as u64);
         let projected = (share.max(MIN_ROW_SPACE)).saturating_mul(req.recipients.len() as u64);
+        // A group item writes its caption once per recipient row; captions have their own
+        // total and per-chat budgets (saved-JSON bytes), refusing like a full photo space.
+        let caption_each = caption_json_bytes(req.meta.caption());
+        let caption_added = caption_each.saturating_mul(req.recipients.len() as u64);
+        let caption_full = caption_added > 0
+            && (caption_used(&self.rows, None).saturating_add(caption_added) > CAPTION_TOTAL_MAX
+                || chat_caption_used(&self.rows, chat, None).saturating_add(caption_added)
+                    > CAPTION_CHAT_MAX);
         if space_used(&self.rows).saturating_add(projected) > self.limits.max_bytes_total
             || chat_used(&self.rows, chat).saturating_add(projected)
                 > self.limits.max_bytes_per_chat
+            || caption_full
         {
             return Err(ItemStoreError::SpaceFull);
         }
@@ -3139,7 +3244,7 @@ impl Worker {
                     recipient: recip.recipient,
                     group_id: req.group_id,
                     kind: req.kind,
-                    meta: req.meta,
+                    meta: req.meta.clone(),
                     total_len,
                     piece_size: pathweft_core::ITEM_PIECE_BYTES as u32,
                     piece_count,
@@ -5033,6 +5138,7 @@ mod tests {
             thumbnail_len: thumb,
             width: 1280,
             height: 960,
+            caption: None,
         }
     }
 
@@ -6142,14 +6248,301 @@ mod tests {
         })
     }
 
+    fn worst_case_photo_row(caption: Option<String>) -> Row {
+        let mut row = worst_case_row();
+        if let Row::Incoming(r) = &mut row {
+            r.kind = ItemKind::Photo;
+            r.meta = StoredMeta::Photo {
+                thumbnail_len: 6144,
+                width: 2048,
+                height: 2048,
+                caption,
+            };
+            r.total_len = 200 * 1024;
+            r.piece_count = 67;
+        }
+        row
+    }
+
     #[test]
     fn worst_case_row_fits_index_cap() {
-        let file = row_to_file(&worst_case_row());
-        let row_bytes = serde_json::to_vec(&file).unwrap().len();
-        assert!(
-            row_bytes * MAX_ROWS + 64 <= INDEX_LIMIT,
-            "worst row {row_bytes} B x {MAX_ROWS} must fit the {INDEX_LIMIT} B index"
+        let voice = serde_json::to_vec(&row_to_file(&worst_case_row()))
+            .unwrap()
+            .len();
+        let photo = serde_json::to_vec(&row_to_file(&worst_case_photo_row(None)))
+            .unwrap()
+            .len();
+        let row_bytes = voice.max(photo);
+        assert_eq!(row_bytes, WORST_ROW_BYTES);
+        assert_eq!(
+            WORST_ROW_BYTES * MAX_ROWS + INDEX_OVERHEAD + CAPTION_TOTAL_MAX as usize,
+            INDEX_LIMIT,
+            "INDEX_LIMIT is the worst-row room plus the caption budget"
         );
+        assert!(
+            row_bytes * MAX_ROWS + INDEX_OVERHEAD + CAPTION_TOTAL_MAX as usize == INDEX_LIMIT,
+            "worst row {row_bytes} B x {MAX_ROWS} + caption budget must fit the {INDEX_LIMIT} B index"
+        );
+    }
+
+    #[test]
+    fn caption_json_bytes_counts_quotes_and_backslashes() {
+        let quotes = "\"".repeat(500);
+        let slashes = "\\".repeat(500);
+        let lines = "\n".repeat(500);
+        let emoji = "\u{1F600}".repeat(500);
+        assert_eq!(caption_json_bytes(Some(&quotes)), 7 + 2 + 1_000);
+        assert_eq!(caption_json_bytes(Some(&slashes)), 7 + 2 + 1_000);
+        assert_eq!(caption_json_bytes(Some(&lines)), 7 + 2 + 1_000);
+        assert_eq!(caption_json_bytes(Some(&emoji)), 7 + 2 + 2_000);
+        assert_eq!(caption_json_bytes(None), 0);
+    }
+
+    #[test]
+    fn full_caption_budget_with_worst_rows_saves_and_loads_again() {
+        let dir = TempDir::new("captioncap");
+        let identity = Arc::new(Identity::generate().unwrap());
+        let emoji_caption = "\u{1F600}".repeat(500);
+        let ascii_500 = "a".repeat(500);
+        let ascii_229 = "b".repeat(229);
+        // 1,043 x 2,009 B + 3 x 509 B + 238 B = exactly CAPTION_TOTAL_MAX.
+        let mut captions: Vec<String> = vec![emoji_caption.clone(); 1_043];
+        captions.extend([ascii_500.clone(), ascii_500.clone(), ascii_500]);
+        captions.push(ascii_229);
+        let total: u64 = captions
+            .iter()
+            .map(|caption| caption_json_bytes(Some(caption)))
+            .sum();
+        assert_eq!(total, CAPTION_TOTAL_MAX);
+        let sender = peer();
+        let group = peer();
+        let mut rows: Vec<Row> = captions
+            .into_iter()
+            .map(|caption| worst_case_photo_row(Some(caption)))
+            .collect();
+        while rows.len() < MAX_ROWS {
+            rows.push(worst_case_row());
+        }
+        assert_eq!(caption_used(&rows, None), CAPTION_TOTAL_MAX);
+        {
+            let mut worker = load_worker(
+                &dir.items(),
+                Arc::clone(&identity),
+                identity.id(),
+                ItemLimits::default(),
+                Box::new(BootClock::new()),
+                system_now_ms(),
+            )
+            .unwrap();
+            for row in &mut rows {
+                if let Row::Incoming(r) = row {
+                    r.item_id = Uuid::new_v4();
+                    r.sender = sender;
+                    r.group_id = Some(group);
+                    fs::write(dir.items().join(format!("{}.part", r.item_id)), []).unwrap();
+                }
+            }
+            worker.rows = rows;
+            worker.deleted = (0..MAX_TOMBSTONES)
+                .map(|index| Tombstone {
+                    sender: format!("{:064x}", index + 1).parse().unwrap(),
+                    item_id: Uuid::new_v4(),
+                    group_id: Some(group),
+                    expiry_ms: NOW + 100_000,
+                })
+                .collect();
+            worker.store_deletes = (0..MAX_PENDING_STORE_DELETES)
+                .map(|index| {
+                    let mut object_id = [0_u8; 16];
+                    object_id[..8].copy_from_slice(&(index as u64 + 1).to_be_bytes());
+                    let mut delete_token = [9_u8; 16];
+                    delete_token[..8].copy_from_slice(&(index as u64 + 1).to_be_bytes());
+                    PendingDelete {
+                        object_id,
+                        delete_token,
+                        created_ms: NOW,
+                        next_ms: 0,
+                        attempts: 0,
+                    }
+                })
+                .collect();
+            worker.save_index().unwrap();
+        }
+        let worker = load_worker(
+            &dir.items(),
+            Arc::clone(&identity),
+            identity.id(),
+            ItemLimits::default(),
+            Box::new(BootClock::new()),
+            system_now_ms(),
+        )
+        .unwrap();
+        assert_eq!(worker.rows.len(), MAX_ROWS);
+        assert!(worker.moved_aside.is_none());
+        assert_eq!(worker.deleted.len(), MAX_TOMBSTONES);
+        assert_eq!(worker.store_deletes.len(), MAX_PENDING_STORE_DELETES);
+        assert_eq!(caption_used(&worker.rows, None), CAPTION_TOTAL_MAX);
+        assert!(
+            worker
+                .rows
+                .iter()
+                .any(|row| row_caption(row) == Some(emoji_caption.as_str()))
+        );
+    }
+
+    #[test]
+    fn caption_budget_is_per_chat_and_delete_frees() {
+        let dir = TempDir::new("capchat");
+        let identity = Arc::new(Identity::generate().unwrap());
+        let limits = ItemLimits {
+            max_waiting_to_send: 1_000,
+            ..ItemLimits::default()
+        };
+        let store =
+            ItemStore::open_with_limits(dir.items(), Arc::clone(&identity), identity.id(), limits)
+                .unwrap();
+        let alice = peer();
+        let bob = peer();
+        let caption = "\u{1F600}".repeat(500);
+        let each = caption_json_bytes(Some(&caption));
+        assert_eq!(each, 2_009);
+        let item = make_item(7000);
+        let meta = || StoredMeta::Photo {
+            thumbnail_len: 100,
+            width: 1280,
+            height: 960,
+            caption: Some(caption.clone()),
+        };
+        let send = |recipient: NodeId, group: Option<NodeId>, logical: Uuid| {
+            store.add_outgoing(AddOutgoing {
+                logical_id: logical,
+                kind: ItemKind::Photo,
+                meta: meta(),
+                group_id: group,
+                recipients: vec![OutgoingRecipient {
+                    recipient,
+                    wire_item_id: Uuid::new_v4(),
+                    key: [7; 32],
+                }],
+                item: item.clone(),
+                created_ms: NOW,
+                expiry_ms: NOW + 7 * 24 * 60 * 60 * 1000,
+            })
+        };
+        let mut alice_ids = Vec::new();
+        for _ in 0..130 {
+            let logical = Uuid::new_v4();
+            send(alice, None, logical).unwrap();
+            alice_ids.push(logical);
+        }
+        assert_eq!(
+            caption_used(&store.snapshot().unwrap().rows, None),
+            130 * each
+        );
+        assert!(matches!(
+            send(alice, None, Uuid::new_v4()),
+            Err(ItemStoreError::SpaceFull)
+        ));
+        // Another contact still has room.
+        send(bob, None, Uuid::new_v4()).unwrap();
+        // A group item counts its caption once per recipient row.
+        let group = peer();
+        let wide = store.add_outgoing(AddOutgoing {
+            logical_id: Uuid::new_v4(),
+            kind: ItemKind::Photo,
+            meta: meta(),
+            group_id: Some(group),
+            recipients: (0..131)
+                .map(|_| OutgoingRecipient {
+                    recipient: bob,
+                    wire_item_id: Uuid::new_v4(),
+                    key: [8; 32],
+                })
+                .collect(),
+            item: item.clone(),
+            created_ms: NOW,
+            expiry_ms: NOW + 7 * 24 * 60 * 60 * 1000,
+        });
+        assert!(matches!(wide, Err(ItemStoreError::SpaceFull)));
+        // Deleting a photo frees its caption room.
+        store.delete_item(alice_ids[0]).unwrap();
+        send(alice, None, Uuid::new_v4()).unwrap();
+        store.close();
+    }
+
+    #[test]
+    fn incoming_caption_budget_refuses_full_and_another_contact_can_send() {
+        let dir = TempDir::new("capin");
+        let identity = Arc::new(Identity::generate().unwrap());
+        let mut worker = load_worker(
+            &dir.items(),
+            Arc::clone(&identity),
+            identity.id(),
+            ItemLimits::default(),
+            Box::new(BootClock::new()),
+            system_now_ms(),
+        )
+        .unwrap();
+        let alice = peer();
+        let bob = peer();
+        let caption = "\u{1F600}".repeat(500);
+        worker.rows = (0..130)
+            .map(|_| {
+                let mut row = worst_case_photo_row(Some(caption.clone()));
+                if let Row::Incoming(r) = &mut row {
+                    r.item_id = Uuid::new_v4();
+                    r.sender = alice;
+                    r.group_id = None;
+                    r.total_len = 1_000;
+                    r.piece_count = 1;
+                    r.received = Vec::new();
+                    r.state = IncomingState::Received;
+                    r.completed_ms = Some(NOW);
+                }
+                row
+            })
+            .collect();
+        let item = make_item(7000);
+        let offer = |sender: NodeId, id: Uuid| {
+            let mut req = accept_for(id, sender, &item, [1; 32], NOW);
+            req.meta = StoredMeta::Photo {
+                thumbnail_len: 100,
+                width: 1280,
+                height: 960,
+                caption: Some(caption.clone()),
+            };
+            req
+        };
+        let refused_id = Uuid::new_v4();
+        assert!(matches!(
+            worker.accept_incoming(offer(alice, refused_id)).unwrap(),
+            AcceptOutcome::RefusedFull { .. }
+        ));
+        // The refused placeholder never carries a caption that would break the index.
+        for row in &worker.rows {
+            if let Row::Incoming(r) = row
+                && r.item_id == refused_id
+            {
+                assert_eq!(r.meta.caption(), None);
+            }
+        }
+        assert!(matches!(
+            worker.accept_incoming(offer(bob, Uuid::new_v4())).unwrap(),
+            AcceptOutcome::Accepted { .. }
+        ));
+        // Deleting received photos from the first contact frees their caption room.
+        worker
+            .delete_matching(|row| {
+                matches!(row, Row::Incoming(r)
+                    if r.sender == alice && r.state == IncomingState::Received)
+            })
+            .unwrap();
+        assert!(matches!(
+            worker
+                .accept_incoming(offer(alice, Uuid::new_v4()))
+                .unwrap(),
+            AcceptOutcome::Accepted { .. }
+        ));
     }
 
     #[test]

@@ -659,6 +659,9 @@ impl State {
         details["id"] = json!(item_id);
         details["kind"] = json!(kind_name(row.kind));
         details["author"] = json!(row.sender);
+        if let Some(caption) = row.meta.caption() {
+            details["caption"] = json!(caption);
+        }
         self.emit("item_received", details);
         self.item_wake();
     }

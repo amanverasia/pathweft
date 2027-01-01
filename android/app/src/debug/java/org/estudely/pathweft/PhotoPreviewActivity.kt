@@ -205,7 +205,8 @@ class PhotoPreviewActivity : Activity() {
             val prepared = PhotoFlow.takeSendResult(resultCode, data)
             android.widget.Toast.makeText(
                 this,
-                if (prepared == null) "Send page closed" else "Prepared ${prepared.width}x${prepared.height}",
+                if (prepared == null) "Send page closed"
+                else "Prepared ${prepared.photo.width}x${prepared.photo.height}",
                 android.widget.Toast.LENGTH_LONG,
             ).show()
         }

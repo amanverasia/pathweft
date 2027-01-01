@@ -3338,6 +3338,7 @@ async fn item_offer_and_want_are_ignored_without_rejection() {
             thumbnail_len: 100,
             width: 1280,
             height: 960,
+            caption: None,
         }),
         voice: None,
         duration_ms: None,

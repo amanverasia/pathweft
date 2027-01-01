@@ -44,6 +44,7 @@ async fn send_photo_bytes(peer: &Peer, contact: NodeId, thumbnail: &[u8], data: 
             Some(2),
             Some(2),
             None,
+            None,
         )
         .await;
     assert!(response.ok, "{:?}", response.error);
@@ -318,6 +319,91 @@ async fn one_to_one_photo_arrives_over_store_with_same_bytes_and_clean_up() {
         1,
         "photo arrived twice"
     );
+    lab.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn photo_caption_travels_over_the_store_and_is_cleaned() {
+    let lab = fresh_lab(("QCA", "QCB")).await;
+    lab.a.node().state.item_store_set_no_nearby_ms(0);
+    let thumbnail = jpeg(512);
+    let data = photo_jpeg(6_000);
+    let raw = "Over the store\n\u{1F600}\u{202E}\u{0007}";
+    let cleaned = "Over the store\n\u{1F600}";
+    let response = lab
+        .a
+        .node()
+        .item_send(
+            Some(lab.b.id),
+            None,
+            "photo",
+            &B64.encode(&thumbnail),
+            &B64.encode(&data),
+            Some(2),
+            Some(2),
+            None,
+            Some(raw.into()),
+        )
+        .await;
+    assert!(response.ok, "{:?}", response.error);
+    let logical: Uuid = response.result.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let row = wait_outgoing(
+        &lab.a,
+        logical,
+        |row| row.store.is_some_and(|store| store.uploaded),
+        "uploaded",
+    )
+    .await;
+    let wire = row.wire_item_id;
+    wait_offer(&lab.a, 1, "first offer").await;
+    let received = wait_incoming(
+        &lab.b,
+        wire,
+        |row| row.state == IncomingState::Received,
+        "captioned photo received over the store",
+    )
+    .await;
+    assert_eq!(
+        received.meta.caption(),
+        Some(cleaned),
+        "stored copy lost its caption"
+    );
+    assert_eq!(read_all(&lab.b, wire, "data").await, data);
+    let got_json = list_row(&lab.b, lab.a.id, wire)
+        .await
+        .expect("received row in B list");
+    assert_eq!(got_json["caption"], serde_json::json!(cleaned));
+    assert_eq!(got_json["over"], "internet");
+    wait_outgoing(
+        &lab.a,
+        logical,
+        |row| row.state == OutgoingState::Sent,
+        "sender row delivered",
+    )
+    .await;
+    let sent_json = list_row(&lab.a, lab.b.id, logical)
+        .await
+        .expect("sent row in A list");
+    assert_eq!(sent_json["caption"], serde_json::json!(cleaned));
+    assert!(
+        lab.b
+            .events_named("item_received")
+            .iter()
+            .any(|event| event["details"]["caption"] == serde_json::json!(cleaned)),
+        "store delivery event lacks the caption"
+    );
+    wait_object_gone(
+        &lab.store,
+        row.store.unwrap().object_id,
+        "stored copy deleted",
+    )
+    .await;
+    wait_store_deletes_empty(&lab.a).await;
+    wait_store_deletes_empty(&lab.b).await;
     lab.stop().await;
 }
 
@@ -642,6 +728,7 @@ async fn group_photo_three_members_one_near_one_far() {
             Some(2),
             Some(2),
             None,
+            Some("Group store \u{1F600}\u{202E}\u{0007}caption".into()),
         )
         .await;
     assert!(response.ok, "{:?}", response.error);
@@ -701,6 +788,7 @@ async fn group_photo_three_members_one_near_one_far() {
         })
         .unwrap();
     assert!(c_row.store_received);
+    assert_eq!(c_row.meta.caption(), Some("Group store \u{1F600}caption"));
     let b_row = b
         .node()
         .state
@@ -715,6 +803,15 @@ async fn group_photo_three_members_one_near_one_far() {
         })
         .unwrap();
     assert!(!b_row.store_received);
+    assert_eq!(b_row.meta.caption(), Some("Group store \u{1F600}caption"));
+    assert_eq!(
+        b.events_named("item_received")
+            .iter()
+            .filter(|event| event["details"]["caption"]
+                == serde_json::json!("Group store \u{1F600}caption"))
+            .count(),
+        1
+    );
     sa.stop().await;
     sc.stop().await;
     a.stop().await;
@@ -744,6 +841,7 @@ async fn blocked_or_deleted_contact_uploads_nothing_and_fetches_nothing() {
             &B64.encode(photo_jpeg(2_000)),
             Some(2),
             Some(2),
+            None,
             None,
         )
         .await;
@@ -776,6 +874,7 @@ async fn blocked_or_deleted_contact_uploads_nothing_and_fetches_nothing() {
             &B64.encode(photo_jpeg(2_000)),
             Some(2),
             Some(2),
+            None,
             None,
         )
         .await;
@@ -905,6 +1004,7 @@ async fn store_operator_sees_no_people_keys_or_image_bytes() {
             &B64.encode(&data),
             Some(2),
             Some(2),
+            None,
             None,
         )
         .await;
@@ -1526,6 +1626,7 @@ async fn removed_group_member_row_ends_and_its_stored_copy_is_deleted() {
             &B64.encode(photo_jpeg(3_000)),
             Some(2),
             Some(2),
+            None,
             None,
         )
         .await;

@@ -235,4 +235,39 @@ class PhotoFirstChatTest {
         assertTrue(chat.contains("ChatTitles.direct(names, key.id, intent.getStringExtra(\"name\"))"))
         assertTrue(chat.contains("peerName = title() ?: ChatModel.name(key.id, null)"))
     }
+
+    @Test fun chatListShowsTheCaptionMarkedAsAPhotoForOwnAndReceivedRows() {
+        val store = store()
+        val key = ChatKey(anna, false)
+        store.record(key, PhotoArrivalStore.Stored("p1", "photo", anna, false, 100, "a sunny day"))
+        val received = snapshot(store).rows.single()
+        assertEquals("Photo: a sunny day", received.preview)
+        store.record(key, PhotoArrivalStore.Stored("p2", "photo", "", true, 200, "my caption"))
+        val own = snapshot(store).rows.single()
+        assertEquals("You: Photo: my caption", own.preview)
+        assertTrue(own.mine)
+        // Long or multiline captions become one short preview line.
+        val longCaption = "line one\n" + "word ".repeat(80)
+        store.record(ChatKey(ravi, false), PhotoArrivalStore.Stored("p3", "photo", ravi, false, 300, longCaption))
+        val preview = snapshot(store).rows.first { it.key == ChatKey(ravi, false) }.preview
+        assertTrue(preview.startsWith("Photo: line one word word"))
+        assertFalse(preview.contains('\n'))
+        assertTrue(preview.length <= "Photo: ".length + PhotoModel.PREVIEW_CAPTION_CHARS + 1)
+    }
+
+    @Test fun captionSurvivesOnlyInMemoryAndClearDropsIt() {
+        val prefs = FakePrefs()
+        val store = PhotoArrivalStore(prefs)
+        val key = ChatKey(anna, false)
+        store.record(key, PhotoArrivalStore.Stored("p1", "photo", anna, false, 100, "hello"))
+        assertEquals("Photo: hello", rows(store).single().preview)
+        // Saved file has no caption text, and a fresh store needs the cold item_list lookup.
+        val cold = PhotoArrivalStore(prefs)
+        assertNull(cold.last(key)!!.caption)
+        assertEquals("Photo", rows(cold).single().preview)
+        cold.rememberCaption("p1", "hello")
+        assertEquals("Photo: hello", rows(cold).single().preview)
+        cold.clear()
+        assertTrue(rows(cold).isEmpty())
+    }
 }

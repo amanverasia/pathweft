@@ -140,6 +140,9 @@ struct View {
     persons: HashMap<NodeId, Instant>,
     /// When each contact was looked for, and whether that was the first time for this screen.
     looked_for: HashMap<NodeId, (Instant, bool)>,
+    /// When an ordinary Look was sent for a contact over an authenticated direct link
+    /// because the present path still went through others (E-137).
+    direct_looked: HashMap<(LinkId, NodeId), Instant>,
     /// Direct Wi-Fi sub-transport per active discovery link, retained until LinkDown so
     /// `link_closed` keeps the same label after the adapter entry is removed from `rt.links`.
     link_transports: HashMap<LinkId, AdapterTransport>,
@@ -679,6 +682,62 @@ impl State {
         let first = last(&due).is_none();
         view.looked_for.insert(due, (now, first));
         Some(due)
+    }
+
+    /// A direct authenticated link to a contact whose present path still goes through others
+    /// is worth one ordinary Look (E-137). Without a screen open nothing else looks for a
+    /// contact that already has a path. Only the side that originally looked starts the new
+    /// search, so only one side looks and the endpoint direction on both sides stays the same
+    /// for a later fallback to the relay spare. At most one search per link and contact per
+    /// `LOOK_AGAIN`, and at most one per tick, so many phones cannot cause a search storm.
+    /// The discovery engine's own checks (E-126, E-127) still decide whether to keep the route.
+    pub(super) fn next_direct_look(&self) -> Option<NodeId> {
+        let rt = self.discovery.as_ref()?;
+        let direct = self.links.direct_contacts_by_link();
+        if direct.is_empty() {
+            self.view.view.lock().unwrap().direct_looked.clear();
+            return None;
+        }
+        let people: HashSet<_> = self.people().into_iter().collect();
+        let fixed: HashSet<_> = {
+            let router = self.router.lock().unwrap();
+            people
+                .iter()
+                .filter(|id| router.next_hop(id).is_some())
+                .copied()
+                .collect()
+        };
+        let candidates: Vec<(LinkId, NodeId)> = {
+            let engine = rt.engine.lock().unwrap();
+            direct
+                .iter()
+                .filter_map(|(&link, &contact)| {
+                    if !people.contains(&contact)
+                        || fixed.contains(&contact)
+                        || !engine.route_toward_target(contact)
+                    {
+                        return None;
+                    }
+                    let path = engine.path(contact)?;
+                    // Already over this direct link, or known to be one hop: nothing to do.
+                    (path.link != link && path.hops.0 > 1).then_some((link, contact))
+                })
+                .collect()
+        };
+        let now = Instant::now();
+        let mut view = self.view.view.lock().unwrap();
+        view.direct_looked
+            .retain(|(link, contact), _| direct.get(link) == Some(contact));
+        let chosen = candidates
+            .into_iter()
+            .filter(|key| {
+                view.direct_looked
+                    .get(key)
+                    .is_none_or(|at| now >= *at + LOOK_AGAIN)
+            })
+            .min_by_key(|key| view.direct_looked.get(key).copied())?;
+        view.direct_looked.insert(chosen, now);
+        Some(chosen.1)
     }
 
     fn map_links(&self, allowed: &HashSet<NodeId>) -> Vec<Value> {

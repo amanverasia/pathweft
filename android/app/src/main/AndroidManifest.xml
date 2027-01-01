@@ -116,6 +116,7 @@
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
         <activity android:name=".PhotoSendActivity" android:exported="false"
             android:theme="@style/PathweftNetworkTheme"
+            android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
         <provider android:name=".AppAccessProvider" android:authorities="${applicationId}.apps"
             android:exported="true" android:grantUriPermissions="false" />

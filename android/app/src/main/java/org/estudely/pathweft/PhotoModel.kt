@@ -71,6 +71,8 @@ internal data class PhotoItem(
     val over: String? = null,
     /** True when Internet is usable for photos now (state `on`); used for the waiting words. */
     val internetOn: Boolean = false,
+    /** The cleaned caption sent with the photo (or empty). One item with the photo, never a text message. */
+    val caption: String = "",
 ) {
     val key: String get() = "photo:$id"
     val clampedPercent: Int get() = percent.coerceIn(0, 100)
@@ -169,6 +171,31 @@ internal class ResourcePhotoTexts(private val resources: Resources) : PhotoTexts
 }
 
 internal object PhotoModel {
+    /** Longest caption in Unicode characters (scalar values), matching the core's MAX_CAPTION_CHARS. */
+    const val MAX_CAPTION_CHARS = 500
+    /** Chat-list and notification preview of a caption: one line, at most this many characters. */
+    const val PREVIEW_CAPTION_CHARS = 120
+
+    /** Clean a caption like message text (control and direction characters removed, lines kept). */
+    fun cleanCaption(raw: String?, max: Int = MAX_CAPTION_CHARS, keepLines: Boolean = true): String =
+        FeedText.clean(raw.orEmpty(), max, keepLines)
+
+    /** One-line caption for a chat list or a notification (line breaks and runs of spaces become one space). */
+    fun captionPreview(raw: String?, max: Int = PREVIEW_CAPTION_CHARS): String =
+        FeedText.clean(raw.orEmpty(), max, keepLines = false).replace(Regex(" +"), " ")
+
+    /** The photo/voice word with the caption after it, marked as a photo: "Photo: <caption>". */
+    fun markedCaption(word: String, caption: String?): String {
+        val clean = captionPreview(caption)
+        return if (clean.isEmpty()) word else "$word: $clean"
+    }
+
+    /** The caption alone for Copy, or null when there is none. */
+    fun copyCaption(item: PhotoItem): String? {
+        if (item.kind == "voice") return null
+        return cleanCaption(item.caption).takeIf { it.isNotBlank() }
+    }
+
     /**
      * Names the photos for the chat shown now: own photos the chat's name, incoming ones the sender's saved name.
      * The names can finish loading after the photo list did, so this runs again on every render.
@@ -389,6 +416,7 @@ internal object PhotoModel {
             store = store,
             over = over,
             internetOn = internetOn,
+            caption = cleanCaption(row.optString("caption")),
         )
     }
 
@@ -503,7 +531,7 @@ internal interface PhotoNode {
     /** Queue one item for [peerId] (or every member of the group); returns the new item id. */
     fun sendPhoto(
         peerId: String, group: Boolean, kind: String, thumbnail: ByteArray, data: ByteArray,
-        width: Int = 0, height: Int = 0, durationMs: Long = 0,
+        width: Int = 0, height: Int = 0, durationMs: Long = 0, caption: String? = null,
     ): String?
 
     /** The contract error of the last failed call, for [PhotoModel.errorText]; never shown raw. */
@@ -570,7 +598,7 @@ internal class FakePhotoNode(var photosEnabled: Boolean = false, var nearby: Boo
 
     override fun sendPhoto(
         peerId: String, group: Boolean, kind: String, thumbnail: ByteArray, data: ByteArray,
-        width: Int, height: Int, durationMs: Long,
+        width: Int, height: Int, durationMs: Long, caption: String?,
     ): String? {
         if (!photosEnabled || kind != "photo") return null
         if (data.size !in 1..PhotoLimits.MAX_PHOTO_BYTES || thumbnail.size !in 1..PhotoLimits.THUMB_MAX_BYTES) return null
@@ -578,7 +606,7 @@ internal class FakePhotoNode(var photosEnabled: Boolean = false, var nearby: Boo
         val now = System.currentTimeMillis()
         val item = PhotoItem(id, mine = true, peerName = peerId, status = PhotoStatus.SENDING,
             percent = 0, width = width, height = height, bytesVersion = 1, kind = kind,
-            createdMs = now, sentAtMs = now)
+            createdMs = now, sentAtMs = now, caption = PhotoModel.cleanCaption(caption))
         items += Stored(item, thumbnail.copyOf(), data.copyOf())
         sentThumbs += thumbnail.copyOf()
         sentData += data.copyOf()

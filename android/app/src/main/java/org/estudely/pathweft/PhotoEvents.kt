@@ -13,7 +13,18 @@ import org.json.JSONObject
 internal class PhotoArrivalStore(private val prefs: SharedPreferences) {
     constructor(context: Context) : this(context.getSharedPreferences("photo_arrivals", 0))
 
-    data class Stored(val id: String, val kind: String, val author: String, val own: Boolean, val timeMs: Long)
+    /** [caption] is null until known (cold start), "" when the photo has none; kept in memory only. */
+    data class Stored(
+        val id: String, val kind: String, val author: String, val own: Boolean, val timeMs: Long,
+        val caption: String? = null,
+    )
+
+    /** Captions by item id, in memory only: never written to the preferences file. */
+    private val captions = HashMap<String, String>()
+
+    @Synchronized fun rememberCaption(itemId: String, caption: String) {
+        captions[itemId] = caption
+    }
 
     private fun all(): MutableMap<String, MutableList<Stored>> {
         val raw = prefs.getString("rows", null) ?: return mutableMapOf()
@@ -24,8 +35,10 @@ internal class PhotoArrivalStore(private val prefs: SharedPreferences) {
             val array = root.optJSONArray(key) ?: continue
             for (i in 0 until array.length()) {
                 val row = array.optJSONObject(i) ?: continue
-                list += Stored(row.optString("id"), row.optString("kind").ifEmpty { "photo" },
-                    row.optString("author"), row.optBoolean("own"), row.optLong("time"))
+                val id = row.optString("id")
+                list += Stored(id, row.optString("kind").ifEmpty { "photo" },
+                    row.optString("author"), row.optBoolean("own"), row.optLong("time"),
+                    captions[id])
             }
             if (list.isNotEmpty()) out[key] = list
         }
@@ -44,6 +57,7 @@ internal class PhotoArrivalStore(private val prefs: SharedPreferences) {
     }
 
     @Synchronized fun record(key: ChatKey, arrival: Stored) {
+        arrival.caption?.let { captions[arrival.id] = it }
         val rows = all()
         val list = rows.getOrPut(key.storageKey) { mutableListOf() }
         if (list.none { it.id == arrival.id }) list += arrival
@@ -116,6 +130,7 @@ internal class PhotoArrivalStore(private val prefs: SharedPreferences) {
 
     @Synchronized fun forget(key: ChatKey) {
         val rows = all()
+        rows[key.storageKey]?.forEach { captions.remove(it.id) }
         if (rows.remove(key.storageKey) != null) save(rows)
     }
 
@@ -128,6 +143,7 @@ internal class PhotoArrivalStore(private val prefs: SharedPreferences) {
             if (list.removeAll { it.id == itemId }) changed = true
             if (list.isEmpty()) rows.remove(key)
         }
+        captions.remove(itemId)
         if (changed) save(rows)
         val seen = seenAll()
         var seenChanged = false
@@ -141,6 +157,7 @@ internal class PhotoArrivalStore(private val prefs: SharedPreferences) {
 
     /** Delete all photos: the chat-list previews and unread photo counts go too. */
     @Synchronized fun clear() {
+        captions.clear()
         prefs.edit().remove("rows").remove("seen").apply()
     }
 
@@ -153,7 +170,7 @@ internal class PhotoArrivalStore(private val prefs: SharedPreferences) {
 internal object PhotoEventWords {
     /** The chat-list preview for an arrived item standing last in its chat (words from resources, point 12). */
     fun preview(stored: PhotoArrivalStore.Stored, photoWord: String, voiceWord: String, you: (String) -> String): String {
-        val word = if (stored.kind == "voice") voiceWord else photoWord
+        val word = if (stored.kind == "voice") voiceWord else PhotoModel.markedCaption(photoWord, stored.caption)
         return if (stored.own) you(word) else word
     }
 }

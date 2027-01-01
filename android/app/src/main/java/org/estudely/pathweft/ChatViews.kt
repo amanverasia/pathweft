@@ -893,7 +893,8 @@ internal class ChatRows(
         is ChatItem.Page -> ChatPageRow(container.context, look, actions)
         is ChatItem.Note -> ChatNoteRow(container.context, look)
         is ChatItem.Earlier -> ChatEarlierRow(container.context, look, actions)
-        is ChatItem.Photo -> PhotoBubbleRow(container.context, look, colors, photoNode, onOpenPhoto, onRetryPhoto)
+        is ChatItem.Photo -> PhotoBubbleRow(container.context, look, colors, photoNode, onOpenPhoto, onRetryPhoto,
+            copy = actions::copy)
             .apply { windowed() }
     }
 

@@ -314,11 +314,13 @@ internal object ChatNotifications {
     }
 
     /**
-     * A received photo or voice note (point 4): the notice says only "Photo" (or the kind's word), never content;
-     * with names on it may say whose it is. It rings like a text under the one-ring rule ([RingGate] via
+     * A received photo or voice note (point 4): the notice names the photo and its caption ("Photo: ..."), or the
+     * voice kind's word; with names on it may say whose it is. Content stays hidden on the lock screen
+     * ([PRIVATE_VISIBILITY]). It rings like a text under the one-ring rule ([RingGate] via
      * [wouldRing]/[recordRing], already applied by the caller through `silent`).
      */
-    fun postPhoto(context: Context, name: String?, silent: Boolean, ringKey: ChatKey, kind: String = "photo") {
+    fun postPhoto(context: Context, name: String?, silent: Boolean, ringKey: ChatKey, kind: String = "photo",
+                  caption: String? = null) {
         if (!allowed(context)) return
         val manager = context.getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(NotificationChannel("chat_messages",
@@ -326,8 +328,15 @@ internal object ChatNotifications {
         val open = PendingIntent.getActivity(context, MESSAGES, Intent(context, InboxActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val word = if (kind == "voice") context.getString(R.string.photo_notice_voice) else context.getString(R.string.photo_notice)
-        val title = if (NoticeNames.on(context) && !name.isNullOrEmpty())
-            context.getString(R.string.photo_notice_from, word, name) else word
+        val shown = if (kind == "voice") word else PhotoModel.markedCaption(word, caption)
+        val cleanCaption = if (kind == "voice") "" else PhotoModel.captionPreview(caption)
+        val title = when {
+            NoticeNames.on(context) && !name.isNullOrEmpty() && cleanCaption.isNotEmpty() ->
+                context.getString(R.string.photo_notice_from_caption, name, cleanCaption)
+            NoticeNames.on(context) && !name.isNullOrEmpty() ->
+                context.getString(R.string.photo_notice_from, shown, name)
+            else -> shown
+        }
         val builder = Notification.Builder(context, "chat_messages")
             .setSmallIcon(R.drawable.ic_pathweft)
             .setContentTitle(title)

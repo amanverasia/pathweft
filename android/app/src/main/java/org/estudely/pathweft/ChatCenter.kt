@@ -17,6 +17,8 @@ internal class ChatCenter(
     private val photoArrivals: PhotoArrivalStore? = null,
     /** Node IDs of blocked people; their arrivals never notify (point 4). */
     private val blockedIds: () -> Set<String> = { emptySet() },
+    /** Cold start: the newest item row's caption for a chat, read through `item_list`; null when not found. */
+    private val photoCaption: ((ChatKey, String) -> String?)? = null,
 ) {
     private val prefs = app.getSharedPreferences("chat_read", 0)
     @Volatile var revision = 0L
@@ -166,8 +168,10 @@ internal class ChatCenter(
     }
 
     /** The owner just sent an item here: the chat list previews it like a last message (point 4). */
-    fun recordOwnItem(key: ChatKey, id: String, kind: String) {
-        photoArrivals?.record(key, PhotoArrivalStore.Stored(id, kind, "", true, System.currentTimeMillis()))
+    fun recordOwnItem(key: ChatKey, id: String, kind: String, caption: String? = null) {
+        photoArrivals?.record(key, PhotoArrivalStore.Stored(
+            id, kind, "", true, System.currentTimeMillis(), caption.orEmpty(),
+        ))
         revision++
     }
 
@@ -250,6 +254,15 @@ internal class ChatCenter(
         // photos/voice notes and no text gets a row of its own, for a contact still saved and not blocked.
         val contactIds = ChatInbox.ids(contacts?.optJSONArray("contacts")).toList()
         val withPhotos = photoArrivals?.let { store ->
+            // Captions stay in memory; after a cold start ask the node once per chat showing a photo last.
+            photoCaption?.let { lookup ->
+                for ((key, summary) in store.summaries()) {
+                    val last = summary.last
+                    if (last.caption == null && last.kind != "voice") {
+                        lookup(key, last.id)?.let { store.rememberCaption(last.id, it) }
+                    }
+                }
+            }
             val blocked = runCatching { blockedIds() }.getOrDefault(emptySet())
             ChatPhotoArrivals.merge(rows, contactIds, blocked, muted, store,
                 app.getString(R.string.photo_notice), app.getString(R.string.photo_notice_voice)) { word ->
@@ -285,7 +298,7 @@ internal class ChatCenter(
                     arrival.author.isNotEmpty() && arrival.author == owner
                 for ((key, list) in arrivals.items) for (arrival in list)
                     store.record(key, PhotoArrivalStore.Stored(arrival.id, arrival.kind, arrival.author,
-                        ownArrival(arrival), now))
+                        ownArrival(arrival), now, arrival.caption))
                 val names = runCatching { contactNames() }.getOrDefault(emptyMap())
                 val blocked = runCatching { blockedIds() }.getOrDefault(emptySet())
                 outer@ for ((key, list) in arrivals.items) {
@@ -295,7 +308,8 @@ internal class ChatCenter(
                         if (ownArrival(arrival)) continue
                         if (arrival.author.isNotEmpty() && arrival.author in blocked) continue
                         ChatNotifications.postPhoto(app, name = names[arrival.author],
-                            silent = !ChatNotifications.wouldRing(key), ringKey = key, kind = arrival.kind)
+                            silent = !ChatNotifications.wouldRing(key), ringKey = key, kind = arrival.kind,
+                            caption = arrival.caption)
                         break@outer
                     }
                 }

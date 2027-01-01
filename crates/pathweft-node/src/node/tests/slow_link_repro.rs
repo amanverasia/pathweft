@@ -106,6 +106,17 @@ async fn slow_kind_pipe(
     kind: DiscoveryLinkKind,
     with_trace: bool,
 ) -> SlowPipe {
+    slow_kind_pipe_roles(a, b, slot, kind, with_trace, true).await
+}
+
+async fn slow_kind_pipe_roles(
+    a: &Peer,
+    b: &Peer,
+    slot: &str,
+    kind: DiscoveryLinkKind,
+    with_trace: bool,
+    a_initiates: bool,
+) -> SlowPipe {
     let connect = |peer: &Peer, role: AdapterRole| {
         let path = peer.dir.0.join("adapter.sock");
         let slot = slot.to_owned();
@@ -125,8 +136,13 @@ async fn slow_kind_pipe(
             stream
         }
     };
-    let left = connect(a, AdapterRole::Initiator).await;
-    let right = connect(b, AdapterRole::Responder).await;
+    let (left_role, right_role) = if a_initiates {
+        (AdapterRole::Initiator, AdapterRole::Responder)
+    } else {
+        (AdapterRole::Responder, AdapterRole::Initiator)
+    };
+    let left = connect(a, left_role).await;
+    let right = connect(b, right_role).await;
     let (left_rd, left_wr) = left.into_split();
     let (right_rd, right_wr) = right.into_split();
 
@@ -1580,6 +1596,268 @@ async fn e126_look_during_traffic_stays_on_direct_ble_and_not_c() {
     .await;
 }
 
+async fn wait_route_direct_via(
+    peer: &Peer,
+    dest: NodeId,
+    slot: &str,
+    within: Duration,
+    what: &str,
+) {
+    let wanted = format!("{slot} hops=(1,");
+    timeout(within, async {
+        while !route_summary(peer, dest).starts_with(&wanted) {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "{what}: {} route is {}, wanted {wanted}...)",
+            peer.name,
+            route_summary(peer, dest)
+        )
+    });
+}
+
+async fn wait_route_two_hops_via(
+    peer: &Peer,
+    dest: NodeId,
+    slot: &str,
+    within: Duration,
+    what: &str,
+) {
+    let wanted = format!("{slot} hops=(2,");
+    timeout(within, async {
+        while !route_summary(peer, dest).starts_with(&wanted) {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "{what}: {} route is {}, wanted {wanted}...)",
+            peer.name,
+            route_summary(peer, dest)
+        )
+    });
+}
+
+async fn setup_e137(
+    yh_kind: DiscoveryLinkKind,
+    yh_slot: &str,
+    initial_look_from_a: bool,
+) -> (Peer, Peer, Peer, SlowPipe, SlowPipe) {
+    let (mut a, mut y, mut h) = (
+        Peer::new("A_e137"),
+        Peer::new("Y_e137"),
+        Peer::new("H_e137"),
+    );
+    start_ble_peer(&mut h, &[&a, &y]).await;
+    start_ble_peer(&mut y, &[&a, &h]).await;
+    start_ble_peer(&mut a, &[&h, &y]).await;
+    let ay = slow_ble_pipe(&a, &y, "ble:ay", false).await;
+    a.wait_bound(1).await;
+    y.wait_bound(1).await;
+    let yh = slow_kind_pipe(&y, &h, yh_slot, yh_kind, false).await;
+    y.wait_bound(2).await;
+    h.wait_bound(1).await;
+    // Without any screen, one Look finds the contact at two hops through Y on both sides.
+    let (looker, target) = if initial_look_from_a {
+        (&a, h.id)
+    } else {
+        (&h, a.id)
+    };
+    looker
+        .node()
+        .state
+        .discover(Input::Look {
+            destination: target,
+        })
+        .await;
+    wait_route_two_hops_via(&a, h.id, "ble:ay", Duration::from_secs(8), "A-H via Y").await;
+    wait_route_two_hops_via(&h, a.id, yh_slot, Duration::from_secs(8), "H-A via Y").await;
+    (a, y, h, ay, yh)
+}
+
+async fn open_direct_and_confirm(a: &Peer, h: &Peer, slot: &str, a_initiates: bool) -> SlowPipe {
+    let ah = slow_kind_pipe_roles(a, h, slot, DiscoveryLinkKind::Ble, false, a_initiates).await;
+    a.wait_bound(2).await;
+    h.wait_bound(2).await;
+    let a_handle = a
+        .node()
+        .state
+        .links
+        .lookup_adapter(slot, None)
+        .unwrap()
+        .unwrap();
+    a_handle.context().confirm_contact(h.key).unwrap();
+    let h_handle = h
+        .node()
+        .state
+        .links
+        .lookup_adapter(slot, None)
+        .unwrap()
+        .unwrap();
+    h_handle.context().confirm_contact(a.key).unwrap();
+    ah
+}
+
+async fn run_e137_direct_switch(yh_kind: DiscoveryLinkKind, yh_slot: &str, a_initiates: bool) {
+    let (mut a, mut y, mut h, ay, yh) = setup_e137(yh_kind, yh_slot, true).await;
+    let base_rx = h.events_named("text_received").len();
+    let base_dup = h.node().status()["duplicates"].as_u64().unwrap();
+    let mut ids = Vec::new();
+    let mut expected = Vec::new();
+    for i in 0..4 {
+        let text = format!("e137-before-{i}");
+        ids.push(queue_text_sized(&a, h.id, text.clone()).await.unwrap());
+        expected.push(text);
+        sleep(Duration::from_millis(30)).await;
+    }
+    let opened = Instant::now();
+    let ah = open_direct_and_confirm(&a, &h, "ble:ah", a_initiates).await;
+    for i in 4..12 {
+        let text = format!("e137-after-{i}");
+        ids.push(queue_text_sized(&a, h.id, text.clone()).await.unwrap());
+        expected.push(text);
+    }
+    timeout(Duration::from_secs(15), async {
+        for id in &ids {
+            wait_delivered(&a, *id, Duration::from_secs(15)).await;
+        }
+    })
+    .await
+    .expect("every text delivered across the direct switch");
+    wait_route_direct_via(
+        &a,
+        h.id,
+        "ble:ah",
+        Duration::from_secs(10).saturating_sub(opened.elapsed()),
+        "A-H direct",
+    )
+    .await;
+    wait_route_direct_via(
+        &h,
+        a.id,
+        "ble:ah",
+        Duration::from_secs(10).saturating_sub(opened.elapsed()),
+        "H-A direct",
+    )
+    .await;
+    assert!(
+        opened.elapsed() < Duration::from_secs(10),
+        "both sides direct took {:?}",
+        opened.elapsed()
+    );
+    let mut received: Vec<String> = text_order_on(&h).into_iter().skip(base_rx).collect();
+    received.sort();
+    expected.sort();
+    assert_eq!(
+        received, expected,
+        "every text arrives once, none lost or twice"
+    );
+    assert_eq!(
+        h.node().status()["duplicates"].as_u64().unwrap() - base_dup,
+        0,
+        "no duplicate envelope"
+    );
+    ah.abort();
+    ay.abort();
+    yh.abort();
+    a.stop().await;
+    y.stop().await;
+    h.stop().await;
+}
+
+/// E-137: with a 2-hop path through Y and texts running, a direct authenticated A-H link
+/// makes both sides move to the direct way within 10 s without any screen open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e137_a_started_direct_link_switches_both_sides_to_direct() {
+    run_e137_direct_switch(DiscoveryLinkKind::Ble, "ble:yh", true).await;
+}
+
+/// E-137: the same when H starts the direct link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e137_h_started_direct_link_switches_both_sides_to_direct() {
+    run_e137_direct_switch(DiscoveryLinkKind::Ble, "ble:yh", false).await;
+}
+
+/// E-137: A-Y Bluetooth, Y-H local Wi-Fi, A-H Bluetooth; both sides still choose the direct link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e137_mixed_ble_and_wifi_path_still_switches_to_direct_ble() {
+    run_e137_direct_switch(DiscoveryLinkKind::DirectWifi, "wifi:yh", true).await;
+}
+
+async fn run_e137_fallback(initial_look_from_a: bool) {
+    let (mut a, mut y, mut h, ay, yh) =
+        setup_e137(DiscoveryLinkKind::Ble, "ble:yh", initial_look_from_a).await;
+    let base_rx = h.events_named("text_received").len();
+    let mut ids = Vec::new();
+    for i in 0..4 {
+        ids.push(
+            queue_text_sized(&a, h.id, format!("e137-relay-{i}"))
+                .await
+                .unwrap(),
+        );
+        sleep(Duration::from_millis(30)).await;
+    }
+    timeout(Duration::from_secs(15), async {
+        for id in &ids {
+            wait_delivered(&a, *id, Duration::from_secs(15)).await;
+        }
+    })
+    .await
+    .expect("texts delivered via Y before the direct link");
+    let ah = open_direct_and_confirm(&a, &h, "ble:ah", true).await;
+    wait_route_direct_via(&a, h.id, "ble:ah", Duration::from_secs(10), "A-H direct").await;
+    wait_route_direct_via(&h, a.id, "ble:ah", Duration::from_secs(10), "H-A direct").await;
+    ah.abort();
+    wait_route_two_hops_via(
+        &a,
+        h.id,
+        "ble:ay",
+        Duration::from_secs(10),
+        "A-H falls back via Y",
+    )
+    .await;
+    wait_route_two_hops_via(
+        &h,
+        a.id,
+        "ble:yh",
+        Duration::from_secs(10),
+        "H-A falls back via Y",
+    )
+    .await;
+    let id = queue_text_sized(&a, h.id, "e137-after-close".into())
+        .await
+        .unwrap();
+    wait_delivered(&a, id, Duration::from_secs(10)).await;
+    let received: Vec<String> = text_order_on(&h).into_iter().skip(base_rx).collect();
+    assert_eq!(
+        received,
+        vec![
+            "e137-relay-0".to_string(),
+            "e137-relay-1".to_string(),
+            "e137-relay-2".to_string(),
+            "e137-relay-3".to_string(),
+            "e137-after-close".to_string(),
+        ]
+    );
+    ay.abort();
+    yh.abort();
+    a.stop().await;
+    y.stop().await;
+    h.stop().await;
+}
+
+/// E-137: when the direct link closes again, the route falls back to Y, whichever side
+/// originally looked for the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e137_direct_link_closing_falls_back_to_y() {
+    run_e137_fallback(true).await;
+    run_e137_fallback(false).await;
+}
+
 /// Lost receipt: after the first receipt is dropped, later texts keep flowing without
 /// waiting for the receipt timeout, and the first text recovers with a receipt query and
 /// no redelivery or route rediscovery.
@@ -2722,6 +3000,7 @@ async fn photo_warm(a: &Peer, b: &Peer) {
             Some(2),
             Some(2),
             None,
+            None,
         )
         .await;
     assert!(reply.ok, "{:?}", reply.error);
@@ -2844,6 +3123,7 @@ async fn measure_photo_case(label: &str, rate_bps: u64, third: bool) {
             &data,
             Some(2),
             Some(2),
+            None,
             None,
         )
         .await;

@@ -107,8 +107,8 @@ internal object PhotoFlow {
         }
     }
 
-    /** The send page's answer: the edited photo prepared for sending, taken once. Only the token crosses in the Intent. */
-    fun takeSendResult(resultCode: Int, data: Intent?): PreparedPhoto? {
+    /** The send page's answer: the edited photo and caption for sending, taken once. Only the token crosses. */
+    fun takeSendResult(resultCode: Int, data: Intent?): PhotoSendResult? {
         if (resultCode != Activity.RESULT_OK) return null
         val token = data?.getStringExtra(PhotoSendActivity.EXTRA_TOKEN) ?: return null
         return PhotoSendHolder.takeResult(token)

@@ -415,6 +415,7 @@ mod tests {
                 thumbnail_len: 100,
                 width: 2,
                 height: 2,
+                caption: None,
             }),
             voice: None,
             duration_ms: None,

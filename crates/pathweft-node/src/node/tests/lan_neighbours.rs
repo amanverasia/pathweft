@@ -1,6 +1,7 @@
 //! E-18 step 1: local network discovery and traffic over Protected Links.
 //! Every test announces on its own port of the loopback network, so tests that run at the same
 //! time, also in other processes, never hear each other.
+use super::group_messages::{group_of, messages as group_rows, send as group_send, wait_message};
 use super::*;
 use crate::node::lan::{Announcement, GROUP, Interface, Setting, open_multicast};
 
@@ -17,6 +18,21 @@ struct GroupPort {
 fn announcement_port() -> GroupPort {
     let held = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let port = held.local_addr().unwrap().port();
+    // The node's new unicast socket shares 127.0.0.1:port with SO_REUSEADDR. Set it after the
+    // bind so this reservation still comes from the kernel's unique ephemeral pool.
+    use std::os::fd::AsRawFd;
+    let on: libc::c_int = 1;
+    // SAFETY: valid held socket and a valid int of the given size.
+    let set = unsafe {
+        libc::setsockopt(
+            held.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_REUSEADDR,
+            (&on as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(set, 0, "reserve the announcement port with SO_REUSEADDR");
     GroupPort { _held: held, port }
 }
 
@@ -27,6 +43,89 @@ fn group_socket(port: u16) -> tokio::net::UdpSocket {
     let socket = open_multicast(Setting { interface, port }).unwrap();
     socket.set_nonblocking(true).unwrap();
     tokio::net::UdpSocket::from_std(socket).unwrap()
+}
+
+/// A listening TCP port whose accept queue is full, so a fresh connect hangs until its timeout.
+struct StalledTarget {
+    _listener: std::net::TcpListener,
+    _clients: Vec<std::net::TcpStream>,
+    addr: SocketAddr,
+}
+
+fn stalled_target() -> StalledTarget {
+    stalled_target_at(0)
+}
+
+/// Like [`stalled_target`], on a chosen port (`0` for any free port).
+fn stalled_target_at(chosen_port: u16) -> StalledTarget {
+    use std::os::fd::FromRawFd;
+    // SAFETY: plain socket(2); the descriptor is owned by the listener right after.
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+    assert!(fd >= 0);
+    let on: libc::c_int = 1;
+    // SAFETY: valid descriptor and a valid int of the given size.
+    let set = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_REUSEADDR,
+            (&on as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(set, 0);
+    let address = libc::sockaddr_in {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        sin_len: std::mem::size_of::<libc::sockaddr_in>() as u8,
+        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_port: chosen_port.to_be(),
+        sin_addr: libc::in_addr {
+            s_addr: u32::from_ne_bytes([127, 0, 0, 1]),
+        },
+        sin_zero: [0; 8],
+    };
+    // SAFETY: valid descriptor and sockaddr_in of the given size.
+    let bound = unsafe {
+        libc::bind(
+            fd,
+            (&address as *const libc::sockaddr_in).cast(),
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(bound, 0);
+    // SAFETY: valid listening descriptor.
+    assert_eq!(unsafe { libc::listen(fd, 1) }, 0);
+    let mut got: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    let mut length = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    // SAFETY: valid descriptor and output buffer of the given size.
+    let named =
+        unsafe { libc::getsockname(fd, (&mut got as *mut libc::sockaddr_in).cast(), &mut length) };
+    assert_eq!(named, 0);
+    let port = u16::from_be(got.sin_port);
+    let listener = unsafe { std::net::TcpListener::from_raw_fd(fd) };
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    assert!(port >= 1024);
+    let clients = (0..2)
+        .map(|_| std::net::TcpStream::connect(addr).unwrap())
+        .collect();
+    StalledTarget {
+        _listener: listener,
+        _clients: clients,
+        addr,
+    }
+}
+
+fn listed_ports(peer: &Peer) -> Vec<u16> {
+    let rt = peer.node().state.discovery.as_ref().unwrap();
+    rt.links
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| match &entry.target {
+            DiscoveryTarget::Tcp { address, .. } => Some(address.port()),
+            _ => None,
+        })
+        .collect()
 }
 
 async fn announce(socket: &tokio::net::UdpSocket, group_port: u16, tcp_port: u16, leaving: bool) {
@@ -202,6 +301,678 @@ async fn nodes_on_one_network_find_each_other_and_deliver_with_no_route() {
     for peer in [&mut a, &mut b, &mut c] {
         peer.stop().await;
     }
+}
+
+/// A group created over direct routes, then both nodes restart with only LAN discovery.
+async fn group_pair_on_lan() -> (Peer, Peer, NodeId, GroupPort) {
+    let (mut a, mut b) = (Peer::new("A"), Peer::new("B"));
+    a.start_direct(&[&b], false).await;
+    b.start_direct(&[&a], false).await;
+    let group = group_of(&a, &[&b]).await;
+    a.stop().await;
+    b.stop().await;
+    let held = announcement_port();
+    let port = held.port;
+    a.start_lan(&[&b]).await;
+    b.start_lan(&[&a]).await;
+    for peer in [&a, &b] {
+        assert!(peer.lan(Some(LOOPBACK), port).await.ok);
+    }
+    for peer in [&a, &b] {
+        until("linked", 10, || {
+            peer.lan_links() == 1 && neighbours(peer) == 1
+        })
+        .await;
+    }
+    // Both discovery routes come up as personal messages connect them.
+    assert!(a.send(&b, "warm", 8000).await.ok);
+    assert!(b.send(&a, "warm back", 8000).await.ok);
+    for peer in [&a, &b] {
+        until("both routes", 8, || {
+            peer.node().status()["discovery"]["routes"] != 0
+        })
+        .await;
+    }
+    (a, b, group, held)
+}
+
+/// A group message waiting on its backoff goes out at once when a new LAN link binds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn group_messages_waiting_go_out_when_a_lan_link_binds() {
+    let (mut a, mut b, group, held) = group_pair_on_lan().await;
+    let port = held.port;
+    // A's network goes; both lose the route.
+    assert!(a.lan(None, port).await.ok);
+    until("A is off the network", 5, || {
+        a.lan_links() == 0 && a.node().status()["discovery"]["routes"] == 0
+    })
+    .await;
+    until("B dropped its route to A", 5, || {
+        b.node().status()["discovery"]["routes"] == 0
+    })
+    .await;
+    let message = group_send(&a, group, "written while apart").await;
+    // Let the failed tries grow the old backoff.
+    sleep(Duration::from_secs(3)).await;
+    let rows = group_rows(&b, group).await;
+    assert!(
+        !rows.iter().any(|row| row["text"] == "written while apart"),
+        "not delivered while apart"
+    );
+    assert!(a.lan(Some(LOOPBACK), port).await.ok);
+    until("A route back", 4, || {
+        a.node().status()["discovery"]["routes"] != 0
+    })
+    .await;
+    let started = Instant::now();
+    assert!(
+        timeout(
+            Duration::from_secs(1),
+            wait_message(&b, group, "written while apart")
+        )
+        .await
+        .is_ok(),
+        "group message waited after the link came back ({message})"
+    );
+    eprintln!("E-145 group outbox took {:?}", started.elapsed());
+    a.stop().await;
+    b.stop().await;
+}
+
+/// Two live nodes on one address both answer the quick check, so both stay listed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_live_nodes_on_one_ip_both_stay_listed() {
+    let held = announcement_port();
+    let port = held.port;
+    let (mut a, mut b, mut c) = (Peer::new("A"), Peer::new("B"), Peer::new("C"));
+    a.start_lan(&[&b, &c]).await;
+    b.start_lan(&[&a, &c]).await;
+    c.start_lan(&[&a, &b]).await;
+    for peer in [&a, &b, &c] {
+        assert!(peer.lan(Some(LOOPBACK), port).await.ok);
+    }
+    until("two ports on this address are listed", 10, || {
+        a.node().status()["discovery"]["links"] == 2
+    })
+    .await;
+    // Past the 1.5 s check: both live nodes answer, so neither is dropped.
+    sleep(Duration::from_millis(2300)).await;
+    assert_eq!(a.node().status()["discovery"]["links"], 2);
+    a.stop().await;
+    b.stop().await;
+    c.stop().await;
+}
+
+/// A check result is for the exact listing it started with; a newer listing on the same address
+/// stays, and after a network change nothing from the old run survives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_check_result_removes_neither_a_newer_listing_nor_anything_after_a_network_change() {
+    let held = announcement_port();
+    let port = held.port;
+    let old = stalled_target();
+    let live = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live_port = live.local_addr().unwrap().port();
+    let mut a = Peer::new("A");
+    a.start_lan(&[]).await;
+    assert!(a.lan(Some(LOOPBACK), port).await.ok);
+    until_lan_on(&a).await;
+    let socket = group_socket(port);
+    // Old listing (its connect hangs).
+    announce(&socket, port, old.addr.port(), false).await;
+    until("old listing", 5, || {
+        listed_ports(&a) == vec![old.addr.port()]
+    })
+    .await;
+    // A new port on the same address is pending while the old listing is checked.
+    announce(&socket, port, live_port, false).await;
+    // The old listing goes and comes back with a new LinkId before that check finishes.
+    announce(&socket, port, old.addr.port(), true).await;
+    until("old listing gone", 5, || listed_ports(&a).is_empty()).await;
+    announce(&socket, port, old.addr.port(), false).await;
+    until("old listing back", 5, || {
+        listed_ports(&a) == vec![old.addr.port()]
+    })
+    .await;
+    // The late result for the first listing must not remove the newer one.
+    sleep(Duration::from_millis(2300)).await;
+    assert_eq!(listed_ports(&a), vec![old.addr.port()]);
+    // Network changes while a fresh check of the old listing is in flight.
+    announce(&socket, port, live_port, false).await;
+    assert!(a.lan(None, port).await.ok);
+    until("network off", 5, || a.lan_status()["on"] == false).await;
+    assert!(a.lan(Some(LOOPBACK), port).await.ok);
+    until_lan_on(&a).await;
+    announce(&socket, port, old.addr.port(), false).await;
+    until("old listing after network change", 5, || {
+        listed_ports(&a) == vec![old.addr.port()]
+    })
+    .await;
+    sleep(Duration::from_millis(2300)).await;
+    // The listing after the network change stays; nothing pending from the old run appears.
+    assert_eq!(listed_ports(&a), vec![old.addr.port()]);
+    assert_eq!(a.node().status()["discovery"]["links"], 1);
+    a.stop().await;
+}
+
+/// A full address with two dead older listings: the newcomer is held pending, and after the
+/// checks remove both dead listings it is listed without a second announcement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quick_returns_are_not_refused_as_address_full_for_good() {
+    let held = announcement_port();
+    let port = held.port;
+    let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let first_port = first.local_addr().unwrap().port();
+    let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second_port = second.local_addr().unwrap().port();
+    let port3 = crate::test_ports::free_loopback_addr().port();
+    let mut a = Peer::new("A");
+    a.start_lan(&[]).await;
+    assert!(a.lan(Some(LOOPBACK), port).await.ok);
+    until_lan_on(&a).await;
+    let socket = group_socket(port);
+    announce(&socket, port, first_port, false).await;
+    until("first listing", 5, || listed_ports(&a) == vec![first_port]).await;
+    announce(&socket, port, second_port, false).await;
+    until("two live listings", 5, || {
+        let ports = listed_ports(&a);
+        ports.len() == 2 && ports.contains(&first_port) && ports.contains(&second_port)
+    })
+    .await;
+    // Both old nodes go away.
+    drop(first);
+    drop(second);
+    // A third port arrives while the address is full: held pending, then listed once both dead
+    // older listings are checked and removed, without another announcement.
+    announce(&socket, port, port3, false).await;
+    until("third listing without a second announcement", 5, || {
+        listed_ports(&a) == vec![port3]
+    })
+    .await;
+    assert_eq!(a.node().status()["discovery"]["links"], 1);
+    a.stop().await;
+}
+
+/// A receive error on the optional unicast socket closes only that socket; multicast goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_unicast_socket_error_does_not_end_the_lan_run() {
+    let held = announcement_port();
+    let port = held.port;
+    let mut a = Peer::new("A");
+    a.start_lan(&[]).await;
+    assert!(a.lan(Some(LOOPBACK), port).await.ok);
+    until_lan_on(&a).await;
+    let socket = group_socket(port);
+    let new_port = crate::test_ports::free_loopback_addr().port();
+    {
+        let rt = a.node().state.discovery.as_ref().unwrap();
+        rt.lan.fail_unicast_once();
+    }
+    until("the unicast receive error was taken", 3, || {
+        !a.node()
+            .state
+            .discovery
+            .as_ref()
+            .unwrap()
+            .lan
+            .fail_unicast_pending()
+    })
+    .await;
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(a.lan_status()["on"], true);
+    // Multicast still works after the unicast socket is gone.
+    announce(&socket, port, new_port, false).await;
+    until("multicast listing after the unicast error", 5, || {
+        listed_ports(&a) == vec![new_port]
+    })
+    .await;
+    assert_eq!(a.node().status()["discovery"]["links"], 1);
+    a.stop().await;
+}
+
+/// A LAN connection that ends by error and is refused on redial drops its listing at once, not
+/// after the old quiet or bind time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_redial_after_an_error_drops_the_listing_at_once() {
+    let held = announcement_port();
+    let port = held.port;
+    let (mut a, mut b) = (Peer::new("A"), Peer::new("B"));
+    a.start_lan(&[&b]).await;
+    b.start_lan(&[&a]).await;
+    b.node()
+        .state
+        .discovery
+        .as_ref()
+        .unwrap()
+        .lan
+        .silence_leaving();
+    for peer in [&a, &b] {
+        assert!(peer.lan(Some(LOOPBACK), port).await.ok);
+    }
+    for peer in [&a, &b] {
+        until("linked", 10, || {
+            peer.lan_links() == 1 && neighbours(peer) == 1
+        })
+        .await;
+    }
+    // B's Wi-Fi vanishes without a goodbye; A's connection to it ends by error.
+    b.stop().await;
+    sleep(Duration::from_millis(300)).await;
+    // Model the error end of A's started connection (a vanished network).
+    {
+        let rt = a.node().state.discovery.as_ref().unwrap();
+        let links = rt.links.lock().unwrap();
+        links
+            .iter()
+            .find_map(|entry| entry.lan_dial.as_ref())
+            .unwrap()
+            .note_error_end();
+    }
+    // A message makes A redial the old port; it is refused, so the listing goes at once.
+    let reply = a
+        .node()
+        .request(Request::Queue {
+            reply: None,
+            channel: None,
+            to: b.id,
+            message: "to a gone neighbour".into(),
+            ttl_ms: 60_000,
+        })
+        .await;
+    assert!(reply.ok, "{:?}", reply.error);
+    until("the dead listing is dropped", 3, || {
+        a.node().status()["discovery"]["links"] == 0
+    })
+    .await;
+    a.stop().await;
+}
+
+/// Unicast announcements use the same neighbour state: a new one is taken and answered once, a
+/// known one is not answered, one from outside the subnet is ignored, and the new-neighbour rate
+/// limit still holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unicast_announcements_are_taken_limited_and_only_answered_once() {
+    let held = announcement_port();
+    let port = held.port;
+    let mut a = Peer::new("A");
+    a.start_lan(&[]).await;
+    assert!(a.lan(Some(LOOPBACK), port).await.ok);
+    until_lan_on(&a).await;
+    let sender = tokio::net::UdpSocket::bind("127.0.0.2:0").await.unwrap();
+    let receiver = tokio::net::UdpSocket::bind(("127.0.0.2", port))
+        .await
+        .unwrap();
+    let tcp_port = crate::test_ports::free_loopback_addr().port();
+    let announcement = Announcement {
+        port: tcp_port,
+        nonce: [1; 8],
+        leaving: false,
+    }
+    .to_bytes();
+    sender
+        .send_to(&announcement, ("127.0.0.1", port))
+        .await
+        .unwrap();
+    let mut buffer = [0_u8; 64];
+    let (length, from) = timeout(Duration::from_secs(3), receiver.recv_from(&mut buffer))
+        .await
+        .expect("a unicast answer for a new neighbour")
+        .unwrap();
+    assert_eq!(length, 17);
+    let reply = Announcement::parse(&buffer[..length]).unwrap();
+    assert_eq!(reply.port, a.addr.port());
+    assert!(!reply.leaving);
+    assert_eq!(from.port(), port);
+    until("the unicast neighbour is listed", 3, || {
+        a.node().status()["discovery"]["links"] == 1
+    })
+    .await;
+    // Known: no answer within the gap, so two nodes cannot ping-pong.
+    let known = Announcement {
+        port: tcp_port,
+        nonce: [2; 8],
+        leaving: false,
+    }
+    .to_bytes();
+    sender.send_to(&known, ("127.0.0.1", port)).await.unwrap();
+    assert!(
+        timeout(Duration::from_millis(400), receiver.recv_from(&mut buffer))
+            .await
+            .is_err(),
+        "no unicast answer to a known neighbour"
+    );
+    a.stop().await;
+
+    // Rate limit on the same second socket: four new neighbours at once, then one per 2 s.
+    let held = announcement_port();
+    let port = held.port;
+    let mut a = Peer::new("A");
+    a.start_lan(&[]).await;
+    assert!(a.lan(Some(LOOPBACK), port).await.ok);
+    until_lan_on(&a).await;
+    let tcp_port = crate::test_ports::free_loopback_addr().port();
+    let mut senders = Vec::new();
+    for i in 0..6_u8 {
+        let ip = std::net::Ipv4Addr::new(127, 0, 0, 2 + i);
+        let sender = tokio::net::UdpSocket::bind((ip, 0)).await.unwrap();
+        let bytes = Announcement {
+            port: tcp_port,
+            nonce: [10 + i; 8],
+            leaving: false,
+        }
+        .to_bytes();
+        sender.send_to(&bytes, ("127.0.0.1", port)).await.unwrap();
+        senders.push(sender);
+    }
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(a.node().status()["discovery"]["links"], 4);
+    sleep(Duration::from_millis(2000)).await;
+    let ip = std::net::Ipv4Addr::new(127, 0, 0, 8);
+    let sender = tokio::net::UdpSocket::bind((ip, 0)).await.unwrap();
+    let bytes = Announcement {
+        port: tcp_port,
+        nonce: [20; 8],
+        leaving: false,
+    }
+    .to_bytes();
+    sender.send_to(&bytes, ("127.0.0.1", port)).await.unwrap();
+    until("one more after the rate limit", 3, || {
+        a.node().status()["discovery"]["links"] == 5
+    })
+    .await;
+    drop(senders);
+    a.stop().await;
+
+    // Outside the named subnet: ignored and unanswered over unicast like multicast.
+    let held = announcement_port();
+    let port = held.port;
+    let mut a = Peer::new("A");
+    a.start_lan(&[]).await;
+    assert!(a.lan(Some("127.0.0.1/30"), port).await.ok);
+    until_lan_on(&a).await;
+    let sender = tokio::net::UdpSocket::bind("127.0.0.10:0").await.unwrap();
+    let receiver = tokio::net::UdpSocket::bind(("127.0.0.10", port))
+        .await
+        .unwrap();
+    let bytes = Announcement {
+        port: tcp_port,
+        nonce: [30; 8],
+        leaving: false,
+    }
+    .to_bytes();
+    sender.send_to(&bytes, ("127.0.0.1", port)).await.unwrap();
+    assert!(
+        timeout(Duration::from_millis(400), receiver.recv_from(&mut buffer))
+            .await
+            .is_err(),
+        "no answer from outside the subnet"
+    );
+    assert_eq!(a.node().status()["discovery"]["links"], 0);
+    assert_eq!(a.lan_status()["heard"], 0);
+    a.stop().await;
+}
+
+/// E-145: Wi-Fi can lose every multicast datagram for a while. A returning node greets the
+/// neighbours it knew there by unicast, so both list each other at once all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_returning_node_finds_known_neighbours_while_multicast_is_lost() {
+    let held = announcement_port();
+    let port = held.port;
+    let (mut a, mut b) = (Peer::new("A"), Peer::new("B"));
+    b.addr.set_ip("127.0.0.2".parse().unwrap());
+    a.start_lan(&[]).await;
+    b.start_lan(&[]).await;
+    let on_b = Some("127.0.0.2/8");
+    assert!(a.lan(Some(LOOPBACK), port).await.ok);
+    until_lan_on(&a).await;
+    assert!(b.lan(on_b, port).await.ok);
+    let both = || listed_ports(&a) == [b.addr.port()] && listed_ports(&b) == [a.addr.port()];
+    until("both listed", 5, both).await;
+    assert!(b.lan(None, port).await.ok);
+    until("B left", 5, || {
+        listed_ports(&a).is_empty() && listed_ports(&b).is_empty()
+    })
+    .await;
+    for peer in [&a, &b] {
+        let rt = peer.node().state.discovery.as_ref().unwrap();
+        rt.lan.lose_multicast(true);
+    }
+    assert!(b.lan(on_b, port).await.ok);
+    until("both listed again without multicast", 2, both).await;
+    a.stop().await;
+    b.stop().await;
+}
+
+/// E-145: one lost announcement after joining must not cost a whole 20-second round.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joining_node_repeats_its_announcement_early() {
+    let held = announcement_port();
+    let port = held.port;
+    let socket = group_socket(port);
+    let mut a = Peer::new("A");
+    a.start_lan(&[]).await;
+    assert!(a.lan(Some(LOOPBACK), port).await.ok);
+    let mut heard = 0;
+    let _ = timeout(Duration::from_secs(8), async {
+        let mut buffer = [0_u8; 64];
+        while heard < 3 {
+            socket.recv_from(&mut buffer).await.unwrap();
+            heard += 1;
+        }
+    })
+    .await;
+    assert_eq!(heard, 3, "announcements at 0, 2 and 5 seconds");
+    a.stop().await;
+}
+
+/// E-145: a node whose network vanishes without a goodbye returns on the same address with a
+/// new port. The other node still lists the old port; both must bind and waiting messages go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_returning_node_on_a_new_port_binds_and_carries_waiting_messages() {
+    let held = announcement_port();
+    let port = held.port;
+    let (mut a, mut b) = (Peer::new("A"), Peer::new("B"));
+    a.start_lan(&[&b]).await;
+    b.start_lan(&[&a]).await;
+    for peer in [&a, &b] {
+        peer.node()
+            .state
+            .discovery
+            .as_ref()
+            .unwrap()
+            .local_demo_off
+            .store(true, Ordering::Relaxed);
+    }
+    // B's Wi-Fi will vanish without a leaving announcement, as when a phone switches it off.
+    b.node()
+        .state
+        .discovery
+        .as_ref()
+        .unwrap()
+        .lan
+        .silence_leaving();
+    for peer in [&a, &b] {
+        assert!(peer.lan(Some(LOOPBACK), port).await.ok);
+    }
+    for peer in [&a, &b] {
+        until("linked before the Wi-Fi goes", 10, || {
+            peer.lan_links() == 1 && neighbours(peer) == 1
+        })
+        .await;
+    }
+    let old = b.addr;
+    b.stop().await;
+    // A writes to B while B is away.
+    let from_a = Request::Queue {
+        reply: None,
+        channel: None,
+        to: b.id,
+        message: "written while B was away".into(),
+        ttl_ms: 60_000,
+    };
+    let reply = a.node().request(from_a).await;
+    assert!(reply.ok, "{:?}", reply.error);
+    // B returns on the same IP with a new port, and writes back while the network is still off.
+    b.addr = crate::test_ports::free_loopback_addr();
+    assert_ne!(b.addr, old);
+    b.start_lan(&[&a]).await;
+    b.node()
+        .state
+        .discovery
+        .as_ref()
+        .unwrap()
+        .local_demo_off
+        .store(true, Ordering::Relaxed);
+    let from_b = Request::Queue {
+        reply: None,
+        channel: None,
+        to: a.id,
+        message: "written while B was away too".into(),
+        ttl_ms: 60_000,
+    };
+    let reply = b.node().request(from_b).await;
+    assert!(reply.ok, "{:?}", reply.error);
+    // B comes back onto the Wi-Fi on port2.
+    let started = Instant::now();
+    assert!(b.lan(Some(LOOPBACK), port).await.ok);
+    until(
+        "both bind after the return and deliver the waiting messages",
+        12,
+        || {
+            a.lan_links() >= 1
+                && b.lan_links() >= 1
+                && texts(&b) == vec!["written while B was away".to_string()]
+                && texts(&a) == vec!["written while B was away too".to_string()]
+        },
+    )
+    .await;
+    eprintln!("E-145: return took {:?}", started.elapsed());
+    a.stop().await;
+    b.stop().await;
+}
+
+/// E-145: the old port swallows connections until the 1.5 s liveness check times out. The newcomer
+/// waits for that check; both nodes bind and waiting messages arrive in about three seconds, not
+/// thirty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_returning_node_waits_for_a_slow_check_and_still_binds_within_three_seconds() {
+    let held = announcement_port();
+    let port = held.port;
+    let (mut a, mut b) = (Peer::new("A"), Peer::new("B"));
+    a.start_lan(&[&b]).await;
+    b.start_lan(&[&a]).await;
+    for peer in [&a, &b] {
+        peer.node()
+            .state
+            .discovery
+            .as_ref()
+            .unwrap()
+            .local_demo_off
+            .store(true, Ordering::Relaxed);
+    }
+    b.node()
+        .state
+        .discovery
+        .as_ref()
+        .unwrap()
+        .lan
+        .silence_leaving();
+    for peer in [&a, &b] {
+        assert!(peer.lan(Some(LOOPBACK), port).await.ok);
+    }
+    for peer in [&a, &b] {
+        until("linked before the Wi-Fi goes", 10, || {
+            peer.lan_links() == 1 && neighbours(peer) == 1
+        })
+        .await;
+    }
+    let old = b.addr;
+    b.stop().await;
+    // Any fresh connection to the old port now hangs until its timeout.
+    let stalled = stalled_target_at(old.port());
+    assert_eq!(stalled.addr.port(), old.port());
+    let reply = a
+        .node()
+        .request(Request::Queue {
+            reply: None,
+            channel: None,
+            to: b.id,
+            message: "written while B was away".into(),
+            ttl_ms: 60_000,
+        })
+        .await;
+    assert!(reply.ok, "{:?}", reply.error);
+    b.addr = crate::test_ports::free_loopback_addr();
+    assert_ne!(b.addr, old);
+    b.start_lan(&[&a]).await;
+    b.node()
+        .state
+        .discovery
+        .as_ref()
+        .unwrap()
+        .local_demo_off
+        .store(true, Ordering::Relaxed);
+    let reply = b
+        .node()
+        .request(Request::Queue {
+            reply: None,
+            channel: None,
+            to: a.id,
+            message: "written while B was away too".into(),
+            ttl_ms: 60_000,
+        })
+        .await;
+    assert!(reply.ok, "{:?}", reply.error);
+    let started = Instant::now();
+    assert!(b.lan(Some(LOOPBACK), port).await.ok);
+    until(
+        "both bind after the slow check and deliver the waiting messages",
+        4,
+        || {
+            a.lan_links() >= 1
+                && b.lan_links() >= 1
+                && texts(&b) == vec!["written while B was away".to_string()]
+                && texts(&a) == vec!["written while B was away too".to_string()]
+        },
+    )
+    .await;
+    let elapsed = started.elapsed();
+    eprintln!("E-145 slow check: return took {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(4), "return took {elapsed:?}");
+    drop(stalled);
+    a.stop().await;
+    b.stop().await;
+}
+
+/// Two quick returns with both old ports dead and fully listed: the third port is listed after
+/// the checks without a second announcement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_dead_old_ports_let_the_third_be_listed_without_another_announcement() {
+    let held = announcement_port();
+    let port = held.port;
+    let old = stalled_target();
+    let port2 = crate::test_ports::free_loopback_addr().port();
+    let port3 = crate::test_ports::free_loopback_addr().port();
+    let mut a = Peer::new("A");
+    a.start_lan(&[]).await;
+    assert!(a.lan(Some(LOOPBACK), port).await.ok);
+    until_lan_on(&a).await;
+    let socket = group_socket(port);
+    announce(&socket, port, old.addr.port(), false).await;
+    until("first listing", 5, || {
+        listed_ports(&a) == vec![old.addr.port()]
+    })
+    .await;
+    // Two quick returns while the check of the first (hanging) port is still running: the third
+    // port is the newest pending newcomer, and is listed without another announcement once the
+    // checks find the older ports dead.
+    announce(&socket, port, port2, false).await;
+    announce(&socket, port, port3, false).await;
+    until("third listing without a second announcement", 5, || {
+        listed_ports(&a) == vec![port3]
+    })
+    .await;
+    assert_eq!(a.node().status()["discovery"]["links"], 1);
+    a.stop().await;
 }
 
 /// A stranger who announces itself gets a Protected Links handshake from a node, never a plain
@@ -504,6 +1275,7 @@ async fn one_ip_cannot_fill_the_lan_table() {
     let mut a = Peer::new("A");
     a.start_lan(&[]).await;
     assert!(a.lan(Some(LOOPBACK), port).await.ok);
+    until_lan_on(&a).await;
     let socket = group_socket(port);
     // Keep the announced ports reserved so the node can dial only this test's listeners.
     let mut listeners = Vec::new();

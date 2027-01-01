@@ -187,6 +187,21 @@ impl State {
         self.groupmsg.wake.notify_one();
     }
 
+    /// A route to this contact was just found: let its waiting group copies retry now, also
+    /// those paused after a no-route write, and wake the worker.
+    pub(in crate::node) fn poke_group_message_rows_for_route(&self, peer: NodeId) {
+        let groups = self.with_boxes(|boxes| boxes.groups());
+        let mut changed = 0;
+        for group in groups {
+            if let Ok(count) = self.with_boxes(|boxes| boxes.poke_route(group, peer)) {
+                changed += count;
+            }
+        }
+        if changed > 0 {
+            self.groupmsg.wake.notify_one();
+        }
+    }
+
     // ---- sending ----
 
     /// One piece of work for a row whose member is a group-only member now.

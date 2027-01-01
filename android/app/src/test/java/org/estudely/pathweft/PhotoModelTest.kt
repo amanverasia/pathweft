@@ -621,6 +621,69 @@ class PhotoModelTest {
         for (i in 0 until kept.length()) if (kept.optJSONObject(i)?.optString("event") == "item_received") found = true
         assertTrue("item_received evicted by the burst", found)
     }
+
+    @Test fun captionCleaningPreviewMarkingAndCopyMatchTheRules() {
+        val max: String = (0 until PhotoModel.MAX_CAPTION_CHARS)
+            .map { Character.toChars(0x1F300 + it).concatToString() }.joinToString("")
+        assertEquals(500, max.codePointCount(0, max.length))
+        assertEquals(2000, max.toByteArray().size)
+        assertEquals(max, PhotoModel.cleanCaption(max))
+        assertEquals(max + "…", PhotoModel.cleanCaption(max + "extra"))
+        val dirty = "  Line one\n\n\nLine two\u0007\u202E \uD83D\uDE00\t "
+        assertEquals("Line one\n\nLine two \uD83D\uDE00", PhotoModel.cleanCaption(dirty))
+        assertEquals("", PhotoModel.cleanCaption(" \u0000\u202E\t\n "))
+        assertEquals("Line one Line two \uD83D\uDE00", PhotoModel.captionPreview(dirty))
+        assertEquals("Photo", PhotoModel.markedCaption("Photo", null))
+        assertEquals("Photo", PhotoModel.markedCaption("Photo", "   "))
+        assertEquals("Photo: Line one Line two \uD83D\uDE00", PhotoModel.markedCaption("Photo", dirty))
+        val captionItem = item(PhotoStatus.RECEIVED, mine = false).copy(caption = "Hi\nthere")
+        assertEquals("Hi\nthere", PhotoModel.copyCaption(captionItem))
+        assertNull(PhotoModel.copyCaption(captionItem.copy(caption = "  ")))
+        assertNull(PhotoModel.copyCaption(captionItem.copy(kind = "voice")))
+        // parseRow cleans and keeps the caption; sendPhoto stores the cleaned caption in the fake.
+        val row = JSONObject()
+            .put("id", "p1").put("own", false).put("state", "received").put("kind", "photo")
+            .put("caption", dirty)
+        assertEquals("Line one\n\nLine two \uD83D\uDE00", PhotoModel.parseRow(row, "peer").caption)
+        val fake = FakePhotoNode(photosEnabled = true)
+        val thumb = byteArrayOf(1, 2, 3)
+        val data = byteArrayOf(4, 5, 6, 7)
+        val id = fake.sendPhoto("peer", false, "photo", thumb, data, 2, 2, caption = dirty)
+        assertNotNull(id)
+        assertEquals("Line one\n\nLine two \uD83D\uDE00", fake.listPhotos("peer", false)!!.single().caption)
+        // The arrival event carries the caption into ChatInbox.
+        val events = org.json.JSONArray().put(JSONObject().put("event", "item_received").put("details",
+            JSONObject().put("id", "aa11").put("kind", "photo").put("author", "ali")
+                .put("contact", "ali").put("caption", "arrived caption")))
+        assertEquals("arrived caption",
+            ChatInbox.arrivals(events).items[ChatKey("ali", false)]!!.single().caption)
+    }
+
+    @Test fun arrivalStoreCaptionStaysInMemoryAndColdLookupRemembersIt() {
+        val prefs = FakePrefs()
+        val store = PhotoArrivalStore(prefs)
+        val key = ChatKey("ali", false)
+        store.record(key, PhotoArrivalStore.Stored("p1", "photo", "ali", false, 100, "first caption"))
+        assertEquals("Photo: first caption",
+            PhotoEventWords.preview(store.last(key)!!, "Photo", "Voice message", youFormat))
+        // A new store over the same preferences has no caption until the cold lookup says it.
+        val cold = PhotoArrivalStore(prefs)
+        assertNull(cold.last(key)!!.caption)
+        assertEquals("Photo", PhotoEventWords.preview(cold.last(key)!!, "Photo", "Voice message", youFormat))
+        cold.rememberCaption("p1", "from item_list")
+        assertEquals("Photo: from item_list",
+            PhotoEventWords.preview(cold.last(key)!!, "Photo", "Voice message", youFormat))
+        // Without a caption the plain photo word stays; own photos are marked the same way.
+        val own = ChatKey("ravi", false)
+        cold.record(own, PhotoArrivalStore.Stored("p2", "photo", "", true, 200, ""))
+        assertEquals("You: Photo", PhotoEventWords.preview(cold.last(own)!!, "Photo", "Voice message", youFormat))
+        cold.record(own, PhotoArrivalStore.Stored("p3", "photo", "", true, 300, "mine"))
+        assertEquals("You: Photo: mine", PhotoEventWords.preview(cold.last(own)!!, "Photo", "Voice message", youFormat))
+        cold.forgetItem("p1")
+        assertNull(cold.last(key))
+        cold.forgetItem("p3")
+        assertEquals("p2", cold.last(own)?.id)
+    }
 }
 
 /** A minimal in-memory SharedPreferences for the arrival store test. */

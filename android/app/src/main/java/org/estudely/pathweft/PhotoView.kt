@@ -37,6 +37,7 @@ internal class PhotoBubbleRow(
     private val node: PhotoNode,
     private val onOpen: (PhotoItem) -> Unit,
     private val onRetry: (PhotoItem) -> Unit,
+    private val copy: (String) -> Unit = {},
 ) : ViewGroup(context), ChatRowView {
     private val bubble = LinearLayout(context)
     private val author = look.label(13.5f, look.soft, look.semibold)
@@ -44,7 +45,9 @@ internal class PhotoBubbleRow(
     private val box = FrameLayout(context)
     private val image = ImageView(context)
     private val placeholder = look.label(15f, look.soft)
+    private val caption = look.label(14.5f, look.ink)
     private val status = look.label(13.5f, look.soft)
+    private var menu: android.widget.PopupWindow? = null
     private val members = look.label(13.5f, look.soft)
     private val retryButton = Button(context)
     private var shown: ChatItem.Photo? = null
@@ -69,6 +72,10 @@ internal class PhotoBubbleRow(
         image.setBackgroundColor(look.tint)
         placeholder.gravity = Gravity.CENTER
         placeholder.setPadding(0, look.px(8f), 0, 0)
+        caption.id = R.id.photo_caption
+        caption.setPadding(0, look.px(6f), 0, 0)
+        caption.setLineSpacing(0f, 1.05f)
+        caption.visibility = GONE
         status.id = R.id.photo_status
         status.setPadding(0, look.px(6f), 0, 0)
         status.setLineSpacing(0f, 1.05f)
@@ -82,12 +89,25 @@ internal class PhotoBubbleRow(
         box.addView(image, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         box.addView(placeholder, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.CENTER))
         bubble.addView(box, LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        bubble.addView(caption, LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         bubble.addView(status, LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         bubble.addView(members, LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         bubble.addView(retryButton, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = look.px(4f) })
         addView(bubble)
         bubble.isFocusable = true
         bubble.setOnClickListener { shown?.photo?.takeIf { it.complete }?.let(onOpen) }
+        // Holding the photo copies its caption (E-139).
+        bubble.setOnLongClickListener {
+            val item = shown?.photo ?: return@setOnLongClickListener false
+            val text = PhotoModel.copyCaption(item) ?: return@setOnLongClickListener false
+            menu?.dismiss()
+            menu = showChatMenu(
+                bubble, look,
+                listOf(Triple(R.id.chat_copy, R.string.chat_screen_copy) { copy(text) }),
+                if (item.mine) Gravity.END else Gravity.START,
+            )
+            true
+        }
     }
 
     override fun accepts(item: ChatItem) = item is ChatItem.Photo
@@ -146,6 +166,12 @@ internal class PhotoBubbleRow(
         }
         val texts = ResourcePhotoTexts(resources)
         val times = ChatTimes(ZoneId.systemDefault(), Locale.getDefault(), android.text.format.DateFormat.is24HourFormat(context))
+        val captionText = if (photo.photo.kind == "voice") "" else photo.photo.caption
+        if (captionText.isEmpty()) caption.visibility = GONE else {
+            caption.visibility = VISIBLE
+            if (caption.text.toString() != captionText) caption.text = captionText
+        }
+        bubble.isLongClickable = PhotoModel.copyCaption(photo.photo) != null
         val line = PhotoModel.bubbleLine(photo.photo, texts, times, System.currentTimeMillis(), ResourceChatTexts(resources))
         if (status.text.toString() != line) status.text = line
         status.visibility = VISIBLE
@@ -260,6 +286,8 @@ internal class PhotoBubbleRow(
     }
 
     override fun onDetachedFromWindow() {
+        menu?.dismiss()
+        menu = null
         // A row that left the screen for good, or is being moved: it holds no picture until it is near the screen again.
         setHeld(false)
         super.onDetachedFromWindow()

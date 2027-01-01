@@ -167,7 +167,7 @@ internal object PhotoNodeBridge : PhotoNode {
 
     override fun sendPhoto(
         peerId: String, group: Boolean, kind: String, thumbnail: ByteArray, data: ByteArray,
-        width: Int, height: Int, durationMs: Long,
+        width: Int, height: Int, durationMs: Long, caption: String?,
     ): String? {
         if (!mayCall()) return null
         if (data.isEmpty() || thumbnail.isEmpty()) return null
@@ -176,7 +176,11 @@ internal object PhotoNodeBridge : PhotoNode {
             .put("thumbnail", Base64.encodeToString(thumbnail, Base64.NO_WRAP))
             .put("data", Base64.encodeToString(data, Base64.NO_WRAP))
         if (kind == "voice") payload.put("duration_ms", durationMs)
-        else payload.put("width", width).put("height", height)
+        else {
+            payload.put("width", width).put("height", height)
+            val cleaned = PhotoModel.cleanCaption(caption)
+            if (cleaned.isNotEmpty()) payload.put("caption", cleaned)
+        }
         val answer = callSend(payload) ?: return null
         canSendCache = emptyMap()
         return answer.optString("id").takeIf { it.isNotEmpty() }

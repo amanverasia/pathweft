@@ -635,16 +635,20 @@ fn incoming_state(row: &IncomingRow) -> (&'static str, Option<&'static str>) {
     }
 }
 
-fn meta_fields(meta: StoredMeta, out: &mut serde_json::Map<String, Value>) {
+fn meta_fields(meta: &StoredMeta, out: &mut serde_json::Map<String, Value>) {
     match meta {
         StoredMeta::Photo {
             thumbnail_len,
             width,
             height,
+            caption,
         } => {
             out.insert("thumbnail_size".into(), json!(thumbnail_len));
             out.insert("width".into(), json!(width));
             out.insert("height".into(), json!(height));
+            if let Some(caption) = caption {
+                out.insert("caption".into(), json!(caption));
+            }
         }
         StoredMeta::Voice {
             waveform_len,
@@ -814,7 +818,7 @@ impl State {
             "state": state,
             "thumbnail_ready": true,
         });
-        meta_fields(row.meta, out.as_object_mut().unwrap());
+        meta_fields(&row.meta, out.as_object_mut().unwrap());
         if let Some(reason) = reason {
             out["reason"] = json!(reason);
         }
@@ -862,7 +866,7 @@ impl State {
         if row.state == IncomingState::Received && row.store_received {
             out["over"] = json!("internet");
         }
-        meta_fields(row.meta, out.as_object_mut().unwrap());
+        meta_fields(&row.meta, out.as_object_mut().unwrap());
         if let Some(sent) = storage::visible_sent_at_ms(row.sent_at_ms, row.created_ms) {
             out["sent_at_ms"] = json!(sent);
         }
@@ -929,7 +933,7 @@ impl State {
             "recipients_sent": sent,
             "recipients_failed": failed_rows.len(),
         });
-        meta_fields(first.meta, out.as_object_mut().unwrap());
+        meta_fields(&first.meta, out.as_object_mut().unwrap());
         if let Some(sent) = storage::visible_sent_at_ms(first.created_ms, first.created_ms) {
             out["sent_at_ms"] = json!(sent);
         }
@@ -1068,9 +1072,9 @@ impl State {
         let mut incoming_store_places = 0_u8;
         for row in &snapshot.rows {
             match row {
-                Row::Outgoing(row) if row.logical_id == id => own_meta = Some(row.meta),
+                Row::Outgoing(row) if row.logical_id == id => own_meta = Some(row.meta.clone()),
                 Row::Incoming(row) if row.item_id == id => {
-                    incoming_grand = Some(row.meta);
+                    incoming_grand = Some(row.meta.clone());
                     incoming_state_name = Some(incoming_state(row).0);
                     incoming_store_places = row.store_places;
                 }
@@ -1480,7 +1484,7 @@ impl State {
     /// `item_send` (bridge operation, contract): validate everything before
     /// writing anything, save the sealed own copy and one row per recipient
     /// on the store thread, and answer only after that save finished.
-    #[allow(clippy::too_many_arguments)] // the contract's fields, one for one
+    #[allow(clippy::too_many_arguments)] // the contract's fields, one for one, plus the optional caption
     pub(super) async fn item_send(
         &self,
         contact: Option<NodeId>,
@@ -1491,9 +1495,21 @@ impl State {
         width: Option<u32>,
         height: Option<u32>,
         duration_ms: Option<u32>,
+        caption: Option<String>,
     ) -> Result<Value> {
         let chat = self.item_chat(contact, group)?;
         let kind = parse_kind(kind_label)?;
+        let caption = match caption {
+            None => None,
+            Some(raw) => {
+                ensure!(
+                    raw.chars().count() <= pathweft_core::MAX_CAPTION_CHARS,
+                    "item_bad_request: the caption is over {} characters",
+                    pathweft_core::MAX_CAPTION_CHARS
+                );
+                pathweft_core::clean_caption(&raw)
+            }
+        };
         if !ITEM_KINDS.contains(&kind_name(kind)) {
             bail!("item_unknown_kind: this build does not send that kind");
         }
@@ -1566,6 +1582,7 @@ impl State {
                 thumbnail_len: thumbnail.len() as u32,
                 width,
                 height,
+                caption,
             },
             group_id,
             recipients: outgoing_recipients,
@@ -1605,6 +1622,7 @@ impl Node {
         width: Option<u32>,
         height: Option<u32>,
         duration_ms: Option<u32>,
+        caption: Option<String>,
     ) -> Response {
         match self
             .state
@@ -1617,6 +1635,7 @@ impl Node {
                 width,
                 height,
                 duration_ms,
+                caption,
             )
             .await
         {
@@ -2072,6 +2091,9 @@ impl State {
                 details["id"] = json!(item_id);
                 details["kind"] = json!(kind_name(row.kind));
                 details["author"] = json!(row.sender);
+                if let Some(caption) = row.meta.caption() {
+                    details["caption"] = json!(caption);
+                }
                 self.emit("item_received", details);
                 self.item_wake();
             }
@@ -2374,16 +2396,18 @@ impl State {
             due
         };
         if offer_due {
-            let (photo, voice, duration_ms, codec) = match row.meta {
+            let (photo, voice, duration_ms, codec) = match &row.meta {
                 StoredMeta::Photo {
                     thumbnail_len,
                     width,
                     height,
+                    caption,
                 } => (
                     Some(pathweft_core::PhotoMeta {
-                        thumbnail_len,
-                        width,
-                        height,
+                        thumbnail_len: *thumbnail_len,
+                        width: *width,
+                        height: *height,
+                        caption: caption.clone(),
                     }),
                     None,
                     None,
@@ -2394,8 +2418,10 @@ impl State {
                     duration_ms,
                 } => (
                     None,
-                    Some(pathweft_core::VoiceMeta { waveform_len }),
-                    Some(duration_ms),
+                    Some(pathweft_core::VoiceMeta {
+                        waveform_len: *waveform_len,
+                    }),
+                    Some(*duration_ms),
                     Some(pathweft_core::ItemCodec::AacLcMp4),
                 ),
             };
@@ -2631,6 +2657,11 @@ impl State {
                     thumbnail_len: photo.thumbnail_len,
                     width: photo.width,
                     height: photo.height,
+                    // A bad or overlong caption is cleaned and capped here, never refuses the photo.
+                    caption: photo
+                        .caption
+                        .as_deref()
+                        .and_then(pathweft_core::clean_caption),
                 },
                 (ItemKind::Voice, _, Some(voice)) => StoredMeta::Voice {
                     waveform_len: voice.waveform_len,

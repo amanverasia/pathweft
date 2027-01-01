@@ -1232,16 +1232,18 @@ class GroupChatActivity : Activity() {
     override fun onActivityResult(code: Int, resultCode: Int, data: Intent?) {
         @Suppress("DEPRECATION") super.onActivityResult(code, resultCode, data)
         val node = PhotoNodeHolder.node()
-        fun sendPrepared(prepared: PreparedPhoto) {
+        fun sendPrepared(result: PhotoSendResult) {
             if (photoSending || photoSendUnknown) return
+            val prepared = result.photo
+            val caption = result.caption
             photoSending = true
             render()
             photoWorker.execute {
                 val id = try {
                     node.sendPhoto(key.id, key.group, "photo", prepared.thumbnailBytes, prepared.photoBytes,
-                        prepared.width, prepared.height)
+                        prepared.width, prepared.height, caption = caption.ifEmpty { null })
                 } catch (_: Exception) { null }
-                if (id != null) NodeController.recordOwnPhoto(key, id, "photo")
+                if (id != null) NodeController.recordOwnPhoto(key, id, "photo", caption)
                 val timedOut = id == null && node.lastError() == "item_timeout"
                 runOnUiThread {
                     photoSending = false
