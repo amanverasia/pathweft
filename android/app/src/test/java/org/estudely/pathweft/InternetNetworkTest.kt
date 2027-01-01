@@ -72,13 +72,14 @@ class InternetNetworkTest {
     }
 
     @Test fun manifestPermissionsUnchanged() {
-        // T13: the source manifest asks for the same permissions as before,
-        // and neither telephony permission joined them (section 4.3).
+        // T13: the source manifest asks for no telephony permissions (section 4.3).
+        // E-147 (D-149) added only REQUEST_IGNORE_BATTERY_OPTIMIZATIONS for Android's own one-tap question.
         val manifest = File("src/main/AndroidManifest.xml").readText()
         assertFalse(manifest.contains("READ_PHONE_STATE"))
         assertFalse(manifest.contains("READ_BASIC_PHONE_STATE"))
         val permissions = Regex("""<uses-permission\s+android:name="([^"]+)"""").findAll(manifest)
             .map { it.groupValues[1] }.toSet()
-        assertEquals(18, permissions.size)
+        assertTrue("android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" in permissions)
+        assertEquals(19, permissions.size)
     }
 }

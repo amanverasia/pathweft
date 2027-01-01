@@ -134,6 +134,15 @@ class SavedStateTest {
         assertEquals(SavedState.FORMAT, store.get("saved_state").map["format"])
     }
 
+    @Test fun cleanBreakKeepsTheKeepRunningAskedFlag() {
+        // E-147: an ordinary preference, not one of the people/chats preferences, so SavedState leaves it alone.
+        val store = Store()
+        legacy(store)
+        store.get(KeepRunningAsk.PREF).map[KeepRunningAsk.ASKED] = true
+        assertTrue(SavedState.prepare(store.provider))
+        assertEquals(true, store.get(KeepRunningAsk.PREF).map[KeepRunningAsk.ASKED])
+    }
+
     @Test fun anotherMarkerNumberStartsFreshAgain() {
         val store = Store()
         legacy(store)

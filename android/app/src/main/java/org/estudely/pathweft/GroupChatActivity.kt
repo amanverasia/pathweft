@@ -458,6 +458,30 @@ class GroupChatActivity : Activity() {
         loadNames(thenRead = true)
         askReach()
         loadPhotos()
+        maybeAskKeepRunning()
+    }
+
+    /**
+     * E-147 (D-149): a new personal chat may be where adding the first person ended. The same one-tap
+     * question as on the main screen; never in a group, over a dialog or while the network is off.
+     */
+    private fun maybeAskKeepRunning() {
+        if (key.group) return
+        val asked = KeepRunningAsk.asked(this)
+        if (asked || !active || isFinishing || isDestroyed || !hasWindowFocus()) return
+        val networkOn = NodeController.networkWanted(this)
+        val addingPerson = AppUpdateWork.addingPerson
+        val otherPage = addingPerson || KeepRunningAsk.otherPageInFront()
+        KeepRunningAsk.maybeAsk(this, KeepRunningAsk.Conditions(
+            contacts = 1,
+            state = KeepRunning.read(this),
+            askedBefore = asked,
+            networkOn = networkOn,
+            appInFront = active && !isFinishing && !isDestroyed,
+            screen = if (otherPage) KeepRunningAsk.Screen.OTHER else KeepRunningAsk.Screen.CHAT,
+            dialogInFront = !hasWindowFocus(),
+            addingPerson = addingPerson,
+        ))
     }
 
     private fun openSafetyCode() {
@@ -527,6 +551,7 @@ class GroupChatActivity : Activity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) maybeAskKeepRunning()
         if (::scroll.isInitialized) visibleMessages()
     }
 

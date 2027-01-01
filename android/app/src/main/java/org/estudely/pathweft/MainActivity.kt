@@ -68,12 +68,14 @@ class MainActivity : Activity() {
     private var loadingInbox = false
     /** Grows whenever the screen comes to the front or leaves it; an answer that belongs to an earlier one is dropped. */
     private var generation = 0
+    private var front = false
 
     private val tick = object : Runnable {
         override fun run() {
             NodeController.poll()
             refresh()
             show()
+            maybeAskKeepRunning()
             handler.postDelayed(this, TICK_MS)
         }
     }
@@ -151,6 +153,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        front = true
         NodeController.internetSync()
         terms.askOnce(::showGuideIfNeeded)
         generation++
@@ -184,12 +187,18 @@ class MainActivity : Activity() {
 
     /** Nothing is asked of the node while the screen is away, so it stops looking for people without a path by itself. */
     override fun onPause() {
+        front = false
         updates.onMainPaused()
         generation++
         asking = false
         loadingInbox = false
         handler.removeCallbacks(tick)
         super.onPause()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) maybeAskKeepRunning()
     }
 
     // The data.
@@ -248,11 +257,43 @@ class MainActivity : Activity() {
                             if (seq != generation) return@runOnUiThread
                             contacts = pinned.ids.filter { it !in blocked }.map { Contact(it, pinned.names[it]) }
                             show()
+                            maybeAskKeepRunning()
                         }
                     }
                 } catch (_: java.util.concurrent.RejectedExecutionException) { failed() }
             }
         } catch (_: java.util.concurrent.RejectedExecutionException) { failed() }
+    }
+
+    /**
+     * E-147 (D-149): Android's own one-tap question once after the first contact. Never at all while the
+     * main screen is not really showing, a dialog or another page is in front, the network is off, or
+     * Android may not pause Pathweft. The decision is [KeepRunningAsk.shouldAsk].
+     */
+    private fun maybeAskKeepRunning() {
+        val loaded = contacts ?: return
+        val asked = KeepRunningAsk.asked(this)
+        if (asked || loaded.isEmpty() || !front || isFinishing || isDestroyed || !hasWindowFocus()) return
+        val networkOn = NodeController.networkWanted(this)
+        val addingPerson = AppUpdateWork.addingPerson
+        val termsAgreed = Terms.agreed(this)
+        val guideShowing = Guide.shouldShow(termsAgreed, Guide.seen(this))
+        val otherPage = addingPerson || KeepRunningAsk.otherPageInFront()
+        val screen = when {
+            !termsAgreed -> KeepRunningAsk.Screen.BEFORE_YOU_START
+            guideShowing || otherPage -> KeepRunningAsk.Screen.OTHER
+            else -> KeepRunningAsk.Screen.MAIN
+        }
+        KeepRunningAsk.maybeAsk(this, KeepRunningAsk.Conditions(
+            contacts = loaded.size,
+            state = KeepRunning.read(this),
+            askedBefore = asked,
+            networkOn = networkOn,
+            appInFront = front && !isFinishing && !isDestroyed,
+            screen = screen,
+            dialogInFront = !hasWindowFocus(),
+            addingPerson = addingPerson,
+        ))
     }
 
     private fun wifiConnected(): Boolean = try {

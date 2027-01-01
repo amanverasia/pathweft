@@ -3,6 +3,7 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- E-18: hear the announcements of other Pathweft devices on the Wi-Fi. Android grants this without asking. -->
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <!-- E-79 (D-70) & E-80 (D-71): Direct Wi-Fi without a router via Wi-Fi Aware / Wi-Fi Direct on Android 13+, without Location. -->
