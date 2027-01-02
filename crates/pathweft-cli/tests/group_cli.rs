@@ -512,7 +512,8 @@ async fn group_list_and_invitation_rows_carry_the_name_add_event_and_refused_cou
         &admin,
         admin_addr,
     );
-    // A saved D-38 cutoff later than the short offer the admin will send.
+    // An old store with the removed D-38 cutoff still opens; the cutoff is ignored, so the
+    // short offer is admitted as a normal open invitation (E-143).
     let future = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -582,11 +583,16 @@ async fn group_list_and_invitation_rows_carry_the_name_add_event_and_refused_cou
     );
     let status = node_status(&recipient_socket);
     let counts = status["group_invitations"].clone();
-    assert_eq!(counts["refused"], 1, "{counts}");
+    assert_eq!(counts["refused"], 0, "{counts}");
+    assert_eq!(counts["inbound"], 1, "{counts}");
     assert!(!counts.to_string().contains(&admin.id().to_string()));
     let recipient_rows = group(&recipient_socket, &["invitations"]);
-    assert_eq!(recipient_rows["invitations"], json!([]));
-    assert_eq!(recipient_rows["refused"], 1);
+    assert_eq!(
+        recipient_rows["invitations"].as_array().unwrap().len(),
+        1,
+        "{recipient_rows}"
+    );
+    assert_eq!(recipient_rows["refused"], 0);
     recipient_node.shutdown().await.unwrap();
     admin_node.shutdown().await.unwrap();
 }

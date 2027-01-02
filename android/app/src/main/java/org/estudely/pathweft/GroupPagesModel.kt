@@ -35,18 +35,20 @@ internal object GroupPagesModel {
      */
     fun invitations(
         invitations: List<GroupsUse.Invitation>, names: Map<String, String>, nowMs: Long, texts: ChatsTexts,
-        groupNames: Map<String, String> = emptyMap(),
+        groupNames: Map<String, String> = emptyMap(), appNames: Map<String, String> = emptyMap(),
     ): List<InvitationLine> = invitations.map { invitation ->
         val title = invitation.name ?: groupNames[invitation.group] ?: texts.text(ChatsMsg.GROUP_CALLED, SavedMessages.shortId(invitation.group))
         val person = GroupsUse.inviterLabel(invitation, names)
+        val channel = invitation.channel?.takeIf { it != AppAccessProtocol.CHAT_CHANNEL }
         val lines = listOfNotNull(
             GroupsUse.phaseText(invitation),
             GroupsUse.returnNote(invitation),
             texts.text(if (invitation.outbound) ChatsMsg.INVITATION_TO else ChatsMsg.INVITATION_FROM, person)
                 .takeIf { !invitation.outbound || invitation.inviterId != null },
+            channel?.let { texts.text(ChatsMsg.INVITATION_APP, app(it, appNames[it], texts)) },
             GroupsUse.expiryText(invitation.expiresMs, nowMs),
         )
-        InvitationLine("invitation:${invitation.group}:${invitation.offer}", title, lines, GroupsUse.canDecide(invitation),
+        InvitationLine(GroupInviteReview.key(invitation), title, lines, GroupsUse.canDecide(invitation),
             ChatsModel.sentences(title, *lines.toTypedArray()))
     }
 

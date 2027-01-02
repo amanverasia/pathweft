@@ -10,5 +10,9 @@
         <activity android:name=".PhotoPreviewActivity" android:exported="true"
             android:theme="@style/PathweftNetworkTheme"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
+        <!-- Debug only: the group invitation review window against fixed data, for the on-screen checks. -->
+        <activity android:name=".InvitationPreviewActivity" android:exported="true"
+            android:theme="@style/PathweftNetworkTheme"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
     </application>
 </manifest>

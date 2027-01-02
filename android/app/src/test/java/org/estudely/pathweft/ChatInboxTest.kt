@@ -130,15 +130,22 @@ class ChatInboxTest {
         assertFalse(ChatInbox.arrivals(JSONArray()).changed)
     }
 
-    @Test fun onlyAStillActionableInvitationOnOurExactChannelProducesAnAlert() {
+    @Test fun everyStillActionableInvitationProducesAnAlertWhateverChannelKeepsIt() {
+        // E-141: another app's group invitation is as findable as the built-in chat's, so its channel does not filter it out.
         val result = JSONObject("""{"invitations":[
             {"group":"g","offer":"yes","expires_ms":101,"phase":"ready","preview":{"channel":"our.chat"}},
             {"group":"g","offer":"old","expires_ms":100,"phase":"ready","preview":{"channel":"our.chat"}},
             {"group":"g","offer":"wait","expires_ms":101,"phase":"collecting"},
             {"group":"g","offer":"sent","outbound":true,"expires_ms":101,"phase":"ready","preview":{"channel":"our.chat"}},
-            {"group":"g","offer":"other","expires_ms":101,"phase":"ready","preview":{"channel":"their.chat"}}
+            {"group":"g","offer":"other","expires_ms":101,"phase":"ready","inviter_id":"${"b".repeat(64)}",
+             "preview":{"channel":"their.chat","name":"Table night"}}
         ]}""")
-        assertEquals(setOf("g" to "yes"), ChatInbox.readyInvites(result, "our.chat", 100))
+        val ready = ChatInbox.readyInvites(result, 100)
+        assertEquals(setOf("yes", "other"), ready.map { it.offer }.toSet())
+        val other = ready.single { it.offer == "other" }
+        assertEquals("their.chat", other.channel)
+        assertEquals("Table night", other.name)
+        assertEquals("b".repeat(64), other.inviterId)
     }
 
     /** D-99: muted rows keep their own count, but the snapshot total — the badge on every screen — leaves them out. */

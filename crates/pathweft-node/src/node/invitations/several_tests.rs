@@ -5,6 +5,8 @@
 //! and the admin's group copies go straight between the two nodes.
 use super::*;
 use crate::node::tests::invitation_test_support::*;
+use crate::protected::{LinkContext, OutboundHandle, Queued};
+use pathweft_core::link::LinkBinding;
 use std::collections::BTreeSet;
 
 async fn start(peer: &mut Peer, contacts: &[&Peer]) {
@@ -301,6 +303,737 @@ async fn three_invitations_in_one_group_accepted_at_once_all_join_and_hear_later
     for peer in [&mut a, &mut b, &mut c, &mut d] {
         stop(peer).await;
     }
+}
+
+/// E-143 (a): a probe answer lost on the link must not silence this side for the rest of the
+/// link. A repeated probe from the pinned contact is answered again after a small gap (and not
+/// faster than that gap).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_contact_probe_is_answered_again_after_a_small_gap() {
+    let mut a = Peer::new("probe-a");
+    let mut b = Peer::new("probe-b");
+    start_adapter(&mut a, &[&b], false).await;
+    start_adapter(&mut b, &[], false).await;
+    let state = &a.node().state;
+    let slot = "127.0.0.1:47301";
+    let (tx, mut rx) = mpsc::channel(8);
+    let context = LinkContext::new(LinkBinding::for_test(71));
+    let handle = OutboundHandle::new(
+        state.links.next_link_id(),
+        None,
+        tx,
+        Duration::from_secs(2),
+        context,
+    );
+    state
+        .links
+        .bind_adapter(slot.into(), handle.clone())
+        .unwrap();
+    let seen = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let pump_seen = seen.clone();
+    let pump = tokio::spawn(async move {
+        while let Some(Queued::Frame { bytes, ack }) = rx.recv().await {
+            let _ = ack.send(Ok(()));
+            pump_seen.lock().unwrap().push(bytes);
+        }
+    });
+    let probe = || {
+        let mut frame = b"PGC1 ".to_vec();
+        frame.extend(
+            handle
+                .context()
+                .binding()
+                .contact_probe(&b.node().state.identity, a.key, false)
+                .unwrap(),
+        );
+        frame
+    };
+    state
+        .dispatch_adapter_frame(&probe(), &handle)
+        .await
+        .unwrap();
+    let after_first = seen.lock().unwrap().len();
+    assert_eq!(after_first, 1, "the first probe gets one answer");
+    // A second probe right away is not answered (small minimum gap on the link).
+    state
+        .dispatch_adapter_frame(&probe(), &handle)
+        .await
+        .unwrap();
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        after_first,
+        "a probe inside the minimum gap gets no answer"
+    );
+    sleep(Duration::from_millis(700)).await;
+    state
+        .dispatch_adapter_frame(&probe(), &handle)
+        .await
+        .unwrap();
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        after_first + 1,
+        "the repeated probe gets another answer once the gap has passed"
+    );
+    pump.abort();
+    state.links.unbind_adapter(slot, handle.id());
+    stop(&mut a).await;
+    stop(&mut b).await;
+}
+
+/// E-143 (a): contact checks on one link repeat after 1, 2, 4, 8 and then 10 seconds, and a
+/// fresh link starts due at once.
+#[tokio::test(start_paused = true)]
+async fn contact_checks_grow_one_two_four_eight_then_ten_seconds_on_a_link() {
+    let peer = Identity::generate().unwrap().id();
+    let link = LinkContext::new(LinkBinding::for_test(75));
+    assert!(link.contact_check_due(peer));
+    assert!(!link.contact_check_due(peer));
+    for gap_ms in [1000_u64, 2000, 4000, 8000, 10_000, 10_000] {
+        tokio::time::advance(Duration::from_millis(gap_ms - 1)).await;
+        assert!(!link.contact_check_due(peer), "due before {gap_ms} ms");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(link.contact_check_due(peer), "not due at {gap_ms} ms");
+    }
+    let fresh = LinkContext::new(LinkBinding::for_test(76));
+    assert!(fresh.contact_check_due(peer), "a new link is due at once");
+}
+
+/// E-143 (a): an invitation waits only about a second for the first repeat check on its link,
+/// not for the ten-second worker tick plus the ten-second check spacing. The first probe is
+/// lost; its early repeat at about one second confirms the contact and the invitation becomes
+/// ready.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_first_contact_probe_is_repeated_early_and_the_invitation_becomes_ready() {
+    let mut a = Peer::new("greet-a");
+    let mut b = Peer::new("greet-b");
+    start_adapter(&mut a, &[&b], false).await;
+    start_adapter(&mut b, &[&a], false).await;
+    let group = create(&a).await;
+    let offer = invite(&a, group, &b).await;
+    let a_state = a.node().state.clone();
+    let b_state = b.node().state.clone();
+    let bind = |state: &Arc<State>, slot: &str, seed: u8| {
+        let (tx, rx) = mpsc::channel(16);
+        let handle = OutboundHandle::new(
+            state.links.next_link_id(),
+            None,
+            tx,
+            IO_TIMEOUT,
+            LinkContext::new(LinkBinding::for_test(seed)),
+        );
+        state
+            .links
+            .bind_adapter(slot.to_owned(), handle.clone())
+            .unwrap();
+        (handle, rx)
+    };
+    let (a_handle, mut a_rx) = bind(&a_state, "127.0.0.1:47401", 41);
+    let (b_handle, mut b_rx) = bind(&b_state, "127.0.0.1:47402", 41);
+    let drop_first = Arc::new(AtomicBool::new(true));
+    let probe_times = Arc::new(Mutex::new(Vec::<Instant>::new()));
+    let pump_a = {
+        let b_state = b_state.clone();
+        let b_handle = b_handle.clone();
+        let drop_first = drop_first.clone();
+        let probe_times = probe_times.clone();
+        tokio::spawn(async move {
+            while let Some(Queued::Frame { bytes, ack }) = a_rx.recv().await {
+                let _ = ack.send(Ok(()));
+                if bytes.starts_with(b"PGC1 ") {
+                    probe_times.lock().unwrap().push(Instant::now());
+                    if drop_first.swap(false, Ordering::Relaxed) {
+                        continue;
+                    }
+                }
+                let _ = b_state.dispatch_adapter_frame(&bytes, &b_handle).await;
+            }
+        })
+    };
+    let pump_b = {
+        let a_state = a_state.clone();
+        let a_handle = a_handle.clone();
+        tokio::spawn(async move {
+            while let Some(Queued::Frame { bytes, ack }) = b_rx.recv().await {
+                let _ = ack.send(Ok(()));
+                let _ = a_state.dispatch_adapter_frame(&bytes, &a_handle).await;
+            }
+        })
+    };
+    let greet = {
+        let a_state = a_state.clone();
+        let a_handle = a_handle.clone();
+        tokio::spawn(async move {
+            a_state.greet_group_contacts(&a_handle).await;
+        })
+    };
+    let started = Instant::now();
+    let mut ready_at = None;
+    while started.elapsed() < Duration::from_secs(3) {
+        if phase(&b, group, offer).await.as_deref() == Some("ready") {
+            ready_at = Some(started.elapsed());
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    let times = probe_times.lock().unwrap().clone();
+    assert!(
+        times.len() >= 2,
+        "the first probe was lost and no early repeat was sent: {times:?}"
+    );
+    let repeat_gap = times[1].duration_since(times[0]);
+    assert!(
+        repeat_gap >= Duration::from_millis(700) && repeat_gap <= Duration::from_millis(2_200),
+        "the first repeat came after {repeat_gap:?}, not about one second"
+    );
+    let ready_at = ready_at.unwrap_or_else(|| panic!("invitation never became ready: {times:?}"));
+    assert!(ready_at < Duration::from_secs(3), "ready took {ready_at:?}");
+    greet.abort();
+    pump_a.abort();
+    pump_b.abort();
+    a_state
+        .links
+        .unbind_adapter("127.0.0.1:47401", a_handle.id());
+    b_state
+        .links
+        .unbind_adapter("127.0.0.1:47402", b_handle.id());
+    stop(&mut a).await;
+    stop(&mut b).await;
+}
+
+/// Run one invitation over a manual adapter link and drop the first frame matching `drop`.
+/// Returns how long the invitation took to become ready at the invited side.
+async fn ready_with_one_dropped_frame(label: &str, drop: fn(&[u8], bool) -> bool) -> Duration {
+    let mut a = Peer::new(&format!("{label}-a"));
+    let mut b = Peer::new(&format!("{label}-b"));
+    start_adapter(&mut a, &[&b], false).await;
+    start_adapter(&mut b, &[&a], false).await;
+    let a_state = a.node().state.clone();
+    let b_state = b.node().state.clone();
+    let bind = |state: &Arc<State>, slot: &str, seed: u8| {
+        let (tx, rx) = mpsc::channel(64);
+        let handle = OutboundHandle::new(
+            state.links.next_link_id(),
+            None,
+            tx,
+            IO_TIMEOUT,
+            LinkContext::new(LinkBinding::for_test(seed)),
+        );
+        state
+            .links
+            .bind_adapter(slot.to_owned(), handle.clone())
+            .unwrap();
+        (handle, rx)
+    };
+    let slot_a = "127.0.0.1:47501";
+    let slot_b = "127.0.0.1:47502";
+    let (a_handle, mut a_rx) = bind(&a_state, slot_a, 51);
+    let (b_handle, mut b_rx) = bind(&b_state, slot_b, 51);
+    a_handle.context().confirm_contact(b.key).unwrap();
+    b_handle.context().confirm_contact(a.key).unwrap();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let pump_a = {
+        let b_state = b_state.clone();
+        let b_handle = b_handle.clone();
+        let dropped = dropped.clone();
+        tokio::spawn(async move {
+            while let Some(Queued::Frame { bytes, ack }) = a_rx.recv().await {
+                let _ = ack.send(Ok(()));
+                if !dropped.load(Ordering::Relaxed) && drop(&bytes, true) {
+                    dropped.store(true, Ordering::Relaxed);
+                    continue;
+                }
+                let _ = b_state.dispatch_adapter_frame(&bytes, &b_handle).await;
+            }
+        })
+    };
+    let pump_b = {
+        let a_state = a_state.clone();
+        let a_handle = a_handle.clone();
+        let dropped = dropped.clone();
+        tokio::spawn(async move {
+            while let Some(Queued::Frame { bytes, ack }) = b_rx.recv().await {
+                let _ = ack.send(Ok(()));
+                if !dropped.load(Ordering::Relaxed) && drop(&bytes, false) {
+                    dropped.store(true, Ordering::Relaxed);
+                    continue;
+                }
+                let _ = a_state.dispatch_adapter_frame(&bytes, &a_handle).await;
+            }
+        })
+    };
+    let group = create(&a).await;
+    let offer = invite(&a, group, &b).await;
+    let started = Instant::now();
+    let mut ready = None;
+    while started.elapsed() < Duration::from_secs(5) {
+        if phase(&b, group, offer).await.as_deref() == Some("ready") {
+            ready = Some(started.elapsed());
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    let result = ready.unwrap_or_else(|| panic!("{label}: invitation never became ready"));
+    pump_a.abort();
+    pump_b.abort();
+    a_state.links.unbind_adapter(slot_a, a_handle.id());
+    b_state.links.unbind_adapter(slot_b, b_handle.id());
+    stop(&mut a).await;
+    stop(&mut b).await;
+    result
+}
+
+/// E-143 (a) goal: from link-up and an open invitation, drop one frame of the exchange. The
+/// invitation becomes ready within five seconds for every single frame, including probes.
+async fn ready_after_link_up_with_one_dropped_frame(
+    label: &str,
+    drop: fn(&[u8], bool) -> bool,
+) -> Duration {
+    let mut a = Peer::new(&format!("{label}-a"));
+    let mut b = Peer::new(&format!("{label}-b"));
+    start_adapter(&mut a, &[&b], false).await;
+    start_adapter(&mut b, &[&a], false).await;
+    let a_state = a.node().state.clone();
+    let b_state = b.node().state.clone();
+    let bind = |state: &Arc<State>, slot: &str, seed: u8| {
+        let (tx, rx) = mpsc::channel(64);
+        let handle = OutboundHandle::new(
+            state.links.next_link_id(),
+            None,
+            tx,
+            IO_TIMEOUT,
+            LinkContext::new(LinkBinding::for_test(seed)),
+        );
+        state
+            .links
+            .bind_adapter(slot.to_owned(), handle.clone())
+            .unwrap();
+        (handle, rx)
+    };
+    let slot_a = "127.0.0.1:47801";
+    let slot_b = "127.0.0.1:47802";
+    let (a_handle, mut a_rx) = bind(&a_state, slot_a, 81);
+    let (b_handle, mut b_rx) = bind(&b_state, slot_b, 81);
+    let dropped = Arc::new(AtomicBool::new(false));
+    let pump_a = {
+        let b_state = b_state.clone();
+        let b_handle = b_handle.clone();
+        let dropped = dropped.clone();
+        tokio::spawn(async move {
+            while let Some(Queued::Frame { bytes, ack }) = a_rx.recv().await {
+                let _ = ack.send(Ok(()));
+                if !dropped.load(Ordering::Relaxed) && drop(&bytes, true) {
+                    dropped.store(true, Ordering::Relaxed);
+                    continue;
+                }
+                let _ = b_state.dispatch_adapter_frame(&bytes, &b_handle).await;
+            }
+        })
+    };
+    let pump_b = {
+        let a_state = a_state.clone();
+        let a_handle = a_handle.clone();
+        let dropped = dropped.clone();
+        tokio::spawn(async move {
+            while let Some(Queued::Frame { bytes, ack }) = b_rx.recv().await {
+                let _ = ack.send(Ok(()));
+                if !dropped.load(Ordering::Relaxed) && drop(&bytes, false) {
+                    dropped.store(true, Ordering::Relaxed);
+                    continue;
+                }
+                let _ = a_state.dispatch_adapter_frame(&bytes, &a_handle).await;
+            }
+        })
+    };
+    let greet_a = {
+        let a_state = a_state.clone();
+        let a_handle = a_handle.clone();
+        tokio::spawn(async move {
+            a_state.greet_group_contacts(&a_handle).await;
+        })
+    };
+    let greet_b = {
+        let b_state = b_state.clone();
+        let b_handle = b_handle.clone();
+        tokio::spawn(async move {
+            b_state.greet_group_contacts(&b_handle).await;
+        })
+    };
+    let group = create(&a).await;
+    let offer = invite(&a, group, &b).await;
+    let started = Instant::now();
+    let mut ready = None;
+    while started.elapsed() < Duration::from_secs(6) {
+        if phase(&b, group, offer).await.as_deref() == Some("ready") {
+            ready = Some(started.elapsed());
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    let result = ready.unwrap_or_else(|| panic!("{label}: invitation never became ready"));
+    greet_a.abort();
+    greet_b.abort();
+    pump_a.abort();
+    pump_b.abort();
+    a_state.links.unbind_adapter(slot_a, a_handle.id());
+    b_state.links.unbind_adapter(slot_b, b_handle.id());
+    stop(&mut a).await;
+    stop(&mut b).await;
+    result
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_single_frame_of_an_invitation_exchange_lost_once_is_ready_within_five_seconds() {
+    type DropCheck = fn(&[u8], bool) -> bool;
+    let cases: [(&str, DropCheck); 6] = [
+        ("probe-request", |bytes, from_a| {
+            from_a && bytes.starts_with(b"PGC1 ")
+        }),
+        ("probe-answer", |bytes, from_a| {
+            !from_a && bytes.starts_with(b"PGC1 ")
+        }),
+        ("offer", |bytes, from_a| {
+            from_a
+                && bytes.starts_with(ADAPTER_PREFIX)
+                && bytes.get(ADAPTER_PREFIX.len()) == Some(&0)
+        }),
+        ("offer-answer", |bytes, from_a| {
+            !from_a
+                && bytes.starts_with(ADAPTER_PREFIX)
+                && bytes.get(ADAPTER_PREFIX.len()) == Some(&1)
+        }),
+        ("fetch", |bytes, from_a| {
+            !from_a
+                && bytes.starts_with(ADAPTER_PREFIX)
+                && bytes.get(ADAPTER_PREFIX.len()) == Some(&0)
+        }),
+        ("page-answer", |bytes, from_a| {
+            from_a
+                && bytes.starts_with(ADAPTER_PREFIX)
+                && bytes.get(ADAPTER_PREFIX.len()) == Some(&1)
+        }),
+    ];
+    let mut times = Vec::new();
+    for (label, drop) in cases {
+        let took = ready_after_link_up_with_one_dropped_frame(label, drop).await;
+        println!("E-143 goal lost {label}: ready in {took:?}");
+        assert!(
+            took < Duration::from_secs(5),
+            "lost {label}: ready took {took:?}"
+        );
+        times.push((label, took));
+    }
+    assert_eq!(times.len(), 6);
+}
+
+/// E-143 (a) goal: replace the adapter link in the middle of collecting; after the new link,
+/// the invitation becomes ready within five seconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replacing_the_link_in_the_middle_is_ready_within_five_seconds_on_the_new_link() {
+    let mut a = Peer::new("replace-a");
+    let mut b = Peer::new("replace-b");
+    start_adapter(&mut a, &[&b], false).await;
+    start_adapter(&mut b, &[&a], false).await;
+    let a_state = a.node().state.clone();
+    let b_state = b.node().state.clone();
+    let bind = |state: &Arc<State>, slot: &str, seed: u8| {
+        let (tx, rx) = mpsc::channel(64);
+        let handle = OutboundHandle::new(
+            state.links.next_link_id(),
+            None,
+            tx,
+            IO_TIMEOUT,
+            LinkContext::new(LinkBinding::for_test(seed)),
+        );
+        state
+            .links
+            .bind_adapter(slot.to_owned(), handle.clone())
+            .unwrap();
+        (handle, rx)
+    };
+    let slot_a = "127.0.0.1:47901";
+    let slot_b = "127.0.0.1:47902";
+    let (old_a, mut old_a_rx) = bind(&a_state, slot_a, 91);
+    let (old_b, mut old_b_rx) = bind(&b_state, slot_b, 91);
+    let old_pump_a = {
+        let b_state = b_state.clone();
+        let old_b = old_b.clone();
+        tokio::spawn(async move {
+            while let Some(Queued::Frame { bytes, ack }) = old_a_rx.recv().await {
+                let _ = ack.send(Ok(()));
+                let _ = b_state.dispatch_adapter_frame(&bytes, &old_b).await;
+            }
+        })
+    };
+    let old_pump_b = {
+        let a_state = a_state.clone();
+        let old_a = old_a.clone();
+        tokio::spawn(async move {
+            while let Some(Queued::Frame { bytes, ack }) = old_b_rx.recv().await {
+                let _ = ack.send(Ok(()));
+                // Hold the old link as collecting: every Fetch request is lost there.
+                if bytes.starts_with(ADAPTER_PREFIX) && bytes.get(ADAPTER_PREFIX.len()) == Some(&0)
+                {
+                    continue;
+                }
+                let _ = a_state.dispatch_adapter_frame(&bytes, &old_a).await;
+            }
+        })
+    };
+    let old_greet_a = {
+        let a_state = a_state.clone();
+        let old_a = old_a.clone();
+        tokio::spawn(async move {
+            a_state.greet_group_contacts(&old_a).await;
+        })
+    };
+    let old_greet_b = {
+        let b_state = b_state.clone();
+        let old_b = old_b.clone();
+        tokio::spawn(async move {
+            b_state.greet_group_contacts(&old_b).await;
+        })
+    };
+    let group = create(&a).await;
+    let offer = invite(&a, group, &b).await;
+    let collecting = Instant::now();
+    while collecting.elapsed() < Duration::from_secs(6) {
+        if phase(&b, group, offer).await.as_deref() == Some("collecting") {
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        phase(&b, group, offer).await.as_deref(),
+        Some("collecting"),
+        "the old link never delivered the offer"
+    );
+    old_greet_a.abort();
+    old_greet_b.abort();
+    old_pump_a.abort();
+    old_pump_b.abort();
+    a_state.links.unbind_adapter(slot_a, old_a.id());
+    b_state.links.unbind_adapter(slot_b, old_b.id());
+
+    // A new link with a new binding replaces it.
+    let (new_a, mut new_a_rx) = bind(&a_state, slot_a, 92);
+    let (new_b, mut new_b_rx) = bind(&b_state, slot_b, 92);
+    let new_pump_a = {
+        let b_state = b_state.clone();
+        let new_b = new_b.clone();
+        tokio::spawn(async move {
+            while let Some(Queued::Frame { bytes, ack }) = new_a_rx.recv().await {
+                let _ = ack.send(Ok(()));
+                let _ = b_state.dispatch_adapter_frame(&bytes, &new_b).await;
+            }
+        })
+    };
+    let new_pump_b = {
+        let a_state = a_state.clone();
+        let new_a = new_a.clone();
+        tokio::spawn(async move {
+            while let Some(Queued::Frame { bytes, ack }) = new_b_rx.recv().await {
+                let _ = ack.send(Ok(()));
+                let _ = a_state.dispatch_adapter_frame(&bytes, &new_a).await;
+            }
+        })
+    };
+    let new_greet_a = {
+        let a_state = a_state.clone();
+        let new_a = new_a.clone();
+        tokio::spawn(async move {
+            a_state.greet_group_contacts(&new_a).await;
+        })
+    };
+    let new_greet_b = {
+        let b_state = b_state.clone();
+        let new_b = new_b.clone();
+        tokio::spawn(async move {
+            b_state.greet_group_contacts(&new_b).await;
+        })
+    };
+    let started = Instant::now();
+    let mut ready = None;
+    while started.elapsed() < Duration::from_secs(6) {
+        if phase(&b, group, offer).await.as_deref() == Some("ready") {
+            ready = Some(started.elapsed());
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    let took = ready.unwrap_or_else(|| panic!("the invitation never became ready on the new link"));
+    println!("E-143 replacement: ready in {took:?} after the new link");
+    assert!(took < Duration::from_secs(5), "new link took {took:?}");
+    new_greet_a.abort();
+    new_greet_b.abort();
+    new_pump_a.abort();
+    new_pump_b.abort();
+    a_state.links.unbind_adapter(slot_a, new_a.id());
+    b_state.links.unbind_adapter(slot_b, new_b.id());
+    stop(&mut a).await;
+    stop(&mut b).await;
+}
+
+/// E-143 (a): a lost offer or a lost page is tried again early with a growing gap, not after a
+/// ten-second timeout plus ten-second pacing plus the worker tick.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_offer_and_lost_page_are_retried_early() {
+    let offer_took = ready_with_one_dropped_frame("lost-offer", |bytes, from_a| {
+        from_a && bytes.starts_with(ADAPTER_PREFIX) && bytes.get(ADAPTER_PREFIX.len()) == Some(&0)
+    })
+    .await;
+    assert!(
+        offer_took < Duration::from_secs(4),
+        "lost offer took {offer_took:?}"
+    );
+    let page_took = ready_with_one_dropped_frame("lost-page", |bytes, from_a| {
+        from_a && bytes.starts_with(ADAPTER_PREFIX) && bytes.get(ADAPTER_PREFIX.len()) == Some(&1)
+    })
+    .await;
+    assert!(
+        page_took < Duration::from_secs(4),
+        "lost page took {page_took:?}"
+    );
+}
+
+/// E-143 (a): one side confirmed the contact on the link (its probe answer was lost) and the
+/// other did not. A valid LinkProof on exactly this link binding, from the pinned contact,
+/// confirms the contact on this link and the invitation proceeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn link_proof_confirms_a_pinned_contact_on_this_link_when_the_other_side_has_it() {
+    let mut a = Peer::new("proof-a");
+    let mut b = Peer::new("proof-b");
+    start_adapter(&mut a, &[&b], false).await;
+    start_adapter(&mut b, &[&a], false).await;
+    let a_state = a.node().state.clone();
+    let b_state = b.node().state.clone();
+    let bind = |state: &Arc<State>, slot: &str, seed: u8| {
+        let (tx, rx) = mpsc::channel(64);
+        let handle = OutboundHandle::new(
+            state.links.next_link_id(),
+            None,
+            tx,
+            IO_TIMEOUT,
+            LinkContext::new(LinkBinding::for_test(seed)),
+        );
+        state
+            .links
+            .bind_adapter(slot.to_owned(), handle.clone())
+            .unwrap();
+        (handle, rx)
+    };
+    let slot_a = "127.0.0.1:47601";
+    let slot_b = "127.0.0.1:47602";
+    let (a_handle, mut a_rx) = bind(&a_state, slot_a, 61);
+    let (b_handle, mut b_rx) = bind(&b_state, slot_b, 61);
+    // Only A has confirmed B, as after B's probe answer was lost.
+    a_handle.context().confirm_contact(b.key).unwrap();
+    assert_eq!(b_handle.context().direct_contact(), None);
+    let pump_a = {
+        let b_state = b_state.clone();
+        let b_handle = b_handle.clone();
+        tokio::spawn(async move {
+            while let Some(Queued::Frame { bytes, ack }) = a_rx.recv().await {
+                let _ = ack.send(Ok(()));
+                let _ = b_state.dispatch_adapter_frame(&bytes, &b_handle).await;
+            }
+        })
+    };
+    let pump_b = {
+        let a_state = a_state.clone();
+        let a_handle = a_handle.clone();
+        tokio::spawn(async move {
+            while let Some(Queued::Frame { bytes, ack }) = b_rx.recv().await {
+                let _ = ack.send(Ok(()));
+                let _ = a_state.dispatch_adapter_frame(&bytes, &a_handle).await;
+            }
+        })
+    };
+    let group = create(&a).await;
+    let offer = invite(&a, group, &b).await;
+    let started = Instant::now();
+    let mut ready = false;
+    while started.elapsed() < Duration::from_secs(3) {
+        if phase(&b, group, offer).await.as_deref() == Some("ready") {
+            ready = true;
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        ready,
+        "the LinkProof did not confirm the contact on the link"
+    );
+    assert_eq!(b_handle.context().direct_contact(), Some(a.key));
+    pump_a.abort();
+    pump_b.abort();
+    a_state.links.unbind_adapter(slot_a, a_handle.id());
+    b_state.links.unbind_adapter(slot_b, b_handle.id());
+    stop(&mut a).await;
+    stop(&mut b).await;
+}
+
+/// E-143 (a): a route through other people must not stop the search for a direct adapter link
+/// while an invitation to that person is open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_open_invitation_still_probes_a_direct_adapter_with_a_route_through_others() {
+    let mut a = Peer::new("route-a");
+    let b = Peer::new("route-b");
+    start_adapter(&mut a, &[&b], false).await;
+    let state = a.node().state.clone();
+    let slot = "127.0.0.1:47701";
+    let (tx, mut rx) = mpsc::channel(8);
+    let handle = OutboundHandle::new(
+        state.links.next_link_id(),
+        None,
+        tx,
+        IO_TIMEOUT,
+        LinkContext::new(LinkBinding::for_test(71)),
+    );
+    state
+        .links
+        .bind_adapter(slot.into(), handle.clone())
+        .unwrap();
+    let (link, _) = state
+        .register_adapter_discovery_link(slot, DiscoveryLinkKind::Ble, None, handle.id())
+        .unwrap();
+    handle.context().set_discovery_link(link);
+    state
+        .router
+        .lock()
+        .unwrap()
+        .set_route(
+            b.id,
+            RouteHop {
+                via: b.addr,
+                expected_peer: None,
+                adapter_id: None,
+            },
+        )
+        .unwrap();
+    let group = create(&a).await;
+    let _offer = invite(&a, group, &b).await;
+    let seen = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let pump_seen = seen.clone();
+    let pump = tokio::spawn(async move {
+        while let Some(Queued::Frame { bytes, ack }) = rx.recv().await {
+            let _ = ack.send(Ok(()));
+            pump_seen.lock().unwrap().push(bytes);
+        }
+    });
+    state.seek_group_adapter(b.id).await;
+    let probes = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|frame| frame.starts_with(b"PGC1 "))
+        .count();
+    assert_eq!(
+        probes, 1,
+        "the direct adapter was not probed while a route existed"
+    );
+    pump.abort();
+    state.links.unbind_adapter(slot, handle.id());
+    stop(&mut a).await;
 }
 
 /// Four invitations in one group, each ending its own way and in another order than they were

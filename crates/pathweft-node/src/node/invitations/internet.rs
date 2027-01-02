@@ -45,7 +45,7 @@ fn offer_order(phase: Phase, expires_ms: u64, offer: Uuid, internet_sent: bool) 
 #[derive(Clone, Default)]
 pub(super) struct Track {
     lane: Option<Lane>,
-    waiting: Option<(Kind, u16, u64, usize)>,
+    waiting: Option<(Kind, u16, u64, usize, bool)>,
 }
 
 impl Invitations {
@@ -225,6 +225,9 @@ impl State {
         );
         self.internet_invite_allowed(&StageView::of(&stage))?;
         let peer = stage.peer.node_id();
+        let decision = !stage.outbound
+            && stage.decision.is_some()
+            && matches!(stage.phase, Phase::Declined | Phase::NeedsAdmin);
         let now = self
             .internet_clock()
             .context("no direct invitation route")?;
@@ -232,7 +235,7 @@ impl State {
         let attempts = {
             let tracks = self.invitations.internet.lock().unwrap();
             match tracks.get(&key).and_then(|track| track.waiting) {
-                Some((k, p, sent, attempts)) if k == kind && p == page => {
+                Some((k, p, sent, attempts, _)) if k == kind && p == page => {
                     let gap = REISSUE_S[(attempts - 1).min(REISSUE_S.len() - 1)];
                     // A send time later than now means the clock stepped back: count it due.
                     if sent <= now && now < sent.saturating_add(gap) {
@@ -247,7 +250,12 @@ impl State {
             self.internet_send_room(peer),
             "the internet queue is full for this contact"
         );
-        pace(&self.invitations.outbound_rate, peer)?;
+        let repeated = if decision {
+            pace(&self.invitations.decision_rate, peer)?;
+            false
+        } else {
+            self.invitations.begin_outbound_request(&stage, &request)?
+        };
         // Remember on disk that this request went out, so a restart keeps the offer order and
         // the lane. The stage is read again under the lock that guards its file: a decision may
         // have changed since the caller looked. If this save fails nothing is queued.
@@ -287,10 +295,14 @@ impl State {
             ),
             "the internet queue is full for this contact"
         );
+        if decision {
+            self.invitations
+                .count_decline_try(stage.group(), stage.offer());
+        }
         let mut tracks = self.invitations.internet.lock().unwrap();
         let track = tracks.entry(key).or_default();
         track.lane = Some(Lane::Internet);
-        track.waiting = Some((kind, page, now, attempts + 1));
+        track.waiting = Some((kind, page, now, attempts + 1, repeated));
         Ok(())
     }
 
@@ -333,18 +345,59 @@ impl State {
             Kind::Offer | Kind::Fetch | Kind::Accept | Kind::Decline => {
                 // Requests can arrive in a batch over the internet, so only the shared hourly
                 // allowance applies here; nearby inbound and all outbound pacing still space.
-                if pace_internet(&self.invitations.inbound_rate, peer).is_err() {
+                if !self
+                    .invitations
+                    .inbound_allows_internet(peer, Instant::now())
+                {
                     return Ok(());
                 }
                 let Ok(body) = invite.verify(key, self.identity.public_key(), None) else {
+                    self.invitations.record_inbound_failure(peer);
                     return Ok(());
                 };
-                let Ok(answers) = self
+                let kind = invite.packet_kind;
+                let group = invite.group;
+                let offer = invite.offer;
+                let page = (kind == Kind::Fetch && body.len() == 2)
+                    .then(|| u16::from_be_bytes([body[0], body[1]]));
+                let repeated =
+                    page.is_some_and(|page| self.invitations.page_repeated(group, offer, page));
+                let now = Instant::now();
+                let allowed = if repeated {
+                    self.invitations.inbound_small_allows(peer, now)
+                } else {
+                    self.invitations.inbound_honest_allows(peer, now, true)
+                };
+                if !allowed {
+                    return Ok(());
+                }
+                let answers = match self
                     .process_invitation(key, invite, &body, Lane::Internet)
                     .await
-                else {
-                    return Ok(());
+                {
+                    Ok(answers) => answers,
+                    Err(_) => {
+                        self.invitations.record_inbound_failure(peer);
+                        return Ok(());
+                    }
                 };
+                // Only accepted requests use the honest inbound allowance; repeated pages use
+                // the small bound (E-143 review).
+                let now = Instant::now();
+                let charged = if repeated {
+                    self.invitations.charge_inbound_small(peer, now)
+                } else {
+                    self.invitations.charge_inbound_honest(peer, now, true)
+                };
+                if !charged {
+                    self.invitations.record_inbound_failure(peer);
+                    return Ok(());
+                }
+                if kind == Kind::Fetch
+                    && let Some(page) = page
+                {
+                    self.invitations.mark_page_served(group, offer, page);
+                }
                 for answer in answers {
                     if self.is_blocked(&peer) {
                         break;
@@ -382,6 +435,17 @@ impl State {
         let Some((waiting, _)) = stage.current_request() else {
             bail!("no request waits for this answer");
         };
+        let decision = !stage.outbound
+            && stage.decision.is_some()
+            && matches!(stage.phase, Phase::Declined | Phase::NeedsAdmin);
+        let repeated = self
+            .invitations
+            .internet
+            .lock()
+            .unwrap()
+            .get(&(stage.group(), stage.offer()))
+            .and_then(|track| track.waiting)
+            .is_some_and(|(kind, _, _, _, repeated)| kind == waiting && repeated);
         ensure!(
             matches!(
                 (waiting, answer.packet_kind),
@@ -410,11 +474,18 @@ impl State {
         } else {
             vec![answer]
         };
-        self.apply_invite_answer(&stage, waiting, &responses)
-            .await?;
-        // The next request (the next page, or the decision) may go out at once.
-        self.invitations.clear_waiting(stage.group(), stage.offer());
-        self.invitations.adapter_ready.notify_one();
-        Ok(())
+        let applied = self.apply_invite_answer(&stage, waiting, &responses).await;
+        if applied.is_ok() {
+            if !decision {
+                self.invitations
+                    .record_outbound_progress(stage.peer.node_id(), repeated);
+            }
+            // The next request (the next page, or the decision) may go out at once.
+            self.invitations.clear_waiting(stage.group(), stage.offer());
+            self.invitations.adapter_ready.notify_one();
+        } else if !decision {
+            self.invitations.record_outbound_small(stage.peer.node_id());
+        }
+        applied
     }
 }

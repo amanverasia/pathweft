@@ -9,35 +9,34 @@ use pathweft_core::group::{Event, EventId, MAX_EVENT_WIRE, MAX_EVENTS, MAX_MEMBE
 use pathweft_core::group_invite::{
     Invitation, InvitationBinding, InvitationKind as Kind, InvitationPage, InvitationReference,
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Instant;
 
 pub(super) const PREFIX: &[u8] = b"PGI1 ";
 pub(super) const ADAPTER_PREFIX: &[u8] = b"PGIA1 ";
 
-/// A D-38 cutoff refusal. It keeps the same wire outcome as any refused exchange, but the
-/// caller does not record it as a rejected packet or emit a rejection event.
-#[derive(Debug)]
-pub(super) struct SilentInvitationRefusal;
-
-impl std::fmt::Display for SilentInvitationRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(
-            "unsolicited invitation expires before the closed-invitation cutoff; \
-             the owner must import it",
-        )
-    }
-}
-
-impl std::error::Error for SilentInvitationRefusal {}
-
-pub(super) fn is_silent_refusal(error: &anyhow::Error) -> bool {
-    error
-        .chain()
-        .any(|cause| cause.downcast_ref::<SilentInvitationRefusal>().is_some())
-}
 const SPACING: Duration = Duration::from_millis(groupnet::EXCHANGE_INTERVAL_MS);
 const HOUR: Duration = Duration::from_secs(60 * 60);
+/// E-143: early repeats of an unanswered nearby exchange, with a growing gap, then one
+/// every ten seconds. The 64-request hourly allowance is unchanged.
+const EXCHANGE_RETRY_MS: [u64; 5] = [1_000, 2_000, 4_000, 8_000, 10_000];
+/// An adapter request waits this long for its answer before the retry schedule can try again;
+/// the limit grows with the attempts of this stage and starts again after a success (E-143).
+const ADAPTER_REPLY_TIMEOUT_MS: [u64; 4] = [2_000, 4_000, 8_000, 10_000];
+/// E-143 review: a nearby inbound request waits this short fixed gap, except proof pages that
+/// make progress and follow each other directly.
+const INBOUND_GAP: Duration = Duration::from_millis(300);
+/// The longest allowed proof has fewer than `MAX_EVENTS` events in pages of at most
+/// `MAX_GROUP_EVENTS`, plus the offer and the decision request.
+const PROOF_PAGES: usize = MAX_EVENTS.div_ceil(MAX_GROUP_EVENTS);
+const PROOF_REQUEST_LIMIT: usize = PROOF_PAGES + 2;
+/// Repeated pages and failed requests use the small existing hourly bound.
+const SMALL_REQUEST_LIMIT: usize = crate::groups::BATCH_LIMIT;
+/// A timer never wakes the worker sooner than this, so a request that fails before it is
+/// counted cannot make the worker spin. Progress and new links wake it at once.
+const MIN_RETRY_WAKE: Duration = Duration::from_millis(250);
+/// E-143: stop repeating an unanswered Decline after this many tries, or at its offer expiry.
+const DECLINE_RETRY_LIMIT: usize = 6;
 const PROOF_BYTES: usize = MAX_EVENTS * (2 * MAX_EVENT_WIRE + 3) + 1;
 // Metadata fits within the same frame bound as the owner invitation list.
 const STAGE_BYTES: usize = PROOF_BYTES + wire::MAX_FRAME_BYTES;
@@ -168,7 +167,17 @@ impl Stage {
             group: self.group(),
             offer: self.offer(),
             expires_ms: self.reference.expires_ms,
+            peer: Some(self.peer.node_id()),
+            decline_unsent: !self.outbound
+                && self.decision.is_some()
+                && matches!(self.phase, Phase::Declined | Phase::NeedsAdmin),
         }
+    }
+
+    fn same_invitation(&self, marker: ClosedInvitation) -> bool {
+        self.group() == marker.group
+            && self.offer() == marker.offer
+            && self.reference.expires_ms == marker.expires_ms
     }
 
     fn clear_proof(&mut self, phase: Phase) {
@@ -211,24 +220,95 @@ impl StageView {
     }
 }
 
+fn exchange_gap(attempts: usize) -> Duration {
+    if attempts == 0 {
+        Duration::ZERO
+    } else {
+        Duration::from_millis(EXCHANGE_RETRY_MS[(attempts - 1).min(EXCHANGE_RETRY_MS.len() - 1)])
+    }
+}
+
 #[derive(Default)]
-struct PageRate(VecDeque<Instant>);
+struct PageRate {
+    times: VecDeque<Instant>,
+    attempts: usize,
+    /// Last send attempt, for the growing retry gap of the outbound side. Legacy `take` also
+    /// records it so both modes share the same gap check.
+    last_attempt: Option<Instant>,
+}
 
 impl PageRate {
     /// Requests taken within the last hour.
     fn within_hour(&self, now: Instant) -> usize {
-        self.0
+        self.times
             .iter()
             .filter(|old| now.duration_since(**old) < HOUR)
             .count()
     }
 
+    fn allows_limit(&self, now: Instant, limit: usize) -> bool {
+        self.within_hour(now) < limit
+    }
+
+    fn allows_burst_limit(&self, now: Instant, limit: usize) -> bool {
+        self.allows_limit(now, limit)
+    }
+
+    fn allows_fixed(&self, now: Instant, gap: Duration, limit: usize) -> bool {
+        self.within_hour(now) < limit
+            && self
+                .times
+                .back()
+                .is_none_or(|last| now.duration_since(*last) >= gap)
+    }
+
+    fn take_fixed(&mut self, now: Instant, gap: Duration, limit: usize) -> bool {
+        self.times.retain(|old| now.duration_since(*old) < HOUR);
+        if !self.allows_fixed(now, gap, limit) {
+            return false;
+        }
+        self.times.push_back(now);
+        self.last_attempt = Some(now);
+        true
+    }
+
+    fn take_burst_limit(&mut self, now: Instant, limit: usize) -> bool {
+        self.times.retain(|old| now.duration_since(*old) < HOUR);
+        if !self.allows_limit(now, limit) {
+            return false;
+        }
+        self.times.push_back(now);
+        self.last_attempt = Some(now);
+        true
+    }
+
+    fn attempt_wait(&self, now: Instant) -> Duration {
+        let Some(last) = self.last_attempt else {
+            return Duration::ZERO;
+        };
+        (last + exchange_gap(self.attempts)).saturating_duration_since(now)
+    }
+
+    fn attempt_allowed(&self, now: Instant) -> bool {
+        self.attempt_wait(now).is_zero()
+    }
+
+    fn mark_attempt(&mut self, now: Instant) {
+        self.attempts = (self.attempts + 1).min(EXCHANGE_RETRY_MS.len());
+        self.last_attempt = Some(now);
+    }
+
+    fn record_progress(&mut self, now: Instant) {
+        self.times.retain(|old| now.duration_since(*old) < HOUR);
+        self.times.push_back(now);
+    }
+
     fn allows(&self, now: Instant) -> bool {
         self.within_hour(now) < crate::groups::BATCH_LIMIT
             && self
-                .0
+                .times
                 .back()
-                .is_none_or(|last| now.duration_since(*last) >= SPACING)
+                .is_none_or(|last| now.duration_since(*last) >= exchange_gap(self.attempts))
     }
 
     /// The hourly allowance only, for requests that arrive over the internet: a relay may
@@ -237,7 +317,7 @@ impl PageRate {
         self.within_hour(now) < crate::groups::BATCH_LIMIT
     }
 
-    /// Nearby exchanges: the hourly allowance and the spacing.
+    /// Nearby exchanges: the hourly allowance and the growing retry gap.
     fn take(&mut self, now: Instant) -> bool {
         self.record(now, true)
     }
@@ -248,16 +328,26 @@ impl PageRate {
     }
 
     fn record(&mut self, now: Instant, spacing: bool) -> bool {
-        self.0.retain(|old| now.duration_since(*old) < HOUR);
+        self.times.retain(|old| now.duration_since(*old) < HOUR);
         let allowed = if spacing {
             self.allows(now)
         } else {
             self.allows_burst(now)
         };
         if allowed {
-            self.0.push_back(now);
+            self.times.push_back(now);
+            self.attempts = (self.attempts + 1).min(EXCHANGE_RETRY_MS.len());
+            self.last_attempt = Some(now);
         }
         allowed
+    }
+
+    fn reset_for_link(&mut self) {
+        self.attempts = 0;
+    }
+
+    fn reset_after_success(&mut self, page_progress: bool) {
+        self.attempts = if page_progress { 0 } else { 1 };
     }
 }
 
@@ -265,7 +355,7 @@ fn pace_with(rates: &Mutex<BTreeMap<NodeId, PageRate>>, peer: NodeId, spacing: b
     let now = Instant::now();
     let mut rates = rates.lock().unwrap();
     rates.retain(|_, rate| {
-        rate.0
+        rate.times
             .back()
             .is_some_and(|last| now.duration_since(*last) < HOUR)
     });
@@ -283,26 +373,42 @@ fn pace(rates: &Mutex<BTreeMap<NodeId, PageRate>>, peer: NodeId) -> Result<()> {
     pace_with(rates, peer, true)
 }
 
-/// The internet lane: a relay may deliver several requests together after a phone was
-/// offline, so only the hourly allowance applies. It is the same per-peer record as `pace`,
-/// so both lanes together stay within `BATCH_LIMIT` an hour.
-fn pace_internet(rates: &Mutex<BTreeMap<NodeId, PageRate>>, peer: NodeId) -> Result<()> {
-    pace_with(rates, peer, false)
-}
-
 pub(super) struct Invitations {
     /// Open invitations by group and offer (E-74): one inbound per group, or up to
     /// `MAX_GROUP_INVITATIONS` outbound ones, each to another person.
     stages: Mutex<BTreeMap<(NodeId, Uuid), Stage>>,
     closed: Mutex<BTreeMap<(NodeId, Uuid), Stage>>,
     unreadable: AtomicUsize,
-    /// Unsolicited offers refused by the D-38 cutoff since this node started. A count only:
-    /// nothing about the sender is kept, and no file is written.
+    /// Kept in the status for the owner screens. Closed invitations no longer refuse new
+    /// offers (E-143), so it stays at zero and keeps no information about any sender.
     refused: AtomicUsize,
     clock: Mutex<Clock>,
     pub(super) operations: tokio::sync::Mutex<()>,
     inbound_rate: Mutex<BTreeMap<NodeId, PageRate>>,
+    /// Failed or refused inbound requests have their own bounded allowance so they do not
+    /// spend the allowance a real request from the same contact needs (E-143).
+    inbound_failed: Mutex<BTreeMap<NodeId, PageRate>>,
+    /// Honest outbound progress has the proof-sized allowance; failed or repeated sends have
+    /// their own small bounded allowance (E-143 review).
     outbound_rate: Mutex<BTreeMap<NodeId, PageRate>>,
+    outbound_failed: Mutex<BTreeMap<NodeId, PageRate>>,
+    /// The last request sent for a stage, so a resend of the same page is a repeat.
+    outbound_sent: Mutex<BTreeMap<(NodeId, Uuid), (Kind, u16)>>,
+    /// Proof pages already answered for an outbound stage; a repeat of the same page counts
+    /// against the small bound instead of the honest page allowance.
+    served_pages: Mutex<BTreeMap<(NodeId, Uuid), BTreeSet<u16>>>,
+    /// How many adapter requests of this stage ended without an answer; sets the reply limit.
+    adapter_reply_attempts: Mutex<BTreeMap<(NodeId, Uuid), usize>>,
+    /// Closed decline decisions are paced apart from open stages, so old failures cannot hold
+    /// back a new invitation's real Fetch to the same contact (E-143).
+    decision_rate: Mutex<BTreeMap<NodeId, PageRate>>,
+    /// In-memory tries per inbound closed decline (not saved; a restart starts this again).
+    decline_tries: Mutex<BTreeMap<(NodeId, Uuid), usize>>,
+    /// Rotates which closed decision gets the one closed turn per pass.
+    closed_cursor: Mutex<Option<(NodeId, Uuid)>>,
+    /// Changed whenever an open stage gains a new request, to wake the worker and abandon a
+    /// closed decision at once. A watch channel has no stale permit to consume later.
+    open_changes: tokio::sync::watch::Sender<u64>,
     polls: tokio::sync::Mutex<()>,
     // `polls` serializes all local exchanges, so only one adapter response can be due.
     pending_reply: Mutex<Option<PendingReply>>,
@@ -317,6 +423,21 @@ struct PendingReply {
     id: Uuid,
     link: u64,
     answer: oneshot::Sender<Vec<Vec<u8>>>,
+}
+
+/// Clears only this exchange's pending reply when it ends or its future is dropped (E-143).
+struct PendingCleanup<'a> {
+    pending: &'a Mutex<Option<PendingReply>>,
+    id: Uuid,
+}
+
+impl Drop for PendingCleanup<'_> {
+    fn drop(&mut self) {
+        let mut pending = self.pending.lock().unwrap();
+        if pending.as_ref().is_some_and(|reply| reply.id == self.id) {
+            pending.take();
+        }
+    }
 }
 
 // Keep the sealed envelopes intact in a single adapter record. No stream on a busy
@@ -408,16 +529,280 @@ fn wall() -> u64 {
 impl Invitations {
     #[cfg(test)]
     pub(super) fn advance_pacing_for_test(&self, elapsed: Duration) {
-        for map in [&self.inbound_rate, &self.outbound_rate] {
+        for map in [
+            &self.inbound_rate,
+            &self.inbound_failed,
+            &self.outbound_rate,
+            &self.outbound_failed,
+            &self.decision_rate,
+        ] {
             for rate in map.lock().unwrap().values_mut() {
-                for time in &mut rate.0 {
+                for time in &mut rate.times {
                     *time -= elapsed;
+                }
+                if let Some(last) = &mut rate.last_attempt {
+                    *last -= elapsed;
                 }
             }
         }
     }
 
+    /// A nearby exchange succeeded: the retry gaps start again and a proof page that made
+    /// progress lets the next page follow at once (E-143 review).
+    pub(super) fn exchange_succeeded(&self, peer: NodeId, page_progress: bool) {
+        if let Some(rate) = self.outbound_rate.lock().unwrap().get_mut(&peer) {
+            rate.reset_after_success(page_progress);
+        }
+    }
+
+    /// A fresh link to this contact came up or replaced the old one: the hourly allowance
+    /// stays, and the next request may go at once.
+    pub(super) fn reset_peer_pacing(&self, peer: NodeId) {
+        for map in [&self.inbound_rate, &self.outbound_rate, &self.decision_rate] {
+            if let Some(rate) = map.lock().unwrap().get_mut(&peer) {
+                rate.reset_for_link();
+            }
+        }
+    }
+
+    fn open_changed(&self) {
+        let next = (*self.open_changes.borrow()).wrapping_add(1);
+        self.open_changes.send_replace(next);
+        self.adapter_ready.notify_one();
+    }
+
+    pub(super) fn subscribe_open_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.open_changes.subscribe()
+    }
+
+    fn decline_tries(&self, group: NodeId, offer: Uuid) -> usize {
+        self.decline_tries
+            .lock()
+            .unwrap()
+            .get(&(group, offer))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn count_decline_try(&self, group: NodeId, offer: Uuid) -> usize {
+        let mut tries = self.decline_tries.lock().unwrap();
+        let count = tries.entry((group, offer)).or_default();
+        *count += 1;
+        *count
+    }
+
+    /// Honest inbound page progress uses the proof-sized hourly allowance and no fixed gap;
+    /// other nearby requests use the short fixed gap as well.
+    fn inbound_honest_allows(&self, peer: NodeId, now: Instant, burst: bool) -> bool {
+        let map = self.inbound_rate.lock().unwrap();
+        let Some(rate) = map.get(&peer) else {
+            return true;
+        };
+        if burst {
+            rate.allows_limit(now, PROOF_REQUEST_LIMIT)
+        } else {
+            rate.allows_fixed(now, INBOUND_GAP, PROOF_REQUEST_LIMIT)
+        }
+    }
+
+    fn inbound_small_allows(&self, peer: NodeId, now: Instant) -> bool {
+        self.inbound_failed
+            .lock()
+            .unwrap()
+            .get(&peer)
+            .is_none_or(|rate| rate.allows_burst_limit(now, SMALL_REQUEST_LIMIT))
+    }
+
+    fn inbound_allows(&self, peer: NodeId, now: Instant) -> bool {
+        self.inbound_honest_allows(peer, now, false) || self.inbound_small_allows(peer, now)
+    }
+
+    fn inbound_allows_internet(&self, peer: NodeId, now: Instant) -> bool {
+        self.inbound_honest_allows(peer, now, true) || self.inbound_small_allows(peer, now)
+    }
+
+    fn record_inbound_failure(&self, peer: NodeId) {
+        let now = Instant::now();
+        let _ = self
+            .inbound_failed
+            .lock()
+            .unwrap()
+            .entry(peer)
+            .or_default()
+            .take_burst_limit(now, SMALL_REQUEST_LIMIT);
+    }
+
+    fn charge_inbound_honest(&self, peer: NodeId, now: Instant, no_gap: bool) -> bool {
+        let mut map = self.inbound_rate.lock().unwrap();
+        let rate = map.entry(peer).or_default();
+        if no_gap {
+            rate.take_burst_limit(now, PROOF_REQUEST_LIMIT)
+        } else {
+            rate.take_fixed(now, INBOUND_GAP, PROOF_REQUEST_LIMIT)
+        }
+    }
+
+    fn charge_inbound_small(&self, peer: NodeId, now: Instant) -> bool {
+        self.inbound_failed
+            .lock()
+            .unwrap()
+            .entry(peer)
+            .or_default()
+            .take_burst_limit(now, SMALL_REQUEST_LIMIT)
+    }
+
+    fn page_repeated(&self, group: NodeId, offer: Uuid, page: u16) -> bool {
+        self.served_pages
+            .lock()
+            .unwrap()
+            .get(&(group, offer))
+            .is_some_and(|pages| pages.contains(&page))
+    }
+
+    fn mark_page_served(&self, group: NodeId, offer: Uuid, page: u16) {
+        self.served_pages
+            .lock()
+            .unwrap()
+            .entry((group, offer))
+            .or_default()
+            .insert(page);
+    }
+
+    fn clear_stage_pacing(&self, group: NodeId, offer: Uuid) {
+        self.served_pages.lock().unwrap().remove(&(group, offer));
+        self.outbound_sent.lock().unwrap().remove(&(group, offer));
+        self.adapter_reply_attempts
+            .lock()
+            .unwrap()
+            .remove(&(group, offer));
+    }
+
+    fn adapter_reply_timeout(&self, group: NodeId, offer: Uuid) -> Duration {
+        let attempts = self
+            .adapter_reply_attempts
+            .lock()
+            .unwrap()
+            .get(&(group, offer))
+            .copied()
+            .unwrap_or(0);
+        Duration::from_millis(
+            ADAPTER_REPLY_TIMEOUT_MS[attempts.min(ADAPTER_REPLY_TIMEOUT_MS.len() - 1)],
+        )
+    }
+
+    fn adapter_reply_failed(&self, group: NodeId, offer: Uuid) {
+        let mut attempts = self.adapter_reply_attempts.lock().unwrap();
+        let count = attempts.entry((group, offer)).or_default();
+        *count = (*count + 1).min(ADAPTER_REPLY_TIMEOUT_MS.len());
+    }
+
+    fn adapter_reply_succeeded(&self, group: NodeId, offer: Uuid) {
+        self.adapter_reply_attempts
+            .lock()
+            .unwrap()
+            .remove(&(group, offer));
+    }
+
+    fn outbound_small_allows(&self, peer: NodeId, now: Instant) -> bool {
+        self.outbound_failed
+            .lock()
+            .unwrap()
+            .get(&peer)
+            .is_none_or(|rate| rate.allows_burst_limit(now, SMALL_REQUEST_LIMIT))
+    }
+
+    fn record_outbound_small(&self, peer: NodeId) {
+        let now = Instant::now();
+        let _ = self
+            .outbound_failed
+            .lock()
+            .unwrap()
+            .entry(peer)
+            .or_default()
+            .take_burst_limit(now, SMALL_REQUEST_LIMIT);
+    }
+
+    fn record_outbound_progress(&self, peer: NodeId, repeated: bool) {
+        if repeated {
+            self.record_outbound_small(peer);
+            return;
+        }
+        let now = Instant::now();
+        self.outbound_rate
+            .lock()
+            .unwrap()
+            .entry(peer)
+            .or_default()
+            .record_progress(now);
+    }
+
+    /// Check and record one outbound request attempt. A repeat of the same stage request uses
+    /// the small bound; a new request (a page that makes progress) uses the proof-sized hourly
+    /// allowance. Returns whether this attempt is a repeat.
+    fn begin_outbound_request(&self, stage: &Stage, request: &Invitation) -> Result<bool> {
+        let key = (stage.group(), stage.offer());
+        let page = if request.packet_kind == Kind::Fetch {
+            stage.page
+        } else {
+            0
+        };
+        let request_key = (request.packet_kind, page);
+        let repeated = self
+            .outbound_sent
+            .lock()
+            .unwrap()
+            .get(&key)
+            .is_some_and(|last| *last == request_key);
+        let now = Instant::now();
+        let peer = stage.peer.node_id();
+        let (gap_ok, honest_ok) = {
+            let map = self.outbound_rate.lock().unwrap();
+            match map.get(&peer) {
+                Some(rate) => (
+                    rate.attempt_allowed(now),
+                    rate.allows_limit(now, PROOF_REQUEST_LIMIT),
+                ),
+                None => (true, true),
+            }
+        };
+        let allowed = gap_ok
+            && if repeated {
+                self.outbound_small_allows(peer, now)
+            } else {
+                honest_ok
+            };
+        ensure!(allowed, "invitation exchange is paced");
+        self.outbound_rate
+            .lock()
+            .unwrap()
+            .entry(peer)
+            .or_default()
+            .mark_attempt(now);
+        self.outbound_sent.lock().unwrap().insert(key, request_key);
+        Ok(repeated)
+    }
+
+    pub(super) fn exchange_wait_for(&self, peer: NodeId) -> Option<Duration> {
+        let now = Instant::now();
+        let map = self.outbound_rate.lock().unwrap();
+        let rate = map.get(&peer)?;
+        let small_ok = self
+            .outbound_failed
+            .lock()
+            .unwrap()
+            .get(&peer)
+            .is_none_or(|failed| failed.allows_burst_limit(now, SMALL_REQUEST_LIMIT));
+        // A spent allowance gives no early wake: the request would be refused without being
+        // counted and the wait would stay zero. Progress wakes the worker by itself, and the
+        // ordinary tick keeps looking.
+        if !small_ok || !rate.allows_limit(now, PROOF_REQUEST_LIMIT) {
+            return None;
+        }
+        Some(rate.attempt_wait(now))
+    }
+
     pub(super) fn new() -> Self {
+        let (open_changes, _) = tokio::sync::watch::channel(0u64);
         Self {
             stages: Mutex::default(),
             closed: Mutex::default(),
@@ -426,7 +811,16 @@ impl Invitations {
             clock: Mutex::new(Clock::new(0, 0)),
             operations: tokio::sync::Mutex::new(()),
             inbound_rate: Mutex::default(),
+            inbound_failed: Mutex::default(),
             outbound_rate: Mutex::default(),
+            outbound_failed: Mutex::default(),
+            outbound_sent: Mutex::default(),
+            served_pages: Mutex::default(),
+            adapter_reply_attempts: Mutex::default(),
+            decision_rate: Mutex::default(),
+            decline_tries: Mutex::default(),
+            closed_cursor: Mutex::default(),
+            open_changes,
             polls: tokio::sync::Mutex::new(()),
             pending_reply: Mutex::default(),
             adapter_ready: Notify::new(),
@@ -434,7 +828,33 @@ impl Invitations {
         }
     }
 
+    fn trusted_now(&self) -> Option<u64> {
+        self.clock.lock().unwrap().now(wall())
+    }
+
+    /// Does this contact need repeated early contact checks on a link? Only an open stage with
+    /// a request to send, or a closed decline with tries left and a live offer.
     pub(super) fn needs_contact(&self, peer: NodeId) -> bool {
+        if self
+            .stages
+            .lock()
+            .unwrap()
+            .values()
+            .any(|s| s.peer.node_id() == peer && s.open() && s.current_request().is_some())
+        {
+            return true;
+        }
+        let now = self.trusted_now();
+        self.closed.lock().unwrap().values().any(|s| {
+            s.peer.node_id() == peer
+                && s.decision.is_some()
+                && self.decline_tries(s.group(), s.offer()) < DECLINE_RETRY_LIMIT
+                && now.is_none_or(|now| s.reference.expires_ms > now)
+        })
+    }
+
+    /// Any stage at all that deserves the one check when a link comes up.
+    pub(super) fn has_contact_stage(&self, peer: NodeId) -> bool {
         self.stages
             .lock()
             .unwrap()
@@ -600,12 +1020,21 @@ impl State {
         let group = stage.group();
         self.write_stage(&self.open_stage_path(group, offer)?, &stage)?;
         let ready = !stage.outbound && stage.phase == Phase::Ready;
+        let open = stage.open();
+        let request = stage.current_request();
         let old = self
             .invitations
             .stages
             .lock()
             .unwrap()
             .insert((group, offer), stage);
+        // An open invitation may be the first reason a live adapter link should check a
+        // contact; wake the greeting loops on every link.
+        self.group_network.membership_updates.notify_waiters();
+        // A new or changed open request wakes the worker and abandons a closed decision.
+        if open && request.is_some() && old.as_ref().and_then(|s| s.current_request()) != request {
+            self.invitations.open_changed();
+        }
         if ready && !old.is_some_and(|s| s.offer() == offer && s.phase == Phase::Ready) {
             self.emit(
                 "group_invitation_ready",
@@ -655,11 +1084,12 @@ impl State {
         let path = self.closed_stage_path(marker)?;
         self.write_stage(&path, &stage)?;
         let key = (marker.group, marker.offer);
-        let evicted = if was_closed {
-            None
-        } else {
-            self.groups.admission.close_invitation(marker, now)?
-        };
+        self.invitations
+            .clear_stage_pacing(marker.group, marker.offer);
+        let evicted = self.groups.admission.close_invitation(marker, now)?;
+        if was_closed {
+            debug_assert!(evicted.is_none());
+        }
         {
             let mut closed = self.invitations.closed.lock().unwrap();
             closed.insert(key, stage);
@@ -712,11 +1142,6 @@ impl State {
             !self.is_closed(group, stage.offer()),
             "invitation is closed"
         );
-        if stage.unsolicited && stage.reference.expires_ms <= self.groups.admission.closed_cutoff()
-        {
-            self.invitations.refused.fetch_add(1, Ordering::Relaxed);
-            return Err(anyhow::Error::new(SilentInvitationRefusal));
-        }
         ensure!(
             !stage.unsolicited
                 || !self
@@ -804,10 +1229,13 @@ impl State {
         let trusted = clock.anchor.is_some();
         *self.invitations.clock.lock().unwrap() = clock;
         self.invitations.unreadable.store(0, Ordering::Relaxed);
+        if trusted {
+            self.prune_closed_stages(wall)?;
+        }
         for marker in self.groups.admission.closed_invitations() {
             let path = self.closed_stage_path(marker)?;
             match self.read_stage(&path, marker.group) {
-                Ok(Some(stage)) if stage.marker() == marker && !stage.open() => {
+                Ok(Some(stage)) if stage.same_invitation(marker) && !stage.open() => {
                     self.invitations
                         .closed
                         .lock()
@@ -949,6 +1377,26 @@ impl State {
         Ok(stage)
     }
 
+    /// Drop closed records whose invitation has expired, with their closed stage files. While
+    /// an invitation can still be live, its closed record stays and refuses a replay or a
+    /// second answer; once expired, `require_live` refuses it without the record.
+    fn prune_closed_stages(&self, now: u64) -> Result<()> {
+        let expired = self.groups.admission.prune_closed_invitations(now)?;
+        for marker in expired {
+            self.invitations
+                .closed
+                .lock()
+                .unwrap()
+                .remove(&(marker.group, marker.offer));
+            storage::remove_private_state(
+                &self.closed_stage_path(marker)?,
+                self.identity.id(),
+                STAGE_BYTES,
+            )?;
+        }
+        Ok(())
+    }
+
     fn reap_stages(&self, now: u64) -> Result<()> {
         let expired = self
             .invitations
@@ -964,7 +1412,7 @@ impl State {
             stage.decision = None;
             self.close_stage(stage, now)?;
         }
-        Ok(())
+        self.prune_closed_stages(now)
     }
 
     fn require_live(&self, expiry: u64, now: u64) -> Result<()> {
@@ -1477,12 +1925,7 @@ impl State {
             })
             .context("no invitation for this peer")?;
         ensure!(
-            self.invitations
-                .inbound_rate
-                .lock()
-                .unwrap()
-                .get(&peer)
-                .is_none_or(|rate| rate.allows(Instant::now())),
+            self.invitations.inbound_allows(peer, Instant::now()),
             "invitation exchange is paced"
         );
         let proof = self.open_invite_packet(initial, key)?;
@@ -1499,7 +1942,6 @@ impl State {
             "no invitation for this link proof"
         );
         proof.verify(key, self.identity.public_key(), Some(binding))?;
-        pace(&self.invitations.inbound_rate, peer)?;
         Ok((key, proof))
     }
 
@@ -1510,12 +1952,68 @@ impl State {
         bytes: &[u8],
         binding: InvitationBinding<'_>,
     ) -> Result<Vec<Vec<u8>>> {
-        let request = self.open_invite_packet(bytes, key)?;
-        let body = self.verify_invite(&request, proof, key)?;
-        let responses = self
+        let request = match self.open_invite_packet(bytes, key) {
+            Ok(request) => request,
+            Err(error) => {
+                self.invitations.record_inbound_failure(key.node_id());
+                return Err(error);
+            }
+        };
+        let body = match self.verify_invite(&request, proof, key) {
+            Ok(body) => body,
+            Err(error) => {
+                self.invitations.record_inbound_failure(key.node_id());
+                return Err(error);
+            }
+        };
+        let peer = key.node_id();
+        let kind = request.packet_kind;
+        let group = request.group;
+        let offer = request.offer;
+        let page = (kind == Kind::Fetch && body.len() == 2)
+            .then(|| u16::from_be_bytes([body[0], body[1]]));
+        let repeated = page.is_some_and(|page| self.invitations.page_repeated(group, offer, page));
+        let now = Instant::now();
+        let allowed = if repeated {
+            self.invitations.inbound_small_allows(peer, now)
+        } else {
+            // A Fetch page that makes progress follows the previous page without the fixed gap.
+            self.invitations
+                .inbound_honest_allows(peer, now, kind == Kind::Fetch)
+        };
+        if !allowed {
+            self.invitations.record_inbound_failure(peer);
+            bail!("invitation exchange is paced");
+        }
+        let responses = match self
             .process_invitation(key, request, &body, internet::Lane::Nearby)
-            .await?;
-        self.refuse_blocked(&key.node_id())?;
+            .await
+        {
+            Ok(responses) => responses,
+            Err(error) => {
+                self.invitations.record_inbound_failure(peer);
+                return Err(error);
+            }
+        };
+        // Only a request that was accepted uses the honest inbound allowance; repeated pages
+        // and failed or refused ones use the small allowance (E-143 review).
+        let now = Instant::now();
+        let charged = if repeated {
+            self.invitations.charge_inbound_small(peer, now)
+        } else {
+            self.invitations
+                .charge_inbound_honest(peer, now, kind == Kind::Fetch)
+        };
+        if !charged {
+            self.invitations.record_inbound_failure(peer);
+            bail!("invitation exchange is paced");
+        }
+        if kind == Kind::Fetch
+            && let Some(page) = page
+        {
+            self.invitations.mark_page_served(group, offer, page);
+        }
+        self.refuse_blocked(&peer)?;
         let mut packets = vec![self.make_invite_proof(proof.group, proof.offer, key, binding)?];
         for response in responses {
             packets.push(self.packet_for(key, response)?);
@@ -1528,13 +2026,42 @@ impl State {
         handle: &OutboundHandle,
         bytes: &[u8],
     ) -> Result<()> {
+        if self.public_relay || self.discovery.is_none() || handle.peer_identity().is_some() {
+            return Ok(());
+        }
         self.invite_guard()?;
-        let key = handle
-            .context()
-            .direct_contact()
-            .context("unconfirmed invitation adapter")?;
-        ensure!(self.group_contact(key.node_id())? == key, "contact changed");
         let (id, reply, packets) = read_adapter_batch(bytes)?;
+        let context = handle.context();
+        let binding = InvitationBinding::Protected(context.binding());
+        let key = match context.direct_contact() {
+            Some(key) => key,
+            None => {
+                // One side confirmed the contact and the other did not (a lost probe answer or
+                // a changed link). A valid LinkProof on exactly this link binding, from a pinned
+                // and not blocked contact, confirms the contact on this link before the batch
+                // is answered as usual.
+                let first = packets.first().context("unconfirmed invitation adapter")?;
+                let envelope: Envelope = serde_json::from_slice(first)?;
+                let source = envelope.source;
+                let key = self
+                    .contact(&source)
+                    .context("unconfirmed invitation adapter")?;
+                ensure!(!self.is_blocked(&source), "invitation peer is blocked");
+                let proof = self.open_invite_packet(first, key)?;
+                ensure!(
+                    proof.packet_kind == Kind::LinkProof,
+                    "expected an invitation link proof"
+                );
+                proof.verify(key, self.identity.public_key(), Some(binding))?;
+                let first_contact = context.confirm_contact(key)?;
+                ensure!(self.group_contact(key.node_id())? == key, "contact changed");
+                if first_contact {
+                    self.adapter_contact_confirmed(key.node_id(), context);
+                }
+                key
+            }
+        };
+        ensure!(self.group_contact(key.node_id())? == key, "contact changed");
         if reply {
             let mut pending = self.invitations.pending_reply.lock().unwrap();
             if let Some(waiter) = pending.take_if(|p| p.id == id && p.link == handle.id()) {
@@ -1542,8 +2069,8 @@ impl State {
             }
             return Ok(());
         }
-        let binding = InvitationBinding::Protected(handle.context().binding());
-        let (source, proof) = self.check_invite_proof(&packets[0], binding)?;
+        let (source, proof) =
+            self.check_invite_proof(packets.first().context("empty invitation batch")?, binding)?;
         ensure!(source == key, "invitation contact changed");
         let answer = self
             .answer_invite(key, &proof, &packets[1], binding)
@@ -1577,7 +2104,14 @@ impl State {
             link: handle.id(),
             answer,
         });
-        let result = timeout(BLE_HANDSHAKE_TIMEOUT, async {
+        let cleanup = PendingCleanup {
+            pending: &self.invitations.pending_reply,
+            id,
+        };
+        let limit = self
+            .invitations
+            .adapter_reply_timeout(stage.group(), stage.offer());
+        let result = timeout(limit, async {
             handle.send_frame(frame).await?;
             let packets = receive.await?;
             ensure!(
@@ -1587,8 +2121,24 @@ impl State {
             self.check_invite_answer(stage, binding, &packets)
         })
         .await;
-        self.invitations.pending_reply.lock().unwrap().take();
-        result?
+        drop(cleanup);
+        match result {
+            Ok(Ok(answer)) => {
+                self.invitations
+                    .adapter_reply_succeeded(stage.group(), stage.offer());
+                Ok(answer)
+            }
+            Ok(Err(error)) => {
+                self.invitations
+                    .adapter_reply_failed(stage.group(), stage.offer());
+                Err(error)
+            }
+            Err(_) => {
+                self.invitations
+                    .adapter_reply_failed(stage.group(), stage.offer());
+                bail!("invitation adapter answer timed out")
+            }
+        }
     }
 
     async fn exchange_invite(
@@ -1735,12 +2285,21 @@ impl State {
                     && (s.open()
                         || s.phase == Phase::Published
                             && matches!(request.packet_kind, Kind::Accept | Kind::Decline)
-                        || matches!(s.phase, Phase::Declined | Phase::NeedsAdmin)
-                            && request.packet_kind == Kind::Decline
+                        || matches!(
+                            s.phase,
+                            Phase::Declined | Phase::NeedsAdmin | Phase::Expired | Phase::Stale
+                        ) && request.packet_kind == Kind::Decline
                         || s.phase == Phase::Stale && request.packet_kind == Kind::Accept)
             })
             .context("no matching outgoing invitation")?;
-        self.require_live(stage.reference.expires_ms, now)?;
+        let closed_decline = request.packet_kind == Kind::Decline
+            && matches!(
+                stage.phase,
+                Phase::Declined | Phase::NeedsAdmin | Phase::Expired | Phase::Stale
+            );
+        if !closed_decline {
+            self.require_live(stage.reference.expires_ms, now)?;
+        }
         // 4.1 rule 3: a full group takes no further internet request from a non-member, so no
         // page or add is produced for the 9th person. A repeated Accept for an offer already
         // published (or refused as stale) is still answered: its reply may have been lost.
@@ -1845,18 +2404,32 @@ impl State {
                 Ok(vec![confirmation])
             }
             Kind::Decline => {
+                let decision = body
+                    .get(..64)
+                    .context("decline refers to another invitation or add")?;
                 ensure!(
-                    &body[..64] == stage.decision_body(owner)?.as_slice(),
+                    decision == stage.decision_body(owner)?.as_slice(),
                     "decline refers to another invitation or add"
                 );
-                if stage.phase == Phase::Declined {
-                    return Ok(vec![self.sign_invite(&stage, Kind::Closed, &body[..64])?]);
-                }
-                self.groups.admission.save_invitation_clock_floor(now)?;
                 let leave = body
                     .get(64..)
                     .filter(|wire| !wire.is_empty())
                     .map(hex::encode);
+                if closed_decline {
+                    // An exact invited key (no contact check here: the stage match above
+                    // already binds it) gets closed or needs admin as before. A repeated
+                    // decline carrying a signed leave on a Stale or Expired stage still runs
+                    // InviteRevoke, so a member who declined is removed.
+                    if !(matches!(stage.phase, Phase::Stale | Phase::Expired) && leave.is_some()) {
+                        let kind = if stage.phase == Phase::NeedsAdmin {
+                            Kind::NeedsAdmin
+                        } else {
+                            Kind::Closed
+                        };
+                        return Ok(vec![self.sign_invite(&stage, kind, decision)?]);
+                    }
+                }
+                self.groups.admission.save_invitation_clock_floor(now)?;
                 let result = self
                     .group_request(
                         Some(stage.group()),
@@ -1878,7 +2451,7 @@ impl State {
                 } else {
                     Kind::Closed
                 };
-                let response = vec![self.sign_invite(&stage, kind, &body[..64])?];
+                let response = vec![self.sign_invite(&stage, kind, decision)?];
                 self.close_stage(stage, now)?;
                 Ok(response)
             }
@@ -1894,6 +2467,14 @@ impl State {
             .context("invitation is closed")?;
         self.require_live(stage.reference.expires_ms, self.invite_now()?)?;
         if !stage.open() && !matches!(stage.phase, Phase::Declined | Phase::NeedsAdmin) {
+            return Ok(());
+        }
+        let decision = !stage.outbound
+            && stage.decision.is_some()
+            && matches!(stage.phase, Phase::Declined | Phase::NeedsAdmin);
+        if decision
+            && self.invitations.decline_tries(stage.group(), stage.offer()) >= DECLINE_RETRY_LIMIT
+        {
             return Ok(());
         }
         let pinned = self.contact(&stage.peer.node_id()) == Some(stage.peer);
@@ -1928,22 +2509,50 @@ impl State {
         };
         let kind = request.packet_kind;
         let peer = stage.peer.node_id();
-        let responses = if let Some(route) = route {
-            pace(&self.invitations.outbound_rate, peer)?;
-            self.exchange_invite(&stage, route, request).await?
+        let mut repeated = false;
+        let exchanged = if let Some(route) = route {
+            if decision {
+                pace(&self.invitations.decision_rate, peer)?;
+            } else {
+                repeated = self.invitations.begin_outbound_request(&stage, &request)?;
+            }
+            let exchanged = self.exchange_invite(&stage, route, request).await;
+            if decision {
+                // A cancelled exchange never reaches this line, so it is not a try.
+                self.invitations
+                    .count_decline_try(stage.group(), stage.offer());
+            }
+            exchanged
         } else {
             if pinned {
                 self.seek_group_adapter(peer).await;
             }
             match self.links.group_adapter(peer).filter(|_| pinned) {
                 Some((_, handle)) => {
-                    pace(&self.invitations.outbound_rate, peer)?;
-                    self.exchange_adapter_invite(handle, &stage, request)
-                        .await?
+                    if decision {
+                        pace(&self.invitations.decision_rate, peer)?;
+                    } else {
+                        repeated = self.invitations.begin_outbound_request(&stage, &request)?;
+                    }
+                    let exchanged = self.exchange_adapter_invite(handle, &stage, request).await;
+                    if decision {
+                        self.invitations
+                            .count_decline_try(stage.group(), stage.offer());
+                    }
+                    exchanged
                 }
                 // 5C (A8.1): no route and no adapter: the request goes over the internet, and
                 // its answer comes back as a separate packet.
                 None => return self.internet_invite_request(&stage, request).await,
+            }
+        };
+        let responses = match exchanged {
+            Ok(responses) => responses,
+            Err(error) => {
+                if !decision {
+                    self.invitations.record_outbound_small(peer);
+                }
+                return Err(error);
             }
         };
         self.invitations.lane(
@@ -1955,6 +2564,11 @@ impl State {
         if result.is_ok() {
             // A8.5: an answer on this lane ends the re-issue schedule too.
             self.invitations.clear_waiting(stage.group(), stage.offer());
+            if !decision {
+                self.invitations.record_outbound_progress(peer, repeated);
+            }
+        } else if !decision {
+            self.invitations.record_outbound_small(peer);
         }
         result
     }
@@ -2132,40 +2746,88 @@ impl State {
             _ => bail!("invitation response was incomplete"),
         }
         self.groups.admission.save_invitation_clock_floor(now)?;
-        if stage.open() {
+        let peer = stage.peer.node_id();
+        let saved = if stage.open() {
             self.save_stage(stage)
         } else {
             self.close_stage(stage, now)
+        };
+        if saved.is_ok() {
+            self.invitations
+                .exchange_succeeded(peer, kind == Kind::Fetch);
         }
+        saved
+    }
+
+    /// How long until the worker should wake for an early retry of a stage that has a live
+    /// nearby path. Stages without one (for example an internet wait) use the ordinary tick.
+    fn invitation_retry_wait(&self) -> Option<Duration> {
+        // Only open stages set an early retry wake. Closed decisions never cause an early
+        // wake-up by themselves (E-143).
+        let peers: Vec<PublicKey> = {
+            let stages = self.invitations.stages.lock().unwrap();
+            stages
+                .values()
+                .filter(|stage| stage.open() && stage.current_request().is_some())
+                .map(|stage| stage.peer)
+                .collect()
+        };
+        let mut earliest: Option<Duration> = None;
+        for peer in peers {
+            let id = peer.node_id();
+            if self.contact(&id) != Some(peer) || self.is_blocked(&id) {
+                continue;
+            }
+            if self.pinned_invite_route(peer).is_none() && self.links.group_adapter(id).is_none() {
+                continue;
+            }
+            if let Some(wait) = self.invitations.exchange_wait_for(id) {
+                earliest = Some(earliest.map_or(wait, |current: Duration| current.min(wait)));
+            }
+        }
+        earliest
     }
 
     pub(super) async fn invitation_worker(self: Arc<Self>) {
         if self.public_relay {
             return std::future::pending().await;
         }
-        let mut ticks = interval(SPACING);
-        ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        ticks.tick().await;
+        let mut open_changes = self.invitations.subscribe_open_changes();
+        let mut backoff = false;
         loop {
-            tokio::select! {
-                _ = ticks.tick() => {},
-                // The next scheduled pass should fall after the spacing of this exchange.
-                // Otherwise a quick Accept just after a Fetch can miss the next tick.
-                _ = self.invitations.adapter_ready.notified() => {
-                    ticks.reset();
-                },
+            if backoff {
+                // A failed pass waits the full SPACING; only a real open-stage change wakes
+                // it early (E-143 review).
+                tokio::select! {
+                    _ = sleep(SPACING) => {},
+                    _ = open_changes.changed() => {},
+                }
+            } else {
+                // Wake at the next early retry when one is sooner than the ordinary ten-second
+                // housekeeping pass; a link coming up or an open stage changing wakes us at
+                // once.
+                let wait = self
+                    .invitation_retry_wait()
+                    .map_or(SPACING, |wait| wait.clamp(MIN_RETRY_WAKE, SPACING));
+                tokio::select! {
+                    _ = sleep(wait) => {},
+                    _ = self.invitations.adapter_ready.notified() => {},
+                    _ = open_changes.changed() => {},
+                }
             }
-            self.invitation_pass().await;
+            backoff = !self.invitation_pass().await;
         }
     }
 
-    pub(super) async fn invitation_pass(&self) {
+    pub(super) async fn invitation_pass(&self) -> bool {
         if self.public_relay {
-            return;
+            return true;
         }
-        let stages = {
+        let now = {
             let _operation = self.invitations.operations.lock().await;
-            let Ok(now) = self.invite_now() else { return };
+            let Ok(now) = self.invite_now() else {
+                return false;
+            };
             let result = if self.invitations.stages.lock().unwrap().is_empty() {
                 Ok(())
             } else {
@@ -2177,30 +2839,98 @@ impl State {
             };
             if result.is_err() {
                 self.emit("group_invitations_error", json!({}));
-                return;
+                return false;
             }
-            self.invitations
-                .stages
-                .lock()
-                .unwrap()
-                .values()
-                .cloned()
-                .collect::<Vec<_>>()
+            now
         };
-        let closed = self
-            .invitations
-            .closed
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|stage| !stage.outbound && stage.decision.is_some())
-            .cloned()
-            .collect::<Vec<_>>();
-        for stage in stages.into_iter().chain(closed) {
-            let _ = self.poll_invitation(&stage).await;
+        // Subscribe before looking for closed work so a new offer saved at any point during
+        // this pass is noticed and cancels the closed exchange.
+        let mut open_changes = self.invitations.subscribe_open_changes();
+        let mut attempted = BTreeSet::new();
+        let mut closed_done = false;
+        loop {
+            // Open stages always go first: poll each one not yet tried in this pass, then look
+            // again so a stage that arrived or changed meanwhile is handled too.
+            let mut pending = Vec::new();
+            {
+                let stages = self.invitations.stages.lock().unwrap();
+                for stage in stages.values() {
+                    if stage.open()
+                        && stage.current_request().is_some()
+                        && !attempted.contains(&(stage.group(), stage.offer()))
+                    {
+                        pending.push(stage.clone());
+                    }
+                }
+            }
+            if !pending.is_empty() {
+                for stage in pending {
+                    attempted.insert((stage.group(), stage.offer()));
+                    let _ = self.poll_invitation(&stage).await;
+                }
+                continue;
+            }
+            if closed_done {
+                break;
+            }
+            // Only when no open stage has something to send now.
+            let open_wants = {
+                let stages = self.invitations.stages.lock().unwrap();
+                stages
+                    .values()
+                    .any(|stage| stage.open() && stage.current_request().is_some())
+            };
+            if open_wants {
+                break;
+            }
+            let closed = {
+                let closed = self.invitations.closed.lock().unwrap();
+                closed
+                    .values()
+                    .filter(|stage| {
+                        !stage.outbound
+                            && stage.decision.is_some()
+                            && matches!(stage.phase, Phase::Declined | Phase::NeedsAdmin)
+                            && stage.current_request().is_some()
+                            && stage.reference.expires_ms > now
+                            && self.invitations.decline_tries(stage.group(), stage.offer())
+                                < DECLINE_RETRY_LIMIT
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            if closed.is_empty() {
+                break;
+            }
+            // One closed decision per pass, in turn.
+            let stage = {
+                let mut cursor = self.invitations.closed_cursor.lock().unwrap();
+                let chosen = closed
+                    .iter()
+                    .find(|stage| cursor.is_none_or(|last| (stage.group(), stage.offer()) > last))
+                    .or_else(|| closed.first())
+                    .cloned();
+                if let Some(chosen) = &chosen {
+                    *cursor = Some((chosen.group(), chosen.offer()));
+                }
+                chosen
+            };
+            let Some(stage) = stage else { break };
+            closed_done = true;
+            // Give the closed turn up at once when an open stage changes. Dropping the exchange
+            // future releases `polls` and clears this exchange's `pending_reply`.
+            let _ = tokio::select! {
+                biased;
+                result = self.poll_invitation(&stage) => result,
+                _ = open_changes.changed() => Ok(()),
+            };
+            // Loop back to handle any new open stage before the pass ends; `closed_done` keeps
+            // this to one closed decision per pass.
+            continue;
         }
         // Tracks of stages that closed are no longer useful; do this with no lock held.
         self.invitations.trim_tracks();
+        true
     }
 }
 
@@ -2212,6 +2942,8 @@ mod several_tests;
 mod tests {
     use super::*;
     use crate::node::tests::invitation_test_support::*;
+    use crate::protected::{LinkContext, OutboundHandle, Queued};
+    use pathweft_core::link::LinkBinding;
 
     async fn owner(node: &Node, request: Request) -> Value {
         let response = node.request(request).await;
@@ -3239,14 +3971,13 @@ mod tests {
                 .expires_ms
                 < wall() + MAX_WAIT_MS
         );
-        recipient.node().state.invitation_pass().await;
-        assert_eq!(
-            recipient.node().state.invitations.get(group).unwrap().phase,
-            Phase::Collecting
-        );
-        advance_pacing(&admin, SPACING);
-        advance_pacing(&recipient, SPACING);
-        recipient.node().state.invitation_pass().await;
+        let started = Instant::now();
+        while recipient.node().state.invitations.get(group).unwrap().phase != Phase::Ready
+            && started.elapsed() < Duration::from_secs(3)
+        {
+            recipient.node().state.invitation_pass().await;
+            sleep(Duration::from_millis(5)).await;
+        }
         assert_eq!(
             recipient.node().state.invitations.get(group).unwrap().phase,
             Phase::Ready
@@ -3357,14 +4088,6 @@ mod tests {
                 })
                 .await
                 .ok
-        );
-        assert!(
-            recipient
-                .node()
-                .state
-                .poll_invitation(&incoming)
-                .await
-                .is_err()
         );
         stop(&mut recipient).await;
         let message = start_as_public_relay_error(&recipient).await;
@@ -3523,7 +4246,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .values()
-                .map(|rate| rate.0.len())
+                .map(|rate| rate.times.len())
                 .sum()
         };
         let before_pass = sent(&admin);
@@ -3531,6 +4254,16 @@ mod tests {
         advance_pacing(&recipient, SPACING);
         admin.node().state.invitation_pass().await;
         assert_eq!(sent(&admin), before_pass);
+        // Let the recipient finish its own Fetch of the first offer before the flood snapshot;
+        // the flood itself must write nothing.
+        let settled = Instant::now();
+        while phase_of(&recipient, group, offer) != Some(Phase::Ready) {
+            assert!(
+                settled.elapsed() < Duration::from_secs(3),
+                "the recipient never finished its first Fetch"
+            );
+            sleep(Duration::from_millis(10)).await;
+        }
 
         // A flood of offers from one contact is refused without any store write.
         let path = storage::state_path(&recipient.node().state.control_socket, ".groupstate.json")
@@ -3593,7 +4326,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn invitation_closed_list_overflow_saves_a_cutoff_for_unsolicited_offers() {
+    async fn closed_records_stay_until_expiry_and_prune_after_it() {
         let mut admin = Peer::new("admin");
         let mut recipient = Peer::new("recipient");
         start(&mut admin, &[&recipient], false).await;
@@ -3601,7 +4334,50 @@ mod tests {
         let state = &recipient.node().state;
         let now = state.invite_now().unwrap();
         let high = now + 3_600_000;
-        let close = |expires_ms| {
+        for index in 0..12_u64 {
+            assert!(
+                state
+                    .groups
+                    .admission
+                    .close_invitation(
+                        ClosedInvitation {
+                            group: Identity::generate().unwrap().id(),
+                            offer: Uuid::new_v4(),
+                            expires_ms: high + index,
+                            peer: None,
+                            decline_unsent: false,
+                        },
+                        now,
+                    )
+                    .unwrap()
+                    .is_none(),
+                "a closed record was dropped before its expiry"
+            );
+        }
+        assert_eq!(state.groups.admission.closed_invitations().len(), 12);
+        stop(&mut recipient).await;
+        start(&mut recipient, &[&admin], false).await;
+        let state = &recipient.node().state;
+        assert_eq!(state.groups.admission.closed_invitations().len(), 12);
+        // Expired closed records are pruned after their short grace; live ones stay as replay
+        // protection.
+        let now = high + crate::groups::CLOSED_RETENTION_MS + 3;
+        state.prune_closed_stages(now).unwrap();
+        let left = state.groups.admission.closed_invitations();
+        assert_eq!(left.len(), 8);
+        assert!(left.iter().all(|row| row.expires_ms > high + 3));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn closed_invitations_do_not_refuse_a_new_open_invitation() {
+        let mut admin = Peer::new("admin");
+        let mut recipient = Peer::new("recipient");
+        start(&mut admin, &[&recipient], false).await;
+        start(&mut recipient, &[&admin], false).await;
+        let state = &recipient.node().state;
+        let now = state.invite_now().unwrap();
+        let high = now + 2 * 60 * 60 * 1000;
+        for index in 0..MAX_INVITATIONS as u64 + 2 {
             state
                 .groups
                 .admission
@@ -3609,36 +4385,188 @@ mod tests {
                     ClosedInvitation {
                         group: Identity::generate().unwrap().id(),
                         offer: Uuid::new_v4(),
-                        expires_ms,
+                        expires_ms: high + index,
+                        peer: None,
+                        decline_unsent: false,
                     },
                     now,
                 )
-                .unwrap()
-        };
-        for index in 0..MAX_INVITATIONS as u64 {
-            assert!(close(high + index).is_none());
+                .unwrap();
         }
-        assert_eq!(state.groups.admission.closed_cutoff(), 0);
-        // The ninth entry pushes out the lowest expiry, which becomes the cutoff.
-        assert_eq!(close(high + 100).unwrap().expires_ms, high);
-        assert_eq!(state.groups.admission.closed_cutoff(), high);
-        // A later eviction raises it; a lower one never lowers it.
-        assert_eq!(close(high + 200).unwrap().expires_ms, high + 1);
-        assert_eq!(state.groups.admission.closed_cutoff(), high + 1);
-        assert_eq!(
-            state.groups.admission.closed_invitations().len(),
-            MAX_INVITATIONS
+        advance_pacing(&admin, SPACING);
+        advance_pacing(&recipient, SPACING);
+        let (group, offer, _) = stage_short(&admin, &recipient, Some(60_000)).await;
+        // A new offer with a shorter lifetime than the old closed entries must still be
+        // admitted, collected and kept open; closed history never blocks an open invitation.
+        assert!(
+            state.invitations.get(group).is_some(),
+            "new invitation was refused by closed history: refused {}",
+            state.invitations.refused.load(Ordering::Relaxed)
         );
-        stop(&mut recipient).await;
+        let incoming = state.invitations.get(group).unwrap();
+        assert_eq!(incoming.phase, Phase::Collecting);
+        advance_pacing(&admin, SPACING);
+        advance_pacing(&recipient, SPACING);
+        state.poll_invitation(&incoming).await.unwrap();
+        assert_eq!(
+            state.invitations.matching(group, offer).unwrap().phase,
+            Phase::Ready
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn closing_a_short_lived_invitation_keeps_its_closed_record() {
+        let mut admin = Peer::new("admin");
+        let mut recipient = Peer::new("recipient");
+        start(&mut admin, &[&recipient], false).await;
         start(&mut recipient, &[&admin], false).await;
         let state = &recipient.node().state;
-        assert_eq!(state.groups.admission.closed_cutoff(), high + 1);
+        let now = state.invite_now().unwrap();
+        let high = now + 2 * 60 * 60 * 1000;
+        for index in 0..MAX_INVITATIONS as u64 {
+            state
+                .groups
+                .admission
+                .close_invitation(
+                    ClosedInvitation {
+                        group: Identity::generate().unwrap().id(),
+                        offer: Uuid::new_v4(),
+                        expires_ms: high + index,
+                        peer: None,
+                        decline_unsent: false,
+                    },
+                    now,
+                )
+                .unwrap();
+        }
+        advance_pacing(&admin, SPACING);
+        advance_pacing(&recipient, SPACING);
+        let (group, offer, _) = stage_short(&admin, &recipient, Some(60_000)).await;
+        advance_pacing(&admin, SPACING);
+        advance_pacing(&recipient, SPACING);
+        owner(
+            recipient.node(),
+            Request::GroupInviteDecline { group, offer },
+        )
+        .await;
+        assert!(
+            state.is_closed(group, offer),
+            "the newly closed invitation evicted itself from closed history"
+        );
+    }
 
-        // An unsolicited offer that expires below the cutoff is refused with no store write.
-        let path = storage::state_path(&state.control_socket, ".groupstate.json").unwrap();
-        let before = fs::read(&path).unwrap();
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn closed_history_still_refuses_a_replayed_offer_after_many_closes() {
+        let mut admin = Peer::new("admin");
+        let mut recipient = Peer::new("recipient");
+        start(&mut admin, &[&recipient], false).await;
+        start(&mut recipient, &[&admin], false).await;
+        let (group, offer, _) = stage(&admin, &recipient, true).await;
+        let state = &recipient.node().state;
+        let replay = state.invitations.get(group).unwrap().signed_offer.unwrap();
+        let body = replay.verify(admin.key, recipient.key, None).unwrap();
+        let old_expiry = state.invitations.get(group).unwrap().reference.expires_ms;
+        advance_pacing(&admin, SPACING);
+        advance_pacing(&recipient, SPACING);
+        owner(
+            recipient.node(),
+            Request::GroupInviteDecline { group, offer },
+        )
+        .await;
+        let now = state.invite_now().unwrap();
+        for index in 0..MAX_INVITATIONS as u64 * 2 {
+            state
+                .groups
+                .admission
+                .close_invitation(
+                    ClosedInvitation {
+                        group: Identity::generate().unwrap().id(),
+                        offer: Uuid::new_v4(),
+                        expires_ms: old_expiry + 1000 + index,
+                        peer: None,
+                        decline_unsent: false,
+                    },
+                    now,
+                )
+                .unwrap();
+        }
+        assert!(state.is_closed(group, offer));
+        let error = state
+            .process_invitation(admin.key, replay, &body, internet::Lane::Nearby)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("closed"),
+            "replayed offer was not refused as closed: {error}"
+        );
+        assert_eq!(state.invitations.refused.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn closed_history_still_answers_a_repeated_accept_after_many_closes() {
+        let mut admin = Peer::new("admin");
+        let mut recipient = Peer::new("recipient");
+        start(&mut admin, &[&recipient], false).await;
+        start(&mut recipient, &[&admin], false).await;
         let group = create(admin.node()).await;
-        let low = owner(
+        let incoming = offer_again(&admin, &recipient, group, false).await;
+        let offer = incoming.offer();
+        assert_eq!(incoming.phase, Phase::Ready);
+        accept_offer(&admin, &recipient, group, offer).await;
+        let state = &recipient.node().state;
+        let closed = state.invitations.matching(group, offer).unwrap();
+        let body = closed.decision_body(recipient.key).unwrap();
+        let decision = state.sign_invite(&closed, Kind::Accept, &body).unwrap();
+        let admin_state = &admin.node().state;
+        let old_expiry = admin_state
+            .invitations
+            .matching(group, offer)
+            .unwrap()
+            .reference
+            .expires_ms;
+        let now = admin_state.invite_now().unwrap();
+        for index in 0..MAX_INVITATIONS as u64 * 2 {
+            admin_state
+                .groups
+                .admission
+                .close_invitation(
+                    ClosedInvitation {
+                        group: Identity::generate().unwrap().id(),
+                        offer: Uuid::new_v4(),
+                        expires_ms: old_expiry + 1000 + index,
+                        peer: None,
+                        decline_unsent: false,
+                    },
+                    now,
+                )
+                .unwrap();
+        }
+        if !admin_state.is_closed(group, offer) {
+            // What close_stage does when the store evicts a closed record.
+            admin_state
+                .invitations
+                .closed
+                .lock()
+                .unwrap()
+                .remove(&(group, offer));
+        }
+        assert!(admin_state.is_closed(group, offer));
+        advance_pacing(&admin, SPACING);
+        advance_pacing(&recipient, SPACING);
+        let answer = state
+            .exchange_invite(&closed, admin.addr, decision)
+            .await
+            .unwrap();
+        assert_eq!(answer[0].packet_kind, Kind::Published);
+    }
+
+    async fn stage_short(
+        admin: &Peer,
+        recipient: &Peer,
+        lifetime_ms: Option<u64>,
+    ) -> (NodeId, Uuid, String) {
+        let group = create(admin.node()).await;
+        let result = owner(
             admin.node(),
             Request::GroupInvite {
                 group,
@@ -3646,80 +4574,19 @@ mod tests {
                 contact: Some(recipient.id),
                 label: String::new(),
                 via: None,
-                lifetime_ms: Some(1_800_000),
+                lifetime_ms,
             },
         )
         .await;
-        assert!(state.invitations.get(group).is_none());
-        assert_eq!(fs::read(&path).unwrap(), before);
-        let counts = recipient.node().status()["group_invitations"].clone();
-        assert_eq!(counts["refused"], 1, "{counts}");
-        assert!(!counts.to_string().contains(&admin.id.to_string()));
-        assert!(
-            !counts
-                .to_string()
-                .contains(&hex::encode(admin.key.to_bytes()))
-        );
-
-        // The owner can still import it explicitly.
-        owner(
-            recipient.node(),
-            Request::GroupInviteImport {
-                reference: low["reference"].as_str().unwrap().to_owned(),
-                via: None,
-            },
+        (
+            group,
+            serde_json::from_value(result["offer"].clone()).unwrap(),
+            result["reference"].as_str().unwrap().to_owned(),
         )
-        .await;
-        let imported = state.invitations.get(group).unwrap();
-        assert!(!imported.unsolicited);
-
-        // The boundary: an expiry equal to the cutoff is refused, one above it is admitted.
-        let cutoff = state.groups.admission.closed_cutoff();
-        let template = imported.clone();
-        let candidate = |expires_ms| {
-            let mut other = template.clone();
-            other.reference.group = Identity::generate().unwrap().id();
-            other.reference.offer = Uuid::new_v4();
-            other.reference.expires_ms = expires_ms;
-            other.unsolicited = true;
-            other
-        };
-        let before = fs::read(&path).unwrap();
-        let error = state.reserve_stage(candidate(cutoff), now).unwrap_err();
-        assert!(error.to_string().contains("cutoff"), "{error}");
-        assert_eq!(fs::read(&path).unwrap(), before);
-        assert_eq!(recipient.node().status()["group_invitations"]["refused"], 2);
-        let edge = candidate(cutoff + 1);
-        let edge_group = edge.group();
-        let edge_offer = edge.offer();
-        state.reserve_stage(edge, now).unwrap();
-        state
-            .invitations
-            .stages
-            .lock()
-            .unwrap()
-            .remove(&(edge_group, edge_offer));
-        state
-            .groups
-            .admission
-            .release_invitation(edge_group, edge_offer)
-            .unwrap();
-        storage::remove_private_state(
-            &state.stage_path(edge_group).unwrap(),
-            state.identity.id(),
-            STAGE_BYTES,
-        )
-        .unwrap();
-
-        // A genuine new offer with a later expiry passes.
-        advance_pacing(&admin, SPACING);
-        advance_pacing(&recipient, SPACING);
-        let (later, _, _) = stage(&admin, &recipient, true).await;
-        assert!(state.invitations.get(later).unwrap().unsolicited);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn refused_unsolicited_offers_are_one_anonymous_number() {
+    async fn short_unsolicited_offers_are_admitted_after_many_closed_ones() {
         let mut admin = Peer::new("admin");
         let mut other = Peer::new("other");
         let mut recipient = Peer::new("recipient");
@@ -3738,14 +4605,14 @@ mod tests {
                         group: Identity::generate().unwrap().id(),
                         offer: Uuid::new_v4(),
                         expires_ms: high + index,
+                        peer: None,
+                        decline_unsent: false,
                     },
                     now,
                 )
                 .unwrap();
         }
-        assert!(state.groups.admission.closed_cutoff() > now + 1_800_000);
-        let path = storage::state_path(&state.control_socket, ".groupstate.json").unwrap();
-        let before = fs::read(&path).unwrap();
+        let mut groups = Vec::new();
         for sender in [&admin, &other] {
             let group = create(sender.node()).await;
             owner(
@@ -3760,15 +4627,14 @@ mod tests {
                 },
             )
             .await;
-            assert!(state.invitations.get(group).is_none());
+            assert!(state.invitations.get(group).is_some());
+            groups.push(group);
         }
-        // The refusals wrote nothing: the count is kept in memory only.
-        assert_eq!(fs::read(&path).unwrap(), before);
         let counts = recipient.node().status()["group_invitations"].clone();
         assert_eq!(
             counts,
-            json!({"inbound":0,"outbound":0,"closed":0,"unreadable":0,
-                "refused":2,"limit":MAX_INVITATIONS,"group_limit":MAX_GROUP_INVITATIONS,
+            json!({"inbound":2,"outbound":0,"closed":0,"unreadable":0,
+                "refused":0,"limit":MAX_INVITATIONS,"group_limit":MAX_GROUP_INVITATIONS,
                 "member_limit":MAX_MEMBERS})
         );
         for sender in [&admin, &other] {
@@ -3784,15 +4650,10 @@ mod tests {
             counts
         );
         let rows = owner(recipient.node(), Request::GroupInvitations).await;
-        assert_eq!(rows["invitations"], json!([]));
-        assert_eq!(rows["refused"], 2);
-        // A D-38 cutoff refusal is silent: no rejected counter, event or diagnostic.
+        assert_eq!(rows["invitations"].as_array().unwrap().len(), 2);
+        assert_eq!(rows["refused"], 0);
         assert_eq!(recipient.node().status()["rejected"], 0);
         assert!(events_named(&recipient, "rejected").is_empty());
-        // The in-memory count starts again at zero when the node restarts.
-        stop(&mut recipient).await;
-        start(&mut recipient, &[&admin, &other], false).await;
-        assert_eq!(recipient.node().status()["group_invitations"]["refused"], 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4036,24 +4897,23 @@ mod tests {
         .await;
         let incoming = &recipient.node().state;
         let pages = events.len().div_ceil(MAX_GROUP_EVENTS);
+        assert!(pages > 300, "not a long proof: {pages} pages");
         assert_eq!(incoming.invitations.get(group).unwrap().page, 1);
-        for page in 1..pages {
-            // At a full hourly window there is no progress until the oldest request ages out.
-            let elapsed = if page % crate::groups::BATCH_LIMIT == 0 {
-                HOUR
-            } else {
-                SPACING
-            };
-            advance_pacing(&admin, elapsed);
-            advance_pacing(&recipient, elapsed);
+        let started = Instant::now();
+        while incoming
+            .invitations
+            .in_group(group)
+            .into_iter()
+            .next()
+            .is_none_or(|stage| stage.phase != Phase::Ready)
+            && started.elapsed() < Duration::from_secs(30)
+        {
             incoming.invitation_pass().await;
-            let stage = incoming.invitations.get(group).unwrap();
-            assert_eq!(usize::from(stage.page), page + 1);
-            assert_eq!(stage.preview.is_some(), page + 1 == pages);
-            assert!(stage.signed_add.is_none());
+            sleep(Duration::from_millis(5)).await;
         }
         let staged = incoming.invitations.get(group).unwrap();
         assert_eq!(staged.phase, Phase::Ready);
+        assert!(staged.preview.is_some());
         assert_eq!(staged.proof.len(), events.len());
         assert!(!holds_signed_add(
             &staged,
@@ -4061,6 +4921,1381 @@ mod tests {
             &hex::encode(proposed.wire())
         ));
         assert!(staged.proof.len() >= RESTRICTION_RESERVE_START - MAX_GROUP_EVENTS);
+    }
+
+    fn phase_of(peer: &Peer, group: NodeId, offer: Uuid) -> Option<Phase> {
+        peer.node()
+            .state
+            .invitations
+            .matching(group, offer)
+            .map(|stage| stage.phase)
+    }
+
+    async fn wait_ready(peer: &Peer, group: NodeId, offer: Uuid, limit: Duration) -> Duration {
+        let started = Instant::now();
+        while started.elapsed() < limit {
+            if phase_of(peer, group, offer) == Some(Phase::Ready) {
+                return started.elapsed();
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        panic!(
+            "{} never reached ready for {offer}: {:?}",
+            peer.id,
+            phase_of(peer, group, offer)
+        );
+    }
+
+    /// E-143 goal: three old closed declines to a phone that does not answer must not hold
+    /// back the real Fetch of a new offer from the same contact.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn three_closed_declines_to_a_phone_that_does_not_answer_then_a_new_offer_is_ready_in_three_seconds()
+     {
+        let mut admin = Peer::new("silent-admin");
+        let mut recipient = Peer::new("silent-recipient");
+        start(&mut admin, &[&recipient], false).await;
+        start(&mut recipient, &[&admin], false).await;
+        for _ in 0..3 {
+            let old_group = create(admin.node()).await;
+            advance_pacing(&admin, SPACING);
+            advance_pacing(&recipient, SPACING);
+            let incoming = offer_again(&admin, &recipient, old_group, false).await;
+            assert_eq!(incoming.phase, Phase::Ready);
+            let old_offer = incoming.offer();
+            // The old inviter no longer knows this offer, so it stays silent on the decline.
+            admin
+                .node()
+                .state
+                .invitations
+                .stages
+                .lock()
+                .unwrap()
+                .remove(&(old_group, old_offer));
+            advance_pacing(&admin, SPACING);
+            advance_pacing(&recipient, SPACING);
+            owner(
+                recipient.node(),
+                Request::GroupInviteDecline {
+                    group: old_group,
+                    offer: old_offer,
+                },
+            )
+            .await;
+            let closed = recipient
+                .node()
+                .state
+                .invitations
+                .matching(old_group, old_offer)
+                .unwrap();
+            assert_eq!(closed.phase, Phase::Declined);
+            assert!(closed.decision.is_some());
+        }
+        let group = create(admin.node()).await;
+        let started = Instant::now();
+        let result = owner(
+            admin.node(),
+            Request::GroupInvite {
+                group,
+                contact: Some(recipient.id),
+                card: None,
+                label: String::new(),
+                via: None,
+                lifetime_ms: None,
+            },
+        )
+        .await;
+        let offer: Uuid = serde_json::from_value(result["offer"].clone()).unwrap();
+        let mut ready = false;
+        while started.elapsed() < Duration::from_secs(4) {
+            if phase_of(&recipient, group, offer) == Some(Phase::Ready) {
+                ready = true;
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        let took = started.elapsed();
+        assert!(ready, "the new offer never became ready: {took:?}");
+        assert!(took < Duration::from_secs(3), "new offer took {took:?}");
+        stop(&mut admin).await;
+        stop(&mut recipient).await;
+    }
+
+    /// E-143 goal: a new offer arriving while the worker is inside a closed decline exchange
+    /// cancels it at once and is collected without waiting for the closed turn to time out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_offer_arriving_in_the_middle_of_a_closed_decline_pass_is_ready_in_three_seconds() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut old = Peer::new("mid-old");
+        let mut recipient = Peer::new("mid-recipient");
+        let mut fresh = Peer::new("mid-fresh");
+        start_adapter(&mut old, &[&recipient], false).await;
+        start_adapter(&mut recipient, &[&old, &fresh], false).await;
+        start_adapter(&mut fresh, &[&recipient], false).await;
+        let old_state = old.node().state.clone();
+        let b_state = recipient.node().state.clone();
+        let fresh_state = fresh.node().state.clone();
+        let bind = |state: &Arc<State>, slot: &str, seed: u8| {
+            let (tx, rx) = mpsc::channel(64);
+            let handle = OutboundHandle::new(
+                state.links.next_link_id(),
+                None,
+                tx,
+                IO_TIMEOUT,
+                LinkContext::new(LinkBinding::for_test(seed)),
+            );
+            state
+                .links
+                .bind_adapter(slot.to_owned(), handle.clone())
+                .unwrap();
+            (handle, rx)
+        };
+        let slot_old = "127.0.0.1:48001";
+        let slot_b_old = "127.0.0.1:48002";
+        let slot_fresh = "127.0.0.1:48101";
+        let slot_b_fresh = "127.0.0.1:48102";
+        let (old_handle, mut old_rx) = bind(&old_state, slot_old, 101);
+        let (b_old_handle, mut b_old_rx) = bind(&b_state, slot_b_old, 101);
+        let (fresh_handle, mut fresh_rx) = bind(&fresh_state, slot_fresh, 102);
+        let (b_fresh_handle, mut b_fresh_rx) = bind(&b_state, slot_b_fresh, 102);
+        old_handle.context().confirm_contact(recipient.key).unwrap();
+        b_old_handle.context().confirm_contact(old.key).unwrap();
+        fresh_handle
+            .context()
+            .confirm_contact(recipient.key)
+            .unwrap();
+        b_fresh_handle.context().confirm_contact(fresh.key).unwrap();
+        let drop_b_to_old = Arc::new(AtomicBool::new(false));
+        let saw_b_to_old = Arc::new(AtomicBool::new(false));
+        let pump_old = {
+            let b_state = b_state.clone();
+            let b_old_handle = b_old_handle.clone();
+            tokio::spawn(async move {
+                while let Some(Queued::Frame { bytes, ack }) = old_rx.recv().await {
+                    let _ = ack.send(Ok(()));
+                    let _ = b_state.dispatch_adapter_frame(&bytes, &b_old_handle).await;
+                }
+            })
+        };
+        let pump_b_old = {
+            let old_state = old_state.clone();
+            let old_handle = old_handle.clone();
+            let drop_b_to_old = drop_b_to_old.clone();
+            let saw_b_to_old = saw_b_to_old.clone();
+            tokio::spawn(async move {
+                while let Some(Queued::Frame { bytes, ack }) = b_old_rx.recv().await {
+                    let _ = ack.send(Ok(()));
+                    if drop_b_to_old.load(Ordering::Relaxed)
+                        && bytes.starts_with(ADAPTER_PREFIX)
+                        && bytes.get(ADAPTER_PREFIX.len()) == Some(&0)
+                    {
+                        saw_b_to_old.store(true, Ordering::Relaxed);
+                        continue;
+                    }
+                    let _ = old_state.dispatch_adapter_frame(&bytes, &old_handle).await;
+                }
+            })
+        };
+        let pump_fresh = {
+            let b_state = b_state.clone();
+            let b_fresh_handle = b_fresh_handle.clone();
+            tokio::spawn(async move {
+                while let Some(Queued::Frame { bytes, ack }) = fresh_rx.recv().await {
+                    let _ = ack.send(Ok(()));
+                    let _ = b_state
+                        .dispatch_adapter_frame(&bytes, &b_fresh_handle)
+                        .await;
+                }
+            })
+        };
+        let pump_b_fresh = {
+            let fresh_state = fresh_state.clone();
+            let fresh_handle = fresh_handle.clone();
+            tokio::spawn(async move {
+                while let Some(Queued::Frame { bytes, ack }) = b_fresh_rx.recv().await {
+                    let _ = ack.send(Ok(()));
+                    let _ = fresh_state
+                        .dispatch_adapter_frame(&bytes, &fresh_handle)
+                        .await;
+                }
+            })
+        };
+        for _ in 0..3 {
+            let (group, offer, _) = stage(&old, &recipient, true).await;
+            wait_ready(&recipient, group, offer, Duration::from_secs(5)).await;
+            // The old inviter forgets this offer, so any early decline attempt stays unanswered.
+            old_state
+                .invitations
+                .stages
+                .lock()
+                .unwrap()
+                .remove(&(group, offer));
+            let now = b_state.invite_now().unwrap();
+            let mut closed = b_state.invitations.matching(group, offer).unwrap();
+            assert_eq!(closed.phase, Phase::Ready);
+            let body = closed.decision_body(recipient.key).unwrap();
+            let decision = b_state.sign_invite(&closed, Kind::Decline, &body).unwrap();
+            closed.decision = Some(decision);
+            closed.clear_proof(Phase::Declined);
+            b_state.close_stage(closed, now).unwrap();
+            sleep(Duration::from_millis(30)).await;
+        }
+        sleep(Duration::from_millis(100)).await;
+        b_state.invitations.advance_pacing_for_test(SPACING);
+        drop_b_to_old.store(true, Ordering::Relaxed);
+        b_state.invitations.adapter_ready.notify_one();
+        let started_wait = Instant::now();
+        while !saw_b_to_old.load(Ordering::Relaxed) {
+            assert!(
+                started_wait.elapsed() < Duration::from_secs(2),
+                "the worker never started its closed decline pass"
+            );
+            sleep(Duration::from_millis(10)).await;
+        }
+        let group = create(fresh.node()).await;
+        let started = Instant::now();
+        let result = owner(
+            fresh.node(),
+            Request::GroupInvite {
+                group,
+                contact: Some(recipient.id),
+                card: None,
+                label: String::new(),
+                via: None,
+                lifetime_ms: None,
+            },
+        )
+        .await;
+        let offer: Uuid = serde_json::from_value(result["offer"].clone()).unwrap();
+        let mut ready = false;
+        while started.elapsed() < Duration::from_secs(4) {
+            if phase_of(&recipient, group, offer) == Some(Phase::Ready) {
+                ready = true;
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        let took = started.elapsed();
+        assert!(ready, "the new offer never became ready: {took:?}");
+        assert!(took < Duration::from_secs(3), "new offer took {took:?}");
+        pump_old.abort();
+        pump_b_old.abort();
+        pump_fresh.abort();
+        pump_b_fresh.abort();
+        old_state.links.unbind_adapter(slot_old, old_handle.id());
+        b_state.links.unbind_adapter(slot_b_old, b_old_handle.id());
+        fresh_state
+            .links
+            .unbind_adapter(slot_fresh, fresh_handle.id());
+        b_state
+            .links
+            .unbind_adapter(slot_b_fresh, b_fresh_handle.id());
+        stop(&mut old).await;
+        stop(&mut recipient).await;
+        stop(&mut fresh).await;
+    }
+
+    /// E-143 goal: after the inviter forgot the group its outbound stage is Expired; a repeated
+    /// Decline from the pinned contact still gets one signed Closed answer and ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_repeated_decline_after_the_inviter_forgot_the_group_ends_after_one_answer() {
+        let mut admin = Peer::new("forget-admin");
+        let mut recipient = Peer::new("forget-recipient");
+        start(&mut admin, &[&recipient], false).await;
+        start(&mut recipient, &[&admin], false).await;
+        let group = create(admin.node()).await;
+        let incoming = offer_again(&admin, &recipient, group, false).await;
+        let offer = incoming.offer();
+        stop(&mut admin).await;
+        advance_pacing(&recipient, SPACING);
+        owner(
+            recipient.node(),
+            Request::GroupInviteDecline { group, offer },
+        )
+        .await;
+        start(&mut admin, &[&recipient], false).await;
+        owner(admin.node(), Request::GroupForget { group }).await;
+        assert_eq!(
+            admin
+                .node()
+                .state
+                .invitations
+                .matching(group, offer)
+                .unwrap()
+                .phase,
+            Phase::Expired
+        );
+        advance_pacing(&recipient, SPACING);
+        recipient.node().state.invitation_pass().await;
+        let closed = recipient
+            .node()
+            .state
+            .invitations
+            .matching(group, offer)
+            .unwrap();
+        assert_eq!(closed.phase, Phase::Declined);
+        assert!(
+            closed.decision.is_none(),
+            "the decline was not ended by the Closed answer"
+        );
+        stop(&mut admin).await;
+        stop(&mut recipient).await;
+    }
+
+    /// E-143 goal: a repeated Decline on a NeedsAdmin stage is answered NeedsAdmin again and
+    /// does not revoke the member even after another admin has appeared.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_repeated_decline_after_needs_admin_repeats_needs_admin_without_revoking() {
+        let mut admin = Peer::new("needs-admin");
+        let mut recipient = Peer::new("needs-recipient");
+        start(&mut admin, &[&recipient], false).await;
+        start(&mut recipient, &[&admin], false).await;
+        let group = create(admin.node()).await;
+        let incoming = offer_again(&admin, &recipient, group, false).await;
+        let offer = incoming.offer();
+        accept_offer(&admin, &recipient, group, offer).await;
+        owner(
+            admin.node(),
+            Request::GroupPromote {
+                group,
+                member: recipient.id,
+            },
+        )
+        .await;
+        owner(
+            admin.node(),
+            Request::GroupDemote {
+                group,
+                member: admin.id,
+            },
+        )
+        .await;
+        let log = owner(admin.node(), Request::GroupExport { group, start: 0 }).await;
+        let events: Vec<String> = serde_json::from_value(log["events"].clone()).unwrap();
+        owner(
+            recipient.node(),
+            Request::GroupIngest {
+                group,
+                contact: admin.id,
+                events: events[events.len().saturating_sub(2)..].to_vec(),
+            },
+        )
+        .await;
+        let b_state = &recipient.node().state;
+        let closed = b_state.invitations.matching(group, offer).unwrap();
+        assert_eq!(closed.phase, Phase::Joined);
+        let add = closed.add(recipient.key).unwrap();
+        let leave = Event::sign(
+            &recipient.node().state.identity,
+            *group.as_bytes(),
+            &[add],
+            pathweft_core::group::EventBody::Leave,
+        )
+        .unwrap();
+        let mut body = closed.decision_body(recipient.key).unwrap();
+        body.extend_from_slice(leave.wire());
+        let decision = b_state.sign_invite(&closed, Kind::Decline, &body).unwrap();
+        advance_pacing(&admin, SPACING);
+        advance_pacing(&recipient, SPACING);
+        let first = b_state
+            .exchange_invite(&closed, admin.addr, decision.clone())
+            .await
+            .unwrap();
+        assert_eq!(first[0].packet_kind, Kind::NeedsAdmin);
+        let admin_state = &admin.node().state;
+        assert_eq!(
+            admin_state
+                .invitations
+                .matching(group, offer)
+                .unwrap()
+                .phase,
+            Phase::NeedsAdmin
+        );
+        owner(
+            recipient.node(),
+            Request::GroupPromote {
+                group,
+                member: admin.id,
+            },
+        )
+        .await;
+        let log = owner(recipient.node(), Request::GroupExport { group, start: 0 }).await;
+        let events: Vec<String> = serde_json::from_value(log["events"].clone()).unwrap();
+        owner(
+            admin.node(),
+            Request::GroupIngest {
+                group,
+                contact: recipient.id,
+                events: events[events.len().saturating_sub(1)..].to_vec(),
+            },
+        )
+        .await;
+        let events_before =
+            owner(admin.node(), Request::GroupExport { group, start: 0 }).await["events"]
+                .as_array()
+                .unwrap()
+                .len();
+        advance_pacing(&admin, SPACING);
+        advance_pacing(&recipient, SPACING);
+        let second = b_state
+            .exchange_invite(&closed, admin.addr, decision)
+            .await
+            .unwrap();
+        assert_eq!(
+            second[0].packet_kind,
+            Kind::NeedsAdmin,
+            "a repeated NeedsAdmin decline was revoked instead of repeated"
+        );
+        let events_after =
+            owner(admin.node(), Request::GroupExport { group, start: 0 }).await["events"]
+                .as_array()
+                .unwrap()
+                .len();
+        assert_eq!(events_after, events_before, "the member was revoked again");
+        assert_eq!(
+            admin_state
+                .invitations
+                .matching(group, offer)
+                .unwrap()
+                .phase,
+            Phase::NeedsAdmin
+        );
+        stop(&mut admin).await;
+        stop(&mut recipient).await;
+    }
+
+    /// E-143 goal: the invited phone stops repeating a declined decision after six tries and
+    /// leaves its closed row as it is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_invited_phone_gives_up_a_decline_after_six_tries_and_keeps_the_closed_row() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut admin = Peer::new("giveup-admin");
+        let mut recipient = Peer::new("giveup-recipient");
+        start(&mut admin, &[&recipient], false).await;
+        start(&mut recipient, &[&admin], false).await;
+        let group = create(admin.node()).await;
+        let incoming = offer_again(&admin, &recipient, group, false).await;
+        let offer = incoming.offer();
+        stop(&mut admin).await;
+        let listener = tokio::net::TcpListener::bind(admin.addr).await.unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let accept = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        advance_pacing(&recipient, SPACING);
+        owner(
+            recipient.node(),
+            Request::GroupInviteDecline { group, offer },
+        )
+        .await;
+        for _ in 0..10 {
+            advance_pacing(&recipient, SPACING);
+            recipient.node().state.invitation_pass().await;
+        }
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            6,
+            "the invited phone did not stop after six decline tries"
+        );
+        let closed = recipient
+            .node()
+            .state
+            .invitations
+            .matching(group, offer)
+            .unwrap();
+        assert_eq!(closed.phase, Phase::Declined);
+        let rows = owner(recipient.node(), Request::GroupInvitations).await;
+        assert!(
+            rows["invitations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["offer"] == json!(offer.to_string())
+                    && row["phase"] == json!("declined")),
+            "the closed row disappeared"
+        );
+        accept.abort();
+        stop(&mut recipient).await;
+    }
+
+    /// E-143: a refused repeated Decline (unknown old offer on the inviter) stays silent and
+    /// does not spend the inviter's inbound allowance needed by a real Fetch for a new offer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn refused_declines_do_not_use_up_the_fetch_allowance_for_a_new_offer() {
+        let mut admin = Peer::new("allow-admin");
+        let mut recipient = Peer::new("allow-recipient");
+        start(&mut admin, &[&recipient], false).await;
+        start(&mut recipient, &[&admin], false).await;
+        let old_group = create(admin.node()).await;
+        let incoming = offer_again(&admin, &recipient, old_group, false).await;
+        let old_offer = incoming.offer();
+        stop(&mut admin).await;
+        advance_pacing(&recipient, SPACING);
+        owner(
+            recipient.node(),
+            Request::GroupInviteDecline {
+                group: old_group,
+                offer: old_offer,
+            },
+        )
+        .await;
+        start(&mut admin, &[&recipient], false).await;
+        // The inviter no longer knows the old offer at all, so the repeated declines are
+        // refused and it stays silent.
+        admin
+            .node()
+            .state
+            .invitations
+            .stages
+            .lock()
+            .unwrap()
+            .remove(&(old_group, old_offer));
+        for _ in 0..3 {
+            advance_pacing(&admin, SPACING);
+            advance_pacing(&recipient, SPACING);
+            recipient.node().state.invitation_pass().await;
+        }
+        let closed = recipient
+            .node()
+            .state
+            .invitations
+            .matching(old_group, old_offer)
+            .unwrap();
+        assert_eq!(closed.phase, Phase::Declined);
+        assert!(closed.decision.is_some());
+        sleep(Duration::from_millis(1_200)).await;
+        let group = create(admin.node()).await;
+        let started = Instant::now();
+        let result = owner(
+            admin.node(),
+            Request::GroupInvite {
+                group,
+                contact: Some(recipient.id),
+                card: None,
+                label: String::new(),
+                via: None,
+                lifetime_ms: None,
+            },
+        )
+        .await;
+        let offer: Uuid = serde_json::from_value(result["offer"].clone()).unwrap();
+        let mut ready = false;
+        while started.elapsed() < Duration::from_secs(4) {
+            if phase_of(&recipient, group, offer) == Some(Phase::Ready) {
+                ready = true;
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        let took = started.elapsed();
+        assert!(ready, "the new offer never became ready: {took:?}");
+        assert!(
+            took < Duration::from_secs(3),
+            "refused declines held back the real Fetch: {took:?}"
+        );
+        stop(&mut admin).await;
+        stop(&mut recipient).await;
+    }
+
+    /// E-143 review 1: after five earlier accepted requests from the same contact, a proof of
+    /// several pages still arrives promptly in real time, without moving the pacing clock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_proof_of_several_pages_arrives_in_real_time_after_five_earlier_requests() {
+        let mut admin = Peer::new("real-admin");
+        let mut recipient = Peer::new("real-recipient");
+        start(&mut admin, &[&recipient], false).await;
+        start(&mut recipient, &[&admin], false).await;
+        let group = create(admin.node()).await;
+        for _ in 0..7 {
+            let member = Identity::generate().unwrap();
+            admin
+                .node()
+                .state
+                .group_operation_raw(
+                    Some(group),
+                    Operation::Write(pathweft_core::group::EventBody::Add {
+                        identity: member.public_key(),
+                        replaces: None,
+                        label: String::new(),
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+        let state = admin.node().state.clone();
+        state.invitations.inbound_rate.lock().unwrap().insert(
+            recipient.id,
+            PageRate {
+                times: VecDeque::from([Instant::now()]),
+                attempts: 5,
+                ..Default::default()
+            },
+        );
+        let started = Instant::now();
+        let result = owner(
+            admin.node(),
+            Request::GroupInvite {
+                group,
+                contact: Some(recipient.id),
+                card: None,
+                label: String::new(),
+                via: None,
+                lifetime_ms: None,
+            },
+        )
+        .await;
+        let offer: Uuid = serde_json::from_value(result["offer"].clone()).unwrap();
+        let mut ready = false;
+        while started.elapsed() < Duration::from_secs(5) {
+            if phase_of(&recipient, group, offer) == Some(Phase::Ready) {
+                ready = true;
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        let took = started.elapsed();
+        assert!(ready, "the multi-page proof never became ready in {took:?}");
+        assert!(
+            took < Duration::from_secs(5),
+            "five earlier requests slowed the proof to {took:?}"
+        );
+        stop(&mut admin).await;
+        stop(&mut recipient).await;
+    }
+
+    /// E-143 review 1: the longest allowed proof (a near-full history) crosses all its pages in
+    /// one hour without waiting for the hourly window to clear.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_longest_allowed_proof_arrives_without_an_hourly_wait() {
+        use pathweft_core::group::{EventBody, RESTRICTION_RESERVE_START};
+
+        let mut admin = Peer::new("long-admin");
+        let mut recipient = Peer::new("long-recipient");
+        start(&mut admin, &[], false).await;
+        start(&mut recipient, &[], false).await;
+        let (group, _, reference) = stage(&admin, &recipient, false).await;
+        let state = &admin.node().state;
+        let mut outgoing = state.invitations.get(group).unwrap();
+        let create = Event::decode(&hex::decode(&outgoing.proof[0]).unwrap()).unwrap();
+        let mut events = vec![create];
+        let mut author = &*state.identity;
+        let admins: Vec<_> = (0..4).map(|_| Identity::generate().unwrap()).collect();
+        let mut append = |author: &Identity, body| {
+            let parent = events.last().unwrap().id();
+            events.push(Event::sign(author, *group.as_bytes(), &[parent], body).unwrap());
+        };
+        let add = |identity| EventBody::Add {
+            identity,
+            replaces: None,
+            label: String::new(),
+        };
+        for next in &admins {
+            append(author, add(next.public_key()));
+            append(author, EventBody::Promote(next.id()));
+            author = next;
+        }
+        for i in 0..(RESTRICTION_RESERVE_START - 9) / 2 {
+            let member = Identity::generate().unwrap();
+            append(&admins[i % admins.len()], add(member.public_key()));
+            append(&member, EventBody::Leave);
+        }
+        let proposed = Event::sign(
+            &state.identity,
+            *group.as_bytes(),
+            &[events.last().unwrap().id()],
+            add(recipient.key),
+        )
+        .unwrap();
+        outgoing.proof = events
+            .iter()
+            .map(|event| hex::encode(event.wire()))
+            .collect();
+        outgoing.signed_add = Some(hex::encode(proposed.wire()));
+        let mut body = outgoing.reference.expires_ms.to_be_bytes().to_vec();
+        body.extend_from_slice(&proposed.id());
+        body.extend_from_slice(proposed.message());
+        outgoing.signed_offer = Some(state.sign_invite(&outgoing, Kind::Offer, &body).unwrap());
+        state.save_stage(outgoing).unwrap();
+
+        owner(
+            recipient.node(),
+            Request::GroupInviteImport {
+                reference,
+                via: None,
+            },
+        )
+        .await;
+        let incoming = &recipient.node().state;
+        let pages = events.len().div_ceil(MAX_GROUP_EVENTS);
+        assert!(pages > 300, "not a long proof: {pages} pages");
+        assert_eq!(incoming.invitations.get(group).unwrap().page, 1);
+        let started = Instant::now();
+        while incoming
+            .invitations
+            .in_group(group)
+            .into_iter()
+            .next()
+            .is_none_or(|stage| stage.phase != Phase::Ready)
+            && started.elapsed() < Duration::from_secs(45)
+        {
+            incoming.invitation_pass().await;
+            sleep(Duration::from_millis(5)).await;
+        }
+        let staged = incoming
+            .invitations
+            .in_group(group)
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(staged.phase, Phase::Ready, "the long proof did not finish");
+        assert_eq!(staged.proof.len(), events.len());
+    }
+
+    /// E-143 review 2: a failed pass waits the full SPACING instead of spinning on a zero wait.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_failing_store_does_not_make_the_invitation_worker_spin() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut admin = Peer::new("spin-admin");
+        let recipient = Peer::new("spin-recipient");
+        start(&mut admin, &[&recipient], false).await;
+        let group = create(admin.node()).await;
+        let _result = owner(
+            admin.node(),
+            Request::GroupInvite {
+                group,
+                contact: Some(recipient.id),
+                card: None,
+                label: String::new(),
+                via: None,
+                lifetime_ms: None,
+            },
+        )
+        .await;
+        sleep(Duration::from_millis(30)).await;
+        let dir = admin
+            .node()
+            .state
+            .control_socket
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let state = &admin.node().state;
+        state.invitations.advance_pacing_for_test(SPACING);
+        let before = events_named(&admin, "group_invitations_error").len();
+        // Let the worker wake on the due retry with the store unwritable.
+        state.invitations.adapter_ready.notify_one();
+        sleep(Duration::from_millis(600)).await;
+        let during = events_named(&admin, "group_invitations_error").len() - before;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        stop(&mut admin).await;
+        assert!(
+            during <= 2,
+            "the worker spun on a failing store: {during} failed passes in 600 ms"
+        );
+    }
+
+    /// A contact on a live link that never answers: after the 64 repeats of an hour the worker
+    /// goes back to its ordinary tick instead of waking again and again without a wait.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_spent_repeat_allowance_gives_no_early_wake() {
+        let invitations = Invitations::new();
+        let peer = Identity::generate().unwrap().id();
+        let long_ago = Instant::now().checked_sub(SPACING * 2).unwrap();
+        invitations
+            .outbound_rate
+            .lock()
+            .unwrap()
+            .entry(peer)
+            .or_default()
+            .mark_attempt(long_ago);
+        for _ in 1..SMALL_REQUEST_LIMIT {
+            invitations.record_outbound_small(peer);
+        }
+        assert_eq!(
+            invitations.exchange_wait_for(peer),
+            Some(Duration::ZERO),
+            "a repeat is due while the allowance lasts"
+        );
+        invitations.record_outbound_small(peer);
+        assert_eq!(invitations.exchange_wait_for(peer), None);
+    }
+
+    /// E-143 review 3: once the invited phone has given up its decline, the link sends the one
+    /// link-up contact check and stops repeating it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_given_up_decline_stops_the_repeated_contact_checks() {
+        let admin = Peer::new("givenup-admin");
+        let mut recipient = Peer::new("givenup-recipient");
+        start_adapter(&mut recipient, &[&admin], false).await;
+        let state = recipient.node().state.clone();
+        let group = Identity::generate().unwrap().id();
+        let offer = Uuid::new_v4();
+        let now = state.invite_now().unwrap();
+        let decision = Invitation::sign(
+            &state.identity,
+            admin.key,
+            group,
+            offer,
+            Kind::Decline,
+            &[0; 64],
+            None,
+        )
+        .unwrap();
+        let closed = Stage {
+            version: storage::version::GROUP_INVITE_STAGE,
+            reference: InvitationReference {
+                inviter: admin.key,
+                group,
+                offer,
+                expires_ms: now + MAX_WAIT_MS,
+                route: None,
+            },
+            peer: admin.key,
+            outbound: false,
+            unsolicited: false,
+            phase: Phase::Declined,
+            signed_offer: None,
+            signed_add: None,
+            decision: Some(decision),
+            page: 0,
+            proof: Vec::new(),
+            preview: None,
+            internet_sent: false,
+        };
+        state.close_stage(closed, now).unwrap();
+        for _ in 0..DECLINE_RETRY_LIMIT {
+            state.invitations.count_decline_try(group, offer);
+        }
+        let slot = "127.0.0.1:48201";
+        let (tx, mut rx) = mpsc::channel(16);
+        let handle = OutboundHandle::new(
+            state.links.next_link_id(),
+            None,
+            tx,
+            IO_TIMEOUT,
+            LinkContext::new(LinkBinding::for_test(111)),
+        );
+        state
+            .links
+            .bind_adapter(slot.into(), handle.clone())
+            .unwrap();
+        let probes = Arc::new(Mutex::new(Vec::<Instant>::new()));
+        let seen = probes.clone();
+        let pump = tokio::spawn(async move {
+            while let Some(Queued::Frame { bytes, ack }) = rx.recv().await {
+                let _ = ack.send(Ok(()));
+                if bytes.starts_with(b"PGC1 ") {
+                    seen.lock().unwrap().push(Instant::now());
+                }
+            }
+        });
+        let greet = {
+            let state = state.clone();
+            let handle = handle.clone();
+            tokio::spawn(async move { state.greet_group_contacts(&handle).await })
+        };
+        let started = Instant::now();
+        while probes.lock().unwrap().is_empty() && started.elapsed() < Duration::from_secs(2) {
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !probes.lock().unwrap().is_empty(),
+            "the link-up check was not sent"
+        );
+        sleep(Duration::from_millis(1_300)).await;
+        let count = probes.lock().unwrap().len();
+        greet.abort();
+        pump.abort();
+        state.links.unbind_adapter(slot, handle.id());
+        stop(&mut recipient).await;
+        assert_eq!(
+            count, 1,
+            "the given-up decline kept repeating its contact check: {count} probes"
+        );
+    }
+
+    /// E-143 review 4: an adapter link that always takes 5 s still becomes ready because the
+    /// reply limit grows 2, 4, 8, 10 s with the attempts of the stage.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_adapter_link_that_always_takes_five_seconds_still_becomes_ready() {
+        let mut a = Peer::new("slow5-a");
+        let mut b = Peer::new("slow5-b");
+        start_adapter(&mut a, &[&b], false).await;
+        start_adapter(&mut b, &[&a], false).await;
+        let a_state = a.node().state.clone();
+        let b_state = b.node().state.clone();
+        let bind = |state: &Arc<State>, slot: &str, seed: u8| {
+            let (tx, rx) = mpsc::channel(64);
+            let handle = OutboundHandle::new(
+                state.links.next_link_id(),
+                None,
+                tx,
+                IO_TIMEOUT,
+                LinkContext::new(LinkBinding::for_test(seed)),
+            );
+            state
+                .links
+                .bind_adapter(slot.to_owned(), handle.clone())
+                .unwrap();
+            (handle, rx)
+        };
+        let slot_a = "127.0.0.1:48301";
+        let slot_b = "127.0.0.1:48302";
+        let (a_handle, mut a_rx) = bind(&a_state, slot_a, 121);
+        let (b_handle, mut b_rx) = bind(&b_state, slot_b, 121);
+        a_handle.context().confirm_contact(b.key).unwrap();
+        b_handle.context().confirm_contact(a.key).unwrap();
+        // Every frame from A to B arrives 5 s late, so every answer to B and every answer
+        // from B to A takes 5 s to arrive.
+        let pump_a = {
+            let b_state = b_state.clone();
+            let b_handle = b_handle.clone();
+            tokio::spawn(async move {
+                let mut delayed = tokio::task::JoinSet::new();
+                while let Some(Queued::Frame { bytes, ack }) = a_rx.recv().await {
+                    let _ = ack.send(Ok(()));
+                    let b_state = b_state.clone();
+                    let b_handle = b_handle.clone();
+                    delayed.spawn(async move {
+                        sleep(Duration::from_secs(5)).await;
+                        let _ = b_state.dispatch_adapter_frame(&bytes, &b_handle).await;
+                    });
+                    while delayed.try_join_next().is_some() {}
+                }
+            })
+        };
+        let pump_b = {
+            let a_state = a_state.clone();
+            let a_handle = a_handle.clone();
+            tokio::spawn(async move {
+                while let Some(Queued::Frame { bytes, ack }) = b_rx.recv().await {
+                    let _ = ack.send(Ok(()));
+                    let _ = a_state.dispatch_adapter_frame(&bytes, &a_handle).await;
+                }
+            })
+        };
+        let group = create(a.node()).await;
+        let started = Instant::now();
+        let _sent = owner(
+            a.node(),
+            Request::GroupInvite {
+                group,
+                contact: Some(b.id),
+                card: None,
+                label: String::new(),
+                via: None,
+                lifetime_ms: None,
+            },
+        )
+        .await;
+        let offer = a_state.invitations.get(group).unwrap().offer();
+        let mut ready = false;
+        while started.elapsed() < Duration::from_secs(30) {
+            if phase_of(&b, group, offer) == Some(Phase::Ready) {
+                ready = true;
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        let took = started.elapsed();
+        let final_phase = phase_of(&b, group, offer);
+        let debug = format!(
+            "phase={final_phase:?} a_sent={:?} b_sent={:?} a_attempts={:?} b_attempts={:?} a_stage={:?} b_stage={:?} a_out_rate={:?} b_out_rate={:?}",
+            a_state.invitations.outbound_sent.lock().unwrap(),
+            b_state.invitations.outbound_sent.lock().unwrap(),
+            a_state.invitations.adapter_reply_attempts.lock().unwrap(),
+            b_state.invitations.adapter_reply_attempts.lock().unwrap(),
+            a_state.invitations.in_group(group).first().map(|s| s.phase),
+            b_state.invitations.in_group(group).first().map(|s| s.phase),
+            a_state
+                .invitations
+                .outbound_rate
+                .lock()
+                .unwrap()
+                .get(&b.id)
+                .map(|r| (r.attempts, r.times.len(), r.last_attempt)),
+            b_state
+                .invitations
+                .outbound_rate
+                .lock()
+                .unwrap()
+                .get(&a.id)
+                .map(|r| (r.attempts, r.times.len(), r.last_attempt)),
+        );
+        pump_a.abort();
+        pump_b.abort();
+        a_state.links.unbind_adapter(slot_a, a_handle.id());
+        b_state.links.unbind_adapter(slot_b, b_handle.id());
+        stop(&mut a).await;
+        stop(&mut b).await;
+        assert!(
+            ready,
+            "the 5 s link never finished the invitation: {took:?}; {debug}"
+        );
+    }
+
+    /// E-143 review 5: a closed offer must not become new again when the clock jumped
+    /// forward to prune it and later back, also across a restart.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_closed_offer_stays_refused_after_a_forward_clock_prune_and_restart() {
+        let mut admin = Peer::new("clock-admin");
+        let mut recipient = Peer::new("clock-recipient");
+        start(&mut admin, &[&recipient], false).await;
+        start(&mut recipient, &[&admin], false).await;
+        let (group, offer, _) = stage_short(&admin, &recipient, Some(60_000)).await;
+        let state = &recipient.node().state;
+        let incoming = state.invitations.get(group).unwrap();
+        advance_pacing(&admin, SPACING);
+        advance_pacing(&recipient, SPACING);
+        state.poll_invitation(&incoming).await.unwrap();
+        let ready = state.invitations.matching(group, offer).unwrap();
+        assert_eq!(ready.phase, Phase::Ready);
+        let replay = ready.signed_offer.clone().unwrap();
+        let body = replay.verify(admin.key, recipient.key, None).unwrap();
+        advance_pacing(&admin, SPACING);
+        advance_pacing(&recipient, SPACING);
+        owner(
+            recipient.node(),
+            Request::GroupInviteDecline { group, offer },
+        )
+        .await;
+        let closed = state.invitations.matching(group, offer).unwrap();
+        assert_eq!(closed.phase, Phase::Declined);
+        let forward = closed.reference.expires_ms + crate::groups::CLOSED_RETENTION_MS + 1_000;
+        state.prune_closed_stages(forward).unwrap();
+        assert!(state.groups.admission.closed_invitations().is_empty());
+        assert!(
+            state.groups.admission.invitation_clock_floor() >= forward,
+            "pruning at a forward clock did not raise the clock floor"
+        );
+        stop(&mut recipient).await;
+        start(&mut recipient, &[&admin], false).await;
+        let state = &recipient.node().state;
+        assert!(
+            state
+                .process_invitation(admin.key, replay, &body, internet::Lane::Nearby)
+                .await
+                .is_err(),
+            "the pruned closed offer was accepted again after the clock went back"
+        );
+        assert!(state.invitations.get(group).is_none());
+    }
+
+    /// E-143 review 6: a repeated decline with a signed leave on a Stale or Expired stage
+    /// runs the normal InviteRevoke and removes the member.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_repeated_decline_with_a_leave_removes_a_member_from_stale_or_expired_stage() {
+        for phase in [Phase::Stale, Phase::Expired] {
+            let label = format!("leave-{phase:?}");
+            let mut admin = Peer::new(&format!("{label}-admin"));
+            let mut recipient = Peer::new(&format!("{label}-recipient"));
+            start(&mut admin, &[&recipient], false).await;
+            start(&mut recipient, &[&admin], false).await;
+            let group = create(admin.node()).await;
+            let incoming = offer_again(&admin, &recipient, group, false).await;
+            let offer = incoming.offer();
+            assert_eq!(incoming.phase, Phase::Ready);
+            accept_offer(&admin, &recipient, group, offer).await;
+            let admin_state = &admin.node().state;
+            let recipient_state = &recipient.node().state;
+            let mut closed = admin_state.invitations.matching(group, offer).unwrap();
+            assert_eq!(closed.phase, Phase::Published);
+            closed.phase = phase;
+            let now = admin_state.invite_now().unwrap();
+            admin_state.close_stage(closed, now).unwrap();
+            assert!(
+                admin_state
+                    .groups
+                    .group_members(group)
+                    .unwrap()
+                    .contains(&recipient.id)
+            );
+            let recipient_closed = recipient_state.invitations.matching(group, offer).unwrap();
+            let add = recipient_closed.add(recipient.key).unwrap();
+            let leave = Event::sign(
+                &recipient_state.identity,
+                *group.as_bytes(),
+                &[add],
+                pathweft_core::group::EventBody::Leave,
+            )
+            .unwrap();
+            let mut body = recipient_closed.decision_body(recipient.key).unwrap();
+            body.extend_from_slice(leave.wire());
+            let decision = recipient_state
+                .sign_invite(&recipient_closed, Kind::Decline, &body)
+                .unwrap();
+            advance_pacing(&admin, SPACING);
+            advance_pacing(&recipient, SPACING);
+            let answer = recipient_state
+                .exchange_invite(&recipient_closed, admin.addr, decision)
+                .await
+                .unwrap();
+            assert_eq!(answer[0].packet_kind, Kind::Closed, "{phase:?}");
+            assert!(
+                !admin_state
+                    .groups
+                    .group_members(group)
+                    .unwrap()
+                    .contains(&recipient.id),
+                "{phase:?}: the member stayed listed after a repeated decline with a leave"
+            );
+            stop(&mut admin).await;
+            stop(&mut recipient).await;
+        }
+    }
+
+    /// E-143 review 7: a request refused by the final pace in answer_invite counts as a failure.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_request_refused_by_the_final_pace_counts_as_inbound_failure() {
+        let mut admin = Peer::new("pace-admin");
+        let mut recipient = Peer::new("pace-recipient");
+        start(&mut admin, &[&recipient], false).await;
+        start(&mut recipient, &[&admin], false).await;
+        let group = create(admin.node()).await;
+        let incoming = offer_again(&admin, &recipient, group, false).await;
+        let offer = incoming.offer();
+        assert_eq!(incoming.phase, Phase::Ready);
+        let state = &recipient.node().state;
+        let closed = state.invitations.matching(group, offer).unwrap();
+        let body = closed.decision_body(recipient.key).unwrap();
+        let request = state.sign_invite(&closed, Kind::Accept, &body).unwrap();
+        let admin_state = &admin.node().state;
+        // The link proof passes through the small allowance, but the final non-Fetch
+        // request pace refuses it.
+        admin_state.invitations.inbound_rate.lock().unwrap().insert(
+            recipient.id,
+            PageRate {
+                times: VecDeque::from([Instant::now()]),
+                attempts: 1,
+                ..Default::default()
+            },
+        );
+        assert!(
+            state
+                .exchange_invite(&closed, admin.addr, request)
+                .await
+                .is_err()
+        );
+        let failures = admin_state
+            .invitations
+            .inbound_failed
+            .lock()
+            .unwrap()
+            .get(&recipient.id)
+            .map_or(0, |rate| rate.times.len());
+        assert_eq!(
+            failures, 1,
+            "the final pace refusal was not counted as a failure"
+        );
+    }
+
+    /// E-143 review 8: a closed decline cancelled by a new offer does not count as a try.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_decline_cancelled_by_a_new_offer_does_not_count_as_a_try() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut old = Peer::new("cancel-old");
+        let mut recipient = Peer::new("cancel-recipient");
+        let mut fresh = Peer::new("cancel-fresh");
+        start(&mut old, &[&recipient], false).await;
+        start(&mut recipient, &[&old, &fresh], false).await;
+        start(&mut fresh, &[&recipient], false).await;
+        let group = create(old.node()).await;
+        let incoming = offer_again(&old, &recipient, group, false).await;
+        let offer = incoming.offer();
+        assert_eq!(incoming.phase, Phase::Ready);
+        stop(&mut old).await;
+        let listener = tokio::net::TcpListener::bind(old.addr).await.unwrap();
+        let accepted = Arc::new(AtomicBool::new(false));
+        let seen = accepted.clone();
+        let hold = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                seen.store(true, Ordering::SeqCst);
+                sleep(Duration::from_secs(30)).await;
+                drop(stream);
+            }
+        });
+        let state = recipient.node().state.clone();
+        let now = state.invite_now().unwrap();
+        let mut closed = state.invitations.matching(group, offer).unwrap();
+        let body = closed.decision_body(recipient.key).unwrap();
+        closed.decision = Some(state.sign_invite(&closed, Kind::Decline, &body).unwrap());
+        closed.clear_proof(Phase::Declined);
+        state.close_stage(closed, now).unwrap();
+        state.invitations.advance_pacing_for_test(SPACING);
+        let pass = {
+            let state = state.clone();
+            tokio::spawn(async move { state.invitation_pass().await })
+        };
+        let started = Instant::now();
+        while !accepted.load(Ordering::SeqCst) {
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "the closed decline exchange never started"
+            );
+            sleep(Duration::from_millis(10)).await;
+        }
+        let fresh_group = create(fresh.node()).await;
+        owner(
+            fresh.node(),
+            Request::GroupInvite {
+                group: fresh_group,
+                contact: Some(recipient.id),
+                card: None,
+                label: String::new(),
+                via: None,
+                lifetime_ms: None,
+            },
+        )
+        .await;
+        let _ = timeout(Duration::from_secs(3), pass).await;
+        assert_eq!(
+            state.invitations.decline_tries(group, offer),
+            0,
+            "a decline cancelled by a new offer counted as a try"
+        );
+        hold.abort();
+        stop(&mut recipient).await;
+        stop(&mut fresh).await;
+    }
+
+    /// E-143 review 10: a repeated decline from the exact invited key who is not a pinned
+    /// contact is still answered Closed; unknown offers and strangers stay silent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_repeated_decline_from_a_non_pinned_invitee_is_answered() {
+        let mut admin = Peer::new("np-admin");
+        let mut recipient = Peer::new("np-recipient");
+        let mut stranger = Peer::new("np-stranger");
+        start(&mut admin, &[], false).await;
+        start(&mut recipient, &[], false).await;
+        start(&mut stranger, &[], false).await;
+        let (group, offer, reference) = stage(&admin, &recipient, false).await;
+        owner(
+            recipient.node(),
+            Request::GroupInviteImport {
+                reference,
+                via: None,
+            },
+        )
+        .await;
+        let recipient_state = &recipient.node().state;
+        let incoming = recipient_state.invitations.get(group).unwrap();
+        assert_eq!(incoming.phase, Phase::Ready);
+        advance_pacing(&admin, SPACING);
+        advance_pacing(&recipient, SPACING);
+        owner(
+            recipient.node(),
+            Request::GroupInviteDecline { group, offer },
+        )
+        .await;
+        let recipient_closed = recipient_state.invitations.matching(group, offer).unwrap();
+        assert_eq!(recipient_closed.phase, Phase::Declined);
+        let admin_state = &admin.node().state;
+        assert_eq!(
+            admin_state
+                .invitations
+                .matching(group, offer)
+                .unwrap()
+                .phase,
+            Phase::Declined
+        );
+        assert!(admin_state.contact(&recipient.id).is_none());
+        let body = recipient_closed.decision_body(recipient.key).unwrap();
+        let decision = recipient_state
+            .sign_invite(&recipient_closed, Kind::Decline, &body)
+            .unwrap();
+        advance_pacing(&admin, SPACING);
+        advance_pacing(&recipient, SPACING);
+        let answer = recipient_state
+            .exchange_invite(&recipient_closed, admin.addr, decision)
+            .await
+            .unwrap();
+        assert_eq!(answer[0].packet_kind, Kind::Closed);
+        // An unknown offer from the same invited key stays silent.
+        let mut unknown = recipient_closed.clone();
+        unknown.reference.offer = Uuid::new_v4();
+        let body = unknown.decision_body(recipient.key).unwrap();
+        let request = recipient_state
+            .sign_invite(&unknown, Kind::Decline, &body)
+            .unwrap();
+        advance_pacing(&admin, SPACING);
+        advance_pacing(&recipient, SPACING);
+        assert!(
+            recipient_state
+                .exchange_invite(&unknown, admin.addr, request)
+                .await
+                .is_err()
+        );
+        // A stranger stays silent even for the real group and offer.
+        let mut stranger_stage = recipient_closed.clone();
+        stranger_stage.peer = admin.key;
+        stranger_stage.reference.inviter = admin.key;
+        let request = stranger
+            .node()
+            .state
+            .sign_invite(&stranger_stage, Kind::Decline, &[0; 64])
+            .unwrap();
+        advance_pacing(&admin, SPACING);
+        advance_pacing(&recipient, SPACING);
+        assert!(
+            stranger
+                .node()
+                .state
+                .exchange_invite(&stranger_stage, admin.addr, request)
+                .await
+                .is_err()
+        );
+        stop(&mut admin).await;
+        stop(&mut recipient).await;
+        stop(&mut stranger).await;
+    }
+
+    /// E-143 review 11: adapter invitations are ignored with discovery off and on links
+    /// whose handshake already proved an identity, as contact probes are.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn adapter_invitation_ignores_disabled_discovery_and_protected_links() {
+        let mut admin = Peer::new("guard-admin");
+        start(&mut admin, &[], false).await;
+        let mut off = Peer::new("guard-off");
+        start(&mut off, &[], false).await;
+        let off_state = off.node().state.clone();
+        let (tx, _rx) = mpsc::channel(4);
+        let handle = OutboundHandle::new(
+            off_state.links.next_link_id(),
+            None,
+            tx,
+            IO_TIMEOUT,
+            LinkContext::new_with_peer(LinkBinding::for_test(131), None),
+        );
+        assert!(
+            off_state
+                .adapter_invitation(&handle, b"short")
+                .await
+                .is_ok(),
+            "an adapter invitation was handled with discovery off"
+        );
+        stop(&mut off).await;
+
+        let mut on = Peer::new("guard-on");
+        start_adapter(&mut on, &[], false).await;
+        let on_state = on.node().state.clone();
+        let (tx, _rx) = mpsc::channel(4);
+        let handle = OutboundHandle::new(
+            on_state.links.next_link_id(),
+            Some(admin.key),
+            tx,
+            IO_TIMEOUT,
+            LinkContext::new_with_peer(LinkBinding::for_test(132), Some(admin.key)),
+        );
+        assert!(
+            on_state.adapter_invitation(&handle, b"short").await.is_ok(),
+            "an adapter invitation was handled on a link with a handshake identity"
+        );
+        stop(&mut on).await;
+        stop(&mut admin).await;
     }
 
     #[test]

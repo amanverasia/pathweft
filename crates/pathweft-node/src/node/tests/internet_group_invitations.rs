@@ -480,14 +480,15 @@ async fn a_replayed_request_gets_no_reply() {
 }
 
 #[tokio::test]
-async fn the_sixty_fifth_internet_request_in_an_hour_gets_no_reply() {
+async fn the_sixty_fifth_repeated_internet_request_in_an_hour_gets_no_reply() {
     let _serial = SERIAL.lock().await;
     let (a, b, group, mut sa, mut sb) = setup().await;
     let offer = invite(&a, &b, group).await;
     assert_eq!(pump(&a, &b).await, vec![0]);
-    // Back to back, with no later(): a relay may deliver a batch at once after an offline
-    // phone, so the ten-second spacing does not apply over the internet.
-    for request in 0..64 {
+    // The first Fetch is honest progress; repeated requests for the same page use the small
+    // bound of 64 an hour (E-143 review). Back to back, with no later(): a relay may deliver a
+    // batch at once after an offline phone, so the ten-second spacing does not apply.
+    for request in 0..65 {
         assert_eq!(
             a.node()
                 .state
@@ -499,7 +500,8 @@ async fn the_sixty_fifth_internet_request_in_an_hour_gets_no_reply() {
             "request {request}"
         );
     }
-    // The sixty-fifth in the hour is just as valid and still gets nothing.
+    // The sixty-fifth repeat (after the honest first page) is just as valid and still gets
+    // nothing.
     assert!(
         a.node()
             .state

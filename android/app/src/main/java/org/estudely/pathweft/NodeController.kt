@@ -49,7 +49,7 @@ object NodeController {
 
     private val chats by lazy {
         ChatCenter(app, { native("personal_messages") }, { chatRequest(it) },
-            { native("request", JSONObject().put("command", "group_invitations")) },
+            { invitationsWithInviter() },
             photoArrivals = PhotoArrivalStore(app), blockedIds = { blockedNodeIds() },
             photoCaption = { key, itemId ->
                 // Cold start: captions live in memory only, so read the newest item rows once for a preview.
@@ -1439,6 +1439,50 @@ object NodeController {
     }
 
     /**
+     * `group_invitations` with the inviter's node ID and verification code filled in: a row names the inviter by public
+     * key, and the bridge's `contact_parse` gives the rest for the Groups page and for invitation names (E-141).
+     */
+    private fun invitationsWithInviter(): JSONObject {
+        val reply = native("request", JSONObject().put("command", "group_invitations"))
+        if (!reply.optBoolean("ok")) return reply
+        val rows = reply.getJSONObject("result").optJSONArray("invitations") ?: return reply
+        for (index in 0 until rows.length()) {
+            val row = rows.getJSONObject(index)
+            if (row.optString("inviter_id").isNotEmpty()) continue
+            val parsed = native("contact_parse", JSONObject().put("peer", row.optString("peer")))
+            if (parsed.optBoolean("ok")) {
+                val who = parsed.getJSONObject("result")
+                row.put("inviter_id", who.optString("id")).put("inviter_code", who.optString("code"))
+            }
+        }
+        return reply
+    }
+
+    /**
+     * Claimed names the node already holds for people who are not saved contacts, by their public key: pairing rows
+     * still open or saved with a claim. The invitation review window uses one when the inviter is not a contact.
+     */
+    private fun claimedNamesByKey(): JSONObject {
+        val out = JSONObject()
+        val reply = runCatching { native("pair_status", JSONObject().put("qr_visible", false)) }.getOrNull() ?: return out
+        if (!reply.optBoolean("ok")) return out
+        val status = reply.optJSONObject("result")?.let(PairStatus::parse) ?: return out
+        fun add(publicKey: String?, name: String?) {
+            val key = publicKey?.takeIf { it.isNotEmpty() } ?: return
+            val clean = name?.let { FeedText.clean(it, GroupsUse.NAME_CAP) }?.takeIf { it.isNotEmpty() } ?: return
+            if (!out.has(key)) out.put(key, clean)
+        }
+        status.incoming?.let { add(it.publicKey, it.name) }
+        status.outgoing?.let { add(it.publicKey, it.name) }
+        status.completed.forEach { add(it.publicKey, it.name) }
+        status.finishing.forEach { add(it.publicKey, it.name) }
+        status.oneSided.forEach { add(it.publicKey, it.name) }
+        status.finishingInternet.forEach { add(it.publicKey, it.name) }
+        status.savedNames.forEach { add(it.publicKey, it.name) }
+        return out
+    }
+
+    /**
      * Everything the Groups screen needs, in one worker task (a screen of calls could overflow the worker's queue):
      * the node's group list (rows carry the signed name, pending key-change count and missing count), the group
      * places and invitation counts including the refused-offer count, and the invitations with their add event ID,
@@ -1453,22 +1497,14 @@ object NodeController {
         val statusResult = status.optJSONObject("result")
         val network = statusResult?.optJSONObject("group_network")
         val invitations = JSONArray()
-        val inviteReply = native("request", JSONObject().put("command", "group_invitations"))
+        val inviteReply = invitationsWithInviter()
         val invited = if (inviteReply.optBoolean("ok")) inviteReply.getJSONObject("result").optJSONArray("invitations") else null
-        for (index in 0 until (invited?.length() ?: 0)) {
-            val row = invited!!.getJSONObject(index)
-            // The row names the inviter by public key; the node ID and the verification code come from the bridge.
-            val parsed = native("contact_parse", JSONObject().put("peer", row.optString("peer")))
-            if (parsed.optBoolean("ok")) {
-                val who = parsed.getJSONObject("result")
-                row.put("inviter_id", who.optString("id")).put("inviter_code", who.optString("code"))
-            }
-            invitations.put(row)
-        }
+        for (index in 0 until (invited?.length() ?: 0)) invitations.put(invited!!.getJSONObject(index))
         val result = JSONObject().put("groups", groups).put("invitations", invitations)
             .put("more_not_shown", listed.optBoolean("more_not_shown"))
             .put("capacity", network?.optJSONObject("capacity") ?: JSONObject.NULL)
             .put("groups_checked", network?.optInt("groups_checked") ?: JSONObject.NULL)
+            .put("claimed_names", claimedNamesByKey())
         statusResult?.optJSONObject("group_invitations")?.let { counts ->
             if (counts.has("refused")) result.put("refused", counts.optInt("refused"))
         }

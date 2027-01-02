@@ -208,7 +208,10 @@ async fn the_node_status_counts_groups_gaps_and_missing_routes_once_each() {
     assert_eq!(network["capacity"]["group_places"]["used"], 3, "{network}");
     assert_eq!(network["capacity"]["group_places"]["limit"], 16);
     assert_eq!(network["capacity"]["pending_invitations"]["used"], 0);
-    assert_eq!(network["capacity"]["closed_invitations"]["limit"], 8);
+    assert_eq!(
+        network["capacity"]["closed_invitations"]["limit"],
+        crate::groups::MAX_CLOSED_INVITATIONS
+    );
     assert_eq!(network["invitations"]["inbound"], 0);
     // The pinned contact is a member of both readable groups and has no route to them.
     assert_eq!(network["members_without_route"], 2, "{network}");

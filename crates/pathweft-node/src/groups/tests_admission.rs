@@ -1,7 +1,10 @@
 //! E-7 part 2c, steps 1 and 2: group-file admission, the private store, the public-relay refusal
 //! and the owner's key decisions.
 
-use super::admission::{ClosedInvitation, MAX_GROUP_FILES, MAX_GROUP_INVITATIONS, store_path};
+use super::admission::{
+    ClosedInvitation, MAX_CLOSED_INVITATIONS_PER_CONTACT, MAX_GROUP_FILES, MAX_GROUP_INVITATIONS,
+    store_path,
+};
 use super::*;
 use pathweft_core::group::Role;
 
@@ -2508,6 +2511,8 @@ fn further_invitations_of_a_group_are_optional_entries_counted_and_released_by_o
                 group: id(1),
                 offer: offers[0],
                 expires_ms: 9,
+                peer: None,
+                decline_unsent: false,
             },
             1,
         )
@@ -2636,7 +2641,7 @@ fn capacity_counts_each_group_id_once_and_shows_real_use_over_the_limit() {
     );
     assert_eq!(
         capacity["closed_invitations"],
-        json!({"used": 0, "limit": 8})
+        json!({"used": 0, "limit": MAX_CLOSED_INVITATIONS})
     );
     // An outbound invitation for a group already held takes no second place.
     admission
@@ -2667,6 +2672,8 @@ fn capacity_counts_each_group_id_once_and_shows_real_use_over_the_limit() {
                 group: id_of([50; 32]),
                 offer: Uuid::new_v4(),
                 expires_ms: 99,
+                peer: None,
+                decline_unsent: false,
             },
             11,
         )
@@ -2686,6 +2693,73 @@ fn capacity_counts_each_group_id_once_and_shows_real_use_over_the_limit() {
     let capacity = admission.capacity();
     assert_eq!(used(&capacity, "pending_invitations"), 1);
     assert_eq!(used(&capacity, "closed_invitations"), 1);
+}
+
+#[test]
+fn closed_invitations_keep_128_per_contact_and_evict_unsent_declines_last() {
+    let marker = |group, expires_ms, peer, decline_unsent| ClosedInvitation {
+        group,
+        offer: Uuid::new_v4(),
+        expires_ms,
+        peer: Some(peer),
+        decline_unsent,
+    };
+    let dir = Dir::new();
+    let owner = identity(1);
+    let held = Arc::new(Mutex::new(HashSet::new()));
+    let admission = Admission::open(&dir.control(), owner.id(), Arc::clone(&held)).unwrap();
+    let group = id_of([1; 32]);
+    let contact = identity(2).id();
+    let other = identity(3).id();
+    let older_other = marker(group, 500, other, false);
+    admission.close_invitation(older_other, 1).unwrap();
+    let mut offers = Vec::new();
+    for index in 0..MAX_CLOSED_INVITATIONS_PER_CONTACT as u64 {
+        let row = marker(group, 1_000 + index, contact, false);
+        offers.push(row.offer);
+        assert!(admission.close_invitation(row, 1).unwrap().is_none());
+    }
+    let extra = marker(group, 10_000, contact, false);
+    let evicted = admission.close_invitation(extra, 1).unwrap().unwrap();
+    assert_eq!(evicted.offer, offers[0]);
+    assert_eq!(evicted.peer, Some(contact));
+    assert_eq!(
+        admission
+            .closed_invitations()
+            .iter()
+            .filter(|row| row.peer == Some(contact))
+            .count(),
+        MAX_CLOSED_INVITATIONS_PER_CONTACT
+    );
+    assert!(
+        admission
+            .closed_invitations()
+            .iter()
+            .any(|row| row.offer == older_other.offer),
+        "another contact's older record was evicted before the contact's own"
+    );
+    drop(admission);
+
+    let dir = Dir::new();
+    let admission = Admission::open(&dir.control(), owner.id(), Arc::clone(&held)).unwrap();
+    let contact = identity(4).id();
+    let unsent = marker(group, 100, contact, true);
+    admission.close_invitation(unsent, 1).unwrap();
+    for index in 1..MAX_CLOSED_INVITATIONS_PER_CONTACT as u64 {
+        let row = marker(group, 100 + index, contact, false);
+        assert!(admission.close_invitation(row, 1).unwrap().is_none());
+    }
+    let newest = marker(group, 10_000, contact, false);
+    let evicted = admission.close_invitation(newest, 1).unwrap().unwrap();
+    assert_eq!(evicted.expires_ms, 101);
+    assert!(!evicted.decline_unsent);
+    assert!(
+        admission
+            .closed_invitations()
+            .iter()
+            .any(|row| row.offer == unsent.offer && row.decline_unsent),
+        "an unsent decline was evicted before settled records"
+    );
 }
 
 #[tokio::test]

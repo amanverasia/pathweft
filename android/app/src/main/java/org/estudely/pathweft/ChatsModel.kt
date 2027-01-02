@@ -188,7 +188,8 @@ internal enum class ChatsMsg {
     ALERTS_OFF, OPEN_SETTINGS, ON_ITS_WAY, WAITING, NOT_DELIVERED, NOT_CONFIRMED, CANCELLED, DELIVERED, YESTERDAY, IN_REACH, NO_PATH,
     MEMBERS_COUNT, GROUP, MUTED, ONLY_YOU, NO_MESSAGES, WRITE_TO, NEARBY_TITLE, NEARBY_NEW_MANY,
     // The group pages (GroupPagesModel).
-    GROUP_CALLED, INVITATION_FROM, INVITATION_TO, GROUP_NO_NAME, GROUP_MEMBER, GROUP_NOT_MEMBER, GROUP_ONLY_YOU, GROUP_NOBODY_IN_REACH,
+    GROUP_CALLED, INVITATION_FROM, INVITATION_TO, INVITATION_APP, INVITATION_NAMED, INVITATION_IN_APP, INVITATION_FROM_PERSON,
+    GROUP_NO_NAME, GROUP_MEMBER, GROUP_NOT_MEMBER, GROUP_ONLY_YOU, GROUP_NOBODY_IN_REACH,
     MEMBER_YOU, MEMBER_ADMIN, MEMBER_THIS_PHONE, MEMBER_BLOCKED, MEMBER_IN_REACH, MEMBER_NO_PATH, MEMBER_INTRODUCED,
     MEMBER_NOT_CONTACT, MEMBER_INTRODUCED_BY_YOU, MEMBER_KEY, MEMBER_NEEDS_UPDATE,
     LINK_BLUETOOTH, LINK_SAME_WIFI, LINK_WIFI_AWARE, LINK_WIFI_DIRECT, LINK_DIRECT_WIFI, LINK_FIXED, LINK_OTHER, LINK_INTERNET,
@@ -214,9 +215,11 @@ internal object ChatsModel {
         val snapshot = input.snapshot.takeIf { input.running }
         // An incomplete inbox may have failed to read the contacts too: then its empty list is no answer.
         val contacts = snapshot?.takeIf { !it.incomplete }?.contacts ?: input.contacts.orEmpty()
-        snapshot?.invitations?.takeIf { it > 0 }?.let {
-            items += ChatsItem.Need("invitations", texts.plural(ChatsPlural.NEED_INVITATIONS, it, it), texts.text(ChatsMsg.REVIEW),
-                ChatAction.REVIEW_INVITATIONS)
+        snapshot?.invitations?.takeIf { it > 0 }?.let { count ->
+            val names = snapshot.invitationNames
+            val line = if (count == 1 && names != null) invitationLine(names, texts)
+                else texts.plural(ChatsPlural.NEED_INVITATIONS, count, count)
+            items += ChatsItem.Need("invitations", line, texts.text(ChatsMsg.REVIEW), ChatAction.REVIEW_INVITATIONS)
         }
         // Stopped, the service has no live count: the last one would only be old news.
         input.internet?.takeIf { input.running }?.let {
@@ -261,6 +264,14 @@ internal object ChatsModel {
                 ChatAction.NOTIFICATION_SETTINGS)
         }
         return ChatsScreen(items, snapshot?.unread ?: 0, contacts)
+    }
+
+    /** The single app group invitation row: the app's name and the inviter's name where both are known (E-141). */
+    private fun invitationLine(names: ChatInbox.InvitationNames, texts: ChatsTexts): String = when {
+        names.app != null && names.inviter != null -> texts.text(ChatsMsg.INVITATION_NAMED, names.inviter, names.app)
+        names.app != null -> texts.text(ChatsMsg.INVITATION_IN_APP, names.app)
+        names.inviter != null -> texts.text(ChatsMsg.INVITATION_FROM_PERSON, names.inviter)
+        else -> texts.plural(ChatsPlural.NEED_INVITATIONS, 1, 1)
     }
 
     private fun nearbyItem(row: NearbyRow, clock: ListClock?, texts: ChatsTexts): ChatsItem.Nearby {

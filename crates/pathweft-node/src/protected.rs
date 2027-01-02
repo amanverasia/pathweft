@@ -431,6 +431,15 @@ pub(crate) struct LinkContext {
 /// What runs when a link is gone, with the (group, peer) pairs it had proven.
 pub(crate) type CloseHook = Arc<dyn Fn(Vec<(NodeId, NodeId)>) + Send + Sync>;
 
+struct ContactCheck {
+    next: tokio::time::Instant,
+    step: usize,
+}
+
+/// Gaps between anonymous contact checks on one link (E-143): early repeats with a growing
+/// gap, then one every ten seconds while an invitation is open.
+const CONTACT_CHECK_GAPS_MS: [u64; 5] = [1_000, 2_000, 4_000, 8_000, 10_000];
+
 struct LinkInner {
     binding: LinkBinding,
     /// The peer's permanent identity key when the link handshake authenticated it (a public
@@ -441,8 +450,8 @@ struct LinkInner {
     /// A pinned contact confirmed on this adapter, never a group-only identity. Dies with
     /// this exact link, including when a new device reuses the same local slot.
     direct_contact: OnceLock<PublicKey>,
-    contact_checks: Mutex<HashMap<NodeId, tokio::time::Instant>>,
-    contact_answered: AtomicBool,
+    contact_checks: Mutex<HashMap<NodeId, ContactCheck>>,
+    contact_answered: Mutex<Option<tokio::time::Instant>>,
     /// For each group: the peer that proved it on this link, with the exact key it proved with.
     proven: Mutex<BTreeMap<NodeId, (NodeId, PublicKey)>>,
     /// Called once with the (group, peer) pairs this link had proven when it was dropped, so the
@@ -506,7 +515,7 @@ impl LinkContext {
                 discovery_link: OnceLock::new(),
                 direct_contact: OnceLock::new(),
                 contact_checks: Mutex::default(),
-                contact_answered: AtomicBool::new(false),
+                contact_answered: Mutex::new(None),
                 proven: Mutex::new(BTreeMap::new()),
                 on_close: Mutex::new(None),
             }),
@@ -554,17 +563,39 @@ impl LinkContext {
         self.inner.direct_contact.get().copied()
     }
 
-    /// Link-up, discovery and invitation work can all ask for the same check. Keep one
-    /// request per contact per ten seconds on this link, bounded by the contact limit.
+    /// Link-up, discovery and invitation work can all ask for the same check. Each contact
+    /// gets early repeats with a growing gap on this link (1, 2, 4, 8, then 10 s), bounded by
+    /// the contact limit.
     pub(crate) fn contact_check_due(&self, peer: NodeId) -> bool {
         let mut checks = self.inner.contact_checks.lock().unwrap();
         let now = tokio::time::Instant::now();
-        checks.retain(|_, at| now.saturating_duration_since(*at) < Duration::from_secs(10));
-        if checks.len() >= crate::node::MAX_CONTACTS || checks.contains_key(&peer) {
+        if checks.len() >= crate::node::MAX_CONTACTS && !checks.contains_key(&peer) {
             return false;
         }
-        checks.insert(peer, now);
+        let check = checks
+            .entry(peer)
+            .or_insert_with(|| ContactCheck { next: now, step: 0 });
+        if check.next > now {
+            return false;
+        }
+        let gap = CONTACT_CHECK_GAPS_MS[check.step.min(CONTACT_CHECK_GAPS_MS.len() - 1)];
+        check.step = (check.step + 1).min(CONTACT_CHECK_GAPS_MS.len() - 1);
+        check.next = now + Duration::from_millis(gap);
         true
+    }
+
+    /// How long until the next check for `peer` may be sent on this link; zero when it is due
+    /// now and was never scheduled.
+    pub(crate) fn contact_check_wait(&self, peer: NodeId) -> Duration {
+        let checks = self.inner.contact_checks.lock().unwrap();
+        checks
+            .get(&peer)
+            .map(|check| {
+                check
+                    .next
+                    .saturating_duration_since(tokio::time::Instant::now())
+            })
+            .unwrap_or_default()
     }
 
     pub(crate) fn confirm_contact(&self, peer: PublicKey) -> Result<bool> {
@@ -573,16 +604,32 @@ impl LinkContext {
             self.direct_contact() == Some(peer),
             "adapter contact changed"
         );
+        if first {
+            self.inner
+                .contact_checks
+                .lock()
+                .unwrap()
+                .remove(&peer.node_id());
+        }
         Ok(first)
     }
 
-    pub(crate) fn first_contact_answer(&self) -> bool {
-        !self.inner.contact_answered.swap(true, Ordering::Relaxed)
+    /// Answer a repeated check from the same contact at most once per small gap on this link.
+    /// A lost answer must not silence this side for the rest of the link (E-143).
+    pub(crate) fn contact_answer_due(&self) -> bool {
+        const ANSWER_GAP: Duration = Duration::from_millis(500);
+        let mut answered = self.inner.contact_answered.lock().unwrap();
+        let now = tokio::time::Instant::now();
+        if answered.is_some_and(|last| now.duration_since(last) < ANSWER_GAP) {
+            return false;
+        }
+        *answered = Some(now);
+        true
     }
 
-    /// The one answer could not be written: the next check from the peer may be answered.
+    /// The answer could not be written: the next check from the peer may be answered.
     pub(crate) fn contact_answer_failed(&self) {
-        self.inner.contact_answered.store(false, Ordering::Relaxed);
+        *self.inner.contact_answered.lock().unwrap() = None;
     }
 
     /// The peer that proved `group` on this link, if any.

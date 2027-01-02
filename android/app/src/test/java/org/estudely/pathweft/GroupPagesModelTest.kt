@@ -51,6 +51,22 @@ class GroupPagesModelTest {
         assertTrue("collecting can still be declined", unnamed.canDecide)
     }
 
+    @Test fun anAppGroupsInvitationNamesItsAppAndInviter() {
+        val app = invitation("ready").copy(channel = "org.estudely.table")
+        val line = GroupPagesModel.invitations(listOf(app), mapOf(bob to "Bob"), now, texts,
+            appNames = mapOf("org.estudely.table" to "Table")).single()
+        assertEquals("Lake trip", line.title)
+        assertTrue(line.lines.contains("From Bob · ${SavedMessages.shortId(bob)}"))
+        assertTrue(line.lines.toString(), line.lines.contains("App: Table (org.estudely.table)"))
+        assertTrue(line.description, line.description.contains("Table (org.estudely.table)"))
+        // Without Android's label the channel still says which app keeps the group.
+        val unnamed = GroupPagesModel.invitations(listOf(app), emptyMap(), now, texts).single()
+        assertTrue(unnamed.lines.toString(), unnamed.lines.contains("App: org.estudely.table"))
+        // The built-in chat keeps its old rows without an app line.
+        val builtIn = GroupPagesModel.invitations(listOf(invitation("ready")), emptyMap(), now, texts).single()
+        assertFalse(builtIn.lines.any { it.startsWith("App:") })
+    }
+
     @Test fun eachGroupSaysWhetherTheOwnerIsInItAndWhatWaits() {
         val rows = GroupPagesModel.groups(listOf(
             GroupsUse.GroupRow(group, "Lake trip", true, 0, 0),

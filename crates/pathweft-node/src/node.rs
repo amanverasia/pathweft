@@ -12614,9 +12614,7 @@ async fn handle_protected_tcp(
             timeout(IO_TIMEOUT, state.serve_invitation(&mut link, body)).await?
         }
         .await;
-        if let Err(error) = result
-            && !invitations::is_silent_refusal(&error)
-        {
+        if let Err(error) = result {
             state.record_rejected(&error);
         }
         return;
@@ -13006,9 +13004,7 @@ async fn handle_adapter_conn(
                 if let Some(link) = listed {
                     s.discovery_arrived(link);
                 }
-                if let Err(err) = s.dispatch_adapter_frame(&frame, &handle).await
-                    && !invitations::is_silent_refusal(&err)
-                {
+                if let Err(err) = s.dispatch_adapter_frame(&frame, &handle).await {
                     s.record_rejected(&err);
                 }
                 // Nothing else is read while a frame is handled: that time is no silence.

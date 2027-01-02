@@ -12,10 +12,14 @@ Pathweft is an open-source network that brings every path between devices togeth
 
 Devices pass sealed messages on for each other and cannot read them. This is always on in the Android app and on by default on computers and relay devices.
 
-## Status (0.3.35)
+## Status (0.3.36)
 
 Pathweft is an active early-stage release for testing. Verified current capabilities are listed separately from future direction below.
 
+- **Android `0.3.36` (test version: by invitation on Google Play, or as an [app file on GitHub](https://github.com/amanverasia/pathweft/releases); needs no Google Play Services; [getting started](docs/getting-started.md)):**
+  - Group invitations between phones near each other are ready in about a second in our virtual-phone tests; before, they could take half a minute or stay in "collecting". Both people need 0.3.36. An open invitation window shows **Join** by itself when the invitation is complete, and old declined invitations no longer slow down or block a new one.
+  - The invitation window is in plain words: who invites you, to which group, who is in it, and **Join** or **Decline**. Technical lines are behind **Details**. Invitations to a group of another app on Pathweft give a notification and a row in Chats naming the inviter and the app.
+  - Terms and privacy are unchanged since 0.3.35 (Terms version 5), so you are not asked to agree again.
 - **Android `0.3.35` (test version: by invitation on Google Play, or as an [app file on GitHub](https://github.com/amanverasia/pathweft/releases); needs no Google Play Services; [getting started](docs/getting-started.md)):**
   - After you add your first contact, or once after the update if you already have a contact, Android asks once whether Pathweft may always run in the background, so that messages are not delayed. **Allow** helps messages arrive sooner while the phone rests; **No** is fine, and it can be changed in Settings. Deny is never asked again. Chats and contacts stay after the update.
   - A phone that returns to the same Wi-Fi is found again within seconds, and messages that waited are sent when the link is back. Both phones need 0.3.34 for the fast return.
@@ -45,7 +49,7 @@ Pathweft is an active early-stage release for testing. Verified current capabili
 
 ## Where Pathweft is heading
 
-*Planned direction — not yet built in `0.3.35`.*
+*Planned direction — not yet built in `0.3.36`.*
 
 - **Discover:** finding things and people nearby, building on Nearby.
 - **More apps on one network:** Pathweft stays the shared network service on the device, so that independent community apps (starting with Estudely) can build on it with their own look, larger messages and community rooms.

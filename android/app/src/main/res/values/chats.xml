@@ -56,6 +56,10 @@
     <string name="chats_group_called">Group %1$s</string>
     <string name="chats_invitation_from">From %1$s</string>
     <string name="chats_invitation_to">To %1$s</string>
+    <string name="chats_invitation_app">App: %1$s</string>
+    <string name="chats_invitation_named">%1$s invites you to a group in %2$s.</string>
+    <string name="chats_invitation_in_app">1 group invitation in %1$s waits for you.</string>
+    <string name="chats_invitation_from_person">1 group invitation from %1$s waits for you.</string>
     <string name="chats_group_no_name">Group (name not available)</string>
     <string name="chats_group_member">You are a member</string>
     <string name="chats_group_not_member">You are not a member</string>

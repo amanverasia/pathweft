@@ -23,46 +23,75 @@ impl State {
             return;
         }
         let mut turn = handle.id() as usize;
+        let mut retry = false;
         loop {
             // Subscribe before reading the roster so a join during a write is not lost.
             let changed = self.group_network.membership_updates.notified();
             if handle.is_closed() || handle.context().direct_contact().is_some() {
                 return;
             }
-            self.greet_group_candidates(handle, turn).await;
+            let wait = self.greet_group_candidates(handle, turn, retry).await;
             turn = turn.wrapping_add(GREETING_CHECKS);
-            changed.await;
+            if handle.is_closed() || handle.context().direct_contact().is_some() {
+                return;
+            }
+            if let Some(wait) = wait {
+                tokio::select! {
+                    _ = changed => retry = false,
+                    _ = sleep(wait) => retry = true,
+                }
+            } else {
+                changed.await;
+                retry = false;
+            }
         }
     }
 
-    async fn greet_group_candidates(&self, handle: &OutboundHandle, turn: usize) {
+    /// Send the anonymous checks for this link. After the first pass, early retries with a
+    /// growing gap go only to contacts with an open invitation; returns how long until the
+    /// next such retry is due, if any.
+    async fn greet_group_candidates(
+        &self,
+        handle: &OutboundHandle,
+        turn: usize,
+        retry: bool,
+    ) -> Option<Duration> {
         let owner = self.identity.id();
         let mut candidates: Vec<NodeId> = self
             .contact_ids()
             .into_iter()
             .filter(|peer| {
-                self.groups.shares_group(owner, *peer) || self.invitations.needs_contact(*peer)
+                self.invitations.needs_contact(*peer)
+                    || (!retry
+                        && (self.invitations.has_contact_stage(*peer)
+                            || self.groups.shares_group(owner, *peer)))
             })
             .collect();
         if candidates.is_empty() {
-            return;
+            return None;
         }
         candidates.sort_unstable();
         let turn = turn % candidates.len();
         candidates.rotate_left(turn);
+        let mut wait: Option<Duration> = None;
         for peer in candidates.into_iter().take(GREETING_CHECKS) {
             // The neighbour answered one of the earlier checks, or the link is gone.
             if handle.is_closed() || handle.context().direct_contact().is_some() {
-                return;
+                return None;
             }
             // Blocked or unpinned since the list was read: `group_contact` refuses it.
             let Ok(key) = self.group_contact(peer) else {
                 continue;
             };
             if self.send_contact_probe(handle, key, false).await.is_err() {
-                return;
+                return None;
+            }
+            if self.invitations.needs_contact(peer) {
+                let remaining = handle.context().contact_check_wait(peer);
+                wait = Some(wait.map_or(remaining, |current: Duration| current.min(remaining)));
             }
         }
+        wait
     }
 
     pub(super) async fn open_pinned_hop(&self, hop: RouteHop) -> Result<OutboundHandle> {
@@ -82,15 +111,16 @@ impl State {
     /// Only the anonymous check goes to an unconfirmed neighbour, never the offer.
     pub(super) async fn seek_group_adapter(&self, peer: NodeId) {
         let Some(rt) = &self.discovery else { return };
+        let invitation = self.invitations.needs_contact(peer);
         if self.public_relay
             || self.links.adapter_count() == 0
             || self.links.group_adapter(peer).is_some()
-            || self.router.lock().unwrap().next_hop(&peer).is_some()
+            || (!invitation && self.router.lock().unwrap().next_hop(&peer).is_some())
             || self.group_contact(peer).is_err()
         {
             return;
         }
-        if self.invitations.needs_contact(peer) {
+        if invitation {
             let links: Vec<_> = rt
                 .links
                 .lock()
@@ -191,7 +221,7 @@ impl State {
             let first = context.confirm_contact(key)?;
             // A full queue must not consume either the peer's chance to get an answer
             // on a later check or our one notification that the peer was confirmed.
-            let answer = if !reply && context.first_contact_answer() {
+            let answer = if !reply && context.contact_answer_due() {
                 self.send_contact_probe(handle, key, true)
                     .await
                     .inspect_err(|_| context.contact_answer_failed())
@@ -199,10 +229,7 @@ impl State {
                 Ok(())
             };
             if first {
-                self.contact_reconnected(peer, Some(context), true);
-                self.group_network.adapter_ready(peer);
-                self.invitations.adapter_ready.notify_one();
-                self.group_member_in_reach(peer);
+                self.adapter_contact_confirmed(peer, context);
             }
             return answer;
         }
@@ -210,6 +237,16 @@ impl State {
             return self.adapter_invitation(handle, batch).await;
         }
         self.dispatch_network_frame_on(frame, Some(context)).await
+    }
+
+    /// First confirmation of a pinned contact on one nearby link: wake what waits for that
+    /// contact and start its retry gaps fresh on this link.
+    pub(super) fn adapter_contact_confirmed(&self, peer: NodeId, context: &LinkContext) {
+        self.contact_reconnected(peer, Some(context), true);
+        self.group_network.adapter_ready(peer);
+        self.invitations.reset_peer_pacing(peer);
+        self.invitations.adapter_ready.notify_one();
+        self.group_member_in_reach(peer);
     }
 
     /// A pinned contact was just confirmed on a nearby link. Its waiting live group copies may

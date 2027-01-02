@@ -38,9 +38,10 @@
     <string name="groups_invite_import">Import</string>
     <string name="groups_invite_scan">Scan QR code</string>
     <string name="groups_invite_note">If a contact\'s offer does not appear above, it may have been refused automatically. An offer that expires no later than the offers you already closed is not admitted on its own. Ask the inviter for the invitation reference and import it here.</string>
-    <string name="groups_invite_accept">Accept</string>
+    <string name="groups_invite_accept">Join</string>
     <string name="groups_invite_decline">Decline</string>
-    <string name="groups_invite_close">Close</string>
+    <string name="groups_invite_close">Back</string>
+    <string name="groups_invite_details">Details</string>
     <string name="groups_invite_review_title">Invitation</string>
     <string name="groups_camera_denied">Camera access is needed only to scan an invitation QR code. You can paste the reference instead.</string>
     <string name="group_detail_members_title">Members</string>

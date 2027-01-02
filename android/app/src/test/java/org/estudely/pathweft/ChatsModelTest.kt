@@ -222,6 +222,21 @@ class ChatsModelTest {
             (screen(input(snapshot(invitations = 1))).items.first() as ChatsItem.Need).text)
     }
 
+    @Test fun oneAppGroupInvitationNamesItsAppAndInviterWhereKnown() {
+        fun line(names: ChatInbox.InvitationNames?): ChatsItem.Need {
+            val snap = ChatInbox.Snapshot(emptyList(), emptyList(), 1, false, names)
+            return screen(input(snap)).items.first() as ChatsItem.Need
+        }
+        val both = line(ChatInbox.InvitationNames("Table", "Sam"))
+        assertEquals(ChatsItem.Need("invitations", "Sam invites you to a group in Table.", "Review",
+            ChatAction.REVIEW_INVITATIONS), both)
+        assertEquals("1 group invitation in Table waits for you.", line(ChatInbox.InvitationNames("Table", null)).text)
+        assertEquals("1 group invitation from Sam waits for you.", line(ChatInbox.InvitationNames(null, "Sam")).text)
+        // Unknown names fall back to the same generic row as the own groups.
+        assertEquals("1 group invitation waits for you.", line(ChatInbox.InvitationNames(null, null)).text)
+        assertEquals("1 group invitation waits for you.", line(null).text)
+    }
+
     @Test fun notificationsOffIsSaidAtTheEndWithTheWayToTurnThemOn() {
         val last = screen(input(snapshot(), alertsOff = true)).items.last() as ChatsItem.Note
         assertEquals("alerts-off", last.key)

@@ -33,8 +33,12 @@ internal object ChatInbox {
         /** When the chat last moved on this phone (arrival or own sending): the Chats order. */
         val sortMs: Long = timeMs,
     )
+    /** The app and inviter of a single app group invitation, when Pathweft knows their names (E-141). */
+    data class InvitationNames(val app: String?, val inviter: String?)
+
     data class Snapshot(
         val rows: List<Row>, val contacts: List<String>, val invitations: Int, val incomplete: Boolean,
+        val invitationNames: InvitationNames? = null,
     ) {
         /** The badge total on every screen: only unmuted rows count, so muting corrects it everywhere at once. */
         val unread: Int get() = rows.filterNot { it.muted }.sumOf { it.unread }
@@ -215,8 +219,11 @@ internal object ChatInbox {
     fun shouldNotify(ids: Set<String>, retained: Set<String>, seen: Set<String>): Boolean =
         ids.any { it in retained && it !in seen }
 
-    fun readyInvites(result: JSONObject, channel: String, nowMs: Long): Set<Pair<String, String>> =
+    /**
+     * Incoming invitations that are ready to decide now, whatever app keeps the group: the built-in chat and another
+     * app's group are both invitations the owner decides in Pathweft (E-141).
+     */
+    fun readyInvites(result: JSONObject, nowMs: Long): List<GroupsUse.Invitation> =
         GroupsUse.parseInvitations(result.optJSONArray("invitations"))
-            .filter { GroupsUse.canAccept(it) && it.channel == channel && it.expiresMs > nowMs }
-            .map { it.group to it.offer }.toSet()
+            .filter { GroupsUse.canAccept(it) && it.expiresMs > nowMs }
 }

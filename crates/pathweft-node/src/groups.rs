@@ -35,6 +35,8 @@ mod tests_message_lifecycle;
 mod tests_repair;
 
 use admission::{Admission, Decision, Outcome, Reserved};
+#[cfg(test)]
+pub(crate) use admission::{CLOSED_RETENTION_MS, MAX_CLOSED_INVITATIONS};
 pub(crate) use admission::{
     MAX_GROUP_FILES, MAX_GROUP_INVITATIONS, MAX_INVITATIONS, Reconciled, saved_state,
 };

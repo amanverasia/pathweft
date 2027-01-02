@@ -42,6 +42,7 @@ class GroupsActivity : Activity() {
     private lateinit var groupRows: KeyedRows<GroupLine>
     private var overview: GroupsUse.Overview? = null
     private var names = emptyMap<String, String>()
+    private var claimedNames = emptyMap<String, String>()
     private var loading = false
     private var loadedAt = 0L
     private var revision = -1L
@@ -49,6 +50,13 @@ class GroupsActivity : Activity() {
     /** Opened from an invitation row: with exactly one invitation to decide, its review opens by itself, once. */
     private var reviewAsked = false
     private var reviewing: Dialog? = null
+    /** The reviewed invitation's key while its window is open (also across rotation); taps act only on it. */
+    private var reviewKey: String? = null
+    private var reviewInvitation: GroupsUse.Invitation? = null
+    private var reviewPlan: GroupInviteReview.Plan? = null
+    private var reviewContent: GroupInviteContent? = null
+    private var reviewDetailsOpen = false
+    private val appLabels = HashMap<String, String>()
     private var draft = ""
 
     private val tick = object : Runnable {
@@ -64,6 +72,8 @@ class GroupsActivity : Activity() {
         look = Look(this)
         draft = savedInstanceState?.getString(STATE_DRAFT) ?: ""
         reviewAsked = savedInstanceState?.getBoolean(STATE_REVIEWED) ?: !intent.getBooleanExtra(EXTRA_REVIEW, false)
+        reviewKey = savedInstanceState?.getString(STATE_REVIEW_KEY)
+        reviewDetailsOpen = savedInstanceState?.getBoolean(STATE_DETAILS_OPEN) ?: false
         val frame = pageScreen(look, getString(R.string.groups_title), R.id.groups_screen_root, keyboard = true)
         stopped = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -146,6 +156,8 @@ class GroupsActivity : Activity() {
         super.onSaveInstanceState(outState)
         outState.putString(STATE_DRAFT, input.text.toString())
         outState.putBoolean(STATE_REVIEWED, reviewAsked)
+        outState.putString(STATE_REVIEW_KEY, reviewKey)
+        outState.putBoolean(STATE_DETAILS_OPEN, reviewDetailsOpen)
     }
 
     override fun onResume() {
@@ -167,7 +179,11 @@ class GroupsActivity : Activity() {
         val now = SystemClock.elapsedRealtime()
         val current = NodeController.chatRevision
         // A busy chat changes the revision every second; each read here reads every group's file (E-66 review).
-        if (loading || now - loadedAt < MIN_RELOAD_MS || (current == revision && now - loadedAt < REFRESH_MS)) return
+        // While a review window is open the invitation's phase is followed closely, so Ready appears there by itself.
+        val reviewingNow = reviewKey != null
+        val minReload = if (reviewingNow) TICK_MS else MIN_RELOAD_MS
+        val every = if (reviewingNow) TICK_MS else REFRESH_MS
+        if (loading || now - loadedAt < minReload || (current == revision && now - loadedAt < every)) return
         loading = true
         loadedAt = now
         val seq = generation
@@ -188,6 +204,7 @@ class GroupsActivity : Activity() {
                             }
                             val result = response.getJSONObject("result")
                             overview = GroupsUse.parseOverview(result)
+                            claimedNames = stringMap(result.optJSONObject("claimed_names"))
                             show(result.optString("invitations_error"), result.optBoolean("more_not_shown"))
                         }
                     }
@@ -202,8 +219,11 @@ class GroupsActivity : Activity() {
         body.visibility = if (running) View.VISIBLE else View.GONE
         val shown = overview ?: return
         val now = System.currentTimeMillis()
+        val appNames = shown.invitations.mapNotNull { it.channel }.distinct()
+            .filter { it != AppAccessProtocol.CHAT_CHANNEL }
+            .mapNotNull { channel -> appLabel(channel)?.let { channel to it } }.toMap()
         val invitations = GroupPagesModel.invitations(shown.invitations, names, now, texts,
-            shown.groups.mapNotNull { group -> group.name?.let { group.id to it } }.toMap())
+            shown.groups.mapNotNull { group -> group.name?.let { group.id to it } }.toMap(), appNames)
         invitationRows.show(invitations)
         invitationsError.text = invitationsProblem
         invitationsError.visibility = if (invitationsProblem.isEmpty()) View.GONE else View.VISIBLE
@@ -215,10 +235,11 @@ class GroupsActivity : Activity() {
         capacity.text = listOfNotNull(shown.capacity?.let(GroupsUse::capacityLine),
             getString(R.string.groups_more_not_shown).takeIf { moreNotShown }).joinToString("\n")
         note.text = getString(R.string.groups_invite_note) + (shown.refusedOffers?.let { "\n" + GroupsUse.refusedOffersLine(it) } ?: "")
-        if (!reviewAsked) {
+        if (reviewKey != null) refreshReview()
+        else if (!reviewAsked) {
             reviewAsked = true
             shown.invitations.singleOrNull { GroupsUse.canDecide(it) }?.let { only ->
-                invitations.firstOrNull { it.key == "invitation:${only.group}:${only.offer}" }?.let { review(it) }
+                invitations.firstOrNull { it.key == GroupInviteReview.key(only) }?.let { review(it) }
             }
         }
     }
@@ -227,21 +248,103 @@ class GroupsActivity : Activity() {
         startActivity(Intent(this, GroupDetailActivity::class.java).putExtra(GroupDetailActivity.EXTRA_GROUP, group))
 
     private fun review(line: InvitationLine) {
-        val invitation = overview?.invitations?.firstOrNull { "invitation:${it.group}:${it.offer}" == line.key } ?: return
+        val invitation = overview?.invitations?.firstOrNull { GroupInviteReview.key(it) == line.key } ?: return
         if (!GroupsUse.canDecide(invitation) || reviewing?.isShowing == true) return
-        val buttons = mutableListOf(SafeButton(Dialog.BUTTON_NEUTRAL, getString(R.string.groups_invite_close)))
-        if (GroupsUse.canDecline(invitation)) {
-            buttons.add(SafeButton(Dialog.BUTTON_NEGATIVE, getString(R.string.groups_invite_decline)) {
-                decide("group_invite_decline", invitation)
-            })
+        reviewKey = line.key
+        reviewInvitation = invitation
+        reviewDetailsOpen = false
+        refreshReview()
+    }
+
+    private fun planFor(invitation: GroupsUse.Invitation?) = GroupInviteReview.plan(
+        invitation,
+        names,
+        appLabel = invitation?.channel?.let { appLabel(it) },
+        ownId = NodeController.publicIdentity.optString("id"),
+        claimedName = invitation?.peerKey?.let { claimedNames[it] },
+    )
+
+    /** Follows the reviewed group and offer while its window is open (open, rotated, or back in front). */
+    private fun refreshReview() {
+        val key = reviewKey ?: return
+        val shown = overview ?: return
+        val invitation = shown.invitations.firstOrNull { GroupInviteReview.key(it) == key }
+        reviewInvitation = invitation
+        val plan = planFor(invitation)
+        reviewPlan = plan
+        val dialog = reviewing
+        if (dialog == null || !dialog.isShowing) openReviewDialog(key) else updateReviewDialog(plan)
+    }
+
+    /** Three fixed button places (Back, Decline, Join): hidden ones keep their room, so no button moves under a finger. */
+    private fun openReviewDialog(key: String) {
+        val content = GroupInviteContent(this, look)
+        reviewContent = content
+        val dialog = safeDialog(getString(R.string.groups_invite_review_title), listOf(content), listOf(
+            SafeButton(Dialog.BUTTON_NEUTRAL, getString(R.string.groups_invite_close)),
+            SafeButton(Dialog.BUTTON_NEGATIVE, getString(R.string.groups_invite_decline)) {
+                decideFromReview(key, "group_invite_decline")
+            },
+            SafeButton(Dialog.BUTTON_POSITIVE, getString(R.string.groups_invite_accept)) {
+                decideFromReview(key, "group_invite_accept")
+            },
+        ))
+        dialog.setOnDismissListener {
+            if (reviewing === dialog) {
+                reviewing = null
+                reviewContent = null
+                if (!isChangingConfigurations) {
+                    reviewKey = null
+                    reviewDetailsOpen = false
+                }
+            }
         }
-        if (GroupsUse.canAccept(invitation)) {
-            buttons.add(SafeButton(Dialog.BUTTON_POSITIVE, getString(R.string.groups_invite_accept)) {
-                decide("group_invite_accept", invitation)
-            })
+        reviewing = dialog
+        dialog.show()
+        updateReviewDialog(reviewPlan)
+    }
+
+    private fun updateReviewDialog(plan: GroupInviteReview.Plan?) {
+        plan ?: return
+        val dialog = reviewing ?: return
+        reviewContent?.bind(plan, reviewDetailsOpen) { reviewDetailsOpen = it }
+        val decline = dialog.findViewById<View>(android.R.id.button2)
+        val accept = dialog.findViewById<View>(android.R.id.button1)
+        val declineVisible = if (plan.canDecline) View.VISIBLE else View.INVISIBLE
+        if (decline != null && decline.visibility != declineVisible) decline.visibility = declineVisible
+        val acceptVisible = if (plan.canAccept) View.VISIBLE else View.INVISIBLE
+        if (accept != null && accept.visibility != acceptVisible) accept.visibility = acceptVisible
+    }
+
+    /** A button acts only on the invitation currently shown in this window, never on an older or other one. */
+    private fun decideFromReview(key: String, operation: String) {
+        val invitation = reviewInvitation?.takeIf { GroupInviteReview.key(it) == key } ?: return
+        val plan = planFor(invitation)
+        if (operation == "group_invite_accept" && !plan.canAccept) return
+        if (operation == "group_invite_decline" && !plan.canDecline) return
+        decide(operation, invitation)
+    }
+
+    private fun stringMap(json: JSONObject?): Map<String, String> {
+        if (json == null) return emptyMap()
+        val out = HashMap<String, String>()
+        val keys = json.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            val value = json.optString(key, "")
+            if (key.isNotEmpty() && value.isNotEmpty()) out[key] = value
         }
-        reviewing = safeDialog(getString(R.string.groups_invite_review_title),
-            listOf(safeText(GroupsUse.reviewMessage(invitation, names))), buttons).apply { show() }
+        return out
+    }
+
+    /** The name Android gives the app that keeps a group, when it is installed and visible; null otherwise. */
+    private fun appLabel(channel: String?): String? {
+        if (channel == null || channel == AppAccessProtocol.CHAT_CHANNEL) return null
+        val found = appLabels.getOrPut(channel) {
+            try { packageManager.getApplicationLabel(packageManager.getApplicationInfo(channel, 0)).toString().trim() }
+            catch (_: Exception) { "" }
+        }
+        return found.takeIf { it.isNotEmpty() }
     }
 
     private fun decide(operation: String, invitation: GroupsUse.Invitation) {
@@ -310,6 +413,8 @@ class GroupsActivity : Activity() {
         const val EXTRA_REVIEW = "review"
         private const val STATE_DRAFT = "draft"
         private const val STATE_REVIEWED = "reviewed"
+        private const val STATE_REVIEW_KEY = "review_key"
+        private const val STATE_DETAILS_OPEN = "details_open"
         private const val CAMERA_REQUEST = 61
         private const val SCAN_REQUEST = 62
         private const val TICK_MS = 1_000L

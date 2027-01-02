@@ -21,7 +21,7 @@ use pathweft_core::NodeId;
 use pathweft_core::group::{EventId, Report, Resolution};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -43,10 +43,21 @@ const NOTE_BYTES: usize = 256;
 const STORE_BYTES: usize = MAX_DECISIONS * DECISION_BYTES
     + MAX_GROUP_FILES * RESERVATION_BYTES
     + MAX_INVITATIONS * OFFER_BYTES
+    + MAX_CLOSED_INVITATIONS * CLOSED_BYTES
     + MAX_MESSAGE_NOTES * NOTE_BYTES
     + 4096;
 const STORE_VERSION: u8 = storage::version::ADMISSION;
 pub(crate) const MAX_INVITATIONS: usize = 8;
+/// Closed invitations are kept until their own expiry (E-143): an unexpired closed record
+/// prevents a replay or a second answer. The cap is a defensive bound only; in ordinary use
+/// closed records expire long before it is reached.
+pub(crate) const MAX_CLOSED_INVITATIONS: usize = 1024;
+/// At most this many closed records from one contact inside the global cap; that contact's
+/// own oldest non-pending record leaves first.
+pub(crate) const MAX_CLOSED_INVITATIONS_PER_CONTACT: usize = 128;
+/// Closed records stay one day past expiry so the owner screens can still show a just-expired
+/// invitation; they no longer protect anything after expiry because `require_live` refuses it.
+pub(crate) const CLOSED_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 /// E-74: open invitations one node may have sent for one group at a time, each to another person.
 /// Every invitation that is accepted becomes an add citing the membership tips of the moment it
 /// was made, so the adds of offers open together become that many open branches until the next
@@ -56,6 +67,8 @@ pub(crate) const MAX_INVITATIONS: usize = 8;
 pub(crate) const MAX_GROUP_INVITATIONS: usize = 4;
 /// One further open offer as JSON: a 64-digit group ID, a UUID and the field names.
 const OFFER_BYTES: usize = 160;
+/// One closed-invitation record as JSON, with room to spare.
+const CLOSED_BYTES: usize = 320;
 
 /// Why a group ID was reserved. A further open invitation of a group is not a kind: see `OpenOffer`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,6 +213,12 @@ pub(crate) struct ClosedInvitation {
     pub(crate) group: NodeId,
     pub(crate) offer: Uuid,
     pub(crate) expires_ms: u64,
+    /// Contact whose invitation this was; absent on stores written before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) peer: Option<NodeId>,
+    /// Its signed decline still waits to be sent or answered.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) decline_unsent: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,9 +233,9 @@ struct StoreFile {
     invitation_clock_floor: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     closed_invitations: Vec<ClosedInvitation>,
-    /// The highest expiry of any closed invitation that left the list (D-38).
-    #[serde(default, skip_serializing_if = "is_zero")]
-    closed_cutoff_ms: u64,
+    /// Old D-38 cutoff. Read so an existing store still opens, ignored, never written again.
+    #[serde(default, rename = "closed_cutoff_ms", skip_serializing)]
+    _old_closed_cutoff_ms: u64,
     /// Oldest first; at most `MAX_MESSAGE_NOTES`. Older files have none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     message_notes: Vec<MessageNote>,
@@ -231,6 +250,10 @@ fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 impl StoreFile {
     fn empty(owner: NodeId) -> Self {
         Self {
@@ -240,7 +263,7 @@ impl StoreFile {
             decisions: Vec::new(),
             invitation_clock_floor: 0,
             closed_invitations: Vec::new(),
-            closed_cutoff_ms: 0,
+            _old_closed_cutoff_ms: 0,
             message_notes: Vec::new(),
             more_invitations: Vec::new(),
         }
@@ -277,12 +300,23 @@ impl StoreFile {
         ensure!(
             self.reservations.len() <= MAX_GROUP_FILES
                 && self.decisions.len() <= MAX_DECISIONS
-                && self.closed_invitations.len() <= MAX_INVITATIONS
+                && self.closed_invitations.len() <= MAX_CLOSED_INVITATIONS
                 && self.message_notes.len() <= MAX_MESSAGE_NOTES
                 && self.more_invitations.len() <= MAX_INVITATIONS
                 && self.pending() <= MAX_INVITATIONS,
             "group store exceeds its limit"
         );
+        let mut closed_per_contact = HashMap::new();
+        for row in &self.closed_invitations {
+            if let Some(peer) = row.peer {
+                let count = closed_per_contact.entry(peer).or_insert(0_usize);
+                *count += 1;
+                ensure!(
+                    *count <= MAX_CLOSED_INVITATIONS_PER_CONTACT,
+                    "group store exceeds its per-contact closed invitation limit"
+                );
+            }
+        }
         // Each further offer is listed once, and no group has more than its share open.
         let mut offers = HashSet::new();
         for open in &self.more_invitations {
@@ -546,7 +580,7 @@ impl Admission {
         json!({
             "group_places": {"used": used, "limit": MAX_GROUP_FILES},
             "pending_invitations": {"used": places.pending, "limit": MAX_INVITATIONS},
-            "closed_invitations": {"used": places.closed, "limit": MAX_INVITATIONS},
+            "closed_invitations": {"used": places.closed, "limit": MAX_CLOSED_INVITATIONS},
         })
     }
 
@@ -745,13 +779,11 @@ impl Admission {
         self.guarded.lock().unwrap().file.closed_invitations.clone()
     }
 
-    /// Highest expiry of any closed invitation the list has dropped. An unsolicited offer that
-    /// expires at or below it is not admitted automatically (D-38).
-    pub(crate) fn closed_cutoff(&self) -> u64 {
-        self.guarded.lock().unwrap().file.closed_cutoff_ms
-    }
-
-    /// Close and release the reservation in a single store update.
+    /// Close and release the reservation in a single store update. A closed record stays until
+    /// its own expiry; only if the global cap of 1,024 or the per-contact cap of 128 is exceeded
+    /// does a closed record leave (never an open invitation). The contact's own oldest record
+    /// leaves first; a record whose decline is still unsent leaves last. Returns the record that
+    /// left, if any.
     pub(crate) fn close_invitation(
         &self,
         marker: ClosedInvitation,
@@ -761,18 +793,64 @@ impl Admission {
         let mut next = guarded.file.clone();
         Self::drop_pending(&mut next, marker.group, marker.offer);
         next.invitation_clock_floor = next.invitation_clock_floor.max(now);
-        next.closed_invitations
-            .retain(|row| row.offer != marker.offer || row.group != marker.group);
-        next.closed_invitations.push(marker);
+        if let Some(row) = next
+            .closed_invitations
+            .iter_mut()
+            .find(|row| row.offer == marker.offer && row.group == marker.group)
+        {
+            *row = marker;
+        } else {
+            next.closed_invitations.push(marker);
+        }
         next.closed_invitations
             .sort_by_key(|row| (row.expires_ms, row.group, row.offer));
-        let evicted = (next.closed_invitations.len() > MAX_INVITATIONS)
-            .then(|| next.closed_invitations.remove(0));
-        if let Some(evicted) = &evicted {
-            next.closed_cutoff_ms = next.closed_cutoff_ms.max(evicted.expires_ms);
-        }
+        let pick = |rows: &[ClosedInvitation], within: Option<NodeId>| {
+            rows.iter()
+                .enumerate()
+                .filter(|(_, row)| within.is_none_or(|peer| row.peer == Some(peer)))
+                .min_by_key(|(_, row)| (row.decline_unsent, row.expires_ms, row.group, row.offer))
+                .map(|(index, _)| index)
+        };
+        let over_contact = marker.peer.filter(|peer| {
+            next.closed_invitations
+                .iter()
+                .filter(|row| row.peer == Some(*peer))
+                .count()
+                > MAX_CLOSED_INVITATIONS_PER_CONTACT
+        });
+        let evicted = if let Some(peer) = over_contact {
+            pick(&next.closed_invitations, Some(peer))
+                .map(|index| next.closed_invitations.remove(index))
+        } else if next.closed_invitations.len() > MAX_CLOSED_INVITATIONS {
+            pick(&next.closed_invitations, None).map(|index| next.closed_invitations.remove(index))
+        } else {
+            None
+        };
         self.commit(&mut guarded, next)?;
         Ok(evicted)
+    }
+
+    /// Drop closed records whose invitation expired more than [CLOSED_RETENTION_MS] ago. While
+    /// live, a closed record is the replay and second-answer protection; after expiry,
+    /// `require_live` refuses the invitation anyway, and the short grace keeps the row visible
+    /// on the owner screens for a day. The clock floor rises to `now` in the same commit so a
+    /// clock that jumped forward to prune and back cannot make the offer new again.
+    pub(crate) fn prune_closed_invitations(&self, now: u64) -> Result<Vec<ClosedInvitation>> {
+        let mut guarded = self.guarded.lock().unwrap();
+        let stale =
+            |row: &ClosedInvitation| row.expires_ms.saturating_add(CLOSED_RETENTION_MS) <= now;
+        if !guarded.file.closed_invitations.iter().any(stale) {
+            return Ok(Vec::new());
+        }
+        let mut next = guarded.file.clone();
+        let (expired, live) = next
+            .closed_invitations
+            .drain(..)
+            .partition::<Vec<_>, _>(stale);
+        next.closed_invitations = live;
+        next.invitation_clock_floor = next.invitation_clock_floor.max(now);
+        self.commit(&mut guarded, next)?;
+        Ok(expired)
     }
 
     pub(crate) fn invitation_groups(&self) -> Vec<NodeId> {

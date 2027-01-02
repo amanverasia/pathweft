@@ -186,8 +186,8 @@ internal class ChatCenter(
     private fun activity(id: String) =
         result(scoped(JSONObject().put("command", "group_activity").put("group", id)))
 
-    private fun ready() = result(invitations())?.let {
-        ChatInbox.readyInvites(it, AppAccessProtocol.CHAT_CHANNEL, System.currentTimeMillis())
+    private fun ready(): List<GroupsUse.Invitation>? = result(invitations())?.let {
+        ChatInbox.readyInvites(it, System.currentTimeMillis())
     }
 
     private fun direct(result: JSONObject): Map<ChatKey, JSONObject> {
@@ -270,11 +270,27 @@ internal class ChatCenter(
             }
         } ?: rows
         val invites = ready()
+        // One invitation to another app's group names its app and inviter on the Chats row, where known (E-141).
+        val singleApp = invites?.singleOrNull()?.takeIf {
+            it.channel != null && it.channel != AppAccessProtocol.CHAT_CHANNEL
+        }
+        val invitationNames = singleApp?.let { invitation ->
+            val inviter = invitation.inviterId?.let { id ->
+                runCatching { contactNames() }.getOrDefault(emptyMap())[id]
+            }?.let { FeedText.clean(it, GroupsUse.NAME_CAP) }?.takeIf { it.isNotBlank() }
+            ChatInbox.InvitationNames(invitation.channel?.let(::appName), inviter)
+        }?.takeIf { it.app != null || it.inviter != null }
         // Chats seen here exist again: a late reply failure may keep text for them once more.
         if (withPhotos.isNotEmpty()) ReplyDrafts.unforget(app, withPhotos.map { it.key })
         return ChatInbox.Snapshot(ChatInbox.sorted(withPhotos), contactIds,
-            invites?.size ?: 0, incomplete || invites == null)
+            invites?.size ?: 0, incomplete || invites == null, invitationNames)
     }
+
+    /** Android's name for the app that keeps a group, when it is installed and readable; null otherwise. */
+    private fun appName(channel: String): String? = try {
+        app.packageManager.getApplicationLabel(app.packageManager.getApplicationInfo(channel, 0)).toString().trim()
+            .takeIf { it.isNotEmpty() }
+    } catch (_: Exception) { null }
 
     /** Use just this drain, never the replayable event history. Check a burst once per
      * affected conversation against the same visibility rules as the Inbox. Returns the chats whose
@@ -283,7 +299,7 @@ internal class ChatCenter(
     fun onEvents(owner: String, events: JSONArray): Map<ChatKey, Boolean> {
         val arrivals = ChatInbox.arrivals(events)
         if (arrivals.changed) revision++
-        if (arrivals.offers.isNotEmpty() && ready()?.any { it in arrivals.offers } == true) {
+        if (arrivals.offers.isNotEmpty() && ready()?.any { (it.group to it.offer) in arrivals.offers } == true) {
             ChatNotifications.post(app, invitation = true)
         }
         val personalRows by lazy { result(personal())?.let(::direct).orEmpty() }

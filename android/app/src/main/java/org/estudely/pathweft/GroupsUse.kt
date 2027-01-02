@@ -460,13 +460,17 @@ internal object GroupsUse {
      * What the owner reads before confirming: the signed group name and channel, who invites, the exact add event ID
      * (this device joins, signed by the inviter) and the members as of the proof.
      */
-    fun reviewMessage(invitation: Invitation, pinnedNames: Map<String, String>): String = buildString {
+    fun reviewMessage(invitation: Invitation, pinnedNames: Map<String, String>, appLabel: String? = null): String = buildString {
         when (invitation.former) {
             "removed" -> append("You were removed from this group.\n")
             "left" -> append("You left this group.\n")
         }
         append("Group: ${invitation.name ?: "not available yet"}\n")
-        invitation.channel?.let { append("App channel: $it\n") }
+        invitation.channel?.let { channel ->
+            val label = if (channel == AppAccessProtocol.CHAT_CHANNEL) null else clean(appLabel)
+            if (label != null && label != channel) append("App: $label ($channel)\n")
+            else append("App channel: $channel\n")
+        }
         append("Group ID: ${SavedMessages.shortId(invitation.group)}\n")
         invitation.addEventId?.let { append("Add event ID: $it\n") }
         append("Invited by: ${inviterLabel(invitation, pinnedNames)}\n")
