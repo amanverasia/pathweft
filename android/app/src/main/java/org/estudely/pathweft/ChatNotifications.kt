@@ -327,10 +327,17 @@ internal object ChatNotifications {
             context.getString(R.string.inbox_messages), NotificationManager.IMPORTANCE_DEFAULT))
         val open = PendingIntent.getActivity(context, MESSAGES, Intent(context, InboxActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        val word = if (kind == "voice") context.getString(R.string.photo_notice_voice) else context.getString(R.string.photo_notice)
-        val shown = if (kind == "voice") word else PhotoModel.markedCaption(word, caption)
-        val cleanCaption = if (kind == "voice") "" else PhotoModel.captionPreview(caption)
+        val isPage = kind == "page"
+        val word = when {
+            isPage -> context.getString(R.string.pages_page_word)
+            kind == "voice" -> context.getString(R.string.photo_notice_voice)
+            else -> context.getString(R.string.photo_notice)
+        }
+        val shown = if (kind == "voice" || isPage) word else PhotoModel.markedCaption(word, caption)
+        val cleanCaption = if (kind == "voice" || isPage) "" else PhotoModel.captionPreview(caption)
         val title = when {
+            isPage -> if (NoticeNames.on(context) && !name.isNullOrEmpty())
+                context.getString(R.string.pages_notice_from, name) else word
             NoticeNames.on(context) && !name.isNullOrEmpty() && cleanCaption.isNotEmpty() ->
                 context.getString(R.string.photo_notice_from_caption, name, cleanCaption)
             NoticeNames.on(context) && !name.isNullOrEmpty() ->

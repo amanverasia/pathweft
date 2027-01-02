@@ -420,6 +420,7 @@ mod tests {
             voice: None,
             duration_ms: None,
             codec: None,
+            page: None,
             store: None,
         };
         let verify = |inner: &Inner| wrapper.verify_inner(&inner.to_bytes().unwrap());

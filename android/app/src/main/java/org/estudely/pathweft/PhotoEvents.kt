@@ -17,6 +17,17 @@ internal class PhotoArrivalStore(private val prefs: SharedPreferences) {
     data class Stored(
         val id: String, val kind: String, val author: String, val own: Boolean, val timeMs: Long,
         val caption: String? = null,
+        /** For kind "page": the page key and label, so versions from one sender stand as one row ("" when unknown). */
+        val pageKey: String = "",
+        val label: String = "",
+    )
+
+    /** What the node says about one page for the Chats list: whether it is still on this phone, and its title. */
+    data class PageFacts(val present: Boolean, val title: String? = null)
+
+    /** A page arrival looked up through item_list: page key, label, title and presence. */
+    data class PageArrival(
+        val pageKey: String, val label: String, val title: String = "", val present: Boolean = true,
     )
 
     /** Captions by item id, in memory only: never written to the preferences file. */
@@ -38,7 +49,7 @@ internal class PhotoArrivalStore(private val prefs: SharedPreferences) {
                 val id = row.optString("id")
                 list += Stored(id, row.optString("kind").ifEmpty { "photo" },
                     row.optString("author"), row.optBoolean("own"), row.optLong("time"),
-                    captions[id])
+                    captions[id], row.optString("page_key"), row.optString("label"))
             }
             if (list.isNotEmpty()) out[key] = list
         }
@@ -50,7 +61,8 @@ internal class PhotoArrivalStore(private val prefs: SharedPreferences) {
         for ((key, list) in rows) {
             val array = JSONArray()
             for (item in list) array.put(JSONObject().put("id", item.id).put("kind", item.kind)
-                .put("author", item.author).put("own", item.own).put("time", item.timeMs))
+                .put("author", item.author).put("own", item.own).put("time", item.timeMs)
+                .put("page_key", item.pageKey).put("label", item.label))
             root.put(key, array)
         }
         prefs.edit().putString("rows", root.toString()).apply()
@@ -74,7 +86,15 @@ internal class PhotoArrivalStore(private val prefs: SharedPreferences) {
     /** The last stored item and the unseen count for each chat, read in one pass for a whole snapshot. */
     data class Summary(val last: Stored, val unseen: Int)
 
-    @Synchronized fun summaries(): Map<ChatKey, Summary> {
+    private fun pageGroupKey(entry: Stored): String =
+        (if (entry.own) "own" else "other:" + entry.author) + "\u0000" + entry.pageKey + "\u0000" + entry.label
+
+    /**
+     * One row per page (page key + label) from one sender: only the newest arrival shows and counts as
+     * unseen (a new version counts as new; an older hidden row that was read or not never adds a count).
+     * A page whose [pageFacts] says it is no longer on this phone is left out of the Chats list.
+     */
+    @Synchronized fun summaries(pageFacts: ((String, String) -> PageFacts?)? = null): Map<ChatKey, Summary> {
         val rows = all()
         if (rows.isEmpty()) return emptyMap()
         val seen = seenAll()
@@ -85,9 +105,36 @@ internal class PhotoArrivalStore(private val prefs: SharedPreferences) {
                 storage.startsWith("contact:") -> ChatKey(storage.removePrefix("contact:"), false)
                 else -> continue
             }
-            val last = list.lastOrNull() ?: continue
+            val excluded = BooleanArray(list.size)
+            val newest = HashMap<String, Int>()
+            for (index in list.indices) {
+                val entry = list[index]
+                if (entry.kind == "page" && entry.pageKey.isNotEmpty()) {
+                    val facts = pageFacts?.invoke(entry.pageKey, entry.label)
+                    if (facts != null && !facts.present) {
+                        excluded[index] = true
+                        continue
+                    }
+                    val group = pageGroupKey(entry)
+                    val old = newest[group]
+                    if (old == null || entry.timeMs >= list[old].timeMs) newest[group] = index
+                }
+            }
+            val visible = ArrayList<Stored>(list.size)
+            for (index in list.indices) {
+                if (excluded[index]) continue
+                val entry = list[index]
+                if (entry.kind == "page" && entry.pageKey.isNotEmpty()) {
+                    if (newest[pageGroupKey(entry)] != index) continue
+                    val title = pageFacts?.invoke(entry.pageKey, entry.label)?.title
+                    visible += if (!title.isNullOrEmpty() && entry.caption != title) entry.copy(caption = title) else entry
+                } else {
+                    visible += entry
+                }
+            }
+            val last = visible.lastOrNull() ?: continue
             val seenHere = seen[storage]?.toSet().orEmpty()
-            out[key] = Summary(last, list.count { !it.own && it.id !in seenHere })
+            out[key] = Summary(last, visible.count { !it.own && it.id !in seenHere })
         }
         return out
     }
@@ -134,6 +181,42 @@ internal class PhotoArrivalStore(private val prefs: SharedPreferences) {
         if (rows.remove(key.storageKey) != null) save(rows)
     }
 
+    /** A page (or, with no label, every page of that author key) left this phone: drop its arrivals and seen marks. */
+    @Synchronized fun removePage(pageKey: String, label: String? = null) {
+        val rows = all()
+        val doomed = rows.values.flatten()
+            .filter { it.kind == "page" && it.pageKey == pageKey && (label == null || it.label == label) }
+            .map { it.id }.toSet()
+        if (doomed.isEmpty()) return
+        for ((_, list) in rows) list.removeAll { it.id in doomed }
+        rows.entries.removeAll { it.value.isEmpty() }
+        save(rows)
+        for (id in doomed) captions.remove(id)
+        dropSeen(doomed)
+    }
+
+    /** Delete all pages: page previews and unread marks go; photos and voice notes stay. */
+    @Synchronized fun clearPages() {
+        val rows = all()
+        val doomed = rows.values.flatten().filter { it.kind == "page" }.map { it.id }.toSet()
+        if (doomed.isEmpty()) return
+        for ((_, list) in rows) list.removeAll { it.id in doomed }
+        rows.entries.removeAll { it.value.isEmpty() }
+        save(rows)
+        for (id in doomed) captions.remove(id)
+        dropSeen(doomed)
+    }
+
+    private fun dropSeen(ids: Set<String>) {
+        val seen = seenAll()
+        var changed = false
+        for (list in seen.values) if (list.removeAll { it in ids }) changed = true
+        if (!changed) return
+        val root = JSONObject()
+        for ((key, list) in seen) root.put(key, JSONArray(list))
+        prefs.edit().putString("seen", root.toString()).apply()
+    }
+
     /** One photo was deleted from this phone: drop its arrival row and seen mark everywhere. */
     @Synchronized fun forgetItem(itemId: String) {
         val rows = all()
@@ -170,6 +253,10 @@ internal class PhotoArrivalStore(private val prefs: SharedPreferences) {
 internal object PhotoEventWords {
     /** The chat-list preview for an arrived item standing last in its chat (words from resources, point 12). */
     fun preview(stored: PhotoArrivalStore.Stored, photoWord: String, voiceWord: String, you: (String) -> String): String {
+        if (stored.kind == "page") {
+            val title = PageHtml.cleanLine(stored.caption.orEmpty(), 80)
+            return if (title.isEmpty()) "Page" else "Page: $title"
+        }
         val word = if (stored.kind == "voice") voiceWord else PhotoModel.markedCaption(photoWord, stored.caption)
         return if (stored.own) you(word) else word
     }
@@ -192,10 +279,11 @@ internal object ChatPhotoArrivals {
         photoWord: String,
         voiceWord: String,
         you: (String) -> String,
+        pageFacts: ((String, String) -> PhotoArrivalStore.PageFacts?)? = null,
     ): List<ChatInbox.Row> {
         fun preview(last: PhotoArrivalStore.Stored) =
             PhotoEventWords.preview(last, photoWord, voiceWord, you)
-        val stored = store.summaries()
+        val stored = store.summaries(pageFacts)
         val known = rows.mapTo(HashSet()) { it.key }
         val merged = ArrayList<ChatInbox.Row>(rows.size + contacts.size)
         for (row in rows) {

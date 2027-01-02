@@ -1692,6 +1692,7 @@ fn max_caption_photo_offer_fits_every_route() {
         voice: None,
         duration_ms: None,
         codec: None,
+        page: None,
         store,
     };
 

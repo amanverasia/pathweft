@@ -1819,6 +1819,7 @@ impl State {
                 duration_ms,
                 codec,
                 store,
+                page,
             } => {
                 self.item_offer_received(
                     key,
@@ -1840,6 +1841,7 @@ impl State {
                         duration_ms,
                         codec,
                         store,
+                        page,
                     },
                 )
                 .await;

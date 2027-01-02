@@ -63,6 +63,13 @@ class SettingsPlaceActivity : Activity() {
     private var photoSpace: Long? = null
     private var readingPhotos = false
     private var photosAt = 0L
+    // Pages (E-142): the one row with the space used, read on its own worker.
+    private val pageWorker = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "page-settings").apply { isDaemon = true }
+    }
+    private var pagesSpace: Long? = null
+    private var readingPages = false
+    private var pagesAt = 0L
     /** Grows whenever the screen comes to the front or leaves it; an answer that belongs to an earlier one is dropped. */
     private var generation = 0
 
@@ -107,6 +114,7 @@ class SettingsPlaceActivity : Activity() {
         // The battery state may have changed while Android's pages were open: read it again.
         keepRunningAt = 0
         photosAt = 0
+        pagesAt = 0
         handler.post(tick)
     }
 
@@ -125,6 +133,7 @@ class SettingsPlaceActivity : Activity() {
         keepRunningDialog = null
         keepRunningWorker.shutdownNow()
         photoWorker.shutdownNow()
+        pageWorker.shutdownNow()
         super.onDestroy()
     }
 
@@ -173,6 +182,26 @@ class SettingsPlaceActivity : Activity() {
             } catch (_: RejectedExecutionException) {
                 readingPhotos = false
                 photosAt = now - PHOTOS_MS + RETRY_MS
+            }
+        }
+        if (!readingPages && now - pagesAt >= PHOTOS_MS) {
+            readingPages = true
+            pagesAt = now
+            try {
+                pageWorker.execute {
+                    val node = PageNodeHolder.node()
+                    val bytes = try {
+                        if (node.supported()) node.space()?.used else null
+                    } catch (_: Exception) { null }
+                    runOnUiThread {
+                        if (seq != generation || isFinishing || isDestroyed) return@runOnUiThread
+                        readingPages = false
+                        if (bytes != pagesSpace) { pagesSpace = bytes; show() }
+                    }
+                }
+            } catch (_: RejectedExecutionException) {
+                readingPages = false
+                pagesAt = now - PHOTOS_MS + RETRY_MS
             }
         }
         if (!readingKeepRunning && now - keepRunningAt >= KEEP_RUNNING_MS) {
@@ -256,6 +285,7 @@ class SettingsPlaceActivity : Activity() {
             directCheckFailed = directCheckFailed,
             keepRunning = keepRunningState,
             photoSpaceBytes = photoSpace,
+            pagesSpaceBytes = pagesSpace,
         )
     }
 
@@ -330,6 +360,7 @@ class SettingsPlaceActivity : Activity() {
                     // delivery check (D-94)
                     SettingsTarget.DELIVERY_CHECK_SENT -> startActivity(Intent(this@SettingsPlaceActivity, DeliveryCheckSentActivity::class.java))
                     SettingsTarget.PHOTOS_DELETE -> confirmDeleteAllPhotos()
+                    SettingsTarget.PAGES_DELETE -> startActivity(Intent(this@SettingsPlaceActivity, PageSettingsActivity::class.java))
                 }
             } catch (_: RejectedExecutionException) { busy() }
         }
@@ -350,6 +381,28 @@ class SettingsPlaceActivity : Activity() {
                             if (ok) getString(R.string.photo_deleted_all) else getString(R.string.photo_could_not_delete),
                             Toast.LENGTH_LONG).show()
                         photosAt = 0 // read the new space at once
+                    }
+                }
+            }
+            .show()
+    }
+
+    /** Delete every page on this phone, after asking; they stay on other phones and in the network (E-142). */
+    private fun confirmDeleteAllPages() {
+        if (isFinishing || isDestroyed) return
+        AlertDialog.Builder(this)
+            .setTitle(R.string.pages_delete_all)
+            .setMessage(R.string.pages_delete_all_ask)
+            .setNegativeButton(R.string.pages_cancel, null)
+            .setPositiveButton(R.string.pages_delete_all) { _, _ ->
+                pageWorker.execute {
+                    val ok = try { PageNodeHolder.node().deleteAll() } catch (_: Exception) { false }
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) Toast.makeText(
+                            this@SettingsPlaceActivity,
+                            if (ok) getString(R.string.pages_deleted_all) else getString(R.string.pages_could_not_delete),
+                            Toast.LENGTH_LONG).show()
+                        pagesAt = 0
                     }
                 }
             }

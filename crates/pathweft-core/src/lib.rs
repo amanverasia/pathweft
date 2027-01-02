@@ -14,6 +14,7 @@ pub mod link;
 pub mod mailbox_invite;
 pub mod nearby;
 pub mod nearby_ask;
+pub mod page;
 pub mod pair;
 pub mod ratchet;
 mod router;
@@ -44,6 +45,13 @@ pub use mailbox_invite::{
     INVITE_CARD_PREFIX, INVITE_SECRET_BYTES, InviteCard, MAX_INVITE_CARD_CHARS, invite_secret_hash,
     random_invite_id, random_invite_secret, valid_invite_note, validate_canonical_socket_addr,
 };
+pub use page::{
+    MAX_PAGE_HEADER_BYTES, MAX_PAGE_HTML_BYTES, MAX_PAGE_ITEM_BYTES, MAX_PAGE_LABEL_BYTES,
+    MAX_PAGE_NAME_BYTES, MAX_PAGE_TITLE_BYTES, PAGE_FUTURE_MS, PAGE_HEADER_SLOT_BYTES, PageClaim,
+    PageError, PageHeader, PageKey, PageLabel, PageSignature, check_page_not_future,
+    claim_signature, next_page_version, next_publish_ms, page_content_hash, page_link,
+    parse_page_link, validate_label, validate_name, validate_title, verify_claim_signature,
+};
 pub use router::{Action, DropReason, Origin, Router, SEEN_CAPACITY};
 pub use secret_json::to_zeroizing_json;
 mod scoped_group;
@@ -53,10 +61,10 @@ pub use item::{
     MAX_ITEM_WANT_RANGES, MAX_OFFER_DURATION_GROUP_MS, MAX_OFFER_DURATION_PERSONAL_MS,
     MAX_PHOTO_DIMENSION_PX, MAX_PHOTO_ITEM_BYTES, MAX_PHOTO_THUMBNAIL_BYTES, MAX_VOICE_DURATION_MS,
     MAX_VOICE_ITEM_BYTES, MAX_VOICE_WAVEFORM_BYTES, MIN_VOICE_DURATION_MS,
-    MIN_VOICE_WAVEFORM_BYTES, PhotoMeta, PieceRange, StorePlace, VoiceMeta, clean_caption,
-    decode_item_piece, encode_item_piece, expected_piece_len, item_hash, item_piece_ad,
-    item_piece_nonce, missing_item_ranges, open_item_piece, seal_item_piece, validate_item_offer,
-    validate_item_offer_expiry, validate_item_ranges, validate_item_want,
+    MIN_VOICE_WAVEFORM_BYTES, PageMeta, PhotoMeta, PieceRange, StorePlace, VoiceMeta,
+    clean_caption, decode_item_piece, encode_item_piece, expected_piece_len, item_hash,
+    item_piece_ad, item_piece_nonce, missing_item_ranges, open_item_piece, seal_item_piece,
+    validate_item_offer, validate_item_offer_expiry, validate_item_ranges, validate_item_want,
 };
 pub use scoped_group::{ScopedGroup, ScopedGroupKind};
 pub use secure::{
@@ -116,6 +124,8 @@ pub enum Error {
     InvalidInvite(&'static str),
     #[error("invalid pairing data: {0}")]
     InvalidPair(&'static str),
+    #[error("invalid page: {0}")]
+    InvalidPage(crate::page::PageError),
     #[error("invalid payload: {0}")]
     Json(#[from] serde_json::Error),
 }

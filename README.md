@@ -8,14 +8,17 @@ Pathweft is an open-source network that brings every path between devices togeth
 
 **One network for many apps.** Pathweft runs as one shared service on a device, so that independent apps can use the same paths instead of each building their own. The person decides which apps may use it and whom each one can reach. This interface is a preview.
 
-**Chat is the first thing that runs on it.** The Android app has a built-in private chat for everyday use and testing. What travels today is mostly text messages and photos; larger things are planned.
+**Chat is the first thing that runs on it.** The Android app has a built-in private chat for everyday use and testing. What travels today is text messages, photos and small pages without scripts; larger things are planned.
 
 Devices pass sealed messages on for each other and cannot read them. This is always on in the Android app and on by default on computers and relay devices.
 
-## Status (0.3.36)
+## Status (0.3.37)
 
 Pathweft is an active early-stage release for testing. Verified current capabilities are listed separately from future direction below.
 
+- **Android `0.3.37` (test version: by invitation on Google Play, or as an [app file on GitHub](https://github.com/amanverasia/pathweft/releases); needs no Google Play Services; [getting started](docs/getting-started.md)):**
+  - Pages: you can make a small website without scripts, or choose an HTML file, and send it to a person or a group, nearby and between contacts over the internet (measured on virtual phones only). Both people need 0.3.37. A page opens in Pathweft without internet in a locked viewer: scripts do not run, nothing leaves the phone, and a web link is asked about first. You can pass a page on, send a new version, take it down, report a page and block its author; under your own page you see whether it was delivered. The largest page is 64 KB, and **Settings → Pages** shows the space used, **Delete all pages** and blocked page authors. In a chat the **+** button beside the message field now offers **Photo** and **Page**.
+  - The privacy page and terms now describe pages and are dated 4 January 2027; everyone is asked once more to agree (Terms version 6). Chats and contacts stay after the update. The invite-import help no longer names an old invitation rule that was removed.
 - **Android `0.3.36` (test version: by invitation on Google Play, or as an [app file on GitHub](https://github.com/amanverasia/pathweft/releases); needs no Google Play Services; [getting started](docs/getting-started.md)):**
   - Group invitations between phones near each other are ready in about a second in our virtual-phone tests; before, they could take half a minute or stay in "collecting". Both people need 0.3.36. An open invitation window shows **Join** by itself when the invitation is complete, and old declined invitations no longer slow down or block a new one.
   - The invitation window is in plain words: who invites you, to which group, who is in it, and **Join** or **Decline**. Technical lines are behind **Details**. Invitations to a group of another app on Pathweft give a notification and a row in Chats naming the inviter and the app.
@@ -49,7 +52,7 @@ Pathweft is an active early-stage release for testing. Verified current capabili
 
 ## Where Pathweft is heading
 
-*Planned direction — not yet built in `0.3.36`.*
+*Planned direction — not yet built in `0.3.37`.*
 
 - **Discover:** finding things and people nearby, building on Nearby.
 - **More apps on one network:** Pathweft stays the shared network service on the device, so that independent community apps (starting with Estudely) can build on it with their own look, larger messages and community rooms.

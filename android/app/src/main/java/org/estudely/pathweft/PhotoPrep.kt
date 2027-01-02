@@ -27,6 +27,9 @@ internal object PhotoLimits {
     const val RECEIVE_MAX_PIXELS = 4_000_000
     /** A picked file larger than this is refused before it is read into memory. */
     const val PICK_MAX_BYTES = 32 * 1024 * 1024
+    /** Bounds for a picked picture: absurd dimensions are refused before any decoder allocates pixels. */
+    const val PICK_MAX_SIDE_PX = 32_768
+    const val PICK_MAX_PIXELS = 268_435_456L
 }
 
 /** What the EXIF orientation asks for: a rotation and maybe a mirror. Pure, so every case is tested. */
@@ -89,6 +92,11 @@ internal object PhotoSizes {
         while (longSide > 0 && (longSide + sample - 1) / sample > capPx) sample *= 2
         return sample
     }
+
+    /** True when the header's dimensions are sane enough to decode with a bounded sample size. */
+    fun pickBoundsAllowed(width: Int, height: Int): Boolean =
+        width > 0 && height > 0 && width <= PhotoLimits.PICK_MAX_SIDE_PX && height <= PhotoLimits.PICK_MAX_SIDE_PX &&
+            width.toLong() * height.toLong() <= PhotoLimits.PICK_MAX_PIXELS
 
     /** The sample size that brings the decoded bitmap nearest to [targetSide] on its long side. */
     fun inSampleSizeFor(width: Int, height: Int, targetSide: Int): Int {
@@ -295,6 +303,14 @@ internal sealed interface PhotoPrepSourceResult {
     data class Refused(val failure: PhotoPrepFailure) : PhotoPrepSourceResult
 }
 
+/** Why a picture for a made page was refused. */
+internal enum class PagePictureFailure { NOT_A_PHOTO, TOO_LARGE, NO_ROOM }
+
+internal sealed interface PagePictureResult {
+    data class Ready(val jpeg: ByteArray, val width: Int, val height: Int) : PagePictureResult
+    data class Refused(val failure: PagePictureFailure) : PagePictureResult
+}
+
 /**
  * Decode a picked image off the main thread, turn its pixels by the EXIF orientation, shrink and re-encode it.
  * Only pixels survive `Bitmap.compress`; the output is still scanned and refused if a metadata segment appears.
@@ -308,6 +324,9 @@ internal object PhotoPrep {
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0 || bounds.outMimeType == null) {
                 if (bounds.outMimeType?.startsWith("image/") != true) return PhotoPrepResult.Refused(PhotoPrepFailure.NOT_A_PHOTO)
                 if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return PhotoPrepResult.Refused(PhotoPrepFailure.NOT_A_PHOTO)
+            }
+            if (!PhotoSizes.pickBoundsAllowed(bounds.outWidth, bounds.outHeight)) {
+                return PhotoPrepResult.Refused(PhotoPrepFailure.TOO_LARGE)
             }
             val orientation = PhotoOrientation.of(exifOrientation)
             val options = BitmapFactory.Options().apply {
@@ -352,6 +371,9 @@ internal object PhotoPrep {
                     return PhotoPrepSourceResult.Refused(PhotoPrepFailure.NOT_A_PHOTO)
                 }
             }
+            if (!PhotoSizes.pickBoundsAllowed(bounds.outWidth, bounds.outHeight)) {
+                return PhotoPrepSourceResult.Refused(PhotoPrepFailure.TOO_LARGE)
+            }
             val orientation = PhotoOrientation.of(exifOrientation)
             val options = BitmapFactory.Options().apply {
                 inSampleSize = PhotoSizes.inSampleSize(bounds.outWidth, bounds.outHeight)
@@ -391,6 +413,70 @@ internal object PhotoPrep {
         PhotoPrepResult.Refused(PhotoPrepFailure.TOO_LARGE)
     } catch (_: Exception) {
         PhotoPrepResult.Refused(PhotoPrepFailure.NOT_A_PHOTO)
+    }
+
+    /** Long side and JPEG quality for a page picture, tried in order until it fits the page's byte budget. */
+    private val PAGE_PICTURE_STEPS: List<Pair<Int, Int>> = listOf(
+        1_280 to 85, 1_280 to 75, 1_024 to 75, 1_024 to 65, 800 to 65, 800 to 55,
+        640 to 55, 640 to 45, 480 to 45, 480 to 35, 360 to 35, 360 to 30,
+        240 to 30, 240 to 25, 160 to 25, 160 to 20,
+    )
+
+    /**
+     * Prepare one picture for a made page: same bounds, EXIF orientation, metadata stripping and clean scan as
+     * the photo path, scaled and compressed until the JPEG fits [maxJpegBytes]. No thumbnail is made.
+     */
+    fun prepareForPage(pickedBytes: ByteArray, exifOrientation: Int, maxJpegBytes: Int): PagePictureResult {
+        if (maxJpegBytes < 256) return PagePictureResult.Refused(PagePictureFailure.NO_ROOM)
+        var oriented: Bitmap? = null
+        try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(pickedBytes, 0, pickedBytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                return PagePictureResult.Refused(PagePictureFailure.NOT_A_PHOTO)
+            }
+            if (!PhotoSizes.pickBoundsAllowed(bounds.outWidth, bounds.outHeight)) {
+                return PagePictureResult.Refused(PagePictureFailure.TOO_LARGE)
+            }
+            val options = BitmapFactory.Options().apply {
+                inSampleSize = PhotoSizes.inSampleSize(bounds.outWidth, bounds.outHeight)
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val decoded = BitmapFactory.decodeByteArray(pickedBytes, 0, pickedBytes.size, options)
+                ?: return PagePictureResult.Refused(PagePictureFailure.NOT_A_PHOTO)
+            clearGainmap(decoded)
+            val orientation = PhotoOrientation.of(exifOrientation)
+            val turned = applyOrientation(decoded, orientation)
+            if (turned !== decoded) decoded.recycle()
+            oriented = turned
+            for ((side, quality) in PAGE_PICTURE_STEPS) {
+                val (w, h) = PhotoSizes.scaled(turned.width, turned.height, side)
+                val scaled = if (w == turned.width && h == turned.height) turned
+                    else Bitmap.createScaledBitmap(turned, w, h, true).also { clearGainmap(it) }
+                try {
+                    val jpeg = encodeJpeg(scaled, quality)?.let { JpegMarkers.stripForbiddenSegments(it) }
+                        ?: return PagePictureResult.Refused(PagePictureFailure.NOT_A_PHOTO)
+                    if (!JpegMarkers.cleanOfMetadata(jpeg)) {
+                        return PagePictureResult.Refused(PagePictureFailure.TOO_LARGE)
+                    }
+                    if (jpeg.size <= maxJpegBytes) {
+                        if (HostilePhoto.check(jpeg) == null) {
+                            return PagePictureResult.Refused(PagePictureFailure.NOT_A_PHOTO)
+                        }
+                        return PagePictureResult.Ready(jpeg, w, h)
+                    }
+                } finally {
+                    if (scaled !== turned) scaled.recycle()
+                }
+            }
+            return PagePictureResult.Refused(PagePictureFailure.NO_ROOM)
+        } catch (_: OutOfMemoryError) {
+            return PagePictureResult.Refused(PagePictureFailure.TOO_LARGE)
+        } catch (_: Exception) {
+            return PagePictureResult.Refused(PagePictureFailure.NOT_A_PHOTO)
+        } finally {
+            oriented?.let { if (!it.isRecycled) it.recycle() }
+        }
     }
 
     private fun encodeSteps(source: Bitmap): PhotoPrepResult {

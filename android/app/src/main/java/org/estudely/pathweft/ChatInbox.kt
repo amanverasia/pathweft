@@ -113,6 +113,10 @@ internal object ChatInbox {
         val mine = last?.optString("author") == owner
         val preview = when {
             last == null -> "No messages yet"
+            last.optString("kind") == "page" -> {
+                val title = PageHtml.cleanLine(last.optString("title").ifEmpty { last.optString("caption") }, 80)
+                if (title.isEmpty()) "Page" else "Page: $title"
+            }
             last.optString("kind") == "retracted" -> "Message retracted"
             last.optString("kind") != "message" -> "Message unavailable"
             last.optBoolean("plain_after_secure") -> SavedMessages.PLAIN_AFTER_SECURE_WARNING
@@ -145,7 +149,10 @@ internal object ChatInbox {
         .thenBy { it.name.orEmpty().lowercase() }.thenBy { it.key.storageKey })
 
     /** One arrived item (`item_received`): its row id, its kind (`photo`, later `voice`), writer and caption. */
-    data class ItemArrival(val id: String, val kind: String, val author: String, val caption: String = "")
+    data class ItemArrival(
+        val id: String, val kind: String, val author: String, val caption: String = "",
+        val pageKey: String = "", val label: String = "",
+    )
 
     /** Only newly drained receive events can notify. Reconcile with the visible IDs, since
      * membership, blocking, a retraction or a forget can change before the worker runs. */
@@ -205,12 +212,16 @@ internal object ChatInbox {
                     }
                     val id = details.optString("id")
                     if (key != null && id.isNotEmpty()) {
+                        val kind = details.optString("kind").ifEmpty { "photo" }
+                        val caption = if (kind == "page") details.optString("title").ifEmpty { details.optString("caption") }
+                        else details.optString("caption")
                         items.getOrPut(key) { mutableListOf() } += ItemArrival(
-                            id, details.optString("kind").ifEmpty { "photo" }, details.optString("author"),
-                            details.optString("caption"))
+                            id, kind, details.optString("author"), caption,
+                            details.optString("page_key"), details.optString("label"))
                     }
                 }
                 "items_changed" -> { changed = true; itemsChanged = true }
+                "pages_changed" -> { changed = true; itemsChanged = true }
             }
         }
         return Arrivals(messages, offers, changed, extras, dropped, items, itemsChanged)

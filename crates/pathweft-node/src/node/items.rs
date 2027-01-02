@@ -48,7 +48,7 @@ use tokio::time::Instant;
 
 /// Kinds this build sends and receives. Voice joins when its sender lands;
 /// the format and store already carry both kinds.
-pub(crate) const ITEM_KINDS: [&str; 1] = ["photo"];
+pub(crate) const ITEM_KINDS: [&str; 2] = ["photo", "page"];
 /// Offer resend while no want arrives (design section 4.3 step 2).
 const OFFER_RESEND_MS: u64 = 30_000;
 /// Offers for one transfer before the sender stops; the count starts again
@@ -122,13 +122,13 @@ const AWAY_RETRIES: [Duration; 3] = [
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum ChatRef {
+pub(crate) enum ChatRef {
     Contact(NodeId),
     Group(NodeId),
 }
 
 impl ChatRef {
-    pub(super) fn json_fields(self) -> Value {
+    pub(crate) fn json_fields(self) -> Value {
         match self {
             ChatRef::Contact(contact) => json!({"contact": contact}),
             ChatRef::Group(group) => json!({"group": group}),
@@ -531,7 +531,8 @@ fn parse_kind(name: &str) -> Result<ItemKind> {
     match name {
         "photo" => Ok(ItemKind::Photo),
         "voice" => Ok(ItemKind::Voice),
-        _ => bail!("item_unknown_kind: only photo items are known"),
+        "page" => Ok(ItemKind::Page),
+        _ => bail!("item_unknown_kind: only photo, voice and page items are known"),
     }
 }
 
@@ -539,6 +540,7 @@ pub(super) fn kind_name(kind: ItemKind) -> &'static str {
     match kind {
         ItemKind::Photo => "photo",
         ItemKind::Voice => "voice",
+        ItemKind::Page => "page",
     }
 }
 
@@ -632,6 +634,7 @@ fn incoming_state(row: &IncomingRow) -> (&'static str, Option<&'static str>) {
         IncomingState::Failed(IncomingFailReason::Stalled) => ("failed", Some("gave_up")),
         IncomingState::Failed(IncomingFailReason::Expired) => ("failed", Some("expired")),
         IncomingState::Failed(IncomingFailReason::SpaceFull) => ("failed", Some("space_full")),
+        IncomingState::Failed(IncomingFailReason::PageFuture) => ("failed", Some("page_future")),
     }
 }
 
@@ -656,6 +659,18 @@ fn meta_fields(meta: &StoredMeta, out: &mut serde_json::Map<String, Value>) {
         } => {
             out.insert("thumbnail_size".into(), json!(waveform_len));
             out.insert("duration_ms".into(), json!(duration_ms));
+        }
+        StoredMeta::Page {
+            page_key,
+            label,
+            version,
+            gone,
+            ..
+        } => {
+            out.insert("page_key".into(), json!(page_key.to_string()));
+            out.insert("label".into(), json!(label.as_str()));
+            out.insert("version".into(), json!(version));
+            out.insert("gone".into(), json!(gone));
         }
     }
 }
@@ -703,7 +718,7 @@ impl State {
         }
     }
 
-    fn item_group_members(&self, group: NodeId) -> Result<Vec<NodeId>> {
+    pub(super) fn item_group_members(&self, group: NodeId) -> Result<Vec<NodeId>> {
         let members = self
             .groups
             .group_members(group)
@@ -839,7 +854,7 @@ impl State {
     }
 
     fn item_retryable(&self, row: &OutgoingRow) -> bool {
-        if self.is_blocked(&row.recipient) {
+        if self.is_blocked(&row.recipient) || row.dropped {
             return false;
         }
         matches!(row.state, OutgoingState::Failed(_))
@@ -1374,7 +1389,7 @@ impl State {
     /// route only, at most `MAX_ITEM_HOPS` hops: the group-only member's own
     /// link, a direct adapter link, a discovery path, or a configured route.
     /// Pieces take the bulk lane.
-    async fn item_transmit(
+    pub(super) async fn item_transmit(
         &self,
         packet: &Envelope,
         dest: NodeId,
@@ -1660,6 +1675,7 @@ pub(super) struct ItemOfferMsg {
     pub(super) key: [u8; 32],
     pub(super) photo: Option<pathweft_core::PhotoMeta>,
     pub(super) voice: Option<pathweft_core::VoiceMeta>,
+    pub(super) page: Option<pathweft_core::PageMeta>,
     pub(super) duration_ms: Option<u32>,
     #[allow(dead_code)] // read by the voice step
     pub(super) codec: Option<pathweft_core::ItemCodec>,
@@ -1740,7 +1756,10 @@ impl State {
             due
         };
         if sweep {
-            let _ = self.items_call(move |store| store.sweep(raw_now)).await;
+            let pages = Arc::clone(&self.pages);
+            let _ = self
+                .items_call(move |store| store.sweep_with_pages(raw_now, pages))
+                .await;
         }
         self.items_resync().await;
         self.items_apply_wants().await;
@@ -1790,7 +1809,7 @@ impl State {
             let mut away = HashSet::new();
             for row in &snapshot.rows {
                 let (peer, wire) = match row {
-                    Row::Outgoing(row) if row.state.is_waiting() => {
+                    Row::Outgoing(row) if row.state.is_waiting() && !row.dropped => {
                         (row.recipient, Some(row.wire_item_id))
                     }
                     // A store-only incoming row with no nearby route waits for the
@@ -2069,6 +2088,10 @@ impl State {
             self.item_store_in_complete(row).await;
             return;
         }
+        if row.kind == ItemKind::Page {
+            self.item_complete_page(row).await;
+            return;
+        }
         let item_id = row.item_id;
         match self
             .items
@@ -2193,6 +2216,7 @@ impl State {
             // that chat; an ended row is never changed again.
             if row.recipient != source
                 || !row.state.is_waiting()
+                || row.dropped
                 || scope.is_some_and(|scope| row.group_id != Some(scope))
                 || row
                     .group_id
@@ -2287,6 +2311,7 @@ impl State {
         for row in &snapshot.rows {
             if let Row::Outgoing(row) = row
                 && row.state.is_waiting()
+                && !row.dropped
             {
                 by_recipient.entry(row.recipient).or_default().push(row);
             }
@@ -2396,7 +2421,7 @@ impl State {
             due
         };
         if offer_due {
-            let (photo, voice, duration_ms, codec) = match &row.meta {
+            let (photo, voice, duration_ms, codec, page) = match &row.meta {
                 StoredMeta::Photo {
                     thumbnail_len,
                     width,
@@ -2412,6 +2437,7 @@ impl State {
                     None,
                     None,
                     None,
+                    None,
                 ),
                 StoredMeta::Voice {
                     waveform_len,
@@ -2423,7 +2449,9 @@ impl State {
                     }),
                     Some(*duration_ms),
                     Some(pathweft_core::ItemCodec::AacLcMp4),
+                    None,
                 ),
+                StoredMeta::Page { .. } => (None, None, None, None, row.meta.page()),
             };
             let offer = Inner::ItemOffer {
                 item_id: wire,
@@ -2441,6 +2469,7 @@ impl State {
                 duration_ms,
                 codec,
                 store: None,
+                page,
             };
             let _ = self.item_secure_send(recipient, group, offer).await;
         }
@@ -2557,6 +2586,50 @@ impl State {
             self.item_wake();
             return;
         }
+        if offer.kind == ItemKind::Page {
+            let mut rt = self.items_rt.lock().unwrap();
+            let arrivals = rt.offer_arrivals.entry(source).or_default();
+            while arrivals
+                .front()
+                .is_some_and(|at| at.elapsed() >= OFFER_ARRIVALS_WINDOW)
+            {
+                arrivals.pop_front();
+            }
+            if arrivals.len() >= OFFER_ARRIVALS_MAX {
+                return;
+            }
+            arrivals.push_back(Instant::now());
+        }
+        if offer.kind == ItemKind::Page {
+            let Some(meta) = offer.page.as_ref() else {
+                return;
+            };
+            let allow_internet = offer.store.is_some() || internet_origin;
+            let chk = self.page_offer_check(meta, offer.total_len, source).await;
+            match chk {
+                Ok(super::pages::PageOfferCheck::Blocked) => return,
+                Ok(super::pages::PageOfferCheck::Full) => {
+                    self.items_rt.lock().unwrap().answer_routed(
+                        offer.item_id,
+                        source,
+                        offer.group_id,
+                        ItemWantStatus::Refused,
+                        Some(ItemRefuseReason::Full),
+                        allow_internet,
+                    );
+                    self.item_wake();
+                    return;
+                }
+                Ok(super::pages::PageOfferCheck::Ok) => {}
+                Err(_) => return,
+            }
+            if self
+                .page_gone_offer(meta, source, offer.group_id, offer.item_id, allow_internet)
+                .await
+            {
+                return;
+            }
+        }
         let Ok(snapshot) = self.items_snapshot().await else {
             return;
         };
@@ -2631,7 +2704,7 @@ impl State {
                 .await;
             return;
         }
-        {
+        if offer.kind != ItemKind::Page {
             let mut rt = self.items_rt.lock().unwrap();
             let arrivals = rt.offer_arrivals.entry(source).or_default();
             while arrivals
@@ -2652,8 +2725,8 @@ impl State {
         {
             Some(ItemRefuseReason::TooLarge)
         } else {
-            let meta = match (offer.kind, offer.photo, offer.voice) {
-                (ItemKind::Photo, Some(photo), _) => StoredMeta::Photo {
+            let meta = match (offer.kind, offer.photo, offer.voice, offer.page) {
+                (ItemKind::Photo, Some(photo), _, None) => StoredMeta::Photo {
                     thumbnail_len: photo.thumbnail_len,
                     width: photo.width,
                     height: photo.height,
@@ -2663,9 +2736,16 @@ impl State {
                         .as_deref()
                         .and_then(pathweft_core::clean_caption),
                 },
-                (ItemKind::Voice, _, Some(voice)) => StoredMeta::Voice {
+                (ItemKind::Voice, None, Some(voice), None) => StoredMeta::Voice {
                     waveform_len: voice.waveform_len,
                     duration_ms: offer.duration_ms.unwrap_or(0),
+                },
+                (ItemKind::Page, None, None, Some(page)) => StoredMeta::Page {
+                    header_len: page.header_len,
+                    page_key: page.page_key,
+                    label: page.label,
+                    version: page.version,
+                    gone: page.gone,
                 },
                 _ => return,
             };

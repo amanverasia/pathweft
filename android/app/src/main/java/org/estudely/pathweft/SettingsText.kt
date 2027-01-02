@@ -56,6 +56,8 @@ internal val SETTINGS_STRINGS: Map<SettingsMsg, Int> = mapOf(
     SettingsMsg.VERSION to R.string.app_version,
     SettingsMsg.PHOTOS_DELETE to R.string.settings_photos_delete,
     SettingsMsg.PHOTOS_SPACE to R.string.settings_photos_space,
+    SettingsMsg.PAGES to R.string.settings_pages_row,
+    SettingsMsg.PAGES_SPACE to R.string.settings_pages_space,
 )
 
 internal val SETTINGS_PLURALS: Map<SettingsPlural, Int> = mapOf(

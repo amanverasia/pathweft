@@ -1,9 +1,9 @@
 <!-- Written by scripts/app_texts.py from website/privacy.html. -->
 <h2>Privacy policy</h2>
-<p>For the Android app Pathweft (com.pathweft.app) and the website pathweft.com.<br>Last changed on 1 January 2027.</p>
+<p>For the Android app Pathweft (com.pathweft.app) and the website pathweft.com.<br>Last changed on 4 January 2027.</p>
 <h4>In short</h4>
 <ul>
-<li>Your messages and photos are encrypted from sender to recipient. We do not run a messaging server. We only run a small store that holds encrypted photos for a short time.</li>
+<li>Your messages and photos are encrypted from sender to recipient. We do not run a messaging server. We only run a small store that holds encrypted photos and pages for a short time.</li>
 <li>Pathweft has no account, no ads and no analytics companies, and it does not use your location. Test versions send sealed technical diagnostics to us. This is required, and you agree to it before you start.</li>
 <li>Your chat history and secret keys stay out of Android backups. Internet relays, used by internet chat, can store encrypted copies and see connection details. Internet chat is on after you agree, and you can turn it off.</li>
 <li>People nearby can notice that a phone with Pathweft is there. They cannot read what you write. Notes you write in Nearby are different: they are public, so anyone around you with Pathweft can read them.</li>
@@ -65,6 +65,11 @@
 <p>If the other person is not near and Internet is on, your phone puts an encrypted copy of the photo in our store, store.pathweft.com. In a group, it puts one copy there for each member who is not near. The other phone collects the copy, and then it is deleted. A copy that nobody collects is deleted after 7 days.</p>
 <p>We cannot open the copy. Our server and Cloudflare, which carries the connection, can see your internet address, the time and the size, but not who the photo is for. Our server does not save internet addresses.</p>
 <p>To keep photos nearby only, turn off Internet in Settings. While roaming, photos never use the internet.</p>
+<h4>Pages</h4>
+<p>A page is a small website that you write and send to a chat. It carries its title, the name you wrote on it, the date, and a key that is the same on all your pages. Your phone tells your contacts that this key is yours. Anyone who has a page can pass it on. People who are not your contacts see the name you wrote, not your Pathweft ID.</p>
+<p>If you take a page down, it is deleted from the phones you sent it to as soon as the notice reaches them. People who got it from someone else may still have it.</p>
+<p>Pages travel encrypted, like photos: from phone to phone, or through our store for up to 7 days. Your phone keeps up to 256 pages and 16 MB until you delete them.</p>
+<p>Opening a page sends nothing from your phone. If you tap a web link in it, Pathweft asks first and then opens your browser. Reporting a page opens your e-mail app with the page’s title, name, key, label, version, date and checksum, and who sent it to you.</p>
 <h4>What the app may do, and why</h4>
 <p><b>Nearby devices (Bluetooth, Direct Wi-Fi on Android 13+, and since Android 17, the local network)</b><br>To find other phones with Pathweft and to connect to them over Bluetooth, Direct Wi-Fi (Wi-Fi Aware or Wi-Fi Direct), or the local Wi-Fi network. Pathweft declares to Android that it does not work out your location from this and never asks for Location permission.</p>
 <p><b>Camera</b><br>Only while you scan a QR code. The app reads the code from the picture at once. No picture of a code is saved or sent. You can also paste the text of a card and never allow the camera.</p>

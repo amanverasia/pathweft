@@ -114,7 +114,18 @@ internal object PhotoFlow {
         return PhotoSendHolder.takeResult(token)
     }
 
-    private fun prepareFrom(activity: Activity, uri: Uri): PhotoPrepSourceResult {
+    /** The bytes of one picked file and its EXIF orientation, or why it could not be read. */
+    sealed interface PickRead {
+        data class Ok(val bytes: ByteArray, val orientation: Int) : PickRead
+        object TooLarge : PickRead
+        object Failed : PickRead
+    }
+
+    /**
+     * Read a picked file off the main thread: EXIF orientation from the header, then the bytes up to
+     * [PhotoLimits.PICK_MAX_BYTES]. Shared by photo sending and a picture in a made page (no permission).
+     */
+    fun readPicked(activity: Activity, uri: Uri): PickRead {
         return try {
             val resolver = activity.contentResolver
             var orientation = ExifInterface.ORIENTATION_NORMAL
@@ -136,14 +147,26 @@ internal object PhotoFlow {
                     val read = input.read(buffer)
                     if (read < 0) break
                     total += read
-                    if (total > PhotoLimits.PICK_MAX_BYTES) {
-                        return PhotoPrepSourceResult.Refused(PhotoPrepFailure.TOO_LARGE)
-                    }
+                    if (total > PhotoLimits.PICK_MAX_BYTES) return PickRead.TooLarge
                     out.write(buffer, 0, read)
                 }
                 out.toByteArray()
-            } ?: return PhotoPrepSourceResult.Refused(PhotoPrepFailure.NOT_A_PHOTO)
-            PhotoPrep.prepareWithSource(bytes, orientation)
+            } ?: return PickRead.Failed
+            PickRead.Ok(bytes, orientation)
+        } catch (_: OutOfMemoryError) {
+            PickRead.TooLarge
+        } catch (_: Exception) {
+            PickRead.Failed
+        }
+    }
+
+    private fun prepareFrom(activity: Activity, uri: Uri): PhotoPrepSourceResult {
+        return try {
+            when (val read = readPicked(activity, uri)) {
+                is PickRead.Ok -> PhotoPrep.prepareWithSource(read.bytes, read.orientation)
+                PickRead.TooLarge -> PhotoPrepSourceResult.Refused(PhotoPrepFailure.TOO_LARGE)
+                PickRead.Failed -> PhotoPrepSourceResult.Refused(PhotoPrepFailure.NOT_A_PHOTO)
+            }
         } catch (_: OutOfMemoryError) {
             PhotoPrepSourceResult.Refused(PhotoPrepFailure.TOO_LARGE)
         } catch (_: Exception) {

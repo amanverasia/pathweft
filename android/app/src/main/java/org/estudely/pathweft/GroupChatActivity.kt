@@ -149,6 +149,138 @@ class GroupChatActivity : Activity() {
     private val photoWorker = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
         Thread(task, "photo-chat").apply { isDaemon = true }
     }
+    // Pages (E-142): fetched off the main thread like photos; the bubble list is separate from texts and photos.
+    private var pages: List<PageItem> = emptyList()
+    private var pageCanSend: ItemCanSend? = null
+    private var pagesRevision: String? = null
+    private val pagesLoading = java.util.concurrent.atomic.AtomicBoolean(false)
+    private var pagesRetryPending = false
+    private var photoAvailable = false
+    private var pageAvailable = false
+    private var viewerPageId: String? = null
+    private var viewerItem: PageItem? = null
+    private var viewerSentVersion: Long = 0
+    private var viewerSentGone: Boolean = false
+    private var viewerUpdateBusy: Boolean = false
+    private var viewerUpdateAgain: Boolean = false
+    private val pageWorker = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
+        Thread(task, "page-chat").apply { isDaemon = true }
+    }
+
+    private fun namedPages(): List<PageItem> =
+        PageModel.enrich(PageModel.visiblePages(pages), key.id, key.group, title(), names,
+            NodeController.publicIdentity.optString("id"))
+
+    private fun pageById(id: String): PageItem? = namedPages().firstOrNull { it.id == id }
+
+    private fun loadPages(force: Boolean = false) {
+        if (!pagesLoading.compareAndSet(false, true)) return
+        val node = PageNodeHolder.node()
+        try {
+            pageWorker.execute {
+                try {
+                    val supported = try { node.supported() } catch (_: Exception) { false }
+                    if (!supported) {
+                        runOnUiThread {
+                            if (active && !isFinishing && !isDestroyed) { pages = emptyList(); pageCanSend = null; render() }
+                        }
+                        return@execute
+                    }
+                    val revision = try { node.revision() } catch (_: Exception) { null }
+                    if (!force && revision != null && revision == pagesRevision) {
+                        val capable = try { node.canSend(key.id, key.group) } catch (_: Exception) { null }
+                        runOnUiThread {
+                            if (active && !isFinishing && !isDestroyed && capable != null && capable != pageCanSend) {
+                                pageCanSend = capable
+                                render()
+                            }
+                        }
+                        return@execute
+                    }
+                    val loaded = mutableListOf<PageItem>()
+                    var start = 0
+                    var guard = 0
+                    var failed = false
+                    while (guard++ < 10) {
+                        val pageItems = try { node.listChatPages(key.id, key.group, start, 100) } catch (_: Exception) { null }
+                        if (pageItems == null) { failed = true; break }
+                        if (pageItems.isEmpty()) break
+                        loaded += pageItems
+                        start += pageItems.size
+                        if (pageItems.size < 100) break
+                    }
+                    if (failed) {
+                        runOnUiThread {
+                            if (active && !isFinishing && !isDestroyed && !pagesRetryPending) {
+                                pagesRetryPending = true
+                                history.postDelayed({ pagesRetryPending = false; loadPages(force = true) }, PHOTOS_RETRY_MS)
+                            }
+                        }
+                        return@execute
+                    }
+                    val capable = try { node.canSend(key.id, key.group) } catch (_: Exception) { null }
+                    runOnUiThread {
+                        if (active && !isFinishing && !isDestroyed) {
+                            pages = loaded.sortedBy { it.createdMs }
+                            pageCanSend = capable
+                            pagesRevision = revision
+                            render()
+                        }
+                    }
+                } catch (_: Exception) { /* the next poll tries again */ } finally {
+                    pagesLoading.set(false)
+                }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            pagesLoading.set(false)
+        }
+    }
+
+    /** While the viewer is open, watch page changes for the page it shows. */
+    private fun startWatchingViewer(read: PageRead) {
+        viewerSentVersion = read.version
+        viewerSentGone = read.gone
+        viewerUpdateBusy = false
+        viewerUpdateAgain = false
+        NodeController.pagesChangedListener = {
+            runOnUiThread { if (!isFinishing && !isDestroyed) checkViewerUpdate() }
+        }
+    }
+
+    private fun stopWatchingViewer() {
+        NodeController.pagesChangedListener = null
+        viewerUpdateBusy = false
+        viewerUpdateAgain = false
+    }
+
+    /** Check the open viewer's page once a `pages_changed` event says it moved. */
+    private fun checkViewerUpdate() {
+        val item = viewerItem ?: return
+        val id = viewerPageId ?: return
+        if (viewerUpdateBusy) { viewerUpdateAgain = true; return }
+        viewerUpdateBusy = true
+        val node = PageNodeHolder.node()
+        pageWorker.execute {
+            val read = try { node.read(item.pageKey, item.label) } catch (_: Exception) { null }
+            runOnUiThread {
+                viewerUpdateBusy = false
+                if (isFinishing || isDestroyed || viewerPageId != id) return@runOnUiThread
+                if (read != null && read.present) {
+                    when (PageModel.openUpdate(viewerSentVersion, viewerSentGone, read)) {
+                        PageModel.PageOpenUpdate.GONE, PageModel.PageOpenUpdate.NEW_VERSION -> {
+                            val intent = PageFlow.viewerIntent(this@GroupChatActivity, item, read)
+                                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                            viewerSentVersion = read.version
+                            viewerSentGone = read.gone
+                            startActivityForResult(intent, PageFlow.REQUEST_VIEWER)
+                        }
+                        PageModel.PageOpenUpdate.NONE -> Unit
+                    }
+                }
+                if (viewerUpdateAgain) { viewerUpdateAgain = false; checkViewerUpdate() }
+            }
+        }
+    }
 
     private fun loadPhotos(force: Boolean = false) {
         if (!photosLoading.compareAndSet(false, true)) return // at most one reload at a time (small point)
@@ -305,7 +437,7 @@ class GroupChatActivity : Activity() {
                 runOnUiThread { if (active) loadPhotos() }
             } })
         write = ChatWriteBar(this, look)
-        write.photo.setOnClickListener { PhotoFlow.launch(this) }
+        write.photo.setOnClickListener { attach() }
         write.input.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, before: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, after: Int) {}
@@ -458,6 +590,7 @@ class GroupChatActivity : Activity() {
         loadNames(thenRead = true)
         askReach()
         loadPhotos()
+        loadPages()
         maybeAskKeepRunning()
     }
 
@@ -501,6 +634,8 @@ class GroupChatActivity : Activity() {
         // Leaving the chat drops the reply being written (0.3.23); rotation keeps it (saved state above).
         if (isFinishing) replyTarget = null
         photoWorker.shutdownNow() // the closed chat's photo thread stops with it (point 12)
+        stopWatchingViewer()
+        pageWorker.shutdownNow()
         if (::look.isInitialized) linkSheets.dismiss()
         if (::searchPanel.isInitialized) searchPanel.dispose()
         super.onDestroy()
@@ -597,6 +732,21 @@ class GroupChatActivity : Activity() {
         }
     }
 
+    /** One + button: Photo and Page together while both can be sent; one alone launches at once. */
+    private fun attach() {
+        if (notMember) return
+        val canPhoto = photoAvailable && !photoSending && !photoSendUnknown
+        val canPage = pageAvailable
+        when {
+            canPhoto && canPage -> showChatMenu(write.photo, look, listOf(
+                Triple(R.id.pages_menu_photo, R.string.pages_option_photo) { PhotoFlow.launch(this) },
+                Triple(R.id.pages_menu_page, R.string.pages_option_page) { PageFlow.openEditor(this, key.id, key.group, title()) },
+            ))
+            canPhoto -> PhotoFlow.launch(this)
+            canPage -> PageFlow.openEditor(this, key.id, key.group, title())
+        }
+    }
+
     private fun render() {
         val screen = ChatModel.build(ChatInput(
             internet = NodeController.internet,
@@ -609,11 +759,14 @@ class GroupChatActivity : Activity() {
             holdHint = !getSharedPreferences(HINTS, MODE_PRIVATE).getBoolean(HELD, false),
             photos = PhotoModel.namedPhotos(photos, title(), names),
             photoUntilMs = photoUntilMs,
+            pages = namedPages(),
             highlightedId = highlightId,
             replyTarget = if (key.group) null else replyTarget,
         ), texts)
         // Own photos carry this chat's name, never a raw id (point 5); the button follows the node's kind and node_ok (point 12).
-        PhotoButtons.show(write.photo, PhotoModel.photoButtonVisible(itemCanSend) && !photoSending && !photoSendUnknown && !notMember)
+        photoAvailable = PhotoModel.photoButtonVisible(itemCanSend) && !photoSending && !photoSendUnknown
+        pageAvailable = pageCanSend?.let { "page" in it.kinds && it.nodeOk } == true
+        PhotoButtons.show(write.photo, (photoAvailable || pageAvailable) && !notMember)
         val reason = itemCanSend?.takeIf { !it.nodeOk }?.nodeReason
         val reasonText = when (reason) {
             "queue_full" -> getString(R.string.photo_queue_full)
@@ -763,6 +916,7 @@ class GroupChatActivity : Activity() {
                 opened.retainAll(next.messages.map { it.id }.toSet())
                 render()
                 loadPhotos()
+                loadPages()
                 // After a successful read (and every later one): a kept reply text whose identity was not
                 // known at first, or that arrived while this chat was open, fills the still-empty box.
                 fillKeptReply()
@@ -1039,6 +1193,88 @@ class GroupChatActivity : Activity() {
         }
 
         override fun goOriginal(to: String, mine: Boolean) = jumpToOriginal(to, mine)
+
+        override fun openPage(id: String) {
+            val item = pageById(id) ?: return
+            pageWorker.execute {
+                val read = try { PageNodeHolder.node().read(item.pageKey, item.label) } catch (_: Exception) { null }
+                val error = PageNodeHolder.node().lastError()
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (read == null || !read.present) {
+                        Toast.makeText(this@GroupChatActivity, PageModel.errorText(error ?: "page_not_found", ResourcePageTexts(resources)), Toast.LENGTH_LONG).show()
+                    } else {
+                        viewerPageId = item.id
+                        viewerItem = item
+                        startWatchingViewer(read)
+                        PageFlow.openViewer(this@GroupChatActivity, item, read)
+                    }
+                }
+            }
+        }
+
+        override fun reportPage(id: String) { pageById(id)?.let { reportPageItem(it) } }
+
+        override fun blockPage(id: String) { pageById(id)?.let { blockPageItem(it) } }
+
+        override fun deletePage(id: String) { pageById(id)?.let { deletePageItem(it) } }
+    }
+
+    /** The viewer actions work on the item the viewer was opened with, also for a page opened through a page link. */
+    private fun reportPageItem(item: PageItem) {
+        pageWorker.execute {
+            val report = try { PageNodeHolder.node().reportText(item.pageKey, item.label) } catch (_: Exception) { null }
+            val error = PageNodeHolder.node().lastError()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (report == null) {
+                    Toast.makeText(this@GroupChatActivity, PageModel.errorText(error ?: "page_not_found", ResourcePageTexts(resources)), Toast.LENGTH_LONG).show()
+                } else {
+                    val sender = if (item.mine) null else item.peerName.ifBlank { title() }
+                    PageDialogs.report(this@GroupChatActivity, item, report.text, sender)
+                }
+            }
+        }
+    }
+
+    private fun blockPageItem(item: PageItem) {
+        val senderId = item.authorId.ifEmpty { key.id }
+        val senderName = if (item.mine) null else item.peerName.ifBlank { if (key.group) ChatModel.name(senderId, names[senderId]) else title() }
+        val contact = !key.group || names.containsKey(senderId)
+        PageDialogs.block(this@GroupChatActivity, item, senderName, contact, senderId) {
+            loadPages(force = true)
+            if (!key.group) read()
+        }
+    }
+
+    private fun deletePageItem(item: PageItem) {
+        PageDialogs.confirmDelete(this@GroupChatActivity, item) {
+            loadPages(force = true)
+            read()
+        }
+    }
+
+    private fun passOnPage(item: PageItem) {
+        PageDialogs.passTargets(this) { targets ->
+            PageDialogs.choosePassOn(this, targets) { target ->
+                pageWorker.execute {
+                    val ok = try { PageNodeHolder.node().send(item.pageKey, item.label, target.id, target.group) } catch (_: Exception) { false }
+                    val error = PageNodeHolder.node().lastError()
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        if (ok) {
+                            Toast.makeText(this@GroupChatActivity, R.string.pages_pass_on_done, Toast.LENGTH_SHORT).show()
+                            val intent = Intent(this@GroupChatActivity, GroupChatActivity::class.java)
+                                .putExtra(if (target.group) "group" else EXTRA_CONTACT, target.id)
+                                .putExtra("name", target.name)
+                            startActivity(intent)
+                        } else {
+                            Toast.makeText(this@GroupChatActivity, PageModel.errorText(error, ResourcePageTexts(resources)), Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /** Sets (or removes, emoji 0) the owner's reaction on one message of this chat (0.3.23). */
@@ -1252,10 +1488,117 @@ class GroupChatActivity : Activity() {
         }
     }
 
+    /** A pathweft page link tapped in the viewer: open it if this phone has it, otherwise say so. */
+    private fun openPageLink(raw: String) {
+        val link = PageModel.parsePageLink(raw) ?: return
+        pageWorker.execute {
+            val read = try { PageNodeHolder.node().read(link.pageKey, link.label) } catch (_: Exception) { null }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (read == null || !read.present) {
+                    Toast.makeText(this@GroupChatActivity, R.string.pages_dont_have, Toast.LENGTH_LONG).show()
+                } else {
+                    val item = PageModel.enrich(listOf(PageItem(
+                        id = "link:${link.pageKey}/${link.label}", pageKey = link.pageKey, label = link.label,
+                        version = read.version, gone = read.gone, mine = false, authorId = "", peerName = "",
+                        title = read.title, name = read.name, publishMs = read.publishMs, endMs = read.endMs,
+                        size = read.size, own = read.own, claim = read.claim, claimContact = read.claimContact,
+                        conflict = read.conflict, blocked = read.blocked,
+                        state = "received", createdMs = read.publishMs,
+                    )), key.id, key.group, title(), names, NodeController.publicIdentity.optString("id")).single()
+                    viewerPageId = item.id
+                    viewerItem = item
+                    startWatchingViewer(read)
+                    PageFlow.openViewer(this@GroupChatActivity, item, read)
+                }
+            }
+        }
+    }
+
+    private fun newVersionPage(item: PageItem) {
+        pageWorker.execute {
+            val read = try { PageNodeHolder.node().read(item.pageKey, item.label) } catch (_: Exception) { null }
+            val error = PageNodeHolder.node().lastError()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (read == null || !read.present) {
+                    Toast.makeText(this@GroupChatActivity, PageModel.errorText(error ?: "page_not_found", ResourcePageTexts(resources)), Toast.LENGTH_LONG).show()
+                    return@runOnUiThread
+                }
+                startActivityForResult(Intent(this@GroupChatActivity, PageEditorActivity::class.java)
+                    .putExtra(PageEditorActivity.EXTRA_NEW_VERSION, true)
+                    .putExtra(PageEditorActivity.EXTRA_EXISTING_PAGE_KEY, item.pageKey)
+                    .putExtra(PageEditorActivity.EXTRA_EXISTING_LABEL, item.label)
+                    .putExtra(PageEditorActivity.EXTRA_EXISTING_TITLE, read.title)
+                    .putExtra(PageEditorActivity.EXTRA_EXISTING_NAME, read.name)
+                    .putExtra(PageEditorActivity.EXTRA_EXISTING_HTML, String(read.html ?: ByteArray(0), Charsets.UTF_8))
+                    .putExtra(PageEditorActivity.EXTRA_CHAT_NAME, title()), PageFlow.REQUEST_EDITOR)
+            }
+        }
+    }
+
+    private fun confirmTakeDown(item: PageItem) {
+        AlertDialog.Builder(this)
+            .setTitle(R.string.pages_take_down_title)
+            .setMessage(R.string.pages_take_down_body)
+            .setNegativeButton(R.string.pages_cancel, null)
+            .setPositiveButton(R.string.pages_take_down) { _, _ -> takeDownNow(item) }
+            .show()
+    }
+
+    /** Take down, or repeat it for the chats that did not get the notice (the engine keeps the same notice version). */
+    private fun takeDownNow(item: PageItem) {
+        pageWorker.execute {
+            val result = try { PageNodeHolder.node().takeDown(item.label) } catch (_: Exception) { null }
+            val error = PageNodeHolder.node().lastError()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (result != null) {
+                    loadPages(force = true)
+                    read()
+                    if (result.failed.isNotEmpty()) {
+                        val names = HashMap<String, String>()
+                        title()?.takeIf { it.isNotBlank() }?.let { names[key.id] = it }
+                        PageDialogs.notSentDialog(this, result.failed, names,
+                            onTryAgain = { takeDownNow(item) })
+                    }
+                } else {
+                    Toast.makeText(this@GroupChatActivity, PageModel.errorText(error, ResourcePageTexts(resources)), Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
     // Photos (P6): the picker answer opens the full-screen send page; the sending happens here, off the main thread.
     @Deprecated("Plain Activity result API; this app has no AndroidX dependency.")
     override fun onActivityResult(code: Int, resultCode: Int, data: Intent?) {
         @Suppress("DEPRECATION") super.onActivityResult(code, resultCode, data)
+        if (code == PageFlow.REQUEST_EDITOR) {
+            if (resultCode == RESULT_OK) { loadPages(force = true); read() }
+            return
+        }
+        if (code == PageFlow.REQUEST_VIEWER) {
+            stopWatchingViewer()
+            val action = data?.getStringExtra(PageViewerActivity.EXTRA_RESULT_ACTION)
+            val id = viewerPageId
+            val stored = viewerItem
+            viewerPageId = null
+            viewerItem = null
+            val item = stored ?: id?.let { pageById(it) }
+            if (action == PageViewerActivity.ACTION_OPEN_LINK) {
+                data?.getStringExtra(PageViewerActivity.EXTRA_LINK)?.let { openPageLink(it) }
+                return
+            }
+            if (item != null && action != null) when (action) {
+                PageViewerActivity.ACTION_REPORT -> reportPageItem(item)
+                PageViewerActivity.ACTION_BLOCK -> blockPageItem(item)
+                PageViewerActivity.ACTION_DELETE -> deletePageItem(item)
+                PageViewerActivity.ACTION_PASS_ON -> passOnPage(item)
+                PageViewerActivity.ACTION_NEW_VERSION -> newVersionPage(item)
+                PageViewerActivity.ACTION_TAKE_DOWN -> confirmTakeDown(item)
+            }
+            return
+        }
         val node = PhotoNodeHolder.node()
         fun sendPrepared(result: PhotoSendResult) {
             if (photoSending || photoSendUnknown) return

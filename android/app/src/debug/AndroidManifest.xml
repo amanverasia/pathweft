@@ -1,5 +1,5 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <application>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
+    <application android:usesCleartextTraffic="true" tools:replace="android:usesCleartextTraffic">
         <provider android:name=".DebugControlProvider" android:authorities="${applicationId}.debug"
             android:exported="true" android:permission="android.permission.DUMP" />
         <!-- Debug only: the real chat list with 100 photos, for the memory test. -->
@@ -8,6 +8,14 @@
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
         <!-- Debug only: the photo screens against a fake node, for the on-screen checks. -->
         <activity android:name=".PhotoPreviewActivity" android:exported="true"
+            android:theme="@style/PathweftNetworkTheme"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
+        <!-- Debug only: the page screens against a fake page node, for the owner's E-142 pictures. -->
+        <activity android:name=".PagePreviewActivity" android:exported="true"
+            android:theme="@style/PathweftNetworkTheme"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
+        <!-- Debug only: E-142 proof probe (unlocked WebView or locked viewer with a local page). -->
+        <activity android:name=".PageProofActivity" android:exported="true"
             android:theme="@style/PathweftNetworkTheme"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
         <!-- Debug only: the group invitation review window against fixed data, for the on-screen checks. -->

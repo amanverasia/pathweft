@@ -61,6 +61,11 @@ internal interface ChatActions {
     fun reactions(id: String, mine: Boolean)
     /** Jump to the original a quote points at (0.3.23): its page is loaded and it is marked briefly. */
     fun goOriginal(to: String, mine: Boolean)
+    /** Pages (E-142): open the viewer, or the report, block and delete actions. */
+    fun openPage(id: String) {}
+    fun reportPage(id: String) {}
+    fun blockPage(id: String) {}
+    fun deletePage(id: String) {}
 }
 
 /** What a click on a message bubble does (design B); pure, so the JVM tests cover every case. */
@@ -896,6 +901,7 @@ internal class ChatRows(
         is ChatItem.Photo -> PhotoBubbleRow(container.context, look, colors, photoNode, onOpenPhoto, onRetryPhoto,
             copy = actions::copy)
             .apply { windowed() }
+        is ChatItem.SitePage -> PageBubbleRow(container.context, look, colors, actions)
     }
 
     /** The room above a row: 6 dp between messages, 5 more where the author changes, and a frame close below its message. */
@@ -1016,7 +1022,7 @@ internal class ChatWriteBar(context: Context, private val look: Look) : LinearLa
         send.setPadding(look.px(20f), 0, look.px(20f), 0)
         // Send stays at the bottom while the text grows to more lines (not on the first line's baseline).
         val row = LinearLayout(context).apply { gravity = Gravity.BOTTOM; isBaselineAligned = false }
-        // The icon buttons stand left of the field, 48 dp each; a microphone button goes beside this one.
+        // One + button left of the field opens Photo and Page.
         row.addView(photo, LayoutParams(look.px(48f), look.px(50f)).apply { marginEnd = look.px(4f) })
         row.addView(input, LayoutParams(0, WRAP_CONTENT, 1f))
         row.addView(send, LayoutParams(WRAP_CONTENT, look.px(50f)).apply { marginStart = look.px(10f) })

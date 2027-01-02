@@ -70,6 +70,7 @@ mod long_text;
 mod nearby;
 mod nearby_ask;
 mod network_view;
+pub(crate) mod pages;
 pub(crate) mod pair;
 pub(crate) mod personal_chat;
 mod reactions;
@@ -516,12 +517,18 @@ enum SecureOutcome {
     },
     /// An item offer was committed (step P4); handle it with no session lock held.
     ItemOffer {
-        offer: items::ItemOfferMsg,
+        offer: Box<items::ItemOfferMsg>,
         ack_due: Option<u32>,
     },
     /// An item want was committed (step P4), handled like `ItemOffer`.
     ItemWant {
         want: items::ItemWantMsg,
+        ack_due: Option<u32>,
+    },
+    /// A page-key claim was committed; accepted only after the commit from the
+    /// pinned, unblocked contact whose NodeId equals the claim's identity.
+    PageClaim {
+        claim: Box<pathweft_core::PageClaim>,
         ack_due: Option<u32>,
     },
 }
@@ -602,6 +609,10 @@ enum Body {
     /// An item want (step P4), handled like `ItemOffer` above.
     ItemWant {
         want: items::ItemWantMsg,
+    },
+    /// A page-key claim, handled only after the session commit (never receipted).
+    PageClaim {
+        claim: Box<pathweft_core::PageClaim>,
     },
 }
 
@@ -1312,6 +1323,13 @@ pub(crate) struct State {
     pub(super) items_rt: Mutex<items::ItemRuntime>,
     /// Wakes the item transfer tick (a want arrived, a piece was written, a send saved).
     pub(super) items_wake: Arc<Notify>,
+    /// The PAGES store (docs/pages-design.md): sealed page files, counters, claims, blocks.
+    pub(super) pages: Arc<crate::pages::PageStore>,
+    /// Page event pacing and claims sent per node start (node/pages.rs).
+    pub(super) pages_rt: Arc<Mutex<pages::PagesRuntime>>,
+    /// Weak self handle so `pages_changed` can spawn its coalescing loop from
+    /// methods that only have `&self`.
+    pages_self: std::sync::OnceLock<std::sync::Weak<State>>,
     /// Stored-copy receiving state (node/items_store_in.rs), memory only.
     pub(crate) store_in: Arc<Mutex<items_store_in::StoreIn>>,
     /// Stored-copy sending state (node/items_store_out.rs), memory only.
@@ -1701,6 +1719,8 @@ impl State {
             owner,
         )?);
         let item_keys = items::ItemKeys::open(&config.control_socket, identity.clone(), owner);
+        let pages = crate::pages::PageStore::open(&config.control_socket, identity.clone(), owner)?;
+        let has_page_key = pages.page_key().is_some();
         // Files of groups this node no longer knows (forgotten while it was stopped) are
         // removed now, not left for ever. Personal chats are not reconciled: the saved
         // chat-deletion record covers them, and a contact missing from a desktop config
@@ -1770,6 +1790,9 @@ impl State {
             item_keys,
             items_rt: Mutex::new(items::ItemRuntime::default()),
             items_wake,
+            pages_rt: Arc::new(Mutex::new(pages::PagesRuntime::new(has_page_key))),
+            pages_self: std::sync::OnceLock::new(),
+            pages,
             store_in: Arc::new(Mutex::new(items_store_in::StoreIn::default())),
             store_out: Arc::new(Mutex::new(items_store_out::StoreOut::default())),
             store_slot,
@@ -2056,6 +2079,16 @@ impl State {
         // Their items leave too, at once and with no answer (step P4); the block
         // itself is already saved, so a failure here only delays the cleanup.
         self.item_peer_removed(contact, true).await;
+        match self
+            .pages_call(move |store| store.forget_contact(contact))
+            .await
+        {
+            Ok(Some(revision)) => self.pages_changed(revision),
+            Ok(None) => {}
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
         let queued = self
             .mailbox_client
             .lock()
@@ -2251,6 +2284,16 @@ impl State {
         self.direct.wake.notify_one(); // iroh trial (D-97): settle any run (H4)
         // Their items leave with the contact (step P4).
         self.item_peer_removed(contact, false).await;
+        match self
+            .pages_call(move |store| store.forget_contact(contact))
+            .await
+        {
+            Ok(Some(revision)) => self.pages_changed(revision),
+            Ok(None) => {}
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
         let invitations = match self.close_invitations_with(contact).await {
             Ok(invitations) => invitations,
             Err(error) => {
@@ -5574,7 +5617,7 @@ impl State {
         if let SecureOutcome::ItemOffer { offer, ack_due } = outcome {
             // The ratchet committed; now (no session lock held) check the sender
             // against the row the offer names and answer with a want or silence.
-            self.item_offer_received(key, packet.source, None, offer)
+            self.item_offer_received(key, packet.source, None, *offer)
                 .await;
             if let Some(record_id) = ack_due {
                 self.send_session_ack(key, packet.source, record_id).await?;
@@ -5587,6 +5630,13 @@ impl State {
             } else {
                 self.item_want_received(packet.source, None, want);
             }
+            if let Some(record_id) = ack_due {
+                self.send_session_ack(key, packet.source, record_id).await?;
+            }
+            return Ok(());
+        }
+        if let SecureOutcome::PageClaim { claim, ack_due } = outcome {
+            self.page_claim_received(key, packet.source, *claim).await;
             if let Some(record_id) = ack_due {
                 self.send_session_ack(key, packet.source, record_id).await?;
             }
@@ -5893,6 +5943,9 @@ impl State {
                         self.group_network.session_established(contact);
                     }
                 }
+                // The session is committed and its guard dropped: send the page-key
+                // claim once to this contact if this phone has a page key.
+                self.send_page_claim_to(contact, true).await;
                 let needs_pending_confirmation = unconfirmed
                     && match &body {
                         Body::Group { answer, .. } => answer.is_none(),
@@ -5902,7 +5955,9 @@ impl State {
                         Body::Receipt | Body::Ignored | Body::SessionAck => true,
                         Body::Reaction { receipt, .. } => receipt.is_none(),
                         Body::InternetOffer { send_answer } => !send_answer,
-                        Body::ItemOffer { .. } | Body::ItemWant { .. } => false,
+                        Body::ItemOffer { .. } | Body::ItemWant { .. } | Body::PageClaim { .. } => {
+                            false
+                        }
                         Body::Text { .. } | Body::Request { .. } => false,
                     };
                 if needs_pending_confirmation
@@ -5929,11 +5984,15 @@ impl State {
                         ack_due: ack_due_session,
                     }),
                     Body::ItemOffer { offer } => Ok(SecureOutcome::ItemOffer {
-                        offer: *offer,
+                        offer,
                         ack_due: ack_due_session,
                     }),
                     Body::ItemWant { want } => Ok(SecureOutcome::ItemWant {
                         want,
+                        ack_due: ack_due_session,
+                    }),
+                    Body::PageClaim { claim } => Ok(SecureOutcome::PageClaim {
+                        claim,
                         ack_due: ack_due_session,
                     }),
                     Body::Group { group, answer } => Ok(SecureOutcome::Done {
@@ -6316,7 +6375,8 @@ impl State {
                                 | Inner::Reaction { .. }
                                 | Inner::SessionAck {}
                                 | Inner::ItemOffer { .. }
-                                | Inner::ItemWant { .. })
+                                | Inner::ItemWant { .. }
+                                | Inner::PageClaim { .. })
                         ) && !(self.check.hook2_allows()
                             && self.receive_contact(&packet.source).is_some()
                             && matches!(
@@ -6347,6 +6407,8 @@ impl State {
                 // Item offers/wants are direct-session exchanges: on mailbox pickup they are
                 // ignored (key not used up).
                 Ok(Inner::ItemOffer { .. } | Inner::ItemWant { .. }) => endpoint.is_none(),
+                // A page claim is direct-session only: never consumed from mailbox pickup.
+                Ok(Inner::PageClaim { .. }) => endpoint.is_none(),
                 // Reactions are direct-session exchanges only (a mailbox copy is never consumed).
                 Ok(Inner::Reaction { .. } | Inner::GroupReaction { .. }) => endpoint.is_none(),
                 Ok(Inner::GroupEvents { group_id, .. } | Inner::GroupHave { group_id, .. }) => {
@@ -6649,6 +6711,7 @@ impl State {
                 duration_ms,
                 codec,
                 store,
+                page,
             } if self.is_blocked(&packet.source) => {
                 let _ = (
                     item_id,
@@ -6666,6 +6729,7 @@ impl State {
                     duration_ms,
                     codec,
                     store,
+                    page,
                 );
                 Body::Ignored
             }
@@ -6685,6 +6749,7 @@ impl State {
                 duration_ms,
                 codec,
                 store,
+                page,
             } => Body::ItemOffer {
                 offer: Box::new(items::ItemOfferMsg {
                     item_id,
@@ -6702,6 +6767,7 @@ impl State {
                     duration_ms,
                     codec,
                     store,
+                    page,
                 }),
             },
             Inner::ItemWant {
@@ -6725,6 +6791,25 @@ impl State {
                     ranges,
                     reason,
                 },
+            },
+            Inner::PageClaim {
+                page_key,
+                identity,
+                signature,
+            } if self.is_blocked(&packet.source) => {
+                let _ = (page_key, identity, signature);
+                Body::Ignored
+            }
+            Inner::PageClaim {
+                page_key,
+                identity,
+                signature,
+            } => Body::PageClaim {
+                claim: Box::new(pathweft_core::PageClaim {
+                    page_key,
+                    identity,
+                    signature,
+                }),
             },
             Inner::InternetOffer { record, answer, .. } => {
                 // D-95: only from exactly the pinned, unblocked contact on
@@ -8382,6 +8467,36 @@ impl State {
             Request::ItemDeleteAll { kind } => self.item_delete_all(kind.as_deref()).await,
             Request::ItemSpace => self.item_space().await,
             Request::ItemRevision => self.item_revision().await,
+            Request::PagePublish {
+                label,
+                title,
+                name,
+                end_ms,
+                html,
+                contact,
+                group,
+            } => {
+                self.page_publish(label, title, name, end_ms, html, contact, group)
+                    .await
+            }
+            Request::PageTakeDown { label } => self.page_take_down(label).await,
+            Request::PageSend {
+                page_key,
+                label,
+                contact,
+                group,
+            } => self.page_send(page_key, label, contact, group).await,
+            Request::PageRead { page_key, label } => self.page_read(&page_key, &label).await,
+            Request::PageList { start, limit } => self.page_list(start, limit).await,
+            Request::PageDelete { page_key, label } => self.page_delete(&page_key, &label).await,
+            Request::PageBlock { page_key } => self.page_block(&page_key).await,
+            Request::PageUnblock { page_key } => self.page_unblock(&page_key).await,
+            Request::PageBlocks {} => self.page_blocks(),
+            Request::PageSpace {} => Ok(self.page_space()),
+            Request::PageRevision {} => Ok(self.page_revision()),
+            Request::PageReportText { page_key, label } => {
+                self.page_report_text(&page_key, &label).await
+            }
             Request::NearbyStatus => self.nearby_status(),
             Request::NearbyRead { after, limit } => self.nearby_read(after, limit),
             Request::NearbyMarkRead { seq } => self.nearby_mark_read(seq),
@@ -10519,7 +10634,8 @@ impl State {
                 }
                 SecureOutcome::InternetOffer { ack_due, .. }
                 | SecureOutcome::ItemOffer { ack_due, .. }
-                | SecureOutcome::ItemWant { ack_due, .. } => {
+                | SecureOutcome::ItemWant { ack_due, .. }
+                | SecureOutcome::PageClaim { ack_due, .. } => {
                     // Offers never travel by mailbox pickup and are never
                     // answered from it (the receive filter already drops
                     // them there); release the copy and send only an owed
@@ -11987,6 +12103,7 @@ impl Node {
         #[cfg(not(test))]
         let _ = quiet_catchup;
         let state = Arc::new(state);
+        let _ = state.pages_self.set(Arc::downgrade(&state));
         if let Some(offset) = utc_offset_secs {
             state
                 .utc_offset
@@ -19675,6 +19792,7 @@ mod tests {
     mod nearby_ask;
     mod network_view;
     mod own_messages;
+    mod pages;
     mod personal_chat;
     mod public_relay;
     mod quick_return;

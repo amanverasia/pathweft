@@ -32,8 +32,8 @@ android {
         applicationId = "com.pathweft.app"
         minSdk = 26
         targetSdk = 37
-        versionCode = 39
-        versionName = "0.3.36"
+        versionCode = 40
+        versionName = "0.3.37"
         ndk { abiFilters += pathweftAbis }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         manifestPlaceholders["pathweftLabel"] = "Pathweft"
@@ -78,6 +78,8 @@ dependencies {
     implementation("com.google.zxing:core:3.5.4")
     // E-133: Google Play's own update screen; does nothing without Google Play or when not installed from Play.
     implementation("com.google.android.play:app-update:2.1.0")
+    // E-142 review: WebView ProxyController (process-wide dead proxy) to wall off the page viewer.
+    implementation("androidx.webkit:webkit:1.18.0")
     testImplementation("junit:junit:4.13.2")
     // The Android stubs of org.json throw in JVM tests; the real library (same API) parses the node JSON there.
     testImplementation("org.json:json:20260814")

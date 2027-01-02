@@ -17,6 +17,10 @@ use pathweft_core::{ItemKind, StorePlace};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+/// An own page's first offers carry the author claim with them (the second in case
+/// the first was lost), and any offer made because the contact was just heard.
+const CLAIM_WITH_OFFERS: u8 = 2;
+
 /// No nearby route must be seen this long before a stored copy is started.
 pub(crate) const STORE_NO_NEARBY_MS: u64 = 20_000;
 /// Offer repeats after the first offer without an answer.
@@ -301,7 +305,7 @@ impl State {
     }
 
     fn store_offer_inner(row: &OutgoingRow, key: [u8; 32], place: StorePlace) -> Inner {
-        let (photo, voice, duration_ms, codec) = match &row.meta {
+        let (photo, voice, duration_ms, codec, page) = match &row.meta {
             crate::items::StoredMeta::Photo {
                 thumbnail_len,
                 width,
@@ -317,6 +321,7 @@ impl State {
                 None,
                 None,
                 None,
+                None,
             ),
             crate::items::StoredMeta::Voice {
                 waveform_len,
@@ -328,7 +333,9 @@ impl State {
                 }),
                 Some(*duration_ms),
                 Some(pathweft_core::ItemCodec::AacLcMp4),
+                None,
             ),
+            crate::items::StoredMeta::Page { .. } => (None, None, None, None, row.meta.page()),
         };
         Inner::ItemOffer {
             item_id: row.wire_item_id,
@@ -346,10 +353,12 @@ impl State {
             duration_ms,
             codec,
             store: Some(place),
+            page,
         }
     }
 
-    /// Seal the offer in the same ratchet session as a text to that contact and
+    /// Seal the offer (and, for an own page, the author claim after it) in the same
+    /// ratchet session as a text to that contact and
     /// queue it for the same internet relays. No outbox row and no nearby send.
     async fn store_send_offer(
         &self,
@@ -419,6 +428,18 @@ impl State {
                 .unwrap()
                 .sent_offers
                 .push((row.wire_item_id, Some(place)));
+        }
+        // After the offer, so the claim never takes the offer's place in the queue. Later
+        // repeats to a silent contact go without it: they would fill the queue and use up
+        // the sends a session allows without an answer.
+        let heard = {
+            let out = self.store_out.lock().unwrap();
+            out.offer_soon.contains(&row.wire_item_id)
+        };
+        if let crate::items::StoredMeta::Page { page_key, .. } = &row.meta
+            && (store_ref.attempts < CLAIM_WITH_OFFERS || heard)
+        {
+            self.send_page_claim_with_offer(peer, *page_key).await;
         }
         queued
     }
@@ -616,7 +637,7 @@ impl State {
         for row in &snapshot.rows {
             let Row::Outgoing(row) = row else { continue };
             if !row.state.is_waiting()
-                || row.kind != ItemKind::Photo
+                || !matches!(row.kind, ItemKind::Photo | ItemKind::Page)
                 || self.is_blocked(&row.recipient)
             {
                 continue;
@@ -652,7 +673,7 @@ impl State {
         for row in &snapshot.rows {
             let Row::Outgoing(row) = row else { continue };
             if row.state.is_waiting()
-                && row.kind == ItemKind::Photo
+                && matches!(row.kind, ItemKind::Photo | ItemKind::Page)
                 && let Some(group) = row.group_id
                 && !self.store_group_member(group, row.recipient)
             {
@@ -902,7 +923,7 @@ impl State {
         for row in &snapshot.rows {
             let Row::Outgoing(row) = row else { continue };
             if !row.state.is_waiting()
-                || row.kind != ItemKind::Photo
+                || !matches!(row.kind, ItemKind::Photo | ItemKind::Page)
                 || self.is_blocked(&row.recipient)
             {
                 continue;

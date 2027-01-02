@@ -301,6 +301,15 @@ pub enum Inner {
         emoji: u8,
         n: u32,
     },
+    /// "This page key is mine": ratchet-only claim, never shown and never receipted.
+    /// Signed by the page key over `"pathweft/page-claim/v1\0" || identity || page_key`.
+    /// Older versions drop this unknown kind as malformed (no reset, no receipt).
+    PageClaim {
+        page_key: crate::PageKey,
+        #[serde(with = "crate::page::strict_node_id")]
+        identity: NodeId,
+        signature: crate::PageSignature,
+    },
     /// A large item on offer (docs/large-items-design.md section 4.1): the item id, its kind,
     /// sizes, SHA-256 of the whole item, an expiry in milliseconds since the Unix epoch, and the
     /// fresh per-recipient piece key `K`. Photo-only fields live in `photo`, required for photos
@@ -329,6 +338,9 @@ pub enum Inner {
         photo: Option<PhotoMeta>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         voice: Option<VoiceMeta>,
+        /// Page-only offer fields, required for `page` and absent otherwise.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<crate::item::PageMeta>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         duration_ms: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -369,7 +381,8 @@ impl Inner {
             // Offers and wants name their item; the item id is the message's id here. The node
             // handles both kinds by their variant before any text-style bookkeeping.
             Inner::ItemOffer { item_id, .. } | Inner::ItemWant { item_id, .. } => Some(*item_id),
-            Inner::Receipt { .. }
+            Inner::PageClaim { .. }
+            | Inner::Receipt { .. }
             | Inner::ReceiptRequest { .. }
             | Inner::SessionAck {}
             | Inner::GroupHave { .. }
@@ -408,6 +421,7 @@ impl Inner {
             | Inner::GroupReaction { .. }
             | Inner::ItemOffer { .. }
             | Inner::ItemWant { .. }
+            | Inner::PageClaim { .. }
             | Inner::GroupEvents { .. }
             | Inner::GroupHave { .. } => None,
         }
@@ -460,6 +474,18 @@ impl Inner {
                 return Ok(());
             }
             Inner::SessionAck {} => return Ok(()),
+            Inner::PageClaim {
+                page_key,
+                identity,
+                signature,
+            } => {
+                if identity.as_bytes() == &[0; 32]
+                    || !crate::verify_claim_signature(page_key, identity, signature.as_bytes())
+                {
+                    return Err(Error::InvalidPage(crate::PageError::BadClaim));
+                }
+                return Ok(());
+            }
             Inner::InternetOffer { id, record, .. } => {
                 validate_internet_offer(*id, record)?;
                 return Ok(());
@@ -484,6 +510,7 @@ impl Inner {
                 key,
                 photo,
                 voice,
+                page,
                 duration_ms,
                 codec,
                 store,
@@ -503,6 +530,7 @@ impl Inner {
                     *duration_ms,
                     *codec,
                     store.as_ref(),
+                    page.as_ref(),
                 );
             }
             Inner::ItemWant {
@@ -722,6 +750,7 @@ impl Inner {
             | Inner::GroupReaction { .. }
             | Inner::ItemOffer { .. }
             | Inner::ItemWant { .. }
+            | Inner::PageClaim { .. }
             | Inner::SessionAck {} => None,
         }
     }

@@ -39,6 +39,17 @@
         <intent>
             <action android:name="org.estudely.pathweft.client.action.PATHWEFT_CLIENT_APP" />
         </intent>
+        <!-- Browsers for the tapped-link dialog: Android 11 and later only show apps matched here. -->
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.BROWSABLE" />
+            <data android:scheme="https" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.BROWSABLE" />
+            <data android:scheme="http" />
+        </intent>
     </queries>
     <application android:label="${pathweftLabel}" android:icon="@mipmap/ic_launcher" android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules" android:fullBackupContent="@xml/backup_rules"
@@ -118,6 +129,16 @@
         <activity android:name=".PhotoSendActivity" android:exported="false"
             android:theme="@style/PathweftNetworkTheme"
             android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
+        <!-- Pages: the locked viewer runs in its own process, with no Pathweft service or node. -->
+        <activity android:name=".PageViewerActivity" android:exported="false" android:process=":viewer"
+            android:launchMode="singleTop" android:theme="@style/PathweftNetworkTheme"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
+        <activity android:name=".PageEditorActivity" android:exported="false"
+            android:theme="@style/PathweftNetworkTheme" android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
+        <activity android:name=".PageSettingsActivity" android:exported="false"
+            android:theme="@style/PathweftNetworkTheme"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden" />
         <provider android:name=".AppAccessProvider" android:authorities="${applicationId}.apps"
             android:exported="true" android:grantUriPermissions="false" />

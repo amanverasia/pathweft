@@ -65,6 +65,25 @@ In **Chats** a dot before each name shows who is in reach: filled, or an empty r
 - **Block or report:** tap or hold a note. A block holds until that person's daily key changes. A report opens an e-mail to us; nothing goes out until you send it.
 - **Turn it off** in **Settings → Nearby**. This also deletes the saved notes from your phone.
 
+## Send a page
+
+A page is a small website without scripts that you send in a chat, to a person or a group. **Both people need 0.3.37 for pages.**
+
+1. Open the chat (or group chat) and tap the **+** button beside the message field, then **Page**.
+2. On **Make a page**, use **Write a page** (Title, the Name shown on it, Colour, Text, and **Add a picture**) or **Use HTML** (paste HTML into **Paste the HTML here**, or **Pick an HTML file**). The largest page is 64 KB.
+3. Tap **Preview** to see it, then **Send**. To change a page you made, open it, tap the three dots at the top right, and choose **New version**; **Save as new version** sends it to everyone you sent the page to.
+
+Under your own page in the chat you see whether it was delivered: **delivered**, **delivered to 1 of 2** in a group, **sending**, a line that it is waiting for the other phone, or **waits until you are near each other**. Nearby it goes from phone to phone. With Internet on and a contact far away, it goes through our encrypted store for up to 7 days, like a photo; in a group, each member who can be reached gets a copy.
+
+A page opens in Pathweft without internet, in a locked viewer: scripts do not run, nothing leaves your phone, and pictures and styles from other addresses are not loaded. A web link is not opened by itself: Pathweft asks **Open this address in your browser?** first (**Open** or **Cancel**).
+
+The three dots at the top right of the viewer have:
+
+- **Your own page:** **Pass on** (send it to another contact or group), **New version**, and **Take down**. **Take down** asks **Take down this page?** and removes the page from the phones you sent it to where possible; a notice stays: **Taken down by its author**.
+- **Someone else's page:** **Report** (shows what is sent and opens your mail app), **Block** (this author's pages, or the person), **Pass on**, and **Delete** (this phone only).
+
+In **Settings → Pages** you see the space pages use, **Delete all pages**, and **Blocked page authors** with **Unblock**.
+
 ## Far apart: over the internet
 
 Internet is on once you have agreed to the terms. When there is no path nearby, it carries your sealed messages through free public relays. The relays cannot read them, but they see your IP address and when you send or check for messages. You can turn it off in **Settings → Internet**.

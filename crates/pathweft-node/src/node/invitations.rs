@@ -4268,7 +4268,17 @@ mod tests {
         // A flood of offers from one contact is refused without any store write.
         let path = storage::state_path(&recipient.node().state.control_socket, ".groupstate.json")
             .unwrap();
-        let before = fs::read(&path).unwrap();
+        // The pass that made the first offer ready still saves its own clock a moment later.
+        let mut before = fs::read(&path).unwrap();
+        loop {
+            sleep(Duration::from_millis(200)).await;
+            let now = fs::read(&path).unwrap();
+            if now == before {
+                break;
+            }
+            assert!(settled.elapsed() < Duration::from_secs(6), "never quiet");
+            before = now;
+        }
         let modified = fs::metadata(&path).unwrap().modified().unwrap();
         for _ in 0..3 {
             advance_pacing(&admin, SPACING);

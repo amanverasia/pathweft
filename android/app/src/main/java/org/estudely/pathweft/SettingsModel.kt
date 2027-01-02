@@ -14,7 +14,7 @@ internal enum class KeepRunningState { BACKGROUND_RESTRICTED, MAY_PAUSE, ALLOWED
 
 /** Where a row leads. */
 // delivery check (D-94): DELIVERY_CHECK_SENT
-internal enum class SettingsTarget { BLOCKED_PEOPLE, NEARBY, INTERNET, RAW, GUIDE, REPORT, TERMS, PRIVACY, LICENCES, DELIVERY_CHECK_SENT, PHOTOS_DELETE }
+internal enum class SettingsTarget { BLOCKED_PEOPLE, NEARBY, INTERNET, RAW, GUIDE, REPORT, TERMS, PRIVACY, LICENCES, DELIVERY_CHECK_SENT, PHOTOS_DELETE, PAGES_DELETE }
 
 internal data class SettingsInput(
     /** The node runs. */
@@ -45,6 +45,8 @@ internal data class SettingsInput(
     val keepRunning: KeepRunningState = KeepRunningState.UNKNOWN,
     /** Bytes of received photos on this phone; null while unknown or when the node has no item support (no row then). */
     val photoSpaceBytes: Long? = null,
+    /** Bytes of pages on this phone; null while unknown or when the node has no page support (no row then). */
+    val pagesSpaceBytes: Long? = null,
 )
 
 internal sealed interface SettingsItem {
@@ -137,6 +139,8 @@ internal enum class SettingsMsg(val resource: String) {
     VERSION("app_version"),
     PHOTOS_DELETE("settings_photos_delete"),
     PHOTOS_SPACE("settings_photos_space"),
+    PAGES("settings_pages_row"),
+    PAGES_SPACE("settings_pages_space"),
 }
 
 /** The texts that have a number in them: the form follows the number. */
@@ -170,6 +174,10 @@ internal object SettingsModel {
         input.photoSpaceBytes?.let { bytes ->
             items += link(SettingsTarget.PHOTOS_DELETE, texts.text(SettingsMsg.PHOTOS_DELETE),
                 texts.text(SettingsMsg.PHOTOS_SPACE, PhotoModel.sizeWords(bytes)), texts)
+        }
+        input.pagesSpaceBytes?.let { bytes ->
+            items += link(SettingsTarget.PAGES_DELETE, texts.text(SettingsMsg.PAGES),
+                texts.text(SettingsMsg.PAGES_SPACE, PhotoModel.sizeWords(bytes)), texts)
         }
         items += link(SettingsTarget.RAW, texts.text(SettingsMsg.RAW), texts.text(SettingsMsg.RAW_TEXT), texts)
         items += SettingsItem.Gap("gap")

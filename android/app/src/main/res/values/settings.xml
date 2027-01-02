@@ -21,6 +21,8 @@
     <string name="settings_nearby">Nearby</string>
     <string name="settings_photos_delete">Delete all photos</string>
     <string name="settings_photos_space" tools:ignore="PluralsCandidate">Photos use %1$s on this phone.</string>
+    <string name="settings_pages_row">Pages</string>
+    <string name="settings_pages_space" tools:ignore="PluralsCandidate">Pages use %1$s on this phone.</string>
     <string name="settings_none">None</string>
     <plurals name="settings_blocked_people">
         <item quantity="one">%1$d person</item>

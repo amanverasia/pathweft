@@ -89,6 +89,12 @@ PLAY_ANDROIDX = (
     "lifecycle-common 2.0.0, lifecycle-livedata 2.0.0, lifecycle-livedata-core 2.0.0, lifecycle-runtime 2.0.0, "
     "lifecycle-viewmodel 2.0.0, loader 1.0.0, localbroadcastmanager 1.0.0, print 1.0.0, "
     "slidingpanelayout 1.0.0, swiperefreshlayout 1.0.0, versionedparcelable 1.1.0, viewpager 1.0.0")
+# E-142: AndroidX WebKit (PROXY_OVERRIDE), Apache-2.0, with the libraries its POMs pull in.
+WEBKIT_ANDROIDX = (
+    "AndroidX WebKit 1.18.0",
+    "Copyright (c) 2005-2011, The Android Open Source Project\n\n"
+    "androidx.webkit:webkit:1.18.0, androidx.annotation:annotation 1.8.1, "
+    "androidx.annotation:annotation-experimental 1.3.0, androidx.core:core 1.2.0, org.jspecify:jspecify 1.0.0")
 
 
 
@@ -299,14 +305,16 @@ def components():
             yield "libsodium", "ISC", re.sub(r"^ ?[/*]+ ?/?", "", text, flags=re.M)
     yield from runtime(sysroot)
     libraries = set(re.findall(r'^\s*implementation\("([^"]+)"\)', GRADLE.read_text(), re.M))
-    expected = (JAVA.keys() | {"com.google.android.play:app-update:2.1.0"}) - {None}
+    expected = (JAVA.keys() | {"com.google.android.play:app-update:2.1.0",
+                               "androidx.webkit:webkit:1.18.0"}) - {None}
     if libraries != expected:
-        raise SystemExit(f"{GRADLE.relative_to(ROOT)} has other libraries than JAVA and PLAY_JAVA in this script: "
-                         f"{sorted(libraries)}")
+        raise SystemExit(f"{GRADLE.relative_to(ROOT)} has other libraries than JAVA, PLAY_JAVA and WEBKIT_ANDROIDX "
+                         f"in this script: {sorted(libraries)}")
     for name, notice in JAVA.values():
         yield name, "Apache-2.0", f"{notice}\n\n{AT_THE_END}"
     for name, licence, files in PLAY_JAVA.values():
         yield name, licence, "\n\n".join((LICENCE_TEXTS / file).read_text().strip() for file in files)
+    yield WEBKIT_ANDROIDX[0], "Apache-2.0", f"{WEBKIT_ANDROIDX[1]}\n\n{AT_THE_END}"
     yield PLAY_ANDROIDX[0], "Apache-2.0", f"{PLAY_ANDROIDX[1]}\n\n{AT_THE_END}"
     yield "DM Sans font", "OFL-1.1", FONT_NOTICE.read_text()
     yield "Apache License 2.0", "Apache-2.0", (sysroot / "share/doc/rust/licenses/Apache-2.0.txt").read_text()

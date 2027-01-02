@@ -68,6 +68,10 @@ pub(crate) mod version {
     pub(crate) const GROUP_OUTBOX: u8 = 2;
     pub(crate) const FEED: u8 = 1;
     pub(crate) const FEED_FOLLOW: u8 = 2;
+    pub(crate) const PAGE_INDEX: u8 = 1;
+    pub(crate) const PAGE_COUNTERS: u8 = 1;
+    pub(crate) const PAGE_CLAIMS: u8 = 1;
+    pub(crate) const PAGE_BLOCKS: u8 = 1;
 }
 
 /// True when a saved document's numeric `version` is the present format.

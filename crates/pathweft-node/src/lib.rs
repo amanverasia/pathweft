@@ -17,6 +17,8 @@ pub(crate) mod items;
 mod mailbox;
 mod node;
 mod outbox;
+#[allow(dead_code)] // used from step 3
+mod pages;
 mod protected;
 mod sessions;
 #[cfg(test)]
@@ -657,6 +659,71 @@ pub enum Request {
     ItemSpace,
     /// The current item revision. Owner only; answering changes nothing.
     ItemRevision,
+    /// Publish a live page as its author (docs/pages-design.md C). Owner only.
+    PagePublish {
+        #[serde(default)]
+        label: String,
+        title: String,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        end_ms: u64,
+        html: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        contact: Option<NodeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<NodeId>,
+    },
+    /// Take down an own page with a higher-version gone header. Owner only.
+    PageTakeDown {
+        #[serde(default)]
+        label: String,
+    },
+    /// Pass a stored page on unchanged to one chat. Owner only.
+    PageSend {
+        page_key: String,
+        label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        contact: Option<NodeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<NodeId>,
+    },
+    /// One stored page and its plain HTML. Owner only.
+    PageRead {
+        page_key: String,
+        label: String,
+    },
+    /// Stored pages, newest first. Owner only.
+    PageList {
+        #[serde(default)]
+        start: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
+    /// Delete one stored page here only (never a take-down). Owner only.
+    PageDelete {
+        page_key: String,
+        label: String,
+    },
+    /// Block an author by page key (all their labels, later offers dropped). Owner only.
+    PageBlock {
+        page_key: String,
+    },
+    /// Lift a page-key block (deleted pages are not restored). Owner only.
+    PageUnblock {
+        page_key: String,
+    },
+    /// Blocked page keys only. Owner only.
+    PageBlocks {},
+    /// Page space used and left. Owner only.
+    PageSpace {},
+    /// The current page revision. Owner only.
+    PageRevision {},
+    /// Facts for a report about one page. Owner only.
+    PageReportText {
+        page_key: String,
+        label: String,
+    },
     /// Nearby public channel (docs/nearby-node-contract.md). Owner commands only: the app
     /// operations (`AppOperation`) have no Nearby variant, so another app can never use them.
     NearbyStatus,

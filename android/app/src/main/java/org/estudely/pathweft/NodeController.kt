@@ -73,6 +73,8 @@ object NodeController {
                     found
                 }
             },
+            pageFacts = { pageKey, label -> pageFactsOf(pageKey, label) },
+            arrivalPage = { key, itemId -> pageArrivalOf(key, itemId) },
             contactNames = {
                 // The owner's names for contacts, by node ID (as the Chats list shows them); runs on the worker.
                 val saved = ContactNames.read(app)
@@ -84,10 +86,43 @@ object NodeController {
                 }.toMap()
             })
     }
+    private fun pageFactsOf(pageKey: String, label: String): PhotoArrivalStore.PageFacts? {
+        val reply = runCatching {
+            native("request", JSONObject().put("command", "page_read")
+                .put("page_key", pageKey).put("label", label))
+        }.getOrNull() ?: return null
+        if (!reply.optBoolean("ok")) return null
+        val result = reply.optJSONObject("result") ?: return null
+        return PhotoArrivalStore.PageFacts(result.optBoolean("present"),
+            result.optString("title").takeIf { it.isNotEmpty() })
+    }
+
+    private fun pageArrivalOf(key: ChatKey, itemId: String): PhotoArrivalStore.PageArrival? {
+        val listed = runCatching {
+            native("request", JSONObject().put("command", "item_list")
+                .put(if (key.group) "group" else "contact", key.id)
+                .put("start", 0).put("limit", 100))
+        }.getOrNull() ?: return null
+        val items = listed.takeIf { it.optBoolean("ok") }
+            ?.optJSONObject("result")?.optJSONArray("items") ?: return null
+        for (i in 0 until items.length()) {
+            val row = items.optJSONObject(i) ?: continue
+            if (row.optString("id") != itemId || row.optString("kind") != "page") continue
+            val pageKey = row.optString("page_key")
+            val label = row.optString("label")
+            if (pageKey.isEmpty()) return null
+            val facts = pageFactsOf(pageKey, label)
+            return PhotoArrivalStore.PageArrival(pageKey, label, facts?.title.orEmpty(), facts?.present ?: true)
+        }
+        return null
+    }
+
     internal val chatRevision get() = chats.revision
     /** Set by the open one-to-one chat (0.3.23): told on the worker when that chat's reply links or
      *  reactions changed, so it can re-read itself — silently, as the event never notifies. */
     @Volatile internal var chatExtrasListener: ((ChatKey, Boolean) -> Unit)? = null
+    /** Set by an open chat while its page viewer is on top: told when a page changed (new version or take-down). */
+    @Volatile internal var pagesChangedListener: (() -> Unit)? = null
     @Volatile var running = false
         private set
     @Volatile var snapshot = JSONObject().put("running", false)
@@ -461,11 +496,13 @@ object NodeController {
             var needPairSave = false
             var completedKey: String? = null
             var completedDetails: JSONObject? = null
+            var pagesChanged = false
             for (index in 0 until (events?.length() ?: 0)) {
                 val event = events?.optJSONObject(index) ?: continue
                 if (SecureSessions.triggersRefresh(event)) sessionsDirty = true
                 val details = event.optJSONObject("details") ?: JSONObject()
                 val name = event.optString("event")
+                if (name == "pages_changed") pagesChanged = true
                 // After every pairing event, save every row with contact_saved false and ack it.
                 if (name.startsWith("pair_") || name == "internet_pending_ready") needPairSave = true
                 when (name) {
@@ -524,6 +561,7 @@ object NodeController {
                 // Reply links and reactions (0.3.23) refresh the open chat only; nothing else follows.
                 extras.forEach { (key, dropped) -> runCatching { chatExtrasListener?.invoke(key, dropped) } }
             }
+            if (pagesChanged) runCatching { pagesChangedListener?.invoke() }
         }
         return events()
     }
@@ -1002,6 +1040,15 @@ object NodeController {
 
     internal fun photosDeleted() {
         if (::app.isInitialized) runCatching { chats.photosDeleted() }
+    }
+
+    /** A page deleted or blocked here: clear its Chats preview and unread page arrivals. */
+    internal fun pageDeleted(pageKey: String, label: String? = null) {
+        if (::app.isInitialized) runCatching { chats.pageDeleted(pageKey, label) }
+    }
+
+    internal fun pagesDeleted() {
+        if (::app.isInitialized) runCatching { chats.pagesDeleted() }
     }
 
     internal fun ask(command: String, payload: JSONObject = JSONObject(), done: (JSONObject) -> Unit) {

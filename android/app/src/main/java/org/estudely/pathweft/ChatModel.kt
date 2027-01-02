@@ -148,6 +148,8 @@ internal data class ChatInput(
      * this page. [Long.MAX_VALUE] on the newest page, so a photo newer than the last text shows.
      */
     val photoUntilMs: Long = Long.MAX_VALUE,
+    /** The pages of this chat from the node (E-142); empty until the node answers. */
+    val pages: List<PageItem> = emptyList(),
     /** The message a search led here to (0.3.23): marked briefly; null in an ordinary chat. */
     val highlightedId: String? = null,
     /** Personal (0.3.23): the message being answered above the write box; null when not replying. */
@@ -277,6 +279,8 @@ internal sealed interface ChatItem {
     ) : ChatItem {
         val complete: Boolean get() = photo.complete
     }
+    /** One page (E-142): the bubble in PageViews.kt draws it and opens the locked viewer. */
+    data class SitePage(override val key: String, val item: PageItem) : ChatItem
     /** What happened to a message: below it, when it is open. */
     data class Trace(
         override val key: String, val id: String, val mine: Boolean, val steps: List<ChatStep>, val footer: String,
@@ -532,7 +536,15 @@ internal object ChatModel {
             if (photo.createdMs == 0L) !input.newer
             else photo.createdMs >= lowMs && photo.createdMs < input.photoUntilMs
         }
-        val pendingPhotos = span.sortedBy { if (it.createdMs == 0L) Long.MAX_VALUE else it.createdMs }.toMutableList()
+        val pageSpan = input.pages.filter { item ->
+            if (item.createdMs == 0L) !input.newer
+            else item.createdMs >= lowMs && item.createdMs < input.photoUntilMs
+        }
+        data class Pending(val ms: Long, val order: Int, val photo: PhotoItem? = null, val page: PageItem? = null)
+        val pending = mutableListOf<Pending>()
+        for (photo in span) pending += Pending(if (photo.createdMs == 0L) Long.MAX_VALUE else photo.createdMs, 0, photo = photo)
+        for (item in pageSpan) pending += Pending(if (item.createdMs == 0L) Long.MAX_VALUE else item.createdMs, 1, page = item)
+        pending.sortWith(compareBy({ it.ms }, { it.order }))
         fun emitPhoto(photo: PhotoItem) {
             items += ChatItem.Photo(
                 "photo:${photo.id}", photo.id, photo.mine,
@@ -540,7 +552,20 @@ internal object ChatModel {
                 photo = photo,
             )
         }
-        if (page.messages.isEmpty() && span.isEmpty()) items += ChatItem.Note("empty", texts.text(if (input.alone) ChatMsg.NO_PEERS else ChatMsg.EMPTY))
+        fun emitPage(item: PageItem) {
+            val peer = if (item.mine && input.group) "" else if (input.group) ChatModel.name(item.authorId, input.names[item.authorId])
+                else ChatModel.name(input.id, input.name)
+            val claimed = if (item.claim == "contact") item.claimContact?.let { contact ->
+                if (contact == input.me) texts.text(ChatMsg.YOU)
+                else PageModel.savedContactName(contact, input.names)
+            } else null
+            val named = item.copy(peerName = peer, claimName = claimed)
+            items += ChatItem.SitePage(named.key, named)
+        }
+        fun emitNext(item: Pending) {
+            if (item.photo != null) emitPhoto(item.photo) else emitPage(item.page!!)
+        }
+        if (page.messages.isEmpty() && pending.isEmpty()) items += ChatItem.Note("empty", texts.text(if (input.alone) ChatMsg.NO_PEERS else ChatMsg.EMPTY))
         val seen = HashMap<String, Int>()
         var before: String? = null
         val gaps = if (input.group) page.returnGaps.groupingBy { it }.eachCount() else emptyMap()
@@ -554,8 +579,8 @@ internal object ChatModel {
         }
         for ((index, message) in page.messages.withIndex()) {
             showGaps(index)
-            while (pendingPhotos.isNotEmpty() && pendingPhotos.first().createdMs in 1..message.timeMs) {
-                emitPhoto(pendingPhotos.removeAt(0))
+            while (pending.isNotEmpty() && pending.first().ms in 1..message.timeMs) {
+                emitNext(pending.removeAt(0))
             }
             val base = "${message.author}:${message.id}"
             val copy = seen.merge(base, 1, Int::plus)!!
@@ -565,7 +590,7 @@ internal object ChatModel {
             before = message.author
         }
         showGaps(page.messages.size)
-        for (photo in pendingPhotos) emitPhoto(photo)
+        for (item in pending) emitNext(item)
         // Only below the newest message, where the person reads and where every one of them is above (E-72).
         if (input.group && input.earlier > 0 && !input.newer && page.messages.isNotEmpty()) {
             items += ChatItem.Earlier("earlier", texts.plural(ChatPlural.EARLIER, input.earlier, input.earlier))

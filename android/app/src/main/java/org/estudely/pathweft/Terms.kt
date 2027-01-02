@@ -22,7 +22,7 @@ import android.widget.TextView
 /** Whether the person has agreed to the terms of use, and what a report to the project says. */
 internal object Terms {
     /** Raise this when the terms change in a way that matters. Then everybody is asked again. */
-    const val VERSION = 5
+    const val VERSION = 6
     const val CONTACT = "support@pathweft.com"
 
     private fun preferences(context: Context) = context.getSharedPreferences("terms", 0)

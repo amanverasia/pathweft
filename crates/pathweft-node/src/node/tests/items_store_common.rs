@@ -662,6 +662,7 @@ impl TestItem {
             voice: None,
             duration_ms: None,
             codec: None,
+            page: None,
             store,
         }
     }
@@ -687,6 +688,7 @@ impl TestItem {
             voice: None,
             duration_ms: None,
             codec: None,
+            page: None,
             store,
         }
     }

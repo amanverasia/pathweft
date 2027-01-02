@@ -19,6 +19,10 @@ internal class ChatCenter(
     private val blockedIds: () -> Set<String> = { emptySet() },
     /** Cold start: the newest item row's caption for a chat, read through `item_list`; null when not found. */
     private val photoCaption: ((ChatKey, String) -> String?)? = null,
+    /** Whether a page is still on this phone and its title, read through `page_read`; null when unknown. */
+    private val pageFacts: ((String, String) -> PhotoArrivalStore.PageFacts?)? = null,
+    /** A page arrival's page key, label and title, read through `item_list` and `page_read`. */
+    private val arrivalPage: ((ChatKey, String) -> PhotoArrivalStore.PageArrival?)? = null,
 ) {
     private val prefs = app.getSharedPreferences("chat_read", 0)
     @Volatile var revision = 0L
@@ -167,6 +171,17 @@ internal class ChatCenter(
         revision++
     }
 
+    /** A page deleted or blocked here leaves no stale Chats preview or unread count behind (label null: whole key). */
+    fun pageDeleted(pageKey: String, label: String? = null) {
+        photoArrivals?.removePage(pageKey, label)
+        revision++
+    }
+
+    fun pagesDeleted() {
+        photoArrivals?.clearPages()
+        revision++
+    }
+
     /** The owner just sent an item here: the chat list previews it like a last message (point 4). */
     fun recordOwnItem(key: ChatKey, id: String, kind: String, caption: String? = null) {
         photoArrivals?.record(key, PhotoArrivalStore.Stored(
@@ -258,16 +273,16 @@ internal class ChatCenter(
             photoCaption?.let { lookup ->
                 for ((key, summary) in store.summaries()) {
                     val last = summary.last
-                    if (last.caption == null && last.kind != "voice") {
+                    if (last.caption == null && last.kind != "voice" && last.kind != "page") {
                         lookup(key, last.id)?.let { store.rememberCaption(last.id, it) }
                     }
                 }
             }
             val blocked = runCatching { blockedIds() }.getOrDefault(emptySet())
             ChatPhotoArrivals.merge(rows, contactIds, blocked, muted, store,
-                app.getString(R.string.photo_notice), app.getString(R.string.photo_notice_voice)) { word ->
-                app.getString(R.string.photo_you, word)
-            }
+                app.getString(R.string.photo_notice), app.getString(R.string.photo_notice_voice),
+                you = { word -> app.getString(R.string.photo_you, word) },
+                pageFacts = pageFacts)
         } ?: rows
         val invites = ready()
         // One invitation to another app's group names its app and inviter on the Chats row, where known (E-141).
@@ -312,9 +327,21 @@ internal class ChatCenter(
                 val now = System.currentTimeMillis()
                 fun ownArrival(arrival: ChatInbox.ItemArrival) =
                     arrival.author.isNotEmpty() && arrival.author == owner
-                for ((key, list) in arrivals.items) for (arrival in list)
+                for ((key, list) in arrivals.items) for (arrival in list) {
+                    var pageKey = arrival.pageKey
+                    var label = arrival.label
+                    var title = arrival.caption
+                    if (arrival.kind == "page" && pageKey.isEmpty()) {
+                        val info = runCatching { arrivalPage?.invoke(key, arrival.id) }.getOrNull()
+                        if (info != null) {
+                            pageKey = info.pageKey
+                            label = info.label
+                            if (title.isEmpty()) title = info.title
+                        }
+                    }
                     store.record(key, PhotoArrivalStore.Stored(arrival.id, arrival.kind, arrival.author,
-                        ownArrival(arrival), now, arrival.caption))
+                        ownArrival(arrival), now, title, pageKey, label))
+                }
                 val names = runCatching { contactNames() }.getOrDefault(emptyMap())
                 val blocked = runCatching { blockedIds() }.getOrDefault(emptySet())
                 outer@ for ((key, list) in arrivals.items) {

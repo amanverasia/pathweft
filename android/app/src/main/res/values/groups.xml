@@ -37,7 +37,7 @@
     <string name="groups_invite_hint">PGI1…</string>
     <string name="groups_invite_import">Import</string>
     <string name="groups_invite_scan">Scan QR code</string>
-    <string name="groups_invite_note">If a contact\'s offer does not appear above, it may have been refused automatically. An offer that expires no later than the offers you already closed is not admitted on its own. Ask the inviter for the invitation reference and import it here.</string>
+    <string name="groups_invite_note">If a contact\'s offer does not appear above, it may have been refused automatically. Ask the inviter for the invitation reference and import it here.</string>
     <string name="groups_invite_accept">Join</string>
     <string name="groups_invite_decline">Decline</string>
     <string name="groups_invite_close">Back</string>

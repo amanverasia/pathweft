@@ -361,7 +361,7 @@ impl State {
         if scope.is_some() || self.is_blocked(&source) || self.contact(&source) != Some(key) {
             return false;
         }
-        if offer.kind != ItemKind::Photo || offer.store.is_none() {
+        if !matches!(offer.kind, ItemKind::Photo | ItemKind::Page) || offer.store.is_none() {
             return false;
         }
         if let Some(group) = offer.group_id
@@ -606,10 +606,26 @@ impl State {
             .await
         {
             Ok(_) => {
-                self.item_store_in_after_complete_ok(row).await;
+                if row.kind == ItemKind::Page {
+                    // Verify the signed header, PageMeta and whole-item hash before the
+                    // page store sees the bytes; done/refused answers ride the internet path.
+                    self.item_page_after_bytes(row, true).await;
+                } else {
+                    self.item_store_in_after_complete_ok(row).await;
+                }
             }
             Err(ItemStoreError::HashMismatch) => {
-                self.item_store_in_wrong_bytes(row, object_id, true).await;
+                if row.kind == ItemKind::Page {
+                    self.item_page_fail(
+                        row,
+                        crate::items::IncomingFailReason::Broken,
+                        Some(ItemRefuseReason::Bad),
+                        true,
+                    )
+                    .await;
+                } else {
+                    self.item_store_in_wrong_bytes(row, object_id, true).await;
+                }
             }
             Err(ItemStoreError::NotFound) | Err(ItemStoreError::NotReady) => {}
             Err(error) => {
@@ -684,25 +700,35 @@ impl State {
             self.item_store_in_note_bad_copy(row.sender);
         }
         if let Ok((_, IncomingStoreBadOutcome::Dropped)) = outcome {
-            let sent = self
-                .item_store_in_send_answer(
-                    row.item_id,
-                    row.sender,
-                    row.group_id,
-                    ItemWantStatus::Refused,
+            if row.kind == ItemKind::Page {
+                self.item_page_fail(
+                    row,
+                    crate::items::IncomingFailReason::Broken,
                     Some(ItemRefuseReason::Gone),
                     true,
                 )
                 .await;
-            if !sent {
-                self.item_store_in_queue_answer(
-                    row.item_id,
-                    row.sender,
-                    row.group_id,
-                    ItemWantStatus::Refused,
-                    Some(ItemRefuseReason::Gone),
-                    true,
-                );
+            } else {
+                let sent = self
+                    .item_store_in_send_answer(
+                        row.item_id,
+                        row.sender,
+                        row.group_id,
+                        ItemWantStatus::Refused,
+                        Some(ItemRefuseReason::Gone),
+                        true,
+                    )
+                    .await;
+                if !sent {
+                    self.item_store_in_queue_answer(
+                        row.item_id,
+                        row.sender,
+                        row.group_id,
+                        ItemWantStatus::Refused,
+                        Some(ItemRefuseReason::Gone),
+                        true,
+                    );
+                }
             }
         }
         self.item_wake();
@@ -989,7 +1015,17 @@ impl State {
                         return Ok(());
                     }
                     if bad {
-                        self.item_store_in_wrong_bytes(&row, object_id, true).await;
+                        if row.kind == ItemKind::Page {
+                            self.item_page_fail(
+                                &row,
+                                crate::items::IncomingFailReason::Broken,
+                                Some(ItemRefuseReason::Bad),
+                                true,
+                            )
+                            .await;
+                        } else {
+                            self.item_store_in_wrong_bytes(&row, object_id, true).await;
+                        }
                         return Ok(());
                     }
                     let now = self.store_in_now();

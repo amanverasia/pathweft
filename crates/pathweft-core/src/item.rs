@@ -9,6 +9,10 @@
 
 use crate::Error;
 use crate::crypto::{aead_decrypt, aead_encrypt};
+use crate::page::{
+    MAX_PAGE_HEADER_BYTES, MAX_PAGE_ITEM_BYTES, PAGE_HEADER_SLOT_BYTES, PageError, PageHeader,
+    PageKey, PageLabel,
+};
 use crate::secure::decode_strict;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
@@ -55,6 +59,7 @@ pub const ITEM_PIECE_AD_PREFIX: &[u8] = b"pathweft/item-piece/v1";
 pub enum ItemKind {
     Photo,
     Voice,
+    Page,
 }
 
 impl ItemKind {
@@ -63,6 +68,7 @@ impl ItemKind {
         match self {
             ItemKind::Photo => MAX_PHOTO_ITEM_BYTES,
             ItemKind::Voice => MAX_VOICE_ITEM_BYTES,
+            ItemKind::Page => MAX_PAGE_ITEM_BYTES,
         }
     }
 
@@ -71,12 +77,91 @@ impl ItemKind {
         matches!(self, ItemKind::Photo)
     }
 
-    /// Thumbnail length bounds for this kind (voice: its waveform), used by the node store.
+    /// Thumbnail length bounds for this kind (voice: its waveform, page: its signed header
+    /// slot), used by the node store.
     pub fn thumbnail_len_range(self) -> (u32, u32) {
         match self {
             ItemKind::Photo => (1, MAX_PHOTO_THUMBNAIL_BYTES),
             ItemKind::Voice => (MIN_VOICE_WAVEFORM_BYTES, MAX_VOICE_WAVEFORM_BYTES),
+            ItemKind::Page => (1, PAGE_HEADER_SLOT_BYTES as u32),
         }
+    }
+}
+
+/// Page-only offer fields, nested like [`PhotoMeta`]: required for `page`, forbidden for
+/// every other kind. Every field must equal the verified signed header once it arrives
+/// ([`PageMeta::check_against_header`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageMeta {
+    pub header_len: u32,
+    pub page_key: PageKey,
+    pub label: PageLabel,
+    pub version: u64,
+    pub gone: bool,
+}
+
+impl PageMeta {
+    pub fn validate(&self, total_len: u32) -> Result<(), PageError> {
+        if self.header_len == 0 || self.header_len > PAGE_HEADER_SLOT_BYTES as u32 {
+            return Err(PageError::BadHeader);
+        }
+        if self.version == 0 {
+            return Err(PageError::BadHeader);
+        }
+        if self.gone {
+            // A take-down notice is the header alone: no HTML bytes.
+            if total_len != self.header_len {
+                return Err(PageError::BadHeader);
+            }
+        } else {
+            let html_len = total_len
+                .checked_sub(self.header_len)
+                .ok_or(PageError::BadHeader)?;
+            if html_len == 0 || html_len as usize > crate::page::MAX_PAGE_HTML_BYTES {
+                return Err(PageError::BadHeader);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether all five offer fields equal the verified signed header.
+    pub fn matches_header(&self, header: &PageHeader) -> bool {
+        self.header_len as usize == header.bytes().len()
+            && self.page_key == header.page_key
+            && self.label == header.label
+            && self.version == header.page_version
+            && self.gone == header.gone
+    }
+
+    /// Check this offer against the verified signed header and the whole-item hash.
+    /// Gone items carry the header alone, so their item hash is checked here too.
+    pub fn check_against_header(
+        &self,
+        header: &PageHeader,
+        total_len: u32,
+        hash: &[u8; 32],
+    ) -> Result<(), PageError> {
+        if self.header_len > PAGE_HEADER_SLOT_BYTES as u32
+            || self.header_len as usize > MAX_PAGE_HEADER_BYTES
+            || !self.matches_header(header)
+        {
+            return Err(PageError::BadHeader);
+        }
+        let header_len = self.header_len;
+        if header.gone {
+            if total_len != header_len || hash != &item_hash(header.bytes()) {
+                return Err(PageError::BadHeader);
+            }
+        } else {
+            let want = header_len
+                .checked_add(header.content_len)
+                .ok_or(PageError::BadHeader)?;
+            if total_len != want {
+                return Err(PageError::BadHeader);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -331,6 +416,7 @@ pub fn validate_item_offer(
     duration_ms: Option<u32>,
     codec: Option<ItemCodec>,
     store: Option<&StorePlace>,
+    page: Option<&PageMeta>,
 ) -> Result<(), Error> {
     if item_id.is_nil() {
         return Err(invalid("nil item id"));
@@ -369,12 +455,12 @@ pub fn validate_item_offer(
                 return Err(invalid("voice item needs a codec"));
             }
         }
-        ItemKind::Photo => {
+        ItemKind::Photo | ItemKind::Page => {
             if duration_ms.is_some() {
-                return Err(invalid("voice duration on a photo item"));
+                return Err(invalid("voice duration on a non-voice item"));
             }
             if codec.is_some() {
-                return Err(invalid("voice codec on a photo item"));
+                return Err(invalid("voice codec on a non-voice item"));
             }
         }
     }
@@ -384,6 +470,21 @@ pub fn validate_item_offer(
         }
     } else if photo.is_some() {
         return Err(invalid("photo metadata on a non-photo item"));
+    }
+    match kind {
+        ItemKind::Page => {
+            if voice.is_some() {
+                return Err(invalid("voice metadata on a page item"));
+            }
+            let meta = page.ok_or_else(|| invalid("page item needs page metadata"))?;
+            meta.validate(total_len)?;
+            return Ok(());
+        }
+        _ => {
+            if page.is_some() {
+                return Err(invalid("page metadata on a non-page item"));
+            }
+        }
     }
     match (kind.requires_photo_meta(), photo) {
         (true, Some(meta)) => {
@@ -870,6 +971,7 @@ mod tests {
                     None
                 },
                 None,
+                None,
             )
         };
         assert!(
@@ -973,6 +1075,7 @@ mod tests {
                 Some(5000),
                 Some(ItemCodec::AacLcMp4),
                 None,
+                None,
             )
         };
         assert!(short_voice(16).is_ok());
@@ -994,6 +1097,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .is_err()
         );
@@ -1007,6 +1111,7 @@ mod tests {
                 &hash,
                 1,
                 &key,
+                None,
                 None,
                 None,
                 None,
@@ -1030,6 +1135,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .is_err()
         );
@@ -1043,6 +1149,7 @@ mod tests {
                 &hash,
                 1,
                 &key,
+                None,
                 None,
                 None,
                 None,
@@ -1066,6 +1173,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .is_err()
         );
@@ -1084,6 +1192,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .is_err()
         );
@@ -1097,6 +1206,7 @@ mod tests {
                 &hash,
                 1,
                 &[0; 32],
+                None,
                 None,
                 None,
                 None,
@@ -1115,6 +1225,7 @@ mod tests {
                 &hash,
                 0,
                 &key,
+                None,
                 None,
                 None,
                 None,
@@ -1240,6 +1351,7 @@ mod tests {
             voice: None,
             duration_ms: None,
             codec: None,
+            page: None,
             store: None,
         };
         let bytes = offer.to_bytes().unwrap();
@@ -1432,6 +1544,7 @@ mod tests {
             voice: None,
             duration_ms: None,
             codec: None,
+            page: None,
             store,
         };
         let place = StorePlace {
@@ -1538,6 +1651,7 @@ mod tests {
             voice: None,
             duration_ms: None,
             codec: None,
+            page: None,
             store,
         };
         for (name, inner) in [
@@ -1576,6 +1690,7 @@ mod tests {
                     height: 960,
                     caption: Some(max),
                 }),
+                None,
                 None,
                 None,
                 None,

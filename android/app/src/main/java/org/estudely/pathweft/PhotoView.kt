@@ -320,11 +320,11 @@ internal val PhotoAnnouncerShared = PhotoAnnouncer()
 internal object PhotoButtons {
     fun create(context: Context, look: Look): ImageView = ImageView(context).apply {
         id = R.id.photo_add_button
-        setImageResource(R.drawable.ic_photo)
+        setImageResource(R.drawable.ic_plus)
         imageTintList = ColorStateList.valueOf(look.ink)
         scaleType = ImageView.ScaleType.CENTER
         background = look.press(null)
-        contentDescription = context.getString(R.string.photo_add)
+        contentDescription = context.getString(R.string.pages_add_media)
         isClickable = true
         isFocusable = true
         speaksAsButton()

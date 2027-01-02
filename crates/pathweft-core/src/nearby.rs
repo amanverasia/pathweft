@@ -238,7 +238,7 @@ pub fn is_forbidden_invisible_or_bidi(c: char) -> bool {
 }
 
 /// Names refuse every Default_Ignorable code point of Unicode, and the other blanks.
-fn is_refused_in_name(c: char) -> bool {
+pub(crate) fn is_refused_in_name(c: char) -> bool {
     matches!(
         c as u32,
         0x00AD

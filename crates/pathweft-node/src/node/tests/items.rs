@@ -336,6 +336,7 @@ async fn photo_caption_travels_nearby_person_and_group_and_bad_captions_never_st
             duration_ms,
             codec,
             store,
+            page: None,
         },
         _ => unreachable!(),
     };
@@ -888,6 +889,7 @@ async fn third_offer_from_one_sender_waits_for_a_place() {
             voice: None,
             duration_ms: None,
             codec: None,
+            page: None,
             store: None,
         };
         let sessions = a.node().state.sessions.as_ref().unwrap();
@@ -1609,6 +1611,7 @@ fn offer(wire: Uuid, item: &[u8], hash: [u8; 32], expires_in_days: u64) -> Inner
         voice: None,
         duration_ms: None,
         codec: None,
+        page: None,
         store: None,
     }
 }

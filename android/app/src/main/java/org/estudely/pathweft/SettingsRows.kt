@@ -48,6 +48,7 @@ internal val SETTINGS_TARGET_IDS = mapOf(
     // delivery check (D-94)
     SettingsTarget.DELIVERY_CHECK_SENT to R.id.settings_delivery_check_sent,
     SettingsTarget.PHOTOS_DELETE to R.id.settings_photos_delete,
+    SettingsTarget.PAGES_DELETE to R.id.settings_pages_delete,
 )
 
 private interface SettingsRow {

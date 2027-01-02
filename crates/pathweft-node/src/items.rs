@@ -10,8 +10,9 @@
 
 use anyhow::{Context, Result};
 use pathweft_core::{
-    Identity, ItemKind, NodeId, PhotoMeta, PieceRange, VoiceMeta, expected_piece_len, item_hash,
-    missing_item_ranges, open_item_piece, seal_item_piece, validate_item_offer,
+    Identity, ItemKind, NodeId, PageKey, PageLabel, PageMeta, PhotoMeta, PieceRange, VoiceMeta,
+    expected_piece_len, item_hash, missing_item_ranges, open_item_piece, seal_item_piece,
+    validate_item_offer,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -127,6 +128,8 @@ pub(crate) enum IncomingFailReason {
     Stalled,
     Expired,
     SpaceFull,
+    /// A page header's version or publish time is more than a day ahead of this phone.
+    PageFuture,
 }
 
 impl IncomingFailReason {
@@ -137,6 +140,7 @@ impl IncomingFailReason {
             Self::Stalled => "stalled",
             Self::Expired => "expired",
             Self::SpaceFull => "space_full",
+            Self::PageFuture => "page_future",
         }
     }
     fn from_name(name: &str) -> Option<Self> {
@@ -146,6 +150,7 @@ impl IncomingFailReason {
             "stalled" => Self::Stalled,
             "expired" => Self::Expired,
             "space_full" => Self::SpaceFull,
+            "page_future" => Self::PageFuture,
             _ => return None,
         })
     }
@@ -232,6 +237,15 @@ pub(crate) enum StoredMeta {
         waveform_len: u32,
         duration_ms: u32,
     },
+    /// Page item: signed header in `thumbnail`, HTML in `data`; the offer's `PageMeta`
+    /// must equal the verified header.
+    Page {
+        header_len: u32,
+        page_key: PageKey,
+        label: PageLabel,
+        version: u64,
+        gone: bool,
+    },
 }
 
 impl StoredMeta {
@@ -239,18 +253,20 @@ impl StoredMeta {
         match self {
             Self::Photo { thumbnail_len, .. } => *thumbnail_len,
             Self::Voice { waveform_len, .. } => *waveform_len,
+            Self::Page { header_len, .. } => *header_len,
         }
     }
     pub(crate) fn kind(&self) -> ItemKind {
         match self {
             Self::Photo { .. } => ItemKind::Photo,
             Self::Voice { .. } => ItemKind::Voice,
+            Self::Page { .. } => ItemKind::Page,
         }
     }
     pub(crate) fn caption(&self) -> Option<&str> {
         match self {
             Self::Photo { caption, .. } => caption.as_deref(),
-            Self::Voice { .. } => None,
+            Self::Voice { .. } | Self::Page { .. } => None,
         }
     }
     fn photo(&self) -> Option<PhotoMeta> {
@@ -266,7 +282,7 @@ impl StoredMeta {
                 height: *height,
                 caption: caption.clone(),
             }),
-            Self::Voice { .. } => None,
+            Self::Voice { .. } | Self::Page { .. } => None,
         }
     }
     fn voice(&self) -> Option<VoiceMeta> {
@@ -274,19 +290,37 @@ impl StoredMeta {
             Self::Voice { waveform_len, .. } => Some(VoiceMeta {
                 waveform_len: *waveform_len,
             }),
-            Self::Photo { .. } => None,
+            Self::Photo { .. } | Self::Page { .. } => None,
         }
     }
     fn duration_ms(&self) -> Option<u32> {
         match self {
             Self::Voice { duration_ms, .. } => Some(*duration_ms),
-            Self::Photo { .. } => None,
+            Self::Photo { .. } | Self::Page { .. } => None,
         }
     }
     fn codec(&self) -> Option<pathweft_core::ItemCodec> {
         match self {
             Self::Voice { .. } => Some(pathweft_core::ItemCodec::AacLcMp4),
-            Self::Photo { .. } => None,
+            Self::Photo { .. } | Self::Page { .. } => None,
+        }
+    }
+    pub(crate) fn page(&self) -> Option<PageMeta> {
+        match self {
+            Self::Page {
+                header_len,
+                page_key,
+                label,
+                version,
+                gone,
+            } => Some(PageMeta {
+                header_len: *header_len,
+                page_key: *page_key,
+                label: label.clone(),
+                version: *version,
+                gone: *gone,
+            }),
+            Self::Photo { .. } | Self::Voice { .. } => None,
         }
     }
 }
@@ -314,6 +348,9 @@ pub(crate) struct OutgoingRow {
     progress_reported: u8,
     /// Stored-copy place for the internet path (E-134), if this row uses it.
     pub(crate) store: Option<StoreRef>,
+    /// Page bytes were dropped (gone notice, delete, block or newer version): the row
+    /// stays with its state but has no item file and counts at the small weight.
+    pub(crate) dropped: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -349,6 +386,8 @@ pub(crate) struct IncomingRow {
     pub(crate) store_places: u8,
     /// True when the item was completed from a stored copy (E-134).
     pub(crate) store_received: bool,
+    /// Page bytes were dropped (see [`OutgoingRow::dropped`]).
+    pub(crate) dropped: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -817,6 +856,18 @@ struct RowFile {
     /// An incoming item arrived from a stored copy (E-134); absent in 0.3.31 files.
     #[serde(rename = "sr", default, skip_serializing_if = "std::ops::Not::not")]
     store_received: bool,
+    /// Page item fields; absent in older files and for other kinds.
+    #[serde(rename = "pk", default, skip_serializing_if = "Option::is_none")]
+    page_key: Option<PageKey>,
+    #[serde(rename = "pl", default, skip_serializing_if = "Option::is_none")]
+    page_label: Option<PageLabel>,
+    #[serde(rename = "pv", default, skip_serializing_if = "Option::is_none")]
+    page_version: Option<u64>,
+    #[serde(rename = "pg", default, skip_serializing_if = "std::ops::Not::not")]
+    page_gone: bool,
+    /// Page item bytes were dropped; the row stays without its item file.
+    #[serde(rename = "dp", default, skip_serializing_if = "std::ops::Not::not")]
+    dropped: bool,
 }
 
 fn is_zero64(value: &u64) -> bool {
@@ -837,6 +888,10 @@ struct MetaFileFields {
     height: Option<u32>,
     waveform_len: Option<u32>,
     duration_ms: Option<u32>,
+    page_key: Option<PageKey>,
+    page_label: Option<PageLabel>,
+    page_version: Option<u64>,
+    page_gone: bool,
 }
 
 fn meta_to_file(meta: &StoredMeta) -> MetaFileFields {
@@ -852,6 +907,10 @@ fn meta_to_file(meta: &StoredMeta) -> MetaFileFields {
             height: Some(*height),
             waveform_len: None,
             duration_ms: None,
+            page_key: None,
+            page_label: None,
+            page_version: None,
+            page_gone: false,
         },
         StoredMeta::Voice {
             waveform_len,
@@ -862,11 +921,49 @@ fn meta_to_file(meta: &StoredMeta) -> MetaFileFields {
             height: None,
             waveform_len: Some(*waveform_len),
             duration_ms: Some(*duration_ms),
+            page_key: None,
+            page_label: None,
+            page_version: None,
+            page_gone: false,
+        },
+        StoredMeta::Page {
+            header_len,
+            page_key,
+            label,
+            version,
+            gone,
+        } => MetaFileFields {
+            thumbnail_len: Some(*header_len),
+            width: None,
+            height: None,
+            waveform_len: None,
+            duration_ms: None,
+            page_key: Some(*page_key),
+            page_label: Some(label.clone()),
+            page_version: Some(*version),
+            page_gone: *gone,
         },
     }
 }
 
 fn meta_from_file(file: &RowFile) -> Option<StoredMeta> {
+    if file.kind == ItemKind::Page {
+        if file.thumbnail_len.is_some()
+            && file.width.is_none()
+            && file.height.is_none()
+            && file.waveform_len.is_none()
+            && file.duration_ms.is_none()
+        {
+            return Some(StoredMeta::Page {
+                header_len: file.thumbnail_len?,
+                page_key: file.page_key?,
+                label: file.page_label.clone()?,
+                version: file.page_version?,
+                gone: file.page_gone,
+            });
+        }
+        return None;
+    }
     let photo = match (file.thumbnail_len, file.width, file.height) {
         (Some(thumbnail_len), Some(width), Some(height)) => Some(PhotoMeta {
             thumbnail_len,
@@ -892,6 +989,13 @@ fn meta_from_file(file: &RowFile) -> Option<StoredMeta> {
             waveform_len,
             duration_ms,
         }),
+        (ItemKind::Page, None, None, None) => Some(StoredMeta::Page {
+            header_len: file.thumbnail_len?,
+            page_key: file.page_key?,
+            label: file.page_label.clone()?,
+            version: file.page_version?,
+            gone: file.page_gone,
+        }),
         _ => None,
     }
 }
@@ -906,6 +1010,12 @@ fn row_to_file(row: &Row) -> RowFile {
                 meta.height,
                 meta.waveform_len,
                 meta.duration_ms,
+            );
+            let (page_key, page_label, page_version, page_gone) = (
+                meta.page_key,
+                meta.page_label,
+                meta.page_version,
+                meta.page_gone,
             );
             RowFile {
                 direction: "outgoing".into(),
@@ -940,6 +1050,11 @@ fn row_to_file(row: &Row) -> RowFile {
                 incoming_store: None,
                 store_places: 0,
                 store_received: false,
+                page_key,
+                page_label,
+                page_version,
+                page_gone,
+                dropped: r.dropped,
             }
         }
         Row::Incoming(r) => {
@@ -950,6 +1065,12 @@ fn row_to_file(row: &Row) -> RowFile {
                 meta.height,
                 meta.waveform_len,
                 meta.duration_ms,
+            );
+            let (page_key, page_label, page_version, page_gone) = (
+                meta.page_key,
+                meta.page_label,
+                meta.page_version,
+                meta.page_gone,
             );
             RowFile {
                 direction: "incoming".into(),
@@ -988,6 +1109,11 @@ fn row_to_file(row: &Row) -> RowFile {
                 incoming_store: r.store,
                 store_places: r.store_places,
                 store_received: r.store_received,
+                page_key,
+                page_label,
+                page_version,
+                page_gone,
+                dropped: r.dropped,
             }
         }
     }
@@ -1018,6 +1144,7 @@ fn check_row_shape(
         meta.duration_ms(),
         meta.codec(),
         None,
+        meta.page().as_ref(),
     )
     .is_ok()
 }
@@ -1073,7 +1200,7 @@ fn file_to_row(file: RowFile) -> Option<Row> {
             if state.is_ended() && file.key_sealed.is_some() {
                 return None;
             }
-            if state.is_waiting() && file.key_sealed.is_none() {
+            if state.is_waiting() && file.key_sealed.is_none() && !file.dropped {
                 return None;
             }
             if file.piece_count > 0 && file.pieces_sent > u32::from(file.piece_count) {
@@ -1097,6 +1224,7 @@ fn file_to_row(file: RowFile) -> Option<Row> {
                 pieces_sent: file.pieces_sent,
                 progress_reported: file.progress_reported,
                 store: file.store,
+                dropped: file.dropped && file.kind == ItemKind::Page,
             }))
         }
         "incoming" => {
@@ -1160,6 +1288,7 @@ fn file_to_row(file: RowFile) -> Option<Row> {
                 store: file.incoming_store,
                 store_places: file.store_places,
                 store_received: file.store_received,
+                dropped: file.dropped && file.kind == ItemKind::Page,
             }))
         }
         _ => None,
@@ -1279,6 +1408,13 @@ fn logical_recipient_counts(rows: &[Row]) -> HashMap<Uuid, u64> {
 /// minimum, so a group row set counts at least 8 KiB per recipient), a failed row at the
 /// minimum (its index entry is real storage and counts toward its chat's share).
 fn row_weight(row: &Row, logical_counts: &HashMap<Uuid, u64>) -> u64 {
+    let dropped = match row {
+        Row::Outgoing(r) => r.dropped,
+        Row::Incoming(r) => r.dropped,
+    };
+    if dropped {
+        return MIN_ROW_SPACE;
+    }
     match row {
         Row::Outgoing(r) => {
             let share = logical_counts
@@ -1379,6 +1515,7 @@ fn waiting_to_send(rows: &[Row]) -> usize {
     for row in rows {
         if let Row::Outgoing(r) = row
             && r.state.is_waiting()
+            && !r.dropped
         {
             logical.insert(r.logical_id);
         }
@@ -2662,6 +2799,7 @@ impl Worker {
             req.meta.duration_ms(),
             req.meta.codec(),
             req.store.as_ref(),
+            req.meta.page().as_ref(),
         )
         .map_err(|_| ItemStoreError::TooLarge)?;
         // The sender's expiry may not claim an unlimited lifetime: at most 30 days for a
@@ -2790,6 +2928,7 @@ impl Worker {
                     store: None,
                     store_places: 0,
                     store_received: false,
+                    dropped: false,
                 }));
                 this.prune_failed(req.sender);
                 this.bump();
@@ -2862,6 +3001,7 @@ impl Worker {
                 }),
                 store_places: u8::from(req.store.is_some()),
                 store_received: false,
+                dropped: false,
             }));
             this.bump();
             Ok(this.revision)
@@ -3189,6 +3329,7 @@ impl Worker {
                 req.meta.duration_ms(),
                 req.meta.codec(),
                 None,
+                req.meta.page().as_ref(),
             )
             .map_err(|_| ItemStoreError::TooLarge)?;
         }
@@ -3256,6 +3397,7 @@ impl Worker {
                     pieces_sent: 0,
                     progress_reported: 0,
                     store: None,
+                    dropped: false,
                 })),
                 Err(error) => {
                     fail = Some(error);
@@ -3286,7 +3428,9 @@ impl Worker {
             .rows
             .iter()
             .find_map(|row| match row {
-                Row::Outgoing(r) if r.wire_item_id == wire_item_id && r.state.is_waiting() => {
+                Row::Outgoing(r)
+                    if r.wire_item_id == wire_item_id && r.state.is_waiting() && !r.dropped =>
+                {
                     Some(r)
                 }
                 _ => None,
@@ -3332,6 +3476,7 @@ impl Worker {
                     && r.logical_id == logical_id
                     && r.recipient == *recipient
                     && matches!(r.state, OutgoingState::Failed(_))
+                    && !r.dropped
                 {
                     eligible = true;
                     any = true;
@@ -3347,6 +3492,7 @@ impl Worker {
                     && r.logical_id == logical_id
                     && r.recipient == *recipient
                     && matches!(r.state, OutgoingState::Failed(_))
+                    && !r.dropped
                 {
                     r.wire_item_id = *new_wire_id;
                     r.key_sealed = Some(sealed.clone());
@@ -3394,6 +3540,11 @@ impl Worker {
                 && r.recipient == recipient
             {
                 found = true;
+                if r.dropped {
+                    // A dropped page row keeps its ended state; a late piece or answer
+                    // must not bring it back to waiting.
+                    continue;
+                }
                 if r.state != state {
                     changed = true;
                 }
@@ -3436,6 +3587,205 @@ impl Worker {
             self.pending_checkpoint = None;
         }
         Ok(self.revision)
+    }
+
+    fn fail_page_incoming_impl(
+        &mut self,
+        item_id: Uuid,
+        reason: IncomingFailReason,
+        now_ms: u64,
+    ) -> ItemResult<u64> {
+        let at = self
+            .incoming_index(&item_id)
+            .ok_or(ItemStoreError::NotFound)?;
+        let sender = match &self.rows[at] {
+            Row::Incoming(r) if r.kind == ItemKind::Page => r.sender,
+            _ => return Err(ItemStoreError::NotReady),
+        };
+        let now = self.refresh_trusted(now_ms);
+        let revision = self.commit(|this| {
+            this.fail_incoming(at, reason, now);
+            this.prune_failed(sender);
+            this.bump();
+            Ok(this.revision)
+        })?;
+        remove_quiet(&self.part_path(&item_id));
+        remove_quiet(&self.final_path(&item_id));
+        Ok(revision)
+    }
+
+    /// Drop the sealed item bytes of page rows matching `key` (and `label`, when given)
+    /// whose page version is below `before_version` (all versions when `None`). Rows keep
+    /// their state for completed/sent items, waiting outgoing rows are cancelled, space
+    /// falls to the small row weight and the item files are removed after the save.
+    fn purge_page_items(
+        &mut self,
+        key: PageKey,
+        label: Option<PageLabel>,
+        before_version: Option<u64>,
+        now_ms: u64,
+    ) -> ItemResult<u64> {
+        let mut changed = false;
+        let mut store_deletes: Vec<(StoreRef, u64)> = Vec::new();
+        let mut incoming_deletes: Vec<(IncomingStoreRef, u64)> = Vec::new();
+        let mut files: Vec<PathBuf> = Vec::new();
+        let mut logicals: HashSet<Uuid> = HashSet::new();
+        let trusted = self.current_trusted();
+        let failed_at = if now_ms == 0 { trusted } else { now_ms };
+        let match_row = |meta: &StoredMeta| -> Option<u64> {
+            match meta {
+                StoredMeta::Page {
+                    page_key,
+                    label: row_label,
+                    version,
+                    ..
+                } if *page_key == key
+                    && label.as_ref().is_none_or(|want| want == row_label)
+                    && before_version.is_none_or(|limit| *version < limit) =>
+                {
+                    Some(*version)
+                }
+                _ => None,
+            }
+        };
+        let row_count = self.rows.len();
+        for index in 0..row_count {
+            let is_page = match &self.rows[index] {
+                Row::Outgoing(r) => !r.dropped && match_row(&r.meta).is_some(),
+                Row::Incoming(r) => !r.dropped && match_row(&r.meta).is_some(),
+            };
+            if !is_page {
+                continue;
+            }
+            changed = true;
+            let page_paths = match &self.rows[index] {
+                Row::Incoming(r) => Some((self.part_path(&r.item_id), self.final_path(&r.item_id))),
+                Row::Outgoing(_) => None,
+            };
+            match &mut self.rows[index] {
+                Row::Outgoing(r) => {
+                    if r.state.is_waiting() {
+                        r.state = OutgoingState::Failed(OutgoingFailReason::Refused);
+                        r.key_sealed = None;
+                        if let Some(store) = r.store.take() {
+                            store_deletes.push((store, trusted));
+                        }
+                    }
+                    r.dropped = true;
+                    logicals.insert(r.logical_id);
+                }
+                Row::Incoming(r) => {
+                    if let Some(store) = r.store.take() {
+                        incoming_deletes.push((store, trusted));
+                    }
+                    r.dropped = true;
+                    if r.state.is_incomplete() {
+                        r.state = IncomingState::Failed(IncomingFailReason::Broken);
+                        r.failed_at_ms = Some(failed_at);
+                        r.completed_ms = None;
+                        r.piece_ms = 0;
+                        r.key_sealed = None;
+                        r.received.clear();
+                        r.uncommitted = 0;
+                        if let Some((part, _)) = &page_paths {
+                            files.push(part.clone());
+                        }
+                    }
+                    if let Some((_, final_path)) = &page_paths {
+                        files.push(final_path.clone());
+                    }
+                }
+            }
+        }
+        if !changed {
+            return Ok(self.revision);
+        }
+        for (store, at) in store_deletes {
+            self.push_store_delete(store, at);
+        }
+        for (store, at) in incoming_deletes {
+            self.push_incoming_store_delete(store, at);
+        }
+        let revision = self.commit(|this| {
+            this.bump();
+            Ok(this.revision)
+        })?;
+        for logical in logicals {
+            let still_live = self.rows.iter().any(
+                |row| matches!(row, Row::Outgoing(r) if r.logical_id == logical && !r.dropped),
+            );
+            if !still_live {
+                files.push(self.final_path(&logical));
+            }
+        }
+        for path in files {
+            remove_quiet(&path);
+        }
+        Ok(revision)
+    }
+
+    /// Cancel outgoing page rows older than `new_version` that are still waiting to go out
+    /// (on an update or take-down by the author), dropping their bytes and deleting their
+    /// copies in the internet store.
+    fn cancel_older_page_items(
+        &mut self,
+        key: PageKey,
+        label: PageLabel,
+        new_version: u64,
+        now_ms: u64,
+    ) -> ItemResult<u64> {
+        let trusted = self.current_trusted();
+        let _ = now_ms;
+        let mut changed = false;
+        let mut store_deletes: Vec<StoreRef> = Vec::new();
+        let mut logicals: HashSet<Uuid> = HashSet::new();
+        for row in &mut self.rows {
+            let Row::Outgoing(r) = row else {
+                continue;
+            };
+            if r.dropped || r.state != OutgoingState::Waiting && r.state != OutgoingState::Sending {
+                continue;
+            }
+            let matches = matches!(
+                &r.meta,
+                StoredMeta::Page {
+                    page_key,
+                    label: row_label,
+                    version,
+                    ..
+                } if *page_key == key && *row_label == label && *version < new_version
+            );
+            if !matches {
+                continue;
+            }
+            r.state = OutgoingState::Failed(OutgoingFailReason::Refused);
+            r.key_sealed = None;
+            if let Some(store) = r.store.take() {
+                store_deletes.push(store);
+            }
+            r.dropped = true;
+            logicals.insert(r.logical_id);
+            changed = true;
+        }
+        if !changed {
+            return Ok(self.revision);
+        }
+        for store in store_deletes {
+            self.push_store_delete(store, trusted);
+        }
+        let revision = self.commit(|this| {
+            this.bump();
+            Ok(this.revision)
+        })?;
+        for logical in logicals {
+            let still_live = self.rows.iter().any(
+                |row| matches!(row, Row::Outgoing(r) if r.logical_id == logical && !r.dropped),
+            );
+            if !still_live {
+                remove_quiet(&self.final_path(&logical));
+            }
+        }
+        Ok(revision)
     }
 
     fn mark_failed_incoming(
@@ -3487,6 +3837,9 @@ impl Worker {
         let at = self
             .incoming_index(&item_id)
             .ok_or(ItemStoreError::NotFound)?;
+        if matches!(&self.rows[at], Row::Incoming(r) if r.dropped) {
+            return Err(ItemStoreError::NotFound);
+        }
         let (key_sealed, total_len, piece_count, hash, thumb_len) = match &self.rows[at] {
             Row::Incoming(r) => (
                 r.key_sealed.clone(),
@@ -3552,6 +3905,7 @@ impl Worker {
             .incoming_index(&item_id)
             .ok_or(ItemStoreError::NotFound)?;
         match &self.rows[at] {
+            Row::Incoming(r) if r.dropped => Err(ItemStoreError::NotFound),
             Row::Incoming(r) if r.state == IncomingState::Received => {
                 Ok(self.read_final(&item_id)?.to_vec())
             }
@@ -3560,6 +3914,23 @@ impl Worker {
     }
 
     fn sweep(&mut self, now_ms: u64) -> ItemResult<usize> {
+        self.sweep_inner(now_ms, None)
+    }
+
+    fn page_still_here(meta: &StoredMeta, pages: Option<&crate::pages::PageStore>) -> bool {
+        match meta {
+            StoredMeta::Page {
+                page_key, label, ..
+            } => pages.is_some_and(|pages| pages.existing(page_key, label).is_some()),
+            _ => false,
+        }
+    }
+
+    fn sweep_inner(
+        &mut self,
+        now_ms: u64,
+        pages: Option<&crate::pages::PageStore>,
+    ) -> ItemResult<usize> {
         // Two clocks: keys and waiting/incomplete rows expire by the RAW clock
         // (early is safe); deleting held data (failed rows, received group items)
         // goes by trusted time alone, which no wrong reading can push ahead.
@@ -3592,7 +3963,11 @@ impl Worker {
                 Row::Outgoing(r) if r.state.is_waiting() && raw_ms >= r.expiry_ms => {
                     Action::ExpireOutgoing
                 }
-                Row::Outgoing(r) if r.group_id.is_some() && now_ms >= r.expiry_ms => {
+                Row::Outgoing(r)
+                    if r.group_id.is_some()
+                        && now_ms >= r.expiry_ms
+                        && !(r.kind == ItemKind::Page && Self::page_still_here(&r.meta, pages)) =>
+                {
                     Action::DropOutgoing
                 }
                 Row::Incoming(r) if r.state.is_incomplete() && raw_ms >= r.expiry_ms => {
@@ -3618,7 +3993,8 @@ impl Worker {
                         && r.group_id.is_some()
                         && r.completed_ms.is_some_and(|at| {
                             now_ms >= at.saturating_add(GROUP_RECEIVED_TTL_MS)
-                        }) =>
+                        })
+                        && !(r.kind == ItemKind::Page && Self::page_still_here(&r.meta, pages)) =>
                 {
                     Action::DropRow
                 }
@@ -4049,6 +4425,14 @@ impl Worker {
             } => {
                 let _ = reply.send(self.mark_failed_incoming(item_id, reason, now_ms));
             }
+            Job::FailPageIncoming {
+                item_id,
+                reason,
+                now_ms,
+                reply,
+            } => {
+                let _ = reply.send(self.fail_page_incoming_impl(item_id, reason, now_ms));
+            }
             Job::SetPaused {
                 item_id,
                 paused,
@@ -4057,7 +4441,17 @@ impl Worker {
                 let _ = reply.send(self.set_incoming_paused(item_id, paused));
             }
             Job::ReadOwn { logical_id, reply } => {
-                let _ = reply.send(self.read_final(&logical_id).map(|bytes| bytes.to_vec()));
+                let dropped_only = self.rows.iter().any(|row| {
+                    matches!(row, Row::Outgoing(r) if r.logical_id == logical_id && r.dropped)
+                }) && !self.rows.iter().any(|row| {
+                    matches!(row, Row::Outgoing(r) if r.logical_id == logical_id && !r.dropped)
+                });
+                let outcome = if dropped_only {
+                    Err(ItemStoreError::NotFound)
+                } else {
+                    self.read_final(&logical_id).map(|bytes| bytes.to_vec())
+                };
+                let _ = reply.send(outcome);
             }
             Job::ReadIncomingData { item_id, reply } => {
                 let _ = reply.send(self.read_incoming_data(item_id));
@@ -4070,6 +4464,13 @@ impl Worker {
             }
             Job::Sweep { now_ms, reply } => {
                 let _ = reply.send(self.sweep(now_ms));
+            }
+            Job::SweepWithPages {
+                now_ms,
+                pages,
+                reply,
+            } => {
+                let _ = reply.send(self.sweep_inner(now_ms, Some(&pages)));
             }
             Job::DeleteItem { id, reply } => {
                 let outcome = self.delete_matching(|row| match row {
@@ -4124,6 +4525,24 @@ impl Worker {
                     Row::Incoming(r) => r.group_id == Some(group),
                 });
                 let _ = reply.send(outcome);
+            }
+            Job::PurgePageItems {
+                key,
+                label,
+                before_version,
+                now_ms,
+                reply,
+            } => {
+                let _ = reply.send(self.purge_page_items(key, label, before_version, now_ms));
+            }
+            Job::CancelOlderPageItems {
+                key,
+                label,
+                new_version,
+                now_ms,
+                reply,
+            } => {
+                let _ = reply.send(self.cancel_older_page_items(key, label, new_version, now_ms));
             }
             Job::Flush { reply } => {
                 let _ = reply.send(self.flush_pending());
@@ -4274,6 +4693,12 @@ enum Job {
         now_ms: u64,
         reply: Reply<ItemResult<u64>>,
     },
+    FailPageIncoming {
+        item_id: Uuid,
+        reason: IncomingFailReason,
+        now_ms: u64,
+        reply: Reply<ItemResult<u64>>,
+    },
     SetPaused {
         item_id: Uuid,
         paused: bool,
@@ -4298,6 +4723,11 @@ enum Job {
         now_ms: u64,
         reply: Reply<ItemResult<usize>>,
     },
+    SweepWithPages {
+        now_ms: u64,
+        pages: Arc<crate::pages::PageStore>,
+        reply: Reply<ItemResult<usize>>,
+    },
     DeleteItem {
         id: Uuid,
         reply: Reply<ItemResult<DeleteOutcome>>,
@@ -4316,6 +4746,20 @@ enum Job {
         reply: Reply<ItemResult<DeleteOutcome>>,
     },
     Flush {
+        reply: Reply<ItemResult<u64>>,
+    },
+    PurgePageItems {
+        key: PageKey,
+        label: Option<PageLabel>,
+        before_version: Option<u64>,
+        now_ms: u64,
+        reply: Reply<ItemResult<u64>>,
+    },
+    CancelOlderPageItems {
+        key: PageKey,
+        label: PageLabel,
+        new_version: u64,
+        now_ms: u64,
         reply: Reply<ItemResult<u64>>,
     },
     #[cfg(test)]
@@ -4452,33 +4896,42 @@ fn load_worker(
                 adjusted = true;
             }
         }
-        let keep = match &row {
-            Row::Incoming(r) if r.state.is_incomplete() => {
-                if dir.join(format!("{}.part", r.item_id)).exists() {
-                    true
-                } else {
-                    remember_deleted(&mut deleted, tombstone_of(r));
+        let dropped = match &row {
+            Row::Incoming(r) => r.dropped,
+            Row::Outgoing(r) => r.dropped,
+        };
+        let keep = if dropped {
+            // A dropped page row stays with its state and has no item file on purpose.
+            true
+        } else {
+            match &row {
+                Row::Incoming(r) if r.state.is_incomplete() => {
+                    if dir.join(format!("{}.part", r.item_id)).exists() {
+                        true
+                    } else {
+                        remember_deleted(&mut deleted, tombstone_of(r));
+                        adjusted = true;
+                        false
+                    }
+                }
+                Row::Incoming(r) if r.state == IncomingState::Received => {
+                    if dir.join(format!("{}.final", r.item_id)).exists() {
+                        true
+                    } else {
+                        remember_deleted(&mut deleted, tombstone_of(r));
+                        adjusted = true;
+                        false
+                    }
+                }
+                Row::Outgoing(r) if !dir.join(format!("{}.final", r.logical_id)).exists() => {
+                    if let Some(store) = r.store {
+                        lost_stores.push(store);
+                    }
                     adjusted = true;
                     false
                 }
+                _ => true,
             }
-            Row::Incoming(r) if r.state == IncomingState::Received => {
-                if dir.join(format!("{}.final", r.item_id)).exists() {
-                    true
-                } else {
-                    remember_deleted(&mut deleted, tombstone_of(r));
-                    adjusted = true;
-                    false
-                }
-            }
-            Row::Outgoing(r) if !dir.join(format!("{}.final", r.logical_id)).exists() => {
-                if let Some(store) = r.store {
-                    lost_stores.push(store);
-                }
-                adjusted = true;
-                false
-            }
-            _ => true,
         };
         if keep {
             reconciled.push(row);
@@ -4502,6 +4955,10 @@ fn load_worker(
     if !has_corrupt_index {
         let referenced: HashSet<String> = rows
             .iter()
+            .filter(|row| match row {
+                Row::Incoming(r) => !r.dropped,
+                Row::Outgoing(r) => !r.dropped,
+            })
             .flat_map(|row| match row {
                 Row::Incoming(r) => vec![
                     format!("{}.part", r.item_id),
@@ -5001,6 +5458,62 @@ impl ItemStore {
     }
     pub(crate) fn sweep(&self, now_ms: u64) -> ItemResult<usize> {
         self.call(|reply| Job::Sweep { now_ms, reply })
+    }
+    pub(crate) fn sweep_with_pages(
+        &self,
+        now_ms: u64,
+        pages: Arc<crate::pages::PageStore>,
+    ) -> ItemResult<usize> {
+        self.call(|reply| Job::SweepWithPages {
+            now_ms,
+            pages,
+            reply,
+        })
+    }
+    /// Fail a page row after its header was refused (future or bad) or its page
+    /// could not be stored; allowed even after the item bytes arrived.
+    pub(crate) fn fail_page_incoming(
+        &self,
+        item_id: Uuid,
+        reason: IncomingFailReason,
+        now_ms: u64,
+    ) -> ItemResult<u64> {
+        self.call(|reply| Job::FailPageIncoming {
+            item_id,
+            reason,
+            now_ms,
+            reply,
+        })
+    }
+    pub(crate) fn purge_page_items(
+        &self,
+        key: PageKey,
+        label: Option<PageLabel>,
+        before_version: Option<u64>,
+        now_ms: u64,
+    ) -> ItemResult<u64> {
+        self.call(|reply| Job::PurgePageItems {
+            key,
+            label,
+            before_version,
+            now_ms,
+            reply,
+        })
+    }
+    pub(crate) fn cancel_older_page_items(
+        &self,
+        key: PageKey,
+        label: PageLabel,
+        new_version: u64,
+        now_ms: u64,
+    ) -> ItemResult<u64> {
+        self.call(|reply| Job::CancelOlderPageItems {
+            key,
+            label,
+            new_version,
+            now_ms,
+            reply,
+        })
     }
     pub(crate) fn delete_item(&self, id: Uuid) -> ItemResult<DeleteOutcome> {
         self.call(|reply| Job::DeleteItem { id, reply })
@@ -5788,6 +6301,90 @@ mod tests {
         store.close();
     }
 
+    #[test]
+    fn group_page_rows_stay_while_the_page_exists_and_go_after_delete() {
+        let dir = TempDir::new("grouppage");
+        let identity = Arc::new(Identity::generate().unwrap());
+        let boot = std::sync::Arc::new(std::sync::Mutex::new(NOW));
+        let store = open_sim(&dir, &identity, &boot, NOW);
+        let pages = crate::pages::PageStore::open(
+            &dir.0.join("control.sock"),
+            Arc::clone(&identity),
+            identity.id(),
+        )
+        .unwrap();
+        let html = b"<p>page</p>";
+        let header = pages.publish("", "Hello", "", 0, html, NOW).unwrap().header;
+        let meta = StoredMeta::Page {
+            header_len: header.bytes().len() as u32,
+            page_key: header.page_key,
+            label: header.label.clone(),
+            version: header.page_version,
+            gone: header.gone,
+        };
+        let mut item = header.bytes().to_vec();
+        item.extend_from_slice(html);
+        let key = [7; 32];
+        // One own group page row, sent.
+        let group_logical = Uuid::new_v4();
+        let group_recipient = peer();
+        store
+            .add_outgoing(AddOutgoing {
+                logical_id: group_logical,
+                kind: ItemKind::Page,
+                meta: meta.clone(),
+                group_id: Some(peer()),
+                recipients: vec![OutgoingRecipient {
+                    recipient: group_recipient,
+                    wire_item_id: Uuid::new_v4(),
+                    key: [9; 32],
+                }],
+                item: item.clone(),
+                created_ms: NOW,
+                expiry_ms: NOW + GROUP_RECEIVED_TTL_MS,
+            })
+            .unwrap();
+        store
+            .mark_outgoing(group_logical, group_recipient, OutgoingState::Sent, Some(1))
+            .unwrap();
+        // One received group page row.
+        let item_id = Uuid::new_v4();
+        let group = peer();
+        store
+            .accept_incoming(AcceptIncoming {
+                item_id,
+                sender: peer(),
+                group_id: Some(group),
+                kind: ItemKind::Page,
+                meta,
+                total_len: item.len() as u32,
+                piece_size: PIECE as u32,
+                piece_count: item.len().div_ceil(PIECE) as u16,
+                hash: item_hash(&item),
+                expiry_ms: NOW + GROUP_RECEIVED_TTL_MS,
+                key,
+                created_ms: NOW,
+                sent_at_ms: NOW,
+                store: None,
+            })
+            .unwrap();
+        for (index, piece) in seal_pieces(&item_id, &key, &item).into_iter().enumerate() {
+            store.write_piece(item_id, index as u32, piece).unwrap();
+        }
+        store.complete_incoming(item_id, NOW).unwrap();
+        assert_eq!(store.snapshot().unwrap().rows.len(), 2);
+        // 30 days on, with the page still stored: both group rows stay.
+        *boot.lock().unwrap() = NOW + GROUP_RECEIVED_TTL_MS;
+        let then = NOW + GROUP_RECEIVED_TTL_MS;
+        assert_eq!(store.sweep_with_pages(then, Arc::clone(&pages)).unwrap(), 0);
+        assert_eq!(store.snapshot().unwrap().rows.len(), 2);
+        // Once the stored page is gone, the same sweep drops both rows.
+        pages.delete(&header.page_key, &header.label).unwrap();
+        assert_eq!(store.sweep_with_pages(then, Arc::clone(&pages)).unwrap(), 2);
+        assert!(store.snapshot().unwrap().rows.is_empty());
+        store.close();
+    }
+
     fn complete_incoming_for(
         store: &ItemStore,
         sender: NodeId,
@@ -6245,6 +6842,7 @@ mod tests {
             }),
             store_places: MAX_INCOMING_STORE_PLACES,
             store_received: false,
+            dropped: false,
         })
     }
 

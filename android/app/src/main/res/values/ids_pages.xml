@@ -1,0 +1,84 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item name="pages_bar" type="id" />
+    <item name="pages_back" type="id" />
+    <item name="pages_title" type="id" />
+    <item name="pages_author" type="id" />
+    <item name="pages_passed" type="id" />
+    <item name="pages_date" type="id" />
+    <item name="pages_end" type="id" />
+    <item name="pages_webview" type="id" />
+    <item name="pages_newer" type="id" />
+    <item name="pages_notice" type="id" />
+    <item name="pages_actions" type="id" />
+    <item name="pages_menu" type="id" />
+    <item name="pages_menu_photo" type="id" />
+    <item name="pages_menu_page" type="id" />
+    <item name="pages_open_address" type="id" />
+    <item name="pages_open_scroll" type="id" />
+    <item name="pages_report" type="id" />
+    <item name="pages_block" type="id" />
+    <item name="pages_delete" type="id" />
+    <item name="pages_pass_on" type="id" />
+    <item name="pages_new_version" type="id" />
+    <item name="pages_take_down" type="id" />
+    <item name="pages_send" type="id" />
+    <item name="pages_preview" type="id" />
+
+    <item name="pages_add_button" type="id" />
+    <item name="pages_bubble" type="id" />
+    <item name="pages_bubble_title" type="id" />
+    <item name="pages_bubble_author" type="id" />
+    <item name="pages_bubble_passed" type="id" />
+    <item name="pages_bubble_date" type="id" />
+    <item name="pages_bubble_status" type="id" />
+
+    <item name="pages_editor_title" type="id" />
+    <item name="pages_editor_name" type="id" />
+    <item name="pages_editor_name_note" type="id" />
+    <item name="pages_editor_text" type="id" />
+    <item name="pages_editor_add_picture" type="id" />
+    <item name="pages_editor_picture" type="id" />
+    <item name="pages_editor_remove_picture" type="id" />
+    <item name="pages_editor_html" type="id" />
+    <item name="pages_editor_size" type="id" />
+    <item name="pages_editor_error" type="id" />
+    <item name="pages_editor_write_tab" type="id" />
+    <item name="pages_editor_html_tab" type="id" />
+    <item name="pages_editor_pick" type="id" />
+    <item name="pages_editor_preview" type="id" />
+    <item name="pages_editor_new_version_note" type="id" />
+    <item name="pages_editor_cancel" type="id" />
+    <item name="pages_color_1" type="id" />
+    <item name="pages_color_2" type="id" />
+    <item name="pages_color_3" type="id" />
+    <item name="pages_color_4" type="id" />
+    <item name="pages_color_5" type="id" />
+    <item name="pages_color_6" type="id" />
+
+    <item name="pages_chooser_title" type="id" />
+    <item name="pages_chooser_list" type="id" />
+    <item name="pages_report_input" type="id" />
+    <item name="pages_report_page" type="id" />
+    <item name="pages_report_from" type="id" />
+    <item name="pages_report_what_sent" type="id" />
+    <item name="pages_report_details" type="id" />
+    <item name="pages_report_send" type="id" />
+    <item name="pages_report_cancel" type="id" />
+    <item name="pages_block_author" type="id" />
+    <item name="pages_block_author_note" type="id" />
+    <item name="pages_block_contact" type="id" />
+    <item name="pages_block_contact_note" type="id" />
+    <item name="pages_block_cancel" type="id" />
+
+    <item name="pages_conflict" type="id" />
+    <item name="pages_bubble_warning" type="id" />
+    <item name="pages_settings_list" type="id" />
+    <item name="pages_settings_space" type="id" />
+    <item name="pages_settings_delete_all" type="id" />
+    <item name="pages_settings_blocked" type="id" />
+    <item name="pages_settings_unblock" type="id" />
+    <item name="pages_open_button" type="id" />
+    <item name="pages_bubble_block" type="id" />
+    <item name="settings_pages_delete" type="id" />
+</resources>

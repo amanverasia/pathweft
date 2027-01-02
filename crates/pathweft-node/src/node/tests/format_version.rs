@@ -192,8 +192,9 @@ async fn forged_or_undecryptable_content_leaves_no_note() {
         panic!("expected a secure payload");
     };
     let mut bytes = ciphertext.into_bytes();
-    let last = bytes.len() - 1;
-    bytes[last] = if bytes[last] == b'A' { b'B' } else { b'A' };
+    // The first letter, not the last: the last one of unpadded base64 may hold unused bits, and
+    // then the changed text is refused as badly written before it gets anywhere.
+    bytes[0] = if bytes[0] == b'A' { b'B' } else { b'A' };
     let corrupted = a
         .node()
         .state

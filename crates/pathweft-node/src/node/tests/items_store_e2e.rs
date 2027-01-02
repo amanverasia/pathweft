@@ -1677,3 +1677,260 @@ async fn removed_group_member_row_ends_and_its_stored_copy_is_deleted() {
     b.stop().await;
     c.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn page_arrives_over_the_store_and_a_bad_copy_is_refused_before_the_page_store() {
+    let lab = fresh_lab(("PSA", "PSB")).await;
+    lab.a.node().state.item_store_set_no_nearby_ms(0);
+    let html = b"<h1>Store page</h1><p>Hello over the internet</p>".to_vec();
+    let response = lab
+        .a
+        .node()
+        .request(Request::PagePublish {
+            label: "store".into(),
+            title: "Store page".into(),
+            name: "Aman".into(),
+            end_ms: 0,
+            html: B64.encode(&html),
+            contact: Some(lab.b.id),
+            group: None,
+        })
+        .await;
+    assert!(response.ok, "{:?}", response.error);
+    let published = response.result.unwrap();
+    let key = published["page_key"].as_str().unwrap().to_owned();
+    let logical: Uuid = published["sent"][0]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let row = wait_outgoing(
+        &lab.a,
+        logical,
+        |row| row.store.is_some_and(|store| store.uploaded),
+        "page uploaded",
+    )
+    .await;
+    let wire = row.wire_item_id;
+    let copy = row.store.unwrap();
+    wait_offer(&lab.a, 1, "page offer").await;
+    let received = wait_incoming(
+        &lab.b,
+        wire,
+        |row| row.state == IncomingState::Received,
+        "page received over the store",
+    )
+    .await;
+    assert!(received.store_received, "row did not record the store path");
+    wait_outgoing(
+        &lab.a,
+        logical,
+        |row| row.state == OutgoingState::Sent,
+        "sender page delivered",
+    )
+    .await;
+    let read = lab
+        .b
+        .node()
+        .request(Request::PageRead {
+            page_key: key.clone(),
+            label: "store".into(),
+        })
+        .await;
+    assert!(read.ok, "{:?}", read.error);
+    let read = read.result.unwrap();
+    assert_eq!(read["present"], true);
+    assert_eq!(read["own"], false);
+    assert_eq!(read["title"], "Store page");
+    assert_eq!(B64.decode(read["html"].as_str().unwrap()).unwrap(), html);
+    let got_json = list_row(&lab.b, lab.a.id, wire).await.unwrap();
+    assert_eq!(got_json["over"], "internet");
+    assert_eq!(got_json["kind"], "page");
+    wait_object_gone(&lab.store, copy.object_id, "page stored copy deleted").await;
+    wait_store_deletes_empty(&lab.a).await;
+    wait_store_deletes_empty(&lab.b).await;
+    lab.stop().await;
+
+    // A copy whose bytes do not match the offer hash is refused with an answer,
+    // and the page store never sees it.
+    let lab = fresh_lab(("PSC", "PSD")).await;
+    lab.a.node().state.item_store_set_no_nearby_ms(0);
+    let hold = lab.store.hold_next_get();
+    let html = b"<p>Tampered page</p>".to_vec();
+    let response = lab
+        .a
+        .node()
+        .request(Request::PagePublish {
+            label: "bad".into(),
+            title: "Bad copy".into(),
+            name: "Aman".into(),
+            end_ms: 0,
+            html: B64.encode(&html),
+            contact: Some(lab.b.id),
+            group: None,
+        })
+        .await;
+    assert!(response.ok, "{:?}", response.error);
+    let published = response.result.unwrap();
+    let key = published["page_key"].as_str().unwrap().to_owned();
+    let header_bytes = B64.decode(published["header"].as_str().unwrap()).unwrap();
+    let logical: Uuid = published["sent"][0]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let row = wait_outgoing(
+        &lab.a,
+        logical,
+        |row| row.store.is_some_and(|store| store.uploaded),
+        "tampered page uploaded",
+    )
+    .await;
+    let wire = row.wire_item_id;
+    let copy = row.store.unwrap();
+    let item_key = lab.a.node().state.item_keys.get(&wire).unwrap();
+    let offer_hash = row.hash;
+    wait_offer(&lab.a, 1, "tampered page offer").await;
+    wait_until(|| lab.store.gets() >= 1, "B GET in flight").await;
+    // Same sealed length and valid piece tags, but the plaintext differs from the
+    // offered hash: the receiver must refuse it before the page store sees it.
+    let mut plain = header_bytes;
+    let mut changed = html.clone();
+    *changed.last_mut().unwrap() ^= 0x01;
+    plain.extend_from_slice(&changed);
+    assert_eq!(plain.len(), row.total_len as usize);
+    let count = plain.len().div_ceil(pathweft_core::ITEM_PIECE_BYTES) as u16;
+    assert_eq!(count, row.piece_count);
+    let mut body = Vec::new();
+    for index in 0..u32::from(count) {
+        let start = index as usize * pathweft_core::ITEM_PIECE_BYTES;
+        let end = (start + pathweft_core::ITEM_PIECE_BYTES).min(plain.len());
+        body.extend_from_slice(
+            &pathweft_core::seal_item_piece(
+                &item_key,
+                &wire,
+                index,
+                count,
+                row.total_len,
+                &offer_hash,
+                &plain[start..end],
+            )
+            .unwrap(),
+        );
+    }
+    lab.store
+        .insert_object(copy.object_id, copy.delete_token, body);
+    hold.add_permits(1);
+    let failed = wait_outgoing(
+        &lab.a,
+        logical,
+        |row| row.state == OutgoingState::Failed(OutgoingFailReason::Refused),
+        "sender refusal over the internet path",
+    )
+    .await;
+    assert_eq!(failed.wire_item_id, wire);
+    let bad_row = wait_incoming(
+        &lab.b,
+        wire,
+        |row| row.state == IncomingState::Failed(crate::items::IncomingFailReason::Broken),
+        "bad page row failed",
+    )
+    .await;
+    assert!(bad_row.store.is_none());
+    let read = lab
+        .b
+        .node()
+        .request(Request::PageRead {
+            page_key: key,
+            label: "bad".into(),
+        })
+        .await;
+    assert!(read.ok, "{:?}", read.error);
+    let read = read.result.unwrap();
+    assert_eq!(read["present"], false, "bad copy reached the page store");
+    assert!(
+        lab.b
+            .events_named("item_received")
+            .iter()
+            .all(|event| event["details"]["kind"] != "page"),
+        "bad copy emitted item_received"
+    );
+    lab.stop().await;
+}
+
+async fn publish_page(peer: &Peer, contact: Option<NodeId>) -> pathweft_core::PageKey {
+    let response = peer
+        .node()
+        .request(Request::PagePublish {
+            label: String::new(),
+            title: "Mine".into(),
+            name: "Studio".into(),
+            end_ms: 0,
+            html: B64.encode(b"<p>whose page is this</p>"),
+            contact,
+            group: None,
+        })
+        .await;
+    assert!(response.ok, "{:?}", response.error);
+    let result = response.result.unwrap();
+    pathweft_core::PageKey::parse(result["page_key"].as_str().unwrap()).unwrap()
+}
+
+async fn wait_claim(at: &Peer, key: &pathweft_core::PageKey, author: NodeId, what: &str) {
+    wait_until(
+        || at.node().state.pages.claim_state(key) == crate::pages::ClaimState::Contact(author),
+        what,
+    )
+    .await;
+}
+
+/// Two phones that only meet over the internet: the page must show its author there too.
+#[tokio::test(flavor = "multi_thread")]
+async fn page_claim_arrives_over_the_internet_with_the_page_even_when_an_earlier_one_was_lost() {
+    let lab = fresh_lab(("PIA", "PIB")).await;
+    let state = &lab.a.node().state;
+    state.item_store_set_no_nearby_ms(0);
+    // As if a claim of this start had been sent and lost: only the offer can bring it now.
+    state.pages_rt.lock().unwrap().claims_sent.insert(lab.b.id);
+    let key = publish_page(&lab.a, Some(lab.b.id)).await;
+    wait_claim(
+        &lab.b,
+        &key,
+        lab.a.id,
+        "claim with the page over the internet",
+    )
+    .await;
+
+    // Passing on a page of somebody else never sends our claim.
+    let other = pathweft_core::PageKey::from_signing_key(
+        &pathweft_core::SigningKey::from_seed([0x55; 32]).unwrap(),
+    );
+    let before = state.pages_rt.lock().unwrap().claims_sealed;
+    state.send_page_claim_with_offer(lab.b.id, other).await;
+    assert_eq!(
+        state.pages_rt.lock().unwrap().claims_sealed,
+        before,
+        "a claim went out for a page that is not ours"
+    );
+    lab.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn page_claim_goes_out_over_the_internet_after_a_contacts_next_message() {
+    let lab = fresh_lab(("PNA", "PNB")).await;
+    let key = publish_page(&lab.a, None).await;
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        lab.b.node().state.pages.claim_state(&key),
+        crate::pages::ClaimState::None,
+        "a new key alone sends nothing over the internet"
+    );
+    let id = queue_text(lab.b.node(), lab.a.id).await;
+    wait_claim(&lab.b, &key, lab.a.id, "claim after the contact's message").await;
+    wait_until(
+        || owner_state(lab.b.node(), id) == "delivered",
+        "the message itself",
+    )
+    .await;
+    lab.stop().await;
+}

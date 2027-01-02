@@ -229,6 +229,20 @@ class PhotoPrepTest {
         assertEquals(960 to 1280, PhotoSizes.scaled(shown.first, shown.second, 1280))
     }
 
+    @Test fun pickedPictureDecodingLimitsRefuseHugeDimensionsBeforeDecoding() {
+        assertTrue(PhotoSizes.pickBoundsAllowed(4000, 3000))
+        assertTrue(PhotoSizes.pickBoundsAllowed(16384, 12288))
+        assertFalse(PhotoSizes.pickBoundsAllowed(32769, 1))
+        assertFalse(PhotoSizes.pickBoundsAllowed(1, 32769))
+        assertFalse(PhotoSizes.pickBoundsAllowed(20000, 20000))
+        assertFalse(PhotoSizes.pickBoundsAllowed(0, 100))
+        assertFalse(PhotoSizes.pickBoundsAllowed(100, 0))
+        assertFalse(PhotoSizes.pickBoundsAllowed(-1, 100))
+        // The decode sample cap keeps the decoded bitmap bounded for a large allowed picture.
+        assertTrue(PhotoSizes.inSampleSize(16384, 12288) >= 4)
+        assertTrue(16384 / PhotoSizes.inSampleSize(16384, 12288) <= PhotoLimits.MEM_CAP_PX)
+    }
+
     @Test fun scalingStepsAndSizes() {
         assertEquals(listOf(1280 to 75, 1024 to 70, 800 to 65), PhotoLimits.STEPS)
         assertEquals(1280 to 960, PhotoSizes.scaled(4000, 3000, 1280))

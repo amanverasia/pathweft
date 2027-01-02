@@ -374,9 +374,9 @@ internal object PhotoModel {
         else -> PhotoNet.WAITING
     }
 
-    /** True when this photo (not a voice message) can use the internet at all right now. */
+    /** True when this photo or page (not a voice message) can use the internet at all right now. */
     private fun photoGoesOverInternet(item: PhotoItem): Boolean =
-        item.kind == "photo" && (item.internetOn || item.store != null)
+        item.kind in setOf("photo", "page") && (item.internetOn || item.store != null)
 
     /**
      * The line before sending with no nearby route: goes over the internet, waits with Internet off, or
