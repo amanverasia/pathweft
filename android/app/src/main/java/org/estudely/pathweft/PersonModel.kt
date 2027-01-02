@@ -88,6 +88,8 @@ internal data class PersonInput(
     val waitingForPhone: Boolean = false,
     /** D-142 local safety-code mark; null for contacts from before this version (no row). */
     val safetyCode: SafetyCodeMarks.State? = null,
+    /** E-148 V: what this phone knows of the person's published list (page_shelf). */
+    val pages: PageShelf? = null,
 ) {
     /**
      * [state] is the bridge's per-contact state (`active`, `setting_up`, `waiting_for_contact`,
@@ -122,7 +124,7 @@ internal data class PersonLeg(val kind: Kind, val title: String, val link: Link?
 }
 
 internal enum class PersonAction { STOP_INTERNET, WRITE, ANSWER_RESTART, BLOCK, UNBLOCK, RENAME, MAILBOX, REPORT, DELETE,
-    INTERNET_SETUP, INTERNET_INVITE, INTERNET_REVIEW, INTERNET_TURN_ON, CHECK_SAFETY_CODE }
+    INTERNET_SETUP, INTERNET_INVITE, INTERNET_REVIEW, INTERNET_TURN_ON, CHECK_SAFETY_CODE, PAGES }
 
 internal sealed interface PersonItem {
     val key: String
@@ -133,6 +135,8 @@ internal sealed interface PersonItem {
     /** The way from this phone to the person, one leg per stop. */
     data class Route(override val key: String, val legs: List<PersonLeg>) : PersonItem
     data class Write(override val key: String, val label: String) : PersonItem
+    /** E-148 V: the Pages row under Write, with a second line ("2 pages", "No pages for contacts") or none. */
+    data class Pages(override val key: String, val label: String, val line: String?) : PersonItem
     /** [groups] are the digits in groups of five; empty when there is no code, and [text] says why. */
     data class Code(override val key: String, val title: String, val groups: List<String>, val text: String,
                     val description: String) : PersonItem
@@ -218,7 +222,7 @@ internal object PersonModel {
         return if (nodeKnowsContact) JSONObject().put("contact", id).put("watching", true) else JSONObject()
     }
 
-    fun build(input: PersonInput, texts: PersonTexts): PersonScreen {
+    fun build(input: PersonInput, texts: PersonTexts, pageTexts: PageTexts): PersonScreen {
         val known = input.known
         val name = name(input.id, known)
         val reply = input.reply.takeIf { input.running }
@@ -246,6 +250,9 @@ internal object PersonModel {
             items += PersonItem.Note("format", text, PersonTone.ATTENTION)
         }
         if (contact && !blocked) items += PersonItem.Write("write", texts.text(PersonMsg.WRITE_TO, name))
+        if (contact && !blocked) items += PersonItem.Pages(
+            "pages", pageTexts.text(PageMsg.PERSON_PAGES), PageModel.personPagesSummary(input.pages, pageTexts),
+        )
         // The one internet card, right under Write (D-95). Never for a blocked person or one who is no contact:
         // their card is not a contact's card, so nothing is set up for them.
         if (contact && !blocked) input.internet?.let { internetCard(it, name, texts)?.let { card -> items += card } }

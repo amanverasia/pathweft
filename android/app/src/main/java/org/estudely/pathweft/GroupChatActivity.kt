@@ -197,19 +197,8 @@ class GroupChatActivity : Activity() {
                         }
                         return@execute
                     }
-                    val loaded = mutableListOf<PageItem>()
-                    var start = 0
-                    var guard = 0
-                    var failed = false
-                    while (guard++ < 10) {
-                        val pageItems = try { node.listChatPages(key.id, key.group, start, 100) } catch (_: Exception) { null }
-                        if (pageItems == null) { failed = true; break }
-                        if (pageItems.isEmpty()) break
-                        loaded += pageItems
-                        start += pageItems.size
-                        if (pageItems.size < 100) break
-                    }
-                    if (failed) {
+                    val loaded = try { loadAllPages(node, key.id, key.group) } catch (_: Exception) { null }
+                    if (loaded == null) {
                         runOnUiThread {
                             if (active && !isFinishing && !isDestroyed && !pagesRetryPending) {
                                 pagesRetryPending = true
@@ -313,20 +302,9 @@ class GroupChatActivity : Activity() {
             }
             // Every page (point 12): the node counts newest first with `start`; older message pages need them.
             // A failed list (null page) keeps the old photos, revision and send block, and tries again soon (point 3).
-            val loaded = mutableListOf<PhotoItem>()
-            var start = 0
-            var guard = 0
-            var failed = revision == null
-            while (!failed && guard++ < 20) {
-                val pageItems = try { node.listPhotos(key.id, key.group, start, 100) } catch (_: Exception) { null }
-                if (pageItems == null) { failed = true; break }
-                if (pageItems.isEmpty()) break
-                loaded += pageItems
-                start += pageItems.size
-                val total = try { node.totalPhotos(key.id, key.group) } catch (_: Exception) { -1 }
-                if (total >= 0 && loaded.size >= total) break
-            }
-            if (failed) {
+            val loaded = if (revision == null) null
+                else try { loadAllPhotos(node, key.id, key.group) } catch (_: Exception) { null }
+            if (loaded == null) {
                 runOnUiThread {
                     if (active && !isFinishing && !isDestroyed && !photosRetryPending) {
                         photosRetryPending = true
@@ -1517,8 +1495,12 @@ class GroupChatActivity : Activity() {
 
     private fun newVersionPage(item: PageItem) {
         pageWorker.execute {
-            val read = try { PageNodeHolder.node().read(item.pageKey, item.label) } catch (_: Exception) { null }
-            val error = PageNodeHolder.node().lastError()
+            val node = PageNodeHolder.node()
+            val read = try { node.read(item.pageKey, item.label) } catch (_: Exception) { null }
+            val error = node.lastError()
+            val shared = try {
+                node.ownPages()?.firstOrNull { it.pageKey == item.pageKey && it.label == item.label }?.shared ?: item.shared
+            } catch (_: Exception) { item.shared }
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 if (read == null || !read.present) {
@@ -1531,8 +1513,27 @@ class GroupChatActivity : Activity() {
                     .putExtra(PageEditorActivity.EXTRA_EXISTING_LABEL, item.label)
                     .putExtra(PageEditorActivity.EXTRA_EXISTING_TITLE, read.title)
                     .putExtra(PageEditorActivity.EXTRA_EXISTING_NAME, read.name)
+                    .putExtra(PageEditorActivity.EXTRA_EXISTING_SHARED, shared)
                     .putExtra(PageEditorActivity.EXTRA_EXISTING_HTML, String(read.html ?: ByteArray(0), Charsets.UTF_8))
                     .putExtra(PageEditorActivity.EXTRA_CHAT_NAME, title()), PageFlow.REQUEST_EDITOR)
+            }
+        }
+    }
+
+    /** Publish for all contacts or stop publishing an own live page from the viewer's menu (E-148 V). */
+    private fun sharePage(item: PageItem, on: Boolean) {
+        pageWorker.execute {
+            val node = PageNodeHolder.node()
+            val result = try { node.share(item.label, on) } catch (_: Exception) { null }
+            val error = node.lastError()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (result != null) {
+                    loadPages(force = true)
+                } else {
+                    Toast.makeText(this@GroupChatActivity, PageModel.errorText(error, ResourcePageTexts(resources)),
+                        Toast.LENGTH_LONG).show()
+                }
             }
         }
     }
@@ -1596,6 +1597,8 @@ class GroupChatActivity : Activity() {
                 PageViewerActivity.ACTION_PASS_ON -> passOnPage(item)
                 PageViewerActivity.ACTION_NEW_VERSION -> newVersionPage(item)
                 PageViewerActivity.ACTION_TAKE_DOWN -> confirmTakeDown(item)
+                PageViewerActivity.ACTION_SHARE -> sharePage(item, true)
+                PageViewerActivity.ACTION_UNSHARE -> sharePage(item, false)
             }
             return
         }

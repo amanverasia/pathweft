@@ -68,7 +68,7 @@ class PageSecurityTest {
         assertTrue(bubble.contains("R.id.pages_bubble_block ->"))
         assertTrue(bubble.contains("R.id.pages_delete, R.string.pages_delete") || bubble.contains("else ->"))
         val viewer = File("src/main/java/org/estudely/pathweft/PageViewerActivity.kt").readText()
-        assertTrue(viewer.contains("PageModel.pageMenu(own, gone, updates)"))
+        assertTrue(viewer.contains("PageModel.pageMenu(own, gone, updates, shared)"))
         assertTrue(viewer.contains("R.id.pages_report -> ACTION_REPORT"))
         assertTrue(viewer.contains("R.id.pages_block -> ACTION_BLOCK"))
         assertTrue(viewer.contains("R.id.pages_delete -> ACTION_DELETE"))

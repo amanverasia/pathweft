@@ -976,3 +976,60 @@ fn seal_with_id_uses_the_given_id_and_refuses_nil() {
     swapped.id = Uuid::new_v4();
     assert!(b.open(a.public_key(), &swapped).is_err());
 }
+
+// ---- PageAsk ahead flag (E-148 V5, D-152) ------------------------------------------------
+
+#[test]
+fn page_ask_ahead_wire_is_optional_and_needs_a_label() {
+    let label = crate::PageLabel::parse("menu").unwrap();
+    let ahead = Inner::PageAsk {
+        label: Some(label.clone()),
+        have: Some(42),
+        ahead: true,
+    };
+    let bytes = ahead.to_bytes().unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["kind"], "page_ask");
+    assert_eq!(value["version"], FORMAT);
+    assert_eq!(value["label"], "menu");
+    assert_eq!(value["have"], 42);
+    assert_eq!(value["ahead"], true);
+    assert_eq!(Inner::from_bytes(&bytes).unwrap(), ahead);
+    // A false flag is left out of the wire bytes, and an older ask without it reads as false.
+    let plain = Inner::PageAsk {
+        label: Some(label.clone()),
+        have: Some(42),
+        ahead: false,
+    };
+    let plain_bytes = plain.to_bytes().unwrap();
+    let plain_value: serde_json::Value = serde_json::from_slice(&plain_bytes).unwrap();
+    assert!(plain_value.get("ahead").is_none());
+    let legacy = serde_json::to_vec(&json!({
+        "version": FORMAT, "kind": "page_ask", "label": "menu", "have": 42
+    }))
+    .unwrap();
+    assert_eq!(Inner::from_bytes(&legacy).unwrap(), plain);
+    // Ahead without a label is refused both when sending and when parsing.
+    let no_label = Inner::PageAsk {
+        label: None,
+        have: None,
+        ahead: true,
+    };
+    assert!(no_label.to_bytes().is_err());
+    let bad = serde_json::to_vec(&json!({
+        "version": FORMAT, "kind": "page_ask", "ahead": true
+    }))
+    .unwrap();
+    assert!(Inner::from_bytes(&bad).is_err());
+    // Label and have still go together with the flag.
+    let missing_have = serde_json::to_vec(&json!({
+        "version": FORMAT, "kind": "page_ask", "label": "menu", "ahead": true
+    }))
+    .unwrap();
+    assert!(Inner::from_bytes(&missing_have).is_err());
+    let list_only_ahead = serde_json::to_vec(&json!({
+        "version": FORMAT, "kind": "page_ask", "ahead": true, "have": 0
+    }))
+    .unwrap();
+    assert!(Inner::from_bytes(&list_only_ahead).is_err());
+}

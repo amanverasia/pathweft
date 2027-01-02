@@ -1777,6 +1777,7 @@ async fn voice_rows_are_never_uploaded_or_offered() {
         item: vec![0x40; 1_000],
         created_ms: now,
         expiry_ms: now + 7 * 24 * 60 * 60 * 1000,
+        ahead: false,
     };
     lab.a
         .node()

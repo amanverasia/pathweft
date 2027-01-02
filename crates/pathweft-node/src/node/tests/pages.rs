@@ -34,6 +34,7 @@ fn publish_req(html: &[u8], title: &str, name: &str, label: &str) -> Request {
         html: B64.encode(html),
         contact: None,
         group: None,
+        share: None,
     }
 }
 
@@ -455,6 +456,14 @@ fn page_commands_are_owner_only_and_refuse_unknown_fields() {
         ),
         ("page_list", json!({"command": "page_list"})),
         (
+            "page_share",
+            json!({"command": "page_share", "label": "", "on": true}),
+        ),
+        (
+            "page_shelf",
+            json!({"command": "page_shelf", "contact": "22".repeat(32)}),
+        ),
+        (
             "page_delete",
             json!({"command": "page_delete", "page_key": key, "label": ""}),
         ),
@@ -588,6 +597,7 @@ async fn page_send_reaches_a_contact_stores_and_lists_the_bubble_row() {
             html: B64.encode(b"<p>About</p>"),
             contact: Some(b.id),
             group: None,
+            share: None,
         },
     )
     .await;
@@ -723,6 +733,7 @@ async fn group_page_reaches_every_member_with_a_group_row() {
             html: B64.encode(html),
             contact: None,
             group: Some(group),
+            share: None,
         },
     )
     .await;
@@ -969,6 +980,7 @@ async fn page_from_the_future_fails_with_reason_page_future_and_stores_nothing()
             label: label.clone(),
             version: future,
             gone: true,
+            visit: false,
         }),
         store: None,
     };
@@ -1078,6 +1090,7 @@ async fn page_meta_that_does_not_match_the_signed_header_is_refused_before_stora
         label: label.clone(),
         version: header.page_version,
         gone: false,
+        visit: false,
     };
     meta.version = meta.version.wrapping_add(1);
     let offer = Inner::ItemOffer {
@@ -1174,6 +1187,7 @@ async fn old_and_equal_offers_to_a_gone_notice_answer_once_and_never_ping_pong()
             html: B64.encode(html),
             contact: Some(c.id),
             group: None,
+            share: None,
         },
     )
     .await;
@@ -1489,6 +1503,7 @@ async fn page_claim_accepted_only_from_pinned_unblocked_matching_identity_and_se
             page_key: claim.page_key,
             identity: claim.identity,
             signature: claim.signature,
+            shelf: pathweft_core::PageShelf::default(),
         }
     };
     // Blocked contact: dropped, never recorded.
@@ -1593,6 +1608,7 @@ async fn update_and_take_down_go_to_every_chat_that_got_the_page_with_new_ids_an
             html: B64.encode(html1),
             contact: Some(b.id),
             group: None,
+            share: None,
         },
     )
     .await;
@@ -1923,6 +1939,7 @@ async fn gone_answer_never_goes_to_the_group_and_is_rate_limited() {
             html: B64.encode(html),
             contact: Some(b.id),
             group: None,
+            share: None,
         },
     )
     .await;
@@ -1983,6 +2000,7 @@ async fn gone_answer_never_goes_to_the_group_and_is_rate_limited() {
             label: live_header.label.clone(),
             version: live_header.page_version,
             gone: false,
+            visit: false,
         }),
         store: None,
     };
@@ -2093,6 +2111,7 @@ async fn take_down_reaches_the_rest_after_queue_full_and_can_be_repeated() {
             html: B64.encode(html),
             contact: Some(b.id),
             group: None,
+            share: None,
         },
     )
     .await;
@@ -2297,6 +2316,7 @@ async fn no_html_left_in_item_store_after_take_down_delete_or_block() {
             html: B64.encode(html),
             contact: Some(b.id),
             group: None,
+            share: None,
         },
     )
     .await;
@@ -2395,6 +2415,7 @@ async fn no_html_left_in_item_store_after_take_down_delete_or_block() {
             html: B64.encode(b"<p>About page</p>"),
             contact: Some(b.id),
             group: None,
+            share: None,
         },
     )
     .await;
@@ -2454,6 +2475,7 @@ async fn no_html_left_in_item_store_after_take_down_delete_or_block() {
             html: B64.encode(b"<p>News page</p>"),
             contact: Some(b.id),
             group: None,
+            share: None,
         },
     )
     .await;
@@ -2504,6 +2526,7 @@ async fn no_html_left_in_item_store_after_take_down_delete_or_block() {
             html: B64.encode(b"<p>old version</p>"),
             contact: Some(d.id),
             group: None,
+            share: None,
         },
     )
     .await;
@@ -2549,6 +2572,27 @@ async fn no_html_left_in_item_store_after_take_down_delete_or_block() {
         B64.decode(new_read["bytes"].as_str().unwrap()).unwrap(),
         b"<p>new version</p>"
     );
+    timeout(Duration::from_secs(30), async {
+        loop {
+            if item_read_error(&d, old_incoming_id, "data")
+                .await
+                .starts_with("item_not_found")
+                && item_read_error(&c, old_own, "data")
+                    .await
+                    .starts_with("item_not_found")
+            {
+                return;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("old page item bytes dropped on both phones");
+    // A stop between the update and the cleanup: starting again finishes it.
+    c.stop().await;
+    d.stop().await;
+    c.start_direct(&[&d], true).await;
+    d.start_direct(&[&c], true).await;
     assert!(
         item_read_error(&d, old_incoming_id, "data")
             .await
@@ -2603,6 +2647,7 @@ async fn no_html_left_in_item_store_after_take_down_delete_or_block() {
             html: B64.encode(b"<p>waiting old</p>"),
             contact: Some(f.id),
             group: None,
+            share: None,
         },
     )
     .await;
@@ -2672,6 +2717,7 @@ async fn blocking_or_forgetting_a_contact_forgets_their_claims() {
             html: B64.encode(b"<p>c</p>"),
             contact: Some(b.id),
             group: None,
+            share: None,
         },
     )
     .await;
@@ -2715,6 +2761,7 @@ async fn blocking_or_forgetting_a_contact_forgets_their_claims() {
             html: B64.encode(b"<p>d</p>"),
             contact: Some(b.id),
             group: None,
+            share: None,
         },
     )
     .await;
@@ -2747,6 +2794,514 @@ async fn blocking_or_forgetting_a_contact_forgets_their_claims() {
     })
     .await
     .expect("pages_changed after forgetting a contact with claims");
+    b.stop().await;
+    c.stop().await;
+    d.stop().await;
+}
+
+async fn wait_shelf_pages(
+    peer: &Peer,
+    contact: NodeId,
+    predicate: impl Fn(&[crate::pages::ShelfPageView]) -> bool,
+) -> crate::pages::ShelfOutcome {
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let shelf = peer.node().state.pages.shelf(contact, 0);
+            if predicate(&shelf.pages) {
+                return shelf;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("expected shelf list")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn publish_share_sends_shelf_and_each_list_change_resends_once() {
+    let (mut a, mut b) = (Peer::new("SHL1"), Peer::new("SHL2"));
+    a.start_direct(&[&b], true).await;
+    b.start_direct(&[&a], true).await;
+    let published = ok_req(
+        &a,
+        Request::PagePublish {
+            label: "menu".into(),
+            title: "Menu".into(),
+            name: "Aman".into(),
+            end_ms: 0,
+            html: B64.encode(b"<p>menu v1</p>"),
+            contact: None,
+            group: None,
+            share: Some(true),
+        },
+    )
+    .await;
+    assert_eq!(published["shared"], true);
+    let key_text = published["page_key"].as_str().unwrap().to_owned();
+    let version1 = published["version"].as_u64().unwrap();
+    let p_revision = published["page_revision"].as_u64().unwrap();
+    let initial = wait_shelf_pages(&b, a.id, |pages| {
+        pages.len() == 1
+            && pages[0].header.label.as_str() == "menu"
+            && pages[0].header.page_version == version1
+    })
+    .await;
+    assert_eq!(initial.pages[0].have, 0);
+    let shelf_json = ok_req(&b, Request::PageShelf { contact: a.id }).await;
+    assert_eq!(shelf_json["contact"], json!(a.id));
+    assert_eq!(shelf_json["page_key"], key_text);
+    assert!(shelf_json["heard_ms"].as_u64().is_some());
+    assert_eq!(shelf_json["pages"][0]["label"], "menu");
+    assert_eq!(shelf_json["pages"][0]["title"], "Menu");
+    assert_eq!(shelf_json["pages"][0]["version"], version1);
+    assert_eq!(
+        shelf_json["pages"][0]["publish_ms"],
+        published["publish_ms"]
+    );
+    assert_eq!(shelf_json["pages"][0]["end_ms"], 0);
+    assert_eq!(shelf_json["pages"][0]["gone"], false);
+    assert_eq!(shelf_json["pages"][0]["have"], 0);
+    assert!(shelf_json.get("ask").is_none(), "ask stays absent until V2");
+    let list = ok_req(
+        &a,
+        Request::PageList {
+            start: 0,
+            limit: None,
+        },
+    )
+    .await;
+    let row = list["pages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["label"] == "menu")
+        .unwrap();
+    assert_eq!(row["own"], true);
+    assert_eq!(row["shared"], true);
+    // Send the page in the chat too: the visitor holds a copy (have = version) and
+    // stopping publishing keeps a chat copy.
+    ok_req(
+        &a,
+        Request::PageSend {
+            page_key: key_text.clone(),
+            label: "menu".into(),
+            contact: Some(b.id),
+            group: None,
+        },
+    )
+    .await;
+    wait_incoming_page(&b, a.id, "menu").await;
+    let shelf_json = ok_req(&b, Request::PageShelf { contact: a.id }).await;
+    assert_eq!(shelf_json["pages"][0]["have"], version1);
+
+    let claims = || a.node().state.pages_rt.lock().unwrap().claims_sealed;
+    let c0 = claims();
+    // Stop publishing: the version rises and each contact gets the claim once more.
+    let off = ok_req(
+        &a,
+        Request::PageShare {
+            label: "menu".into(),
+            on: false,
+        },
+    )
+    .await;
+    assert_eq!(off["shared"], false);
+    assert!(off["page_revision"].as_u64().unwrap() > p_revision);
+    wait_shelf_pages(&b, a.id, |pages| pages.is_empty()).await;
+    let c1 = claims();
+    assert!(c1 > c0, "claim resent after the mark changed");
+    let read = ok_req(
+        &b,
+        Request::PageRead {
+            page_key: key_text.clone(),
+            label: "menu".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        read["present"], true,
+        "chat copy stays after stopping publishing"
+    );
+    // The same list version is not sent again on the next sealed message.
+    let ack = sealed_message(&b, &a, Inner::SessionAck {}).await;
+    let _ = a.node().state.received(ack).await;
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(claims(), c1, "claim sent once per list version");
+    // Mark again.
+    let on = ok_req(
+        &a,
+        Request::PageShare {
+            label: "menu".into(),
+            on: true,
+        },
+    )
+    .await;
+    assert_eq!(on["shared"], true);
+    wait_shelf_pages(&b, a.id, |pages| pages.len() == 1).await;
+    let c2 = claims();
+    assert!(c2 > c1);
+    // A new version of a marked page keeps the mark and carries the new header.
+    let v2 = ok_req(
+        &a,
+        Request::PagePublish {
+            label: "menu".into(),
+            title: "Menu v2".into(),
+            name: "Aman".into(),
+            end_ms: 0,
+            html: B64.encode(b"<p>menu v2</p>"),
+            contact: None,
+            group: None,
+            share: None,
+        },
+    )
+    .await;
+    assert_eq!(v2["shared"], true);
+    let version2 = v2["version"].as_u64().unwrap();
+    assert!(version2 > version1);
+    wait_shelf_pages(&b, a.id, |pages| {
+        pages.len() == 1 && pages[0].header.page_version == version2
+    })
+    .await;
+    let c3 = claims();
+    assert!(c3 > c2);
+    // Take-down: the mark stays and the gone notice travels on the list.
+    let gone = ok_req(
+        &a,
+        Request::PageTakeDown {
+            label: "menu".into(),
+        },
+    )
+    .await;
+    let gone_version = gone["version"].as_u64().unwrap();
+    assert!(gone_version > version2);
+    wait_shelf_pages(&b, a.id, |pages| {
+        pages.len() == 1 && pages[0].header.gone && pages[0].header.page_version == gone_version
+    })
+    .await;
+    let list = ok_req(
+        &a,
+        Request::PageList {
+            start: 0,
+            limit: None,
+        },
+    )
+    .await;
+    let row = list["pages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["label"] == "menu")
+        .unwrap();
+    assert_eq!(row["shared"], true);
+    assert_eq!(row["gone"], true);
+    // A page only sent in chats, and its take-down notice, never enters the list or
+    // resends claims.
+    let c4 = claims();
+    let chatty = ok_req(
+        &a,
+        Request::PagePublish {
+            label: "chatty".into(),
+            title: "Chatty".into(),
+            name: "Aman".into(),
+            end_ms: 0,
+            html: B64.encode(b"<p>chat</p>"),
+            contact: None,
+            group: None,
+            share: None,
+        },
+    )
+    .await;
+    assert_eq!(chatty["shared"], false);
+    ok_req(
+        &a,
+        Request::PageTakeDown {
+            label: "chatty".into(),
+        },
+    )
+    .await;
+    sleep(Duration::from_millis(400)).await;
+    assert_eq!(claims(), c4, "a chat-only page changes no list");
+    let shelf = ok_req(&b, Request::PageShelf { contact: a.id }).await;
+    let pages = shelf["pages"].as_array().unwrap();
+    assert_eq!(pages.len(), 1);
+    assert_eq!(pages[0]["label"], "menu");
+    assert_eq!(pages[0]["gone"], true);
+    // Marking or unmarking a taken-down page is refused (own live pages only).
+    let err = err_req(
+        &a,
+        Request::PageShare {
+            label: "menu".into(),
+            on: false,
+        },
+    )
+    .await;
+    assert!(err.starts_with("page_gone"), "{err}");
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn page_share_and_shelf_commands_and_errors() {
+    let (mut a, mut b) = (Peer::new("SHE1"), Peer::new("SHE2"));
+    a.start_direct(&[&b], true).await;
+    b.start_direct(&[&a], true).await;
+    for i in 0..8u64 {
+        ok_req(
+            &a,
+            Request::PagePublish {
+                label: format!("p{}", i),
+                title: "Page".into(),
+                name: "Aman".into(),
+                end_ms: 0,
+                html: B64.encode(b"<p>x</p>"),
+                contact: None,
+                group: None,
+                share: Some(true),
+            },
+        )
+        .await;
+    }
+    let ninth = ok_req(
+        &a,
+        Request::PagePublish {
+            label: "ninth".into(),
+            title: "Ninth".into(),
+            name: "Aman".into(),
+            end_ms: 0,
+            html: B64.encode(b"<p>nine</p>"),
+            contact: None,
+            group: None,
+            share: None,
+        },
+    )
+    .await;
+    assert_eq!(ninth["shared"], false);
+    let version_before = ninth["version"].as_u64().unwrap();
+    let err = err_req(
+        &a,
+        Request::PageShare {
+            label: "ninth".into(),
+            on: true,
+        },
+    )
+    .await;
+    assert!(err.starts_with("page_shelf_full"), "{err}");
+    let err = err_req(
+        &a,
+        Request::PagePublish {
+            label: "tenth".into(),
+            title: "Tenth".into(),
+            name: "Aman".into(),
+            end_ms: 0,
+            html: B64.encode(b"<p>ten</p>"),
+            contact: None,
+            group: None,
+            share: Some(true),
+        },
+    )
+    .await;
+    assert!(err.starts_with("page_shelf_full"), "{err}");
+    let key = ninth["page_key"].as_str().unwrap().to_owned();
+    let read = ok_req(
+        &a,
+        Request::PageRead {
+            page_key: key.clone(),
+            label: "tenth".into(),
+        },
+    )
+    .await;
+    assert_eq!(read["present"], false, "nothing saved on page_shelf_full");
+    let read = ok_req(
+        &a,
+        Request::PageRead {
+            page_key: key,
+            label: "ninth".into(),
+        },
+    )
+    .await;
+    assert_eq!(read["version"], version_before, "ninth unchanged");
+    let err = err_req(
+        &a,
+        Request::PageShare {
+            label: "missing".into(),
+            on: true,
+        },
+    )
+    .await;
+    assert!(err.starts_with("page_not_found"), "{err}");
+    // page_shelf of a stranger or blocked contact is page_bad_chat.
+    let stranger: NodeId = "77".repeat(32).parse().unwrap();
+    let err = err_req(&b, Request::PageShelf { contact: stranger }).await;
+    assert!(err.starts_with("page_bad_chat"), "{err}");
+    ok_req(&b, Request::ContactBlock { contact: a.id }).await;
+    let err = err_req(&b, Request::PageShelf { contact: a.id }).await;
+    assert!(err.starts_with("page_bad_chat"), "{err}");
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shelf_received_from_claim_survives_restart_and_block_clears_it() {
+    let (mut b, mut c, mut d) = (Peer::new("SHB3"), Peer::new("SHC3"), Peer::new("SHD3"));
+    b.start_direct(&[&c, &d], true).await;
+    c.start_direct(&[&b], true).await;
+    d.start_direct(&[&b], true).await;
+    let signer = pathweft_core::SigningKey::from_seed([0x46; 32]).unwrap();
+    let page_key = pathweft_core::PageKey::from_signing_key(&signer);
+    let html = b"<p>x</p>";
+    let header = |label: &str, version: u64, gone: bool| {
+        PageHeader::sign(
+            &signer,
+            &pathweft_core::PageLabel::parse(label).unwrap(),
+            version,
+            outbox::now_ms().unwrap(),
+            0,
+            gone,
+            "T",
+            "",
+            if gone { 0 } else { html.len() as u32 },
+            if gone {
+                [0; 32]
+            } else {
+                pathweft_core::page::page_content_hash(html)
+            },
+        )
+        .unwrap()
+    };
+    let claim = pathweft_core::PageClaim::sign(&signer, c.id);
+    let h1 = header("menu", 5, false);
+    let shelf100 = pathweft_core::PageShelf::from_headers(100, std::slice::from_ref(&h1));
+    let packet = sealed_message(
+        &c,
+        &b,
+        Inner::PageClaim {
+            page_key: claim.page_key,
+            identity: claim.identity,
+            signature: claim.signature,
+            shelf: shelf100,
+        },
+    )
+    .await;
+    let _ = b.node().state.received(packet).await;
+    wait_shelf_pages(&b, c.id, |pages| pages.len() == 1).await;
+    let before = ok_req(&b, Request::PageShelf { contact: c.id }).await;
+    assert_eq!(before["pages"][0]["version"], 5);
+    assert_eq!(before["page_key"], page_key.to_string());
+    // One bad header drops the whole list, claim still checked as today.
+    let other_signer = pathweft_core::SigningKey::from_seed([0x47; 32]).unwrap();
+    let foreign = PageHeader::sign(
+        &other_signer,
+        &pathweft_core::PageLabel::home(),
+        6,
+        outbox::now_ms().unwrap(),
+        0,
+        false,
+        "F",
+        "",
+        html.len() as u32,
+        pathweft_core::page::page_content_hash(html),
+    )
+    .unwrap();
+    let bad = pathweft_core::PageShelf::from_headers(200, &[foreign]);
+    let packet = sealed_message(
+        &c,
+        &b,
+        Inner::PageClaim {
+            page_key: claim.page_key,
+            identity: claim.identity,
+            signature: claim.signature,
+            shelf: bad,
+        },
+    )
+    .await;
+    let _ = b.node().state.received(packet).await;
+    let after_bad = ok_req(&b, Request::PageShelf { contact: c.id }).await;
+    assert_eq!(after_bad["pages"][0]["version"], 5);
+    assert_eq!(after_bad["heard_ms"], before["heard_ms"]);
+    // A lower version is ignored; restart keeps the received list.
+    let h2 = header("other", 6, false);
+    let lower = pathweft_core::PageShelf::from_headers(50, std::slice::from_ref(&h2));
+    let packet = sealed_message(
+        &c,
+        &b,
+        Inner::PageClaim {
+            page_key: claim.page_key,
+            identity: claim.identity,
+            signature: claim.signature,
+            shelf: lower,
+        },
+    )
+    .await;
+    let _ = b.node().state.received(packet).await;
+    let lower_shelf = ok_req(&b, Request::PageShelf { contact: c.id }).await;
+    assert_eq!(lower_shelf["pages"][0]["version"], 5);
+    b.stop().await;
+    b.start_direct(&[&c, &d], true).await;
+    let after_restart = ok_req(&b, Request::PageShelf { contact: c.id }).await;
+    assert_eq!(after_restart["page_key"], before["page_key"]);
+    assert_eq!(after_restart["heard_ms"], before["heard_ms"]);
+    assert_eq!(after_restart["pages"], before["pages"]);
+    // A second contact claiming the same key conflicts: its list is dropped and the
+    // conflicted key's later lists are dropped too.
+    let claim_d = pathweft_core::PageClaim::sign(&signer, d.id);
+    let shelf_d = pathweft_core::PageShelf::from_headers(300, std::slice::from_ref(&h2));
+    let packet = sealed_message(
+        &d,
+        &b,
+        Inner::PageClaim {
+            page_key: claim_d.page_key,
+            identity: claim_d.identity,
+            signature: claim_d.signature,
+            shelf: shelf_d,
+        },
+    )
+    .await;
+    let _ = b.node().state.received(packet).await;
+    assert!(b.node().state.pages.shelf(d.id, 0).page_key.is_none());
+    let h3 = header("newer", 7, false);
+    let shelf_c = pathweft_core::PageShelf::from_headers(400, &[h3]);
+    let packet = sealed_message(
+        &c,
+        &b,
+        Inner::PageClaim {
+            page_key: claim.page_key,
+            identity: claim.identity,
+            signature: claim.signature,
+            shelf: shelf_c,
+        },
+    )
+    .await;
+    let _ = b.node().state.received(packet).await;
+    let got = ok_req(&b, Request::PageShelf { contact: c.id }).await;
+    assert_eq!(got["pages"][0]["version"], 5);
+    // Blocking the contact deletes their list and visit copies; a chat copy stays.
+    let hash = pathweft_core::item_hash(&[h1.bytes(), html].concat());
+    b.node()
+        .state
+        .pages
+        .store_received_visit(&h1, html, &hash, outbox::now_ms().unwrap(), c.id)
+        .unwrap();
+    assert!(
+        b.node()
+            .state
+            .pages
+            .is_visit(&page_key, &pathweft_core::PageLabel::parse("menu").unwrap())
+    );
+    ok_req(&b, Request::ContactBlock { contact: c.id }).await;
+    assert!(b.node().state.pages.shelf(c.id, 0).page_key.is_none());
+    assert!(b.node().state.pages.shelf(c.id, 0).pages.is_empty());
+    assert!(
+        b.node()
+            .state
+            .pages
+            .read(&page_key, &pathweft_core::PageLabel::parse("menu").unwrap())
+            .unwrap()
+            .page
+            .is_none(),
+        "visit copy removed on block"
+    );
+    let err = err_req(&b, Request::PageShelf { contact: c.id }).await;
+    assert!(err.starts_with("page_bad_chat"), "{err}");
     b.stop().await;
     c.stop().await;
     d.stop().await;

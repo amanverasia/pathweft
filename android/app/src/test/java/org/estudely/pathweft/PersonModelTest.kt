@@ -66,11 +66,12 @@ class PersonModelTest {
                       sessions: SessionsView = SessionsView.DISABLED, apps: List<String>? = listOf("Weather Notes"),
                       times: NetworkTimes = this.times,
                       internet: PersonInput.InternetCardInput? = null,
-                      safetyCode: SafetyCodeMarks.State? = null) =
+                      safetyCode: SafetyCodeMarks.State? = null,
+                      pages: PageShelf? = null) =
         PersonInput(anna, known, running, starting, reply, code, sessions, apps, now, times, internet = internet,
-            safetyCode = safetyCode)
+            safetyCode = safetyCode, pages = pages)
 
-    private fun screen(input: PersonInput) = PersonModel.build(input, PersonXmlTexts)
+    private fun screen(input: PersonInput) = PersonModel.build(input, PersonXmlTexts, PageXmlTexts)
     private inline fun <reified T : PersonItem> PersonScreen.all() = items.filterIsInstance<T>()
     private inline fun <reified T : PersonItem> PersonScreen.one() = all<T>().single()
     private fun PersonScreen.status() = one<PersonItem.Status>()
@@ -195,7 +196,7 @@ class PersonModelTest {
     @Test fun theNodesClockCountsForToday() {
         // The node's `now_ms` is the time of the answer; a phone whose own clock is a day ahead does not say "yesterday".
         val answer = PersonReply(ms("2026-12-16T12:32:00Z"), row(path(since = ms("2026-12-16T12:29:00Z"))))
-        val shown = PersonModel.build(input(answer).copy(nowMs = ms("2026-12-17T12:32:00Z")), PersonXmlTexts)
+        val shown = PersonModel.build(input(answer).copy(nowMs = ms("2026-12-17T12:32:00Z")), PersonXmlTexts, PageXmlTexts)
         assertEquals("Found 12:29, last answer 12:31", shown.lines().single())
     }
 
@@ -356,9 +357,9 @@ class PersonModelTest {
         assertEquals(screen(input()).menu, screen(input(known = annaKnown.copy(blocked = true))).menu)
         // E-66: a contact, also a blocked one, can be deleted; somebody who is no contact cannot.
         val delete = input().copy(deleteLabel = "Delete contact")
-        assertEquals(PersonAction.DELETE to "Delete contact", PersonModel.build(delete, PersonXmlTexts).menu.last())
-        assertEquals(PersonAction.DELETE, PersonModel.build(delete.copy(known = annaKnown.copy(blocked = true)), PersonXmlTexts).menu.last().first)
-        assertEquals(listOf(PersonAction.REPORT), PersonModel.build(delete.copy(known = PersonInput.Known(null, null, true)), PersonXmlTexts).menu.map { it.first })
+        assertEquals(PersonAction.DELETE to "Delete contact", PersonModel.build(delete, PersonXmlTexts, PageXmlTexts).menu.last())
+        assertEquals(PersonAction.DELETE, PersonModel.build(delete.copy(known = annaKnown.copy(blocked = true)), PersonXmlTexts, PageXmlTexts).menu.last().first)
+        assertEquals(listOf(PersonAction.REPORT), PersonModel.build(delete.copy(known = PersonInput.Known(null, null, true)), PersonXmlTexts, PageXmlTexts).menu.map { it.first })
     }
 
     @Test fun beforeThePersonIsReadOnlyTheNameAndReportAreThere() {
@@ -429,8 +430,38 @@ class PersonModelTest {
     }
 
     @Test fun theOrderOfThePage() {
-        assertEquals(listOf("status", "route", "write", "code", "keys", "apps", "block"), screen(input()).items.map { it.key })
+        assertEquals(listOf("status", "route", "write", "pages", "code", "keys", "apps", "block"), screen(input()).items.map { it.key })
         assertEquals(listOf("status", "code", "apps", "block"), screen(input(known = annaKnown.copy(blocked = true))).items.map { it.key })
+    }
+
+    @Test fun pagesRowUnderWriteShowsTheCountOrNothingAndIsHiddenWhenBlocked() {
+        val nowMs = now
+        fun shelf(pages: List<PageShelfEntry>, heard: Long? = nowMs) = PageShelf("anna", "ab".repeat(32), heard, pages, null, 1)
+        val two = screen(input(pages = shelf(listOf(
+            PageShelfEntry("", "One", 1, nowMs, 0, false, 1),
+            PageShelfEntry("b", "Two", 2, nowMs, 0, false, 0),
+            PageShelfEntry("c", "Gone", 1, nowMs, 0, true, 0),
+        ))))
+        assertEquals(PersonItem.Pages("pages", "Pages", "2 pages"), two.one<PersonItem.Pages>())
+        assertEquals("1 page", screen(input(pages = shelf(listOf(
+            PageShelfEntry("", "One", 1, nowMs, 0, false, 1),
+        )))).one<PersonItem.Pages>().line)
+        assertEquals("No pages for contacts", screen(input(pages = shelf(emptyList()))).one<PersonItem.Pages>().line)
+        assertNull("empty when never heard", screen(input(pages = shelf(emptyList(), heard = null))).one<PersonItem.Pages>().line)
+        assertNull("empty when never read", screen(input(pages = null)).one<PersonItem.Pages>().line)
+        assertTrue(screen(input(known = annaKnown.copy(blocked = true), pages = shelf(listOf(
+            PageShelfEntry("", "One", 1, nowMs, 0, false, 1))))).all<PersonItem.Pages>().isEmpty())
+        assertTrue(screen(input(known = PersonInput.Known(null, null, false), pages = shelf(listOf(
+            PageShelfEntry("", "One", 1, nowMs, 0, false, 1))))).all<PersonItem.Pages>().isEmpty())
+        val keys = screen(input(pages = shelf(emptyList()))).items.map { it.key }
+        assertTrue(keys.indexOf("write") < keys.indexOf("pages"))
+        val rows = File("src/main/java/org/estudely/pathweft/PersonRows.kt").readText()
+        assertTrue(rows.contains("R.id.person_pages"))
+        assertTrue(rows.contains("PersonAction.PAGES"))
+        val activity = File("src/main/java/org/estudely/pathweft/PersonActivity.kt").readText()
+        assertTrue(activity.contains("PersonPagesActivity::class.java"))
+        assertTrue(activity.contains("PageNodeHolder.node().shelf(person)"))
+        assertTrue(File("src/main/AndroidManifest.xml").readText().contains(".PersonPagesActivity"))
     }
 
     // Whether keys change as you write.
@@ -579,21 +610,21 @@ class PersonModelTest {
     // When the person cannot be read, and the mailbox.
 
     @Test fun aReadThatFailedIsSaidInsteadOfAnEmptyPage() {
-        val shown = PersonModel.build(input(known = null).copy(failed = "Pathweft is busy. Try again."), PersonXmlTexts)
+        val shown = PersonModel.build(input(known = null).copy(failed = "Pathweft is busy. Try again."), PersonXmlTexts, PageXmlTexts)
         assertEquals(listOf("status"), shown.items.map { it.key })
         assertEquals("Your people could not be read: Pathweft is busy. Try again.", shown.status().title)
         assertEquals(PersonTone.ATTENTION, shown.status().tone)
         // Report needs only the ID, so the menu offers it all the same.
         assertEquals(listOf(PersonAction.REPORT to "Report"), shown.menu)
         // Once the person was read, an old failure says nothing.
-        assertEquals("Path open, 2 hops", PersonModel.build(input().copy(failed = "old"), PersonXmlTexts).status().title)
+        assertEquals("Path open, 2 hops", PersonModel.build(input().copy(failed = "old"), PersonXmlTexts, PageXmlTexts).status().title)
     }
 
     @Test fun aMailboxLabelIsSaidBeforeBlockAndWhileItIsRemoved() {
         val active = screen(input(known = annaKnown.copy(hasMailboxLabel = true)))
         assertEquals(PersonItem.Note("mailbox", "Mailbox label active: Anna can leave messages for you at your relay. Blocking removes it."),
             active.all<PersonItem.Note>().single { it.key == "mailbox" })
-        assertEquals(listOf("status", "route", "write", "code", "keys", "apps", "mailbox", "block"), active.items.map { it.key })
+        assertEquals(listOf("status", "route", "write", "pages", "code", "keys", "apps", "mailbox", "block"), active.items.map { it.key })
         assertTrue(screen(input()).all<PersonItem.Note>().none { it.key == "mailbox" })
         val blocked = screen(input(known = annaKnown.copy(blocked = true, hasMailboxLabel = true)))
         assertEquals(listOf("Messages from Anna are dropped before any app sees them, with no receipt. Nothing can be sent to them.",

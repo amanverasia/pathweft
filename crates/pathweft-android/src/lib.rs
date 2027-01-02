@@ -1137,6 +1137,15 @@ impl Bridge {
         if let Some(host) = &self.host {
             host.node
                 .direct_set_network_facts(internet::direct_facts(self.network.as_ref(), directory));
+            // D-152: loading ahead over Wi-Fi also works below API 31, where no direct facts
+            // are sent (so the direct test stays off there).
+            let unmetered = self
+                .network
+                .as_ref()
+                .is_some_and(internet::NetworkFacts::unmetered_wifi);
+            let _ = host
+                .runtime
+                .block_on(host.node.request(Request::PageNetwork { unmetered }));
         }
     }
 
@@ -1872,6 +1881,68 @@ mod tests {
             "the message was not queued: {queued}"
         );
         invoke(&mut bare, &directory.0, "stop", json!({}));
+    }
+
+    /// E-148 fault 7: on Android 12+ the direct facts are pushed before the
+    /// `page_network` command, so the command must compare against its own
+    /// previous value and still start loading ahead when the phone comes onto
+    /// unmetered Wi-Fi.
+    #[test]
+    fn internet_network_onto_wifi_starts_loading_ahead_with_direct_facts() {
+        let directory = TestDirectory::new();
+        let mut bridge = Bridge::default();
+        invoke(
+            &mut bridge,
+            &directory.0,
+            "start",
+            json!({"listen": "127.0.0.1:0"}),
+        );
+        let mut metered = direct_network_report(1, false, true);
+        metered["metered"] = json!(true);
+        invoke(&mut bridge, &directory.0, "internet_network", metered);
+        assert_eq!(
+            bridge
+                .host
+                .as_ref()
+                .unwrap()
+                .node
+                .page_ahead_all_spawns_for_test(),
+            0,
+            "metered Wi-Fi starts no ahead pass"
+        );
+        invoke(
+            &mut bridge,
+            &directory.0,
+            "internet_network",
+            direct_network_report(2, false, true),
+        );
+        assert_eq!(
+            bridge
+                .host
+                .as_ref()
+                .unwrap()
+                .node
+                .page_ahead_all_spawns_for_test(),
+            1,
+            "coming onto unmetered Wi-Fi with direct facts starts loading ahead"
+        );
+        invoke(
+            &mut bridge,
+            &directory.0,
+            "internet_network",
+            direct_network_report(2, false, true),
+        );
+        assert_eq!(
+            bridge
+                .host
+                .as_ref()
+                .unwrap()
+                .node
+                .page_ahead_all_spawns_for_test(),
+            1,
+            "the same network report is not a change"
+        );
+        invoke(&mut bridge, &directory.0, "stop", json!({}));
     }
 
     /// Step 4: turning the switch off ends a running test before the
@@ -4749,17 +4820,34 @@ mod tests {
             delivered(&mut bob, &bob_dir, &back)
         });
         // Let forward secrecy finish its opening hello before Bob goes away, so no stray hello stays
-        // waiting in Alice's outbox when the test checks the two queued texts below.
-        wait_for("Alice's session hello to finish", || {
-            let sessions = invoke(
-                &mut alice,
-                &alice_dir,
-                "request",
-                json!({"command": "sessions"}),
-            );
+        // waiting in Alice's outbox when the test checks the two queued texts below. E-123: Bob's
+        // first hello can also leave a durable one-time re-offer of Alice's confirmed key; wait for
+        // that flag to clear and any re-offer to leave the outbox too.
+        let session_file = alice_dir
+            .join("control.sock.sessions")
+            .join(format!("{b_id}.json"));
+        let hello_settled = |bridge: &mut Bridge, dir: &Path, opening: bool| -> bool {
+            let sessions = invoke(bridge, dir, "request", json!({"command": "sessions"}));
+            let no_reoffer = fs::read_to_string(&session_file)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .is_some_and(|file| file.get("reoffer_hello") != Some(&Value::Bool(true)));
             sessions["sessions"].as_array().unwrap().iter().any(|row| {
-                row["id"] == b_id && row["peer_hello_id"].is_u64() && row["hello_acked"] == true
-            }) && waiting(&mut alice, &alice_dir, b_id).is_empty()
+                row["id"] == b_id
+                    && row["peer_speaks_protocol"] == true
+                    && if opening {
+                        row["peer_hello_id"].is_u64() && row["hello_acked"] == true
+                    } else {
+                        // After a text used up the opening hello key there may be no peer
+                        // hello left to show, and a key used within ten minutes gets no
+                        // replacement, so no issued key remains.
+                        row["hello_acked"] == true || row["hello_issued_unused"] == 0
+                    }
+            }) && no_reoffer
+                && waiting(bridge, dir, b_id).is_empty()
+        };
+        wait_for("Alice's session hello to finish", || {
+            hello_settled(&mut alice, &alice_dir, true)
         });
         // Bob goes away, and a text and an app's message wait for him.
         invoke(&mut bob, &bob_dir, "stop", json!({}));
@@ -4814,6 +4902,12 @@ mod tests {
         wait_for("Bob's text between the passes", || {
             delivered(&mut bob, &bob_dir, &between)
         });
+        // Receiving Bob's text can use up Alice's opening hello key and mint a replacement Hello;
+        // let that Hello finish and leave the outbox before Alice stops, so no interrupted hello
+        // is waiting for the second pass of the deletion to cancel.
+        wait_for("Alice's session hello after Bob's text", || {
+            hello_settled(&mut alice, &alice_dir, false)
+        });
         assert_eq!(stored_from(&mut alice, &alice_dir, b_id), 1);
         // The node starts without him, and the second pass deletes what came meanwhile.
         invoke(&mut alice, &alice_dir, "stop", json!({}));
@@ -4826,10 +4920,17 @@ mod tests {
             json!({"contact": b_id}),
         );
         assert_eq!(late["deleted"], 1, "{late}");
+        let before_again = invoke(
+            &mut alice,
+            &alice_dir,
+            "request",
+            json!({"command": "outbox"}),
+        );
         let again = invoke(&mut alice, &alice_dir, "request", forget);
         assert_eq!(
             again,
-            json!({"contact": b_id, "cancelled_messages": 0, "closed_invitations": 0})
+            json!({"contact": b_id, "cancelled_messages": 0, "closed_invitations": 0}),
+            "{again} {before_again}"
         );
 
         // Nothing of Bob is stored: nothing from him in the inbox, nothing waits for him.

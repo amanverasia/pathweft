@@ -21,6 +21,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.time.ZoneId
 import java.util.Locale
+import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 
 /**
@@ -35,8 +36,12 @@ import java.util.concurrent.RejectedExecutionException
 class PersonActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private val texts by lazy { PersonResourceTexts(resources) }
+    private val pageTexts by lazy { ResourcePageTexts(resources) }
     private val sessionDialogs by lazy { SecureSessionDialogs(this) { show() } }
     private val terms by lazy { TermsDialogs(this) }
+    private val pageWorker = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "person-pages").apply { isDaemon = true }
+    }
     private lateinit var look: Look
     private lateinit var head: PersonHead
     private lateinit var rows: PersonRowList
@@ -67,6 +72,10 @@ class PersonActivity : Activity() {
     private var internetModel: InternetModel? = null
     private var internetAt = 0L
     private var internetReading = false
+    /** E-148 V: this contact's published list for the Pages row; read while the page is in front, not blocked. */
+    private var pagesShelf: PageShelf? = null
+    private var pagesAt = 0L
+    private var pagesReading = false
     /** The relay-change row for this person, once read, for the card's Review. */
     private var relayRow: JSONObject? = null
     private var relayHosts: String? = null
@@ -125,6 +134,8 @@ class PersonActivity : Activity() {
         front = true
         reading = false
         internetReading = false
+        pagesReading = false
+        pagesAt = 0
         knownKey = null
         askedAt = 0
         slowAt = 0
@@ -142,6 +153,7 @@ class PersonActivity : Activity() {
         front = false
         asking = false
         oneSidedReading = false
+        pagesReading = false
         handler.removeCallbacks(tick)
         if (::menu.isInitialized) menu.dismiss()
         super.onPause()
@@ -176,9 +188,29 @@ class PersonActivity : Activity() {
         val pinned = current?.key
         if (pinned != null && pinned != codeKey) readCode(pinned)
         if (now - slowAt >= SLOW_MS) { slowAt = now; apps = readApps() }
+        if (current?.key != null && !current.blocked && !pagesReading && now - pagesAt >= SLOW_MS) {
+            pagesAt = now
+            readShelf(seq)
+        }
         // The internet card: read again while the page is in front (the tick stops with onPause), never in the background.
         if (!internetReading && now - internetAt >= SLOW_MS) { internetAt = now; readInternet(seq) }
         if (!oneSidedReading && now - oneSidedAt >= SLOW_MS) { oneSidedAt = now; readOneSided(seq) }
+    }
+
+    private fun readShelf(seq: Int) {
+        pagesReading = true
+        try {
+            pageWorker.execute {
+                val shelf = try { PageNodeHolder.node().shelf(person) } catch (_: Exception) { null }
+                runOnUiThread {
+                    ifOpen {
+                        if (seq != generation) return@ifOpen
+                        pagesReading = false
+                        if (shelf != null || pagesShelf == null) { pagesShelf = shelf; show() }
+                    }
+                }
+            }
+        } catch (_: RejectedExecutionException) { pagesReading = false }
     }
 
     /** Native one-sided rows while the page is visible: joined with old-card marks for the same badge. */
@@ -325,11 +357,12 @@ class PersonActivity : Activity() {
             },
             deleteLabel = getString(R.string.group_actions_delete_contact_menu),
             safetyCode = SafetyCodeMarks.state(this, person),
+            pages = pagesShelf,
         )
         val flow = ContactFlow.status(known?.key, person, flowStatus)
         val screen = PersonModel.build(pictureInput?.invoke(read.copy(
             oneSided = flow.oneSided, finishing = flow.finishing, waitingForPhone = flow.waitingForPhone)) ?: read.copy(
-            oneSided = flow.oneSided, finishing = flow.finishing, waitingForPhone = flow.waitingForPhone), texts)
+            oneSided = flow.oneSided, finishing = flow.finishing, waitingForPhone = flow.waitingForPhone), texts, pageTexts)
         if (screen == shown) return
         shown = screen
         // Until the contacts are read, the name that came with the page stays.
@@ -399,6 +432,12 @@ class PersonActivity : Activity() {
             }
             PersonAction.WRITE -> startActivity(Intent(this, GroupChatActivity::class.java)
                 .putExtra(GroupChatActivity.EXTRA_CONTACT, person).putExtra("name", name))
+            PersonAction.PAGES -> {
+                if (current.key == null || current.blocked) return
+                startActivity(Intent(this, PersonPagesActivity::class.java)
+                    .putExtra(PersonPagesActivity.EXTRA_CONTACT, person)
+                    .putExtra(PersonPagesActivity.EXTRA_NAME, name))
+            }
             PersonAction.ANSWER_RESTART -> NodeController.sessions.row(person)?.takeIf { it.waitingForAnswer }?.let { sessionDialogs.showRequest(it) }
             PersonAction.CHECK_SAFETY_CODE -> {
                 val key = known?.key
@@ -521,6 +560,11 @@ class PersonActivity : Activity() {
             knownKey = null
             refresh()
         }
+    }
+
+    override fun onDestroy() {
+        pageWorker.shutdownNow()
+        super.onDestroy()
     }
 
     companion object {

@@ -309,6 +309,23 @@ pub enum Inner {
         #[serde(with = "crate::page::strict_node_id")]
         identity: NodeId,
         signature: crate::PageSignature,
+        /// The author's list of marked pages (docs/names-and-visits-design.md V), omitted when
+        /// version 0 with no pages.
+        #[serde(default, skip_serializing_if = "crate::PageShelf::is_empty")]
+        shelf: crate::PageShelf,
+    },
+    /// A visitor asks an author for the list, and optionally for one page newer than `have`
+    /// (docs/names-and-visits-design.md V). Ratchet-only, direct session only; never shown,
+    /// receipted, stored or sent to a group.
+    PageAsk {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<crate::PageLabel>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        have: Option<u64>,
+        /// Loaded ahead of time by the visitor's phone (D-152, docs/names-and-visits).
+        /// Only with `label`; left out when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ahead: bool,
     },
     /// A large item on offer (docs/large-items-design.md section 4.1): the item id, its kind,
     /// sizes, SHA-256 of the whole item, an expiry in milliseconds since the Unix epoch, and the
@@ -382,6 +399,7 @@ impl Inner {
             // handles both kinds by their variant before any text-style bookkeeping.
             Inner::ItemOffer { item_id, .. } | Inner::ItemWant { item_id, .. } => Some(*item_id),
             Inner::PageClaim { .. }
+            | Inner::PageAsk { .. }
             | Inner::Receipt { .. }
             | Inner::ReceiptRequest { .. }
             | Inner::SessionAck {}
@@ -422,6 +440,7 @@ impl Inner {
             | Inner::ItemOffer { .. }
             | Inner::ItemWant { .. }
             | Inner::PageClaim { .. }
+            | Inner::PageAsk { .. }
             | Inner::GroupEvents { .. }
             | Inner::GroupHave { .. } => None,
         }
@@ -478,11 +497,24 @@ impl Inner {
                 page_key,
                 identity,
                 signature,
+                shelf,
             } => {
                 if identity.as_bytes() == &[0; 32]
                     || !crate::verify_claim_signature(page_key, identity, signature.as_bytes())
                 {
                     return Err(Error::InvalidPage(crate::PageError::BadClaim));
+                }
+                shelf.validate_wire()?;
+                return Ok(());
+            }
+            Inner::PageAsk { label, have, ahead } => {
+                if label.is_some() != have.is_some() {
+                    return Err(Error::InvalidEnvelope(
+                        "page ask label and have must go together",
+                    ));
+                }
+                if *ahead && label.is_none() {
+                    return Err(Error::InvalidEnvelope("ahead page ask needs a label"));
                 }
                 return Ok(());
             }
@@ -502,6 +534,7 @@ impl Inner {
             Inner::ItemOffer {
                 item_id,
                 item_kind,
+                group_id,
                 total_len,
                 piece_size,
                 piece_count,
@@ -516,7 +549,7 @@ impl Inner {
                 store,
                 ..
             } => {
-                return crate::item::validate_item_offer(
+                crate::item::validate_item_offer(
                     *item_id,
                     *item_kind,
                     *total_len,
@@ -531,7 +564,11 @@ impl Inner {
                     *codec,
                     store.as_ref(),
                     page.as_ref(),
-                );
+                )?;
+                if page.as_ref().is_some_and(|meta| meta.visit) && group_id.is_some() {
+                    return Err(Error::InvalidEnvelope("visit page in a group"));
+                }
+                return Ok(());
             }
             Inner::ItemWant {
                 item_id,
@@ -751,6 +788,7 @@ impl Inner {
             | Inner::ItemOffer { .. }
             | Inner::ItemWant { .. }
             | Inner::PageClaim { .. }
+            | Inner::PageAsk { .. }
             | Inner::SessionAck {} => None,
         }
     }

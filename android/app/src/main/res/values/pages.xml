@@ -136,4 +136,41 @@
     <string name="pages_error_network">Start the network first.</string>
     <string name="pages_error_generic">Pathweft could not do that.</string>
     <string name="pages_error_unknown_command">This version of the network does not know pages yet.</string>
+    <string name="pages_error_shelf_full">You can publish 8 pages at a time. Stop publishing one first.</string>
+
+    <!-- E-148 V: visiting a contact's pages -->
+    <string name="pages_person_pages">Pages</string>
+    <string name="pages_person_page_one">1 page</string>
+    <string name="pages_person_page_many">%1$d pages</string>
+    <string name="pages_person_no_pages">No pages for contacts</string>
+    <string name="pages_by_title">Pages by %1$s</string>
+    <string name="pages_asking">Asking %1$s’s phone…</string>
+    <string name="pages_newest_as_of">Newest as of %1$s.</string>
+    <string name="pages_no_answer">%1$s’s phone doesn’t answer. It may be off, paused or out of reach.</string>
+    <string name="pages_no_answer_heard">%1$s’s phone doesn’t answer. It may be off, paused or out of reach. This is from %2$s. Pathweft asks again when it hears from %1$s.</string>
+    <string name="pages_ask_again">Ask again</string>
+    <string name="pages_published_day">Published %1$s</string>
+    <string name="pages_not_here">not on this phone yet</string>
+    <string name="pages_row_new_version">new version</string>
+    <string name="pages_waiting_phone">waiting for %1$s’s phone</string>
+    <string name="pages_loading">loading %1$d%%</string>
+    <string name="pages_empty_shelf">%1$s has no pages for contacts.</string>
+    <string name="pages_no_longer_publishes">%1$s no longer publishes this page.</string>
+    <string name="pages_viewer_newest_as_of">%1$s · newest as of %2$s</string>
+    <string name="pages_viewer_older_not_here">%1$s · there is a newer version, not here yet</string>
+    <string name="pages_also_publish">Also publish for all my contacts</string>
+    <string name="pages_share_note">Every contact can open it from your name, also people you add later. They can pass it on.</string>
+    <string name="pages_no_chat_note">Your contacts’ phones load it ahead of time, when they are near you or when you are both on Wi-Fi. Until then your phone has to be on when they open it.</string>
+    <string name="pages_publish">Publish</string>
+    <string name="pages_shared_version_note">Your contacts’ phones load it ahead of time, or when they open it.</string>
+    <string name="pages_publish_contacts">Publish for my contacts</string>
+    <string name="pages_stop_publishing">Stop publishing</string>
+    <string name="pages_stop_publishing_title">Stop publishing this page?</string>
+    <string name="pages_stop_publishing_body">Your contacts can no longer open it from your name. Copies they only got that way are removed when their phones next hear from yours. Copies you sent in chats stay.</string>
+    <string name="pages_your_pages">Your pages</string>
+    <string name="pages_for_all_contacts">For all contacts</string>
+    <string name="pages_only_in_chats">Only in chats</string>
+    <string name="pages_status_taken_down">Taken down</string>
+    <string name="pages_no_visits_note">Pathweft doesn’t show who opened your pages.</string>
+    <string name="pages_delete_all_ask_shared">Delete all pages on this phone? They stay on other phones and in the network. Your contacts can then no longer open them.</string>
 </resources>

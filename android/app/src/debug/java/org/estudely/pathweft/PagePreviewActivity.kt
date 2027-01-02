@@ -55,7 +55,7 @@ class PagePreviewActivity : Activity() {
             publishMs = 1_798_761_600_000L, state = "received")
         fake.seedReceived("ali", false, "c3".repeat(32), "walk", "Saturday Walk", "Trek Club",
             SAMPLE_HTML, authorId = "sam", claim = "none", publishMs = 1_798_675_200_000L, state = "received")
-        fake.publish("", "My Corner", "Mira Sol", 0, SAMPLE_HTML, "ali", false)
+        val own = fake.publish("", "My Corner", "Mira Sol", 0, SAMPLE_HTML, "ali", false)
         when (intent.getStringExtra("screen") ?: "hub") {
             "editor_write" -> {
                 startActivity(Intent(this, PageEditorActivity::class.java)
@@ -160,8 +160,185 @@ class PagePreviewActivity : Activity() {
                 )) { }
             }
             "settings" -> { startActivity(Intent(this, SettingsPlaceActivity::class.java)); finish() }
+            "editor_chat" -> {
+                startActivity(Intent(this, PageEditorActivity::class.java)
+                    .putExtra(PageEditorActivity.EXTRA_CONTACT, "ali")
+                    .putExtra(PageEditorActivity.EXTRA_CHAT_NAME, "Ali")
+                    .putExtra(PageEditorActivity.EXTRA_PREFILL_NAME, SAMPLE_NAME)
+                    .putExtra(PageEditorActivity.EXTRA_PREFILL_TITLE, SAMPLE_TITLE)
+                    .putExtra(PageEditorActivity.EXTRA_PREFILL_TEXT, SAMPLE_TEXT))
+                finish()
+            }
+            "editor_no_chat" -> {
+                startActivity(Intent(this, PageEditorActivity::class.java)
+                    .putExtra(PageEditorActivity.EXTRA_PREFILL_NAME, SAMPLE_NAME)
+                    .putExtra(PageEditorActivity.EXTRA_PREFILL_TITLE, SAMPLE_TITLE)
+                    .putExtra(PageEditorActivity.EXTRA_PREFILL_TEXT, SAMPLE_TEXT))
+                finish()
+            }
+            "editor_new_version_shared" -> {
+                val page = own ?: fake.publish("", "My Corner", "Mira Sol", 0, SAMPLE_HTML, "ali", false)!!
+                fake.share(page.label, true)
+                startActivity(Intent(this, PageEditorActivity::class.java)
+                    .putExtra(PageEditorActivity.EXTRA_NEW_VERSION, true)
+                    .putExtra(PageEditorActivity.EXTRA_EXISTING_PAGE_KEY, page.pageKey)
+                    .putExtra(PageEditorActivity.EXTRA_EXISTING_LABEL, page.label)
+                    .putExtra(PageEditorActivity.EXTRA_EXISTING_TITLE, "My Corner")
+                    .putExtra(PageEditorActivity.EXTRA_EXISTING_NAME, SAMPLE_NAME)
+                    .putExtra(PageEditorActivity.EXTRA_EXISTING_SHARED, true)
+                    .putExtra(PageEditorActivity.EXTRA_PREFILL_HTML, String(SAMPLE_HTML)))
+                finish()
+            }
+            "editor_new_version" -> {
+                val page = own ?: fake.publish("", "My Corner", "Mira Sol", 0, SAMPLE_HTML, "ali", false)!!
+                startActivity(Intent(this, PageEditorActivity::class.java)
+                    .putExtra(PageEditorActivity.EXTRA_NEW_VERSION, true)
+                    .putExtra(PageEditorActivity.EXTRA_EXISTING_PAGE_KEY, page.pageKey)
+                    .putExtra(PageEditorActivity.EXTRA_EXISTING_LABEL, page.label)
+                    .putExtra(PageEditorActivity.EXTRA_EXISTING_TITLE, "My Corner")
+                    .putExtra(PageEditorActivity.EXTRA_EXISTING_NAME, SAMPLE_NAME)
+                    .putExtra(PageEditorActivity.EXTRA_EXISTING_SHARED, false)
+                    .putExtra(PageEditorActivity.EXTRA_PREFILL_HTML, String(SAMPLE_HTML)))
+                finish()
+            }
+            "pages_by_newest" -> launchPagesBy("newest")
+            "pages_by_asking" -> launchPagesBy("asking")
+            "pages_by_waiting" -> launchPagesBy("waiting")
+            "pages_by_no_answer" -> launchPagesBy("no_answer")
+            "pages_by_never_heard" -> launchPagesBy("never_heard")
+            "pages_by_empty" -> launchPagesBy("empty")
+            "pages_by_problem" -> launchPagesBy("problem")
+            "settings_pages" -> {
+                val now = System.currentTimeMillis()
+                val news = fake.publish("news", "January News", "Mira Sol", 0, SAMPLE_HTML, null, false, share = true)
+                fake.publish("only", "Only for Ali", "Mira Sol", 0, SAMPLE_HTML, null, false, share = false)
+                val old = fake.publish("old", "December News", "Mira Sol", 0, SAMPLE_HTML, null, false, share = true)
+                fake.takeDown(old?.label ?: "old")
+                @Suppress("UNUSED_VARIABLE") val newsPage = news
+                @Suppress("UNUSED_VARIABLE") val at = now
+                startActivity(Intent(this, PageSettingsActivity::class.java))
+                finish()
+            }
+            "viewer_own_unshared" -> {
+                startActivity(Intent(this, PageViewerActivity::class.java)
+                    .putExtra(PageViewerActivity.EXTRA_TITLE, SAMPLE_TITLE)
+                    .putExtra(PageViewerActivity.EXTRA_AUTHOR, getString(R.string.pages_by_you))
+                    .putExtra(PageViewerActivity.EXTRA_DATE, "Published 2 January")
+                    .putExtra(PageViewerActivity.EXTRA_OWN, true)
+                    .putExtra(PageViewerActivity.EXTRA_UPDATES, true)
+                    .putExtra(PageViewerActivity.EXTRA_SHARED, false)
+                    .putExtra(PageViewerActivity.EXTRA_HTML, SAMPLE_HTML))
+                finish()
+            }
+            "viewer_own_shared" -> {
+                startActivity(Intent(this, PageViewerActivity::class.java)
+                    .putExtra(PageViewerActivity.EXTRA_TITLE, SAMPLE_TITLE)
+                    .putExtra(PageViewerActivity.EXTRA_AUTHOR, getString(R.string.pages_by_you))
+                    .putExtra(PageViewerActivity.EXTRA_DATE, "Published 2 January")
+                    .putExtra(PageViewerActivity.EXTRA_OWN, true)
+                    .putExtra(PageViewerActivity.EXTRA_UPDATES, true)
+                    .putExtra(PageViewerActivity.EXTRA_SHARED, true)
+                    .putExtra(PageViewerActivity.EXTRA_HTML, SAMPLE_HTML))
+                finish()
+            }
+            "person_pages_row" -> showPersonPagesRow("2")
+            "person_pages_row_none" -> showPersonPagesRow("none")
+            "person_pages_row_never" -> showPersonPagesRow("never")
             else -> showHub(sample)
         }
+    }
+
+    private fun seedMeeraShelf(mode: String) {
+        val now = System.currentTimeMillis()
+        val key = "d4".repeat(32)
+        val published = now - 3_600_000L
+        val pages = listOf(
+            FakePageNode.FakeShelfPage("", "Meera’s Garden", 2, published),
+            FakePageNode.FakeShelfPage("recipes", "Winter recipes", 5, published - 86_400_000L),
+            FakePageNode.FakeShelfPage("walk", "Saturday Walk", 1, published - 172_800_000L),
+            FakePageNode.FakeShelfPage("old", "Old News", 4, published - 259_200_000L, gone = true),
+        )
+        fake.seedReceived("meera", false, key, "", "Meera’s Garden", "Meera", SAMPLE_HTML,
+            authorId = "meera", claim = "contact", claimContact = "meera", publishMs = published, version = 2)
+        fake.seedReceived("meera", false, key, "recipes", "Winter recipes", "Meera", SAMPLE_HTML,
+            authorId = "meera", claim = "contact", claimContact = "meera", publishMs = published - 86_400_000L, version = 3)
+        val ask = when (mode) {
+            "asking" -> PageShelfAsk(label = "walk", askedMs = now - 5_000, sent = "nearby", percent = 40)
+            "waiting" -> PageShelfAsk(label = "walk", askedMs = now - 5_000, sent = "waiting")
+            "no_answer" -> PageShelfAsk(label = null, askedMs = now - 120_000, sent = "internet")
+            "never_heard" -> PageShelfAsk(label = null, askedMs = now - 120_000, sent = "nearby")
+            "problem" -> PageShelfAsk(label = "walk", askedMs = now - 5_000, sent = "waiting", problem = "not_published")
+            else -> null
+        }
+        val heard = when (mode) {
+            "no_answer" -> now - 2 * 86_400_000L
+            "never_heard" -> null
+            else -> now - 120_000L
+        }
+        fake.seedShelf(
+            "meera", key,
+            when (mode) {
+                "empty" -> emptyList()
+                "never_heard" -> emptyList()
+                else -> pages
+            },
+            heardMs = heard, ask = ask,
+        )
+    }
+
+    private fun launchPagesBy(mode: String) {
+        seedMeeraShelf(mode)
+        startActivity(Intent(this, PersonPagesActivity::class.java)
+            .putExtra(PersonPagesActivity.EXTRA_CONTACT, "meera")
+            .putExtra(PersonPagesActivity.EXTRA_NAME, "Meera"))
+        finish()
+    }
+
+    private fun showPersonPagesRow(mode: String) {
+        val now = System.currentTimeMillis()
+        when (mode) {
+            "never" -> fake.seedShelf("meera", "d4".repeat(32), emptyList(), heardMs = null)
+            "none" -> fake.seedShelf("meera", "d4".repeat(32), emptyList(), heardMs = now - 60_000)
+            else -> {
+                val key = "d4".repeat(32)
+                fake.seedShelf("meera", key, listOf(
+                    FakePageNode.FakeShelfPage("", "Meera’s Garden", 2, now - 3_600_000L),
+                    FakePageNode.FakeShelfPage("recipes", "Winter recipes", 1, now - 86_400_000L),
+                ), heardMs = now - 60_000)
+            }
+        }
+        val shelf = fake.shelf("meera")
+        val times = NetworkTimes(ZoneId.systemDefault(), Locale.getDefault(), DateFormat.is24HourFormat(this))
+        val input = PersonInput(
+            id = "meera",
+            known = PersonInput.Known("ab".repeat(32), "Meera", blocked = false),
+            running = true,
+            reply = PersonReply(now, PersonReply.Row(PersonReply.Path("bluetooth", 1, 1, now - 60_000), false, now - 30_000, 0)),
+            nowMs = now, times = times, pages = shelf,
+        )
+        val screen = PersonModel.build(input, PersonResourceTexts(resources), ResourcePageTexts(resources))
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(look.ground)
+            setPadding(0, 0, 0, look.px(24f))
+        }
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val actions = object : PersonActions {
+            override fun run(action: PersonAction) {}
+            override fun setStrict(on: Boolean) {}
+        }
+        val rows = PersonRowList(list, look, actions)
+        rows.show(screen.items.filter { it.key in setOf("status", "route", "write", "pages") })
+        container.addView(list)
+        val head = PersonHead(this, look, back = { finish() }, more = null)
+        head.title.text = screen.title
+        setScreen(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(look.ground)
+            addView(head, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(ScrollView(this@PagePreviewActivity).apply { addView(container) },
+                LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        })
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -205,6 +382,15 @@ class PagePreviewActivity : Activity() {
             "Viewer own" to "viewer_own", "Viewer gone" to "viewer_gone", "Preview" to "preview",
             "Chat list" to "list", "Chat bubbles" to "bubble", "Report" to "report", "Block" to "block",
             "Pass on" to "passon", "Settings" to "settings",
+            "Editor from chat" to "editor_chat", "Editor without chat" to "editor_no_chat",
+            "Editor new version (shared)" to "editor_new_version_shared",
+            "Pages by (newest)" to "pages_by_newest", "Pages by (asking)" to "pages_by_asking",
+            "Pages by (waiting)" to "pages_by_waiting", "Pages by (no answer)" to "pages_by_no_answer",
+            "Pages by (never heard)" to "pages_by_never_heard", "Pages by (empty)" to "pages_by_empty",
+            "Pages by (problem)" to "pages_by_problem", "Settings pages" to "settings_pages",
+            "Viewer own unshared" to "viewer_own_unshared", "Viewer own shared" to "viewer_own_shared",
+            "Person row Pages" to "person_pages_row", "Person row Pages none" to "person_pages_row_none",
+            "Person row Pages never" to "person_pages_row_never",
         )) {
             column.addView(Button(this).apply {
                 text = label; isAllCaps = false; minimumHeight = look.px(48f)

@@ -81,4 +81,26 @@
     <item name="pages_open_button" type="id" />
     <item name="pages_bubble_block" type="id" />
     <item name="settings_pages_delete" type="id" />
+    <item name="pages_publish_contacts" type="id" />
+    <item name="pages_stop_publishing" type="id" />
+    <item name="pages_editor_share_row" type="id" />
+    <item name="pages_editor_share_switch" type="id" />
+    <item name="pages_editor_share_note" type="id" />
+    <item name="pages_editor_no_chat_note" type="id" />
+    <item name="pages_settings_your_pages" type="id" />
+    <item name="pages_settings_own_row" type="id" />
+    <item name="pages_settings_own_title" type="id" />
+    <item name="pages_settings_own_line" type="id" />
+    <item name="pages_settings_make" type="id" />
+    <item name="pages_settings_note" type="id" />
+    <item name="person_pages" type="id" />
+    <item name="pages_by_top" type="id" />
+    <item name="pages_by_ask_again" type="id" />
+    <item name="pages_by_problem" type="id" />
+    <item name="pages_by_empty" type="id" />
+    <item name="pages_by_rows" type="id" />
+    <item name="pages_by_row" type="id" />
+    <item name="pages_by_row_title" type="id" />
+    <item name="pages_by_row_date" type="id" />
+    <item name="pages_by_row_status" type="id" />
 </resources>

@@ -159,6 +159,7 @@ class NearbyAskModelTest {
                 times = times,
             ),
             PersonXmlTexts,
+            PageXmlTexts,
         )
         val nearbyNote = personScreen.items.filterIsInstance<PersonItem.Note>().single { it.key == "met-in-nearby" }
         assertEquals("Safety code not compared yet. You met in Nearby.", nearbyNote.text)
@@ -174,6 +175,7 @@ class NearbyAskModelTest {
                 times = times,
             ),
             PersonXmlTexts,
+            PageXmlTexts,
         )
         assertTrue(ordinary.items.none { it.key == "met-in-nearby" })
 
@@ -189,6 +191,7 @@ class NearbyAskModelTest {
                 safetyCode = SafetyCodeMarks.State.CHECKED,
             ),
             PersonXmlTexts,
+            PageXmlTexts,
         )
         assertTrue(checked.items.none { it.key == "met-in-nearby" })
         assertTrue(checked.items.filterIsInstance<PersonItem.SafetyCodeMark>().single().text == "Safety code checked")

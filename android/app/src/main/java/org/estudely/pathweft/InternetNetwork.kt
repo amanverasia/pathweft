@@ -29,6 +29,9 @@ internal data class InternetCapabilities(
         .put("blocked", blocked).put("cellular", cellular).put("metered", metered || api < 28 && vpn)
         // Below API 28 a VPN hides the cellular transport, so ask telephony then too.
         .put("roaming", if (api >= 28) roaming else (cellular || vpn) && legacyRoaming())
+        // Below API 31 there is no `direct` object; Wi-Fi is reported top-level for loading
+        // contacts' pages ahead (D-152) without turning on the direct test on those phones.
+        .apply { if (api < 31) put("wifi", wifi) }
         .apply { if (direct != null) put("direct", direct) }
 }
 

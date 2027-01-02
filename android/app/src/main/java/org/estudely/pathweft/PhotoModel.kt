@@ -544,6 +544,16 @@ internal interface PhotoNode {
      */
     fun listPhotos(peerId: String, group: Boolean, start: Int = 0, limit: Int = 100): List<PhotoItem>?
 
+    /**
+     * One `item_list` batch with the count of RAW rows it held: photos are only the rows this screen keeps,
+     * while [rawRows] also counts pages and voice notes so the next `start` is right. The default wraps
+     * [listPhotos] for simple fakes that hold one kind only.
+     */
+    fun photoBatch(peerId: String, group: Boolean, start: Int = 0, limit: Int = 100): ChatItemBatch<PhotoItem>? {
+        val items = listPhotos(peerId, group, start, limit) ?: return null
+        return ChatItemBatch(items, items.size, totalPhotos(peerId, group))
+    }
+
     /** How many items the chat holds in all, from the last `item_list` paging; -1 until one was read. */
     fun totalPhotos(peerId: String, group: Boolean): Int = -1
 

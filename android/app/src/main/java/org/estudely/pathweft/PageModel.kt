@@ -49,6 +49,8 @@ internal data class PageItem(
     val internetOn: Boolean = false,
     /** A page in a group chat: several phones get it, so no line names one phone. */
     val group: Boolean = false,
+    /** Own pages: marked for all contacts (E-148 V). */
+    val shared: Boolean = false,
 ) {
     val key: String get() = "page:" + (id.ifEmpty { "$pageKey/$label/v$version" })
 }
@@ -68,6 +70,7 @@ internal data class PageListRow(
     val claimContact: String?,
     val blocked: Boolean,
     val conflict: Boolean,
+    val shared: Boolean = false,
 )
 
 internal data class PageRead(
@@ -107,6 +110,75 @@ internal data class PagePublish(
     val sent: List<PageSent>,
     val failed: List<PageFailed> = emptyList(),
     val pageRevision: Long,
+    val shared: Boolean = false,
+)
+
+internal data class PageShare(val shared: Boolean, val pageRevision: Long)
+
+internal data class PageVisit(val sent: String, val pageRevision: Long)
+
+/** One page on a contact's published list (page_shelf). [have] is the version held here, 0 = none. */
+internal data class PageShelfEntry(
+    val label: String,
+    val title: String,
+    val version: Long,
+    val publishMs: Long,
+    val endMs: Long,
+    val gone: Boolean,
+    val have: Long,
+)
+
+/** The open ask of one contact (page_shelf.ask); absent when there is none. */
+internal data class PageShelfAsk(
+    val label: String?,
+    val askedMs: Long,
+    val sent: String,
+    val percent: Int? = null,
+    val problem: String? = null,
+)
+
+/** What this phone knows of one contact's published list (page_shelf). */
+internal data class PageShelf(
+    val contact: String,
+    val pageKey: String? = null,
+    val heardMs: Long? = null,
+    val pages: List<PageShelfEntry> = emptyList(),
+    val ask: PageShelfAsk? = null,
+    val pageRevision: Long = 0,
+)
+
+internal data class PageShelfTop(val text: String, val askAgain: Boolean)
+
+internal data class PageShelfRowView(
+    val row: PageShelfEntry,
+    val title: String,
+    val dateLine: String,
+    val statusLine: String?,
+)
+
+internal data class PageShelfOpen(
+    /** Open the copy on this phone at once. */
+    val open: Boolean,
+    /** Ask the author's phone for the newest version. */
+    val ask: Boolean,
+    /** The viewer's date row when [open] is true. */
+    val dateLine: String,
+    /** The tapped label waits to open by itself when the page arrives while the screen is open. */
+    val waitForArrival: Boolean = false,
+)
+
+internal enum class PageEditorKind { NEW_FROM_CHAT, NEW_WITHOUT_CHAT, NEW_VERSION }
+
+/** What the editor says and does for the three ways it opens (E-148 V). */
+internal data class PageEditorUi(
+    val kind: PageEditorKind,
+    val showShareSwitch: Boolean,
+    val shareDefault: Boolean,
+    val shareLabel: String?,
+    val note: String,
+    val extraNote: String?,
+    val previewButton: String,
+    val newVersionNote: String?,
 )
 
 internal data class PageDelete(val deleted: Int, val freed: Long, val pageRevision: Long)
@@ -142,7 +214,14 @@ internal enum class PageMsg {
     ERROR_BAD_REQUEST, ERROR_BAD_LABEL, ERROR_BAD_HEADER, ERROR_BAD_SIGNATURE, ERROR_UNKNOWN_VERSION,
     ERROR_CONFLICT, ERROR_SPACE_FULL, ERROR_NOT_FOUND, ERROR_NOT_OWN, ERROR_GONE, ERROR_BLOCKED, ERROR_BAD_CHAT,
     ERROR_STORAGE, ERROR_KEY_DAMAGED, ERROR_QUEUE_FULL, ERROR_ITEM_SPACE_FULL, ERROR_TIMEOUT, ERROR_NOT_SENT, ERROR_NETWORK,
-    ERROR_GENERIC, ERROR_UNKNOWN_COMMAND, TAKEN_DOWN,
+    ERROR_GENERIC, ERROR_UNKNOWN_COMMAND, TAKEN_DOWN, ERROR_SHELF_FULL,
+    PERSON_PAGES, PERSON_PAGE_ONE, PERSON_PAGE_MANY, PERSON_NO_PAGES,
+    BY_TITLE, ASKING, NEWEST_AS_OF, NO_ANSWER, NO_ANSWER_HEARD, ASK_AGAIN,
+    PUBLISHED_DAY, NOT_HERE, ROW_NEW_VERSION, WAITING_PHONE, LOADING, EMPTY_SHELF, NO_LONGER_PUBLISHES,
+    VIEWER_NEWEST_AS_OF, VIEWER_OLDER_NOT_HERE,
+    ALSO_PUBLISH, SHARE_NOTE, NO_CHAT_NOTE, PUBLISH, SHARED_VERSION_NOTE,
+    PUBLISH_CONTACTS, STOP_PUBLISHING, STOP_PUBLISHING_TITLE, STOP_PUBLISHING_BODY,
+    YOUR_PAGES, FOR_ALL_CONTACTS, ONLY_IN_CHATS, STATUS_TAKEN_DOWN, NO_VISITS_NOTE, DELETE_ALL_ASK_SHARED,
 }
 
 internal val PAGE_STRINGS: Map<PageMsg, Int> = mapOf(
@@ -266,6 +345,41 @@ internal val PAGE_STRINGS: Map<PageMsg, Int> = mapOf(
     PageMsg.ERROR_GENERIC to R.string.pages_error_generic,
     PageMsg.ERROR_UNKNOWN_COMMAND to R.string.pages_error_unknown_command,
     PageMsg.TAKEN_DOWN to R.string.pages_taken_down,
+    PageMsg.ERROR_SHELF_FULL to R.string.pages_error_shelf_full,
+    PageMsg.PERSON_PAGES to R.string.pages_person_pages,
+    PageMsg.PERSON_PAGE_ONE to R.string.pages_person_page_one,
+    PageMsg.PERSON_PAGE_MANY to R.string.pages_person_page_many,
+    PageMsg.PERSON_NO_PAGES to R.string.pages_person_no_pages,
+    PageMsg.BY_TITLE to R.string.pages_by_title,
+    PageMsg.ASKING to R.string.pages_asking,
+    PageMsg.NEWEST_AS_OF to R.string.pages_newest_as_of,
+    PageMsg.NO_ANSWER to R.string.pages_no_answer,
+    PageMsg.NO_ANSWER_HEARD to R.string.pages_no_answer_heard,
+    PageMsg.ASK_AGAIN to R.string.pages_ask_again,
+    PageMsg.PUBLISHED_DAY to R.string.pages_published_day,
+    PageMsg.NOT_HERE to R.string.pages_not_here,
+    PageMsg.ROW_NEW_VERSION to R.string.pages_row_new_version,
+    PageMsg.WAITING_PHONE to R.string.pages_waiting_phone,
+    PageMsg.LOADING to R.string.pages_loading,
+    PageMsg.EMPTY_SHELF to R.string.pages_empty_shelf,
+    PageMsg.NO_LONGER_PUBLISHES to R.string.pages_no_longer_publishes,
+    PageMsg.VIEWER_NEWEST_AS_OF to R.string.pages_viewer_newest_as_of,
+    PageMsg.VIEWER_OLDER_NOT_HERE to R.string.pages_viewer_older_not_here,
+    PageMsg.ALSO_PUBLISH to R.string.pages_also_publish,
+    PageMsg.SHARE_NOTE to R.string.pages_share_note,
+    PageMsg.NO_CHAT_NOTE to R.string.pages_no_chat_note,
+    PageMsg.PUBLISH to R.string.pages_publish,
+    PageMsg.SHARED_VERSION_NOTE to R.string.pages_shared_version_note,
+    PageMsg.PUBLISH_CONTACTS to R.string.pages_publish_contacts,
+    PageMsg.STOP_PUBLISHING to R.string.pages_stop_publishing,
+    PageMsg.STOP_PUBLISHING_TITLE to R.string.pages_stop_publishing_title,
+    PageMsg.STOP_PUBLISHING_BODY to R.string.pages_stop_publishing_body,
+    PageMsg.YOUR_PAGES to R.string.pages_your_pages,
+    PageMsg.FOR_ALL_CONTACTS to R.string.pages_for_all_contacts,
+    PageMsg.ONLY_IN_CHATS to R.string.pages_only_in_chats,
+    PageMsg.STATUS_TAKEN_DOWN to R.string.pages_status_taken_down,
+    PageMsg.NO_VISITS_NOTE to R.string.pages_no_visits_note,
+    PageMsg.DELETE_ALL_ASK_SHARED to R.string.pages_delete_all_ask_shared,
 )
 
 internal interface PageTexts {
@@ -519,6 +633,7 @@ internal object PageModel {
             e.startsWith("page_bad_chat") -> texts.text(PageMsg.ERROR_BAD_CHAT)
             e.startsWith("page_storage") -> texts.text(PageMsg.ERROR_STORAGE)
             e.startsWith("page_key_damaged") -> texts.text(PageMsg.ERROR_KEY_DAMAGED)
+            e.startsWith("page_shelf_full") -> texts.text(PageMsg.ERROR_SHELF_FULL)
             e.startsWith("item_queue_full") -> texts.text(PageMsg.ERROR_QUEUE_FULL)
             e.startsWith("item_space_full") -> texts.text(PageMsg.ERROR_ITEM_SPACE_FULL)
             e.startsWith("item_timeout") -> texts.text(PageMsg.ERROR_TIMEOUT)
@@ -587,10 +702,12 @@ internal object PageModel {
     /** One entry of the viewer's ⋮ menu (Report first on others; own gone pages offer New version and Delete). */
     data class PageMenuEntry(val id: Int, val label: Int)
 
-    fun pageMenu(own: Boolean, gone: Boolean, updates: Boolean): List<PageMenuEntry> {
+    fun pageMenu(own: Boolean, gone: Boolean, updates: Boolean, shared: Boolean = false): List<PageMenuEntry> {
         if (own) {
             if (!gone) {
                 val out = mutableListOf(PageMenuEntry(R.id.pages_pass_on, R.string.pages_pass_on))
+                out += if (shared) PageMenuEntry(R.id.pages_stop_publishing, R.string.pages_stop_publishing)
+                else PageMenuEntry(R.id.pages_publish_contacts, R.string.pages_publish_contacts)
                 if (updates) {
                     out += PageMenuEntry(R.id.pages_new_version, R.string.pages_new_version)
                     out += PageMenuEntry(R.id.pages_take_down, R.string.pages_take_down)
@@ -788,6 +905,7 @@ internal object PageModel {
         claimContact = optNonEmpty(row, "claim_contact"),
         blocked = row.optBoolean("blocked"),
         conflict = row.optBoolean("conflict"),
+        shared = row.optBoolean("shared"),
     )
 
     fun parseRead(result: JSONObject): PageRead {
@@ -836,6 +954,46 @@ internal object PageModel {
             version = result.optLong("version"), publishMs = result.optLong("publish_ms"),
             size = result.optInt("size"), htmlSha256 = result.optString("html_sha256"),
             header = decodeBase64(optNonEmpty(result, "header")), sent = sent, failed = failed,
+            pageRevision = result.optLong("page_revision"), shared = result.optBoolean("shared"),
+        )
+    }
+
+    fun parseShare(result: JSONObject): PageShare =
+        PageShare(shared = result.optBoolean("shared"), pageRevision = result.optLong("page_revision"))
+
+    fun parseVisit(result: JSONObject): PageVisit =
+        PageVisit(sent = result.optString("sent"), pageRevision = result.optLong("page_revision"))
+
+    fun parseShelf(result: JSONObject): PageShelf {
+        val entries = mutableListOf<PageShelfEntry>()
+        val rows = result.optJSONArray("pages") ?: JSONArray()
+        for (i in 0 until rows.length()) {
+            val row = rows.optJSONObject(i) ?: continue
+            entries += PageShelfEntry(
+                label = row.optString("label"),
+                title = PageHtml.cleanLine(row.optString("title"), 80),
+                version = row.optLong("version"),
+                publishMs = row.optLong("publish_ms"),
+                endMs = row.optLong("end_ms"),
+                gone = row.optBoolean("gone"),
+                have = row.optLong("have"),
+            )
+        }
+        val ask = result.optJSONObject("ask")?.let { a ->
+            PageShelfAsk(
+                label = if (a.has("label") && !a.isNull("label")) a.optString("label") else null,
+                askedMs = a.optLong("asked_ms"),
+                sent = a.optString("sent"),
+                percent = if (a.has("percent") && !a.isNull("percent")) a.optInt("percent") else null,
+                problem = optNonEmpty(a, "problem"),
+            )
+        }
+        return PageShelf(
+            contact = result.optString("contact"),
+            pageKey = optNonEmpty(result, "page_key"),
+            heardMs = if (result.has("heard_ms") && !result.isNull("heard_ms")) result.optLong("heard_ms") else null,
+            pages = entries,
+            ask = ask,
             pageRevision = result.optLong("page_revision"),
         )
     }
@@ -846,6 +1004,176 @@ internal object PageModel {
         htmlLimit = result.optInt("html_limit", HTML_LIMIT), blocks = result.optInt("blocks"),
         blocksLimit = result.optInt("blocks_limit", BLOCK_LIMIT),
     )
+
+    // E-148 V: a contact's published list (page_shelf), its rows, top line and opening.
+
+    const val ASK_NEARBY_MS = 20_000L
+    const val ASK_INTERNET_MS = 60_000L
+
+    fun askTimeoutMs(sent: String): Long = if (sent == "nearby") ASK_NEARBY_MS else ASK_INTERNET_MS
+
+    fun askExpired(ask: PageShelfAsk, nowMs: Long): Boolean = nowMs - ask.askedMs >= askTimeoutMs(ask.sent)
+
+    fun pageDay(ms: Long, times: NetworkTimes): String =
+        DateTimeFormatter.ofPattern("d MMMM", times.locale).withZone(times.zone).format(Instant.ofEpochMilli(ms))
+
+    /** The person's Pages row second line: empty when never heard, else the live count or "No pages for contacts". */
+    fun personPagesSummary(shelf: PageShelf?, texts: PageTexts): String? {
+        if (shelf == null || shelf.heardMs == null) return null
+        val live = shelf.pages.count { !it.gone }
+        return when {
+            live == 0 -> texts.text(PageMsg.PERSON_NO_PAGES)
+            live == 1 -> texts.text(PageMsg.PERSON_PAGE_ONE)
+            else -> texts.text(PageMsg.PERSON_PAGE_MANY, live)
+        }
+    }
+
+    /** The top line of "Pages by …" by time and the state of the open ask (20 s nearby, 60 s over the internet). */
+    fun shelfTopLine(shelf: PageShelf?, name: String, nowMs: Long, times: NetworkTimes, texts: PageTexts): PageShelfTop {
+        if (shelf == null) return PageShelfTop(texts.text(PageMsg.ASKING, name), false)
+        val clock = PageClock(times, nowMs)
+        val ask = shelf.ask
+        if (ask != null && ask.problem == null && !askExpired(ask, nowMs)) {
+            return PageShelfTop(texts.text(PageMsg.ASKING, name), false)
+        }
+        val heard = shelf.heardMs
+        if (heard != null) {
+            return if (ask != null && ask.problem == null) {
+                PageShelfTop(texts.text(PageMsg.NO_ANSWER_HEARD, name, clock.dayTime(heard)), true)
+            } else {
+                PageShelfTop(texts.text(PageMsg.NEWEST_AS_OF, clock.topStamp(heard)), false)
+            }
+        }
+        return PageShelfTop(texts.text(PageMsg.NO_ANSWER, name), true)
+    }
+
+    fun shelfProblemText(shelf: PageShelf?, name: String, texts: PageTexts): String? =
+        when (shelf?.ask?.problem) {
+            "space_full" -> texts.text(PageMsg.ERROR_SPACE_FULL)
+            "future" -> texts.text(PageMsg.STATUS_FUTURE)
+            "damaged" -> texts.text(PageMsg.ERROR_BAD_HEADER)
+            "not_published" -> texts.text(PageMsg.NO_LONGER_PUBLISHES, name)
+            else -> null
+        }
+
+    fun shelfEmptyText(shelf: PageShelf?, name: String, texts: PageTexts): String? =
+        if (shelf != null && shelf.heardMs != null && shelf.pages.isEmpty()) texts.text(PageMsg.EMPTY_SHELF, name) else null
+
+    private fun shelfRowStatus(row: PageShelfEntry, ask: PageShelfAsk?, name: String, texts: PageTexts): String? {
+        if (row.gone) return texts.text(PageMsg.TAKEN_DOWN)
+        val active = ask?.takeIf { it.problem == null && it.label == row.label }
+        if (active != null) {
+            if (active.sent == "waiting") return texts.text(PageMsg.WAITING_PHONE, name)
+            val percent = active.percent
+            if (percent != null) return texts.text(PageMsg.LOADING, percent.coerceIn(0, 100))
+            return texts.text(PageMsg.WAITING_PHONE, name)
+        }
+        if (row.have >= row.version) return null
+        return if (row.have <= 0) texts.text(PageMsg.NOT_HERE) else texts.text(PageMsg.ROW_NEW_VERSION)
+    }
+
+    fun shelfRows(shelf: PageShelf?, name: String, nowMs: Long, times: NetworkTimes, texts: PageTexts): List<PageShelfRowView> {
+        if (shelf == null) return emptyList()
+        val clock = PageClock(times, nowMs)
+        return shelf.pages.map { row ->
+            PageShelfRowView(
+                row = row,
+                title = PageHtml.cleanLine(row.title, 80).ifEmpty { texts.text(PageMsg.PAGE_WORD) },
+                dateLine = texts.text(PageMsg.PUBLISHED_DAY, clock.day(row.publishMs)),
+                statusLine = shelfRowStatus(row, shelf.ask, name, texts),
+            )
+        }
+    }
+
+    /**
+     * Opening a row of the list: the newest copy opens at once; an older copy opens at once with the "newer version,
+     * not here yet" line and asks for the newest in the background; a page not here asks and waits to open by itself.
+     */
+    fun shelfTap(row: PageShelfEntry, shelf: PageShelf?, nowMs: Long, times: NetworkTimes, texts: PageTexts): PageShelfOpen {
+        val clock = PageClock(times, nowMs)
+        val published = texts.text(PageMsg.PUBLISHED_DAY, clock.day(row.publishMs))
+        val heard = shelf?.heardMs
+        val newestLine = if (heard != null) {
+            texts.text(PageMsg.VIEWER_NEWEST_AS_OF, published, clock.topStamp(heard))
+        } else published
+        return when {
+            row.gone -> PageShelfOpen(open = true, ask = false, dateLine = newestLine)
+            row.have >= row.version -> PageShelfOpen(open = true, ask = false, dateLine = newestLine)
+            row.have > 0 -> PageShelfOpen(open = true, ask = true,
+                dateLine = texts.text(PageMsg.VIEWER_OLDER_NOT_HERE, published))
+            else -> PageShelfOpen(open = false, ask = true, dateLine = newestLine, waitForArrival = true)
+        }
+    }
+
+    /** A page that had to be loaded opens by itself only while its list screen is open (in front) and the copy is here. */
+    fun shelfAutoOpen(shelf: PageShelf?, pendingLabel: String?, front: Boolean): PageShelfEntry? {
+        if (!front || pendingLabel == null || shelf == null) return null
+        val row = shelf.pages.firstOrNull { it.label == pendingLabel } ?: return null
+        if (row.gone || row.have <= 0) return null
+        return row
+    }
+
+    // Settings → Pages → Your pages and the editor's share wording.
+
+    fun ownPageStatus(gone: Boolean, shared: Boolean, texts: PageTexts): String = when {
+        gone -> texts.text(PageMsg.STATUS_TAKEN_DOWN)
+        shared -> texts.text(PageMsg.FOR_ALL_CONTACTS)
+        else -> texts.text(PageMsg.ONLY_IN_CHATS)
+    }
+
+    fun ownPageLine(publishMs: Long, gone: Boolean, shared: Boolean, texts: PageTexts,
+                    locale: Locale = Locale.getDefault(), zone: ZoneId = ZoneId.systemDefault()): String {
+        val day = DateTimeFormatter.ofPattern("d MMMM", locale).withZone(zone).format(Instant.ofEpochMilli(publishMs))
+        return texts.text(PageMsg.PUBLISHED_DAY, day) + " · " + ownPageStatus(gone, shared, texts)
+    }
+
+    fun deleteAllAsk(anyShared: Boolean, texts: PageTexts): String =
+        texts.text(if (anyShared) PageMsg.DELETE_ALL_ASK_SHARED else PageMsg.DELETE_ALL_ASK)
+
+    fun editorUi(fromChat: Boolean, newVersion: Boolean, shared: Boolean, texts: PageTexts): PageEditorUi = when {
+        newVersion -> PageEditorUi(
+            kind = PageEditorKind.NEW_VERSION,
+            showShareSwitch = false,
+            shareDefault = shared,
+            shareLabel = null,
+            note = "",
+            extraNote = null,
+            previewButton = texts.text(PageMsg.SAVE_NEW_VERSION),
+            newVersionNote = texts.text(PageMsg.NEW_VERSION_NOTE) +
+                if (shared) " " + texts.text(PageMsg.SHARED_VERSION_NOTE) else "",
+        )
+        fromChat -> PageEditorUi(
+            kind = PageEditorKind.NEW_FROM_CHAT,
+            showShareSwitch = true,
+            shareDefault = false,
+            shareLabel = texts.text(PageMsg.ALSO_PUBLISH),
+            note = texts.text(PageMsg.SHARE_NOTE),
+            extraNote = null,
+            previewButton = texts.text(PageMsg.SEND),
+            newVersionNote = null,
+        )
+        else -> PageEditorUi(
+            kind = PageEditorKind.NEW_WITHOUT_CHAT,
+            showShareSwitch = false,
+            shareDefault = true,
+            shareLabel = null,
+            note = texts.text(PageMsg.SHARE_NOTE),
+            extraNote = texts.text(PageMsg.NO_CHAT_NOTE),
+            previewButton = texts.text(PageMsg.PUBLISH),
+            newVersionNote = null,
+        )
+    }
+
+    /** Local date and time words for the published list screens (E-148 V). */
+    internal class PageClock(private val times: NetworkTimes, private val nowMs: Long) {
+        private val dayFormat = DateTimeFormatter.ofPattern("d MMMM", times.locale).withZone(times.zone)
+        private val timeFormat = DateTimeFormatter.ofPattern(if (times.is24Hour) "H:mm" else "h:mm a", times.locale).withZone(times.zone)
+        private fun date(ms: Long) = Instant.ofEpochMilli(ms).atZone(times.zone).toLocalDate()
+        fun day(ms: Long): String = dayFormat.format(Instant.ofEpochMilli(ms))
+        fun time(ms: Long): String = timeFormat.format(Instant.ofEpochMilli(ms))
+        fun dayTime(ms: Long): String = day(ms) + ", " + time(ms)
+        fun topStamp(ms: Long): String = if (date(ms) == date(nowMs)) time(ms) else dayTime(ms)
+    }
 
     /** An own page's line uses the photo words, over the internet too; a group page that reached some says how many. */
     fun pageItemToPhotoForStatus(item: PageItem): PhotoItem = PhotoItem(

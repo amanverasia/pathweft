@@ -3469,11 +3469,36 @@ fn direct_facts_map_every_field() {
             .internet_chat
     );
     let _ = fs::remove_dir_all(&off);
-    // No `direct` object, or no network at all: no facts.
+    // No `direct` object, or no network at all: no facts (so the direct test stays off
+    // on older phones), but the top-level Wi-Fi report still feeds loading ahead.
     let plain = direct_report(|v| {
         v.as_object_mut().unwrap().remove("direct");
+        v["wifi"] = serde_json::json!(true);
+        v["metered"] = serde_json::json!(false);
+        v["cellular"] = serde_json::json!(false);
     });
     assert!(internet::direct_facts(Some(&plain), &dir).is_none());
+    assert!(plain.unmetered_wifi());
+    let old_metered = direct_report(|v| {
+        v.as_object_mut().unwrap().remove("direct");
+        v["wifi"] = serde_json::json!(true);
+        v["metered"] = serde_json::json!(true);
+        v["cellular"] = serde_json::json!(false);
+    });
+    assert!(!old_metered.unmetered_wifi());
+    let old_mobile = direct_report(|v| {
+        v.as_object_mut().unwrap().remove("direct");
+        v["wifi"] = serde_json::json!(false);
+        v["metered"] = serde_json::json!(false);
+    });
+    assert!(!old_mobile.unmetered_wifi());
+    assert!(!base.unmetered_wifi(), "mobile data is not unmetered Wi-Fi");
+    let wifi_unmetered = direct_report(|v| {
+        v["cellular"] = serde_json::json!(false);
+        v["metered"] = serde_json::json!(false);
+        v["direct"]["wifi"] = serde_json::json!(true);
+    });
+    assert!(wifi_unmetered.unmetered_wifi());
     assert!(internet::direct_facts(None, &dir).is_none());
     // An unreadable policy counts as the default, which allows nothing:
     // a directory where the settings file belongs cannot be read.

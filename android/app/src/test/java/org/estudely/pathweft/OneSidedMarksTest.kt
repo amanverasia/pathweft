@@ -45,7 +45,7 @@ class OneSidedMarksTest {
             id = id, known = PersonInput.Known(key, "Ravi", blocked = false), running = false,
             nowMs = 0L, times = times, oneSided = true,
         )
-        val screen = PersonModel.build(input, PersonXmlTexts)
+        val screen = PersonModel.build(input, PersonXmlTexts, PageXmlTexts)
         val note = screen.items.filterIsInstance<PersonItem.Note>().single { it.key == "one_sided" }
         assertEquals("One-sided until they scan you", note.text)
         assertEquals(PersonTone.ATTENTION, note.tone)

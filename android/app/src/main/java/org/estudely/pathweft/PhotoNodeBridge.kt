@@ -186,12 +186,16 @@ internal object PhotoNodeBridge : PhotoNode {
         return answer.optString("id").takeIf { it.isNotEmpty() }
     }
 
-    override fun listPhotos(peerId: String, group: Boolean, start: Int, limit: Int): List<PhotoItem>? {
+    override fun listPhotos(peerId: String, group: Boolean, start: Int, limit: Int): List<PhotoItem>? =
+        photoBatch(peerId, group, start, limit)?.items
+
+    override fun photoBatch(peerId: String, group: Boolean, start: Int, limit: Int): ChatItemBatch<PhotoItem>? {
         if (!mayCall()) return null
         val payload = chatField(peerId, group).put("start", start).put("limit", limit.coerceIn(1, 100))
         val answer = call(PhotoCommands.LIST, payload) ?: return null // point 3: failure is null, never an empty list
-        if (answer.has("total")) totals = totals + ((if (group) "g:" else "p:") + peerId to answer.optInt("total"))
-        val rows = answer.optJSONArray("items") ?: return emptyList()
+        val total = if (answer.has("total")) answer.optInt("total") else -1
+        if (answer.has("total")) totals = totals + ((if (group) "g:" else "p:") + peerId to total)
+        val rows = answer.optJSONArray("items") ?: return ChatItemBatch(emptyList(), 0, total)
         val items = mutableListOf<PhotoItem>()
         val internetOn = PhotoModel.netMode(NodeController.internet) == PhotoModel.PhotoNet.ONLINE
         for (index in 0 until rows.length()) {
@@ -199,7 +203,7 @@ internal object PhotoNodeBridge : PhotoNode {
             if (!isPhotoItemRow(row)) continue
             items += PhotoModel.parseRow(row, peerId, internetOn)
         }
-        return items.asReversed()
+        return ChatItemBatch(items.asReversed(), rows.length(), total)
     }
 
     override fun totalPhotos(peerId: String, group: Boolean): Int =

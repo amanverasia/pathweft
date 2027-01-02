@@ -437,6 +437,7 @@ impl State {
             out.offer_soon.contains(&row.wire_item_id)
         };
         if let crate::items::StoredMeta::Page { page_key, .. } = &row.meta
+            && !row.meta.is_visit()
             && (store_ref.attempts < CLAIM_WITH_OFFERS || heard)
         {
             self.send_page_claim_with_offer(peer, *page_key).await;
@@ -454,8 +455,11 @@ impl State {
         let photos = self.store_out.lock().unwrap().store;
         let items_body = Arc::clone(&self.items);
         let items_save = Arc::clone(&self.items);
+        let items_drop = Arc::clone(&self.items);
         let runtime = Arc::clone(&self.store_out);
         let store_in = Arc::clone(&self.store_in);
+        let ahead = row.ahead;
+        let state = self.pages_self.get().and_then(std::sync::Weak::upgrade);
         let (wire, piece_count, logical, recipient) = (
             row.wire_item_id,
             row.piece_count,
@@ -474,6 +478,28 @@ impl State {
                     arrived.notify_one();
                     release.notified().await;
                 }
+            }
+            let unmetered = state
+                .as_ref()
+                .is_some_and(|state| state.page_on_unmetered_wifi());
+            if ahead && !unmetered {
+                // Loading ahead over the internet needs unmetered Wi-Fi right before the
+                // upload; otherwise the ahead item goes at once and the visitor tries again.
+                let result = tokio::task::spawn_blocking(move || {
+                    items_drop.mark_outgoing(
+                        logical,
+                        recipient,
+                        OutgoingState::Failed(OutgoingFailReason::Refused),
+                        None,
+                    )
+                })
+                .await;
+                if save_io_error(&result) {
+                    hold_store_work(&runtime, &store_in);
+                } else if let Some(state) = &state {
+                    state.item_wake();
+                }
+                return;
             }
             let body = tokio::task::spawn_blocking(move || -> crate::items::ItemResult<Vec<u8>> {
                 let mut body = Vec::new();
@@ -841,10 +867,15 @@ impl State {
                 }
                 match row.store {
                     None => {
-                        let skipped = out
-                            .no_nearby
-                            .get(&(row.recipient, row.group_id))
-                            .is_none_or(|at| at.elapsed() < threshold);
+                        // A visit item asked for over the internet starts its stored copy at
+                        // once, without the 20 s wait for a nearby route.
+                        let skipped = if row.meta.is_visit() {
+                            false
+                        } else {
+                            out.no_nearby
+                                .get(&(row.recipient, row.group_id))
+                                .is_none_or(|at| at.elapsed() < threshold)
+                        };
                         if skipped {
                             continue;
                         }
@@ -949,6 +980,10 @@ impl State {
             }
             match row.store {
                 None => {
+                    if row.meta.is_visit() {
+                        add(Duration::ZERO);
+                        continue;
+                    }
                     let elapsed = out
                         .no_nearby
                         .get(&(row.recipient, row.group_id))

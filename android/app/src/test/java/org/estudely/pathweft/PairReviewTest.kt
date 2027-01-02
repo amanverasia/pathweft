@@ -345,7 +345,7 @@ class PairReviewTest {
             id = contact, known = PersonInput.Known(key, "Ravi", false), running = false, nowMs = 0L, times = times,
             finishing = true, waitingForPhone = true,
         )
-        val page = PersonModel.build(input, PersonXmlTexts)
+        val page = PersonModel.build(input, PersonXmlTexts, PageXmlTexts)
         assertEquals("Finishing…", page.items.filterIsInstance<PersonItem.Note>().single { it.key == "finishing" }.text)
         assertEquals("Waiting for \u2068Ravi\u2069’s phone",
             page.items.filterIsInstance<PersonItem.Note>().single { it.key == "waiting_for_phone" }.text)

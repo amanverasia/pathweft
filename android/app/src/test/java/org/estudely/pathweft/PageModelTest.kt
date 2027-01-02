@@ -750,12 +750,16 @@ class PageModelTest {
             PageModel.pageMenu(own = false, gone = true, updates = true).map { it.id },
         )
         assertEquals(
-            listOf(R.id.pages_pass_on, R.id.pages_new_version, R.id.pages_take_down),
+            listOf(R.id.pages_pass_on, R.id.pages_publish_contacts, R.id.pages_new_version, R.id.pages_take_down),
             PageModel.pageMenu(own = true, gone = false, updates = true).map { it.id },
         )
         assertEquals(
+            listOf(R.id.pages_pass_on, R.id.pages_stop_publishing, R.id.pages_new_version, R.id.pages_take_down),
+            PageModel.pageMenu(own = true, gone = false, updates = true, shared = true).map { it.id },
+        )
+        assertEquals(
             listOf(R.id.pages_new_version, R.id.pages_delete),
-            PageModel.pageMenu(own = true, gone = true, updates = true).map { it.id },
+            PageModel.pageMenu(own = true, gone = true, updates = true, shared = true).map { it.id },
         )
         assertEquals(
             listOf(R.id.pages_delete),
@@ -899,6 +903,424 @@ class PageModelTest {
         assertEquals(first.version, third.version)
         assertTrue(third.failed.isEmpty())
         assertTrue(fake.listChatPages("ali", false)!!.all { it.gone })
+    }
+
+    // E-148 V: visiting a contact's pages (contract "V").
+
+    @Test fun theNewVTextsAreWordForWord() {
+        val expected = mapOf(
+            "pages_person_pages" to "Pages",
+            "pages_person_page_one" to "1 page",
+            "pages_person_page_many" to "%1\$d pages",
+            "pages_person_no_pages" to "No pages for contacts",
+            "pages_by_title" to "Pages by %1\$s",
+            "pages_asking" to "Asking %1\$s’s phone…",
+            "pages_newest_as_of" to "Newest as of %1\$s.",
+            "pages_no_answer" to "%1\$s’s phone doesn’t answer. It may be off, paused or out of reach.",
+            "pages_no_answer_heard" to "%1\$s’s phone doesn’t answer. It may be off, paused or out of reach. This is from %2\$s. Pathweft asks again when it hears from %1\$s.",
+            "pages_ask_again" to "Ask again",
+            "pages_published_day" to "Published %1\$s",
+            "pages_not_here" to "not on this phone yet",
+            "pages_row_new_version" to "new version",
+            "pages_waiting_phone" to "waiting for %1\$s’s phone",
+            "pages_loading" to "loading %1\$d%%",
+            "pages_empty_shelf" to "%1\$s has no pages for contacts.",
+            "pages_no_longer_publishes" to "%1\$s no longer publishes this page.",
+            "pages_viewer_newest_as_of" to "%1\$s · newest as of %2\$s",
+            "pages_viewer_older_not_here" to "%1\$s · there is a newer version, not here yet",
+            "pages_also_publish" to "Also publish for all my contacts",
+            "pages_share_note" to "Every contact can open it from your name, also people you add later. They can pass it on.",
+            "pages_no_chat_note" to "Your contacts’ phones load it ahead of time, when they are near you or when you are both on Wi-Fi. Until then your phone has to be on when they open it.",
+            "pages_publish" to "Publish",
+            "pages_shared_version_note" to "Your contacts’ phones load it ahead of time, or when they open it.",
+            "pages_publish_contacts" to "Publish for my contacts",
+            "pages_stop_publishing" to "Stop publishing",
+            "pages_stop_publishing_title" to "Stop publishing this page?",
+            "pages_stop_publishing_body" to "Your contacts can no longer open it from your name. Copies they only got that way are removed when their phones next hear from yours. Copies you sent in chats stay.",
+            "pages_your_pages" to "Your pages",
+            "pages_for_all_contacts" to "For all contacts",
+            "pages_only_in_chats" to "Only in chats",
+            "pages_status_taken_down" to "Taken down",
+            "pages_no_visits_note" to "Pathweft doesn’t show who opened your pages.",
+            "pages_delete_all_ask_shared" to "Delete all pages on this phone? They stay on other phones and in the network. Your contacts can then no longer open them.",
+            "pages_error_shelf_full" to "You can publish 8 pages at a time. Stop publishing one first.",
+        )
+        for ((name, text) in expected) assertEquals(name, text, PageXmlTexts.raw(name))
+        assertEquals("Pages by Meera", texts.text(PageMsg.BY_TITLE, "Meera"))
+        assertEquals("Asking Meera’s phone…", PageModel.shelfTopLine(null, "Meera", 0, times(),
+            texts).text)
+    }
+
+    private fun times(zone: java.time.ZoneId = java.time.ZoneOffset.UTC, is24: Boolean = true) =
+        NetworkTimes(zone, Locale.ENGLISH, is24)
+    private fun at(text: String) = java.time.Instant.parse(text).toEpochMilli()
+    private fun entry(label: String = "", title: String = "Hello", version: Long = 1, publishMs: Long = 1_798_761_600_000L,
+                      endMs: Long = 0, gone: Boolean = false, have: Long = 0) =
+        PageShelfEntry(label, title, version, publishMs, endMs, gone, have)
+    private fun shelf(pages: List<PageShelfEntry> = emptyList(), heardMs: Long? = null,
+                      ask: PageShelfAsk? = null, key: String? = "a".repeat(64)) =
+        PageShelf("meera", key, heardMs, pages, ask, 7)
+
+    @Test fun fakeNodeFollowsTheVContractFieldsAndLimits() {
+        val fake = FakePageNode()
+        val html = "<p>Hello</p>".toByteArray()
+        // page_publish: share absent starts false; shared in result.
+        val firstRaw = fake.answer("page_publish", JSONObject().put("title", "One").put("html", "PHA+SGk8L3A+"))
+            .getJSONObject("result")
+        assertTrue(firstRaw.has("shared"))
+        assertFalse(firstRaw.getBoolean("shared"))
+        val label = firstRaw.getString("label")
+        assertTrue(rawKeys(firstRaw).containsAll(setOf("page_key", "label", "version", "publish_ms", "size",
+            "html_sha256", "header", "sent", "failed", "page_revision", "shared")))
+        // page_share on/off and its fields.
+        val shareRaw = fake.answer("page_share", JSONObject().put("label", label).put("on", true)).getJSONObject("result")
+        assertEquals(setOf("shared", "page_revision"), rawKeys(shareRaw))
+        assertTrue(shareRaw.getBoolean("shared"))
+        val after = fake.share(label, false)!!
+        assertFalse(after.shared)
+        assertTrue(after.pageRevision >= shareRaw.getLong("page_revision"))
+        // page_publish share absent keeps the mark; share=true marks; share=false unmarks.
+        fake.share(label, true)
+        val kept = fake.publish(label, "One", "", 0, html, null, false)!!
+        assertTrue("absent keeps", kept.shared)
+        val unmarked = fake.publish(label, "One", "", 0, html, null, false, share = false)!!
+        assertFalse(unmarked.shared)
+        val marked = fake.publish(label, "One", "", 0, html, null, false, share = true)!!
+        assertTrue(marked.shared)
+        // page_list own rows carry shared; other authors' rows do not.
+        val rawList = fake.answer("page_list", JSONObject()).getJSONObject("result")
+        val ownRow = (0 until rawList.getJSONArray("pages").length()).map { rawList.getJSONArray("pages").getJSONObject(it) }
+            .first { it.getBoolean("own") }
+        assertTrue(ownRow.has("shared") && ownRow.getBoolean("shared"))
+        val receivedKey = "b".repeat(32)
+        fake.seedReceived("ali", false, receivedKey, "", "Other", "Bob", html, authorId = "ali")
+        val rawList2 = fake.answer("page_list", JSONObject()).getJSONObject("result")
+        val otherRow = (0 until rawList2.getJSONArray("pages").length()).map { rawList2.getJSONArray("pages").getJSONObject(it) }
+            .first { !it.getBoolean("own") }
+        assertFalse("only own rows carry shared", otherRow.has("shared"))
+        // page_share errors.
+        assertNull(fake.share("missing", true))
+        assertEquals("page_not_found", fake.lastError()!!.substringBefore(":"))
+        val gonePage = fake.publish("gonelabel", "Gone", "", 0, html, null, false)!!
+        fake.takeDown(gonePage.label)
+        assertNull(fake.share(gonePage.label, true))
+        assertEquals("page_gone", fake.lastError()!!.substringBefore(":"))
+        assertNull(fake.share("Bad", true))
+        assertEquals("page_bad_label", fake.lastError()!!.substringBefore(":"))
+        // Eighth page can be shared; ninth refused page_shelf_full and nothing is saved.
+        val made = mutableListOf<String>()
+        made += label
+        for (i in 1..7) {
+            val p = fake.publish("s$i", "Shared $i", "", 0, html, null, false, share = true)!!
+            made += p.label
+        }
+        assertEquals(8, fake.ownPages()!!.count { it.shared && !it.gone })
+        val ninth = fake.publish("s8", "Ninth", "", 0, html, null, false, share = true)
+        assertNull(ninth)
+        assertEquals("page_shelf_full", fake.lastError()!!.substringBefore(":"))
+        assertNull(fake.read(fake.ownPages()!!.first().pageKey, "s8")?.takeIf { it.present })
+        val unshared = fake.publish("s9", "Ninth two", "", 0, html, null, false, share = false)!!
+        assertNull(fake.share(unshared.label, true))
+        assertEquals("page_shelf_full", fake.lastError()!!.substringBefore(":"))
+        assertFalse(fake.ownPages()!!.first { it.label == unshared.label }.shared)
+        // page_shelf fields: never heard has no heard_ms, no ask; rows have exactly the contract fields.
+        val key = "d4".repeat(32)
+        fake.seedShelf("meera", key, listOf(FakePageNode.FakeShelfPage("", "Garden", 2, 1000, 0, false)), heardMs = null)
+        val shelfRaw = fake.answer("page_shelf", JSONObject().put("contact", "meera")).getJSONObject("result")
+        assertEquals("meera", shelfRaw.getString("contact"))
+        assertEquals(key, shelfRaw.getString("page_key"))
+        assertFalse(shelfRaw.has("heard_ms"))
+        assertFalse(shelfRaw.has("ask"))
+        assertEquals(setOf("contact", "page_key", "pages", "page_revision"), rawKeys(shelfRaw))
+        val rawRow = shelfRaw.getJSONArray("pages").getJSONObject(0)
+        assertEquals(setOf("label", "title", "version", "publish_ms", "end_ms", "gone", "have"), rawKeys(rawRow))
+        assertEquals(0L, rawRow.getLong("have"))
+        // Store one copy here: have is its version.
+        fake.seedReceived("meera", false, key, "", "Garden", "Meera", html, authorId = "meera", version = 2)
+        assertEquals(2L, fake.shelf("meera")!!.pages.single().have)
+        // heard_ms included when heard.
+        fake.setShelfHeard("meera", 12345L)
+        assertEquals(12345L, fake.shelf("meera")!!.heardMs)
+        // page_visit: sent nearby / internet / waiting / fresh; result fields.
+        fake.nearby = true
+        val listVisit = fake.answer("page_visit", JSONObject().put("contact", "meera")).getJSONObject("result")
+        assertEquals(setOf("sent", "page_revision"), rawKeys(listVisit))
+        assertEquals("nearby", listVisit.getString("sent"))
+        val rawShelfAsk = fake.answer("page_shelf", JSONObject().put("contact", "meera")).getJSONObject("result")
+        val rawAsk = rawShelfAsk.getJSONObject("ask")
+        assertEquals(setOf("asked_ms", "sent"), rawKeys(rawAsk))
+        assertFalse(rawAsk.has("label"))
+        assertFalse(rawAsk.has("percent"))
+        assertFalse(rawAsk.has("problem"))
+        fake.nearby = false
+        fake.shelfInternet = true
+        assertEquals("internet", fake.visit("meera", "")!!.sent)
+        fake.shelfInternet = false
+        fake.setShelfAsk("meera", null)
+        assertEquals("waiting", fake.visit("meera", "")!!.sent)
+        assertEquals("fresh", fake.visit("meera", "")!!.sent)
+        // A tap on a label no longer published sets problem not_published; a list ask does not replace a page ask.
+        fake.setShelfPages("meera", listOf(FakePageNode.FakeShelfPage("", "Garden", 2, 1000)))
+        val missing = fake.visit("meera", "gone")!!
+        assertEquals("waiting", missing.sent)
+        val problemRaw = fake.answer("page_shelf", JSONObject().put("contact", "meera")).getJSONObject("result")
+            .getJSONObject("ask")
+        assertEquals("gone", problemRaw.getString("label"))
+        assertEquals("not_published", problemRaw.getString("problem"))
+        fake.seedShelf("meera", key, listOf(FakePageNode.FakeShelfPage("", "Garden", 2, 1000)),
+            heardMs = 12345L, ask = PageShelfAsk("", 999L, "nearby", 40, "damaged"))
+        val fullAsk = fake.answer("page_shelf", JSONObject().put("contact", "meera"))
+            .getJSONObject("result").getJSONObject("ask")
+        assertEquals(setOf("label", "asked_ms", "sent", "percent", "problem"), rawKeys(fullAsk))
+        assertEquals("", fullAsk.getString("label"))
+        assertEquals(40, fullAsk.getInt("percent"))
+        assertEquals("damaged", fullAsk.getString("problem"))
+        assertEquals(PageShelfAsk("", 999L, "nearby", 40, "damaged"), fake.shelf("meera")!!.ask)
+        // page_bad_chat for a blocked contact and a contact the node does not know.
+        fake.blockContact("blocked")
+        assertNull(fake.shelf("blocked"))
+        assertEquals("page_bad_chat", fake.lastError()!!.substringBefore(":"))
+        assertNull(fake.visit("blocked", null))
+        assertEquals("page_bad_chat", fake.lastError()!!.substringBefore(":"))
+        fake.knownContacts = mutableSetOf("meera")
+        assertNull(fake.visit("stranger", null))
+        assertEquals("page_bad_chat", fake.lastError()!!.substringBefore(":"))
+    }
+
+    private fun rawKeys(obj: JSONObject): Set<String> = obj.keys().asSequence().toSet()
+
+    @Test fun everyProblemAndTheNewShelfErrorHaveTheirExactText() {
+        val problems = mapOf(
+            "space_full" to "Page space is full. Delete pages in Settings.",
+            "future" to "This page says it was made in the future. Check your phone’s clock.",
+            "damaged" to "This page is damaged and cannot be opened.",
+            "not_published" to "Meera no longer publishes this page.",
+        )
+        for ((problem, expected) in problems) {
+            val s = shelf(ask = PageShelfAsk("walk", 1000L, "waiting", problem = problem))
+            assertEquals(problem, expected, PageModel.shelfProblemText(s, "Meera", texts))
+        }
+        assertNull(PageModel.shelfProblemText(shelf(), "Meera", texts))
+        assertEquals("You can publish 8 pages at a time. Stop publishing one first.",
+            PageModel.errorText("page_shelf_full: eight pages", texts))
+        for ((code, expected) in mapOf(
+            "page_bad_chat: x" to "This chat is not available for pages.",
+            "page_blocked: x" to "You blocked this author’s pages.",
+            "page_not_found: x" to "This page is not on this phone.",
+            "page_not_own: x" to "You can only change pages you made.",
+            "page_gone: x" to "This page was taken down by its author.",
+        )) assertEquals(code, expected, PageModel.errorText(code, texts))
+    }
+
+    @Test fun shelfTopLineFollowsTheTimeNearbyInternetAndNeverHeard() {
+        val t = times()
+        // Asking nearby 20 s, over the internet 60 s.
+        val heardBase = shelf(heardMs = at("2027-01-02T14:10:00Z"))
+        val now = at("2027-01-02T14:20:00Z")
+        val nearbyAsk = PageShelfAsk(null, now - 19_999, "nearby")
+        assertEquals("Asking Meera’s phone…", PageModel.shelfTopLine(heardBase.copy(ask = nearbyAsk), "Meera", now, t, texts).text)
+        assertFalse(PageModel.shelfTopLine(heardBase.copy(ask = nearbyAsk), "Meera", now, t, texts).askAgain)
+        val nearbyOver = heardBase.copy(ask = nearbyAsk.copy(askedMs = now - 20_000))
+        val expired = PageModel.shelfTopLine(nearbyOver, "Meera", now, t, texts)
+        assertEquals("Meera’s phone doesn’t answer. It may be off, paused or out of reach. This is from 2 January, 14:10. Pathweft asks again when it hears from Meera.", expired.text)
+        assertTrue(expired.askAgain)
+        val internetAsk = PageShelfAsk(null, now - 59_999, "internet")
+        assertEquals("Asking Meera’s phone…", PageModel.shelfTopLine(heardBase.copy(ask = internetAsk), "Meera", now, t, texts).text)
+        assertTrue(PageModel.shelfTopLine(heardBase.copy(ask = internetAsk.copy(askedMs = now - 60_000)), "Meera", now, t, texts).askAgain)
+        // Newest as of: time today, with date if not today.
+        val newest = PageModel.shelfTopLine(heardBase, "Meera", now, t, texts)
+        assertEquals("Newest as of 14:10.", newest.text)
+        assertFalse(newest.askAgain)
+        val yesterday = at("2027-01-04T20:00:00Z")
+        val older = shelf(heardMs = at("2027-01-03T14:10:00Z"))
+        assertEquals("Newest as of 3 January, 14:10.", PageModel.shelfTopLine(older, "Meera", yesterday, t, texts).text)
+        // Never heard: without the third sentence, also after the timeout.
+        val neverExpired = shelf(heardMs = null, ask = PageShelfAsk(null, now - 20_000, "nearby"))
+        val never = PageModel.shelfTopLine(neverExpired, "Meera", now, t, texts)
+        assertEquals("Meera’s phone doesn’t answer. It may be off, paused or out of reach.", never.text)
+        assertTrue(never.askAgain)
+        assertEquals("Meera’s phone doesn’t answer. It may be off, paused or out of reach.",
+            PageModel.shelfTopLine(shelf(heardMs = null), "Meera", now, t, texts).text)
+        // A problem is not "Asking" any more; the newest line stays above it.
+        val withProblem = shelf(heardMs = at("2027-01-02T14:10:00Z"),
+            ask = PageShelfAsk("walk", now - 1_000, "waiting", problem = "not_published"))
+        assertEquals("Newest as of 14:10.", PageModel.shelfTopLine(withProblem, "Meera", now, t, texts).text)
+        // 12-hour clock.
+        val twelve = PageModel.shelfTopLine(shelf(heardMs = at("2027-01-02T14:10:00Z")), "Meera", now,
+            NetworkTimes(java.time.ZoneOffset.UTC, Locale.ENGLISH, is24Hour = false), texts)
+        assertEquals("Newest as of 2:10 PM.", twelve.text)
+    }
+
+    @Test fun shelfRowsShowEveryStateToItsExactText() {
+        val now = at("2027-01-04T10:00:00Z")
+        val t = times()
+        val published = at("2027-01-02T09:00:00Z")
+        val pages = listOf(
+            entry("", "Newest", 2, published, have = 2),
+            entry("a", "Missing", 1, published, have = 0),
+            entry("b", "Newer", 2, published, have = 1),
+            entry("c", "Gone", 1, published, gone = true, have = 1),
+            entry("d", "Waiting", 1, published, have = 0),
+            entry("e", "Loading", 1, published, have = 0),
+        )
+        val loaded = shelf(pages, heardMs = now, ask = PageShelfAsk("d", now, "waiting"))
+        var rows = PageModel.shelfRows(loaded, "Meera", now, t, texts)
+        assertEquals("Published 2 January", rows[0].dateLine)
+        assertNull("newest here has nothing more", rows[0].statusLine)
+        assertEquals("not on this phone yet", rows[1].statusLine)
+        assertEquals("new version", rows[2].statusLine)
+        assertEquals("Taken down by its author.", rows[3].statusLine)
+        assertEquals("waiting for Meera’s phone", rows[4].statusLine)
+        assertEquals("not on this phone yet", rows[5].statusLine)
+        rows = PageModel.shelfRows(loaded.copy(ask = PageShelfAsk("e", now, "nearby", percent = 40)), "Meera", now, t, texts)
+        assertEquals("loading 40%", rows[5].statusLine)
+        rows = PageModel.shelfRows(loaded.copy(ask = PageShelfAsk("e", now, "nearby", percent = 140)), "Meera", now, t, texts)
+        assertEquals("loading 100%", rows[5].statusLine)
+        assertEquals("Meera has no pages for contacts.",
+            PageModel.shelfEmptyText(shelf(emptyList(), heardMs = now), "Meera", texts))
+        assertNull(PageModel.shelfEmptyText(shelf(emptyList(), heardMs = null), "Meera", texts))
+        assertNull(PageModel.shelfEmptyText(loaded, "Meera", texts))
+        // Title is cleaned for the native row.
+        assertEquals("Hello", PageModel.shelfRows(shelf(listOf(entry(title = "  Hello \n"))), "Meera", now, t, texts).single().title)
+    }
+
+    @Test fun openingTheNewestOlderOrNotHereCopyFollowsTheRule() {
+        val now = at("2027-01-04T10:00:00Z")
+        val t = times()
+        val published = at("2027-01-02T09:00:00Z")
+        val s = shelf(heardMs = at("2027-01-03T14:10:00Z"))
+        val newest = entry("", "Newest", 2, published, have = 2)
+        val openNewest = PageModel.shelfTap(newest, s, now, t, texts)
+        assertTrue(openNewest.open)
+        assertFalse(openNewest.ask)
+        assertEquals("Published 2 January · newest as of 3 January, 14:10", openNewest.dateLine)
+        // Without a heard time there is no "newest as of" part.
+        assertEquals("Published 2 January", PageModel.shelfTap(newest, shelf(heardMs = null), now, t, texts).dateLine)
+        // An older copy opens at once with its note and asks for the newest.
+        val older = entry("", "Newest", 2, published, have = 1)
+        val openOlder = PageModel.shelfTap(older, s, now, t, texts)
+        assertTrue(openOlder.open)
+        assertTrue(openOlder.ask)
+        assertFalse(openOlder.waitForArrival)
+        assertEquals("Published 2 January · there is a newer version, not here yet", openOlder.dateLine)
+        // A page not here asks and waits to open by itself while the screen is still open.
+        val notHere = entry("walk", "Walk", 1, published, have = 0)
+        val tapNotHere = PageModel.shelfTap(notHere, s, now, t, texts)
+        assertFalse(tapNotHere.open)
+        assertTrue(tapNotHere.ask)
+        assertTrue(tapNotHere.waitForArrival)
+        var waiting = shelf(listOf(notHere), heardMs = s.heardMs)
+        assertNull("not here yet", PageModel.shelfAutoOpen(waiting, "walk", front = true))
+        val arrived = shelf(listOf(notHere.copy(have = 1)), heardMs = s.heardMs)
+        assertEquals(notHere.label, PageModel.shelfAutoOpen(arrived, "walk", front = true)!!.label)
+        assertNull("only while the screen is open", PageModel.shelfAutoOpen(arrived, "walk", front = false))
+        assertNull("another tap is not opened", PageModel.shelfAutoOpen(arrived, "other", front = true))
+        assertNull("a taken-down page does not open by itself",
+            PageModel.shelfAutoOpen(shelf(listOf(entry("walk", "Walk", 1, published, gone = true, have = 1))), "walk", true))
+        // A gone row opens its notice at once and asks for nothing.
+        val gone = PageModel.shelfTap(entry("walk", "Walk", 1, published, gone = true, have = 0), s, now, t, texts)
+        assertTrue(gone.open)
+        assertFalse(gone.ask)
+        // The viewer's New version button: a newer live read is NEW_VERSION; the viewer shows its button.
+        val read = PageRead(pageKey = "a".repeat(64), label = "", present = true, version = 3, gone = false,
+            html = "<p>x</p>".toByteArray())
+        assertEquals(PageModel.PageOpenUpdate.NEW_VERSION, PageModel.openUpdate(2, false, read))
+        val viewer = File("src/main/java/org/estudely/pathweft/PageViewerActivity.kt").readText()
+        assertTrue(viewer.contains("pendingUpdate = newIntent"))
+        assertTrue(viewer.contains("newerButton?.visibility = View.VISIBLE"))
+        val personPages = File("src/main/java/org/estudely/pathweft/PersonPagesActivity.kt").readText()
+        assertTrue(personPages.contains("PageModel.openUpdate(viewerSentVersion, viewerSentGone, read)"))
+        assertTrue(personPages.contains("Intent.FLAG_ACTIVITY_SINGLE_TOP"))
+        assertTrue(personPages.contains("PageModel.shelfAutoOpen(shelf, label, front)"))
+        assertTrue(personPages.contains("PageModel.shelfTopLine(shelf, name, now, t, texts)"))
+        assertTrue(personPages.contains("PageNodeHolder.node().shelf(contact)"))
+    }
+
+    @Test fun editorWithAndWithoutAChatAndANewVersionOfAPublishedPage() {
+        val fromChat = PageModel.editorUi(fromChat = true, newVersion = false, shared = false, texts = texts)
+        assertEquals(PageEditorKind.NEW_FROM_CHAT, fromChat.kind)
+        assertTrue(fromChat.showShareSwitch)
+        assertFalse(fromChat.shareDefault)
+        assertEquals("Also publish for all my contacts", fromChat.shareLabel)
+        assertEquals("Every contact can open it from your name, also people you add later. They can pass it on.", fromChat.note)
+        assertNull(fromChat.extraNote)
+        assertEquals("Send", fromChat.previewButton)
+        assertNull(fromChat.newVersionNote)
+        val withoutChat = PageModel.editorUi(fromChat = false, newVersion = false, shared = false, texts = texts)
+        assertEquals(PageEditorKind.NEW_WITHOUT_CHAT, withoutChat.kind)
+        assertFalse(withoutChat.showShareSwitch)
+        assertTrue(withoutChat.shareDefault)
+        assertEquals("Every contact can open it from your name, also people you add later. They can pass it on.", withoutChat.note)
+        assertEquals("Your contacts’ phones load it ahead of time, when they are near you or when you are both on Wi-Fi. Until then your phone has to be on when they open it.", withoutChat.extraNote)
+        assertEquals("Publish", withoutChat.previewButton)
+        val sharedVersion = PageModel.editorUi(fromChat = false, newVersion = true, shared = true, texts = texts)
+        assertEquals(PageEditorKind.NEW_VERSION, sharedVersion.kind)
+        assertFalse(sharedVersion.showShareSwitch)
+        assertEquals("Goes to everyone you sent this page to. Your contacts’ phones load it ahead of time, or when they open it.", sharedVersion.newVersionNote)
+        val plainVersion = PageModel.editorUi(fromChat = false, newVersion = true, shared = false, texts = texts)
+        assertEquals("Goes to everyone you sent this page to.", plainVersion.newVersionNote)
+        // The activity uses the model, the switch and the Publish button in the preview bar.
+        val editor = File("src/main/java/org/estudely/pathweft/PageEditorActivity.kt").readText()
+        assertTrue(editor.contains("PageModel.editorUi("))
+        assertTrue(editor.contains("R.id.pages_editor_share_switch"))
+        assertTrue(editor.contains("EXTRA_PREVIEW_PUBLISH"))
+        assertTrue(editor.contains("share = shareArg"))
+        assertTrue(editor.contains("!hasChat -> true"))
+        val viewer = File("src/main/java/org/estudely/pathweft/PageViewerActivity.kt").readText()
+        assertTrue(viewer.contains("R.string.pages_publish"))
+        assertTrue(viewer.contains("EXTRA_PREVIEW_PUBLISH"))
+    }
+
+    @Test fun settingsOwnPagesLinesDeleteAskAndShareMenuByState() {
+        val t = times()
+        val ms = at("2027-01-02T09:00:00Z")
+        assertEquals("Published 2 January · For all contacts",
+            PageModel.ownPageLine(ms, gone = false, shared = true, texts = texts, locale = Locale.ENGLISH, zone = java.time.ZoneOffset.UTC))
+        assertEquals("Published 2 January · Only in chats",
+            PageModel.ownPageLine(ms, gone = false, shared = false, texts = texts, locale = Locale.ENGLISH, zone = java.time.ZoneOffset.UTC))
+        assertEquals("Published 2 January · Taken down",
+            PageModel.ownPageLine(ms, gone = true, shared = true, texts = texts, locale = Locale.ENGLISH, zone = java.time.ZoneOffset.UTC))
+        assertEquals("Delete all pages on this phone? They stay on other phones and in the network.",
+            PageModel.deleteAllAsk(false, texts))
+        assertEquals("Delete all pages on this phone? They stay on other phones and in the network. Your contacts can then no longer open them.",
+            PageModel.deleteAllAsk(true, texts))
+        // Menu by state: own live publishes or stops publishing; own gone and other pages never offer it.
+        val live = PageModel.pageMenu(own = true, gone = false, updates = true, shared = false)
+        assertEquals(R.id.pages_publish_contacts to R.string.pages_publish_contacts, live[1].id to live[1].label)
+        val shared = PageModel.pageMenu(own = true, gone = false, updates = true, shared = true)
+        assertEquals(R.id.pages_stop_publishing to R.string.pages_stop_publishing, shared[1].id to shared[1].label)
+        assertTrue(PageModel.pageMenu(own = true, gone = true, updates = true, shared = true)
+            .none { it.id == R.id.pages_publish_contacts || it.id == R.id.pages_stop_publishing })
+        assertTrue(PageModel.pageMenu(own = false, gone = false, updates = true, shared = true)
+            .none { it.id == R.id.pages_publish_contacts || it.id == R.id.pages_stop_publishing })
+        // Viewer shows the question before stopping publishing, and the caller performs page_share.
+        val viewer = File("src/main/java/org/estudely/pathweft/PageViewerActivity.kt").readText()
+        assertTrue(viewer.contains("R.string.pages_stop_publishing_title"))
+        assertTrue(viewer.contains("R.string.pages_stop_publishing_body"))
+        assertTrue(viewer.contains("finishWith(ACTION_UNSHARE)"))
+        assertTrue(viewer.contains("R.id.pages_publish_contacts -> ACTION_SHARE"))
+        val settings = File("src/main/java/org/estudely/pathweft/PageSettingsActivity.kt").readText()
+        assertTrue(settings.contains("R.string.pages_your_pages"))
+        assertTrue(settings.contains("R.string.pages_make_title"))
+        assertTrue(settings.contains("R.string.pages_no_visits_note"))
+        assertTrue(settings.contains("PageModel.deleteAllAsk(anyShared, texts)"))
+        assertTrue(settings.contains("node.ownPages()"))
+        assertTrue(settings.contains("PageEditorActivity::class.java"))
+        val chat = File("src/main/java/org/estudely/pathweft/GroupChatActivity.kt").readText()
+        assertTrue(chat.contains("PageViewerActivity.ACTION_SHARE -> sharePage(item, true)"))
+        assertTrue(chat.contains("PageViewerActivity.ACTION_UNSHARE -> sharePage(item, false)"))
+    }
+
+    @Test fun personPagesSummaryAndRowForEveryState() {
+        val now = at("2027-01-04T10:00:00Z")
+        assertEquals("2 pages", PageModel.personPagesSummary(
+            shelf(listOf(entry("", "A"), entry("b", "B"), entry("c", "Gone", gone = true)), heardMs = now), texts))
+        assertEquals("1 page", PageModel.personPagesSummary(shelf(listOf(entry("", "A")), heardMs = now), texts))
+        assertEquals("No pages for contacts", PageModel.personPagesSummary(shelf(emptyList(), heardMs = now), texts))
+        assertEquals("No pages for contacts", PageModel.personPagesSummary(
+            shelf(listOf(entry("c", "Gone", gone = true)), heardMs = now), texts))
+        assertNull("empty when never heard", PageModel.personPagesSummary(shelf(emptyList(), heardMs = null), texts))
+        assertNull(PageModel.personPagesSummary(null, texts))
     }
 
     @Test fun parseReadAbsentAndPublishSentRows() {

@@ -3,6 +3,7 @@
 //! claims, titles and HTML never appear in logs, events (except the contract's
 //! explicit report text) or error texts.
 
+use super::page_visits::VisitLimits;
 use super::*;
 use crate::items::{IncomingRow, Row, StoredMeta};
 pub(super) use crate::pages::PageOfferCheck;
@@ -29,11 +30,16 @@ pub(crate) struct PagesRuntime {
     pub(super) claims_sent: std::collections::HashSet<NodeId>,
     /// Contacts with a claim send in flight right now.
     pub(super) claims_in_flight: std::collections::HashSet<NodeId>,
+    /// Bumped whenever the list changes, so an in-flight claim with the old list is not
+    /// remembered as sent.
+    pub(super) shelf_generation: u64,
     /// Gone-notice answers sent: (sender, page key, label, version), oldest first.
     gone_answers: std::collections::VecDeque<(NodeId, PageKey, PageLabel, u64)>,
     /// Claims sealed in this start, whatever became of them.
     #[cfg(test)]
     pub(super) claims_sealed: usize,
+    /// Visit limits kept in memory only (an hour at most for author entries).
+    pub(super) visit_limits: VisitLimits,
 }
 
 impl PagesRuntime {
@@ -114,14 +120,15 @@ impl State {
         sender: NodeId,
     ) -> Result<PageOfferCheck> {
         let meta = meta.clone();
-        let now = items::item_now_ms();
+        let now = self.page_now_ms();
         self.pages_call(move |store| Ok(store.offer_check(&meta, total_len, sender, now)))
             .await
     }
 
     /// Send the page-key claim to one pinned, unblocked contact, at most once per
-    /// contact per node start: nearby, else (`allow_internet`) over the internet path
-    /// chat messages use now. A contact is marked only after the send went out.
+    /// contact per list version: nearby, else (`allow_internet`) over the internet path
+    /// chat messages use now. A contact is marked only after the send went out, and only
+    /// if the list did not change while it was in flight.
     pub(super) async fn send_page_claim_to(&self, contact: NodeId, allow_internet: bool) {
         let Some(pin) = self.contact(&contact) else {
             return;
@@ -129,23 +136,52 @@ impl State {
         if self.is_blocked(&contact) {
             return;
         }
-        {
-            let mut rt = self.pages_rt.lock().unwrap();
-            if !rt.has_page_key
-                || rt.claims_sent.contains(&contact)
-                || rt.claims_in_flight.contains(&contact)
-            {
+        for attempt in 0..3 {
+            let generation = {
+                let mut rt = self.pages_rt.lock().unwrap();
+                if !rt.has_page_key
+                    || rt.claims_sent.contains(&contact)
+                    || rt.claims_in_flight.contains(&contact)
+                {
+                    return;
+                }
+                rt.claims_in_flight.insert(contact);
+                rt.shelf_generation
+            };
+            let sent = self
+                .send_page_claim_inner(contact, pin, None, allow_internet)
+                .await;
+            let retry = {
+                let mut rt = self.pages_rt.lock().unwrap();
+                rt.claims_in_flight.remove(&contact);
+                if sent.is_some() {
+                    if rt.shelf_generation == generation {
+                        rt.claims_sent.insert(contact);
+                        false
+                    } else {
+                        attempt < 2
+                    }
+                } else {
+                    false
+                }
+            };
+            if !retry {
                 return;
             }
-            rt.claims_in_flight.insert(contact);
         }
-        let sent = self
-            .send_page_claim_inner(contact, pin, None, allow_internet)
-            .await;
-        let mut rt = self.pages_rt.lock().unwrap();
-        rt.claims_in_flight.remove(&contact);
-        if sent {
-            rt.claims_sent.insert(contact);
+    }
+
+    /// The list changed: a change clears `claims_sent`, so each nearby contact gets the
+    /// claim at once and everyone else once more after their next sealed message.
+    pub(super) fn page_list_changed(self: &Arc<Self>) {
+        let has_key = {
+            let mut rt = self.pages_rt.lock().unwrap();
+            rt.claims_sent.clear();
+            rt.shelf_generation = rt.shelf_generation.wrapping_add(1);
+            rt.has_page_key
+        };
+        if has_key {
+            self.send_page_claims_all();
         }
     }
 
@@ -160,66 +196,70 @@ impl State {
         if self
             .send_page_claim_inner(contact, pin, Some(page_key), true)
             .await
+            == Some(())
         {
             self.pages_rt.lock().unwrap().claims_sent.insert(contact);
         }
     }
 
-    /// `only`: send nothing unless our page key is this one.
+    /// `only`: send nothing unless our page key is this one. Returns the shelf version sent.
     async fn send_page_claim_inner(
         &self,
         contact: NodeId,
         pin: PublicKey,
         only: Option<PageKey>,
         allow_internet: bool,
-    ) -> bool {
+    ) -> Option<()> {
         if self.is_blocked(&contact) || self.contact(&contact) != Some(pin) {
-            return false;
+            return None;
         }
         let Some(sessions) = &self.sessions else {
-            return false;
+            return None;
         };
         // No way out: spend no ratchet step and no save on it.
         if !self.item_nearby(contact, None)
             && !(allow_internet && self.internet_direct_room(contact))
         {
-            return false;
+            return None;
         }
         let owner = self.identity.id();
+        let now = self.page_now_ms();
         let store = Arc::clone(&self.pages);
-        let Ok(Some(claim)) = tokio::task::spawn_blocking(move || store.own_claim(owner)).await
+        let Ok(Some((claim, shelf))) =
+            tokio::task::spawn_blocking(move || store.own_claim_and_shelf(owner, now)).await
         else {
-            return false;
+            return None;
         };
         if only.is_some_and(|key| key != claim.page_key) {
-            return false;
+            return None;
         }
         let inner = Inner::PageClaim {
             page_key: claim.page_key,
             identity: claim.identity,
             signature: claim.signature,
+            shelf,
         };
         let Ok(plaintext) = inner.to_bytes() else {
-            return false;
+            return None;
         };
         let sealed = {
             let Ok(guard) = sessions.lock(contact).await else {
-                return false;
+                return None;
             };
             if self.is_blocked(&contact) {
-                return false;
+                return None;
             }
             let Ok(now_ms) = self.session_now_ms() else {
-                return false;
+                return None;
             };
             if self
                 .ensure_session_locked(sessions, &guard, contact, pin, now_ms)
                 .is_err()
             {
-                return false;
+                return None;
             }
             let Ok(sealed) = sessions.encrypt_locked(&guard, &plaintext) else {
-                return false;
+                return None;
             };
             sealed
         };
@@ -228,7 +268,7 @@ impl State {
             .identity
             .seal(pin, Payload::secure(&sealed.header, &sealed.ciphertext))
         else {
-            return false;
+            return None;
         };
         self.counters.secure_sent.fetch_add(1, Ordering::Relaxed);
         #[cfg(test)]
@@ -240,10 +280,10 @@ impl State {
             .await
             .is_ok()
         {
-            return true;
+            return Some(());
         }
         // The same sealed packet, so a failed nearby try costs no second ratchet step.
-        allow_internet && self.queue_internet_direct(packet)
+        (allow_internet && self.queue_internet_direct(packet)).then_some(())
     }
 
     /// Spawn one claim send per pinned, unblocked contact (after a newly created key).
@@ -265,13 +305,15 @@ impl State {
         }
     }
 
-    /// Record a claim received over the authenticated session from `source`; only a
-    /// pinned, unblocked contact whose NodeId equals the claimed identity is accepted.
+    /// Record a claim and its `shelf` list received over the authenticated session from
+    /// `source`; only a pinned, unblocked contact whose NodeId equals the claimed identity
+    /// is accepted.
     pub(super) async fn page_claim_received(
         &self,
         key: PublicKey,
         source: NodeId,
         claim: pathweft_core::PageClaim,
+        shelf: pathweft_core::PageShelf,
     ) {
         if self.is_blocked(&source)
             || self.contact(&source) != Some(key)
@@ -279,14 +321,28 @@ impl State {
         {
             return;
         }
+        self.visit_note_answer(source);
+        let now = self.page_now_ms();
         let store = Arc::clone(&self.pages);
-        let outcome = tokio::task::spawn_blocking(move || store.record_claim(&claim, source)).await;
-        if let Ok(Ok(
-            crate::pages::ClaimOutcome::First { revision }
-            | crate::pages::ClaimOutcome::Conflict { revision },
-        )) = outcome
-        {
-            self.pages_changed(revision);
+        let outcome = tokio::task::spawn_blocking(move || {
+            store.record_claim_with_shelf(&claim, &shelf, source, now)
+        })
+        .await;
+        if let Ok(Ok(outcome)) = outcome {
+            let mut revision = None;
+            if let crate::pages::ClaimOutcome::First { revision: r }
+            | crate::pages::ClaimOutcome::Conflict { revision: r } = outcome.claim
+            {
+                revision = Some(r);
+            }
+            if let Some(r) = outcome.revision {
+                revision = Some(revision.map_or(r, |old: u64| old.max(r)));
+            }
+            if let Some(revision) = revision {
+                self.pages_changed(revision);
+            }
+            // After a list arrived, the next missing page is loaded ahead.
+            self.page_ahead_spawn_contact(source);
         }
     }
 
@@ -337,7 +393,7 @@ impl State {
                 rt.remember_gone_answer(source, key, label, existing.version)
             };
             if remember {
-                let now = items::item_now_ms();
+                let now = self.page_now_ms();
                 let _ = self
                     .send_page_to_chat(
                         item_chat::ChatRef::Contact(source),
@@ -389,6 +445,7 @@ impl State {
             label: header.label.clone(),
             version: header.page_version,
             gone: header.gone,
+            visit: false,
         };
         let mut outgoing = Vec::new();
         let mut wires = Vec::new();
@@ -412,6 +469,7 @@ impl State {
             item,
             created_ms: now,
             expiry_ms: expiry,
+            ahead: false,
         };
         self.item_keys.save().await?;
         let revision = match self.items_call(move |store| store.add_outgoing(add)).await {
@@ -445,12 +503,13 @@ impl State {
             let StoredMeta::Page {
                 page_key,
                 label: row_label,
+                visit,
                 ..
             } = &row.meta
             else {
                 continue;
             };
-            if *page_key != key || row_label != label {
+            if *visit || *page_key != key || row_label != label {
                 continue;
             }
             let chat = match row.group_id {
@@ -492,12 +551,13 @@ impl State {
                 label: row_label,
                 version: row_version,
                 gone,
+                visit,
                 ..
             } = &row.meta
             else {
                 continue;
             };
-            if *page_key != key || row_label != label {
+            if *visit || *page_key != key || row_label != label {
                 continue;
             }
             let market = match row.group_id {
@@ -571,7 +631,7 @@ impl State {
                 failed.push(Self::page_failed_entry(chat, &error));
                 continue;
             }
-            let now = items::item_now_ms();
+            let now = self.page_now_ms();
             match self.send_page_to_chat(chat, header, html, now).await {
                 Ok((logical_id, item_revision)) => {
                     sent.push(Self::page_sent_entry(chat, logical_id, item_revision));
@@ -677,7 +737,7 @@ impl State {
         }
     }
 
-    fn page_validate_chat(&self, chat: Option<item_chat::ChatRef>) -> Result<()> {
+    pub(super) fn page_validate_chat(&self, chat: Option<item_chat::ChatRef>) -> Result<()> {
         match chat {
             None => Ok(()),
             Some(item_chat::ChatRef::Contact(contact)) => match self.contact(&contact) {
@@ -728,20 +788,31 @@ impl State {
         html_b64: String,
         contact: Option<NodeId>,
         group: Option<NodeId>,
+        share: Option<bool>,
     ) -> Result<Value> {
         let chat = Self::page_chat_fields(contact, group)?;
         self.page_validate_chat(chat)?;
         let html = decode_page_base64(&html_b64)?;
-        let now = items::item_now_ms();
+        let now = self.page_now_ms();
         let label_text = label.clone();
         let html_for_store = html.clone();
         let outcome = self
             .pages_call(move |store| {
-                store.publish(&label_text, &title, &name, end_ms, &html_for_store, now)
+                store.publish_with_share(
+                    &label_text,
+                    &title,
+                    &name,
+                    end_ms,
+                    &html_for_store,
+                    now,
+                    share,
+                )
             })
             .await?;
         let header = outcome.header;
         let revision = outcome.revision;
+        let shared = outcome.shared;
+        let list_changed = outcome.list_changed;
         self.purge_page_items_here(
             header.page_key,
             Some(header.label.clone()),
@@ -761,8 +832,8 @@ impl State {
             created
         };
         self.pages_changed(revision);
-        if key_created {
-            self.send_page_claims_all();
+        if key_created || list_changed {
+            self.page_list_changed();
         }
         let (sent, failed) = self.send_page_update(chat, &header, &html).await?;
         Ok(json!({
@@ -773,19 +844,132 @@ impl State {
             "size": header.content_len,
             "html_sha256": hex::encode(header.content_sha256),
             "header": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, header.bytes()),
+            "shared": shared,
             "sent": sent,
             "failed": failed,
             "page_revision": revision,
         }))
     }
 
+    pub(super) async fn page_share(self: &Arc<Self>, label: String, on: bool) -> Result<Value> {
+        let now = self.page_now_ms();
+        let label_for_share = label.clone();
+        let share_label = pathweft_core::PageLabel::parse(&label)
+            .map_err(|_| anyhow::anyhow!("page_bad_label: invalid page label"))?;
+        let outcome = self
+            .pages_call(move |store| store.set_shared(&label_for_share, on, now))
+            .await?;
+        if !on
+            && outcome.list_changed
+            && let Some(key) = outcome.page_key
+        {
+            let cancel_label = share_label.clone();
+            let _ = self
+                .items_call(move |store| store.cancel_visit_page(key, cancel_label))
+                .await;
+            self.item_wake();
+        }
+        if outcome.list_changed {
+            self.pages_changed(outcome.revision);
+            self.page_list_changed();
+        }
+        Ok(json!({
+            "shared": outcome.shared,
+            "page_revision": outcome.revision,
+        }))
+    }
+
+    pub(super) async fn page_shelf(&self, contact: NodeId) -> Result<Value> {
+        self.page_validate_chat(Some(item_chat::ChatRef::Contact(contact)))?;
+        let now = self.page_now_ms();
+        let outcome = self
+            .pages_call(move |store| Ok(store.shelf(contact, now)))
+            .await?;
+        let pages: Vec<Value> = outcome
+            .pages
+            .iter()
+            .map(|page| {
+                let header = &page.header;
+                json!({
+                    "label": header.label.as_str(),
+                    "title": header.title,
+                    "version": header.page_version,
+                    "publish_ms": header.publish_ms,
+                    "end_ms": header.end_ms,
+                    "gone": header.gone,
+                    "have": page.have,
+                })
+            })
+            .collect();
+        let mut out = json!({
+            "contact": contact,
+            "pages": pages,
+            "page_revision": outcome.revision,
+        });
+        if let Some(page_key) = outcome.page_key {
+            out["page_key"] = json!(page_key.to_string());
+        }
+        if let Some(heard_ms) = outcome.heard_ms {
+            out["heard_ms"] = json!(heard_ms);
+        }
+        if let Some(ask) = outcome.ask {
+            let ask_label = ask.label.clone();
+            let mut entry = json!({
+                "asked_ms": ask.asked_ms,
+                "sent": ask.sent,
+            });
+            if let Some(label) = ask.label {
+                entry["label"] = json!(label.as_str());
+            }
+            if let Some(problem) = ask.problem {
+                entry["problem"] = json!(problem);
+            }
+            if let Some(label) = ask_label
+                && let Ok(snapshot) = self.items_snapshot().await
+            {
+                let want_key = outcome.page_key;
+                for row in &snapshot.rows {
+                    let crate::items::Row::Incoming(row) = row else {
+                        continue;
+                    };
+                    if row.sender != contact || !row.meta.is_visit() {
+                        continue;
+                    }
+                    let Some(meta) = row.meta.page() else {
+                        continue;
+                    };
+                    if meta.label != label || want_key.is_some_and(|key| meta.page_key != key) {
+                        continue;
+                    }
+                    if row.state.is_incomplete() {
+                        let received: u32 = row
+                            .received
+                            .iter()
+                            .map(|range| range.end.saturating_sub(range.start))
+                            .sum();
+                        // Unknown until at least one piece arrived: leave percent absent
+                        // rather than report a false 0.
+                        if received > 0 && row.piece_count > 0 {
+                            let percent = (received * 100 / u32::from(row.piece_count)).min(100);
+                            entry["percent"] = json!(percent);
+                        }
+                    }
+                    break;
+                }
+            }
+            out["ask"] = entry;
+        }
+        Ok(out)
+    }
+
     pub(super) async fn page_take_down(self: &Arc<Self>, label: String) -> Result<Value> {
-        let now = items::item_now_ms();
+        let now = self.page_now_ms();
         let outcome = self
             .pages_call(move |store| store.take_down(&label, now))
             .await?;
         let header = outcome.header;
         let revision = outcome.revision;
+        let list_changed = outcome.list_changed;
         self.purge_page_items_here(
             header.page_key,
             Some(header.label.clone()),
@@ -800,6 +984,9 @@ impl State {
         .await;
         if !outcome.already_gone {
             self.pages_changed(revision);
+        }
+        if list_changed {
+            self.page_list_changed();
         }
         let chats = self
             .page_take_down_chats(header.page_key, &header.label, header.page_version)
@@ -831,10 +1018,18 @@ impl State {
         self.page_validate_chat(Some(chat))?;
         let key = parse_page_key(&page_key)?;
         let label = parse_page_label(&label)?;
+        let label_for_read = label.clone();
         let (header, html) = self
-            .pages_call(move |store| store.read_for_send(&key, &label))
+            .pages_call(move |store| store.read_for_send(&key, &label_for_read))
             .await?;
-        let now = items::item_now_ms();
+        // Passing a visited page on removes the visit mark.
+        if let Some(revision) = self
+            .pages_call(move |store| store.clear_visit(&key, &label))
+            .await?
+        {
+            self.pages_changed(revision);
+        }
+        let now = self.page_now_ms();
         let (logical_id, revision) = self.send_page_to_chat(chat, &header, &html, now).await?;
         Ok(json!({"id": logical_id, "revision": revision}))
     }
@@ -846,7 +1041,7 @@ impl State {
         let label_text = label.as_str().to_owned();
         let label_for_call = label.clone();
         let read = self
-            .pages_call(move |store| store.read(&key, &label_for_call))
+            .pages_call(move |store| store.read_opened(&key, &label_for_call))
             .await?;
         let base = json!({
             "page_key": key_text,
@@ -902,9 +1097,13 @@ impl State {
             .iter()
             .map(|view| {
                 let mut out = self.page_view_json(view, false);
-                // `page_list` carries the claim contact only when claimed.
+                // `page_list` carries the claim contact only when claimed, and `shared`
+                // only on own rows.
                 if let Some(contact) = view.claim.contact() {
                     out["claim_contact"] = json!(contact);
+                }
+                if view.own {
+                    out["shared"] = json!(view.shared);
                 }
                 out
             })
@@ -924,12 +1123,17 @@ impl State {
         let key = parse_page_key(page_key)?;
         let label = parse_page_label(label)?;
         let label_for_call = label.clone();
+        let now = self.page_now_ms();
         let outcome = self
-            .pages_call(move |store| store.delete(&key, &label_for_call))
+            .pages_call(move |store| store.delete_at(&key, &label_for_call, now))
             .await?;
         let revision = outcome.revision;
+        let list_changed = outcome.list_changed;
         self.purge_page_items_here(key, Some(label), None).await;
         self.pages_changed(revision);
+        if list_changed {
+            self.page_list_changed();
+        }
         Ok(json!({
             "deleted": outcome.deleted,
             "freed": outcome.freed,
@@ -1044,6 +1248,12 @@ impl State {
         {
             Ok(_) => {}
             Err(crate::items::ItemStoreError::HashMismatch) => {
+                if row.meta.is_visit()
+                    && let Some(meta) = row.meta.page()
+                {
+                    self.page_visit_problem(row.sender, &meta.label, "damaged")
+                        .await;
+                }
                 self.items_rt.lock().unwrap().answer_routed(
                     item_id,
                     row.sender,
@@ -1119,14 +1329,31 @@ impl State {
             .await;
             return;
         };
-        let now = items::item_now_ms();
+        if meta.visit && !self.page_visit_offer_fits(row.sender, &meta).await {
+            // The ask ended while the bytes were on their way: leave no row, key or file.
+            self.item_store_in_cancel_item(item_id);
+            let _ = self
+                .items_call(move |store| store.delete_item(item_id))
+                .await;
+            if self.item_keys.remove(&item_id) {
+                self.item_keys.save_soon();
+            }
+            self.item_wake();
+            return;
+        }
+        let now = self.page_now_ms();
         let store_header = header.clone();
         let store_html = html.to_vec();
         let hash = row.hash;
         let sender = row.sender;
+        let visit = meta.visit;
         let store = Arc::clone(&self.pages);
         let outcome = tokio::task::spawn_blocking(move || {
-            store.store_received_from(&store_header, &store_html, &hash, now, sender)
+            if visit {
+                store.store_received_visit(&store_header, &store_html, &hash, now, sender)
+            } else {
+                store.store_received_from(&store_header, &store_html, &hash, now, sender)
+            }
         })
         .await;
         let outcome = match outcome {
@@ -1142,9 +1369,13 @@ impl State {
                 return;
             }
         };
+        let row_label = meta.label.clone();
         match outcome {
             Ok(ReceivedOutcome::Stored { header, revision }) => {
                 self.pages_changed(revision);
+                if visit {
+                    self.page_visit_finished(row, &row_label).await;
+                }
                 if header.gone {
                     self.purge_page_items_here(header.page_key, Some(header.label.clone()), None)
                         .await;
@@ -1163,15 +1394,37 @@ impl State {
                     .await;
                 }
                 self.item_page_done(row, internet).await;
+                if visit {
+                    self.page_visit_row_gone(row.item_id).await;
+                    self.page_ahead_spawn_contact(row.sender);
+                }
             }
             Ok(ReceivedOutcome::Conflict { revision, .. }) => {
                 self.pages_changed(revision);
+                if visit {
+                    self.page_visit_finished(row, &row_label).await;
+                }
                 self.item_page_done(row, internet).await;
+                if visit {
+                    self.page_visit_row_gone(row.item_id).await;
+                    self.page_ahead_spawn_contact(row.sender);
+                }
             }
             Ok(ReceivedOutcome::Identical { .. }) | Ok(ReceivedOutcome::Older { .. }) => {
+                if visit {
+                    self.page_visit_finished(row, &row_label).await;
+                }
                 self.item_page_done(row, internet).await;
+                if visit {
+                    self.page_visit_row_gone(row.item_id).await;
+                    self.page_ahead_spawn_contact(row.sender);
+                }
             }
             Err(PageStoreError::FromFuture) => {
+                if visit {
+                    self.page_visit_problem(row.sender, &row_label, "future")
+                        .await;
+                }
                 self.item_page_fail(
                     row,
                     crate::items::IncomingFailReason::PageFuture,
@@ -1181,6 +1434,10 @@ impl State {
                 .await;
             }
             Err(PageStoreError::SpaceFull) => {
+                if visit {
+                    self.page_visit_problem(row.sender, &row_label, "space_full")
+                        .await;
+                }
                 self.item_page_fail(
                     row,
                     crate::items::IncomingFailReason::SpaceFull,
@@ -1190,7 +1447,7 @@ impl State {
                 .await;
             }
             Err(PageStoreError::Blocked) => {
-                let now = items::item_now_ms();
+                let now = self.page_now_ms();
                 let _ = self
                     .items_call(move |store| {
                         store.fail_page_incoming(
@@ -1202,6 +1459,10 @@ impl State {
                     .await;
             }
             Err(_) => {
+                if visit {
+                    self.page_visit_problem(row.sender, &row_label, "damaged")
+                        .await;
+                }
                 self.item_page_fail(
                     row,
                     crate::items::IncomingFailReason::Broken,
@@ -1219,20 +1480,21 @@ impl State {
         label: Option<PageLabel>,
         before_version: Option<u64>,
     ) {
-        let now = items::item_now_ms();
+        let now = self.page_now_ms();
         let _ = self
             .items_call(move |store| store.purge_page_items(key, label, before_version, now))
             .await;
     }
 
     async fn cancel_older_page_items_here(&self, key: PageKey, label: PageLabel, version: u64) {
-        let now = items::item_now_ms();
+        let now = self.page_now_ms();
         let _ = self
             .items_call(move |store| store.cancel_older_page_items(key, label, version, now))
             .await;
     }
 
     async fn item_page_done(&self, row: &IncomingRow, internet: bool) {
+        let visit = row.meta.is_visit();
         let mut details = match row.group_id {
             Some(group) => item_chat::ChatRef::Group(group),
             None => item_chat::ChatRef::Contact(row.sender),
@@ -1249,7 +1511,9 @@ impl State {
             None,
             internet,
         );
-        self.emit("item_received", details);
+        if !visit {
+            self.emit("item_received", details);
+        }
         self.item_wake();
     }
 
@@ -1260,8 +1524,19 @@ impl State {
         refuse: Option<ItemRefuseReason>,
         internet: bool,
     ) {
+        if row.meta.is_visit()
+            && let Some(meta) = row.meta.page()
+        {
+            let problem = match reason {
+                crate::items::IncomingFailReason::SpaceFull => "space_full",
+                crate::items::IncomingFailReason::PageFuture => "future",
+                _ => "damaged",
+            };
+            self.page_visit_problem(row.sender, &meta.label, problem)
+                .await;
+        }
         let item_id = row.item_id;
-        let now = items::item_now_ms();
+        let now = self.page_now_ms();
         let _ = self
             .items_call(move |store| store.fail_page_incoming(item_id, reason, now))
             .await;

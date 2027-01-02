@@ -35,6 +35,11 @@ pub(crate) const MAX_INCOMPLETE_TOTAL: usize = 8;
 pub(crate) const MAX_BYTES_PER_CHAT: u64 = 16 * 1024 * 1024;
 pub(crate) const MAX_BYTES_TOTAL: u64 = 64 * 1024 * 1024;
 pub(crate) const MAX_WAITING_TO_SEND: usize = 20;
+/// A visit item runs at most 24 hours (docs/names-and-visits-design.md V).
+pub(crate) const VISIT_ITEM_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+/// Maximum visit items running in all (docs/names-and-visits V); the oldest without progress
+/// goes when a ninth starts.
+pub(crate) const MAX_VISIT_ITEMS_TOTAL: usize = 8;
 pub(crate) const INDEX_VERSION: u32 = crate::storage::version::ITEMS_INDEX;
 /// Plaintext limit of the sealed index file. This store's own limit (the general 128 KiB
 /// limit for other state files is unchanged): the 64 MiB space limit allows about 320 full
@@ -245,6 +250,9 @@ pub(crate) enum StoredMeta {
         label: PageLabel,
         version: u64,
         gone: bool,
+        /// A visit item: asked for from the author's list, hidden from chat lists and the
+        /// waiting-send count, and never carried in a group (docs/names-and-visits V).
+        visit: bool,
     },
 }
 
@@ -313,15 +321,37 @@ impl StoredMeta {
                 label,
                 version,
                 gone,
+                visit,
             } => Some(PageMeta {
                 header_len: *header_len,
                 page_key: *page_key,
                 label: label.clone(),
                 version: *version,
                 gone: *gone,
+                visit: *visit,
             }),
             Self::Photo { .. } | Self::Voice { .. } => None,
         }
+    }
+    /// Whether a page row is a hidden visit transfer.
+    pub(crate) fn is_visit(&self) -> bool {
+        matches!(self, Self::Page { visit: true, .. })
+    }
+}
+
+/// Whether an outgoing row is a visit transfer still running (waiting or sending).
+fn visit_running(row: &OutgoingRow) -> bool {
+    row.meta.is_visit()
+        && !row.dropped
+        && matches!(row.state, OutgoingState::Waiting | OutgoingState::Sending)
+}
+
+/// Whether a row is a visit transfer (hidden from chat lists, events and the waiting-send
+/// count, docs/names-and-visits V).
+pub(crate) fn row_is_visit(row: &Row) -> bool {
+    match row {
+        Row::Outgoing(r) => r.meta.is_visit(),
+        Row::Incoming(r) => r.meta.is_visit(),
     }
 }
 
@@ -351,6 +381,9 @@ pub(crate) struct OutgoingRow {
     /// Page bytes were dropped (gone notice, delete, block or newer version): the row
     /// stays with its state but has no item file and counts at the small weight.
     pub(crate) dropped: bool,
+    /// This visit page item was made for an ahead ask (loading ahead); its stored copy
+    /// is uploaded only while this phone is on unmetered Wi-Fi.
+    pub(crate) ahead: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -500,6 +533,8 @@ pub(crate) struct AddOutgoing {
     pub(crate) item: Vec<u8>,
     pub(crate) created_ms: u64,
     pub(crate) expiry_ms: u64,
+    /// Page visit item made for an ahead ask (loading ahead).
+    pub(crate) ahead: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -865,9 +900,15 @@ struct RowFile {
     page_version: Option<u64>,
     #[serde(rename = "pg", default, skip_serializing_if = "std::ops::Not::not")]
     page_gone: bool,
+    /// Page visit item flag (docs/names-and-visits-design.md V).
+    #[serde(rename = "pvz", default, skip_serializing_if = "std::ops::Not::not")]
+    page_visit: bool,
     /// Page item bytes were dropped; the row stays without its item file.
     #[serde(rename = "dp", default, skip_serializing_if = "std::ops::Not::not")]
     dropped: bool,
+    /// Outgoing visit item made for an ahead ask (loading ahead).
+    #[serde(rename = "ah", default, skip_serializing_if = "std::ops::Not::not")]
+    ahead: bool,
 }
 
 fn is_zero64(value: &u64) -> bool {
@@ -892,6 +933,7 @@ struct MetaFileFields {
     page_label: Option<PageLabel>,
     page_version: Option<u64>,
     page_gone: bool,
+    page_visit: bool,
 }
 
 fn meta_to_file(meta: &StoredMeta) -> MetaFileFields {
@@ -911,6 +953,7 @@ fn meta_to_file(meta: &StoredMeta) -> MetaFileFields {
             page_label: None,
             page_version: None,
             page_gone: false,
+            page_visit: false,
         },
         StoredMeta::Voice {
             waveform_len,
@@ -925,6 +968,7 @@ fn meta_to_file(meta: &StoredMeta) -> MetaFileFields {
             page_label: None,
             page_version: None,
             page_gone: false,
+            page_visit: false,
         },
         StoredMeta::Page {
             header_len,
@@ -932,6 +976,7 @@ fn meta_to_file(meta: &StoredMeta) -> MetaFileFields {
             label,
             version,
             gone,
+            visit,
         } => MetaFileFields {
             thumbnail_len: Some(*header_len),
             width: None,
@@ -942,6 +987,7 @@ fn meta_to_file(meta: &StoredMeta) -> MetaFileFields {
             page_label: Some(label.clone()),
             page_version: Some(*version),
             page_gone: *gone,
+            page_visit: *visit,
         },
     }
 }
@@ -960,6 +1006,7 @@ fn meta_from_file(file: &RowFile) -> Option<StoredMeta> {
                 label: file.page_label.clone()?,
                 version: file.page_version?,
                 gone: file.page_gone,
+                visit: file.page_visit,
             });
         }
         return None;
@@ -995,6 +1042,7 @@ fn meta_from_file(file: &RowFile) -> Option<StoredMeta> {
             label: file.page_label.clone()?,
             version: file.page_version?,
             gone: file.page_gone,
+            visit: file.page_visit,
         }),
         _ => None,
     }
@@ -1011,11 +1059,12 @@ fn row_to_file(row: &Row) -> RowFile {
                 meta.waveform_len,
                 meta.duration_ms,
             );
-            let (page_key, page_label, page_version, page_gone) = (
+            let (page_key, page_label, page_version, page_gone, page_visit) = (
                 meta.page_key,
                 meta.page_label,
                 meta.page_version,
                 meta.page_gone,
+                meta.page_visit,
             );
             RowFile {
                 direction: "outgoing".into(),
@@ -1054,7 +1103,9 @@ fn row_to_file(row: &Row) -> RowFile {
                 page_label,
                 page_version,
                 page_gone,
+                page_visit,
                 dropped: r.dropped,
+                ahead: r.ahead,
             }
         }
         Row::Incoming(r) => {
@@ -1066,11 +1117,12 @@ fn row_to_file(row: &Row) -> RowFile {
                 meta.waveform_len,
                 meta.duration_ms,
             );
-            let (page_key, page_label, page_version, page_gone) = (
+            let (page_key, page_label, page_version, page_gone, page_visit) = (
                 meta.page_key,
                 meta.page_label,
                 meta.page_version,
                 meta.page_gone,
+                meta.page_visit,
             );
             RowFile {
                 direction: "incoming".into(),
@@ -1113,7 +1165,9 @@ fn row_to_file(row: &Row) -> RowFile {
                 page_label,
                 page_version,
                 page_gone,
+                page_visit,
                 dropped: r.dropped,
+                ahead: false,
             }
         }
     }
@@ -1170,6 +1224,9 @@ fn validate_stored_ranges(ranges: &[PieceRange], piece_count: u16) -> Option<()>
 
 fn file_to_row(file: RowFile) -> Option<Row> {
     let meta = meta_from_file(&file)?;
+    if meta.is_visit() && file.group_id.is_some() {
+        return None;
+    }
     if !check_row_shape(
         file.kind,
         &meta,
@@ -1206,6 +1263,7 @@ fn file_to_row(file: RowFile) -> Option<Row> {
             if file.piece_count > 0 && file.pieces_sent > u32::from(file.piece_count) {
                 return None;
             }
+            let ahead = file.ahead && meta.is_visit();
             Some(Row::Outgoing(OutgoingRow {
                 logical_id: file.logical_id?,
                 wire_item_id: file.wire_item_id?,
@@ -1225,6 +1283,7 @@ fn file_to_row(file: RowFile) -> Option<Row> {
                 progress_reported: file.progress_reported,
                 store: file.store,
                 dropped: file.dropped && file.kind == ItemKind::Page,
+                ahead,
             }))
         }
         "incoming" => {
@@ -1516,6 +1575,7 @@ fn waiting_to_send(rows: &[Row]) -> usize {
         if let Row::Outgoing(r) = row
             && r.state.is_waiting()
             && !r.dropped
+            && !r.meta.is_visit()
         {
             logical.insert(r.logical_id);
         }
@@ -3343,7 +3403,7 @@ impl Worker {
         if self.rows.len().saturating_add(req.recipients.len()) > MAX_ROWS {
             return Err(ItemStoreError::SpaceFull);
         }
-        if waiting_to_send(&self.rows) >= self.limits.max_waiting_to_send {
+        if !req.meta.is_visit() && waiting_to_send(&self.rows) >= self.limits.max_waiting_to_send {
             return Err(ItemStoreError::QueueFull);
         }
         let chat = match req.group_id {
@@ -3398,6 +3458,7 @@ impl Worker {
                     progress_reported: 0,
                     store: None,
                     dropped: false,
+                    ahead: req.ahead && req.meta.is_visit(),
                 })),
                 Err(error) => {
                     fail = Some(error);
@@ -3534,7 +3595,8 @@ impl Worker {
         let mut found = false;
         let mut changed = false;
         let mut pending: Vec<StoreRef> = Vec::new();
-        for row in &mut self.rows {
+        let mut remove_visits: Vec<usize> = Vec::new();
+        for (index, row) in self.rows.iter_mut().enumerate() {
             if let Row::Outgoing(r) = row
                 && r.logical_id == logical_id
                 && r.recipient == recipient
@@ -3543,6 +3605,16 @@ impl Worker {
                 if r.dropped {
                     // A dropped page row keeps its ended state; a late piece or answer
                     // must not bring it back to waiting.
+                    continue;
+                }
+                if r.meta.is_visit() && state.is_ended() {
+                    // A visit row never stays on the author's phone once it ended.
+                    r.key_sealed = None;
+                    if let Some(store) = r.store.take() {
+                        pending.push(store);
+                    }
+                    remove_visits.push(index);
+                    changed = true;
                     continue;
                 }
                 if r.state != state {
@@ -3569,6 +3641,9 @@ impl Worker {
         if !found {
             return Err(ItemStoreError::NotFound);
         }
+        for index in remove_visits.into_iter().rev() {
+            self.rows.remove(index);
+        }
         if !pending.is_empty() {
             let now = self.current_trusted();
             for store in pending {
@@ -3585,6 +3660,13 @@ impl Worker {
             }
             self.clear_uncommitted();
             self.pending_checkpoint = None;
+            if !self
+                .rows
+                .iter()
+                .any(|row| matches!(row, Row::Outgoing(r) if r.logical_id == logical_id))
+            {
+                remove_quiet(&self.final_path(&logical_id));
+            }
         }
         Ok(self.revision)
     }
@@ -3707,6 +3789,8 @@ impl Worker {
             self.push_incoming_store_delete(store, at);
         }
         let revision = self.commit(|this| {
+            this.rows
+                .retain(|row| !matches!(row, Row::Outgoing(r) if r.meta.is_visit() && r.dropped));
             this.bump();
             Ok(this.revision)
         })?;
@@ -3722,6 +3806,202 @@ impl Worker {
             remove_quiet(&path);
         }
         Ok(revision)
+    }
+
+    fn cancel_outgoing_visit_row(
+        &mut self,
+        index: usize,
+        store_deletes: &mut Vec<StoreRef>,
+    ) -> bool {
+        let Row::Outgoing(r) = &mut self.rows[index] else {
+            return false;
+        };
+        if !r.meta.is_visit()
+            || r.dropped
+            || (r.state != OutgoingState::Waiting && r.state != OutgoingState::Sending)
+        {
+            return false;
+        }
+        r.state = OutgoingState::Failed(OutgoingFailReason::Refused);
+        r.key_sealed = None;
+        if let Some(store) = r.store.take() {
+            store_deletes.push(store);
+        }
+        r.dropped = true;
+        true
+    }
+
+    fn finish_visit_cancel(
+        &mut self,
+        mut logicals: HashSet<Uuid>,
+        store_deletes: Vec<StoreRef>,
+    ) -> ItemResult<u64> {
+        let trusted = self.current_trusted();
+        for row in &self.rows {
+            if let Row::Outgoing(r) = row
+                && r.meta.is_visit()
+                && (r.dropped || r.state.is_ended())
+            {
+                logicals.insert(r.logical_id);
+            }
+        }
+        for store in store_deletes {
+            self.push_store_delete(store, trusted);
+        }
+        let revision = self.commit(|this| {
+            this.rows.retain(|row| {
+                !matches!(row, Row::Outgoing(r) if r.meta.is_visit() && (r.dropped || r.state.is_ended()))
+            });
+            this.bump();
+            Ok(this.revision)
+        })?;
+        for logical in logicals {
+            let still_live = self.rows.iter().any(
+                |row| matches!(row, Row::Outgoing(r) if r.logical_id == logical && !r.dropped),
+            );
+            if !still_live {
+                remove_quiet(&self.final_path(&logical));
+            }
+        }
+        Ok(revision)
+    }
+
+    /// Make room for a visit page item to `contact`: one visit item per contact (an ask for
+    /// another page replaces the running one; the same page and version simply goes on), and
+    /// at most eight running in all (the oldest without progress goes).
+    fn prepare_visit_send(
+        &mut self,
+        contact: NodeId,
+        key: PageKey,
+        label: PageLabel,
+        version: u64,
+        ahead: bool,
+    ) -> ItemResult<bool> {
+        let mut store_deletes: Vec<StoreRef> = Vec::new();
+        let mut logicals: HashSet<Uuid> = HashSet::new();
+        let mut same_running = false;
+        let mut clear_ahead: Option<usize> = None;
+        for index in 0..self.rows.len() {
+            let Row::Outgoing(r) = &self.rows[index] else {
+                continue;
+            };
+            if !visit_running(r) || r.recipient != contact {
+                continue;
+            }
+            let same = matches!(
+                &r.meta,
+                StoredMeta::Page {
+                    page_key,
+                    label: row_label,
+                    version: row_version,
+                    ..
+                } if *page_key == key && *row_label == label && *row_version == version
+            );
+            if same && !same_running {
+                same_running = true;
+                if !ahead && r.ahead {
+                    clear_ahead = Some(index);
+                }
+                continue;
+            }
+            let logical = r.logical_id;
+            if self.cancel_outgoing_visit_row(index, &mut store_deletes) {
+                logicals.insert(logical);
+            }
+        }
+        if same_running {
+            if let Some(index) = clear_ahead {
+                // An ordinary tap for the same page turns the running ahead item ordinary.
+                self.commit(|this| {
+                    if let Row::Outgoing(r) = &mut this.rows[index] {
+                        r.ahead = false;
+                    }
+                    this.bump();
+                    Ok(())
+                })?;
+            }
+            if !logicals.is_empty() {
+                self.finish_visit_cancel(logicals, store_deletes)?;
+            }
+            return Ok(false);
+        }
+        if ahead {
+            // An ahead item never pushes out another visit item: with eight running, only the
+            // list goes.
+            let running = self
+                .rows
+                .iter()
+                .filter(|row| matches!(row, Row::Outgoing(r) if visit_running(r)))
+                .count();
+            if running >= MAX_VISIT_ITEMS_TOTAL {
+                if !logicals.is_empty() {
+                    self.finish_visit_cancel(logicals, store_deletes)?;
+                }
+                return Ok(false);
+            }
+        }
+        loop {
+            let mut waiting: Vec<(u64, u32, Uuid, usize)> = Vec::new();
+            let mut count = 0u32;
+            for (index, row) in self.rows.iter().enumerate() {
+                let Row::Outgoing(r) = row else {
+                    continue;
+                };
+                if visit_running(r) {
+                    count += 1;
+                    waiting.push((r.created_ms, r.pieces_sent, r.logical_id, index));
+                }
+            }
+            if count < MAX_VISIT_ITEMS_TOTAL as u32 {
+                break;
+            }
+            // Oldest without progress first; if every one has progress, the oldest still goes.
+            waiting.sort_by_key(|(created, progress, logical, _)| {
+                (*progress != 0, *created, *logical)
+            });
+            let Some(&(_, _, logical, index)) = waiting.first() else {
+                break;
+            };
+            if self.cancel_outgoing_visit_row(index, &mut store_deletes) {
+                logicals.insert(logical);
+            } else {
+                break;
+            }
+        }
+        if !logicals.is_empty() {
+            self.finish_visit_cancel(logicals, store_deletes)?;
+        }
+        Ok(true)
+    }
+
+    fn cancel_visit_page(&mut self, key: PageKey, label: PageLabel) -> ItemResult<u64> {
+        let mut store_deletes: Vec<StoreRef> = Vec::new();
+        let mut logicals: HashSet<Uuid> = HashSet::new();
+        for index in 0..self.rows.len() {
+            let Row::Outgoing(r) = &self.rows[index] else {
+                continue;
+            };
+            if !visit_running(r)
+                || !matches!(
+                    &r.meta,
+                    StoredMeta::Page {
+                        page_key,
+                        label: row_label,
+                        ..
+                    } if *page_key == key && *row_label == label
+                )
+            {
+                continue;
+            }
+            let logical = r.logical_id;
+            if self.cancel_outgoing_visit_row(index, &mut store_deletes) {
+                logicals.insert(logical);
+            }
+        }
+        if logicals.is_empty() {
+            return Ok(self.revision);
+        }
+        self.finish_visit_cancel(logicals, store_deletes)
     }
 
     /// Cancel outgoing page rows older than `new_version` that are still waiting to go out
@@ -3774,6 +4054,8 @@ impl Worker {
             self.push_store_delete(store, trusted);
         }
         let revision = self.commit(|this| {
+            this.rows
+                .retain(|row| !matches!(row, Row::Outgoing(r) if r.meta.is_visit() && r.dropped));
             this.bump();
             Ok(this.revision)
         })?;
@@ -3960,6 +4242,14 @@ impl Worker {
         let mut index = 0_usize;
         while index < self.rows.len() {
             let action = match &self.rows[index] {
+                Row::Outgoing(r)
+                    if r.meta.is_visit()
+                        && (r.dropped
+                            || r.state.is_ended()
+                            || (r.state.is_waiting() && raw_ms >= r.expiry_ms)) =>
+                {
+                    Action::DropOutgoing
+                }
                 Row::Outgoing(r) if r.state.is_waiting() && raw_ms >= r.expiry_ms => {
                     Action::ExpireOutgoing
                 }
@@ -4544,6 +4834,19 @@ impl Worker {
             } => {
                 let _ = reply.send(self.cancel_older_page_items(key, label, new_version, now_ms));
             }
+            Job::PrepareVisitSend {
+                contact,
+                key,
+                label,
+                version,
+                ahead,
+                reply,
+            } => {
+                let _ = reply.send(self.prepare_visit_send(contact, key, label, version, ahead));
+            }
+            Job::CancelVisitPage { key, label, reply } => {
+                let _ = reply.send(self.cancel_visit_page(key, label));
+            }
             Job::Flush { reply } => {
                 let _ = reply.send(self.flush_pending());
             }
@@ -4760,6 +5063,19 @@ enum Job {
         label: PageLabel,
         new_version: u64,
         now_ms: u64,
+        reply: Reply<ItemResult<u64>>,
+    },
+    PrepareVisitSend {
+        contact: NodeId,
+        key: PageKey,
+        label: PageLabel,
+        version: u64,
+        ahead: bool,
+        reply: Reply<ItemResult<bool>>,
+    },
+    CancelVisitPage {
+        key: PageKey,
+        label: PageLabel,
         reply: Reply<ItemResult<u64>>,
     },
     #[cfg(test)]
@@ -5518,6 +5834,41 @@ impl ItemStore {
     pub(crate) fn delete_item(&self, id: Uuid) -> ItemResult<DeleteOutcome> {
         self.call(|reply| Job::DeleteItem { id, reply })
     }
+    pub(crate) fn prepare_visit_send(
+        &self,
+        contact: NodeId,
+        key: PageKey,
+        label: PageLabel,
+        version: u64,
+    ) -> ItemResult<bool> {
+        self.call(|reply| Job::PrepareVisitSend {
+            contact,
+            key,
+            label,
+            version,
+            ahead: false,
+            reply,
+        })
+    }
+    pub(crate) fn prepare_ahead_visit_send(
+        &self,
+        contact: NodeId,
+        key: PageKey,
+        label: PageLabel,
+        version: u64,
+    ) -> ItemResult<bool> {
+        self.call(|reply| Job::PrepareVisitSend {
+            contact,
+            key,
+            label,
+            version,
+            ahead: true,
+            reply,
+        })
+    }
+    pub(crate) fn cancel_visit_page(&self, key: PageKey, label: PageLabel) -> ItemResult<u64> {
+        self.call(|reply| Job::CancelVisitPage { key, label, reply })
+    }
     pub(crate) fn delete_all(&self, kind: Option<ItemKind>) -> ItemResult<DeleteOutcome> {
         self.call(|reply| Job::DeleteAll { kind, reply })
     }
@@ -5868,6 +6219,289 @@ mod tests {
         store.close();
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn add_visit_outgoing(
+        store: &ItemStore,
+        logical: Uuid,
+        recipient: NodeId,
+        wire: Uuid,
+        page_key: pathweft_core::PageKey,
+        label: &str,
+        version: u64,
+        created: u64,
+        key: [u8; 32],
+    ) -> Result<u64, ItemStoreError> {
+        let header_len = 100u32;
+        let item = vec![0x42u8; header_len as usize + 200];
+        store.add_outgoing(AddOutgoing {
+            logical_id: logical,
+            kind: ItemKind::Page,
+            meta: StoredMeta::Page {
+                header_len,
+                page_key,
+                label: pathweft_core::PageLabel::parse(label).unwrap(),
+                version,
+                gone: false,
+                visit: true,
+            },
+            group_id: None,
+            recipients: vec![OutgoingRecipient {
+                recipient,
+                wire_item_id: wire,
+                key,
+            }],
+            item,
+            created_ms: created,
+            expiry_ms: created + VISIT_ITEM_TTL_MS,
+            ahead: false,
+        })
+    }
+
+    #[test]
+    fn visit_items_replace_running_transfers_keep_same_and_cancel_on_stop() {
+        let dir = TempDir::new("visititems");
+        let identity = Arc::new(Identity::generate().unwrap());
+        let store = open(&dir, &identity);
+        let signer = pathweft_core::SigningKey::from_seed([0x61; 32]).unwrap();
+        let page_key = pathweft_core::PageKey::from_signing_key(&signer);
+        let alice = peer();
+        let one = Uuid::new_v4();
+        add_visit_outgoing(
+            &store,
+            one,
+            alice,
+            Uuid::new_v4(),
+            page_key,
+            "one",
+            1,
+            NOW,
+            [1; 32],
+        )
+        .unwrap();
+        // A transfer already sending is still the same transfer: no restart.
+        store
+            .mark_outgoing(one, alice, OutgoingState::Sending, Some(0))
+            .unwrap();
+        assert!(
+            !store
+                .prepare_visit_send(
+                    alice,
+                    page_key,
+                    pathweft_core::PageLabel::parse("one").unwrap(),
+                    1
+                )
+                .unwrap()
+        );
+        let rows: Vec<_> = store
+            .snapshot()
+            .unwrap()
+            .rows
+            .into_iter()
+            .filter_map(|row| match row {
+                Row::Outgoing(r) if r.meta.is_visit() => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].dropped);
+        // A tap on another page replaces the sending visit item.
+        assert!(
+            store
+                .prepare_visit_send(
+                    alice,
+                    page_key,
+                    pathweft_core::PageLabel::parse("two").unwrap(),
+                    1
+                )
+                .unwrap()
+        );
+        let rows: Vec<_> = store
+            .snapshot()
+            .unwrap()
+            .rows
+            .into_iter()
+            .filter_map(|row| match row {
+                Row::Outgoing(r) if r.meta.is_visit() => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert!(rows.iter().all(|r| r.dropped));
+        let two = Uuid::new_v4();
+        add_visit_outgoing(
+            &store,
+            two,
+            alice,
+            Uuid::new_v4(),
+            page_key,
+            "two",
+            1,
+            NOW + 1,
+            [2; 32],
+        )
+        .unwrap();
+        // Stop publishing cancels a sending visit item too.
+        store
+            .mark_outgoing(two, alice, OutgoingState::Sending, Some(0))
+            .unwrap();
+        store
+            .cancel_visit_page(page_key, pathweft_core::PageLabel::parse("two").unwrap())
+            .unwrap();
+        assert!(store.snapshot().unwrap().rows.iter().all(|row| match row {
+            Row::Outgoing(r) if r.meta.is_visit() => r.dropped,
+            _ => true,
+        }));
+        // Eight running visits in all: a ninth drops the oldest without progress.
+        let contacts: Vec<NodeId> = (0..8).map(|_| peer()).collect();
+        let mut logicals = Vec::new();
+        for (i, contact) in contacts.iter().enumerate() {
+            let logical = Uuid::new_v4();
+            logicals.push(logical);
+            add_visit_outgoing(
+                &store,
+                logical,
+                *contact,
+                Uuid::new_v4(),
+                page_key,
+                "menu",
+                1,
+                NOW + 10 + i as u64,
+                [3; 32],
+            )
+            .unwrap();
+        }
+        // The oldest has progress; the next oldest without progress goes.
+        store
+            .mark_outgoing(logicals[0], contacts[0], OutgoingState::Sending, Some(2))
+            .unwrap();
+        let ninth = peer();
+        assert!(
+            store
+                .prepare_visit_send(
+                    ninth,
+                    page_key,
+                    pathweft_core::PageLabel::parse("menu").unwrap(),
+                    1
+                )
+                .unwrap()
+        );
+        let snap = store.snapshot().unwrap();
+        let visits: Vec<_> = snap
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Outgoing(r) if r.meta.is_visit() => Some(r),
+                _ => None,
+            })
+            .collect();
+        let running: Vec<_> = visits
+            .iter()
+            .filter(|r| {
+                !r.dropped && matches!(r.state, OutgoingState::Waiting | OutgoingState::Sending)
+            })
+            .collect();
+        assert_eq!(running.len(), 7, "room made for the ninth");
+        assert!(
+            !visits.iter().any(|r| r.logical_id == logicals[1]),
+            "oldest without progress went"
+        );
+        assert!(
+            !visits
+                .iter()
+                .find(|r| r.logical_id == logicals[0])
+                .unwrap()
+                .dropped,
+            "the one with progress stayed"
+        );
+        assert!(
+            visits
+                .iter()
+                .find(|r| r.logical_id == logicals[7])
+                .is_some_and(|r| !r.dropped)
+        );
+        store.close();
+    }
+
+    #[test]
+    fn ended_visit_rows_leave_no_row_file_or_space_and_queue_server_delete() {
+        let dir = TempDir::new("visitend");
+        let identity = Arc::new(Identity::generate().unwrap());
+        let store = open(&dir, &identity);
+        let signer = pathweft_core::SigningKey::from_seed([0x62; 32]).unwrap();
+        let page_key = pathweft_core::PageKey::from_signing_key(&signer);
+        let alice = peer();
+        let before = store.snapshot().unwrap().space.used;
+        let mut servers = Vec::new();
+        let scenarios = ["done", "refusal", "expiry", "cancel"];
+        for (i, scenario) in scenarios.iter().enumerate() {
+            let label = format!("v{i}");
+            let logical = Uuid::new_v4();
+            let wire = Uuid::new_v4();
+            add_visit_outgoing(
+                &store, logical, alice, wire, page_key, &label, 1, NOW, [4; 32],
+            )
+            .unwrap();
+            let place = store_ref(0x70 + i as u8, false, NOW, 0);
+            servers.push(place.object_id);
+            store
+                .set_outgoing_store(logical, alice, Some(place))
+                .unwrap();
+            assert!(store.snapshot().unwrap().space.used > before, "{scenario}");
+            assert!(dir.items().join(format!("{logical}.final")).exists());
+            match *scenario {
+                "done" => {
+                    store
+                        .mark_outgoing(logical, alice, OutgoingState::Sent, Some(0))
+                        .unwrap();
+                }
+                "refusal" => {
+                    store
+                        .mark_outgoing(
+                            logical,
+                            alice,
+                            OutgoingState::Failed(OutgoingFailReason::Refused),
+                            None,
+                        )
+                        .unwrap();
+                }
+                "expiry" => {
+                    store.sweep(NOW + VISIT_ITEM_TTL_MS).unwrap();
+                }
+                "cancel" => {
+                    store
+                        .cancel_visit_page(
+                            page_key,
+                            pathweft_core::PageLabel::parse(&label).unwrap(),
+                        )
+                        .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let snap = store.snapshot().unwrap();
+            assert!(
+                snap.rows.iter().all(|row| match row {
+                    Row::Outgoing(r) => r.logical_id != logical,
+                    _ => true,
+                }),
+                "{scenario}: ended visit row stayed"
+            );
+            assert!(
+                !dir.items().join(format!("{logical}.final")).exists(),
+                "{scenario}: visit file stayed"
+            );
+            assert_eq!(
+                snap.space.used, before,
+                "{scenario}: ended visit row still counts as space"
+            );
+            assert!(
+                snap.store_deletes
+                    .iter()
+                    .any(|delete| delete.object_id == place.object_id),
+                "{scenario}: server copy delete not queued"
+            );
+        }
+        store.close();
+    }
+
     fn add_outgoing_for(
         store: &ItemStore,
         logical: Uuid,
@@ -5889,6 +6523,7 @@ mod tests {
             item: item.to_vec(),
             created_ms: NOW,
             expiry_ms: NOW + 7 * 24 * 60 * 60 * 1000,
+            ahead: false,
         })
     }
 
@@ -6239,6 +6874,7 @@ mod tests {
                 item: item.clone(),
                 created_ms: NOW,
                 expiry_ms: NOW + GROUP_RECEIVED_TTL_MS,
+                ahead: false,
             })
             .unwrap();
         let personal_logical = Uuid::new_v4();
@@ -6258,6 +6894,7 @@ mod tests {
                 item: item.clone(),
                 created_ms: NOW,
                 expiry_ms: NOW + 7 * 24 * 60 * 60 * 1000,
+                ahead: false,
             })
             .unwrap();
         store
@@ -6321,6 +6958,7 @@ mod tests {
             label: header.label.clone(),
             version: header.page_version,
             gone: header.gone,
+            visit: false,
         };
         let mut item = header.bytes().to_vec();
         item.extend_from_slice(html);
@@ -6342,6 +6980,7 @@ mod tests {
                 item: item.clone(),
                 created_ms: NOW,
                 expiry_ms: NOW + GROUP_RECEIVED_TTL_MS,
+                ahead: false,
             })
             .unwrap();
         store
@@ -6713,6 +7352,7 @@ mod tests {
                 item: item.clone(),
                 created_ms: NOW,
                 expiry_ms: NOW + 100_000,
+                ahead: false,
             })
             .unwrap();
         let snap = store.snapshot().unwrap();
@@ -7025,6 +7665,7 @@ mod tests {
                 item: item.clone(),
                 created_ms: NOW,
                 expiry_ms: NOW + 7 * 24 * 60 * 60 * 1000,
+                ahead: false,
             })
         };
         let mut alice_ids = Vec::new();
@@ -7060,6 +7701,7 @@ mod tests {
             item: item.clone(),
             created_ms: NOW,
             expiry_ms: NOW + 7 * 24 * 60 * 60 * 1000,
+            ahead: false,
         });
         assert!(matches!(wide, Err(ItemStoreError::SpaceFull)));
         // Deleting a photo frees its caption room.
@@ -8679,6 +9321,7 @@ mod tests {
                     item: item.clone(),
                     created_ms: NOW,
                     expiry_ms: expiry,
+                    ahead: false,
                 })
                 .unwrap();
             logical

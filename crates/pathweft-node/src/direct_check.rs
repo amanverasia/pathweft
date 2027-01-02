@@ -1169,7 +1169,7 @@ impl DirectState {
         self.runtime.lock().unwrap().runner.clone()
     }
 
-    fn facts(&self) -> Option<DirectNetworkFacts> {
+    pub(crate) fn facts(&self) -> Option<DirectNetworkFacts> {
         self.runtime.lock().unwrap().facts
     }
 
@@ -1409,8 +1409,10 @@ impl State {
     /// Not set means no runs; clearing them ends any run as `network_changed`
     /// at the next pass, like any other facts change.
     pub fn direct_set_network_facts(&self, facts: impl Into<Option<DirectNetworkFacts>>) {
+        let was = self.page_on_unmetered_wifi();
         self.direct.runtime.lock().unwrap().facts = facts.into();
         self.direct.wake.notify_one();
+        self.page_ahead_on_network_change(was);
     }
 
     /// Handle one validated direct-check text from a pinned contact (called from

@@ -483,13 +483,14 @@ internal object PageFlow {
             .putExtra(PageEditorActivity.EXTRA_CHAT_NAME, chatName), REQUEST_EDITOR)
     }
 
-    fun viewerIntent(activity: Activity, item: PageItem, read: PageRead): Intent {
+    fun viewerIntent(activity: Activity, item: PageItem, read: PageRead, shared: Boolean = item.shared,
+                     dateLine: String? = null): Intent {
         val texts = ResourcePageTexts(activity.resources)
         val page = item.copy(
             title = read.title, name = read.name, own = read.own, claim = read.claim,
             claimContact = read.claimContact, gone = read.gone,
             version = read.version, publishMs = read.publishMs, endMs = read.endMs, size = read.size,
-            conflict = read.conflict, blocked = read.blocked,
+            conflict = read.conflict, blocked = read.blocked, shared = shared,
         )
         val lines = PageModel.authorLines(page, texts)
         val intent = Intent(activity, PageViewerActivity::class.java)
@@ -500,8 +501,10 @@ internal object PageFlow {
             .putExtra(PageViewerActivity.EXTRA_PREVIEW, false)
             .putExtra(PageViewerActivity.EXTRA_UPDATES, true)
             .putExtra(PageViewerActivity.EXTRA_CONFLICT, read.conflict)
+            .putExtra(PageViewerActivity.EXTRA_SHARED, shared)
         if (!lines.passed.isNullOrEmpty()) intent.putExtra(PageViewerActivity.EXTRA_PASSED, lines.passed)
-        if (read.publishMs > 0) intent.putExtra(PageViewerActivity.EXTRA_DATE, PageModel.publishedLine(read.publishMs, texts))
+        val date = dateLine ?: if (read.publishMs > 0) PageModel.publishedLine(read.publishMs, texts) else null
+        if (date != null) intent.putExtra(PageViewerActivity.EXTRA_DATE, date)
         PageModel.endsLine(read.endMs, texts)?.let { intent.putExtra(PageViewerActivity.EXTRA_END, it) }
         if (!read.gone && read.html != null) intent.putExtra(PageViewerActivity.EXTRA_HTML, read.html)
         return intent

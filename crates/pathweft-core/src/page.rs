@@ -6,12 +6,18 @@
 //! and verified, never re-serialised. Anything that does not parse exactly is refused.
 
 use crate::{Error, NodeId, SigningKey, verify_signature};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 
 pub const PAGE_HEADER_VERSION: u8 = 1;
+/// At most this many signed headers travel in one `shelf` list.
+pub const MAX_SHELF_PAGES: usize = 8;
+/// Take-down notices on a list are carried for this long (90 days, docs/names-and-visits-design.md V).
+pub const SHELF_NOTICE_KEEP_MS: u64 = 90 * 24 * 60 * 60 * 1000;
 /// Longest label, in ASCII bytes (empty = home page).
 pub const MAX_PAGE_LABEL_BYTES: usize = 32;
 /// Longest title, in bytes (at least 1).
@@ -49,6 +55,7 @@ pub enum PageError {
     BadHeader,
     BadSignature,
     BadClaim,
+    BadShelf,
     BadLink,
     FromFuture,
 }
@@ -64,6 +71,7 @@ impl fmt::Display for PageError {
             PageError::BadHeader => "invalid page header",
             PageError::BadSignature => "page signature does not verify",
             PageError::BadClaim => "invalid page claim",
+            PageError::BadShelf => "invalid page shelf",
             PageError::BadLink => "invalid page link",
             PageError::FromFuture => "page says it was made in the future",
         })
@@ -738,6 +746,74 @@ impl PageClaim {
     }
 }
 
+/// The `shelf` list carried inside `Inner::PageClaim` (docs/names-and-visits-design.md V):
+/// `{"version":<ms>,"pages":["<base64 signed header>", ...]}`. The default (version 0, no
+/// pages) is omitted from the claim JSON; any version above 0 is carried even with no pages
+/// so a visitor learns that the list became empty.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageShelf {
+    #[serde(default)]
+    pub version: u64,
+    #[serde(default)]
+    pub pages: Vec<String>,
+}
+
+impl PageShelf {
+    pub fn is_empty(&self) -> bool {
+        self.version == 0 && self.pages.is_empty()
+    }
+
+    /// Build a shelf from already-signed headers, carrying exact header bytes in standard
+    /// base64 with padding.
+    pub fn from_headers(version: u64, headers: &[PageHeader]) -> Self {
+        Self {
+            version,
+            pages: headers
+                .iter()
+                .map(|header| BASE64.encode(header.bytes()))
+                .collect(),
+        }
+    }
+
+    /// Wire-shape check used by `Inner::validate`: at most eight headers. Everything that can
+    /// make the whole list be dropped instead of the claim (base64, signature, key, labels) is
+    /// checked by [`PageShelf::verify`] when a list is received.
+    pub fn validate_wire(&self) -> Result<(), PageError> {
+        if self.pages.len() > MAX_SHELF_PAGES {
+            return Err(PageError::BadShelf);
+        }
+        Ok(())
+    }
+
+    /// Verify every header in the list against `page_key`: strict base64, signed header that
+    /// verifies, belongs to this page key, no label twice, at most eight. Any failure rejects
+    /// the whole list. Returns the headers in the order carried.
+    pub fn verify(&self, page_key: &PageKey) -> Result<Vec<PageHeader>, PageError> {
+        self.validate_wire()?;
+        if self.version == 0 && !self.pages.is_empty() {
+            return Err(PageError::BadShelf);
+        }
+        let mut labels = BTreeSet::new();
+        let mut headers = Vec::with_capacity(self.pages.len());
+        for text in &self.pages {
+            let bytes = BASE64.decode(text).map_err(|_| PageError::BadShelf)?;
+            if BASE64.encode(&bytes) != *text
+                || bytes.is_empty()
+                || bytes.len() > MAX_PAGE_HEADER_BYTES
+            {
+                return Err(PageError::BadShelf);
+            }
+            let header = PageHeader::decode_verified(&bytes).map_err(|_| PageError::BadShelf)?;
+            if header.page_key != *page_key || !labels.insert(header.label.clone()) {
+                return Err(PageError::BadShelf);
+            }
+            headers.push(header);
+        }
+        Ok(headers)
+    }
+}
+
 /// Build the link text `pathweft:page/1/<64 lowercase hex key>/<label>` (home ends in `/`).
 pub fn page_link(page_key: &PageKey, label: &PageLabel) -> Result<String, PageError> {
     validate_label(label.as_str())?;
@@ -913,6 +989,7 @@ mod tests {
             label: header.label.clone(),
             version: header.page_version,
             gone: header.gone,
+            visit: false,
         }
     }
 
@@ -1242,6 +1319,7 @@ mod tests {
             page_key: claim.page_key,
             identity: claim.identity,
             signature: claim.signature,
+            shelf: PageShelf::default(),
         }
         .to_bytes()
         .unwrap();
@@ -1261,6 +1339,7 @@ mod tests {
                 page_key: claim.page_key,
                 identity,
                 signature: claim.signature,
+                shelf: PageShelf::default(),
             }
         );
         // Wrong identity fails the signature.
@@ -1372,6 +1451,7 @@ mod tests {
             label: PageLabel::home(),
             version: 1,
             gone: false,
+            visit: false,
         };
         let max_total = MAX_PAGE_ITEM_BYTES;
         assert_eq!(max_total, 512 + 65_536);
@@ -1518,6 +1598,41 @@ mod tests {
         assert_eq!(value["page"]["header_len"], header.bytes().len());
         assert_eq!(value["page"]["page_key"], header.page_key.to_string());
         assert_eq!(value["page"]["label"], "");
+        // The visit flag is left out when false, allowed on a live offer, and refused
+        // with gone or inside a group.
+        assert!(value["page"].get("visit").is_none());
+        let mut visited_meta = meta.clone();
+        visited_meta.visit = true;
+        let visited = page_offer(&header, KNOWN_HTML, Some(visited_meta.clone()));
+        let visited_bytes = visited.to_bytes().unwrap();
+        let visited_value: serde_json::Value = serde_json::from_slice(&visited_bytes).unwrap();
+        assert_eq!(visited_value["page"]["visit"], true);
+        let gone_header = PageHeader::sign(
+            &key(),
+            &PageLabel::home(),
+            2,
+            1_800_000_000_000,
+            0,
+            true,
+            "Hello",
+            "Aman",
+            0,
+            [0; 32],
+        )
+        .unwrap();
+        let mut visit_gone = good_meta(&gone_header);
+        visit_gone.visit = true;
+        assert!(
+            page_offer(&gone_header, b"", Some(visit_gone))
+                .to_bytes()
+                .is_err()
+        );
+        let mut grouped = visited.clone();
+        if let Inner::ItemOffer { group_id, .. } = &mut grouped {
+            *group_id = Some("11".repeat(32).parse().unwrap());
+        }
+        assert!(grouped.to_bytes().is_err());
+        assert!(visited.to_bytes().is_ok());
         // Page kind without page metadata fails validation.
         let no_meta = page_offer(&header, KNOWN_HTML, None);
         assert!(no_meta.to_bytes().is_err());
@@ -1675,5 +1790,141 @@ mod tests {
                 .check_against_header(&header, total, &hash)
                 .is_err()
         );
+    }
+
+    /// List wire format: exact bytes, max size with eight longest headers, nine refused,
+    /// every list check (foreign key, label twice, one bad header) rejects the whole list.
+    #[test]
+    fn v13_shelf_wire_limits_and_verify() {
+        let header = home_header();
+        let page_key = header.page_key;
+        let shelf = PageShelf::from_headers(1_798_876_800_000, std::slice::from_ref(&header));
+        let shelf_json = serde_json::to_string(&shelf).unwrap();
+        assert_eq!(
+            shelf_json,
+            r#"{"version":1798876800000,"pages":["AdBKsjJ0K7SrOhNovUYV5ObQIkq3GgFrr4UgozLJd4c3AAAAAAAAAAABAAABoxhcUAAAAAAAAAAAAAAABUhlbGxvAARBbWFuAAAAEdRNLTtLGTqcPX0NnfjZzqi+vmkp6nOgmXWvia95e5hUzNCSBtYGQLzGDjb/dDw93Yy1vBdFLWMsdRodT7jofb+cgZ6QtuIbMOwDmX+MySoTZu6KAWBMf3/YD+utV0oDAg=="]}"#
+        );
+        assert_eq!(shelf_json.len(), 270);
+        let identity = NodeId([0x55; 32]);
+        let claim = PageClaim::sign(&key(), identity);
+        let inner = Inner::PageClaim {
+            page_key: claim.page_key,
+            identity,
+            signature: claim.signature,
+            shelf: shelf.clone(),
+        };
+        let bytes = inner.to_bytes().unwrap();
+        assert_eq!(bytes.len(), 611, "claim with one page");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["shelf"]["version"], 1_798_876_800_000u64);
+        assert_eq!(value["shelf"]["pages"][0].as_str().unwrap(), shelf.pages[0]);
+        assert_eq!(Inner::from_bytes(&bytes).unwrap(), inner);
+        // A claim with the default shelf carries no `shelf` field at all (332 bytes).
+        let plain = Inner::PageClaim {
+            page_key: claim.page_key,
+            identity,
+            signature: claim.signature,
+            shelf: PageShelf::default(),
+        };
+        let plain_bytes = plain.to_bytes().unwrap();
+        assert_eq!(plain_bytes.len(), 332);
+        let plain_value: serde_json::Value = serde_json::from_slice(&plain_bytes).unwrap();
+        assert!(plain_value.get("shelf").is_none());
+        // An empty list above version 0 is carried, so a visitor learns it became empty.
+        let emptied = PageShelf {
+            version: 5,
+            pages: Vec::new(),
+        };
+        assert!(!emptied.is_empty());
+        assert_eq!(
+            serde_json::to_string(&emptied).unwrap(),
+            r#"{"version":5,"pages":[]}"#
+        );
+
+        // Eight longest headers fit one inner message; nine are refused.
+        let mut headers = Vec::new();
+        for i in 0..8u8 {
+            let label = PageLabel::parse(&format!("l{:031}", i as u64)).unwrap();
+            let h = PageHeader::sign(
+                &key(),
+                &label,
+                u64::from(i) + 1,
+                1_800_000_000_000 + u64::from(i),
+                0,
+                false,
+                &"T".repeat(80),
+                &"N".repeat(64),
+                1,
+                page_content_hash(b"x"),
+            )
+            .unwrap();
+            assert_eq!(h.bytes().len(), MAX_PAGE_HEADER_BYTES);
+            headers.push(h);
+        }
+        let eight = PageShelf::from_headers(1_798_876_800_000, &headers);
+        assert_eq!(eight.pages.len(), MAX_SHELF_PAGES);
+        let verified = eight.verify(&page_key).unwrap();
+        assert_eq!(verified, headers);
+        let big = Inner::PageClaim {
+            page_key: claim.page_key,
+            identity,
+            signature: claim.signature,
+            shelf: eight.clone(),
+        };
+        let big_bytes = big.to_bytes().unwrap();
+        assert_eq!(big_bytes.len(), 4_016, "eight longest headers fit");
+        assert!(big_bytes.len() <= crate::MAX_INNER_BYTES);
+        let mut nine = eight.clone();
+        nine.pages.push(eight.pages[0].clone());
+        assert_eq!(nine.verify(&page_key), Err(PageError::BadShelf));
+        let nine_inner = Inner::PageClaim {
+            page_key: claim.page_key,
+            identity,
+            signature: claim.signature,
+            shelf: nine,
+        };
+        assert!(nine_inner.to_bytes().is_err());
+
+        // Foreign key, label twice, one bad header, non-standard base64, version 0 with pages:
+        // the whole list fails.
+        let other_header = PageHeader::sign(
+            &other_key(),
+            &PageLabel::home(),
+            1,
+            1_800_000_000_000,
+            0,
+            false,
+            "Hello",
+            "Aman",
+            KNOWN_HTML.len() as u32,
+            page_content_hash(KNOWN_HTML),
+        )
+        .unwrap();
+        let foreign = PageShelf::from_headers(1, std::slice::from_ref(&other_header));
+        assert!(foreign.verify(&page_key).is_err());
+        let twice = PageShelf {
+            version: 1,
+            pages: vec![shelf.pages[0].clone(), shelf.pages[0].clone()],
+        };
+        assert!(twice.verify(&page_key).is_err());
+        let mut bad_bytes = header.bytes().to_vec();
+        bad_bytes[0] ^= 1;
+        let bad = PageShelf {
+            version: 1,
+            pages: vec![BASE64.encode(&bad_bytes)],
+        };
+        assert!(bad.verify(&page_key).is_err());
+        let unpadded = PageShelf {
+            version: 1,
+            pages: vec![shelf.pages[0].trim_end_matches('=').to_owned()],
+        };
+        assert!(unpadded.verify(&page_key).is_err());
+        let zero_version = PageShelf {
+            version: 0,
+            pages: shelf.pages.clone(),
+        };
+        assert!(zero_version.verify(&page_key).is_err());
+        let valid = shelf.verify(&page_key).unwrap();
+        assert_eq!(valid, vec![header]);
     }
 }

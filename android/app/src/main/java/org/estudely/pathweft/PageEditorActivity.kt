@@ -46,6 +46,7 @@ class PageEditorActivity : Activity() {
         const val EXTRA_EXISTING_TITLE = "existing_title"
         const val EXTRA_EXISTING_NAME = "existing_name"
         const val EXTRA_EXISTING_HTML = "existing_html"
+        const val EXTRA_EXISTING_SHARED = "existing_shared"
         private const val REQUEST_PREVIEW = 0x506E
         private const val EDITS = "page_edits"
     }
@@ -79,12 +80,28 @@ class PageEditorActivity : Activity() {
     private val swatches = mutableListOf<TextView>()
     private var busy = false
     private var newVersion = false
+    private var hasChat = false
+    private var shareOn = false
+    private lateinit var shareRow: LinearLayout
+    private lateinit var shareSwitch: PillSwitch
+    private lateinit var shareNote: TextView
+    private lateinit var noChatNote: TextView
+    private lateinit var editorUi: PageEditorUi
     private var existingLabel = ""
     private var newPageLabel: String? = null
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         look = Look(this)
+        newVersion = intent.getBooleanExtra(EXTRA_NEW_VERSION, false)
+        val contactExtra = intent.getStringExtra(EXTRA_CONTACT)
+        val groupExtra = intent.getBooleanExtra(EXTRA_GROUP, false)
+        hasChat = !newVersion && (!contactExtra.isNullOrEmpty() || groupExtra)
+        editorUi = PageModel.editorUi(
+            fromChat = hasChat, newVersion = newVersion,
+            shared = intent.getBooleanExtra(EXTRA_EXISTING_SHARED, false), texts = texts,
+        )
+        shareOn = editorUi.shareDefault
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(look.ground)
@@ -131,6 +148,57 @@ class PageEditorActivity : Activity() {
             setPadding(look.px(2f), look.px(5f), look.px(2f), look.px(10f))
         }
         column.addView(nameNote, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+        // E-148 V: publish for all contacts (from a chat) or Publish without a chat.
+        shareRow = LinearLayout(this).apply {
+            id = R.id.pages_editor_share_row
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = look.px(48f)
+            setPadding(look.px(2f), 0, look.px(2f), 0)
+            background = look.press(null)
+            isClickable = true
+            isFocusable = true
+            speaksAsButton()
+        }
+        val shareLabel = look.label(15f, look.ink, look.medium).apply {
+            text = editorUi.shareLabel.orEmpty()
+            setLineSpacing(0f, 1.05f)
+        }
+        shareSwitch = PillSwitch(this, look).apply {
+            id = R.id.pages_editor_share_switch
+            checked = shareOn
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        shareRow.addView(shareLabel, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = look.px(12f) })
+        shareRow.addView(shareSwitch)
+        shareRow.contentDescription = editorUi.shareLabel.orEmpty()
+        fun setShare(on: Boolean) {
+            shareOn = on
+            shareSwitch.checked = on
+            if (android.os.Build.VERSION.SDK_INT >= 30) shareRow.stateDescription =
+                getString(if (on) android.R.string.yes else android.R.string.no)
+        }
+        shareRow.setOnClickListener { setShare(!shareOn) }
+        shareSwitch.onToggle = { setShare(it) }
+        shareRow.visibility = if (editorUi.showShareSwitch) View.VISIBLE else View.GONE
+        column.addView(shareRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        shareNote = look.label(12.5f, look.soft).apply {
+            id = R.id.pages_editor_share_note
+            text = editorUi.note
+            setLineSpacing(0f, 1.1f)
+            setPadding(look.px(2f), look.px(2f), look.px(2f), look.px(4f))
+            visibility = if (editorUi.note.isEmpty()) View.GONE else View.VISIBLE
+        }
+        column.addView(shareNote, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        noChatNote = look.label(12.5f, look.soft).apply {
+            id = R.id.pages_editor_no_chat_note
+            text = editorUi.extraNote.orEmpty()
+            setLineSpacing(0f, 1.1f)
+            setPadding(look.px(2f), 0, look.px(2f), look.px(10f))
+            visibility = if (editorUi.extraNote.isNullOrEmpty()) View.GONE else View.VISIBLE
+        }
+        column.addView(noChatNote, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
         // Write a page.
         writeFields = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -251,7 +319,7 @@ class PageEditorActivity : Activity() {
         root.addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         val newVersionNote = look.label(13.5f, look.soft).apply {
             id = R.id.pages_editor_new_version_note
-            text = texts.text(PageMsg.NEW_VERSION_NOTE)
+            text = editorUi.newVersionNote ?: texts.text(PageMsg.NEW_VERSION_NOTE)
             visibility = View.GONE
             setPadding(look.px(18f), look.px(8f), look.px(18f), 0)
         }
@@ -311,7 +379,6 @@ class PageEditorActivity : Activity() {
         }
         intent.getByteArrayExtra(EXTRA_PREFILL_PICTURE)?.let { loadSavedPicture(it) }
         if (intent.getBooleanExtra(EXTRA_START_HTML, false)) setMode(true)
-        newVersion = intent.getBooleanExtra(EXTRA_NEW_VERSION, false)
         if (newVersion) {
             existingLabel = intent.getStringExtra(EXTRA_EXISTING_LABEL) ?: ""
             val key = (intent.getStringExtra(EXTRA_EXISTING_PAGE_KEY) ?: "") + "\u0000" + existingLabel
@@ -334,9 +401,13 @@ class PageEditorActivity : Activity() {
                 setMode(true)
             }
             val save = findViewById<Button>(R.id.pages_editor_preview)
-            save.text = getString(R.string.pages_save_new_version)
+            save.text = editorUi.previewButton
             save.setOnClickListener { saveNewVersion() }
-            findViewById<TextView>(R.id.pages_editor_new_version_note)?.visibility = View.VISIBLE
+            val versionNote = editorUi.newVersionNote.orEmpty()
+            findViewById<TextView>(R.id.pages_editor_new_version_note)?.let {
+                it.text = versionNote
+                it.visibility = if (versionNote.isEmpty()) View.GONE else View.VISIBLE
+            }
         }
         refreshSize()
     }
@@ -481,6 +552,7 @@ class PageEditorActivity : Activity() {
             .putExtra(PageViewerActivity.EXTRA_AUTHOR, getString(R.string.pages_by_you))
             .putExtra(PageViewerActivity.EXTRA_HTML, bytes)
             .putExtra(PageViewerActivity.EXTRA_PREVIEW, true)
+            .putExtra(PageViewerActivity.EXTRA_PREVIEW_PUBLISH, editorUi.kind == PageEditorKind.NEW_WITHOUT_CHAT)
         startActivityForResult(intent, REQUEST_PREVIEW)
     }
 
@@ -509,10 +581,15 @@ class PageEditorActivity : Activity() {
         val group = if (newVersion) false else intent.getBooleanExtra(EXTRA_GROUP, false)
         val label = if (newVersion) existingLabel else (newPageLabel ?: PageModel.newLabel().also { newPageLabel = it })
         val wasHtml = htmlMode
+        val shareArg: Boolean? = when {
+            newVersion -> null
+            !hasChat -> true
+            else -> shareOn
+        }
         worker.execute {
             val result = try {
                 PageNodeHolder.node().publish(label = label, title = title, name = name, endMs = 0, html = bytes,
-                    peerId = peer?.takeIf { it.isNotEmpty() }, group = group)
+                    peerId = peer?.takeIf { it.isNotEmpty() }, group = group, share = shareArg)
             } catch (_: Exception) { null }
             val error = PageNodeHolder.node().lastError()
             runOnUiThread {

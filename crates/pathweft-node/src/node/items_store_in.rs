@@ -244,6 +244,21 @@ impl State {
         self.store_in_internet_ok(peer, group)
     }
 
+    /// Loading ahead: the stored copy of an ahead visit offer is not fetched while this
+    /// phone's network is metered or unknown; a tap on the same page makes the ask ordinary.
+    fn store_in_ahead_metered(&self, row: &IncomingRow) -> bool {
+        if self.page_on_unmetered_wifi() {
+            return false;
+        }
+        let Some(meta) = row.meta.page() else {
+            return false;
+        };
+        meta.visit
+            && self
+                .pages
+                .visit_ask_is_ahead(row.sender, meta.page_key, &meta.label)
+    }
+
     /// A real change arrived: a new internet policy or network. A backed-off
     /// fetch may try early (once a minute, at most three an hour per item).
     pub(super) fn item_store_in_note_policy_changed(&self) {
@@ -777,6 +792,9 @@ impl State {
                 if !row.state.is_incomplete() || self.is_blocked(&row.sender) {
                     continue;
                 }
+                if self.store_in_ahead_metered(row) {
+                    continue;
+                }
                 if let Some(group) = row.group_id
                     && !self.store_in_group_member(group, row.sender)
                 {
@@ -912,6 +930,9 @@ impl State {
                 return Ok(());
             };
             if !row.state.is_incomplete() || self.is_blocked(&row.sender) {
+                return Ok(());
+            }
+            if self.store_in_ahead_metered(&row) {
                 return Ok(());
             }
             if let Some(group) = row.group_id
@@ -1091,6 +1112,9 @@ impl State {
         for row in &snapshot.rows {
             let Row::Incoming(row) = row else { continue };
             if !row.state.is_incomplete() || self.is_blocked(&row.sender) {
+                continue;
+            }
+            if self.store_in_ahead_metered(row) {
                 continue;
             }
             if let Some(group) = row.group_id

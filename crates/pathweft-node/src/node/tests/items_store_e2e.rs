@@ -1694,6 +1694,7 @@ async fn page_arrives_over_the_store_and_a_bad_copy_is_refused_before_the_page_s
             html: B64.encode(&html),
             contact: Some(lab.b.id),
             group: None,
+            share: None,
         })
         .await;
     assert!(response.ok, "{:?}", response.error);
@@ -1768,6 +1769,7 @@ async fn page_arrives_over_the_store_and_a_bad_copy_is_refused_before_the_page_s
             html: B64.encode(&html),
             contact: Some(lab.b.id),
             group: None,
+            share: None,
         })
         .await;
     assert!(response.ok, "{:?}", response.error);
@@ -1869,6 +1871,7 @@ async fn publish_page(peer: &Peer, contact: Option<NodeId>) -> pathweft_core::Pa
             html: B64.encode(b"<p>whose page is this</p>"),
             contact,
             group: None,
+            share: None,
         })
         .await;
     assert!(response.ok, "{:?}", response.error);

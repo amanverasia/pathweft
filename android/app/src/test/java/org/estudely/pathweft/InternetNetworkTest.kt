@@ -34,6 +34,19 @@ class InternetNetworkTest {
         assertTrue(vpnOnly.facts(27, legacyRoaming = { true }).getBoolean("roaming"))
         assertFalse(vpnOnly.facts(27, legacyRoaming = { false }).getBoolean("roaming"))
         assertFalse(InternetCapabilities("1", validated = true).facts(27, legacyRoaming = { error("wi-fi") }).getBoolean("roaming"))
+        // Below API 31 there is no direct object; Wi-Fi still travels top-level for loading
+        // contacts' pages ahead (D-152) without switching on the direct test there.
+        val oldWifi = InternetCapabilities("7", validated = true, wifi = true, metered = false)
+            .facts(27, legacyRoaming = { false })
+        assertTrue(oldWifi.getBoolean("wifi"))
+        assertFalse(oldWifi.has("direct"))
+        assertFalse(oldWifi.getBoolean("metered"))
+        val oldMobile = InternetCapabilities("7", validated = true, cellular = true, metered = false)
+            .facts(30, legacyRoaming = { false })
+        assertFalse(oldMobile.getBoolean("wifi"))
+        val modernWifi = InternetCapabilities("7", validated = true, wifi = true, metered = false)
+            .facts(31, legacyRoaming = { false }, direct = JSONObject().put("wifi", true))
+        assertFalse("API 31+ reports Wi-Fi inside direct", modernWifi.has("wifi"))
     }
 
     // T13: the JSON of section 4.1, field for field. The literal example is

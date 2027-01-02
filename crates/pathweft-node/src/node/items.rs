@@ -989,6 +989,9 @@ impl State {
         let mut entries: Vec<(u64, String, Value)> = Vec::new();
         let mut outgoing_groups: HashMap<Uuid, Vec<OutgoingRow>> = HashMap::new();
         for row in &snapshot.rows {
+            if crate::items::row_is_visit(row) {
+                continue;
+            }
             match row {
                 Row::Outgoing(row) => {
                     let belongs = match chat {
@@ -1459,6 +1462,15 @@ impl State {
         group: Option<NodeId>,
         inner: Inner,
     ) -> Result<()> {
+        self.item_secure_send_inner(peer, group, inner).await
+    }
+
+    async fn item_secure_send_inner(
+        &self,
+        peer: NodeId,
+        group: Option<NodeId>,
+        inner: Inner,
+    ) -> Result<()> {
         ensure!(!self.is_blocked(&peer), "item peer is blocked");
         let plaintext = inner.to_bytes()?;
         let Some(sessions) = &self.sessions else {
@@ -1604,6 +1616,7 @@ impl State {
             item,
             created_ms: now,
             expiry_ms: expiry,
+            ahead: false,
         };
         self.item_keys.save().await?;
         let revision = match self.items_call(move |store| store.add_outgoing(add)).await {
@@ -1890,31 +1903,36 @@ impl State {
             let mut rt = self.items_rt.lock().unwrap();
             let mut seen_keys: HashSet<String> = HashSet::new();
             for row in &snapshot.rows {
-                let (key, chat) = match row {
+                match row {
                     Row::Outgoing(row) => {
                         if row.state.is_waiting() {
                             live_wires.insert(row.wire_item_id);
                         }
-                        (
-                            format!("o{}:{}", row.logical_id, row.recipient),
-                            match row.group_id {
-                                Some(group) => ChatRef::Group(group),
-                                None => ChatRef::Contact(row.recipient),
-                            },
-                        )
                     }
                     Row::Incoming(row) => {
                         if row.state.is_incomplete() {
                             live_incoming.insert(row.item_id);
                         }
-                        (
-                            format!("i{}", row.item_id),
-                            match row.group_id {
-                                Some(group) => ChatRef::Group(group),
-                                None => ChatRef::Contact(row.sender),
-                            },
-                        )
                     }
+                }
+                if crate::items::row_is_visit(row) {
+                    continue;
+                }
+                let (key, chat) = match row {
+                    Row::Outgoing(row) => (
+                        format!("o{}:{}", row.logical_id, row.recipient),
+                        match row.group_id {
+                            Some(group) => ChatRef::Group(group),
+                            None => ChatRef::Contact(row.recipient),
+                        },
+                    ),
+                    Row::Incoming(row) => (
+                        format!("i{}", row.item_id),
+                        match row.group_id {
+                            Some(group) => ChatRef::Group(group),
+                            None => ChatRef::Contact(row.sender),
+                        },
+                    ),
                 };
                 seen_keys.insert(key.clone());
                 let store = match row {
@@ -2061,18 +2079,13 @@ impl State {
                 entry.active = Some(Instant::now());
                 entry.asked.clone_from(&ranges);
             }
-            let _ = self
-                .item_secure_send(
-                    sender,
-                    group,
-                    Inner::ItemWant {
-                        item_id,
-                        status: ItemWantStatus::Missing,
-                        ranges,
-                        reason: None,
-                    },
-                )
-                .await;
+            let want = Inner::ItemWant {
+                item_id,
+                status: ItemWantStatus::Missing,
+                ranges,
+                reason: None,
+            };
+            let _ = self.item_secure_send(sender, group, want).await;
         }
     }
 
@@ -2573,6 +2586,19 @@ impl State {
         if !fits {
             return;
         }
+        if offer.kind == ItemKind::Page
+            && let Some(meta) = offer.page.as_ref()
+            && meta.visit
+        {
+            // A visit offer is taken only for a fitting open ask, before any row, key or
+            // fetch exists; anything else is dropped (docs/names-and-visits V step 4).
+            if offer.group_id.is_some() || meta.gone {
+                return;
+            }
+            if !self.page_visit_offer_fits(source, meta).await {
+                return;
+            }
+        }
         // A kind this build does not handle (voice until its sender lands) is refused
         // quietly: no row, no key, no notice, only the refusal to the sender.
         if !ITEM_KINDS.contains(&kind_name(offer.kind)) {
@@ -2609,6 +2635,10 @@ impl State {
             match chk {
                 Ok(super::pages::PageOfferCheck::Blocked) => return,
                 Ok(super::pages::PageOfferCheck::Full) => {
+                    if meta.visit {
+                        self.page_visit_problem(source, &meta.label, "space_full")
+                            .await;
+                    }
                     self.items_rt.lock().unwrap().answer_routed(
                         offer.item_id,
                         source,
@@ -2746,6 +2776,7 @@ impl State {
                     label: page.label,
                     version: page.version,
                     gone: page.gone,
+                    visit: page.visit,
                 },
                 _ => return,
             };
@@ -3123,6 +3154,118 @@ impl State {
         for group in gone {
             let store = Arc::clone(&self.items);
             let _ = tokio::task::spawn_blocking(move || store.delete_for_group(group)).await;
+        }
+    }
+
+    /// At start, finish cleanups a stop between the saved decision and its work left behind:
+    /// blocked page keys, blocked contacts, page item rows older than the stored version, broken
+    /// visit rows, and the visit state of people who are no contacts. Chat copies and fine
+    /// contacts' pages stay. Somebody missing from the contact list is NOT treated as a deleted
+    /// contact: group members need not be contacts, and a phone can start with an empty list.
+    /// Their photos and chat items stay; the app repeats an unfinished deletion by itself.
+    pub(super) async fn reconcile_pages_and_items(&self) {
+        let owner = self.identity.id();
+        let now = self.page_now_ms();
+        let contacts: HashSet<NodeId> = self.contact_ids().into_iter().collect();
+        let blocked: HashSet<NodeId> = self.blocks.lock().unwrap().list().into_iter().collect();
+        let mut peers: HashSet<NodeId> = blocked.clone();
+        if let Ok(snapshot) = self.items.snapshot_async().await {
+            for row in &snapshot.rows {
+                match row {
+                    Row::Outgoing(row) => {
+                        peers.insert(row.recipient);
+                    }
+                    Row::Incoming(row) => {
+                        peers.insert(row.sender);
+                    }
+                }
+            }
+        }
+        let page_contacts = self
+            .pages_call(|store| Ok(store.known_contacts()))
+            .await
+            .unwrap_or_default();
+        peers.extend(page_contacts);
+        let mut blocked_contacts: Vec<NodeId> = peers
+            .iter()
+            .filter(|peer| blocked.contains(peer))
+            .copied()
+            .collect();
+        blocked_contacts.sort_unstable();
+        let mut strangers: Vec<NodeId> = peers
+            .iter()
+            .filter(|peer| **peer != owner && !blocked.contains(peer) && !contacts.contains(peer))
+            .copied()
+            .collect();
+        strangers.sort_unstable();
+        for peer in blocked_contacts {
+            self.item_peer_removed(peer, true).await;
+            self.visit_forget_contact(peer);
+            let _ = self
+                .pages_call(move |store| store.forget_contact(peer))
+                .await;
+        }
+        for peer in strangers {
+            self.visit_forget_contact(peer);
+            let _ = self
+                .pages_call(move |store| store.forget_contact(peer))
+                .await;
+        }
+        for key in self.pages.blocks() {
+            let _ = self.pages_call(move |store| store.block(key)).await;
+            let _ = self
+                .items_call(move |store| store.purge_page_items(key, None, None, now))
+                .await;
+        }
+        let versions = self
+            .pages_call(|store| Ok(store.page_versions()))
+            .await
+            .unwrap_or_default();
+        for (key, label, version) in versions {
+            let _ = self
+                .items_call(move |store| {
+                    store.purge_page_items(key, Some(label), Some(version), now)
+                })
+                .await;
+        }
+        let Ok(snapshot) = self.items.snapshot_async().await else {
+            return;
+        };
+        for row in snapshot.rows {
+            match row {
+                Row::Outgoing(row) if row.meta.is_visit() => {
+                    let valid = !blocked.contains(&row.recipient)
+                        && contacts.contains(&row.recipient)
+                        && row.meta.page().is_some_and(|meta| {
+                            self.pages
+                                .own_live_published_version(&meta.page_key, &meta.label)
+                                == Some(meta.version)
+                        });
+                    if !valid {
+                        let logical = row.logical_id;
+                        let _ = self
+                            .items_call(move |store| store.delete_item(logical))
+                            .await;
+                    }
+                }
+                Row::Incoming(row) if row.meta.is_visit() => {
+                    let fits = if let Some(meta) = row.meta.page() {
+                        let (sender, key, label) = (row.sender, meta.page_key, meta.label);
+                        self.pages_call(move |store| {
+                            Ok(store.visit_offer_fits(sender, key, &label, now))
+                        })
+                        .await
+                        .unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    if !fits {
+                        let id = row.item_id;
+                        let _ = self.items_call(move |store| store.delete_item(id)).await;
+                    }
+                }
+                _ => {}
+            }
         }
     }
 }

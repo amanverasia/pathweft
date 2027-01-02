@@ -99,6 +99,10 @@ pub struct PageMeta {
     pub label: PageLabel,
     pub version: u64,
     pub gone: bool,
+    /// A visit copy asked for from the author's list (docs/names-and-visits-design.md V):
+    /// forbidden in groups and with `gone`. Left out when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub visit: bool,
 }
 
 impl PageMeta {
@@ -107,6 +111,9 @@ impl PageMeta {
             return Err(PageError::BadHeader);
         }
         if self.version == 0 {
+            return Err(PageError::BadHeader);
+        }
+        if self.visit && self.gone {
             return Err(PageError::BadHeader);
         }
         if self.gone {

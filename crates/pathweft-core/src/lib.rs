@@ -47,10 +47,11 @@ pub use mailbox_invite::{
 };
 pub use page::{
     MAX_PAGE_HEADER_BYTES, MAX_PAGE_HTML_BYTES, MAX_PAGE_ITEM_BYTES, MAX_PAGE_LABEL_BYTES,
-    MAX_PAGE_NAME_BYTES, MAX_PAGE_TITLE_BYTES, PAGE_FUTURE_MS, PAGE_HEADER_SLOT_BYTES, PageClaim,
-    PageError, PageHeader, PageKey, PageLabel, PageSignature, check_page_not_future,
-    claim_signature, next_page_version, next_publish_ms, page_content_hash, page_link,
-    parse_page_link, validate_label, validate_name, validate_title, verify_claim_signature,
+    MAX_PAGE_NAME_BYTES, MAX_PAGE_TITLE_BYTES, MAX_SHELF_PAGES, PAGE_FUTURE_MS,
+    PAGE_HEADER_SLOT_BYTES, PageClaim, PageError, PageHeader, PageKey, PageLabel, PageShelf,
+    PageSignature, SHELF_NOTICE_KEEP_MS, check_page_not_future, claim_signature, next_page_version,
+    next_publish_ms, page_content_hash, page_link, parse_page_link, validate_label, validate_name,
+    validate_title, verify_claim_signature,
 };
 pub use router::{Action, DropReason, Origin, Router, SEEN_CAPACITY};
 pub use secret_json::to_zeroizing_json;

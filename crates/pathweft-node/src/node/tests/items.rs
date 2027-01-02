@@ -1918,6 +1918,7 @@ async fn fill(peer: &Peer) {
                     item: jpeg(size),
                     created_ms: outbox::now_ms().unwrap(),
                     expiry_ms: outbox::now_ms().unwrap() + 60_000,
+                    ahead: false,
                 });
                 if added.is_err() {
                     if size > 1_000 {

@@ -913,9 +913,10 @@ internal class ChatRows(
     }
 
     fun show(items: List<ChatItem>) {
-        val keep = items.map { it.key }.toSet()
+        val unique = items.distinctBy { it.key }
+        val keep = unique.map { it.key }.toSet()
         for (key in rows.keys.toList()) if (key !in keep) container.removeView(rows.remove(key)!!.first)
-        items.forEachIndexed { index, item ->
+        unique.forEachIndexed { index, item ->
             var entry = rows[item.key]
             if (entry != null && !(entry.first as ChatRowView).accepts(item)) {
                 container.removeView(entry.first)

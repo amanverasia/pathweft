@@ -66,10 +66,21 @@ pub(super) struct NetworkFacts {
     cellular: bool,
     metered: bool,
     roaming: bool,
+    /// Below API 31 the app reports Wi-Fi top-level (used only for loading ahead, D-152).
+    #[serde(default)]
+    wifi: bool,
     // iroh trial (D-97): the nested `direct` object (step 3, decision 3).
     // Absent below API 31 and without a network; then no facts reach the node.
     #[serde(default)]
     direct: Option<DirectFacts>,
+}
+
+impl NetworkFacts {
+    /// Wi-Fi that is not metered, for loading contacts' pages ahead (D-152). Above API 31
+    /// this comes from the direct-check facts too; below it from the top-level report.
+    pub(super) fn unmetered_wifi(&self) -> bool {
+        !self.metered && (self.wifi || self.direct.as_ref().is_some_and(|direct| direct.wifi))
+    }
 }
 
 /// The `direct` object of a network report (step 3, section 4.1). The

@@ -17,10 +17,15 @@ internal interface PageNode {
     fun supported(): Boolean
     fun canSend(peerId: String, group: Boolean): ItemCanSend?
     fun listChatPages(peerId: String, group: Boolean, start: Int = 0, limit: Int = 100): List<PageItem>?
+    /** One `item_list` batch with the RAW row count (photos and other kinds included), so paging never skips rows. */
+    fun pageBatch(peerId: String, group: Boolean, start: Int = 0, limit: Int = 100): ChatItemBatch<PageItem>? {
+        val items = listChatPages(peerId, group, start, limit) ?: return null
+        return ChatItemBatch(items, items.size)
+    }
     fun read(pageKey: String, label: String): PageRead?
     fun publish(
         label: String, title: String, name: String, endMs: Long, html: ByteArray,
-        peerId: String? = null, group: Boolean = false,
+        peerId: String? = null, group: Boolean = false, share: Boolean? = null,
     ): PagePublish?
     fun send(pageKey: String, label: String, peerId: String, group: Boolean): Boolean
     fun takeDown(label: String): PagePublish?
@@ -34,6 +39,11 @@ internal interface PageNode {
     fun reportText(pageKey: String, label: String): PageReport?
     fun deleteAll(): Boolean
     fun lastError(): String?
+    fun share(label: String, on: Boolean): PageShare?
+    fun shelf(contact: String): PageShelf?
+    fun visit(contact: String, label: String? = null): PageVisit?
+    /** All rows of page_list, so Settings and the editor see the own pages and their shared mark. */
+    fun ownPages(): List<PageListRow>?
 }
 
 /** A page node whose whole contract is [answer]'s JSON; typed calls parse it. */
@@ -84,12 +94,18 @@ internal abstract class JsonPageNode : PageNode {
         return out
     }
 
-    override fun listChatPages(peerId: String, group: Boolean, start: Int, limit: Int): List<PageItem>? {
+    override fun ownPages(): List<PageListRow>? = allPageRows()?.filter { it.own }
+
+    override fun listChatPages(peerId: String, group: Boolean, start: Int, limit: Int): List<PageItem>? =
+        pageBatch(peerId, group, start, limit)?.items
+
+    override fun pageBatch(peerId: String, group: Boolean, start: Int, limit: Int): ChatItemBatch<PageItem>? {
         val payload = chatField(peerId, group).put("start", start).put("limit", limit.coerceIn(1, 100))
         val listed = resultOf("item_list", payload) ?: return null
+        val total = if (listed.has("total")) listed.optInt("total") else -1
         val metaRows = allPageRows()
         val meta = metaRows?.associateBy { it.pageKey + "\u0000" + it.label }.orEmpty()
-        val rows = listed.optJSONArray("items") ?: return emptyList()
+        val rows = listed.optJSONArray("items") ?: return ChatItemBatch(emptyList(), 0, total)
         val out = mutableListOf<PageItem>()
         val internetOn = internetUsable()
         for (i in 0 until rows.length()) {
@@ -122,10 +138,10 @@ internal abstract class JsonPageNode : PageNode {
                 replaced = m != null && !m.gone && m.version > row.optLong("version", m.version),
                 present = metaRows == null || m != null,
                 store = row.optString("store").takeIf { it in setOf("waiting", "uploading", "stored") },
-                internetOn = internetOn, group = group,
+                internetOn = internetOn, group = group, shared = m?.shared ?: false,
             )
         }
-        return out.asReversed()
+        return ChatItemBatch(out.asReversed(), rows.length(), total)
     }
 
     override fun read(pageKey: String, label: String): PageRead? {
@@ -135,13 +151,14 @@ internal abstract class JsonPageNode : PageNode {
 
     override fun publish(
         label: String, title: String, name: String, endMs: Long, html: ByteArray,
-        peerId: String?, group: Boolean,
+        peerId: String?, group: Boolean, share: Boolean?,
     ): PagePublish? {
         val payload = JSONObject().put("title", title).put("html", Base64.getEncoder().encodeToString(html))
         if (label.isNotEmpty()) payload.put("label", label)
         if (name.isNotEmpty()) payload.put("name", name)
         if (endMs > 0) payload.put("end_ms", endMs)
         if (peerId != null) payload.put(if (group) "group" else "contact", peerId)
+        if (share != null) payload.put("share", share)
         val r = resultOf("page_publish", payload) ?: return null
         return PageModel.parsePublish(r)
     }
@@ -197,6 +214,23 @@ internal abstract class JsonPageNode : PageNode {
         for (row in rows) if (delete(row.pageKey, row.label) == null) ok = false
         return ok
     }
+
+    override fun share(label: String, on: Boolean): PageShare? {
+        val r = resultOf("page_share", JSONObject().put("label", label).put("on", on)) ?: return null
+        return PageModel.parseShare(r)
+    }
+
+    override fun shelf(contact: String): PageShelf? {
+        val r = resultOf("page_shelf", JSONObject().put("contact", contact)) ?: return null
+        return PageModel.parseShelf(r)
+    }
+
+    override fun visit(contact: String, label: String?): PageVisit? {
+        val payload = JSONObject().put("contact", contact)
+        if (label != null) payload.put("label", label)
+        val r = resultOf("page_visit", payload) ?: return null
+        return PageModel.parseVisit(r)
+    }
 }
 
 internal object PageNodeBridge : JsonPageNode() {
@@ -239,11 +273,17 @@ internal class FakePageNode(
     var selfId: String = "me",
     var nowMs: Long = 1_770_000_000_000L,
 ) : JsonPageNode() {
+    /** One page of a contact's published list, for seeding `page_shelf` in tests and the preview. */
+    data class FakeShelfPage(
+        val label: String, val title: String, val version: Long, val publishMs: Long,
+        val endMs: Long = 0, val gone: Boolean = false,
+    )
+
     private data class FakePage(
         val pageKey: String, val label: String, val title: String, val name: String,
         val version: Long, val publishMs: Long, val endMs: Long, val gone: Boolean,
         val html: ByteArray, val own: Boolean, val claim: String, val claimContact: String?,
-        val conflict: Boolean,
+        val conflict: Boolean, val shared: Boolean = false,
     )
     private data class FakeItem(
         val chatKey: String, val id: String, val pageKey: String, val label: String,
@@ -251,10 +291,18 @@ internal class FakePageNode(
         val createdMs: Long, val state: String, val reason: String?, val progress: Int,
         val sentCount: Int, val recipientsTotal: Int,
     )
+    private data class FakeShelfState(
+        var pageKey: String? = null,
+        var heardMs: Long? = null,
+        val pages: MutableList<FakeShelfPage> = mutableListOf(),
+        var ask: PageShelfAsk? = null,
+    )
 
     private val pages = LinkedHashMap<String, FakePage>()
     private val items = mutableListOf<FakeItem>()
     private val blocked = linkedSetOf<String>()
+    private val shelves = linkedMapOf<String, FakeShelfState>()
+    private val blockedContacts = mutableSetOf<String>()
     private val ownPageKey = "a1".repeat(32)
     private var revisionValue = 0L
     private var nextItem = 0
@@ -262,6 +310,10 @@ internal class FakePageNode(
     private var lastPublishMs = 0L
     /** Chat ids that fail in publish and take-down, for the failed list tests. */
     val failChats: MutableSet<String> = mutableSetOf()
+    /** When set, page_shelf and page_visit only accept these contacts; null accepts any non-blank one. */
+    var knownContacts: MutableSet<String>? = null
+    /** False makes page_visit answer `waiting` instead of `internet` when not nearby. */
+    var shelfInternet: Boolean = true
 
     private fun failedEntry(chat: Pair<String, Boolean>, error: String = "item_queue_full: full"): JSONObject =
         JSONObject().put(if (chat.second) "group" else "contact", chat.first).put("error", error)
@@ -298,6 +350,42 @@ internal class FakePageNode(
         if (hasContact == hasGroup) return null
         return if (hasGroup) payload.optString("group") to true else payload.optString("contact") to false
     }
+
+    /** Test/preview helper: set what this phone knows of one contact's published list. */
+    fun seedShelf(
+        contact: String, pageKey: String? = null, pages: List<FakeShelfPage> = emptyList(),
+        heardMs: Long? = null, ask: PageShelfAsk? = null,
+    ) {
+        shelves[contact] = FakeShelfState(pageKey, heardMs, pages.toMutableList(), ask)
+    }
+
+    fun setShelfAsk(contact: String, ask: PageShelfAsk?) {
+        shelves.getOrPut(contact) { FakeShelfState() }.ask = ask
+    }
+
+    fun setShelfHeard(contact: String, heardMs: Long?) {
+        shelves.getOrPut(contact) { FakeShelfState() }.heardMs = heardMs
+    }
+
+    fun setShelfPages(contact: String, pages: List<FakeShelfPage>) {
+        val state = shelves.getOrPut(contact) { FakeShelfState() }
+        state.pages.clear()
+        state.pages += pages
+    }
+
+    /** Test/preview helper: a contact that is blocked for page_shelf and page_visit. */
+    fun blockContact(contact: String, blockedNow: Boolean = true) {
+        if (blockedNow) blockedContacts += contact else blockedContacts -= contact
+    }
+
+    private fun shelfContactError(contact: String): String? {
+        if (contact.isBlank() || contact in blockedContacts) return "page_bad_chat: contact"
+        val known = knownContacts
+        if (known != null && contact !in known) return "page_bad_chat: contact"
+        return null
+    }
+
+    private fun visitSent(): String = if (nearby) "nearby" else if (shelfInternet) "internet" else "waiting"
 
     /** Test/preview helper: add a page received from someone else and its bubble row. */
     fun seedReceived(
@@ -354,7 +442,11 @@ internal class FakePageNode(
                 val start = payload.optInt("start", 0).coerceAtLeast(0)
                 val limit = payload.optInt("limit", 50).coerceIn(1, 100)
                 val rows = JSONArray()
-                for (page in all.drop(start).take(limit)) rows.put(rowOf(page))
+                for (page in all.drop(start).take(limit)) {
+                    val row = rowOf(page)
+                    if (page.own) row.put("shared", page.shared)
+                    rows.put(row)
+                }
                 return ok(JSONObject().put("pages", rows).put("total", all.size).put("revision", revisionValue))
             }
             "page_read" -> {
@@ -398,9 +490,17 @@ internal class FakePageNode(
                 if (endMs != 0L && endMs <= publishMs) return fail("page_bad_header: end time")
                 if (ownPageKey in blocked) return fail("page_blocked: blocked")
                 val existing = pages.values.firstOrNull { it.own && it.pageKey == ownPageKey && it.label == label }
+                val shareArg = if (payload.has("share") && !payload.isNull("share")) payload.optBoolean("share") else null
+                val nextShared = shareArg ?: existing?.shared ?: false
+                if (nextShared && existing?.shared != true || (nextShared && existing?.gone == true)) {
+                    val others = pages.values.count {
+                        it.own && it.shared && !it.gone && !(it.pageKey == ownPageKey && it.label == label)
+                    }
+                    if (others >= MAX_SHARED) return fail("page_shelf_full: eight pages")
+                }
                 val page = FakePage(ownPageKey, label, PageHtml.cleanLine(title, 80), PageHtml.cleanLine(name, 64),
                     version, publishMs, endMs, false, html, true, existing?.claim ?: "none",
-                    existing?.claimContact, false)
+                    existing?.claimContact, false, nextShared)
                 pages[key(ownPageKey, label)] = page
                 lastOwnVersion = version
                 lastPublishMs = publishMs
@@ -436,7 +536,81 @@ internal class FakePageNode(
                 return ok(JSONObject().put("page_key", ownPageKey).put("label", label).put("version", version)
                     .put("publish_ms", publishMs).put("size", html.size).put("html_sha256", sha256(html))
                     .put("header", Base64.getEncoder().encodeToString("fake-header".toByteArray()))
-                    .put("sent", sent).put("failed", failed).put("page_revision", revisionValue))
+                    .put("sent", sent).put("failed", failed).put("page_revision", revisionValue)
+                    .put("shared", nextShared))
+            }
+            "page_share" -> {
+                val label = payload.optString("label", "")
+                if (!PageModel.labelAllowed(label)) return fail("page_bad_label: bad label")
+                if (!payload.has("on") || payload.isNull("on")) return fail("page_bad_request: on")
+                val on = payload.optBoolean("on")
+                val existing = pages[key(ownPageKey, label)] ?: return fail("page_not_found: no page")
+                if (!existing.own) return fail("page_not_own: not own")
+                if (existing.gone) return fail("page_gone: gone")
+                if (on && !existing.shared) {
+                    val others = pages.values.count {
+                        it.own && it.shared && !it.gone && !(it.pageKey == ownPageKey && it.label == label)
+                    }
+                    if (others >= MAX_SHARED) return fail("page_shelf_full: eight pages")
+                }
+                if (existing.shared != on) {
+                    pages[key(ownPageKey, label)] = existing.copy(shared = on)
+                    revisionValue++
+                }
+                return ok(JSONObject().put("shared", on).put("page_revision", revisionValue))
+            }
+            "page_shelf" -> {
+                val contact = payload.optString("contact")
+                shelfContactError(contact)?.let { return fail(it) }
+                val state = shelves[contact]
+                val out = JSONObject().put("contact", contact)
+                val pageKey = state?.pageKey
+                if (!pageKey.isNullOrEmpty()) out.put("page_key", pageKey)
+                state?.heardMs?.let { out.put("heard_ms", it) }
+                val arr = JSONArray()
+                for (p in state?.pages.orEmpty()) {
+                    val stored = if (!pageKey.isNullOrEmpty()) pages[key(pageKey, p.label)] else null
+                    arr.put(JSONObject().put("label", p.label).put("title", p.title).put("version", p.version)
+                        .put("publish_ms", p.publishMs).put("end_ms", p.endMs).put("gone", p.gone)
+                        .put("have", stored?.version ?: 0L))
+                }
+                out.put("pages", arr)
+                state?.ask?.let { ask ->
+                    val a = JSONObject().put("asked_ms", ask.askedMs).put("sent", ask.sent)
+                    if (ask.label != null) a.put("label", ask.label)
+                    ask.percent?.let { a.put("percent", it) }
+                    ask.problem?.let { a.put("problem", it) }
+                    out.put("ask", a)
+                }
+                out.put("page_revision", revisionValue)
+                return ok(out)
+            }
+            "page_visit" -> {
+                val contact = payload.optString("contact")
+                shelfContactError(contact)?.let { return fail(it) }
+                val hasLabel = payload.has("label") && !payload.isNull("label")
+                val label = if (hasLabel) payload.optString("label") else null
+                if (label != null && !PageModel.labelAllowed(label)) return fail("page_bad_label: bad label")
+                val state = shelves.getOrPut(contact) { FakeShelfState() }
+                val now = tick()
+                if (label == null) {
+                    val sent = state.ask?.sent ?: visitSent()
+                    if (state.ask == null) state.ask = PageShelfAsk(null, now, sent)
+                    return ok(JSONObject().put("sent", sent).put("page_revision", revisionValue))
+                }
+                val current = state.ask
+                if (current != null && current.problem == null && current.label == label &&
+                    now - current.askedMs < 60_000) {
+                    return ok(JSONObject().put("sent", "fresh").put("page_revision", revisionValue))
+                }
+                val live = state.pages.any { it.label == label && !it.gone }
+                if (!live) {
+                    state.ask = PageShelfAsk(label, now, "waiting", problem = "not_published")
+                    return ok(JSONObject().put("sent", "waiting").put("page_revision", revisionValue))
+                }
+                val sent = visitSent()
+                state.ask = PageShelfAsk(label, now, sent)
+                return ok(JSONObject().put("sent", sent).put("page_revision", revisionValue))
             }
             "page_take_down" -> {
                 val label = payload.optString("label", "")
@@ -556,5 +730,9 @@ internal class FakePageNode(
             }
             else -> return fail("page_bad_request: unknown command")
         }
+    }
+
+    private companion object {
+        const val MAX_SHARED = 8
     }
 }

@@ -67,7 +67,7 @@ In **Chats** a dot before each name shows who is in reach: filled, or an empty r
 
 ## Send a page
 
-A page is a small website without scripts that you send in a chat, to a person or a group. **Both people need 0.3.37 for pages.**
+A page is a small website without scripts that you send in a chat, to a person or a group, or publish for your contacts. **Both people need 0.3.38 for pages, publishing for contacts and opening a contact's pages.**
 
 1. Open the chat (or group chat) and tap the **+** button beside the message field, then **Page**.
 2. On **Make a page**, use **Write a page** (Title, the Name shown on it, Colour, Text, and **Add a picture**) or **Use HTML** (paste HTML into **Paste the HTML here**, or **Pick an HTML file**). The largest page is 64 KB.
@@ -83,6 +83,18 @@ The three dots at the top right of the viewer have:
 - **Someone else's page:** **Report** (shows what is sent and opens your mail app), **Block** (this author's pages, or the person), **Pass on**, and **Delete** (this phone only).
 
 In **Settings → Pages** you see the space pages use, **Delete all pages**, and **Blocked page authors** with **Unblock**.
+
+### Publish a page for your contacts
+
+1. Open **Settings → Pages** and tap **Make a page** (or open a chat, tap **+**, **Page**, and turn on **Also publish for all my contacts**). On **Make a page**, write the page with **Write a page** or **Use HTML**, then tap **Preview**, then **Publish**. From a chat the button says **Send**; with the switch on, it is sent and published for your contacts.
+2. Every contact you have not blocked can open it from your name, also people you add later. On your own page the three dots also offer **Publish for my contacts** and **Stop publishing**. **Stop publishing** asks **Stop publishing this page?**; copies your contacts only got that way are removed when their phones next hear from yours, while copies you sent in chats stay.
+3. **Your pages** at the top of **Settings → Pages** shows what you published, with **For all contacts**, **Only in chats** or **Taken down**; tap a page to open it. You can publish at most 8 pages at a time. **New version** and **Take down** work as before; a new version of a published page stays published.
+
+### Open a contact's pages
+
+Tap the person on **Network**, then **Pages** (it shows **1 page**, a count, or **No pages for contacts** when their phone has told yours). **Pages by <name>** lists their published pages. A page opens from your phone's copy, or asks their phone for the newest version; the top line shows **newest as of** a time. If their phone does not answer you see **Ask again** and the time of the last answer. If the row says **not on this phone yet** or **new version**, tap it to load it.
+
+Phones load contacts' pages ahead of time when you are near each other or both on Wi-Fi, never over mobile data, so a published page can open even while its author's phone is off. This loading ahead is being tested on virtual phones now.
 
 ## Far apart: over the internet
 

@@ -70,6 +70,7 @@ mod long_text;
 mod nearby;
 mod nearby_ask;
 mod network_view;
+pub(crate) mod page_visits;
 pub(crate) mod pages;
 pub(crate) mod pair;
 pub(crate) mod personal_chat;
@@ -529,6 +530,16 @@ enum SecureOutcome {
     /// pinned, unblocked contact whose NodeId equals the claim's identity.
     PageClaim {
         claim: Box<pathweft_core::PageClaim>,
+        shelf: pathweft_core::PageShelf,
+        ack_due: Option<u32>,
+    },
+    /// A page visit ask was committed; answered only after the commit by a pinned, unblocked
+    /// contact (never receipted).
+    PageAsk {
+        label: Option<pathweft_core::PageLabel>,
+        have: Option<u64>,
+        ahead: bool,
+        over_internet: bool,
         ack_due: Option<u32>,
     },
 }
@@ -613,6 +624,14 @@ enum Body {
     /// A page-key claim, handled only after the session commit (never receipted).
     PageClaim {
         claim: Box<pathweft_core::PageClaim>,
+        shelf: pathweft_core::PageShelf,
+    },
+    /// A page visit ask, handled only after the session commit (never receipted).
+    PageAsk {
+        label: Option<pathweft_core::PageLabel>,
+        have: Option<u64>,
+        ahead: bool,
+        over_internet: bool,
     },
 }
 
@@ -1327,6 +1346,11 @@ pub(crate) struct State {
     pub(super) pages: Arc<crate::pages::PageStore>,
     /// Page event pacing and claims sent per node start (node/pages.rs).
     pub(super) pages_rt: Arc<Mutex<pages::PagesRuntime>>,
+    /// One loading-ahead pass at a time (node/page_visits.rs).
+    page_ahead_lock: tokio::sync::Mutex<()>,
+    /// Owner command `page_network`: this phone is on Wi-Fi that is not metered (used when the
+    /// direct-check facts are absent, as below Android 12). Memory only; false until told.
+    page_unmetered_wifi: AtomicBool,
     /// Weak self handle so `pages_changed` can spawn its coalescing loop from
     /// methods that only have `&self`.
     pages_self: std::sync::OnceLock<std::sync::Weak<State>>,
@@ -1422,6 +1446,21 @@ pub(crate) struct State {
     reset_skew_ms: AtomicU64,
     /// Tests only: moves the wall clock seen by session operations forward (milliseconds).
     session_skew_ms: AtomicU64,
+    /// Tests only: moves the wall clock seen by page operations forward (milliseconds).
+    #[cfg(test)]
+    page_skew_ms: AtomicU64,
+    /// Tests only: loading ahead is on unless a test turns it off.
+    #[cfg(test)]
+    page_ahead_enabled: AtomicBool,
+    /// Tests only: loading-ahead passes spawned and not finished yet.
+    #[cfg(test)]
+    page_ahead_pending: AtomicUsize,
+    /// Tests only: wakes when the last loading-ahead pass finishes.
+    #[cfg(test)]
+    page_ahead_idle: tokio::sync::Notify,
+    /// Tests (and Android bridge tests): loading-ahead passes spawned for all contacts.
+    #[cfg(any(test, feature = "test-support"))]
+    page_ahead_all_spawns: AtomicUsize,
     /// Tests only: the next `SessionAck` is minted but its one transmit is dropped (a lost ack).
     #[cfg(test)]
     drop_next_session_ack: std::sync::atomic::AtomicBool,
@@ -1720,7 +1759,7 @@ impl State {
         )?);
         let item_keys = items::ItemKeys::open(&config.control_socket, identity.clone(), owner);
         let pages = crate::pages::PageStore::open(&config.control_socket, identity.clone(), owner)?;
-        let has_page_key = pages.page_key().is_some();
+        let has_page_key = pages.page_key().is_some() && pages.has_own_page();
         // Files of groups this node no longer knows (forgotten while it was stopped) are
         // removed now, not left for ever. Personal chats are not reconciled: the saved
         // chat-deletion record covers them, and a contact missing from a desktop config
@@ -1791,6 +1830,8 @@ impl State {
             items_rt: Mutex::new(items::ItemRuntime::default()),
             items_wake,
             pages_rt: Arc::new(Mutex::new(pages::PagesRuntime::new(has_page_key))),
+            page_ahead_lock: tokio::sync::Mutex::new(()),
+            page_unmetered_wifi: AtomicBool::new(false),
             pages_self: std::sync::OnceLock::new(),
             pages,
             store_in: Arc::new(Mutex::new(items_store_in::StoreIn::default())),
@@ -1847,6 +1888,16 @@ impl State {
             view,
             reset_skew_ms: AtomicU64::new(0),
             session_skew_ms: AtomicU64::new(0),
+            #[cfg(test)]
+            page_skew_ms: AtomicU64::new(0),
+            #[cfg(test)]
+            page_ahead_enabled: AtomicBool::new(true),
+            #[cfg(test)]
+            page_ahead_pending: AtomicUsize::new(0),
+            #[cfg(test)]
+            page_ahead_idle: tokio::sync::Notify::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            page_ahead_all_spawns: AtomicUsize::new(0),
             #[cfg(test)]
             drop_next_session_ack: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -2079,6 +2130,7 @@ impl State {
         // Their items leave too, at once and with no answer (step P4); the block
         // itself is already saved, so a failure here only delays the cleanup.
         self.item_peer_removed(contact, true).await;
+        self.visit_forget_contact(contact);
         match self
             .pages_call(move |store| store.forget_contact(contact))
             .await
@@ -2284,6 +2336,7 @@ impl State {
         self.direct.wake.notify_one(); // iroh trial (D-97): settle any run (H4)
         // Their items leave with the contact (step P4).
         self.item_peer_removed(contact, false).await;
+        self.visit_forget_contact(contact);
         match self
             .pages_call(move |store| store.forget_contact(contact))
             .await
@@ -4847,6 +4900,25 @@ impl State {
         Ok(outbox::now_ms()?.saturating_add(self.session_skew_ms.load(Ordering::Relaxed)))
     }
 
+    /// The wall clock used for page ask, visit and loading-ahead limits.
+    pub(super) fn page_now_ms(&self) -> u64 {
+        let base = items::item_now_ms();
+        #[cfg(test)]
+        {
+            base.saturating_add(self.page_skew_ms.load(Ordering::Relaxed))
+        }
+        #[cfg(not(test))]
+        {
+            base
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn advance_page_clock_for_test(&self, ms: u64) {
+        self.page_skew_ms.fetch_add(ms, Ordering::Relaxed);
+    }
+
     fn restart_allowed(&self, contact: NodeId) -> bool {
         let now = self.reset_now();
         let mut map = self.restart_accepted.lock().unwrap();
@@ -5635,8 +5707,29 @@ impl State {
             }
             return Ok(());
         }
-        if let SecureOutcome::PageClaim { claim, ack_due } = outcome {
-            self.page_claim_received(key, packet.source, *claim).await;
+        if let SecureOutcome::PageClaim {
+            claim,
+            shelf,
+            ack_due,
+        } = outcome
+        {
+            self.page_claim_received(key, packet.source, *claim, shelf)
+                .await;
+            if let Some(record_id) = ack_due {
+                self.send_session_ack(key, packet.source, record_id).await?;
+            }
+            return Ok(());
+        }
+        if let SecureOutcome::PageAsk {
+            label,
+            have,
+            ahead,
+            over_internet,
+            ack_due,
+        } = outcome
+        {
+            self.page_ask_received(key, packet.source, over_internet, label, have, ahead)
+                .await;
             if let Some(record_id) = ack_due {
                 self.send_session_ack(key, packet.source, record_id).await?;
             }
@@ -5943,9 +6036,19 @@ impl State {
                         self.group_network.session_established(contact);
                     }
                 }
-                // The session is committed and its guard dropped: send the page-key
-                // claim once to this contact if this phone has a page key.
-                self.send_page_claim_to(contact, true).await;
+                // The session is committed and its guard dropped. Page asks answer with
+                // their own claim exactly once; other traffic sends the usual claim once.
+                let page_control = matches!(&body, Body::PageClaim { .. } | Body::PageAsk { .. });
+                if !page_control {
+                    self.send_page_claim_to(contact, true).await;
+                }
+                if !matches!(&body, Body::PageClaim { .. }) {
+                    self.page_ask_retry_on_receive(contact, key).await;
+                }
+                if !matches!(&body, Body::PageClaim { .. }) {
+                    // After any other sealed message from that contact, check pages to load ahead.
+                    self.page_ahead_spawn_contact(contact);
+                }
                 let needs_pending_confirmation = unconfirmed
                     && match &body {
                         Body::Group { answer, .. } => answer.is_none(),
@@ -5955,9 +6058,10 @@ impl State {
                         Body::Receipt | Body::Ignored | Body::SessionAck => true,
                         Body::Reaction { receipt, .. } => receipt.is_none(),
                         Body::InternetOffer { send_answer } => !send_answer,
-                        Body::ItemOffer { .. } | Body::ItemWant { .. } | Body::PageClaim { .. } => {
-                            false
-                        }
+                        Body::ItemOffer { .. }
+                        | Body::ItemWant { .. }
+                        | Body::PageClaim { .. }
+                        | Body::PageAsk { .. } => false,
                         Body::Text { .. } | Body::Request { .. } => false,
                     };
                 if needs_pending_confirmation
@@ -5991,8 +6095,21 @@ impl State {
                         want,
                         ack_due: ack_due_session,
                     }),
-                    Body::PageClaim { claim } => Ok(SecureOutcome::PageClaim {
+                    Body::PageClaim { claim, shelf } => Ok(SecureOutcome::PageClaim {
                         claim,
+                        shelf,
+                        ack_due: ack_due_session,
+                    }),
+                    Body::PageAsk {
+                        label,
+                        have,
+                        ahead,
+                        over_internet,
+                    } => Ok(SecureOutcome::PageAsk {
+                        label,
+                        have,
+                        ahead,
+                        over_internet,
                         ack_due: ack_due_session,
                     }),
                     Body::Group { group, answer } => Ok(SecureOutcome::Done {
@@ -6376,7 +6493,8 @@ impl State {
                                 | Inner::SessionAck {}
                                 | Inner::ItemOffer { .. }
                                 | Inner::ItemWant { .. }
-                                | Inner::PageClaim { .. })
+                                | Inner::PageClaim { .. }
+                                | Inner::PageAsk { .. })
                         ) && !(self.check.hook2_allows()
                             && self.receive_contact(&packet.source).is_some()
                             && matches!(
@@ -6407,8 +6525,8 @@ impl State {
                 // Item offers/wants are direct-session exchanges: on mailbox pickup they are
                 // ignored (key not used up).
                 Ok(Inner::ItemOffer { .. } | Inner::ItemWant { .. }) => endpoint.is_none(),
-                // A page claim is direct-session only: never consumed from mailbox pickup.
-                Ok(Inner::PageClaim { .. }) => endpoint.is_none(),
+                // A page claim or ask is direct-session only: never consumed from mailbox pickup.
+                Ok(Inner::PageClaim { .. } | Inner::PageAsk { .. }) => endpoint.is_none(),
                 // Reactions are direct-session exchanges only (a mailbox copy is never consumed).
                 Ok(Inner::Reaction { .. } | Inner::GroupReaction { .. }) => endpoint.is_none(),
                 Ok(Inner::GroupEvents { group_id, .. } | Inner::GroupHave { group_id, .. }) => {
@@ -6796,21 +6914,36 @@ impl State {
                 page_key,
                 identity,
                 signature,
+                shelf,
             } if self.is_blocked(&packet.source) => {
-                let _ = (page_key, identity, signature);
+                let _ = (page_key, identity, signature, shelf);
                 Body::Ignored
             }
             Inner::PageClaim {
                 page_key,
                 identity,
                 signature,
+                shelf,
             } => Body::PageClaim {
                 claim: Box::new(pathweft_core::PageClaim {
                     page_key,
                     identity,
                     signature,
                 }),
+                shelf,
             },
+            Inner::PageAsk { label, have, ahead } => {
+                if self.is_blocked(&packet.source) {
+                    Body::Ignored
+                } else {
+                    Body::PageAsk {
+                        label,
+                        have,
+                        ahead,
+                        over_internet: internet_origin(),
+                    }
+                }
+            }
             Inner::InternetOffer { record, answer, .. } => {
                 // D-95: only from exactly the pinned, unblocked contact on
                 // its authenticated session (the key the session accepted).
@@ -8475,10 +8608,15 @@ impl State {
                 html,
                 contact,
                 group,
+                share,
             } => {
-                self.page_publish(label, title, name, end_ms, html, contact, group)
+                self.page_publish(label, title, name, end_ms, html, contact, group, share)
                     .await
             }
+            Request::PageShare { label, on } => self.page_share(label, on).await,
+            Request::PageShelf { contact } => self.page_shelf(contact).await,
+            Request::PageVisit { contact, label } => self.page_visit(contact, label).await,
+            Request::PageNetwork { unmetered } => Ok(self.page_network(unmetered)),
             Request::PageTakeDown { label } => self.page_take_down(label).await,
             Request::PageSend {
                 page_key,
@@ -10635,7 +10773,8 @@ impl State {
                 SecureOutcome::InternetOffer { ack_due, .. }
                 | SecureOutcome::ItemOffer { ack_due, .. }
                 | SecureOutcome::ItemWant { ack_due, .. }
-                | SecureOutcome::PageClaim { ack_due, .. } => {
+                | SecureOutcome::PageClaim { ack_due, .. }
+                | SecureOutcome::PageAsk { ack_due, .. } => {
                     // Offers never travel by mailbox pickup and are never
                     // answered from it (the receive filter already drops
                     // them there); release the copy and send only an owed
@@ -12068,6 +12207,9 @@ impl Node {
         state.groups.bind_state_lock(&guard._state_lock);
         // A crash between a group forget and its item deletion leaves item rows behind.
         state.reconcile_item_groups().await;
+        // A crash between a saved block, take-down or stop publishing and its cleanup leaves
+        // rows, copies and stored-copy deletes behind.
+        state.reconcile_pages_and_items().await;
         // Before the first packet: a repeat of an older message must be recognised.
         if keep_history {
             state.keep_history(&control_path)?;
@@ -12216,6 +12358,12 @@ impl Node {
         self.state
             .utc_offset
             .store(offset.clamp(-86_400, 86_400), Ordering::Relaxed);
+    }
+
+    /// Tests (Android bridge): how many loading-ahead passes over all contacts were started.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn page_ahead_all_spawns_for_test(&self) -> usize {
+        self.state.page_ahead_all_spawns.load(Ordering::SeqCst)
     }
 
     pub fn status(&self) -> Value {
@@ -19792,6 +19940,8 @@ mod tests {
     mod nearby_ask;
     mod network_view;
     mod own_messages;
+    mod page_ahead;
+    mod page_visits;
     mod pages;
     mod personal_chat;
     mod public_relay;

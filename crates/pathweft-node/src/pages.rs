@@ -12,8 +12,9 @@ use crate::storage;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use pathweft_core::page::{
-    MAX_PAGE_HTML_BYTES, PageError, PageHeader, PageKey, PageLabel, check_page_not_future,
-    next_page_version, page_content_hash, validate_label, validate_name, validate_title,
+    MAX_PAGE_HTML_BYTES, MAX_SHELF_PAGES, PageError, PageHeader, PageKey, PageLabel, PageShelf,
+    SHELF_NOTICE_KEEP_MS, check_page_not_future, next_page_version, page_content_hash,
+    validate_label, validate_name, validate_title,
 };
 use pathweft_core::{Identity, NodeId, PageClaim, PageMeta, random_secret};
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,29 @@ pub(crate) const MAX_RECEIVED_BYTES: u64 = MAX_PAGE_BYTES - RESERVED_OWN_BYTES;
 pub(crate) const PAGE_NOTICE_KEEP_MS: u64 = 90 * 24 * 60 * 60 * 1000;
 pub(crate) const MAX_PAGE_BLOCKS: usize = 512;
 pub(crate) const MAX_PAGE_CLAIMS: usize = 1024;
+/// Visitor side: at most this many contacts' lists and this many bytes, oldest heard first.
+pub(crate) const MAX_SHELVES: usize = 1024;
+pub(crate) const MAX_SHELVES_BYTES: usize = 1024 * 1024;
+const MAX_SHELVES_FILE_LIMIT: usize = MAX_SHELVES_BYTES + 4096;
+/// Visitor side: at most this many open asks in all, oldest first (docs/names-and-visits V).
+pub(crate) const MAX_OPEN_ASKS: usize = 32;
+/// An ask stays open for seven days.
+pub(crate) const PAGE_ASK_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// The same thing is asked at most once a minute.
+pub(crate) const PAGE_ASK_SAME_MS: u64 = 60_000;
+/// Loading ahead (docs/names-and-visits V, D-152): at most four ahead asks open in all.
+const MAX_OPEN_AHEAD_ASKS: usize = 4;
+/// For one version of one page at most three ahead tries, at least six hours apart.
+const AHEAD_TRIES_MAX: u32 = 3;
+const AHEAD_TRY_GAP_MS: u64 = 6 * 60 * 60 * 1000;
+/// At least 30 seconds between two ahead asks over the internet.
+const AHEAD_INTERNET_GAP_MS: u64 = 30_000;
+/// At most twelve ahead asks per contact per hour, whatever page version the answer names.
+const AHEAD_ASKS_PER_HOUR: usize = 12;
+const AHEAD_ASK_WINDOW_MS: u64 = 3_600_000;
+/// Ahead copies may fill half of the space for received pages (120 pages, 7.5 MiB).
+pub(crate) const MAX_AHEAD_PAGES: usize = MAX_RECEIVED_PAGES / 2;
+pub(crate) const MAX_AHEAD_BYTES: u64 = MAX_RECEIVED_BYTES / 2;
 /// At most this many page keys can be claimed by one contact.
 pub(crate) const MAX_CLAIMS_PER_CONTACT: usize = 4;
 /// Claim attempts from one contact inside the window; past it the answer is Full/Same
@@ -63,6 +87,7 @@ const PAGE_INDEX_VERSION: u8 = storage::version::PAGE_INDEX;
 const PAGE_COUNTERS_VERSION: u8 = storage::version::PAGE_COUNTERS;
 const PAGE_CLAIMS_VERSION: u8 = storage::version::PAGE_CLAIMS;
 const PAGE_BLOCKS_VERSION: u8 = storage::version::PAGE_BLOCKS;
+const PAGE_SHELVES_VERSION: u8 = 1;
 const MAX_COUNTER_ROWS: usize = 1024;
 
 /// Errors shown to the app with the contract's fixed prefix; internal paths and content never
@@ -78,6 +103,7 @@ pub(crate) enum PageStoreError {
     BadSignature,
     FromFuture,
     SpaceFull,
+    ShelfFull,
     NotFound,
     NotOwn,
     Gone,
@@ -101,6 +127,7 @@ impl fmt::Display for PageStoreError {
                 "page_from_future: this page says it was made in the future"
             }
             PageStoreError::SpaceFull => "page_space_full: page space is full",
+            PageStoreError::ShelfFull => "page_shelf_full: you can publish 8 pages at a time",
             PageStoreError::NotFound => "page_not_found: no such page",
             PageStoreError::NotOwn => "page_not_own: this page is not yours",
             PageStoreError::Gone => "page_gone: this page was taken down",
@@ -123,9 +150,11 @@ impl From<PageError> for PageStoreError {
             PageError::TooLarge => PageStoreError::TooLarge,
             PageError::BadSignature => PageStoreError::BadSignature,
             PageError::FromFuture => PageStoreError::FromFuture,
-            PageError::BadKey | PageError::BadHeader | PageError::BadClaim | PageError::BadLink => {
-                PageStoreError::BadHeader
-            }
+            PageError::BadKey
+            | PageError::BadHeader
+            | PageError::BadClaim
+            | PageError::BadShelf
+            | PageError::BadLink => PageStoreError::BadHeader,
         }
     }
 }
@@ -167,6 +196,7 @@ pub(crate) struct PageView {
     pub(crate) own: bool,
     pub(crate) conflict: bool,
     pub(crate) claim: ClaimState,
+    pub(crate) shared: bool,
 }
 
 impl PageView {
@@ -185,6 +215,76 @@ pub(crate) struct PublishOutcome {
     pub(crate) revision: u64,
     /// A repeated take-down of an already taken-down page returns its stored notice.
     pub(crate) already_gone: bool,
+    pub(crate) shared: bool,
+    pub(crate) list_changed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ShareOutcome {
+    pub(crate) page_key: Option<PageKey>,
+    pub(crate) shared: bool,
+    pub(crate) revision: u64,
+    pub(crate) list_changed: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ShelfPageView {
+    pub(crate) header: PageHeader,
+    pub(crate) have: u64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ShelfOutcome {
+    pub(crate) page_key: Option<PageKey>,
+    pub(crate) heard_ms: Option<u64>,
+    pub(crate) pages: Vec<ShelfPageView>,
+    pub(crate) ask: Option<AskView>,
+    pub(crate) revision: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AskView {
+    pub(crate) label: Option<PageLabel>,
+    pub(crate) asked_ms: u64,
+    pub(crate) sent: String,
+    pub(crate) problem: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AskStartOutcome {
+    /// The same thing was asked less than a minute ago and nothing new is sent.
+    Fresh { revision: u64 },
+    /// Send this ask; `track` is false when a list ask rides beside an open page ask.
+    Send {
+        label: Option<PageLabel>,
+        have: u64,
+        page_key: Option<PageKey>,
+        track: bool,
+        asked_ms: u64,
+        revision: u64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AskRetry {
+    pub(crate) label: Option<PageLabel>,
+    pub(crate) have: u64,
+    pub(crate) asked_ms: u64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AskAnswer {
+    pub(crate) claim: PageClaim,
+    pub(crate) shelf: PageShelf,
+    /// The page that follows when the label is on the list, live and newer than `have`.
+    pub(crate) page: Option<(PageHeader, Vec<u8>)>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ClaimShelfOutcome {
+    pub(crate) claim: ClaimOutcome,
+    /// Set when the received list changed pages or the stored list, so the app refreshes.
+    pub(crate) revision: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -220,6 +320,7 @@ pub(crate) struct DeleteOutcome {
     pub(crate) deleted: usize,
     pub(crate) freed: u64,
     pub(crate) revision: u64,
+    pub(crate) list_changed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -266,6 +367,14 @@ struct PageEntry {
     conflict: bool,
     /// Cached claim state in the sealed index (the claims file is authoritative).
     claim: ClaimState,
+    /// Author's mark: this own page is published for contacts (docs/names-and-visits V).
+    shared: bool,
+    /// Received copy that came only by a visit; goes when space runs out or the page leaves
+    /// the author's list. A chat copy clears it.
+    visit: bool,
+    /// An unopened copy loaded ahead of time (D-152); counts against the half of received
+    /// space. Opening it once clears this, so it counts as an ordinary visit copy.
+    ahead: bool,
 }
 
 impl PageEntry {
@@ -275,6 +384,7 @@ impl PageEntry {
             own,
             conflict: self.conflict,
             claim,
+            shared: self.shared,
         }
     }
 }
@@ -283,6 +393,46 @@ impl PageEntry {
 struct Counter {
     version: u64,
     publish_ms: u64,
+}
+
+#[derive(Clone, Debug)]
+struct ShelfEntry {
+    page_key: PageKey,
+    version: u64,
+    heard_ms: u64,
+    headers: Vec<PageHeader>,
+}
+
+#[derive(Clone, Debug)]
+struct OpenAsk {
+    label: Option<PageLabel>,
+    asked_ms: u64,
+    have: u64,
+    sent: String,
+    sends: u32,
+    last_sent_ms: u64,
+    problem: Option<String>,
+    last_list_ms: u64,
+    /// Loading ahead (D-152): hidden from `page_shelf` and away from the tap limits.
+    ahead: bool,
+    /// An ahead ask whose list answer arrived; the page may still follow.
+    answered: bool,
+    /// The page version this ahead ask wants (keys the stored tries).
+    ahead_version: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AheadTry {
+    version: u64,
+    tries: u32,
+    last_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AheadCandidate {
+    pub(crate) label: PageLabel,
+    pub(crate) have: u64,
+    pub(crate) version: u64,
 }
 
 struct Inner {
@@ -295,6 +445,18 @@ struct Inner {
     claim_attempts: BTreeMap<NodeId, VecDeque<Instant>>,
     blocks: BTreeSet<PageKey>,
     revision: u64,
+    /// Author side: version of the `shelf` list, saved in the index before sending.
+    shelf_version: u64,
+    /// Visitor side: the last list heard from each contact (never blocked ones).
+    shelves: BTreeMap<NodeId, ShelfEntry>,
+    /// Visitor side: the open ask per contact, in memory and in the sealed shelves file.
+    asks: BTreeMap<NodeId, OpenAsk>,
+    /// Visitor side: ahead tries per contact, label and page version (persisted).
+    ahead_tries: BTreeMap<NodeId, BTreeMap<PageLabel, AheadTry>>,
+    /// Visitor side: when ahead asks went out per contact in the last hour (persisted).
+    ahead_ask_times: BTreeMap<NodeId, Vec<u64>>,
+    /// Visitor side: when the last ahead ask went out over the internet (persisted).
+    ahead_last_internet_ms: u64,
 }
 
 impl Inner {
@@ -358,6 +520,50 @@ impl Inner {
             .filter(|entry| entry.sender == Some(sender))
             .count()
     }
+    /// Unopened ahead copies: how many and how many bytes.
+    fn ahead_copies(&self) -> (usize, u64) {
+        self.pages
+            .values()
+            .filter(|entry| entry.sender.is_some() && entry.visit && entry.ahead)
+            .fold((0, 0), |(count, bytes), entry| {
+                (count + 1, bytes + Self::entry_bytes(entry))
+            })
+    }
+    /// Whether a copy for `slot` of `size` from `sender` fits without evicting anything, and
+    /// (when it would be an unopened ahead copy) within the half of received space.
+    fn ahead_room_for(&self, slot: &(PageKey, PageLabel), size: u64, sender: NodeId) -> bool {
+        let existing = self.pages.get(slot);
+        if self.received_over_limit(existing, size, sender, false) {
+            return false;
+        }
+        let would_be_ahead = existing.is_none_or(|entry| entry.visit && entry.ahead);
+        if !would_be_ahead {
+            return true;
+        }
+        let old_ahead =
+            existing.is_some_and(|entry| entry.sender.is_some() && entry.visit && entry.ahead);
+        let old_size = existing
+            .filter(|entry| entry.sender.is_some() && entry.visit && entry.ahead)
+            .map(Self::entry_bytes)
+            .unwrap_or(0);
+        let (pages, bytes) = self.ahead_copies();
+        pages - usize::from(old_ahead) < MAX_AHEAD_PAGES
+            && bytes - old_size + size <= MAX_AHEAD_BYTES
+    }
+    /// True when making room for an unopened ahead copy would exceed the half of received space.
+    fn ahead_half_over(&self, slot: &(PageKey, PageLabel), size: u64) -> bool {
+        let existing = self.pages.get(slot);
+        let old_ahead =
+            existing.is_some_and(|entry| entry.sender.is_some() && entry.visit && entry.ahead);
+        let old_size = existing
+            .filter(|entry| entry.sender.is_some() && entry.visit && entry.ahead)
+            .map(Self::entry_bytes)
+            .unwrap_or(0);
+        let (pages, bytes) = self.ahead_copies();
+        let next_pages = pages - usize::from(old_ahead) + 1;
+        let next_bytes = bytes - old_size + size;
+        next_pages > MAX_AHEAD_PAGES || next_bytes > MAX_AHEAD_BYTES
+    }
     /// Old received gone notices that may be dropped when space is needed, oldest first.
     fn evictable_notices(
         &self,
@@ -377,6 +583,78 @@ impl Inner {
             .collect();
         slots.sort_by_key(|(slot, at)| (*at, slot.0.to_string(), slot.1.as_str().to_owned()));
         slots.into_iter().map(|(slot, _)| slot).collect()
+    }
+    /// Received visit copies that may be dropped when space is needed, oldest publish date
+    /// first (docs/names-and-visits-design.md V: right after old notices).
+    fn evictable_visits(&self, except: Option<&(PageKey, PageLabel)>) -> Vec<(PageKey, PageLabel)> {
+        let mut slots: Vec<((PageKey, PageLabel), u64)> = self
+            .pages
+            .iter()
+            .filter(|(slot, entry)| Some(*slot) != except && entry.sender.is_some() && entry.visit)
+            .map(|(slot, entry)| (slot.clone(), entry.header.publish_ms))
+            .collect();
+        slots.sort_by_key(|(slot, at)| (*at, slot.0.to_string(), slot.1.as_str().to_owned()));
+        slots.into_iter().map(|(slot, _)| slot).collect()
+    }
+    /// Eviction order when space runs out: old notices first, then visit copies (oldest
+    /// publish date first).
+    fn eviction_order(
+        &self,
+        now_ms: u64,
+        except: Option<&(PageKey, PageLabel)>,
+    ) -> Vec<(PageKey, PageLabel)> {
+        let mut order = self.evictable_notices(now_ms, except);
+        order.extend(self.evictable_visits(except));
+        order
+    }
+    /// Number of own pages marked for contacts (live or taken down; at most 8).
+    fn shared_count(&self) -> usize {
+        self.pages
+            .iter()
+            .filter(|((key, _), entry)| self.owns_key(key) && entry.shared)
+            .count()
+    }
+    /// Headers carried in the list: own marked live pages newest first, then take-down
+    /// notices of marked pages younger than 90 days if there is room. Never a page that was
+    /// only sent in chats.
+    fn shelf_headers(&self, now_ms: u64) -> Vec<PageHeader> {
+        let is_shared =
+            |(key, _): &(PageKey, PageLabel), entry: &PageEntry| self.owns_key(key) && entry.shared;
+        let mut live: Vec<&PageEntry> = self
+            .pages
+            .iter()
+            .filter(|(slot, entry)| is_shared(slot, entry) && !entry.header.gone)
+            .map(|(_, entry)| entry)
+            .collect();
+        live.sort_by(|a, b| {
+            b.header
+                .publish_ms
+                .cmp(&a.header.publish_ms)
+                .then_with(|| b.header.page_version.cmp(&a.header.page_version))
+                .then_with(|| a.header.label.as_str().cmp(b.header.label.as_str()))
+        });
+        let mut gone: Vec<&PageEntry> = self
+            .pages
+            .iter()
+            .filter(|(slot, entry)| {
+                is_shared(slot, entry)
+                    && entry.header.gone
+                    && now_ms.saturating_sub(entry.header.publish_ms) < SHELF_NOTICE_KEEP_MS
+            })
+            .map(|(_, entry)| entry)
+            .collect();
+        gone.sort_by(|a, b| {
+            b.header
+                .publish_ms
+                .cmp(&a.header.publish_ms)
+                .then_with(|| b.header.page_version.cmp(&a.header.page_version))
+                .then_with(|| a.header.label.as_str().cmp(b.header.label.as_str()))
+        });
+        live.into_iter()
+            .chain(gone)
+            .take(MAX_SHELF_PAGES)
+            .map(|entry| entry.header.clone())
+            .collect()
     }
     /// Whether adding/replacing a received page of `size` from `sender` would exceed
     /// the total, received-reserve or per-sender limits.
@@ -427,6 +705,12 @@ fn counters_label(owner: &NodeId) -> Vec<u8> {
     label
 }
 
+fn shelves_label(owner: &NodeId) -> Vec<u8> {
+    let mut label = b"pageshelves\0".to_vec();
+    label.extend_from_slice(owner.as_bytes());
+    label
+}
+
 /// Contract A: HTML at-rest label `"page" || page_key || 0x00 || label`.
 pub(crate) fn page_html_label(key: &PageKey, label: &PageLabel) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 + 32 + 1 + label.as_str().len());
@@ -450,6 +734,12 @@ struct IndexFile {
     version: u8,
     owner: NodeId,
     pages: Vec<PageFile>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    shelf_version: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 #[derive(Serialize, Deserialize)]
@@ -464,6 +754,12 @@ struct PageFile {
     gone: bool,
     conflict: bool,
     claim: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    shared: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    visit: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    ahead: bool,
 }
 
 impl PageFile {
@@ -477,8 +773,86 @@ impl PageFile {
             gone: entry.header.gone,
             conflict: entry.conflict,
             claim: entry.claim.as_str().to_owned(),
+            shared: entry.shared,
+            visit: entry.visit,
+            ahead: entry.ahead,
         }
     }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShelvesFile {
+    version: u8,
+    owner: NodeId,
+    contacts: Vec<ShelfContactFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    asks: Vec<AskContactFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ahead_tries: Vec<AheadTriesFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ahead_asks: Vec<AheadAsksFile>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    ahead_last_internet_ms: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AheadTriesFile {
+    contact: NodeId,
+    tries: Vec<AheadTryFile>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AheadAsksFile {
+    contact: NodeId,
+    times: Vec<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AheadTryFile {
+    label: PageLabel,
+    version: u64,
+    tries: u32,
+    last_ms: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShelfContactFile {
+    contact: NodeId,
+    page_key: PageKey,
+    version: u64,
+    heard_ms: u64,
+    pages: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AskContactFile {
+    contact: NodeId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label: Option<PageLabel>,
+    asked_ms: u64,
+    #[serde(default)]
+    have: u64,
+    sent: String,
+    #[serde(default)]
+    sends: u32,
+    #[serde(default)]
+    last_sent_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    problem: Option<String>,
+    #[serde(default)]
+    last_list_ms: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    ahead: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    answered: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    ahead_version: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -560,6 +934,12 @@ impl PageStore {
                 claim_attempts: BTreeMap::new(),
                 blocks: BTreeSet::new(),
                 revision: random_revision(),
+                shelf_version: 0,
+                shelves: BTreeMap::new(),
+                asks: BTreeMap::new(),
+                ahead_tries: BTreeMap::new(),
+                ahead_ask_times: BTreeMap::new(),
+                ahead_last_internet_ms: 0,
             }),
         });
         store.load()?;
@@ -574,6 +954,9 @@ impl PageStore {
     }
     fn counters_path(&self) -> PathBuf {
         self.pages_dir.join("counters.json")
+    }
+    fn shelves_path(&self) -> PathBuf {
+        self.pages_dir.join("shelves.json")
     }
     fn claims_path(&self) -> PathBuf {
         self.state_dir.join("page_claims.json")
@@ -648,6 +1031,140 @@ impl PageStore {
             Err(_) => storage::set_aside_old_state(&counters_path),
             Ok(None) => {}
         }
+        let shelves_path = self.shelves_path();
+        match read_sealed(
+            &shelves_path,
+            &self.identity,
+            &shelves_label(&self.owner),
+            MAX_SHELVES_FILE_LIMIT,
+        ) {
+            Ok(Some(plain)) => {
+                let parsed = serde_json::from_slice::<ShelvesFile>(&plain)
+                    .ok()
+                    .filter(|file| {
+                        file.version == PAGE_SHELVES_VERSION
+                            && file.owner == self.owner
+                            && file.contacts.len() <= MAX_SHELVES
+                            && file.asks.len() <= MAX_OPEN_ASKS
+                            && file.ahead_tries.len() <= MAX_SHELVES
+                            && file.ahead_asks.len() <= MAX_SHELVES
+                    });
+                match parsed {
+                    Some(file) => {
+                        for row in file.contacts {
+                            if inner.shelves.contains_key(&row.contact)
+                                || row.pages.len() > MAX_SHELF_PAGES
+                            {
+                                continue;
+                            }
+                            let mut headers = Vec::with_capacity(row.pages.len());
+                            let mut labels = BTreeSet::new();
+                            let mut ok = true;
+                            for text in &row.pages {
+                                let Some(bytes) = decode_base64_strict(text) else {
+                                    ok = false;
+                                    break;
+                                };
+                                let Ok(header) = PageHeader::decode_verified(&bytes) else {
+                                    ok = false;
+                                    break;
+                                };
+                                if header.page_key != row.page_key
+                                    || !labels.insert(header.label.clone())
+                                {
+                                    ok = false;
+                                    break;
+                                }
+                                headers.push(header);
+                            }
+                            if !ok || (row.version == 0 && !headers.is_empty()) {
+                                continue;
+                            }
+                            inner.shelves.insert(
+                                row.contact,
+                                ShelfEntry {
+                                    page_key: row.page_key,
+                                    version: row.version,
+                                    heard_ms: row.heard_ms,
+                                    headers,
+                                },
+                            );
+                        }
+                        for row in file.asks {
+                            if inner.asks.contains_key(&row.contact)
+                                || !matches!(row.sent.as_str(), "nearby" | "internet" | "waiting")
+                                || row.problem.as_deref().is_some_and(|problem| {
+                                    !matches!(
+                                        problem,
+                                        "space_full" | "future" | "damaged" | "not_published"
+                                    )
+                                })
+                            {
+                                continue;
+                            }
+                            inner.asks.insert(
+                                row.contact,
+                                OpenAsk {
+                                    label: row.label,
+                                    asked_ms: row.asked_ms,
+                                    have: row.have,
+                                    sent: row.sent,
+                                    sends: row.sends,
+                                    last_sent_ms: row.last_sent_ms,
+                                    problem: row.problem,
+                                    last_list_ms: row.last_list_ms,
+                                    ahead: row.ahead,
+                                    answered: row.answered,
+                                    ahead_version: row.ahead_version,
+                                },
+                            );
+                        }
+                        inner.ahead_last_internet_ms = file.ahead_last_internet_ms;
+                        for row in file.ahead_tries {
+                            if inner.ahead_tries.contains_key(&row.contact)
+                                || row.tries.len() > MAX_SHELF_PAGES
+                            {
+                                continue;
+                            }
+                            let mut map = BTreeMap::new();
+                            for try_row in row.tries {
+                                if try_row.tries > AHEAD_TRIES_MAX
+                                    || map.contains_key(&try_row.label)
+                                {
+                                    continue;
+                                }
+                                map.insert(
+                                    try_row.label,
+                                    AheadTry {
+                                        version: try_row.version,
+                                        tries: try_row.tries,
+                                        last_ms: try_row.last_ms,
+                                    },
+                                );
+                            }
+                            if !map.is_empty() {
+                                inner.ahead_tries.insert(row.contact, map);
+                            }
+                        }
+                        for row in file.ahead_asks {
+                            if inner.ahead_ask_times.contains_key(&row.contact)
+                                || row.times.len() > AHEAD_ASKS_PER_HOUR
+                            {
+                                continue;
+                            }
+                            let mut times = row.times;
+                            times.sort_unstable();
+                            if !times.is_empty() {
+                                inner.ahead_ask_times.insert(row.contact, times);
+                            }
+                        }
+                    }
+                    None => storage::set_aside_old_state(&shelves_path),
+                }
+            }
+            Err(_) => storage::set_aside_old_state(&shelves_path),
+            Ok(None) => {}
+        }
         let mut moved_aside = false;
         if let Some(plain) = match read_sealed(
             &self.index_path(),
@@ -664,6 +1181,7 @@ impl PageStore {
         } {
             match serde_json::from_slice::<IndexFile>(&plain) {
                 Ok(file) if file.version == PAGE_INDEX_VERSION && file.owner == self.owner => {
+                    inner.shelf_version = file.shelf_version;
                     for row in file.pages {
                         let Some(bytes) = decode_base64_strict(&row.header) else {
                             continue;
@@ -689,6 +1207,9 @@ impl PageStore {
                                 sender: row.sender,
                                 conflict: row.conflict,
                                 claim,
+                                shared: row.shared,
+                                visit: row.visit,
+                                ahead: row.ahead && row.visit,
                             },
                         );
                     }
@@ -766,6 +1287,79 @@ impl PageStore {
         Some(PageClaim::sign(key, identity))
     }
 
+    /// The claim and the current `shelf` list, built under one lock so the version and the
+    /// headers that go with it agree. `None` when no page key exists or it is blocked here.
+    pub(crate) fn own_claim_and_shelf(
+        &self,
+        identity: NodeId,
+        now_ms: u64,
+    ) -> Option<(PageClaim, PageShelf)> {
+        let inner = self.inner.lock().unwrap();
+        let key = inner.key.as_ref()?;
+        let page_key = PageKey::from_signing_key(key);
+        if inner.blocks.contains(&page_key) {
+            return None;
+        }
+        let claim = PageClaim::sign(key, identity);
+        let headers = inner.shelf_headers(now_ms);
+        let shelf = PageShelf::from_headers(inner.shelf_version, &headers);
+        Some((claim, shelf))
+    }
+
+    /// The claim, list and (when asked for) a live page newer than `have` for one ask. A
+    /// phone without a page key makes one and answers with an empty list.
+    pub(crate) fn own_ask_answer(
+        &self,
+        identity: NodeId,
+        label: Option<&PageLabel>,
+        have: u64,
+        now_ms: u64,
+    ) -> Result<AskAnswer, PageStoreError> {
+        let mut inner = self.inner.lock().unwrap();
+        let key = self.ensure_key(&mut inner)?;
+        if inner.blocks.contains(&key) {
+            return Err(PageStoreError::Blocked);
+        }
+        let claim = PageClaim::sign(inner.key.as_ref().ok_or(PageStoreError::Storage)?, identity);
+        let headers = inner.shelf_headers(now_ms);
+        let shelf = PageShelf::from_headers(inner.shelf_version, &headers);
+        let page_header = label.and_then(|label| {
+            headers
+                .iter()
+                .find(|header| header.label == *label && !header.gone && header.page_version > have)
+                .cloned()
+        });
+        drop(inner);
+        let page = match page_header {
+            Some(header) => {
+                let html = self.read_html(&key, &header.label, &header)?;
+                Some((header, html))
+            }
+            None => None,
+        };
+        Ok(AskAnswer { claim, shelf, page })
+    }
+
+    /// Whether this phone ever made (or was given) any own page; a key created only to
+    /// answer an empty-list ask does not make claims go out on their own.
+    pub(crate) fn has_own_page(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.pages.keys().any(|(key, _)| inner.owns_key(key))
+    }
+
+    pub(crate) fn shelf_version(&self) -> u64 {
+        self.inner.lock().unwrap().shelf_version
+    }
+
+    pub(crate) fn stored_shelf_version(&self, contact: NodeId) -> Option<u64> {
+        self.inner
+            .lock()
+            .unwrap()
+            .shelves
+            .get(&contact)
+            .map(|entry| entry.version)
+    }
+
     /// The page key, creating and saving `page.key` (0600, atomic, never overwritten) if there
     /// is none yet. Called on the first publish, and when a claim has to be sent.
     pub(crate) fn ensure_page_key(&self) -> Result<PageKey, PageStoreError> {
@@ -822,6 +1416,7 @@ impl PageStore {
                 .iter()
                 .map(|((key, label), entry)| PageFile::from_entry(key, label, entry))
                 .collect(),
+            shelf_version: inner.shelf_version,
         };
         let plain = serde_json::to_vec(&file).map_err(|_| PageStoreError::Storage)?;
         if plain.len() > MAX_PAGE_INDEX_BYTES {
@@ -868,6 +1463,183 @@ impl PageStore {
             self.owner,
             &sealed,
             PAGE_COUNTERS_FILE_LIMIT,
+        )
+        .map_err(|_| PageStoreError::Storage)
+    }
+
+    fn shelves_file(owner: NodeId, inner: &Inner) -> ShelvesFile {
+        ShelvesFile {
+            version: PAGE_SHELVES_VERSION,
+            owner,
+            contacts: inner
+                .shelves
+                .iter()
+                .map(|(contact, entry)| ShelfContactFile {
+                    contact: *contact,
+                    page_key: entry.page_key,
+                    version: entry.version,
+                    heard_ms: entry.heard_ms,
+                    pages: entry
+                        .headers
+                        .iter()
+                        .map(|header| BASE64.encode(header.bytes()))
+                        .collect(),
+                })
+                .collect(),
+            asks: inner
+                .asks
+                .iter()
+                .map(|(contact, ask)| AskContactFile {
+                    contact: *contact,
+                    label: ask.label.clone(),
+                    asked_ms: ask.asked_ms,
+                    have: ask.have,
+                    sent: ask.sent.clone(),
+                    sends: ask.sends,
+                    last_sent_ms: ask.last_sent_ms,
+                    problem: ask.problem.clone(),
+                    last_list_ms: ask.last_list_ms,
+                    ahead: ask.ahead,
+                    answered: ask.answered,
+                    ahead_version: ask.ahead_version,
+                })
+                .collect(),
+            ahead_tries: inner
+                .ahead_tries
+                .iter()
+                .filter(|(contact, _)| inner.shelves.contains_key(contact))
+                .map(|(contact, tries)| AheadTriesFile {
+                    contact: *contact,
+                    tries: tries
+                        .iter()
+                        .map(|(label, entry)| AheadTryFile {
+                            label: label.clone(),
+                            version: entry.version,
+                            tries: entry.tries,
+                            last_ms: entry.last_ms,
+                        })
+                        .collect(),
+                })
+                .filter(|row| !row.tries.is_empty())
+                .collect(),
+            ahead_asks: inner
+                .ahead_ask_times
+                .iter()
+                .filter(|(contact, _)| inner.shelves.contains_key(contact))
+                .map(|(contact, times)| AheadAsksFile {
+                    contact: *contact,
+                    times: times.clone(),
+                })
+                .filter(|row| !row.times.is_empty())
+                .collect(),
+            ahead_last_internet_ms: inner.ahead_last_internet_ms,
+        }
+    }
+
+    /// Drop ahead tries that no longer match a live page on the contact's list.
+    fn prune_ahead_tries(inner: &mut Inner) {
+        let shelves = &inner.shelves;
+        inner.ahead_tries.retain(|contact, tries| {
+            let Some(shelf) = shelves.get(contact) else {
+                return false;
+            };
+            tries.retain(|label, entry| {
+                shelf.headers.iter().any(|header| {
+                    !header.gone && header.label == *label && header.page_version == entry.version
+                })
+            });
+            !tries.is_empty()
+        });
+        inner
+            .ahead_ask_times
+            .retain(|contact, _| shelves.contains_key(contact));
+    }
+
+    /// Keep at most 1,024 contacts and 1 MiB of lists (the oldest `heard_ms` goes first) and at
+    /// most 32 open asks (the oldest `asked_ms` goes first).
+    fn fit_shelves(&self, inner: &mut Inner) {
+        Self::prune_ahead_tries(inner);
+        while inner.asks.len() > MAX_OPEN_ASKS {
+            let Some(victim) = inner
+                .asks
+                .iter()
+                .min_by(|(ca, a), (cb, b)| {
+                    a.asked_ms
+                        .cmp(&b.asked_ms)
+                        .then_with(|| ca.as_bytes().cmp(cb.as_bytes()))
+                })
+                .map(|(contact, _)| *contact)
+            else {
+                break;
+            };
+            inner.asks.remove(&victim);
+        }
+        loop {
+            let file = Self::shelves_file(self.owner, inner);
+            let len = serde_json::to_vec(&file)
+                .map(|v| v.len())
+                .unwrap_or(usize::MAX);
+            if inner.shelves.len() <= MAX_SHELVES
+                && inner.asks.len() <= MAX_OPEN_ASKS
+                && len <= MAX_SHELVES_BYTES
+            {
+                return;
+            }
+            if inner.shelves.len() > MAX_SHELVES
+                || (len > MAX_SHELVES_BYTES && !inner.shelves.is_empty())
+            {
+                let Some(victim) = inner
+                    .shelves
+                    .iter()
+                    .min_by(|(ca, a), (cb, b)| {
+                        a.heard_ms
+                            .cmp(&b.heard_ms)
+                            .then_with(|| ca.as_bytes().cmp(cb.as_bytes()))
+                    })
+                    .map(|(contact, _)| *contact)
+                else {
+                    return;
+                };
+                inner.shelves.remove(&victim);
+                inner.ahead_tries.remove(&victim);
+            } else if inner.asks.len() > MAX_OPEN_ASKS
+                || (len > MAX_SHELVES_BYTES && !inner.asks.is_empty())
+            {
+                let Some(victim) = inner
+                    .asks
+                    .iter()
+                    .min_by(|(ca, a), (cb, b)| {
+                        a.asked_ms
+                            .cmp(&b.asked_ms)
+                            .then_with(|| ca.as_bytes().cmp(cb.as_bytes()))
+                    })
+                    .map(|(contact, _)| *contact)
+                else {
+                    return;
+                };
+                inner.asks.remove(&victim);
+            } else {
+                return;
+            }
+        }
+    }
+
+    fn save_shelves(&self, inner: &mut Inner) -> Result<(), PageStoreError> {
+        self.fit_shelves(inner);
+        let file = Self::shelves_file(self.owner, inner);
+        let plain = serde_json::to_vec(&file).map_err(|_| PageStoreError::Storage)?;
+        if plain.len() > MAX_SHELVES_BYTES {
+            return Err(PageStoreError::SpaceFull);
+        }
+        let sealed = self
+            .identity
+            .seal_at_rest(&shelves_label(&self.owner), &plain)
+            .map_err(|_| PageStoreError::Storage)?;
+        storage::write_private_state(
+            &self.shelves_path(),
+            self.owner,
+            &sealed,
+            MAX_SHELVES_FILE_LIMIT,
         )
         .map_err(|_| PageStoreError::Storage)
     }
@@ -963,6 +1735,22 @@ impl PageStore {
         html: &[u8],
         now_ms: u64,
     ) -> Result<PublishOutcome, PageStoreError> {
+        self.publish_with_share(label, title, name, end_ms, html, now_ms, None)
+    }
+
+    /// Publish a live page, optionally marking it for contacts (`share`: absent = keep, a new
+    /// page starts unshared). A ninth marked page is refused before anything is saved.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn publish_with_share(
+        &self,
+        label: &str,
+        title: &str,
+        name: &str,
+        end_ms: u64,
+        html: &[u8],
+        now_ms: u64,
+        share: Option<bool>,
+    ) -> Result<PublishOutcome, PageStoreError> {
         validate_label(label)?;
         let label = PageLabel::parse(label)?;
         validate_title(title)?;
@@ -980,6 +1768,13 @@ impl PageStore {
         }
         let slot = (key, label.clone());
         let existing = inner.pages.get(&slot);
+        let was_shared = existing.is_some_and(|entry| entry.shared);
+        let now_shared = share.unwrap_or(was_shared);
+        if now_shared && !was_shared && inner.shared_count() >= MAX_SHELF_PAGES {
+            return Err(PageStoreError::ShelfFull);
+        }
+        let list_changed = now_shared || was_shared;
+        let old_shelf_version = inner.shelf_version;
         let old_size = existing.map(Inner::entry_bytes).unwrap_or(0);
         let old_header = existing.map(|entry| entry.header.clone());
         let had_existing = existing.is_some();
@@ -994,10 +1789,7 @@ impl PageStore {
         };
         let mut evicted: Vec<((PageKey, PageLabel), PageEntry)> = Vec::new();
         while over_own_space(&inner) {
-            let Some(candidate) = inner
-                .evictable_notices(now_ms, Some(&slot))
-                .into_iter()
-                .next()
+            let Some(candidate) = inner.eviction_order(now_ms, Some(&slot)).into_iter().next()
             else {
                 break;
             };
@@ -1057,6 +1849,9 @@ impl PageStore {
             return Err(PageStoreError::Storage);
         }
         let claim = inner.claim_state(&key);
+        if list_changed {
+            inner.shelf_version = next_shelf_version(old_shelf_version, now_ms);
+        }
         let previous_entry = inner.pages.insert(
             slot.clone(),
             PageEntry {
@@ -1064,9 +1859,13 @@ impl PageStore {
                 sender: None,
                 conflict: false,
                 claim,
+                shared: now_shared,
+                visit: false,
+                ahead: false,
             },
         );
         if let Err(error) = self.save_index(&inner) {
+            inner.shelf_version = old_shelf_version;
             match previous_entry {
                 Some(entry) => {
                     inner.pages.insert(slot, entry);
@@ -1094,11 +1893,13 @@ impl PageStore {
             header,
             revision,
             already_gone: false,
+            shared: now_shared,
+            list_changed,
         })
     }
 
-    /// Take down an own page: a higher-version gone header, HTML deleted, notice kept.
-    /// Taking down an already taken-down page returns its stored notice again.
+    /// Take down an own page: a higher-version gone header, HTML deleted, notice kept. The
+    /// `shared` mark stays; a marked page's list version rises so visitors get the notice.
     pub(crate) fn take_down(
         &self,
         label: &str,
@@ -1122,16 +1923,21 @@ impl PageStore {
         }
         if existing.header.gone {
             let header = existing.header.clone();
+            let shared = existing.shared;
             let revision = inner.revision;
             return Ok(PublishOutcome {
                 header,
                 revision,
                 already_gone: true,
+                shared,
+                list_changed: false,
             });
         }
         let title = existing.header.title.clone();
         let name = existing.header.name.clone();
         let old_version = existing.header.page_version;
+        let shared = existing.shared;
+        let old_shelf_version = inner.shelf_version;
         let (version, publish_ms) = self.reserve_counter(&mut inner, key, &label, now_ms)?;
         let header = PageHeader::sign(
             inner.key.as_ref().ok_or(PageStoreError::Storage)?,
@@ -1146,6 +1952,9 @@ impl PageStore {
             [0; 32],
         )?;
         let claim = inner.claim_state(&key);
+        if shared {
+            inner.shelf_version = next_shelf_version(old_shelf_version, now_ms);
+        }
         let previous = inner.pages.insert(
             slot.clone(),
             PageEntry {
@@ -1153,9 +1962,13 @@ impl PageStore {
                 sender: None,
                 conflict: false,
                 claim,
+                shared,
+                visit: false,
+                ahead: false,
             },
         );
         if let Err(error) = self.save_index(&inner) {
+            inner.shelf_version = old_shelf_version;
             if let Some(entry) = previous {
                 inner.pages.insert(slot, entry);
             }
@@ -1171,6 +1984,60 @@ impl PageStore {
             header,
             revision,
             already_gone: false,
+            shared,
+            list_changed: shared,
+        })
+    }
+
+    /// Mark or unmark an own live page for contacts (`page_share`). A ninth marked page is
+    /// refused `page_shelf_full` and nothing is saved.
+    pub(crate) fn set_shared(
+        &self,
+        label: &str,
+        on: bool,
+        now_ms: u64,
+    ) -> Result<ShareOutcome, PageStoreError> {
+        validate_label(label)?;
+        let label = PageLabel::parse(label)?;
+        let mut inner = self.inner.lock().unwrap();
+        let key = inner
+            .key
+            .as_ref()
+            .map(PageKey::from_signing_key)
+            .ok_or(PageStoreError::NotFound)?;
+        let slot = (key, label);
+        let existing = inner.pages.get(&slot).ok_or(PageStoreError::NotFound)?;
+        if !inner.owns_key(&key) {
+            return Err(PageStoreError::NotOwn);
+        }
+        if existing.header.gone {
+            return Err(PageStoreError::Gone);
+        }
+        if existing.shared == on {
+            return Ok(ShareOutcome {
+                page_key: Some(key),
+                shared: on,
+                revision: inner.revision,
+                list_changed: false,
+            });
+        }
+        if on && inner.shared_count() >= MAX_SHELF_PAGES {
+            return Err(PageStoreError::ShelfFull);
+        }
+        let old_shelf_version = inner.shelf_version;
+        inner.pages.get_mut(&slot).unwrap().shared = on;
+        inner.shelf_version = next_shelf_version(old_shelf_version, now_ms);
+        if let Err(error) = self.save_index(&inner) {
+            inner.pages.get_mut(&slot).unwrap().shared = !on;
+            inner.shelf_version = old_shelf_version;
+            return Err(error);
+        }
+        inner.bump();
+        Ok(ShareOutcome {
+            page_key: Some(key),
+            shared: on,
+            revision: inner.revision,
+            list_changed: true,
         })
     }
 
@@ -1258,6 +2125,78 @@ impl PageStore {
         now_ms: u64,
         sender: NodeId,
     ) -> Result<ReceivedOutcome, PageStoreError> {
+        self.store_received_inner(header, html, item_hash, now_ms, sender, false)
+    }
+
+    /// A page that arrived only by a visit: marked `visit`, so it goes when space runs out
+    /// (after old notices, oldest publish date first) or when the page leaves the author's list.
+    pub(crate) fn store_received_visit(
+        &self,
+        header: &PageHeader,
+        html: &[u8],
+        item_hash: &[u8; 32],
+        now_ms: u64,
+        sender: NodeId,
+    ) -> Result<ReceivedOutcome, PageStoreError> {
+        self.store_received_inner(header, html, item_hash, now_ms, sender, true)
+    }
+
+    pub(crate) fn is_visit(&self, key: &PageKey, label: &PageLabel) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .pages
+            .get(&(*key, label.clone()))
+            .is_some_and(|entry| entry.visit)
+    }
+
+    /// Passing a visited page on removes the `visit` mark.
+    pub(crate) fn clear_visit(
+        &self,
+        key: &PageKey,
+        label: &PageLabel,
+    ) -> Result<Option<u64>, PageStoreError> {
+        let mut inner = self.inner.lock().unwrap();
+        let slot = (*key, label.clone());
+        let Some(entry) = inner.pages.get_mut(&slot) else {
+            return Ok(None);
+        };
+        if !entry.visit && !entry.ahead {
+            return Ok(None);
+        }
+        let old_visit = entry.visit;
+        let old_ahead = entry.ahead;
+        entry.visit = false;
+        entry.ahead = false;
+        if let Err(error) = self.save_index(&inner) {
+            let entry = inner.pages.get_mut(&slot).unwrap();
+            entry.visit = old_visit;
+            entry.ahead = old_ahead;
+            return Err(error);
+        }
+        inner.bump();
+        Ok(Some(inner.revision))
+    }
+
+    /// Whether the copy of `key`/`label` is still an unopened ahead copy (tests and loader).
+    pub(crate) fn is_ahead_copy(&self, key: &PageKey, label: &PageLabel) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .pages
+            .get(&(*key, label.clone()))
+            .is_some_and(|entry| entry.ahead)
+    }
+
+    fn store_received_inner(
+        &self,
+        header: &PageHeader,
+        html: &[u8],
+        item_hash: &[u8; 32],
+        now_ms: u64,
+        sender: NodeId,
+        visit: bool,
+    ) -> Result<ReceivedOutcome, PageStoreError> {
         header.check_item(html, item_hash)?;
         check_page_not_future(header.page_version, header.publish_ms, now_ms)?;
         let key = header.page_key;
@@ -1272,7 +2211,7 @@ impl PageStore {
         } else {
             u64::from(header.content_len)
         };
-        if let Some(existing) = inner.pages.get(&slot) {
+        if let Some(existing) = inner.pages.get(&slot).cloned() {
             let existing_version = existing.header.page_version;
             if header.page_version < existing_version {
                 return Ok(ReceivedOutcome::Older {
@@ -1281,16 +2220,44 @@ impl PageStore {
             }
             if header.page_version == existing_version {
                 if header.bytes() == existing.header.bytes() {
+                    let existing_header = existing.header.clone();
+                    // Getting a visit-marked copy in a chat removes the visit mark.
+                    if existing.visit && !visit {
+                        let entry = inner.pages.get_mut(&slot).unwrap();
+                        entry.visit = false;
+                        entry.ahead = false;
+                        if let Err(error) = self.save_index(&inner) {
+                            let entry = inner.pages.get_mut(&slot).unwrap();
+                            entry.visit = true;
+                            entry.ahead = existing.ahead;
+                            return Err(error);
+                        }
+                        inner.bump();
+                    }
                     return Ok(ReceivedOutcome::Identical {
-                        header: existing.header.clone(),
+                        header: existing_header,
                     });
                 }
                 // Same version, other bytes: keep the first and mark the conflict.
                 let existing_header = existing.header.clone();
+                let mut changed = false;
+                if existing.visit && !visit {
+                    let entry = inner.pages.get_mut(&slot).unwrap();
+                    entry.visit = false;
+                    entry.ahead = false;
+                    changed = true;
+                }
                 if !existing.conflict {
                     inner.pages.get_mut(&slot).unwrap().conflict = true;
+                    changed = true;
+                }
+                if changed {
                     if let Err(error) = self.save_index(&inner) {
-                        inner.pages.get_mut(&slot).unwrap().conflict = false;
+                        if let Some(entry) = inner.pages.get_mut(&slot) {
+                            entry.visit = existing.visit;
+                            entry.ahead = existing.ahead;
+                            entry.conflict = existing.conflict;
+                        }
                         return Err(error);
                     }
                     inner.bump();
@@ -1303,9 +2270,25 @@ impl PageStore {
         }
         let old_entry = inner.pages.get(&slot).cloned();
         let old_version = old_entry.as_ref().map(|entry| entry.header.page_version);
+        let ahead_ask = visit
+            && inner
+                .asks
+                .get(&sender)
+                .is_some_and(|ask| ask.ahead && ask.label.as_ref() == Some(&label));
+        let new_visit = visit && old_entry.as_ref().is_none_or(|entry| entry.visit);
+        let new_ahead =
+            new_visit && ahead_ask && old_entry.as_ref().is_none_or(|entry| entry.ahead);
+        // Ahead copies never push anything out: without room the copy is refused, the half
+        // for received pages stays intact, and old notices, chat and visit copies stay.
+        if (ahead_ask
+            && inner.received_over_limit(old_entry.as_ref(), received_size, sender, header.gone))
+            || (new_ahead && inner.ahead_half_over(&slot, received_size))
+        {
+            return Err(PageStoreError::SpaceFull);
+        }
         let mut evicted: Vec<((PageKey, PageLabel), PageEntry)> = Vec::new();
         if inner.received_over_limit(old_entry.as_ref(), received_size, sender, header.gone) {
-            for candidate in inner.evictable_notices(now_ms, Some(&slot)) {
+            for candidate in inner.eviction_order(now_ms, Some(&slot)) {
                 if !inner.received_over_limit(
                     old_entry.as_ref(),
                     received_size,
@@ -1336,6 +2319,9 @@ impl PageStore {
                 sender: Some(sender),
                 conflict: false,
                 claim,
+                shared: false,
+                visit: new_visit,
+                ahead: new_ahead,
             },
         );
         if let Err(error) = self.save_index(&inner) {
@@ -1392,27 +2378,28 @@ impl PageStore {
         if !inner.received_over_limit(existing, size, sender, meta.gone) {
             return PageOfferCheck::Ok;
         }
-        // Check whether dropping all evictable old notices would make room.
-        let candidates = inner.evictable_notices(now_ms, Some(&slot));
+        // Check whether dropping all evictable old notices and visit copies would make room.
+        let candidates = inner.eviction_order(now_ms, Some(&slot));
         let old_size = existing.map(Inner::entry_bytes).unwrap_or(0);
         let old_received = existing.is_some_and(|entry| entry.sender.is_some());
         let old_same_sender = existing.is_some_and(|entry| entry.sender == Some(sender));
-        let sender_evicted = candidates
-            .iter()
-            .filter(|slot| {
-                inner
-                    .pages
-                    .get(*slot)
-                    .is_some_and(|entry| entry.sender == Some(sender))
-            })
-            .count();
+        let mut evicted_bytes = 0u64;
+        let mut sender_evicted = 0usize;
+        for candidate in &candidates {
+            if let Some(entry) = inner.pages.get(candidate) {
+                evicted_bytes += Inner::entry_bytes(entry);
+                if entry.sender == Some(sender) {
+                    sender_evicted += 1;
+                }
+            }
+        }
         let total_pages =
             inner.pages.len() - candidates.len() - usize::from(existing.is_some()) + 1;
-        let total_bytes = inner.used_bytes() - old_size + size;
+        let total_bytes = inner.used_bytes() - old_size - evicted_bytes + size;
         let received_pages =
             inner.received_pages() - candidates.len() - usize::from(old_received) + 1;
         let received_bytes =
-            inner.received_bytes() - if old_received { old_size } else { 0 } + size;
+            inner.received_bytes() - evicted_bytes - if old_received { old_size } else { 0 } + size;
         let sender_pages =
             inner.sender_pages(sender) - sender_evicted - usize::from(old_same_sender) + 1;
         if total_pages <= MAX_PAGES
@@ -1439,12 +2426,32 @@ impl PageStore {
             })
     }
 
+    /// Internal read (checks, reporting, tests): never changes the unopened ahead flag.
     pub(crate) fn read(
         &self,
         key: &PageKey,
         label: &PageLabel,
     ) -> Result<ReadOutcome, PageStoreError> {
-        let inner = self.inner.lock().unwrap();
+        self.read_inner(key, label, false)
+    }
+
+    /// A user opening the page (`page_read`): a copy the user opened once counts as an
+    /// ordinary visit copy from then on, so only this clears the unopened ahead flag.
+    pub(crate) fn read_opened(
+        &self,
+        key: &PageKey,
+        label: &PageLabel,
+    ) -> Result<ReadOutcome, PageStoreError> {
+        self.read_inner(key, label, true)
+    }
+
+    fn read_inner(
+        &self,
+        key: &PageKey,
+        label: &PageLabel,
+        opened: bool,
+    ) -> Result<ReadOutcome, PageStoreError> {
+        let mut inner = self.inner.lock().unwrap();
         let blocked = inner.blocks.contains(key);
         let page = inner
             .pages
@@ -1454,6 +2461,22 @@ impl PageStore {
             Some(view) if !view.header.gone => Some(self.read_html(key, label, &view.header)?),
             _ => None,
         };
+        let mut cleared = false;
+        if opened
+            && html.is_some()
+            && let Some(entry) = inner.pages.get_mut(&(*key, label.clone()))
+            && entry.ahead
+        {
+            entry.ahead = false;
+            if let Err(error) = self.save_index(&inner) {
+                inner.pages.get_mut(&(*key, label.clone())).unwrap().ahead = true;
+                return Err(error);
+            }
+            cleared = true;
+        }
+        if cleared {
+            inner.bump();
+        }
         let revision = inner.revision;
         drop(inner);
         Ok(ReadOutcome {
@@ -1521,6 +2544,15 @@ impl PageStore {
         key: &PageKey,
         label: &PageLabel,
     ) -> Result<DeleteOutcome, PageStoreError> {
+        self.delete_at(key, label, 0)
+    }
+
+    pub(crate) fn delete_at(
+        &self,
+        key: &PageKey,
+        label: &PageLabel,
+        now_ms: u64,
+    ) -> Result<DeleteOutcome, PageStoreError> {
         let mut inner = self.inner.lock().unwrap();
         let slot = (*key, label.clone());
         let entry = inner
@@ -1533,9 +2565,15 @@ impl PageStore {
         } else {
             u64::from(entry.header.content_len)
         };
+        let own_shared = entry.shared && inner.owns_key(key);
+        let old_shelf_version = inner.shelf_version;
         inner.pages.remove(&slot);
+        if own_shared {
+            inner.shelf_version = next_shelf_version(old_shelf_version, now_ms);
+        }
         if let Err(error) = self.save_index(&inner) {
             inner.pages.insert(slot, entry);
+            inner.shelf_version = old_shelf_version;
             return Err(error);
         }
         self.remove_html_files_for(key, label, None);
@@ -1544,6 +2582,7 @@ impl PageStore {
             deleted: 1,
             freed,
             revision: inner.revision,
+            list_changed: own_shared,
         })
     }
 
@@ -1582,7 +2621,40 @@ impl PageStore {
                 self.remove_html_files_for(&page_key, &label, None);
             }
         }
-        if newly_blocked || removed_count > 0 {
+        // A blocked page key keeps no received list or open ask either.
+        let shelf_contacts: Vec<NodeId> = inner
+            .shelves
+            .iter()
+            .filter(|(_, entry)| entry.page_key == key)
+            .map(|(contact, _)| *contact)
+            .collect();
+        let mut ask_contacts: Vec<NodeId> = inner
+            .asks
+            .keys()
+            .filter(|contact| {
+                shelf_contacts.contains(contact) || inner.claims.get(&key) == Some(*contact)
+            })
+            .copied()
+            .collect();
+        ask_contacts.sort();
+        ask_contacts.dedup();
+        let shelf_removed = !shelf_contacts.is_empty() || !ask_contacts.is_empty();
+        if shelf_removed {
+            for contact in &shelf_contacts {
+                inner.shelves.remove(contact);
+                inner.ahead_tries.remove(contact);
+                inner.ahead_ask_times.remove(contact);
+            }
+            for contact in &ask_contacts {
+                inner.asks.remove(contact);
+                if !shelf_contacts.contains(contact) {
+                    inner.ahead_tries.remove(contact);
+                    inner.ahead_ask_times.remove(contact);
+                }
+            }
+            self.save_shelves(&mut inner)?;
+        }
+        if newly_blocked || removed_count > 0 || shelf_removed {
             inner.bump();
         }
         Ok(BlockOutcome {
@@ -1640,8 +2712,19 @@ impl PageStore {
         if !claim.verify() {
             return Err(PageStoreError::BadSignature);
         }
-        let key = claim.page_key;
         let mut inner = self.inner.lock().unwrap();
+        let (outcome, _) = self.record_claim_core(&mut inner, claim, contact)?;
+        Ok(outcome)
+    }
+
+    /// Returns the claim outcome and whether this attempt is past the per-contact rate limit.
+    fn record_claim_core(
+        &self,
+        inner: &mut Inner,
+        claim: &PageClaim,
+        contact: NodeId,
+    ) -> Result<(ClaimOutcome, bool), PageStoreError> {
+        let key = claim.page_key;
         let rate_limited = {
             let now = Instant::now();
             let attempts = inner.claim_attempts.entry(contact).or_default();
@@ -1659,16 +2742,16 @@ impl PageStore {
             }
         };
         match inner.claims.get(&key) {
-            Some(&existing) if existing == contact => Ok(ClaimOutcome::Same),
+            Some(&existing) if existing == contact => Ok((ClaimOutcome::Same, rate_limited)),
             Some(_) => {
                 if inner.claim_conflicts.contains(&key) {
-                    return Ok(ClaimOutcome::Same);
+                    return Ok((ClaimOutcome::Same, rate_limited));
                 }
                 if rate_limited {
-                    return Ok(ClaimOutcome::Full);
+                    return Ok((ClaimOutcome::Full, true));
                 }
                 inner.claim_conflicts.insert(key);
-                if let Err(error) = self.save_claims(&inner) {
+                if let Err(error) = self.save_claims(inner) {
                     inner.claim_conflicts.remove(&key);
                     return Err(error);
                 }
@@ -1684,15 +2767,18 @@ impl PageStore {
                         entry.claim = state;
                     }
                 }
-                let _ = self.save_index(&inner);
+                let _ = self.save_index(inner);
                 inner.bump();
-                Ok(ClaimOutcome::Conflict {
-                    revision: inner.revision,
-                })
+                Ok((
+                    ClaimOutcome::Conflict {
+                        revision: inner.revision,
+                    },
+                    false,
+                ))
             }
             None => {
                 if rate_limited {
-                    return Ok(ClaimOutcome::Full);
+                    return Ok((ClaimOutcome::Full, true));
                 }
                 let owned_by_contact = inner
                     .claims
@@ -1702,10 +2788,10 @@ impl PageStore {
                 if owned_by_contact >= MAX_CLAIMS_PER_CONTACT
                     || inner.claims.len() >= MAX_PAGE_CLAIMS
                 {
-                    return Ok(ClaimOutcome::Full);
+                    return Ok((ClaimOutcome::Full, false));
                 }
                 inner.claims.insert(key, contact);
-                if let Err(error) = self.save_claims(&inner) {
+                if let Err(error) = self.save_claims(inner) {
                     inner.claims.remove(&key);
                     return Err(error);
                 }
@@ -1721,17 +2807,933 @@ impl PageStore {
                         entry.claim = state;
                     }
                 }
-                let _ = self.save_index(&inner);
+                let _ = self.save_index(inner);
                 inner.bump();
-                Ok(ClaimOutcome::First {
-                    revision: inner.revision,
-                })
+                Ok((
+                    ClaimOutcome::First {
+                        revision: inner.revision,
+                    },
+                    false,
+                ))
             }
         }
     }
 
-    /// Forget every page key claimed by `contact` (on removing or blocking them). Returns
-    /// the new revision when something changed, so the app can refresh "your contact".
+    /// Record a claim together with its `shelf` list. The claim is checked as before; the
+    /// list counts only if the claim is new or known without conflict and every header
+    /// verifies, otherwise all of it is dropped. A higher version replaces the stored list
+    /// and applies leaves/notices, an equal one only renews `heard_ms`, a lower one is ignored.
+    pub(crate) fn record_claim_with_shelf(
+        &self,
+        claim: &PageClaim,
+        shelf: &PageShelf,
+        contact: NodeId,
+        now_ms: u64,
+    ) -> Result<ClaimShelfOutcome, PageStoreError> {
+        if !claim.verify() {
+            return Err(PageStoreError::BadSignature);
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let (claim_outcome, rate_limited) = self.record_claim_core(&mut inner, claim, contact)?;
+        let page_key = claim.page_key;
+        let known = !rate_limited
+            && matches!(
+                claim_outcome,
+                ClaimOutcome::First { .. } | ClaimOutcome::Same
+            )
+            && inner.claim_state(&page_key) == ClaimState::Contact(contact)
+            && !inner.blocks.contains(&page_key);
+        let mut shelf_revision = None;
+        let mut answer_headers: Option<Vec<PageHeader>> = None;
+        if known && let Ok(headers) = shelf.verify(&page_key) {
+            match inner.shelves.get(&contact).cloned() {
+                Some(old) if shelf.version < old.version => {
+                    // A lower list is ignored completely, also for the open ask.
+                }
+                Some(old) if shelf.version == old.version => {
+                    if let Some(entry) = inner.shelves.get_mut(&contact) {
+                        entry.heard_ms = now_ms;
+                    }
+                    if let Err(error) = self.save_shelves(&mut inner) {
+                        if let Some(entry) = inner.shelves.get_mut(&contact) {
+                            entry.heard_ms = old.heard_ms;
+                        }
+                        return Err(error);
+                    }
+                    answer_headers = Some(headers);
+                }
+                _ => {
+                    let entry = ShelfEntry {
+                        page_key,
+                        version: shelf.version,
+                        heard_ms: now_ms,
+                        headers: headers.clone(),
+                    };
+                    self.apply_shelf(&mut inner, contact, entry)?;
+                    shelf_revision = Some(inner.revision);
+                    answer_headers = Some(headers);
+                }
+            }
+        }
+        if let Some(headers) = &answer_headers {
+            let old_asks = inner.asks.clone();
+            let old_revision = inner.revision;
+            if Self::apply_ask_answer(&mut inner, contact, headers, now_ms) {
+                if let Err(error) = self.save_shelves(&mut inner) {
+                    inner.asks = old_asks;
+                    inner.revision = old_revision;
+                    return Err(error);
+                }
+                inner.bump();
+                shelf_revision = Some(inner.revision);
+            }
+        }
+        let final_revision = inner.revision;
+        let claim = match claim_outcome {
+            ClaimOutcome::First { .. } => ClaimOutcome::First {
+                revision: final_revision,
+            },
+            ClaimOutcome::Conflict { .. } => ClaimOutcome::Conflict {
+                revision: final_revision,
+            },
+            other => other,
+        };
+        Ok(ClaimShelfOutcome {
+            claim,
+            revision: shelf_revision,
+        })
+    }
+
+    fn apply_ask_answer(
+        inner: &mut Inner,
+        contact: NodeId,
+        headers: &[PageHeader],
+        now_ms: u64,
+    ) -> bool {
+        let Some(ask) = inner.asks.get(&contact).cloned() else {
+            return false;
+        };
+        if now_ms.saturating_sub(ask.asked_ms) >= PAGE_ASK_TTL_MS {
+            inner.asks.remove(&contact);
+            return true;
+        }
+        let Some(label) = ask.label.clone() else {
+            inner.asks.remove(&contact);
+            return true;
+        };
+        if ask.ahead {
+            // An ahead ask ends when nothing newer is live; when a newer page is live it
+            // stays open for the page and is marked answered for its six-hour retry rule.
+            let newer = headers
+                .iter()
+                .find(|header| header.label == label)
+                .is_some_and(|header| !header.gone && header.page_version > ask.have);
+            if !newer {
+                inner.asks.remove(&contact);
+                return true;
+            }
+            if !ask.answered || ask.problem.is_some() {
+                if let Some(ask) = inner.asks.get_mut(&contact) {
+                    ask.answered = true;
+                    ask.problem = None;
+                }
+                return true;
+            }
+            return false;
+        }
+        match headers.iter().find(|header| header.label == label) {
+            Some(header) if !header.gone && header.page_version > ask.have => {
+                if ask.problem.is_some()
+                    && let Some(ask) = inner.asks.get_mut(&contact)
+                {
+                    ask.problem = None;
+                    return true;
+                }
+                false
+            }
+            Some(header) if !header.gone && header.page_version <= ask.have => {
+                inner.asks.remove(&contact);
+                true
+            }
+            Some(_) | None => {
+                if ask.problem.as_deref() == Some("not_published") {
+                    return false;
+                }
+                if let Some(ask) = inner.asks.get_mut(&contact) {
+                    ask.problem = Some("not_published".to_owned());
+                }
+                true
+            }
+        }
+    }
+
+    fn apply_shelf(
+        &self,
+        inner: &mut Inner,
+        contact: NodeId,
+        entry: ShelfEntry,
+    ) -> Result<(), PageStoreError> {
+        let old_pages = inner.pages.clone();
+        let old_shelves = inner.shelves.clone();
+        let old_revision = inner.revision;
+        let page_key = entry.page_key;
+        let live: BTreeSet<PageLabel> = entry
+            .headers
+            .iter()
+            .filter(|header| !header.gone)
+            .map(|header| header.label.clone())
+            .collect();
+        let gone: BTreeMap<PageLabel, PageHeader> = entry
+            .headers
+            .iter()
+            .filter(|header| header.gone)
+            .map(|header| (header.label.clone(), header.clone()))
+            .collect();
+        let mut remove_slots: Vec<(PageKey, PageLabel)> = Vec::new();
+        let mut take_downs: Vec<((PageKey, PageLabel), PageHeader)> = Vec::new();
+        for (slot, stored) in &inner.pages {
+            if slot.0 == page_key {
+                if let Some(notice) = gone.get(&slot.1) {
+                    if notice.page_version > stored.header.page_version {
+                        take_downs.push((slot.clone(), notice.clone()));
+                    }
+                } else if live.contains(&slot.1) {
+                    // Still on the list: keep the copy (V2 loads a newer version on a tap).
+                } else if stored.visit {
+                    // The page left the list: a visit copy goes, a chat copy stays.
+                    remove_slots.push(slot.clone());
+                }
+            } else if stored.visit && stored.sender == Some(contact) {
+                // A visit copy of an older key of this contact is no longer on their list.
+                remove_slots.push(slot.clone());
+            }
+        }
+        let pages_changed = !remove_slots.is_empty() || !take_downs.is_empty();
+        for slot in &remove_slots {
+            inner.pages.remove(slot);
+        }
+        let claim_state = inner.claim_state(&page_key);
+        for (slot, header) in &take_downs {
+            if let Some(stored) = inner.pages.get_mut(slot) {
+                stored.header = header.clone();
+                stored.conflict = false;
+                stored.claim = claim_state;
+            }
+        }
+        inner.shelves.insert(contact, entry);
+        if pages_changed && let Err(error) = self.save_index(inner) {
+            inner.pages = old_pages;
+            inner.shelves = old_shelves;
+            inner.revision = old_revision;
+            return Err(error);
+        }
+        if let Err(error) = self.save_shelves(inner) {
+            inner.pages = old_pages;
+            inner.shelves = old_shelves;
+            inner.revision = old_revision;
+            let _ = self.save_index(inner);
+            return Err(error);
+        }
+        for slot in &remove_slots {
+            self.remove_html_files_for(&slot.0, &slot.1, None);
+        }
+        for (slot, _) in &take_downs {
+            self.remove_html_files_for(&slot.0, &slot.1, None);
+        }
+        inner.bump();
+        Ok(())
+    }
+
+    pub(crate) fn shelf(&self, contact: NodeId, now_ms: u64) -> ShelfOutcome {
+        let inner = self.inner.lock().unwrap();
+        let revision = inner.revision;
+        let ask = inner
+            .asks
+            .get(&contact)
+            .filter(|ask| !ask.ahead && now_ms.saturating_sub(ask.asked_ms) < PAGE_ASK_TTL_MS)
+            .map(|ask| AskView {
+                label: ask.label.clone(),
+                asked_ms: ask.asked_ms,
+                sent: ask.sent.clone(),
+                problem: ask.problem.clone(),
+            });
+        let Some(entry) = inner.shelves.get(&contact) else {
+            return ShelfOutcome {
+                page_key: None,
+                heard_ms: None,
+                pages: Vec::new(),
+                ask,
+                revision,
+            };
+        };
+        if inner.blocks.contains(&entry.page_key) {
+            return ShelfOutcome {
+                page_key: None,
+                heard_ms: None,
+                pages: Vec::new(),
+                ask,
+                revision,
+            };
+        }
+        let pages = entry
+            .headers
+            .iter()
+            .map(|header| ShelfPageView {
+                have: inner
+                    .pages
+                    .get(&(entry.page_key, header.label.clone()))
+                    .map(|stored| stored.header.page_version)
+                    .unwrap_or(0),
+                header: header.clone(),
+            })
+            .collect();
+        ShelfOutcome {
+            page_key: Some(entry.page_key),
+            heard_ms: Some(entry.heard_ms),
+            pages,
+            ask,
+            revision,
+        }
+    }
+
+    fn prune_asks(inner: &mut Inner, now_ms: u64) -> bool {
+        let before = inner.asks.len();
+        inner
+            .asks
+            .retain(|_, ask| now_ms.saturating_sub(ask.asked_ms) < PAGE_ASK_TTL_MS);
+        before != inner.asks.len()
+    }
+
+    fn save_shelves_change(
+        &self,
+        inner: &mut Inner,
+        old_shelves: BTreeMap<NodeId, ShelfEntry>,
+        old_asks: BTreeMap<NodeId, OpenAsk>,
+        old_revision: u64,
+    ) -> Result<u64, PageStoreError> {
+        if let Err(error) = self.save_shelves(inner) {
+            inner.shelves = old_shelves;
+            inner.asks = old_asks;
+            inner.revision = old_revision;
+            return Err(error);
+        }
+        inner.bump();
+        Ok(inner.revision)
+    }
+
+    /// Begin a page visit tap: same thing less than a minute ago is `Fresh`; otherwise the ask
+    /// replaces an open page ask (a list ask rides beside one and replaces nothing). `have` is
+    /// the version held here for the label.
+    pub(crate) fn start_page_ask(
+        &self,
+        contact: NodeId,
+        label: Option<PageLabel>,
+        now_ms: u64,
+    ) -> Result<AskStartOutcome, PageStoreError> {
+        let mut inner = self.inner.lock().unwrap();
+        let old_shelves = inner.shelves.clone();
+        let old_asks = inner.asks.clone();
+        let old_revision = inner.revision;
+        let mut dirty = Self::prune_asks(&mut inner, now_ms);
+        let page_key = inner.shelves.get(&contact).map(|entry| entry.page_key);
+        let have = match (&label, page_key) {
+            (Some(label), Some(key)) => inner
+                .pages
+                .get(&(key, label.clone()))
+                .map(|entry| entry.header.page_version)
+                .unwrap_or(0),
+            _ => 0,
+        };
+        let existing = inner.asks.get(&contact).cloned();
+        if let Some(existing) = existing.as_ref().filter(|ask| !ask.ahead) {
+            match &label {
+                Some(label) => {
+                    if existing.label.as_ref() == Some(label)
+                        && existing.have == have
+                        && existing.problem.is_none()
+                        && now_ms.saturating_sub(existing.asked_ms) < PAGE_ASK_SAME_MS
+                    {
+                        if dirty {
+                            let revision = self.save_shelves_change(
+                                &mut inner,
+                                old_shelves,
+                                old_asks,
+                                old_revision,
+                            )?;
+                            return Ok(AskStartOutcome::Fresh { revision });
+                        }
+                        return Ok(AskStartOutcome::Fresh {
+                            revision: inner.revision,
+                        });
+                    }
+                }
+                None => {
+                    let last = if existing.label.is_none() {
+                        existing.asked_ms
+                    } else {
+                        existing.last_list_ms
+                    };
+                    if last != 0
+                        && now_ms.saturating_sub(last) < PAGE_ASK_SAME_MS
+                        && existing.problem.is_none()
+                    {
+                        if dirty {
+                            let revision = self.save_shelves_change(
+                                &mut inner,
+                                old_shelves,
+                                old_asks,
+                                old_revision,
+                            )?;
+                            return Ok(AskStartOutcome::Fresh { revision });
+                        }
+                        return Ok(AskStartOutcome::Fresh {
+                            revision: inner.revision,
+                        });
+                    }
+                }
+            }
+        }
+        // Asking for the list does not replace an open page ask.
+        let list_beside_page_ask = label.is_none()
+            && inner
+                .asks
+                .get(&contact)
+                .is_some_and(|ask| ask.label.is_some());
+        if list_beside_page_ask {
+            let asked_ms = {
+                let ask = inner.asks.get_mut(&contact).unwrap();
+                ask.last_list_ms = now_ms;
+                if ask.problem.take().is_some() {
+                    dirty = true;
+                }
+                ask.asked_ms
+            };
+            let revision = if dirty {
+                self.save_shelves_change(&mut inner, old_shelves, old_asks, old_revision)?
+            } else {
+                inner.revision
+            };
+            return Ok(AskStartOutcome::Send {
+                label: None,
+                have: 0,
+                page_key,
+                track: false,
+                asked_ms,
+                revision,
+            });
+        }
+        let old_last_list = inner
+            .asks
+            .get(&contact)
+            .map(|ask| ask.last_list_ms)
+            .unwrap_or(0);
+        inner.asks.insert(
+            contact,
+            OpenAsk {
+                label: label.clone(),
+                asked_ms: now_ms,
+                have,
+                sent: "waiting".to_owned(),
+                sends: 0,
+                // Start the 60 s clock at the tap so a sealed message arriving while this
+                // first send is in flight cannot trigger a repeat before it was recorded.
+                // A send that comes back `waiting` resets this to 0 in record_page_ask_sent.
+                last_sent_ms: now_ms,
+                problem: None,
+                last_list_ms: if label.is_none() {
+                    now_ms
+                } else {
+                    old_last_list
+                },
+                ahead: false,
+                answered: false,
+                ahead_version: 0,
+            },
+        );
+        let revision = self.save_shelves_change(&mut inner, old_shelves, old_asks, old_revision)?;
+        Ok(AskStartOutcome::Send {
+            label,
+            have,
+            page_key,
+            track: true,
+            asked_ms: now_ms,
+            revision,
+        })
+    }
+
+    /// Remember how an ask was sent (`nearby`, `internet` or `waiting`). Only an actual send
+    /// counts toward the three repeats; `waiting` stays open without spending one.
+    pub(crate) fn record_page_ask_sent(
+        &self,
+        contact: NodeId,
+        asked_ms: u64,
+        sent: &str,
+        now_ms: u64,
+    ) -> Result<Option<u64>, PageStoreError> {
+        let mut inner = self.inner.lock().unwrap();
+        let old_shelves = inner.shelves.clone();
+        let old_asks = inner.asks.clone();
+        let old_revision = inner.revision;
+        let Some(ask) = inner.asks.get_mut(&contact) else {
+            return Ok(None);
+        };
+        if ask.asked_ms != asked_ms {
+            return Ok(None);
+        }
+        ask.sent = sent.to_owned();
+        if sent != "waiting" {
+            ask.sends = ask.sends.saturating_add(1);
+            ask.last_sent_ms = now_ms;
+        } else {
+            // Nothing left: the next sealed message from the contact may try at once.
+            ask.last_sent_ms = 0;
+        }
+        let wrapped = inner.asks.get(&contact).cloned();
+        let revision = self.save_shelves_change(&mut inner, old_shelves, old_asks, old_revision)?;
+        let _ = wrapped;
+        Ok(Some(revision))
+    }
+
+    /// Whether an open ask may be sent again now (60 s apart, at most three repeats, no problem).
+    pub(crate) fn ask_retry_ready(
+        &self,
+        contact: NodeId,
+        now_ms: u64,
+    ) -> Result<Option<AskRetry>, PageStoreError> {
+        let mut inner = self.inner.lock().unwrap();
+        let old_shelves = inner.shelves.clone();
+        let old_asks = inner.asks.clone();
+        let old_revision = inner.revision;
+        if Self::prune_asks(&mut inner, now_ms) {
+            let _ = self.save_shelves_change(&mut inner, old_shelves, old_asks, old_revision);
+            return Ok(None);
+        }
+        let Some(ask) = inner.asks.get(&contact) else {
+            return Ok(None);
+        };
+        if ask.ahead
+            || ask.problem.is_some()
+            || ask.sends >= 4
+            || (ask.last_sent_ms != 0 && now_ms < ask.last_sent_ms.saturating_add(PAGE_ASK_SAME_MS))
+        {
+            return Ok(None);
+        }
+        Ok(Some(AskRetry {
+            label: ask.label.clone(),
+            have: ask.have,
+            asked_ms: ask.asked_ms,
+        }))
+    }
+
+    pub(crate) fn record_page_ask_retry_sent(
+        &self,
+        contact: NodeId,
+        asked_ms: u64,
+        sent: &str,
+        now_ms: u64,
+    ) -> Result<Option<u64>, PageStoreError> {
+        self.record_page_ask_sent(contact, asked_ms, sent, now_ms)
+    }
+
+    /// Next page to load ahead for `contact`: live, no newer copy here, not blocked, no open
+    /// ordinary ask, within the open-ahead, try, six-hour and half-space limits. Newest first.
+    pub(crate) fn ahead_candidate(&self, contact: NodeId, now_ms: u64) -> Option<AheadCandidate> {
+        let inner = self.inner.lock().unwrap();
+        let shelf = inner.shelves.get(&contact)?;
+        let page_key = shelf.page_key;
+        if inner.blocks.contains(&page_key)
+            || inner.claim_state(&page_key) != ClaimState::Contact(contact)
+        {
+            return None;
+        }
+        let existing = inner.asks.get(&contact);
+        if let Some(ask) = existing
+            && (!ask.ahead || !ask.answered)
+        {
+            return None;
+        }
+        let recent = inner.ahead_ask_times.get(&contact).map_or(0, |times| {
+            times
+                .iter()
+                .filter(|at| now_ms.saturating_sub(**at) < AHEAD_ASK_WINDOW_MS)
+                .count()
+        });
+        if recent >= AHEAD_ASKS_PER_HOUR {
+            return None;
+        }
+        let ahead_open = inner.asks.values().filter(|ask| ask.ahead).count();
+        if existing.is_none() && ahead_open >= MAX_OPEN_AHEAD_ASKS {
+            return None;
+        }
+        let mut live: Vec<&PageHeader> =
+            shelf.headers.iter().filter(|header| !header.gone).collect();
+        live.sort_by(|a, b| {
+            b.publish_ms
+                .cmp(&a.publish_ms)
+                .then_with(|| b.page_version.cmp(&a.page_version))
+                .then_with(|| a.label.as_str().cmp(b.label.as_str()))
+        });
+        for header in live {
+            let slot = (page_key, header.label.clone());
+            let have = inner
+                .pages
+                .get(&slot)
+                .map(|entry| entry.header.page_version)
+                .unwrap_or(0);
+            if header.page_version <= have {
+                continue;
+            }
+            if let Some(entry) = inner
+                .ahead_tries
+                .get(&contact)
+                .and_then(|map| map.get(&header.label))
+                && entry.version == header.page_version
+            {
+                if entry.tries >= AHEAD_TRIES_MAX {
+                    continue;
+                }
+                if entry.tries > 0 && now_ms < entry.last_ms.saturating_add(AHEAD_TRY_GAP_MS) {
+                    return None;
+                }
+            }
+            let size = if header.gone {
+                0
+            } else {
+                u64::from(header.content_len)
+            };
+            if !inner.ahead_room_for(&slot, size, contact) {
+                continue;
+            }
+            return Some(AheadCandidate {
+                label: header.label.clone(),
+                have,
+                version: header.page_version,
+            });
+        }
+        None
+    }
+
+    /// Whether an ahead ask may go out over the internet now (30 s after the last one).
+    pub(crate) fn ahead_internet_ready(&self, now_ms: u64) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.ahead_last_internet_ms == 0
+            || now_ms
+                >= inner
+                    .ahead_last_internet_ms
+                    .saturating_add(AHEAD_INTERNET_GAP_MS)
+    }
+
+    /// Open (or replace an answered one with) one ahead ask for `candidate`. One ahead ask
+    /// open per contact, four in all; taps win: an ordinary open ask is never replaced.
+    pub(crate) fn begin_ahead_ask(
+        &self,
+        contact: NodeId,
+        candidate: &AheadCandidate,
+        now_ms: u64,
+    ) -> Result<Option<AskStartOutcome>, PageStoreError> {
+        let mut inner = self.inner.lock().unwrap();
+        let old_shelves = inner.shelves.clone();
+        let old_asks = inner.asks.clone();
+        let old_revision = inner.revision;
+        let Some(shelf) = inner.shelves.get(&contact).cloned() else {
+            return Ok(None);
+        };
+        if inner.blocks.contains(&shelf.page_key)
+            || inner.claim_state(&shelf.page_key) != ClaimState::Contact(contact)
+        {
+            return Ok(None);
+        }
+        if let Some(times) = inner.ahead_ask_times.get_mut(&contact) {
+            times.retain(|at| now_ms.saturating_sub(*at) < AHEAD_ASK_WINDOW_MS);
+        }
+        if inner
+            .ahead_ask_times
+            .get(&contact)
+            .is_some_and(|times| times.len() >= AHEAD_ASKS_PER_HOUR)
+        {
+            return Ok(None);
+        }
+        if let Some(existing) = inner.asks.get(&contact) {
+            if !existing.ahead || !existing.answered {
+                return Ok(None);
+            }
+            if let Some(entry) = inner
+                .ahead_tries
+                .get(&contact)
+                .and_then(|map| map.get(&candidate.label))
+                && entry.version == candidate.version
+            {
+                if entry.tries >= AHEAD_TRIES_MAX {
+                    return Ok(None);
+                }
+                if entry.tries > 0 && now_ms < entry.last_ms.saturating_add(AHEAD_TRY_GAP_MS) {
+                    return Ok(None);
+                }
+            }
+        } else {
+            let ahead_open = inner.asks.values().filter(|ask| ask.ahead).count();
+            if ahead_open >= MAX_OPEN_AHEAD_ASKS {
+                return Ok(None);
+            }
+        }
+        let old_last_list = inner
+            .asks
+            .get(&contact)
+            .map(|ask| ask.last_list_ms)
+            .unwrap_or(0);
+        inner.asks.insert(
+            contact,
+            OpenAsk {
+                label: Some(candidate.label.clone()),
+                asked_ms: now_ms,
+                have: candidate.have,
+                sent: "waiting".to_owned(),
+                sends: 0,
+                last_sent_ms: 0,
+                problem: None,
+                last_list_ms: old_last_list,
+                ahead: true,
+                answered: false,
+                ahead_version: candidate.version,
+            },
+        );
+        let revision = self.save_shelves_change(&mut inner, old_shelves, old_asks, old_revision)?;
+        Ok(Some(AskStartOutcome::Send {
+            label: Some(candidate.label.clone()),
+            have: candidate.have,
+            page_key: Some(shelf.page_key),
+            track: true,
+            asked_ms: now_ms,
+            revision,
+        }))
+    }
+
+    /// Remember how an ahead ask was sent. A real send counts one try for that page version
+    /// (30 s internet spacing too); `waiting` drops the ahead ask without spending a try.
+    pub(crate) fn record_ahead_ask_sent(
+        &self,
+        contact: NodeId,
+        asked_ms: u64,
+        sent: &str,
+        now_ms: u64,
+    ) -> Result<Option<u64>, PageStoreError> {
+        let mut inner = self.inner.lock().unwrap();
+        let old_shelves = inner.shelves.clone();
+        let old_asks = inner.asks.clone();
+        let old_tries = inner.ahead_tries.clone();
+        let old_ask_times = inner.ahead_ask_times.clone();
+        let old_last = inner.ahead_last_internet_ms;
+        let old_revision = inner.revision;
+        let Some(ask) = inner.asks.get(&contact).cloned() else {
+            return Ok(None);
+        };
+        if !ask.ahead || ask.asked_ms != asked_ms {
+            return Ok(None);
+        }
+        if sent == "waiting" {
+            inner.asks.remove(&contact);
+        } else {
+            let version = ask.ahead_version;
+            let Some(label) = ask.label.clone() else {
+                return Ok(None);
+            };
+            if let Some(ask) = inner.asks.get_mut(&contact) {
+                ask.sent = sent.to_owned();
+                ask.sends = ask.sends.saturating_add(1);
+                ask.last_sent_ms = now_ms;
+            }
+            let entry = inner.ahead_tries.entry(contact).or_default();
+            let try_entry = entry.entry(label).or_insert(AheadTry {
+                version,
+                tries: 0,
+                last_ms: 0,
+            });
+            if try_entry.version != version {
+                try_entry.version = version;
+                try_entry.tries = 0;
+            }
+            try_entry.tries = try_entry.tries.saturating_add(1);
+            try_entry.last_ms = now_ms;
+            let times = inner.ahead_ask_times.entry(contact).or_default();
+            times.retain(|at| now_ms.saturating_sub(*at) < AHEAD_ASK_WINDOW_MS);
+            times.push(now_ms);
+            if sent == "internet" {
+                inner.ahead_last_internet_ms = now_ms;
+            }
+        }
+        if let Err(error) = self.save_shelves(&mut inner) {
+            inner.shelves = old_shelves;
+            inner.asks = old_asks;
+            inner.ahead_tries = old_tries;
+            inner.ahead_ask_times = old_ask_times;
+            inner.ahead_last_internet_ms = old_last;
+            inner.revision = old_revision;
+            return Err(error);
+        }
+        inner.bump();
+        Ok(Some(inner.revision))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ahead_try_count(&self, contact: NodeId, label: &PageLabel) -> u32 {
+        self.inner
+            .lock()
+            .unwrap()
+            .ahead_tries
+            .get(&contact)
+            .and_then(|map| map.get(label))
+            .map(|entry| entry.tries)
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ahead_ask_open(&self, contact: NodeId, now_ms: u64) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .asks
+            .get(&contact)
+            .is_some_and(|ask| ask.ahead && now_ms.saturating_sub(ask.asked_ms) < PAGE_ASK_TTL_MS)
+    }
+
+    /// The current stored version of an own page that is live and marked for contacts.
+    pub(crate) fn own_live_published_version(
+        &self,
+        key: &PageKey,
+        label: &PageLabel,
+    ) -> Option<u64> {
+        let inner = self.inner.lock().unwrap();
+        if !inner.owns_key(key) {
+            return None;
+        }
+        let entry = inner.pages.get(&(*key, label.clone()))?;
+        (!entry.header.gone && entry.shared).then_some(entry.header.page_version)
+    }
+
+    /// Every stored page's current version (for start-up page item cleanup).
+    pub(crate) fn page_versions(&self) -> Vec<(PageKey, PageLabel, u64)> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .pages
+            .iter()
+            .map(|((key, label), entry)| (*key, label.clone(), entry.header.page_version))
+            .collect()
+    }
+
+    /// Contacts that still have page state on this phone (shelves, claims, asks, visit copies).
+    pub(crate) fn known_contacts(&self) -> Vec<NodeId> {
+        let inner = self.inner.lock().unwrap();
+        let mut contacts: BTreeSet<NodeId> = BTreeSet::new();
+        contacts.extend(inner.shelves.keys().copied());
+        contacts.extend(inner.claims.values().copied());
+        contacts.extend(inner.asks.keys().copied());
+        contacts.extend(inner.ahead_tries.keys().copied());
+        contacts.extend(inner.ahead_ask_times.keys().copied());
+        contacts.extend(inner.pages.values().filter_map(|entry| entry.sender));
+        contacts.into_iter().collect()
+    }
+
+    /// Whether the open ask for this contact, page key and label is an ahead ask (loading
+    /// ahead); an ordinary tap replaces it and clears this.
+    pub(crate) fn visit_ask_is_ahead(
+        &self,
+        contact: NodeId,
+        page_key: PageKey,
+        label: &PageLabel,
+    ) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.claim_state(&page_key) == ClaimState::Contact(contact)
+            && inner
+                .asks
+                .get(&contact)
+                .is_some_and(|ask| ask.ahead && ask.label.as_ref() == Some(label))
+    }
+
+    /// A visit offer fits only an open ask for the same contact, the contact's claimed page
+    /// key and the same label (docs/names-and-visits V step 4).
+    pub(crate) fn visit_offer_fits(
+        &self,
+        contact: NodeId,
+        page_key: PageKey,
+        label: &PageLabel,
+        now_ms: u64,
+    ) -> bool {
+        let inner = self.inner.lock().unwrap();
+        if inner.blocks.contains(&page_key) {
+            return false;
+        }
+        if inner.claim_state(&page_key) != ClaimState::Contact(contact) {
+            return false;
+        }
+        let Some(ask) = inner.asks.get(&contact) else {
+            return false;
+        };
+        ask.label.as_ref() == Some(label)
+            && ask.problem.is_none()
+            && now_ms.saturating_sub(ask.asked_ms) < PAGE_ASK_TTL_MS
+    }
+
+    /// Set a problem on the open ask (kept until the next tap).
+    pub(crate) fn ask_set_problem(
+        &self,
+        contact: NodeId,
+        label: Option<&PageLabel>,
+        problem: &str,
+        now_ms: u64,
+    ) -> Result<Option<u64>, PageStoreError> {
+        let mut inner = self.inner.lock().unwrap();
+        let old_shelves = inner.shelves.clone();
+        let old_asks = inner.asks.clone();
+        let old_revision = inner.revision;
+        let _ = now_ms;
+        let Some(ask) = inner.asks.get(&contact) else {
+            return Ok(None);
+        };
+        if let Some(label) = label
+            && ask.label.as_ref() != Some(label)
+        {
+            return Ok(None);
+        }
+        if ask.ahead {
+            // Ahead asks are hidden; a failed page ends the ask, its try stays counted.
+            inner.asks.remove(&contact);
+        } else {
+            let ask = inner.asks.get_mut(&contact).unwrap();
+            if ask.problem.as_deref() == Some(problem) {
+                return Ok(None);
+            }
+            ask.problem = Some(problem.to_owned());
+        }
+        let revision = self.save_shelves_change(&mut inner, old_shelves, old_asks, old_revision)?;
+        Ok(Some(revision))
+    }
+
+    /// The page arrived: the ask is done.
+    pub(crate) fn ask_complete(
+        &self,
+        contact: NodeId,
+        label: &PageLabel,
+        now_ms: u64,
+    ) -> Result<Option<u64>, PageStoreError> {
+        let mut inner = self.inner.lock().unwrap();
+        let _ = now_ms;
+        let Some(ask) = inner.asks.get(&contact).cloned() else {
+            return Ok(None);
+        };
+        if ask.label.as_ref() != Some(label) {
+            return Ok(None);
+        }
+        let old_shelves = inner.shelves.clone();
+        let old_asks = inner.asks.clone();
+        let old_revision = inner.revision;
+        inner.asks.remove(&contact);
+        let revision = self.save_shelves_change(&mut inner, old_shelves, old_asks, old_revision)?;
+        Ok(Some(revision))
+    }
+
+    /// Forget every page key claimed by `contact`, their received list and visit copies that
+    /// came only from them (on removing or blocking them). Returns the new revision when
+    /// something changed, so the app can refresh.
     pub(crate) fn forget_contact(&self, contact: NodeId) -> Result<Option<u64>, PageStoreError> {
         let mut inner = self.inner.lock().unwrap();
         inner.claim_attempts.remove(&contact);
@@ -1740,19 +3742,54 @@ impl PageStore {
             .iter()
             .filter_map(|(key, owner)| (*owner == contact).then_some(*key))
             .collect();
-        if keys.is_empty() {
+        let shelf_present = inner.shelves.contains_key(&contact);
+        let ask_present = inner.asks.contains_key(&contact);
+        let tries_present = inner.ahead_tries.contains_key(&contact);
+        let ask_times_present = inner.ahead_ask_times.contains_key(&contact);
+        let visit_slots: Vec<(PageKey, PageLabel)> = inner
+            .pages
+            .iter()
+            .filter(|(_, entry)| entry.visit && entry.sender == Some(contact))
+            .map(|(slot, _)| slot.clone())
+            .collect();
+        if keys.is_empty()
+            && !shelf_present
+            && !ask_present
+            && !tries_present
+            && !ask_times_present
+            && visit_slots.is_empty()
+        {
             return Ok(None);
         }
         let saved_claims = inner.claims.clone();
         let saved_conflicts = inner.claim_conflicts.clone();
+        let saved_pages = inner.pages.clone();
+        let saved_shelves = inner.shelves.clone();
+        let saved_asks = inner.asks.clone();
+        let saved_tries = inner.ahead_tries.clone();
+        let saved_ask_times = inner.ahead_ask_times.clone();
+        let saved_revision = inner.revision;
         for key in &keys {
             inner.claims.remove(key);
             inner.claim_conflicts.remove(key);
         }
-        if let Err(error) = self.save_claims(&inner) {
+        if !keys.is_empty()
+            && let Err(error) = self.save_claims(&inner)
+        {
             inner.claims = saved_claims;
             inner.claim_conflicts = saved_conflicts;
             return Err(error);
+        }
+        if shelf_present {
+            inner.shelves.remove(&contact);
+        }
+        if ask_present {
+            inner.asks.remove(&contact);
+        }
+        inner.ahead_tries.remove(&contact);
+        inner.ahead_ask_times.remove(&contact);
+        for slot in &visit_slots {
+            inner.pages.remove(slot);
         }
         for key in &keys {
             let state = inner.claim_state(key);
@@ -1768,7 +3805,34 @@ impl PageStore {
                 }
             }
         }
-        let _ = self.save_index(&inner);
+        if let Err(error) = self.save_index(&inner) {
+            inner.claims = saved_claims;
+            inner.claim_conflicts = saved_conflicts;
+            inner.pages = saved_pages;
+            inner.shelves = saved_shelves;
+            inner.asks = saved_asks;
+            inner.ahead_tries = saved_tries;
+            inner.ahead_ask_times = saved_ask_times;
+            inner.revision = saved_revision;
+            return Err(error);
+        }
+        if (shelf_present || ask_present || tries_present || ask_times_present)
+            && let Err(error) = self.save_shelves(&mut inner)
+        {
+            inner.claims = saved_claims;
+            inner.claim_conflicts = saved_conflicts;
+            inner.pages = saved_pages;
+            inner.shelves = saved_shelves;
+            inner.asks = saved_asks;
+            inner.ahead_tries = saved_tries;
+            inner.ahead_ask_times = saved_ask_times;
+            inner.revision = saved_revision;
+            let _ = self.save_index(&inner);
+            return Err(error);
+        }
+        for slot in &visit_slots {
+            self.remove_html_files_for(&slot.0, &slot.1, None);
+        }
         inner.bump();
         Ok(Some(inner.revision))
     }
@@ -1782,6 +3846,11 @@ fn restore_evicted(inner: &mut Inner, evicted: Vec<((PageKey, PageLabel), PageEn
     for (slot, entry) in evicted {
         inner.pages.insert(slot, entry);
     }
+}
+
+/// The list version = max(last + 1, now in ms), rising on every change to a marked list.
+fn next_shelf_version(last: u64, now_ms: u64) -> u64 {
+    last.saturating_add(1).max(now_ms)
 }
 
 fn read_page_key(path: &Path) -> Result<Option<pathweft_core::SigningKey>> {
@@ -3007,6 +5076,7 @@ mod tests {
             page_key: claim.page_key,
             identity,
             signature: claim.signature,
+            shelf: PageShelf::default(),
         };
         let bytes = inner.to_bytes().unwrap();
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -3017,5 +5087,1833 @@ mod tests {
             parse_page_link(&link).unwrap(),
             (claim.page_key, PageLabel::home())
         );
+    }
+
+    fn shelf_label(text: &str) -> PageLabel {
+        PageLabel::parse(text).unwrap()
+    }
+
+    fn signed_page(
+        signer: &SigningKey,
+        label: &str,
+        version: u64,
+        publish: u64,
+        gone: bool,
+    ) -> (PageHeader, Vec<u8>, [u8; 32]) {
+        let html: &[u8] = if gone { b"" } else { HTML };
+        let header = PageHeader::sign(
+            signer,
+            &shelf_label(label),
+            version,
+            publish,
+            0,
+            gone,
+            "Title",
+            "",
+            html.len() as u32,
+            if gone {
+                [0; 32]
+            } else {
+                page_content_hash(html)
+            },
+        )
+        .unwrap();
+        let hash = item_hash(&[header.bytes(), html].concat());
+        (header, html.to_vec(), hash)
+    }
+
+    #[test]
+    fn shelf_list_builds_marked_live_then_recent_notices_and_never_chat_only() {
+        let state = TempState::new("shelflist");
+        let id = identity(20);
+        let store = state.open(&id);
+        let now = 1_800_000_000_000u64;
+        let key = store.ensure_page_key().unwrap();
+        let first = store
+            .publish_with_share("first", "First", "Aman", 0, HTML, now, Some(true))
+            .unwrap();
+        assert!(first.shared && first.list_changed);
+        assert_eq!(store.shelf_version(), now);
+        let second = store
+            .publish_with_share(
+                "second",
+                "Second",
+                "Aman",
+                0,
+                b"<p>two</p>",
+                now + 10,
+                Some(true),
+            )
+            .unwrap();
+        assert!(second.shared && second.list_changed);
+        assert_eq!(store.shelf_version(), now + 10);
+        let chatty = store
+            .publish_with_share("chats", "Chats", "Aman", 0, b"<p>chat</p>", now + 20, None)
+            .unwrap();
+        assert!(!chatty.shared && !chatty.list_changed);
+        assert_eq!(store.shelf_version(), now + 10);
+        let second_gone = store.take_down("second", now + 30).unwrap();
+        assert!(second_gone.shared && second_gone.list_changed && second_gone.header.gone);
+        assert_eq!(store.shelf_version(), now + 30);
+        let chatty_gone = store.take_down("chats", now + 40).unwrap();
+        assert!(!chatty_gone.shared && !chatty_gone.list_changed);
+        assert_eq!(store.shelf_version(), now + 30);
+        let first2 = store
+            .publish_with_share(
+                "first",
+                "First v2",
+                "Aman",
+                0,
+                b"<p>one v2</p>",
+                now + 50,
+                None,
+            )
+            .unwrap();
+        assert!(first2.shared && first2.list_changed);
+        assert_eq!(store.shelf_version(), now + 50);
+        let (_, shelf) = store.own_claim_and_shelf(node(0x99), now + 60).unwrap();
+        assert_eq!(shelf.version, now + 50);
+        let headers = shelf.verify(&key).unwrap();
+        let labels: Vec<&str> = headers.iter().map(|h| h.label.as_str()).collect();
+        assert_eq!(labels, vec!["first", "second"]);
+        assert_eq!(headers[0].bytes(), first2.header.bytes());
+        assert!(headers[1].gone && headers[1].bytes() == second_gone.header.bytes());
+        // Its take-down notice is no longer carried once it is 90 days old.
+        let later = now + 30 + SHELF_NOTICE_KEEP_MS;
+        let (_, shelf_later) = store.own_claim_and_shelf(node(0x99), later).unwrap();
+        let headers_later = shelf_later.verify(&key).unwrap();
+        assert_eq!(headers_later.len(), 1);
+        assert_eq!(headers_later[0].label.as_str(), "first");
+        // A page only sent in chats is never listed, not even its take-down notice.
+        let state2 = TempState::new("shelfchat");
+        let store2 = state2.open(&identity(21));
+        store2.publish("chat", "Chat", "", 0, HTML, now).unwrap();
+        store2.take_down("chat", now + 1).unwrap();
+        let (_, shelf2) = store2.own_claim_and_shelf(node(0x99), now + 2).unwrap();
+        assert!(shelf2.is_empty());
+        assert_eq!(shelf2.version, 0);
+    }
+
+    #[test]
+    fn shelf_version_rises_on_each_change_and_survives_restart() {
+        let state = TempState::new("shelfver");
+        let id = identity(22);
+        let store = state.open(&id);
+        let now = 1_800_000_000_000u64;
+        store
+            .publish_with_share("a", "A", "", 0, HTML, now, Some(true))
+            .unwrap();
+        assert_eq!(store.shelf_version(), now);
+        store
+            .publish_with_share("b", "B", "", 0, HTML, now + 10, Some(true))
+            .unwrap();
+        assert_eq!(store.shelf_version(), now + 10);
+        store
+            .publish_with_share("a", "A2", "", 0, b"<p>a2</p>", now + 20, None)
+            .unwrap();
+        assert_eq!(store.shelf_version(), now + 20);
+        let gone = store.take_down("b", now + 30).unwrap();
+        assert!(gone.shared && gone.list_changed);
+        assert_eq!(store.shelf_version(), now + 30);
+        let key = store.page_key().unwrap();
+        let deleted = store.delete_at(&key, &shelf_label("b"), now + 40).unwrap();
+        assert!(deleted.list_changed);
+        assert_eq!(store.shelf_version(), now + 40);
+        store
+            .publish_with_share("chats", "C", "", 0, HTML, now + 50, None)
+            .unwrap();
+        assert_eq!(store.shelf_version(), now + 40);
+        let deleted = store
+            .delete_at(&key, &shelf_label("chats"), now + 60)
+            .unwrap();
+        assert!(!deleted.list_changed);
+        assert_eq!(store.shelf_version(), now + 40);
+        let off = store.set_shared("a", false, now + 70).unwrap();
+        assert!(!off.shared && off.list_changed);
+        assert_eq!(store.shelf_version(), now + 70);
+        let on = store.set_shared("a", true, now + 80).unwrap();
+        assert!(on.shared && on.list_changed);
+        assert_eq!(store.shelf_version(), now + 80);
+        // Mark, list version and the list itself survive a restart.
+        let reopened = state.open(&id);
+        assert_eq!(reopened.shelf_version(), now + 80);
+        let view = reopened
+            .read(&key, &shelf_label("a"))
+            .unwrap()
+            .page
+            .unwrap();
+        assert!(view.shared && view.own);
+        let (_, shelf) = reopened.own_claim_and_shelf(node(0x99), now + 90).unwrap();
+        assert_eq!(shelf.version, now + 80);
+        let headers = shelf.verify(&key).unwrap();
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].label.as_str(), "a");
+        let plain = reopened
+            .publish_with_share("plain", "P", "", 0, HTML, now + 100, None)
+            .unwrap();
+        assert!(!plain.shared && !plain.list_changed);
+        assert_eq!(reopened.shelf_version(), now + 80);
+    }
+
+    #[test]
+    fn shelf_refuses_ninth_page_and_saves_nothing() {
+        let state = TempState::new("shelf9");
+        let id = identity(23);
+        let store = state.open(&id);
+        let now = 1_800_000_000_000u64;
+        for i in 0..8u64 {
+            store
+                .publish_with_share(&format!("p{}", i), "Page", "", 0, HTML, now + i, Some(true))
+                .unwrap();
+        }
+        let key = store.page_key().unwrap();
+        let ninth = store
+            .publish_with_share("ninth", "Ninth", "", 0, b"<p>n</p>", now + 100, None)
+            .unwrap();
+        assert!(!ninth.shared && !ninth.list_changed);
+        let ninth_version = ninth.header.page_version;
+        let version_before = store.shelf_version();
+        let count_before = store.space().count;
+        assert_eq!(
+            store.set_shared("ninth", true, now + 110),
+            Err(PageStoreError::ShelfFull)
+        );
+        assert_eq!(store.shelf_version(), version_before);
+        assert_eq!(store.space().count, count_before);
+        let revision = store.revision();
+        assert_eq!(
+            store
+                .publish_with_share("tenth", "Tenth", "", 0, b"<p>t</p>", now + 120, Some(true),)
+                .unwrap_err(),
+            PageStoreError::ShelfFull
+        );
+        assert!(
+            store
+                .read(&key, &shelf_label("tenth"))
+                .unwrap()
+                .page
+                .is_none(),
+            "nothing was saved"
+        );
+        assert_eq!(store.revision(), revision);
+        assert_eq!(store.shelf_version(), version_before);
+        assert_eq!(
+            store
+                .publish_with_share(
+                    "ninth",
+                    "Changed",
+                    "",
+                    0,
+                    b"<p>changed</p>",
+                    now + 130,
+                    Some(true),
+                )
+                .unwrap_err(),
+            PageStoreError::ShelfFull
+        );
+        let read = store.read(&key, &shelf_label("ninth")).unwrap();
+        assert_eq!(read.page.unwrap().header.page_version, ninth_version);
+        assert_eq!(read.html.as_deref(), Some(b"<p>n</p>".as_slice()));
+        // Unmarking one makes room for the ninth.
+        let off = store.set_shared("p0", false, now + 140).unwrap();
+        assert!(off.list_changed);
+        let on = store.set_shared("ninth", true, now + 150).unwrap();
+        assert!(on.shared && on.list_changed);
+        let (_, shelf) = store.own_claim_and_shelf(node(1), now + 160).unwrap();
+        let headers = shelf.verify(&key).unwrap();
+        assert_eq!(headers.len(), 8);
+        assert!(headers.iter().any(|h| h.label.as_str() == "ninth"));
+        assert!(!headers.iter().any(|h| h.label.as_str() == "p0"));
+    }
+
+    #[test]
+    fn received_shelf_versions_verify_and_conflict_claim() {
+        let state = TempState::new("receiveshelf");
+        let id = identity(24);
+        let store = state.open(&id);
+        let now = 1_800_000_000_000u64;
+        let signer = SigningKey::from_seed([0x71; 32]).unwrap();
+        let page_key = PageKey::from_signing_key(&signer);
+        let contact_a = node(0xa1);
+        let contact_b = node(0xb2);
+        let claim_a = PageClaim::sign(&signer, contact_a);
+        let claim_b = PageClaim::sign(&signer, contact_b);
+        let (menu, _, _) = signed_page(&signer, "menu", 5, now, false);
+        let (old, _, _) = signed_page(&signer, "old", 3, now - 1000, true);
+        let (other, _, _) = signed_page(&signer, "other", 6, now + 5, false);
+        let shelf100 = PageShelf::from_headers(100, &[menu.clone(), old.clone()]);
+        let outcome = store
+            .record_claim_with_shelf(&claim_a, &shelf100, contact_a, now)
+            .unwrap();
+        assert!(matches!(outcome.claim, ClaimOutcome::First { .. }));
+        assert!(outcome.revision.is_some());
+        let got = store.shelf(contact_a, 0);
+        assert_eq!(got.page_key, Some(page_key));
+        assert_eq!(got.heard_ms, Some(now));
+        assert_eq!(got.pages.len(), 2);
+        assert_eq!(got.pages[0].header.bytes(), menu.bytes());
+        assert_eq!(got.pages[0].have, 0);
+        assert_eq!(got.pages[1].header.bytes(), old.bytes());
+        // Equal version renews heard_ms only, keeping the old pages.
+        let equal = PageShelf::from_headers(100, std::slice::from_ref(&other));
+        let outcome = store
+            .record_claim_with_shelf(&claim_a, &equal, contact_a, now + 100)
+            .unwrap();
+        assert_eq!(outcome.claim, ClaimOutcome::Same);
+        assert!(outcome.revision.is_none());
+        let got = store.shelf(contact_a, 0);
+        assert_eq!(got.heard_ms, Some(now + 100));
+        assert_eq!(got.pages.len(), 2);
+        assert_eq!(got.pages[0].header.bytes(), menu.bytes());
+        // Lower version is ignored entirely.
+        let lower = PageShelf::from_headers(50, std::slice::from_ref(&other));
+        store
+            .record_claim_with_shelf(&claim_a, &lower, contact_a, now + 200)
+            .unwrap();
+        let got = store.shelf(contact_a, 0);
+        assert_eq!(got.heard_ms, Some(now + 100));
+        assert_eq!(got.pages.len(), 2);
+        // Higher version replaces.
+        let higher = PageShelf::from_headers(200, std::slice::from_ref(&other));
+        let outcome = store
+            .record_claim_with_shelf(&claim_a, &higher, contact_a, now + 300)
+            .unwrap();
+        assert!(outcome.revision.is_some());
+        let got = store.shelf(contact_a, 0);
+        assert_eq!(got.heard_ms, Some(now + 300));
+        assert_eq!(got.pages.len(), 1);
+        assert_eq!(got.pages[0].header.bytes(), other.bytes());
+        // Foreign key, label twice, one bad header: the whole list is dropped.
+        let foreign_signer = SigningKey::from_seed([0x72; 32]).unwrap();
+        let (foreign, _, _) = signed_page(&foreign_signer, "other", 7, now, false);
+        let bad_lists = [
+            PageShelf::from_headers(300, std::slice::from_ref(&foreign)),
+            PageShelf::from_headers(300, &[other.clone(), other.clone()]),
+            PageShelf {
+                version: 300,
+                pages: vec![{
+                    let mut bytes = other.bytes().to_vec();
+                    *bytes.last_mut().unwrap() ^= 1;
+                    BASE64.encode(&bytes)
+                }],
+            },
+        ];
+        for (i, bad) in bad_lists.iter().enumerate() {
+            let outcome = store
+                .record_claim_with_shelf(&claim_a, bad, contact_a, now + 400 + i as u64)
+                .unwrap();
+            assert_eq!(
+                outcome.claim,
+                ClaimOutcome::Same,
+                "claim still checked as before"
+            );
+            let got = store.shelf(contact_a, 0);
+            assert_eq!(got.heard_ms, Some(now + 300), "bad list {i} dropped whole");
+            assert_eq!(got.pages.len(), 1);
+            assert_eq!(got.pages[0].header.bytes(), other.bytes());
+        }
+        // A conflict claim's list is dropped and the conflicted key keeps no new list.
+        let shelf_b = PageShelf::from_headers(400, std::slice::from_ref(&other));
+        let outcome = store
+            .record_claim_with_shelf(&claim_b, &shelf_b, contact_b, now + 600)
+            .unwrap();
+        assert!(matches!(outcome.claim, ClaimOutcome::Conflict { .. }));
+        assert!(store.shelf(contact_b, 0).page_key.is_none());
+        assert!(store.shelf(contact_b, 0).pages.is_empty());
+        assert_eq!(store.shelf(contact_a, 0).pages.len(), 1);
+        let (newer, _, _) = signed_page(&signer, "newer", 8, now + 700, false);
+        let after_conflict = PageShelf::from_headers(500, std::slice::from_ref(&newer));
+        store
+            .record_claim_with_shelf(&claim_a, &after_conflict, contact_a, now + 700)
+            .unwrap();
+        let got = store.shelf(contact_a, 0);
+        assert_eq!(got.heard_ms, Some(now + 300));
+        assert_eq!(got.pages[0].header.bytes(), other.bytes());
+        // Blocking the page key removes its stored list; no list is kept after that.
+        store.block(page_key).unwrap();
+        assert!(store.shelf(contact_a, 0).page_key.is_none());
+        assert!(store.shelf(contact_a, 0).pages.is_empty());
+    }
+
+    #[test]
+    fn shelves_keep_1024_contacts_and_one_mib_oldest_first() {
+        let state = TempState::new("shelflimits");
+        let id = identity(25);
+        let store = state.open(&id);
+        let signer = SigningKey::from_seed([0x73; 32]).unwrap();
+        let page_key = PageKey::from_signing_key(&signer);
+        let header = PageHeader::sign(
+            &signer,
+            &PageLabel::home(),
+            1,
+            1_800_000_000_000,
+            0,
+            false,
+            "T",
+            "",
+            HTML.len() as u32,
+            page_content_hash(HTML),
+        )
+        .unwrap();
+        let contact_at = |i: usize| format!("{:064x}", i as u64 + 1).parse::<NodeId>().unwrap();
+        {
+            let mut inner = store.inner.lock().unwrap();
+            for i in 0..=MAX_SHELVES {
+                inner.shelves.insert(
+                    contact_at(i),
+                    ShelfEntry {
+                        page_key,
+                        version: 1,
+                        heard_ms: i as u64,
+                        headers: vec![header.clone()],
+                    },
+                );
+            }
+        }
+        {
+            let mut inner = store.inner.lock().unwrap();
+            store.save_shelves(&mut inner).unwrap();
+            assert_eq!(inner.shelves.len(), MAX_SHELVES);
+            assert!(!inner.shelves.contains_key(&contact_at(0)));
+            assert!(inner.shelves.contains_key(&contact_at(MAX_SHELVES)));
+        }
+        let reopened = state.open(&id);
+        assert!(reopened.shelf(contact_at(0), 0).page_key.is_none());
+        assert_eq!(
+            reopened.shelf(contact_at(MAX_SHELVES), 0).heard_ms,
+            Some(MAX_SHELVES as u64)
+        );
+        assert_eq!(reopened.shelf(contact_at(1), 0).pages.len(), 1);
+        // 1 MiB cap: 400 contacts with eight maximal headers exceed it; oldest heard go.
+        let state2 = TempState::new("shelfbytes");
+        let store2 = state2.open(&identity(26));
+        let big_signer = SigningKey::from_seed([0x74; 32]).unwrap();
+        let big_key = PageKey::from_signing_key(&big_signer);
+        let mut big_headers = Vec::new();
+        for i in 0..8u64 {
+            let label = format!("l{:031}", i);
+            big_headers.push(
+                PageHeader::sign(
+                    &big_signer,
+                    &shelf_label(&label),
+                    i + 1,
+                    1_800_000_000_000 + i,
+                    0,
+                    false,
+                    &"T".repeat(80),
+                    &"N".repeat(64),
+                    1,
+                    page_content_hash(b"x"),
+                )
+                .unwrap(),
+            );
+        }
+        {
+            let mut inner = store2.inner.lock().unwrap();
+            for i in 0..400usize {
+                inner.shelves.insert(
+                    contact_at(i),
+                    ShelfEntry {
+                        page_key: big_key,
+                        version: 1,
+                        heard_ms: i as u64,
+                        headers: big_headers.clone(),
+                    },
+                );
+            }
+            store2.save_shelves(&mut inner).unwrap();
+            assert!(inner.shelves.len() < 400);
+            assert!(!inner.shelves.contains_key(&contact_at(0)));
+            assert!(inner.shelves.contains_key(&contact_at(399)));
+        }
+        let plain = read_sealed(
+            &store2.shelves_path(),
+            &identity(26),
+            &shelves_label(&identity(26).id()),
+            MAX_SHELVES_FILE_LIMIT,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(plain.len() <= MAX_SHELVES_BYTES);
+        let reopened2 = state2.open(&identity(26));
+        assert_eq!(
+            reopened2.shelf(contact_at(399), 0).pages.len(),
+            8,
+            "newest contact kept after reload"
+        );
+    }
+
+    #[test]
+    fn stopping_publishing_deletes_only_visit_copies_and_take_down_works_on_every_copy() {
+        let state = TempState::new("visitcopies");
+        let id = identity(27);
+        let store = state.open(&id);
+        let now = 1_800_000_000_000u64;
+        let signer = SigningKey::from_seed([0x72; 32]).unwrap();
+        let page_key = PageKey::from_signing_key(&signer);
+        let contact = node(0xa1);
+        let claim = PageClaim::sign(&signer, contact);
+        let (menu, menu_html, menu_hash) = signed_page(&signer, "menu", 5, now, false);
+        let (guide, guide_html, guide_hash) = signed_page(&signer, "guide", 5, now + 1, false);
+        let (note, note_html, note_hash) = signed_page(&signer, "note", 5, now + 2, false);
+        let (pass, pass_html, pass_hash) = signed_page(&signer, "pass", 5, now + 3, false);
+        let shelf100 = PageShelf::from_headers(
+            100,
+            &[menu.clone(), guide.clone(), note.clone(), pass.clone()],
+        );
+        store
+            .record_claim_with_shelf(&claim, &shelf100, contact, now)
+            .unwrap();
+        store
+            .store_received_from(&menu, &menu_html, &menu_hash, now, contact)
+            .unwrap();
+        for (header, html, hash) in [
+            (&guide, &guide_html, &guide_hash),
+            (&note, &note_html, &note_hash),
+            (&pass, &pass_html, &pass_hash),
+        ] {
+            store
+                .store_received_visit(header, html, hash, now, contact)
+                .unwrap();
+        }
+        assert!(store.is_visit(&page_key, &shelf_label("guide")));
+        assert!(!store.is_visit(&page_key, &shelf_label("menu")));
+        // Passing on removes the visit mark; the copy then counts as a chat copy.
+        assert!(
+            store
+                .clear_visit(&page_key, &shelf_label("pass"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(!store.is_visit(&page_key, &shelf_label("pass")));
+        // Stopping publishing (page leaves the list): visit copies go, chat copies stay.
+        let shelf101 = PageShelf::from_headers(101, &[menu.clone(), note.clone()]);
+        store
+            .record_claim_with_shelf(&claim, &shelf101, contact, now + 10)
+            .unwrap();
+        assert!(
+            store
+                .read(&page_key, &shelf_label("guide"))
+                .unwrap()
+                .page
+                .is_none(),
+            "visit copy of a page that left the list is deleted"
+        );
+        assert!(
+            store
+                .read(&page_key, &shelf_label("menu"))
+                .unwrap()
+                .page
+                .is_some()
+        );
+        assert!(
+            store
+                .read(&page_key, &shelf_label("pass"))
+                .unwrap()
+                .page
+                .is_some(),
+            "copy whose visit mark was removed by passing on stays"
+        );
+        // Take-down notices on the list work on every copy: visit and chat.
+        let (note_gone, _, _) = signed_page(&signer, "note", 7, now + 20, true);
+        let (menu_gone, _, _) = signed_page(&signer, "menu", 7, now + 20, true);
+        let shelf102 = PageShelf::from_headers(102, &[note_gone.clone(), menu_gone.clone()]);
+        store
+            .record_claim_with_shelf(&claim, &shelf102, contact, now + 20)
+            .unwrap();
+        for label in ["note", "menu"] {
+            let read = store.read(&page_key, &shelf_label(label)).unwrap();
+            let page = read.page.unwrap();
+            assert!(page.header.gone, "{label} taken down");
+            assert!(read.html.is_none(), "{label} HTML deleted");
+            assert_eq!(page.header.page_version, 7);
+        }
+        let old_html = state
+            .dir
+            .join(format!("pages/{}_{}.5.html", page_key, "note"));
+        assert!(!old_html.exists());
+        let old_html = state
+            .dir
+            .join(format!("pages/{}_{}.5.html", page_key, "menu"));
+        assert!(!old_html.exists());
+    }
+
+    #[test]
+    fn full_store_drops_visit_copies_before_chat_copies() {
+        let state = TempState::new("visitfull");
+        let id = identity(28);
+        let store = state.open(&id);
+        let now = 1_800_000_000_000u64;
+        let signer = SigningKey::from_seed([0x75; 32]).unwrap();
+        let page_key = PageKey::from_signing_key(&signer);
+        for i in 0..MAX_RECEIVED_PAGES {
+            let sender = node(0x30 + (i / MAX_PAGES_PER_SENDER) as u8);
+            let label = format!("p{}", i);
+            let (header, html, hash) = signed_page(&signer, &label, 1, now + i as u64, false);
+            if i % 20 == 0 {
+                store
+                    .store_received_visit(&header, &html, &hash, now, sender)
+                    .unwrap();
+            } else {
+                store
+                    .store_received_from(&header, &html, &hash, now, sender)
+                    .unwrap();
+            }
+        }
+        let (new1, html1, hash1) = signed_page(&signer, "new1", 1, now + 1000, false);
+        store
+            .store_received_from(&new1, &html1, &hash1, now, node(0x40))
+            .unwrap();
+        assert!(
+            store
+                .read(&page_key, &shelf_label("p0"))
+                .unwrap()
+                .page
+                .is_none(),
+            "oldest visit copy goes first"
+        );
+        assert!(
+            store
+                .read(&page_key, &shelf_label("p1"))
+                .unwrap()
+                .page
+                .is_some(),
+            "an older chat copy stays"
+        );
+        assert!(
+            store
+                .read(&page_key, &shelf_label("p20"))
+                .unwrap()
+                .page
+                .is_some()
+        );
+        let (new2, html2, hash2) = signed_page(&signer, "new2", 1, now + 1001, false);
+        store
+            .store_received_from(&new2, &html2, &hash2, now, node(0x41))
+            .unwrap();
+        assert!(
+            store
+                .read(&page_key, &shelf_label("p20"))
+                .unwrap()
+                .page
+                .is_none(),
+            "next visit copy goes before any chat copy"
+        );
+        assert!(
+            store
+                .read(&page_key, &shelf_label("p1"))
+                .unwrap()
+                .page
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn restart_keeps_marks_version_and_received_lists() {
+        let author_state = TempState::new("restart-author");
+        let author_id = identity(29);
+        let author = author_state.open(&author_id);
+        let now = 1_800_000_000_000u64;
+        let out = author
+            .publish_with_share("menu", "Menu", "Aman", 0, HTML, now, Some(true))
+            .unwrap();
+        let version = author.shelf_version();
+        let page_key = out.header.page_key;
+        let author2 = author_state.open(&author_id);
+        assert_eq!(author2.shelf_version(), version);
+        let view = author2
+            .read(&page_key, &shelf_label("menu"))
+            .unwrap()
+            .page
+            .unwrap();
+        assert!(view.shared && view.own);
+        let (_, shelf2) = author2.own_claim_and_shelf(node(0x99), now + 10).unwrap();
+        assert_eq!(shelf2.version, version);
+        let headers = shelf2.verify(&page_key).unwrap();
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].bytes(), out.header.bytes());
+        // Visitor side: received list and visit mark survive a restart.
+        let visitor_state = TempState::new("restart-visitor");
+        let visitor_id = identity(30);
+        let visitor = visitor_state.open(&visitor_id);
+        let signer = SigningKey::from_seed([0x76; 32]).unwrap();
+        let visitor_key = PageKey::from_signing_key(&signer);
+        let contact = node(0xa1);
+        let claim = PageClaim::sign(&signer, contact);
+        let (contact_header, html, hash) = signed_page(&signer, "menu", 5, now, false);
+        let shelf = PageShelf::from_headers(100, std::slice::from_ref(&contact_header));
+        visitor
+            .record_claim_with_shelf(&claim, &shelf, contact, now)
+            .unwrap();
+        visitor
+            .store_received_visit(&contact_header, &html, &hash, now, contact)
+            .unwrap();
+        let visitor2 = visitor_state.open(&visitor_id);
+        let got = visitor2.shelf(contact, 0);
+        assert_eq!(got.page_key, Some(visitor_key));
+        assert_eq!(got.heard_ms, Some(now));
+        assert_eq!(got.pages.len(), 1);
+        assert_eq!(got.pages[0].header.bytes(), contact_header.bytes());
+        assert_eq!(got.pages[0].have, contact_header.page_version);
+        assert!(visitor2.is_visit(&visitor_key, &shelf_label("menu")));
+    }
+
+    #[test]
+    fn block_and_forget_remove_the_list_and_visit_copies() {
+        let state = TempState::new("blocklist");
+        let id = identity(31);
+        let store = state.open(&id);
+        let now = 1_800_000_000_000u64;
+        let signer = SigningKey::from_seed([0x77; 32]).unwrap();
+        let page_key = PageKey::from_signing_key(&signer);
+        let contact = node(0xa1);
+        let claim = PageClaim::sign(&signer, contact);
+        let (menu, menu_html, menu_hash) = signed_page(&signer, "menu", 5, now, false);
+        let (guide, guide_html, guide_hash) = signed_page(&signer, "guide", 5, now + 1, false);
+        let shelf = PageShelf::from_headers(100, &[menu.clone(), guide.clone()]);
+        store
+            .record_claim_with_shelf(&claim, &shelf, contact, now)
+            .unwrap();
+        store
+            .store_received_from(&menu, &menu_html, &menu_hash, now, contact)
+            .unwrap();
+        store
+            .store_received_visit(&guide, &guide_html, &guide_hash, now, contact)
+            .unwrap();
+        // Berger/removal of a contact deletes their list and visit copies; chat copies stay.
+        assert!(store.forget_contact(contact).unwrap().is_some());
+        assert!(store.shelf(contact, 0).page_key.is_none());
+        assert!(store.shelf(contact, 0).pages.is_empty());
+        assert!(
+            store
+                .read(&page_key, &shelf_label("guide"))
+                .unwrap()
+                .page
+                .is_none()
+        );
+        assert!(
+            store
+                .read(&page_key, &shelf_label("menu"))
+                .unwrap()
+                .page
+                .is_some()
+        );
+        assert_eq!(store.forget_contact(contact).unwrap(), None);
+        // Blocking a page key removes its list too.
+        let state2 = TempState::new("blocklist2");
+        let store2 = state2.open(&identity(32));
+        let (menu, menu_html, menu_hash) = signed_page(&signer, "menu", 5, now, false);
+        let (guide, guide_html, guide_hash) = signed_page(&signer, "guide", 5, now + 1, false);
+        store2
+            .record_claim_with_shelf(&claim, &shelf, contact, now)
+            .unwrap();
+        store2
+            .store_received_visit(&guide, &guide_html, &guide_hash, now, contact)
+            .unwrap();
+        store2
+            .store_received_from(&menu, &menu_html, &menu_hash, now, contact)
+            .unwrap();
+        store2.block(page_key).unwrap();
+        assert!(store2.shelf(contact, 0).page_key.is_none());
+        assert_eq!(store2.space().count, 0);
+    }
+
+    #[test]
+    fn visit_asks_are_fresh_replaced_by_page_expire_and_survive_restart() {
+        let state = TempState::new("asks");
+        let id = identity(40);
+        let store = state.open(&id);
+        let now = 1_800_000_000_000u64;
+        let signer = SigningKey::from_seed([0x78; 32]).unwrap();
+        let page_key = PageKey::from_signing_key(&signer);
+        let contact = node(0xa1);
+        let claim = PageClaim::sign(&signer, contact);
+        let (menu, menu_html, menu_hash) = signed_page(&signer, "menu", 5, now, false);
+        let (menu6, _, _) = signed_page(&signer, "menu", 6, now + 1, false);
+        let (menu_gone, _, _) = signed_page(&signer, "menu", 7, now + 2, true);
+        let (menu8, _, _) = signed_page(&signer, "menu", 8, now + 3, false);
+        let shelf5 = PageShelf::from_headers(100, std::slice::from_ref(&menu));
+        store
+            .record_claim_with_shelf(&claim, &shelf5, contact, now)
+            .unwrap();
+        // Same ask within a minute is Fresh; after the minute it is sent again.
+        let first = store
+            .start_page_ask(contact, Some(shelf_label("menu")), now + 10)
+            .unwrap();
+        let AskStartOutcome::Send {
+            asked_ms,
+            track: true,
+            have: 0,
+            ..
+        } = first
+        else {
+            panic!("first ask should send: {first:?}");
+        };
+        store
+            .record_page_ask_sent(contact, asked_ms, "nearby", now + 10)
+            .unwrap();
+        let fresh = store
+            .start_page_ask(contact, Some(shelf_label("menu")), now + 20_000)
+            .unwrap();
+        assert!(matches!(fresh, AskStartOutcome::Fresh { .. }));
+        assert_eq!(
+            store.shelf(contact, now + 20_000).ask.unwrap().asked_ms,
+            asked_ms
+        );
+        let again = store
+            .start_page_ask(contact, Some(shelf_label("menu")), now + 61_000)
+            .unwrap();
+        let AskStartOutcome::Send {
+            asked_ms: asked2,
+            track: true,
+            ..
+        } = again
+        else {
+            panic!("ask after a minute should send");
+        };
+        assert_eq!(asked2, now + 61_000);
+        store
+            .record_page_ask_sent(contact, asked2, "internet", now + 61_000)
+            .unwrap();
+        // Asking for the list rides beside a page ask and does not replace it.
+        let list_ask = store.start_page_ask(contact, None, now + 70_000).unwrap();
+        assert!(
+            matches!(list_ask, AskStartOutcome::Send { label: None, track: false, asked_ms: a, .. } if a == asked2),
+            "{list_ask:?}"
+        );
+        let ask = store.shelf(contact, now + 70_000).ask.unwrap();
+        assert_eq!(ask.label, Some(shelf_label("menu")));
+        assert_eq!(ask.asked_ms, asked2);
+        let list_fresh = store.start_page_ask(contact, None, now + 90_000).unwrap();
+        assert!(matches!(list_fresh, AskStartOutcome::Fresh { .. }));
+        // Another page replaces the open page ask.
+        let other = store
+            .start_page_ask(contact, Some(shelf_label("guide")), now + 80_000)
+            .unwrap();
+        assert!(
+            matches!(other, AskStartOutcome::Send { label: Some(ref l), track: true, .. } if l.as_str() == "guide")
+        );
+        assert_eq!(
+            store.shelf(contact, now + 80_000).ask.unwrap().label,
+            Some(shelf_label("guide"))
+        );
+        // A list asking for guide (absent) sets not_published and keeps the ask.
+        let empty = PageShelf::from_headers(101, &[]);
+        let outcome = store
+            .record_claim_with_shelf(&claim, &empty, contact, now + 81_000)
+            .unwrap();
+        assert!(outcome.revision.is_some());
+        let ask = store.shelf(contact, now + 81_000).ask.unwrap();
+        assert_eq!(ask.problem.as_deref(), Some("not_published"));
+        // The ask for a held version ends when the list shows nothing newer.
+        let state2 = TempState::new("asks-have");
+        let store2 = state2.open(&identity(41));
+        store2
+            .record_claim_with_shelf(&claim, &shelf5, contact, now)
+            .unwrap();
+        store2
+            .store_received_visit(&menu, &menu_html, &menu_hash, now, contact)
+            .unwrap();
+        let held = store2
+            .start_page_ask(contact, Some(shelf_label("menu")), now + 10)
+            .unwrap();
+        assert!(
+            matches!(
+                held,
+                AskStartOutcome::Send {
+                    label: Some(_),
+                    have: 5,
+                    track: true,
+                    ..
+                }
+            ),
+            "{held:?}"
+        );
+        let lower = PageShelf::from_headers(50, &[]);
+        store2
+            .record_claim_with_shelf(&claim, &lower, contact, now + 15)
+            .unwrap();
+        let still = store2
+            .shelf(contact, now + 15)
+            .ask
+            .expect("lower list keeps ask");
+        assert_eq!(still.problem, None, "lower list is ignored for the ask");
+        let same = PageShelf::from_headers(100, std::slice::from_ref(&menu));
+        store2
+            .record_claim_with_shelf(&claim, &same, contact, now + 20)
+            .unwrap();
+        assert!(store2.shelf(contact, now + 20).ask.is_none());
+        // A newer header keeps the ask open and clears an old problem; gone sets it.
+        let open = store2
+            .start_page_ask(contact, Some(shelf_label("menu")), now + 100)
+            .unwrap();
+        assert!(matches!(open, AskStartOutcome::Send { .. }));
+        store2
+            .ask_set_problem(contact, Some(&shelf_label("menu")), "damaged", now + 110)
+            .unwrap();
+        assert_eq!(
+            store2
+                .shelf(contact, now + 110)
+                .ask
+                .unwrap()
+                .problem
+                .as_deref(),
+            Some("damaged")
+        );
+        let newer = PageShelf::from_headers(101, std::slice::from_ref(&menu6));
+        store2
+            .record_claim_with_shelf(&claim, &newer, contact, now + 120)
+            .unwrap();
+        let ask = store2.shelf(contact, now + 120).ask.unwrap();
+        assert_eq!(ask.problem, None);
+        let gone = PageShelf::from_headers(102, std::slice::from_ref(&menu_gone));
+        store2
+            .record_claim_with_shelf(&claim, &gone, contact, now + 130)
+            .unwrap();
+        assert_eq!(
+            store2
+                .shelf(contact, now + 130)
+                .ask
+                .unwrap()
+                .problem
+                .as_deref(),
+            Some("not_published")
+        );
+        let live_again = PageShelf::from_headers(103, std::slice::from_ref(&menu8));
+        store2
+            .record_claim_with_shelf(&claim, &live_again, contact, now + 140)
+            .unwrap();
+        let ask = store2.shelf(contact, now + 140).ask.unwrap();
+        assert_eq!(ask.problem, None);
+        // An expired ask (7 days) is not shown by page_shelf and is pruned on next use.
+        let expiry = now + 100 + PAGE_ASK_TTL_MS;
+        assert!(store2.shelf(contact, expiry - 1).ask.is_some());
+        assert_eq!(store2.shelf(contact, expiry).ask, None);
+        assert!(store2.ask_retry_ready(contact, expiry).unwrap().is_none());
+        // Open ask survives a restart.
+        let state3 = TempState::new("ask-restart");
+        let store3 = state3.open(&identity(42));
+        store3
+            .record_claim_with_shelf(&claim, &shelf5, contact, now)
+            .unwrap();
+        let ask = store3
+            .start_page_ask(contact, Some(shelf_label("menu")), now + 500)
+            .unwrap();
+        assert!(matches!(ask, AskStartOutcome::Send { .. }));
+        store3
+            .record_page_ask_sent(contact, now + 500, "nearby", now + 500)
+            .unwrap();
+        let reopened = state3.open(&identity(42));
+        let ask = reopened.shelf(contact, now + 600).ask.unwrap();
+        assert_eq!(ask.label, Some(shelf_label("menu")));
+        assert_eq!(ask.sent, "nearby");
+        assert_eq!(ask.asked_ms, now + 500);
+        assert_eq!(page_key, menu.page_key);
+    }
+
+    #[test]
+    fn visit_ask_retries_at_most_three_and_open_asks_stay_at_32() {
+        let state = TempState::new("askretry");
+        let id = identity(43);
+        let store = state.open(&id);
+        let now = 1_800_000_000_000u64;
+        let signer = SigningKey::from_seed([0x79; 32]).unwrap();
+        let contact = node(0xa2);
+        let claim = PageClaim::sign(&signer, contact);
+        let (menu, _, _) = signed_page(&signer, "menu", 5, now, false);
+        let shelf = PageShelf::from_headers(100, &[menu]);
+        store
+            .record_claim_with_shelf(&claim, &shelf, contact, now)
+            .unwrap();
+        let first = store
+            .start_page_ask(contact, Some(shelf_label("menu")), now + 1000)
+            .unwrap();
+        let AskStartOutcome::Send { asked_ms, .. } = first else {
+            panic!("ask should send");
+        };
+        store
+            .record_page_ask_sent(contact, asked_ms, "nearby", now + 1000)
+            .unwrap();
+        // Not before 60 s; then three repeats, 60 s apart.
+        assert!(
+            store
+                .ask_retry_ready(contact, now + 1000 + 59_999)
+                .unwrap()
+                .is_none()
+        );
+        for repeat in 0..3u64 {
+            let at = now + 1000 + 60_000 * (repeat + 1);
+            let retry = store
+                .ask_retry_ready(contact, at)
+                .unwrap()
+                .expect("retry due");
+            assert_eq!(retry.label, Some(shelf_label("menu")));
+            assert_eq!(retry.have, 0);
+            assert_eq!(retry.asked_ms, asked_ms);
+            store
+                .record_page_ask_retry_sent(contact, asked_ms, "internet", at)
+                .unwrap();
+        }
+        assert!(
+            store
+                .ask_retry_ready(contact, now + 1000 + 60_000 * 4)
+                .unwrap()
+                .is_none()
+        );
+        // A problem stops retries until the next tap.
+        let second = store
+            .start_page_ask(contact, Some(shelf_label("guide")), now + 500_000)
+            .unwrap();
+        let AskStartOutcome::Send {
+            asked_ms: asked2, ..
+        } = second
+        else {
+            panic!("ask should send");
+        };
+        store
+            .record_page_ask_sent(contact, asked2, "nearby", now + 500_000)
+            .unwrap();
+        store
+            .ask_set_problem(
+                contact,
+                Some(&shelf_label("guide")),
+                "space_full",
+                now + 500_100,
+            )
+            .unwrap();
+        assert!(
+            store
+                .ask_retry_ready(contact, now + 700_000)
+                .unwrap()
+                .is_none()
+        );
+        // At most 32 open asks: the oldest is dropped first.
+        let state2 = TempState::new("askcap");
+        let store2 = state2.open(&identity(44));
+        for i in 0..33u8 {
+            let at = now + 1_000_000 + u64::from(i) * 10;
+            store2
+                .start_page_ask(node(0x10 + i), None, at.max(now))
+                .unwrap();
+        }
+        let kept: Vec<_> = (0..33u8)
+            .filter(|i| store2.shelf(node(0x10 + *i), now + 2_000_000).ask.is_some())
+            .collect();
+        assert_eq!(kept.len(), 32);
+        assert!(!kept.contains(&0), "the oldest open ask is dropped");
+        assert!(kept.contains(&32));
+        let reopened = state2.open(&identity(44));
+        assert_eq!(
+            (0..33u8)
+                .filter(|i| reopened
+                    .shelf(node(0x10 + *i), now + 2_000_000)
+                    .ask
+                    .is_some())
+                .count(),
+            32
+        );
+    }
+
+    #[test]
+    fn visit_offer_must_fit_open_ask_contact_key_and_label() {
+        let state = TempState::new("offerfits");
+        let id = identity(45);
+        let store = state.open(&id);
+        let now = 1_800_000_000_000u64;
+        let signer = SigningKey::from_seed([0x7a; 32]).unwrap();
+        let page_key = PageKey::from_signing_key(&signer);
+        let other_key = PageKey::from_signing_key(&SigningKey::from_seed([0x7b; 32]).unwrap());
+        let contact = node(0xa3);
+        let other_contact = node(0xa4);
+        let claim = PageClaim::sign(&signer, contact);
+        let (menu, _, _) = signed_page(&signer, "menu", 5, now, false);
+        let shelf = PageShelf::from_headers(100, &[menu]);
+        // No open ask: nothing fits.
+        assert!(!store.visit_offer_fits(contact, page_key, &shelf_label("menu"), now));
+        store
+            .record_claim_with_shelf(&claim, &shelf, contact, now)
+            .unwrap();
+        let ask = store
+            .start_page_ask(contact, Some(shelf_label("menu")), now + 10)
+            .unwrap();
+        let AskStartOutcome::Send { asked_ms, .. } = ask else {
+            panic!("ask should send");
+        };
+        assert!(store.visit_offer_fits(contact, page_key, &shelf_label("menu"), now + 20));
+        assert!(!store.visit_offer_fits(contact, page_key, &shelf_label("guide"), now + 20));
+        assert!(!store.visit_offer_fits(contact, other_key, &shelf_label("menu"), now + 20));
+        assert!(!store.visit_offer_fits(other_contact, page_key, &shelf_label("menu"), now + 20));
+        assert!(!store.visit_offer_fits(
+            contact,
+            page_key,
+            &shelf_label("menu"),
+            now + 10 + PAGE_ASK_TTL_MS
+        ));
+        store
+            .ask_set_problem(contact, Some(&shelf_label("menu")), "damaged", now + 30)
+            .unwrap();
+        assert!(!store.visit_offer_fits(contact, page_key, &shelf_label("menu"), now + 40));
+        // Completing the ask needs the same label; then nothing fits.
+        assert_eq!(
+            store
+                .ask_complete(other_contact, &shelf_label("menu"), now + 50)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .ask_complete(contact, &shelf_label("guide"), now + 50)
+                .unwrap(),
+            None
+        );
+        assert!(
+            store
+                .ask_complete(contact, &shelf_label("menu"), now + 50)
+                .unwrap()
+                .is_some()
+        );
+        assert!(!store.visit_offer_fits(contact, page_key, &shelf_label("menu"), now + 60));
+        assert!(store.shelf(contact, now + 60).ask.is_none());
+        // Forget removes an ask and the list.
+        let ask = store
+            .start_page_ask(contact, Some(shelf_label("menu")), now + 100)
+            .unwrap();
+        assert!(matches!(ask, AskStartOutcome::Send { .. }));
+        assert!(store.forget_contact(contact).unwrap().is_some());
+        assert!(store.shelf(contact, now + 110).ask.is_none());
+        assert!(!store.visit_offer_fits(contact, page_key, &shelf_label("menu"), now + 110));
+        let _ = asked_ms;
+    }
+
+    #[test]
+    fn ahead_candidate_newest_first_tries_six_hours_and_restart() {
+        let state = TempState::new("aheadcand");
+        let id = identity(46);
+        let store = state.open(&id);
+        let now = 1_800_000_000_000u64;
+        let signer = SigningKey::from_seed([0x7c; 32]).unwrap();
+        let page_key = PageKey::from_signing_key(&signer);
+        let contact = node(0xa5);
+        let claim = PageClaim::sign(&signer, contact);
+        let (menu, menu_html, menu_hash) = signed_page(&signer, "menu", 5, now + 100, false);
+        let (guide, guide_html, guide_hash) = signed_page(&signer, "guide", 5, now, false);
+        assert_eq!(page_key, menu.page_key);
+        let shelf = PageShelf::from_headers(100, &[menu.clone(), guide.clone()]);
+        store
+            .record_claim_with_shelf(&claim, &shelf, contact, now)
+            .unwrap();
+        // Newest publish first.
+        let candidate = store.ahead_candidate(contact, now + 1).unwrap();
+        assert_eq!(candidate.label, shelf_label("menu"));
+        assert_eq!(candidate.have, 0);
+        assert_eq!(candidate.version, 5);
+        let AskStartOutcome::Send { asked_ms, .. } = store
+            .begin_ahead_ask(contact, &candidate, now + 2)
+            .unwrap()
+            .expect("ahead ask starts")
+        else {
+            panic!("ahead ask should send");
+        };
+        store
+            .record_ahead_ask_sent(contact, asked_ms, "nearby", now + 2)
+            .unwrap();
+        assert_eq!(store.ahead_try_count(contact, &shelf_label("menu")), 1);
+        assert!(store.ahead_ask_open(contact, now + 3));
+        // While the ahead ask waits unanswered, no second one starts and its ask is hidden.
+        assert!(store.ahead_candidate(contact, now + 3).is_none());
+        assert!(store.shelf(contact, now + 3).ask.is_none());
+        // A list answer with the newer live page keeps the ahead ask answered (hidden).
+        let shelf101 = PageShelf::from_headers(101, &[menu.clone(), guide.clone()]);
+        store
+            .record_claim_with_shelf(&claim, &shelf101, contact, now + 10)
+            .unwrap();
+        assert!(store.ahead_ask_open(contact, now + 11));
+        assert!(store.shelf(contact, now + 11).ask.is_none());
+        // Six hours apart before the same version is tried again.
+        assert!(
+            store
+                .ahead_candidate(contact, now + 2 + AHEAD_TRY_GAP_MS - 1)
+                .is_none()
+        );
+        let due = now + 2 + AHEAD_TRY_GAP_MS;
+        let candidate2 = store.ahead_candidate(contact, due).unwrap();
+        assert_eq!(candidate2.label, shelf_label("menu"));
+        assert_eq!(candidate2.version, 5);
+        let AskStartOutcome::Send {
+            asked_ms: asked2, ..
+        } = store
+            .begin_ahead_ask(contact, &candidate2, due)
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("second ahead ask should send");
+        };
+        store
+            .record_ahead_ask_sent(contact, asked2, "internet", due)
+            .unwrap();
+        assert_eq!(store.ahead_try_count(contact, &shelf_label("menu")), 2);
+        // 30 seconds between ahead asks over the internet, in all.
+        assert!(!store.ahead_internet_ready(due + AHEAD_INTERNET_GAP_MS - 1));
+        assert!(store.ahead_internet_ready(due + AHEAD_INTERNET_GAP_MS));
+        // Tries, answered state and internet spacing survive a restart.
+        let reopened = state.open(&id);
+        assert_eq!(reopened.ahead_try_count(contact, &shelf_label("menu")), 2);
+        assert!(reopened.ahead_ask_open(contact, due + 1));
+        assert!(reopened.ahead_candidate(contact, due + 1).is_none());
+        assert!(!reopened.ahead_internet_ready(due + 1));
+        assert!(reopened.ahead_internet_ready(due + AHEAD_INTERNET_GAP_MS));
+        // Answer the second try with the list, then the third try.
+        let shelf102 = PageShelf::from_headers(102, &[menu.clone(), guide.clone()]);
+        reopened
+            .record_claim_with_shelf(&claim, &shelf102, contact, due + 5)
+            .unwrap();
+        let due2 = due + AHEAD_TRY_GAP_MS;
+        let candidate3 = reopened.ahead_candidate(contact, due2).unwrap();
+        let AskStartOutcome::Send {
+            asked_ms: asked3, ..
+        } = reopened
+            .begin_ahead_ask(contact, &candidate3, due2)
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("third ahead ask should send");
+        };
+        reopened
+            .record_ahead_ask_sent(contact, asked3, "nearby", due2)
+            .unwrap();
+        assert_eq!(reopened.ahead_try_count(contact, &shelf_label("menu")), 3);
+        let shelf103 = PageShelf::from_headers(103, &[menu.clone(), guide.clone()]);
+        reopened
+            .record_claim_with_shelf(&claim, &shelf103, contact, due2 + 5)
+            .unwrap();
+        // Past three tries for this version, the next listed page is loaded instead.
+        let due3 = due2 + AHEAD_TRY_GAP_MS;
+        let next = reopened.ahead_candidate(contact, due3).unwrap();
+        assert_eq!(next.label, shelf_label("guide"));
+        assert_eq!(next.have, 0);
+        // A newer version of the same page gets fresh tries at once.
+        let (menu6, _, _) = signed_page(&signer, "menu", 6, now + 500, false);
+        let shelf104 = PageShelf::from_headers(104, &[menu6.clone(), guide.clone()]);
+        reopened
+            .record_claim_with_shelf(&claim, &shelf104, contact, due3 + 5)
+            .unwrap();
+        let fresh = reopened.ahead_candidate(contact, due3 + 6).unwrap();
+        assert_eq!(fresh.label, shelf_label("menu"));
+        assert_eq!(fresh.version, 6);
+        // A copy arriving while the ahead ask is open is marked ahead and readable.
+        reopened
+            .store_received_visit(&menu, &menu_html, &menu_hash, due3 + 7, contact)
+            .unwrap();
+        assert!(reopened.is_ahead_copy(&page_key, &shelf_label("menu")));
+        assert_eq!(
+            reopened
+                .read(&page_key, &shelf_label("menu"))
+                .unwrap()
+                .html
+                .as_deref(),
+            Some(menu_html.as_slice())
+        );
+        // A page for another label arriving while the ask is for menu is a plain visit copy.
+        reopened
+            .store_received_visit(&guide, &guide_html, &guide_hash, due3 + 8, contact)
+            .unwrap();
+        assert!(!reopened.is_ahead_copy(&page_key, &shelf_label("guide")));
+    }
+
+    #[test]
+    fn ahead_asks_limit_four_open_taps_replace_and_block_clears_tries() {
+        let state = TempState::new("aheadlimits");
+        let id = identity(47);
+        let store = state.open(&id);
+        let now = 1_800_000_000_000u64;
+        let mut contacts = Vec::new();
+        for i in 0..5u8 {
+            let signer = SigningKey::from_seed([0x80 + i; 32]).unwrap();
+            let contact = node(0xb0 + i);
+            let claim = PageClaim::sign(&signer, contact);
+            let label = "menu";
+            let (header, _, _) = signed_page(&signer, label, 5, now + u64::from(i), false);
+            let shelf = PageShelf::from_headers(100, std::slice::from_ref(&header));
+            store
+                .record_claim_with_shelf(&claim, &shelf, contact, now)
+                .unwrap();
+            contacts.push((contact, signer, header));
+        }
+        // Four ahead asks may be open in all.
+        for (i, (contact, _, _)) in contacts.iter().take(4).enumerate() {
+            let candidate = store.ahead_candidate(*contact, now + 10).unwrap();
+            let AskStartOutcome::Send { asked_ms, .. } = store
+                .begin_ahead_ask(*contact, &candidate, now + 10)
+                .unwrap()
+                .unwrap()
+            else {
+                panic!("ahead ask {i} should start");
+            };
+            store
+                .record_ahead_ask_sent(*contact, asked_ms, "nearby", now + 10)
+                .unwrap();
+        }
+        let fifth = contacts[4].0;
+        assert!(
+            store.ahead_candidate(fifth, now + 11).is_none(),
+            "fifth ahead ask refused while four are open"
+        );
+        let candidate = AheadCandidate {
+            label: shelf_label("menu"),
+            have: 0,
+            version: 5,
+        };
+        assert!(
+            store
+                .begin_ahead_ask(fifth, &candidate, now + 11)
+                .unwrap()
+                .is_none()
+        );
+        // Completing one ask frees a place.
+        assert!(
+            store
+                .ask_complete(contacts[0].0, &shelf_label("menu"), now + 12)
+                .unwrap()
+                .is_some()
+        );
+        assert!(store.ahead_candidate(fifth, now + 13).is_some());
+
+        // A tap on the same page replaces the hidden ahead ask with an ordinary one.
+        let (contact, signer, header) = &contacts[1];
+        let shelf = PageShelf::from_headers(101, std::slice::from_ref(header));
+        store
+            .record_claim_with_shelf(
+                &PageClaim::sign(signer, *contact),
+                &shelf,
+                *contact,
+                now + 20,
+            )
+            .unwrap();
+        assert!(store.ahead_ask_open(*contact, now + 21));
+        let tap = store
+            .start_page_ask(*contact, Some(shelf_label("menu")), now + 22)
+            .unwrap();
+        assert!(
+            matches!(
+                tap,
+                AskStartOutcome::Send {
+                    label: Some(_),
+                    track: true,
+                    ..
+                }
+            ),
+            "{tap:?}"
+        );
+        assert!(!store.ahead_ask_open(*contact, now + 23));
+        assert_eq!(
+            store.shelf(*contact, now + 23).ask.unwrap().label,
+            Some(shelf_label("menu"))
+        );
+        // A tap on another page replaces the ahead ask as well.
+        let signer2 = SigningKey::from_seed([0x8a; 32]).unwrap();
+        let contact2 = node(0xb8);
+        let claim2 = PageClaim::sign(&signer2, contact2);
+        let (menu, menu_html, menu_hash) = signed_page(&signer2, "menu", 5, now + 2, false);
+        let (other, other_html, other_hash) = signed_page(&signer2, "guide", 5, now + 1, false);
+        let shelf2 = PageShelf::from_headers(100, &[menu.clone(), other.clone()]);
+        store
+            .record_claim_with_shelf(&claim2, &shelf2, contact2, now)
+            .unwrap();
+        let candidate = store.ahead_candidate(contact2, now + 30).unwrap();
+        assert_eq!(candidate.label, shelf_label("menu"));
+        let AskStartOutcome::Send { asked_ms, .. } = store
+            .begin_ahead_ask(contact2, &candidate, now + 30)
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("ahead ask should start");
+        };
+        store
+            .record_ahead_ask_sent(contact2, asked_ms, "nearby", now + 30)
+            .unwrap();
+        let shelf2b = PageShelf::from_headers(101, &[menu.clone(), other.clone()]);
+        store
+            .record_claim_with_shelf(&claim2, &shelf2b, contact2, now + 31)
+            .unwrap();
+        assert!(store.ahead_ask_open(contact2, now + 32));
+        let tap = store
+            .start_page_ask(contact2, Some(shelf_label("guide")), now + 33)
+            .unwrap();
+        assert!(
+            matches!(tap, AskStartOutcome::Send { label: Some(ref l), track: true, .. } if l.as_str() == "guide"),
+            "{tap:?}"
+        );
+        assert!(!store.ahead_ask_open(contact2, now + 34));
+        assert_eq!(
+            store.shelf(contact2, now + 34).ask.unwrap().label,
+            Some(shelf_label("guide"))
+        );
+        // The old menu copy received as an ordinary visit is not an ahead copy now.
+        store
+            .store_received_visit(&menu, &menu_html, &menu_hash, now + 35, contact2)
+            .unwrap();
+        assert!(!store.is_ahead_copy(&PageKey::from_signing_key(&signer2), &shelf_label("menu")));
+        // Blocking the page key clears tries and the open ask.
+        let page_key2 = PageKey::from_signing_key(&signer2);
+        store.block(page_key2).unwrap();
+        assert_eq!(store.ahead_try_count(contact2, &shelf_label("menu")), 0);
+        assert!(!store.ahead_ask_open(contact2, now + 36));
+        // Forgetting a contact clears tries and the open ask.
+        assert!(store.forget_contact(contacts[2].0).unwrap().is_some());
+        assert_eq!(
+            store.ahead_try_count(contacts[2].0, &shelf_label("menu")),
+            0
+        );
+        assert!(!store.ahead_ask_open(contacts[2].0, now + 37));
+        let _ = (other_html, other_hash);
+    }
+
+    #[test]
+    fn ahead_asks_are_capped_at_twelve_per_contact_per_hour_across_versions_and_restart() {
+        let state = TempState::new("aheadrate");
+        let id = identity(50);
+        let store = state.open(&id);
+        let now = 1_800_000_000_000u64;
+        let signer = SigningKey::from_seed([0xa1; 32]).unwrap();
+        let contact = node(0xd1);
+        let claim = PageClaim::sign(&signer, contact);
+        let try_start = |store: &PageStore, version: u64, at: u64| {
+            let (header, _, _) = signed_page(&signer, "menu", version, now + version, false);
+            let shelf = PageShelf::from_headers(1000 + version, std::slice::from_ref(&header));
+            store
+                .record_claim_with_shelf(&claim, &shelf, contact, at)
+                .unwrap();
+            let Some(candidate) = store.ahead_candidate(contact, at) else {
+                return false;
+            };
+            match store.begin_ahead_ask(contact, &candidate, at).unwrap() {
+                Some(AskStartOutcome::Send { asked_ms, .. }) => {
+                    store
+                        .record_ahead_ask_sent(contact, asked_ms, "nearby", at)
+                        .unwrap();
+                    true
+                }
+                _ => false,
+            }
+        };
+        for version in 1..=12u64 {
+            assert!(
+                try_start(&store, version, now + version),
+                "version {version}"
+            );
+        }
+        // A higher version in the 13th answer does not hand out another ask.
+        assert!(!try_start(&store, 13, now + 13), "13th ahead ask started");
+        // Other contacts are not affected by this contact's cap.
+        let other_signer = SigningKey::from_seed([0xa2; 32]).unwrap();
+        let other_contact = node(0xd2);
+        let other_claim = PageClaim::sign(&other_signer, other_contact);
+        let (other_header, _, _) = signed_page(&other_signer, "menu", 1, now + 1, false);
+        let other_shelf = PageShelf::from_headers(2001, std::slice::from_ref(&other_header));
+        store
+            .record_claim_with_shelf(&other_claim, &other_shelf, other_contact, now + 14)
+            .unwrap();
+        let other_candidate = store.ahead_candidate(other_contact, now + 14).unwrap();
+        assert!(matches!(
+            store
+                .begin_ahead_ask(other_contact, &other_candidate, now + 14)
+                .unwrap(),
+            Some(AskStartOutcome::Send { .. })
+        ));
+        // A restart does not hand out a new dozen before the hour is over.
+        let reopened = state.open(&id);
+        assert!(
+            !try_start(&reopened, 14, now + 15),
+            "restart reset the ahead rate"
+        );
+        // An hour after the first ask, asks are allowed again.
+        let later = now + 3_600_000 + 20;
+        assert!(
+            try_start(&reopened, 15, later),
+            "an hour later still capped"
+        );
+    }
+
+    #[test]
+    fn claims_past_the_rate_limit_ignore_lists_without_writing_files() {
+        let state = TempState::new("claimratelist");
+        let id = identity(51);
+        let store = state.open(&id);
+        let now = 1_800_000_000_000u64;
+        let signer = SigningKey::from_seed([0xa3; 32]).unwrap();
+        let contact = node(0xd3);
+        let claim = PageClaim::sign(&signer, contact);
+        let mut last_version = 0;
+        for version in 1..=32u64 {
+            let (header, _, _) = signed_page(&signer, "menu", version, now + version, false);
+            let shelf = PageShelf::from_headers(3000 + version, std::slice::from_ref(&header));
+            store
+                .record_claim_with_shelf(&claim, &shelf, contact, now + version)
+                .unwrap();
+            last_version = 3000 + version;
+        }
+        assert_eq!(store.stored_shelf_version(contact), Some(last_version));
+        let path = state.dir.join("pages/shelves.json");
+        let before = fs::read(&path).unwrap();
+        let (header, _, _) = signed_page(&signer, "menu", 33, now + 33, false);
+        let shelf = PageShelf::from_headers(3033, std::slice::from_ref(&header));
+        store
+            .record_claim_with_shelf(&claim, &shelf, contact, now + 33)
+            .unwrap();
+        assert_eq!(
+            store.stored_shelf_version(contact),
+            Some(last_version),
+            "list past the claim rate limit was applied"
+        );
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            before,
+            "list past the claim rate limit wrote the shelves file"
+        );
+    }
+
+    #[test]
+    fn ahead_full_half_refuses_without_evicting_and_leaves_chat_and_visit_copies() {
+        let state = TempState::new("aheadhalf");
+        let id = identity(48);
+        let store = state.open(&id);
+        let now = 1_800_000_000_000u64;
+        // An ordinary chat copy and an ordinary visit copy (not ahead).
+        let chat_signer = SigningKey::from_seed([0x91; 32]).unwrap();
+        let (chat, chat_html, chat_hash) = signed_page(&chat_signer, "chat", 1, now, false);
+        let chat_key = chat.page_key;
+        store
+            .store_received_from(&chat, &chat_html, &chat_hash, now, node(0xc1))
+            .unwrap();
+        let visit_signer = SigningKey::from_seed([0x92; 32]).unwrap();
+        let (visit, visit_html, visit_hash) =
+            signed_page(&visit_signer, "visit", 1, now + 1, false);
+        let visit_key = visit.page_key;
+        store
+            .store_received_visit(&visit, &visit_html, &visit_hash, now, node(0xc2))
+            .unwrap();
+        assert!(!store.is_ahead_copy(&chat_key, &shelf_label("chat")));
+        assert!(!store.is_ahead_copy(&visit_key, &shelf_label("visit")));
+        assert!(store.is_visit(&visit_key, &shelf_label("visit")));
+        // Fill the ahead half directly (120 unopened ahead copies).
+        let ahead_signer = SigningKey::from_seed([0x93; 32]).unwrap();
+        let ahead_key = PageKey::from_signing_key(&ahead_signer);
+        let sender = node(0xc3);
+        {
+            let mut inner = store.inner.lock().unwrap();
+            for i in 0..MAX_AHEAD_PAGES {
+                let (header, _, _) =
+                    signed_page(&ahead_signer, &format!("p{i}"), 1, now + i as u64, false);
+                inner.pages.insert(
+                    (ahead_key, shelf_label(&format!("p{i}"))),
+                    PageEntry {
+                        header,
+                        sender: Some(sender),
+                        conflict: false,
+                        claim: ClaimState::None,
+                        shared: false,
+                        visit: true,
+                        ahead: true,
+                    },
+                );
+            }
+            store.save_index(&inner).unwrap();
+        }
+        // A missing page on a new contact's list is not asked for while the half is full.
+        let target_signer = SigningKey::from_seed([0x94; 32]).unwrap();
+        let target_contact = node(0xc4);
+        let target_claim = PageClaim::sign(&target_signer, target_contact);
+        let (target, target_html, target_hash) =
+            signed_page(&target_signer, "target", 1, now + 200, false);
+        let target_key = target.page_key;
+        let shelf = PageShelf::from_headers(100, std::slice::from_ref(&target));
+        store
+            .record_claim_with_shelf(&target_claim, &shelf, target_contact, now)
+            .unwrap();
+        assert!(store.ahead_candidate(target_contact, now + 201).is_none());
+        // Even an ahead copy that arrives without room is refused without evicting anything.
+        let forced = AheadCandidate {
+            label: shelf_label("target"),
+            have: 0,
+            version: 1,
+        };
+        let AskStartOutcome::Send { asked_ms, .. } = store
+            .begin_ahead_ask(target_contact, &forced, now + 202)
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("forced ahead ask should start");
+        };
+        store
+            .record_ahead_ask_sent(target_contact, asked_ms, "nearby", now + 202)
+            .unwrap();
+        assert_eq!(
+            store
+                .store_received_visit(
+                    &target,
+                    &target_html,
+                    &target_hash,
+                    now + 203,
+                    target_contact
+                )
+                .unwrap_err(),
+            PageStoreError::SpaceFull
+        );
+        assert!(
+            store
+                .read(&target_key, &shelf_label("target"))
+                .unwrap()
+                .page
+                .is_none()
+        );
+        assert_eq!(store.space().count, MAX_AHEAD_PAGES + 2);
+        // The chat and visit copies are still here, untouched.
+        assert!(
+            store
+                .read(&chat_key, &shelf_label("chat"))
+                .unwrap()
+                .page
+                .is_some()
+        );
+        assert!(
+            store
+                .read(&visit_key, &shelf_label("visit"))
+                .unwrap()
+                .page
+                .is_some()
+        );
+        // A chat copy arriving now still fits.
+        let chat2_signer = SigningKey::from_seed([0x95; 32]).unwrap();
+        let (chat2, chat2_html, chat2_hash) =
+            signed_page(&chat2_signer, "chat2", 1, now + 210, false);
+        store
+            .store_received_from(&chat2, &chat2_html, &chat2_hash, now + 210, node(0xc5))
+            .unwrap();
+        assert!(
+            store
+                .read(&chat2.page_key, &shelf_label("chat2"))
+                .unwrap()
+                .page
+                .is_some()
+        );
+        assert!(
+            store
+                .read(&chat_key, &shelf_label("chat"))
+                .unwrap()
+                .page
+                .is_some()
+        );
+        assert!(
+            store
+                .read(&visit_key, &shelf_label("visit"))
+                .unwrap()
+                .page
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn ahead_ask_over_old_chat_copy_never_pushes_out_other_copies() {
+        let state = TempState::new("aheadchat");
+        let id = identity(52);
+        let store = state.open(&id);
+        let now = 1_800_000_000_000u64;
+        let signer = SigningKey::from_seed([0xa1; 32]).unwrap();
+        let contact = node(0xd1);
+        let page_key = PageKey::from_signing_key(&signer);
+        // An old version of the page came earlier in a chat from another sender.
+        let (old, old_html, old_hash) = signed_page(&signer, "menu", 1, now, false);
+        store
+            .store_received_from(&old, &old_html, &old_hash, now, node(0xb1))
+            .unwrap();
+        // The contact already has the per-sender limit of 64 pages here: 57 chat copies
+        // and 7 visit copies that are still on the contact's list.
+        for i in 0..57 {
+            let (header, html, hash) =
+                signed_page(&signer, &format!("r{i}"), 1, now + 20 + i as u64, false);
+            store
+                .store_received_from(&header, &html, &hash, now + 20, contact)
+                .unwrap();
+        }
+        let mut visit_headers = Vec::new();
+        for i in 0..7 {
+            let (header, html, hash) =
+                signed_page(&signer, &format!("q{i}"), 1, now + 1 + i as u64, false);
+            store
+                .store_received_visit(&header, &html, &hash, now + 1, contact)
+                .unwrap();
+            visit_headers.push(header);
+        }
+        assert_eq!(store.space().count, MAX_PAGES_PER_SENDER + 1);
+        // A newer version on the contact's list, asked for ahead.
+        let claim = PageClaim::sign(&signer, contact);
+        let (target, target_html, target_hash) = signed_page(&signer, "menu", 2, now + 300, false);
+        let mut headers = vec![target.clone()];
+        headers.extend(visit_headers);
+        let shelf = PageShelf::from_headers(100, &headers);
+        store
+            .record_claim_with_shelf(&claim, &shelf, contact, now + 301)
+            .unwrap();
+        let candidate = AheadCandidate {
+            label: shelf_label("menu"),
+            have: 0,
+            version: 2,
+        };
+        let AskStartOutcome::Send { asked_ms, .. } = store
+            .begin_ahead_ask(contact, &candidate, now + 302)
+            .unwrap()
+            .expect("ahead ask should start")
+        else {
+            panic!("ahead ask should send");
+        };
+        store
+            .record_ahead_ask_sent(contact, asked_ms, "nearby", now + 302)
+            .unwrap();
+        assert!(store.ahead_ask_open(contact, now + 303));
+        assert_eq!(store.ahead_try_count(contact, &shelf_label("menu")), 1);
+        // The ahead copy is refused without evicting anyone, the chat and visit copies stay.
+        assert_eq!(
+            store
+                .store_received_visit(&target, &target_html, &target_hash, now + 303, contact)
+                .unwrap_err(),
+            PageStoreError::SpaceFull
+        );
+        assert_eq!(store.space().count, MAX_PAGES_PER_SENDER + 1);
+        let kept = store
+            .read(&page_key, &shelf_label("menu"))
+            .unwrap()
+            .page
+            .expect("old chat copy stays");
+        assert_eq!(kept.header.page_version, 1);
+        for i in 0..57 {
+            assert!(
+                store
+                    .read(&page_key, &shelf_label(&format!("r{i}")))
+                    .unwrap()
+                    .page
+                    .is_some(),
+                "sender chat copy r{i} was pushed out"
+            );
+        }
+        for i in 0..7 {
+            assert!(
+                store
+                    .read(&page_key, &shelf_label(&format!("q{i}")))
+                    .unwrap()
+                    .page
+                    .is_some(),
+                "sender visit copy q{i} was pushed out"
+            );
+        }
+        assert!(!store.is_visit(&page_key, &shelf_label("menu")));
+    }
+
+    #[test]
+    fn ahead_flag_is_cleared_only_by_user_open_and_persists_restart() {
+        let state = TempState::new("aheadopen");
+        let id = identity(49);
+        let store = state.open(&id);
+        let now = 1_800_000_000_000u64;
+        let signer = SigningKey::from_seed([0x96; 32]).unwrap();
+        let page_key = PageKey::from_signing_key(&signer);
+        let contact = node(0xc6);
+        let claim = PageClaim::sign(&signer, contact);
+        let (menu, menu_html, menu_hash) = signed_page(&signer, "menu", 5, now, false);
+        let shelf = PageShelf::from_headers(100, std::slice::from_ref(&menu));
+        store
+            .record_claim_with_shelf(&claim, &shelf, contact, now)
+            .unwrap();
+        let candidate = store.ahead_candidate(contact, now + 1).unwrap();
+        let AskStartOutcome::Send { asked_ms, .. } = store
+            .begin_ahead_ask(contact, &candidate, now + 1)
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("ahead ask should start");
+        };
+        store
+            .record_ahead_ask_sent(contact, asked_ms, "nearby", now + 1)
+            .unwrap();
+        store
+            .store_received_visit(&menu, &menu_html, &menu_hash, now + 2, contact)
+            .unwrap();
+        assert!(store.is_ahead_copy(&page_key, &shelf_label("menu")));
+        let revision = store.revision();
+        // Internal reads (checks and reporting) return HTML but never clear the ahead flag.
+        let read = store.read(&page_key, &shelf_label("menu")).unwrap();
+        assert_eq!(read.html.as_deref(), Some(menu_html.as_slice()));
+        assert!(store.is_ahead_copy(&page_key, &shelf_label("menu")));
+        assert_eq!(store.revision(), revision);
+        let (_, html) = store
+            .read_for_send(&page_key, &shelf_label("menu"))
+            .unwrap();
+        assert_eq!(html, menu_html);
+        assert!(store.is_ahead_copy(&page_key, &shelf_label("menu")));
+        // It survives a restart and stays an unopened ahead copy until the user opens it.
+        let reopened = state.open(&id);
+        assert!(reopened.is_ahead_copy(&page_key, &shelf_label("menu")));
+        assert!(reopened.is_visit(&page_key, &shelf_label("menu")));
+        assert!(
+            reopened
+                .read(&page_key, &shelf_label("menu"))
+                .unwrap()
+                .html
+                .is_some()
+        );
+        assert!(reopened.is_ahead_copy(&page_key, &shelf_label("menu")));
+        let opened = reopened
+            .read_opened(&page_key, &shelf_label("menu"))
+            .unwrap();
+        assert!(opened.html.is_some());
+        assert!(!reopened.is_ahead_copy(&page_key, &shelf_label("menu")));
+        assert!(reopened.is_visit(&page_key, &shelf_label("menu")));
+        assert!(reopened.revision() != revision);
+        // Getting a different same-version copy in a chat clears both visit and ahead flags.
+        let signer2 = SigningKey::from_seed([0x97; 32]).unwrap();
+        let contact2 = node(0xc7);
+        let claim2 = PageClaim::sign(&signer2, contact2);
+        let (page, page_html, page_hash) = signed_page(&signer2, "page", 5, now + 10, false);
+        let key2 = page.page_key;
+        let shelf2 = PageShelf::from_headers(100, std::slice::from_ref(&page));
+        reopened
+            .record_claim_with_shelf(&claim2, &shelf2, contact2, now + 10)
+            .unwrap();
+        let candidate2 = reopened.ahead_candidate(contact2, now + 11).unwrap();
+        let AskStartOutcome::Send { asked_ms: a2, .. } = reopened
+            .begin_ahead_ask(contact2, &candidate2, now + 11)
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("ahead ask should start");
+        };
+        reopened
+            .record_ahead_ask_sent(contact2, a2, "nearby", now + 11)
+            .unwrap();
+        reopened
+            .store_received_visit(&page, &page_html, &page_hash, now + 12, contact2)
+            .unwrap();
+        assert!(reopened.is_ahead_copy(&key2, &shelf_label("page")));
+        // Same version, other bytes, arriving in a chat: visit and ahead flags go.
+        let other_html = b"<p>other bytes</p>";
+        let other_header = PageHeader::sign(
+            &signer2,
+            &shelf_label("page"),
+            5,
+            now + 10,
+            0,
+            false,
+            "Title",
+            "",
+            other_html.len() as u32,
+            page_content_hash(other_html),
+        )
+        .unwrap();
+        let other_hash = item_hash(&[other_header.bytes(), other_html].concat());
+        let outcome = reopened
+            .store_received_from(&other_header, other_html, &other_hash, now + 13, contact2)
+            .unwrap();
+        assert!(matches!(outcome, ReceivedOutcome::Conflict { .. }));
+        assert!(!reopened.is_visit(&key2, &shelf_label("page")));
+        assert!(!reopened.is_ahead_copy(&key2, &shelf_label("page")));
     }
 }

@@ -144,6 +144,7 @@ class PageViewerActivity : Activity() {
         val own = intent.getBooleanExtra(EXTRA_OWN, false)
         val updates = intent.getBooleanExtra(EXTRA_UPDATES, false)
         val conflict = intent.getBooleanExtra(EXTRA_CONFLICT, false)
+        val shared = intent.getBooleanExtra(EXTRA_SHARED, false)
         // Debug-only proof switch: load the page raw, without PageHtml and without CSP.
         val raw = BuildConfig.DEBUG && intent.getBooleanExtra(EXTRA_RAW, false)
         var prepared: String? = null
@@ -174,7 +175,7 @@ class PageViewerActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(look.ground)
         }
-        root.addView(buildBar(gone, preview, own, updates, conflict), LinearLayout.LayoutParams(
+        root.addView(buildBar(gone, preview, own, updates, conflict, shared), LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT,
         ))
@@ -223,7 +224,8 @@ class PageViewerActivity : Activity() {
         finish()
     }
 
-    private fun buildBar(gone: Boolean, preview: Boolean, own: Boolean, updates: Boolean, conflict: Boolean): LinearLayout {
+    private fun buildBar(gone: Boolean, preview: Boolean, own: Boolean, updates: Boolean, conflict: Boolean,
+                         shared: Boolean): LinearLayout {
         val bar = LinearLayout(this).apply {
             id = R.id.pages_bar
             orientation = LinearLayout.VERTICAL
@@ -262,7 +264,8 @@ class PageViewerActivity : Activity() {
         if (preview) {
             val send = Button(this).apply {
                 id = R.id.pages_send
-                text = getString(R.string.pages_send)
+                text = if (intent.getBooleanExtra(EXTRA_PREVIEW_PUBLISH, false)) getString(R.string.pages_publish)
+                else getString(R.string.pages_send)
                 isAllCaps = false
                 minimumHeight = look.px(48f)
                 typeface = look.semibold
@@ -284,7 +287,7 @@ class PageViewerActivity : Activity() {
                 isClickable = true
                 isFocusable = true
                 speaksAsButton()
-                setOnClickListener { showMenu(this, gone, own, updates) }
+                setOnClickListener { showMenu(this, gone, own, updates, shared) }
             }
             top.addView(menu, LinearLayout.LayoutParams(look.px(48f), look.px(48f)))
         }
@@ -378,9 +381,13 @@ class PageViewerActivity : Activity() {
         return bar
     }
 
-    private fun showMenu(anchor: View, gone: Boolean, own: Boolean, updates: Boolean) {
+    private fun showMenu(anchor: View, gone: Boolean, own: Boolean, updates: Boolean, shared: Boolean) {
         val entries = mutableListOf<Triple<Int, Int, () -> Unit>>()
-        for (entry in PageModel.pageMenu(own, gone, updates)) {
+        for (entry in PageModel.pageMenu(own, gone, updates, shared)) {
+            if (entry.id == R.id.pages_stop_publishing) {
+                entries += Triple(entry.id, entry.label) { confirmStopPublishing() }
+                continue
+            }
             val action = when (entry.id) {
                 R.id.pages_report -> ACTION_REPORT
                 R.id.pages_block -> ACTION_BLOCK
@@ -388,12 +395,23 @@ class PageViewerActivity : Activity() {
                 R.id.pages_pass_on -> ACTION_PASS_ON
                 R.id.pages_new_version -> ACTION_NEW_VERSION
                 R.id.pages_take_down -> ACTION_TAKE_DOWN
+                R.id.pages_publish_contacts -> ACTION_SHARE
                 else -> null
             } ?: continue
             entries += Triple(entry.id, entry.label) { finishWith(action) }
         }
         if (entries.isEmpty()) return
         showChatMenu(anchor, look, entries, Gravity.END)
+    }
+
+    /** Ask before stopping publishing for all contacts (E-148 V); confirmed returns ACTION_UNSHARE to the caller. */
+    private fun confirmStopPublishing() {
+        AlertDialog.Builder(this)
+            .setTitle(R.string.pages_stop_publishing_title)
+            .setMessage(R.string.pages_stop_publishing_body)
+            .setNegativeButton(R.string.pages_cancel, null)
+            .setPositiveButton(R.string.pages_stop_publishing) { _, _ -> finishWith(ACTION_UNSHARE) }
+            .show()
     }
 
     private fun showOpenDialog(address: PageModel.BrowserAddress) {
@@ -615,6 +633,8 @@ class PageViewerActivity : Activity() {
         const val EXTRA_PREVIEW = "preview"
         const val EXTRA_UPDATES = "updates"
         const val EXTRA_CONFLICT = "conflict"
+        const val EXTRA_SHARED = "shared"
+        const val EXTRA_PREVIEW_PUBLISH = "preview_publish"
         const val EXTRA_RAW = "raw_debug"
         const val EXTRA_RESULT_ACTION = "pages_action"
         const val EXTRA_LINK = "pages_link"
@@ -626,6 +646,8 @@ class PageViewerActivity : Activity() {
         const val ACTION_PASS_ON = "pass_on"
         const val ACTION_NEW_VERSION = "new_version"
         const val ACTION_TAKE_DOWN = "take_down"
+        const val ACTION_SHARE = "share"
+        const val ACTION_UNSHARE = "unshare"
         const val ACTION_OPEN_LINK = "open_link"
         private const val DEAD_PROXY = "127.0.0.1:9"
         private const val PROXY_STARTING = 0

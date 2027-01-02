@@ -673,6 +673,30 @@ pub enum Request {
         contact: Option<NodeId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         group: Option<NodeId>,
+        /// Publish for all contacts: absent = keep, a new page starts unshared.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        share: Option<bool>,
+    },
+    /// Mark or unmark an own live page for contacts. Owner only.
+    PageShare {
+        #[serde(default)]
+        label: String,
+        on: bool,
+    },
+    /// One contact's page list (received shelf), with local copies. Owner only.
+    PageShelf {
+        contact: NodeId,
+    },
+    /// Ask a contact's phone for its list, and optionally one page newer than held. Owner only.
+    PageVisit {
+        contact: NodeId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+    /// Report whether this phone is on Wi-Fi that is not metered, for loading contacts' pages
+    /// ahead (D-152). Owner only; absent or unknown counts as not unmetered.
+    PageNetwork {
+        unmetered: bool,
     },
     /// Take down an own page with a higher-version gone header. Owner only.
     PageTakeDown {

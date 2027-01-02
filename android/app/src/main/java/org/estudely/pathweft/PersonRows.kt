@@ -288,6 +288,41 @@ internal class PersonWriteRow(context: Context, look: Look, private val actions:
     }
 }
 
+/** E-148 V: the Pages row under Write: title, a second line when known, and the arrow that opens "Pages by …". */
+internal class PersonPagesRow(context: Context, private val look: Look, private val actions: PersonActions) : LinearLayout(context), PersonRowView {
+    private val title = look.personTitle(16.5f)
+    private val line = look.personRunning(look.soft)
+    private var item: PersonItem.Pages? = null
+
+    init {
+        id = R.id.person_pages
+        gravity = Gravity.CENTER_VERTICAL
+        minimumHeight = look.px(60f)
+        setPadding(look.px(20f), look.px(8f), look.px(16f), look.px(8f))
+        background = look.personPressed(null)
+        isClickable = true
+        isFocusable = true
+        val column = LinearLayout(context).apply { orientation = VERTICAL; addView(title); addView(line) }
+        addView(column, LayoutParams(0, WRAP_CONTENT, 1f))
+        addView(ImageView(context).apply {
+            setImageResource(R.drawable.ic_person_open)
+            imageTintList = ColorStateList.valueOf(look.soft)
+            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        }, LayoutParams(look.px(20f), look.px(20f)))
+        setOnClickListener { actions.run(PersonAction.PAGES) }
+    }
+
+    override fun accepts(item: PersonItem) = item is PersonItem.Pages
+
+    override fun bind(item: PersonItem) {
+        item as PersonItem.Pages
+        this.item = item
+        title.personPut(item.label)
+        line.personPut(item.line)
+        contentDescription = listOfNotNull(item.label, item.line).joinToString(", ")
+    }
+}
+
 /**
  * The groups of the safety code in columns, three when they fit, otherwise two or one: with the largest text on a
  * small phone a group is never broken.
@@ -697,6 +732,7 @@ internal class PersonRowList(private val container: ViewGroup, private val look:
         is PersonItem.Status -> PersonStatusRow(container.context, look)
         is PersonItem.Route -> PersonRouteRow(container.context, look)
         is PersonItem.Write -> PersonWriteRow(container.context, look, actions)
+        is PersonItem.Pages -> PersonPagesRow(container.context, look, actions)
         is PersonItem.InternetCard -> PersonInternetRow(container.context, look, actions)
         is PersonItem.Code -> PersonCodeRow(container.context, look)
         is PersonItem.SafetyCodeMark -> PersonSafetyCodeRow(container.context, look, actions)
