@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Table ids; kept apart from the MVP 1 ids so merges stay clean. -->
+    <item name="mini_table_button" type="id" />
+    <item name="table_root" type="id" />
+    <item name="table_title_view" type="id" />
+    <item name="table_back" type="id" />
+    <item name="table_refresh" type="id" />
+    <item name="table_open_pathweft" type="id" />
+    <item name="table_status" type="id" />
+    <item name="table_alias" type="id" />
+    <item name="table_name" type="id" />
+    <item name="table_contacts" type="id" />
+    <item name="table_start" type="id" />
+    <item name="table_join_open_pathweft" type="id" />
+    <item name="table_list" type="id" />
+    <item name="table_room_root" type="id" />
+    <item name="table_room_name" type="id" />
+    <item name="table_room_who" type="id" />
+    <item name="table_room_state" type="id" />
+    <item name="table_room_pages" type="id" />
+    <item name="table_room_status" type="id" />
+    <item name="table_page_start" type="id" />
+    <item name="table_page_open" type="id" />
+    <item name="table_table_open" type="id" />
+</resources>

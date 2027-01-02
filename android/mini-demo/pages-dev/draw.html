@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
+<title>Draw together</title>
+<meta name="description" content="Draw a shared pixel picture with the phones around you.">
+<style>
+:root{color-scheme:light dark}
+body{margin:0;font:16px/1.25 system-ui,sans-serif;display:flex;justify-content:center}
+main{width:min(96vw,430px);padding:8px 0 14px;display:flex;flex-direction:column;gap:8px}
+#t{margin:0;font-size:24px;font-weight:800;text-align:center}
+#s{margin:0;font-size:15px;color:GrayText;text-align:center;overflow-wrap:anywhere}
+#b{width:100%;aspect-ratio:1;display:grid;grid-template:repeat(16,1fr)/repeat(16,1fr);border:2px solid #888;touch-action:none;user-select:none;-webkit-user-select:none}
+.q{background:#fff;box-shadow:inset 0 0 0 .5px #ddd}
+#p{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
+.sw{appearance:none;border:2px solid #888;border-radius:8px;min-height:46px;min-width:0;padding:0}
+.sw.sel{box-shadow:0 0 0 3px CanvasText}
+#cl{border:0;border-radius:10px;background:#b3261e;color:#fff;font:800 20px system-ui;min-height:56px}
+</style>
+</head>
+<body>
+<main>
+  <p id="t">Draw together</p>
+  <p id="s"></p>
+  <div id="b"></div>
+  <div id="p"></div>
+  <button id="cl">Clear</button>
+</main>
+<script id="engine">
+/* Shared 16x16 picture from the set of entries.
+   Paint: {t:'p', k:counter, d:[[cell 0-255, colour 0-7], ...]}
+   Clear: {t:'c', k:counter}. Sorted by counter, from.id, id. */
+function drRebuild(es){
+  const I=Number.isInteger,L=[];
+  if(Array.isArray(es))for(const e of es){
+    const d=e&&e.data;
+    if(!d||typeof d!=='object'||Array.isArray(d))continue;
+    const f=e.from||{},fi=typeof f.id==='string'?f.id.slice(0,80):'',al=typeof f.alias==='string'?f.alias.trim().slice(0,40):'';
+    if(!fi||!I(d.k)||d.k<1)continue;
+    if(d.t==='p'){
+      if(!Array.isArray(d.d)||!d.d.length||d.d.length>80)continue;
+      let ok=1,ps=[];
+      for(const z of d.d){
+        if(!Array.isArray(z)||z.length!==2||!I(z[0])||z[0]<0||z[0]>255||!I(z[1])||z[1]<0||z[1]>7){ok=0;break}
+        ps.push(z);
+      }
+      if(!ok)continue;
+      L.push({d,fi,al,id:typeof e.id==='string'?e.id.slice(0,80):'',ps});
+    }else if(d.t==='c')L.push({d,fi,al,id:typeof e.id==='string'?e.id.slice(0,80):'',ps:null});
+  }
+  L.sort((x,y)=>x.d.k-y.d.k||(x.fi>y.fi)-(x.fi<y.fi)||(x.id>y.id)-(x.id<y.id));
+  const g=new Array(256).fill(0),nm={};let mk=0;
+  for(const x of L){
+    if(x.d.k>mk)mk=x.d.k;
+    if(x.al&&!nm[x.fi])nm[x.fi]=x.al;
+    if(x.ps===null)g.fill(0);
+    else for(const z of x.ps)g[z[0]]=z[1];
+  }
+  return {mk,g,nm};
+}
+</script>
+<script>
+(async function(){
+  const $=i=>document.getElementById(i),P=window.pathweft;
+  const C=['#fff','#111','#e53935','#fb8c00','#fdd835','#43a047','#1e88e5','#8e24aa'];
+  let c={};try{c=await P.context()||{}}catch(e){}
+  const meId=c.me&&c.me.id||'',meAl=c.me&&c.me.alias||'';
+  let names={};
+  if(Array.isArray(c.peers))for(const p of c.peers)if(p&&p.id&&p.alias)names[p.id]=String(p.alias).slice(0,40);
+  if(meId&&meAl)names[meId]=String(meAl).slice(0,40);
+  let st=drRebuild([]),col=1,own=new Map(),clr=0,clearSeq=0,posting=0,lastPost=0,timer=0;
+  const bd=$('b'),cells=[],pal=$('p'),sw=[];
+  for(let v=0;v<256;v++){const d=document.createElement('div');d.className='q';bd.appendChild(d);cells.push(d)}
+  for(let i=0;i<8;i++){
+    const b=document.createElement('button');
+    b.className='sw'+(i===col?' sel':'');b.style.background=C[i];b.onclick=()=>{col=i;for(let j=0;j<8;j++)sw[j].className='sw'+(j===col?' sel':'')};
+    pal.appendChild(b);sw.push(b);
+  }
+  function render(){
+    const g=st.g,all={...names,...st.nm};
+    $('s').textContent=(Object.values(all).filter(Boolean).join(', ')||'You')+' · drag to draw';
+    for(let v=0;v<256;v++){
+      let x=g[v];
+      if(clr)x=0;
+      const o=own.get(v);if(o!==undefined)x=o;
+      cells[v].style.background=C[x];
+    }
+  }
+  async function ref(){try{st=drRebuild(await P.list())}catch(e){}render()}
+  function flushSoon(){
+    if(timer||posting)return;
+    timer=setTimeout(flush,Math.max(0,1500-(Date.now()-lastPost)));
+  }
+  async function flush(){
+    timer=0;
+    if(posting||(!clr&&!own.size))return;
+    let o,snap=null,cs=clearSeq;
+    if(clr)o={t:'c',k:st.mk+1};
+    else{
+      const k=st.mk+1,d=[];
+      snap=[];
+      for(const [v,x] of own){
+        d.push([v,x]);
+        if(d.length>40||JSON.stringify({t:'p',k,d}).length>380){d.pop();break}
+        snap.push([v,x]);
+      }
+      if(!d.length)return;
+      o={t:'p',k,d};
+    }
+    posting=1;lastPost=Date.now();
+    try{
+      await P.post(o);
+      if(snap)for(const [v,x] of snap)if(own.get(v)===x)own.delete(v);
+      if(clr&&clearSeq===cs)clr=0;
+    }catch(e){}
+    posting=0;
+    await ref();
+    flushSoon();
+  }
+  let down=0,last=-1;
+  function at(e){
+    const r=bd.getBoundingClientRect();
+    const x=Math.floor((e.clientX-r.left)/r.width*16),y=Math.floor((e.clientY-r.top)/r.height*16);
+    return x<0||x>15||y<0||y>15?-1:y*16+x;
+  }
+  function paint(v){
+    if(v<0||v===last)return;
+    last=v;own.set(v,col);render();flushSoon();
+  }
+  bd.addEventListener('pointerdown',e=>{
+    if(e.button&&e.button!==1)return;
+    down=1;last=-1;try{bd.setPointerCapture(e.pointerId)}catch(x){}
+    paint(at(e));e.preventDefault();
+  });
+  bd.addEventListener('pointermove',e=>{if(down)paint(at(e))});
+  bd.addEventListener('pointerup',()=>{down=0});
+  bd.addEventListener('pointercancel',()=>{down=0});
+  $('cl').onclick=()=>{own.clear();clr=1;clearSeq++;render();flushSoon()};
+  P.onPost(()=>ref());
+  await ref();
+})();
+</script>
+</body>
+</html>

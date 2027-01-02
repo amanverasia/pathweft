@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
+<title>Tic-tac-toe</title>
+<meta name="description" content="Tic-tac-toe for two phones.">
+<style>
+:root{color-scheme:light dark;--x:light-dark(#1450b4,#7db6ff);--o:light-dark(#b3261e,#ff8a80)}
+body{margin:0;font:16px system-ui;display:flex;justify-content:center}
+main{width:min(94vw,430px);padding:10px 0 16px;display:flex;flex-direction:column;align-items:center;gap:10px}
+#t{margin:0;font-size:26px;font-weight:800;text-align:center}
+#b{width:100%;aspect-ratio:1;display:grid;grid-template:repeat(3,1fr)/repeat(3,1fr);gap:6px;background:#888;border:3px solid #888}
+.q{appearance:none;border:0;background:Canvas;color:CanvasText;font:900 22vw/1 system-ui;padding:0}
+.q.X{color:var(--x)}.q.O{color:var(--o)}.q.win{background:#f0a020;color:#111}
+#ag{border:0;background:#254;color:#fff;font:800 24px system-ui;min-height:64px;width:100%}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+  <p id="t">…</p>
+  <div id="b"></div>
+  <button id="ag" hidden>Again</button>
+</main>
+<script id="engine">
+/* Deterministic tic-tac-toe from the set of entries.
+   Move data: {k:counter, g:game, i:cell 0-8, s:this player's move number}
+   Again data: {k:counter, g:new game}. Sorted by counter, from.id, id. */
+const W=[[0,1,2],[3,4,5],[6,7,8],[0,3,6],[1,4,7],[2,5,8],[0,4,8],[2,4,6]];
+function ttRebuild(es,meId,starter,peerId){
+  const I=Number.isInteger,L=[];
+  if(Array.isArray(es))for(const e of es){
+    const d=e&&e.data;if(!d||typeof d!=='object'||Array.isArray(d))continue;
+    const f=e.from||{};
+    if(!I(d.k)||d.k<1||!I(d.g)||d.g<1)continue;
+    const fi=typeof f.id==='string'?f.id.slice(0,80):'';
+    if(fi!==meId&&fi!==peerId)continue;
+    if(d.i!==undefined&&(!fi||!I(d.i)||d.i<0||d.i>8||!I(d.s)||d.s<1||d.s>5))continue;
+    L.push({d,fi,id:typeof e.id==='string'?e.id.slice(0,80):''});
+  }
+  L.sort((x,y)=>x.d.k-y.d.k||(x.fi>y.fi)-(x.fi<y.fi)||(x.id>y.id)-(x.id<y.id));
+  let g=1,mk=0;
+  for(const x of L){
+    if(x.d.k>mk)mk=x.d.k;
+    if(x.d.i===undefined&&x.d.g>g)g=x.d.g;
+  }
+  const X=id=>(id===meId)===starter,mv=[[],[]];
+  for(const x of L)if(x.d.i!==undefined&&x.d.g===g){const r=X(x.fi)?0:1;if(!mv[r][x.d.s])mv[r][x.d.s]=x.d}
+  const b=Array(9).fill('');let win=null,next=0,m=1;
+  for(;m<=9;m++){
+    const r=(m-1)&1,d=mv[r][(m+1)>>1];
+    if(!d||b[d.i])break;
+    const pc=r?'O':'X';b[d.i]=pc;next=1-r;
+    for(const l of W)if(b[l[0]]===pc&&b[l[1]]===pc&&b[l[2]]===pc){win={p:pc,l};break}
+    if(win)break;
+  }
+  return {g,mk,b,win,over:!!win||m===10,next:next?'O':'X'};
+}
+</script>
+<script>
+(async function(){
+  const $=i=>document.getElementById(i),P=window.pathweft;
+  let c={};try{c=await P.context()||{}}catch(e){}
+  const meId=c.me&&c.me.id||'',starter=!!c.starter,my=starter?'X':'O',peerId=c.peer&&c.peer.id||'p';
+  const peerName=c.peer&&c.peer.alias?String(c.peer.alias).trim().slice(0,40):'Other';
+  let st=ttRebuild([],meId,starter,peerId),last=null,tries=0;
+  const bd=$('b'),cells=[];
+  for(let v=0;v<9;v++){
+    const b=document.createElement('button');
+    b.className='q';b.onclick=()=>tap(v);bd.appendChild(b);cells.push(b);
+  }
+  function render(){
+    const w=st.win,don=w&&w.p===my;
+    $('t').textContent=st.over?(w?(don?'You win!':peerName+' wins'):'Draw'):st.next===my?'Your turn':peerName+"'s turn";
+    $('ag').hidden=!st.over;
+    for(let v=0;v<9;v++){
+      const m=st.b[v],el=cells[v];
+      el.className='q'+(m?' '+m:'')+(w&&w.l.includes(v)?' win':'');
+      el.textContent=m;
+    }
+  }
+  async function ref(){try{st=ttRebuild(await P.list(),meId,starter,peerId)}catch(e){}render()}
+  async function send(o,re){if(!re){last=o;tries=0}try{await P.post(o)}catch(e){}await ref()}
+  function tap(v){
+    if(!st.over&&st.next===my&&!st.b[v])
+      send({k:st.mk+1,g:st.g,i:v,s:st.b.filter(Boolean).length+2>>1});
+  }
+  $('ag').onclick=()=>{if(st.over)send({k:st.mk+1,g:st.g+1})};
+  P.onPost(()=>ref());
+  await ref();
+  setInterval(()=>{
+    if(!st||!last||tries>=10||last.i===undefined||last.g!==st.g||st.over||st.next===my)return;
+    tries++;send({...last,k:st.mk+1},1);
+  },2500);
+})();
+</script>
+</body>
+</html>

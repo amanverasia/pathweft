@@ -1,0 +1,369 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pathweft mini-pages simulator</title>
+<style>
+ :root{color-scheme:light dark}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;padding:12px 14px 28px;background:Canvas;color:CanvasText;font:15px/1.35 system-ui,sans-serif}
+h1{margin:0 0 8px;font-size:19px}
+.ctl{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:flex-end;padding:10px 12px;border:1px solid GrayText;border-radius:10px}
+.ctl label{display:flex;flex-direction:column;gap:4px;font-size:14px}
+.ctl input[type=range]{width:120px}
+.ctl input[type=text],select{font:inherit;padding:5px 7px;border-radius:6px}
+.ctl button{font:inherit;padding:7px 12px;border-radius:8px;border:0;background:#254;color:#fff;cursor:pointer}
+.ctl label.chk{flex-direction:row;align-items:center;gap:6px;padding-bottom:8px}
+#msg{margin:8px 0 0;min-height:20px;color:#b22;font-weight:600}
+#stats{margin:4px 0 10px;color:GrayText;font-size:13px}
+.phones{display:flex;flex-wrap:wrap;gap:18px;justify-content:center}
+.phone{display:flex;flex-direction:column;gap:6px;align-items:center}
+.tag{font-weight:700;font-size:14px}
+iframe{width:390px;height:780px;border:1px solid GrayText;border-radius:18px;background:Canvas}
+.away{width:390px;height:780px;border:1px dashed GrayText;border-radius:18px;display:flex;align-items:center;justify-content:center;padding:20px;text-align:center;font-size:18px}
+</style>
+</head>
+<body>
+<h1>Pathweft mini-pages simulator</h1>
+<div class="ctl">
+  <label>Page
+    <select id="page">
+      <option value="chess">chess.html</option>
+      <option value="tictac">tictac.html</option>
+      <option value="poll">poll.html</option>
+      <option value="hello">hello.html</option>
+      <option value="draw">draw.html (group)</option>
+      <option value="quiz">quiz.html (group)</option>
+      <option value="bill">bill.html (group)</option>
+      <option value="board">board.html (group)</option>
+      <option value="trek">trek.html (group)</option>
+      <option value="dots">dots.html (contact)</option>
+    </select>
+  </label>
+  <label>Phone A <input id="an" type="text" value="Asha" maxlength="40" size="8"></label>
+  <label>Phone B <input id="bn" type="text" value="Ben" maxlength="40" size="8"></label>
+  <label>Phone C <input id="cn" type="text" value="Chitra" maxlength="40" size="8"></label>
+  <label>Phone D <input id="dn" type="text" value="Dev" maxlength="40" size="8"></label>
+  <label>Delay <input id="delay" type="range" min="0" max="4000" step="100" value="800"> <span id="dv">800 ms</span></label>
+  <label>Loss <input id="loss" type="range" min="0" max="50" step="1" value="10"> <span id="lv">10%</span></label>
+  <label>Wrong order <input id="order" type="range" min="0" max="100" step="5" value="30"> <span id="ov">30%</span></label>
+  <label>Doubles <input id="dbl" type="range" min="0" max="50" step="5" value="0"> <span id="bv">0%</span></label>
+  <label class="chk"><input id="away" type="checkbox"> D away</label>
+  <button id="reset" type="button">Restart phones</button>
+</div>
+<p id="msg" role="status"></p>
+<p id="stats"></p>
+<div class="phones">
+  <section class="phone" id="pa">
+    <div class="tag">Phone A &middot; starter</div>
+    <iframe id="fa" title="Phone A"></iframe>
+  </section>
+  <section class="phone" id="pb">
+    <div class="tag">Phone B</div>
+    <iframe id="fb" title="Phone B"></iframe>
+  </section>
+  <section class="phone" id="pc" hidden>
+    <div class="tag">Phone C</div>
+    <iframe id="fc" title="Phone C"></iframe>
+  </section>
+  <section class="phone" id="pd" hidden>
+    <div class="tag">Phone D</div>
+    <iframe id="fd" title="Phone D"></iframe>
+    <div id="fdaway" class="away" hidden>Phone D is away. Tick "D away" off and it comes back and catches up.</div>
+  </section>
+</div>
+<script src="sim-pages.js"></script>
+<script>
+(function(){
+  const $ = id => document.getElementById(id);
+  const F = { A: $('fa'), B: $('fb'), C: $('fc'), D: $('fd') };
+  const SEC = { A: $('pa'), B: $('pb'), C: $('pc'), D: $('pd') };
+  const msg = $('msg'), statsEl = $('stats');
+  const pageInfo = {
+    chess: { title: 'Chess', id: 'chess' }, tictac: { title: 'Tic-tac-toe', id: 'tictac' },
+    poll: { title: 'Poll', id: 'poll' }, hello: { title: 'Hello', id: 'hello' },
+    draw: { title: 'Draw together', id: 'draw' }, quiz: { title: 'Buzzer quiz', id: 'quiz' },
+    bill: { title: 'Split the bill', id: 'bill' },
+    board: { title: 'Question board', id: 'board' }, trek: { title: 'Trek kit', id: 'trek' },
+    dots: { title: 'Dots and Boxes', id: 'dots' }
+  };
+  const GROUP = { draw: 1, quiz: 1, bill: 1, board: 1, trek: 1 };
+  const IDS = { A: 'a', B: 'b', C: 'c', D: 'd' };
+  let hub = null;
+
+  function client(side) {
+    return `(function(){
+      let n=0,pend={},op=null,os=null;
+      addEventListener('message',function(e){
+        const m=e.data;if(!m||m.pw!==1)return;
+        if(m.id!=null){const p=pend[m.id];if(p){delete pend[m.id];m.error?p[1](m.error):p[0](m.result);}}
+        else if(m.ev==='post'){if(op)op(m.entry);}
+        else if(m.ev==='state'){if(os)os(m.state);}
+      });
+      function rpc(method,arg){
+        return new Promise(function(res,rej){
+          const id=++n;pend[id]=[res,rej];
+          parent.postMessage({pw:1,id:id,side:${JSON.stringify(side)},method:method,arg:arg},'*');
+        });
+      }
+      window.pathweft={
+        context:function(){return rpc('context');},
+        post:function(obj){return rpc('post',obj);},
+        list:function(){return rpc('list');},
+        onPost:function(fn){op=fn;},
+        onState:function(fn){os=fn;},
+        storage:{
+          get:function(k){return rpc('get',k);},
+          set:function(k,v){return rpc('set',[k,v]);}
+        }
+      };
+    })();`;
+  }
+
+  function freshHub() {
+    const aliases = {};
+    for (const s of ['A', 'B', 'C', 'D']) aliases[s] = ($(s.toLowerCase() + 'n').value.trim() || ('Phone ' + s)).slice(0, 40);
+    return {
+      page: $('page').value,
+      aliases,
+      seq: 0,
+      lists: { A: [], B: [], C: [], D: [] },
+      stores: { A: {}, B: {}, C: {}, D: {} },
+      pending: { A: 0, B: 0, C: 0, D: 0 },
+      unacked: { A: 0, B: 0, C: 0, D: 0 },
+      lastHeard: { A: 0, B: 0, C: 0, D: 0 },
+      held: { D: [] },
+      away: $('away').checked,
+      timers: [],
+      stats: { sent: 0, delivered: 0, lost: 0, dup: 0, held: 0, errors: 0 }
+    };
+  }
+  const isGroup = () => !!GROUP[hub && hub.page];
+
+  function updateStats() {
+    if (!hub) return;
+    const s = hub.stats, L = hub.lists;
+    const parts = (isGroup() ? ['A', 'B', 'C', 'D'] : ['A', 'B']).map(k => `${k}:${L[k].length}`).join(' ');
+    statsEl.textContent = `entries ${parts} · sent ${s.sent} delivered ${s.delivered} lost ${s.lost} doubles ${s.dup} held ${s.held} · errors ${s.errors}`;
+  }
+  function showError(text) {
+    if (hub) hub.stats.errors++;
+    msg.textContent = text;
+    updateStats();
+  }
+  function send(child, message) {
+    if (child && child.contentWindow) child.contentWindow.postMessage(message, '*');
+  }
+
+  function api(side, method, arg) {
+    const info = pageInfo[hub.page] || { title: hub.page, id: hub.page };
+    const me = { id: IDS[side], alias: hub.aliases[side] };
+    if (method === 'context') {
+      if (isGroup()) {
+        const peers = ['A', 'B', 'C', 'D'].filter(s => s !== side).map(s => ({ id: IDS[s], alias: hub.aliases[s] }));
+        return { scope: 'group', me, peers, page: info, starter: side === 'A', name: info.title };
+      }
+      const other = side === 'A' ? 'B' : 'A';
+      return {
+        scope: 'contact', me, peer: { id: IDS[other], alias: hub.aliases[other] },
+        page: info, starter: side === 'A', name: info.title
+      };
+    }
+    if (method === 'list') return JSON.parse(JSON.stringify(hub.lists[side]));
+    if (method === 'post') {
+      if (!arg || typeof arg !== 'object' || Array.isArray(arg)) throw new Error('post needs an object');
+      const json = JSON.stringify(arg);
+      const bytes = new TextEncoder().encode(json).length;
+      if (bytes > 380) throw new Error(`post is ${bytes} bytes (max 380)`);
+      const seq = ++hub.seq;
+      const at = Date.now();
+      const from = { id: IDS[side], alias: hub.aliases[side] };
+      const id = side + '-' + seq;
+      const data = JSON.parse(json);
+      hub.lists[side].push({ seq, id, mine: true, from, data: JSON.parse(json), at });
+      hub.unacked[side]++;
+      hub.stats.sent++;
+      const targets = isGroup() ? ['A', 'B', 'C', 'D'].filter(s => s !== side) : [side === 'A' ? 'B' : 'A'];
+      for (const target of targets) enqueue(target, { seq, id, mine: false, from, data, at });
+      updateStats();
+      return { seq };
+    }
+    if (method === 'get') {
+      const k = String(arg);
+      return Object.prototype.hasOwnProperty.call(hub.stores[side], k) ? JSON.parse(JSON.stringify(hub.stores[side][k])) : null;
+    }
+    if (method === 'set') {
+      if (!Array.isArray(arg)) throw new Error('set needs [key, value]');
+      hub.stores[side][String(arg[0])] = JSON.parse(JSON.stringify(arg[1]));
+      return true;
+    }
+    throw new Error('unknown bridge method ' + method);
+  }
+
+  function enqueue(target, entry) {
+    if (target === 'D' && hub.away) {
+      hub.held.D.push(JSON.parse(JSON.stringify(entry)));
+      hub.stats.held++;
+      return;
+    }
+    const delay = Number($('delay').value), lossPct = Number($('loss').value);
+    if (Math.random() * 100 < lossPct) { hub.stats.lost++; return; }
+    schedule(target, entry, delay, false);
+    if (Math.random() * 100 < Number($('dbl').value)) schedule(target, entry, 150 + Math.random() * 500, true);
+  }
+  function schedule(target, entry, wait, isDup) {
+    const orderPct = Number($('order').value);
+    const jitter = (!isDup && Math.random() * 100 < orderPct) ? Math.random() * 1200 : 0;
+    hub.pending[target]++;
+    const timer = setTimeout(() => {
+      hub.timers = hub.timers.filter(t => t !== timer);
+      hub.pending[target] = Math.max(0, hub.pending[target] - 1);
+      if (target === 'D' && hub.away) {
+        hub.held.D.push(JSON.parse(JSON.stringify(entry)));
+        hub.stats.held++;
+        updateStats();
+        return;
+      }
+      deliverTo(target, entry, isDup);
+    }, Math.max(0, wait + jitter));
+    hub.timers.push(timer);
+  }
+  function deliverTo(target, entry, isDup) {
+    const copy = JSON.parse(JSON.stringify(entry));
+    copy.mine = false;
+    hub.lists[target].push(copy);
+    hub.lastHeard[target] = Date.now();
+    hub.stats.delivered++;
+    if (isDup) hub.stats.dup++;
+    if (!isDup) {
+      const sender = Object.keys(IDS).find(k => IDS[k] === (entry.from && entry.from.id));
+      if (sender && sender !== target && hub.unacked[sender] > 0) hub.unacked[sender]--;
+    }
+    if (!(target === 'D' && hub.away)) send(F[target], { pw: 1, ev: 'post', entry: JSON.parse(JSON.stringify(copy)) });
+    updateStats();
+  }
+
+  function stateFor(side) {
+    return { waiting: hub.unacked[side], lastHeardMs: hub.lastHeard[side] ? Date.now() - hub.lastHeard[side] : 0 };
+  }
+  function sendState(side) {
+    if (!hub) return;
+    if (side === 'D' && hub.away) return;
+    send(F[side], { pw: 1, ev: 'state', state: stateFor(side) });
+  }
+
+  window.addEventListener('message', function (e) {
+    const m = e.data;
+    if (!m || m.pw !== 1 || m.id == null) return;
+    let side = null;
+    for (const s of ['A', 'B', 'C', 'D']) if (e.source === F[s].contentWindow) side = s;
+    if (!side || !hub) return;
+    if (!isGroup() && (side === 'C' || side === 'D')) return;
+    try {
+      const result = api(side, m.method, m.arg);
+      e.source.postMessage({ pw: 1, id: m.id, result }, '*');
+    } catch (err) {
+      showError(err && err.message ? err.message : String(err));
+      e.source.postMessage({ pw: 1, id: m.id, error: err && err.message ? err.message : String(err) }, '*');
+    }
+  });
+
+  function loadFrame(side) {
+    const pages = window.SIM_PAGES || {};
+    const html = pages[hub.page];
+    if (!html) {
+      msg.textContent = 'sim-pages.js is missing or old: run python3 pages-dev/build.py first.';
+      return;
+    }
+    const withClient = html.replace('<head>', '<head><script>' + client(side) + '<\/script>');
+    F[side].srcdoc = withClient;
+  }
+  function showAway() {
+    SEC.D.classList.toggle('away-on', hub.away);
+    F.D.hidden = hub.away;
+    $('fdaway').hidden = !hub.away;
+  }
+  function load() {
+    if (hub) hub.timers.forEach(clearTimeout);
+    hub = freshHub();
+    msg.textContent = '';
+    const grp = isGroup();
+    for (const s of ['C', 'D']) SEC[s].hidden = !grp;
+    showAway();
+    updateStats();
+    for (const s of ['A', 'B', 'C', 'D']) {
+      if (!grp && (s === 'C' || s === 'D')) continue;
+      if (s === 'D' && hub.away) {
+        F.D.srcdoc = '<!doctype html><p>Phone D is away.</p>';
+        continue;
+      }
+      loadFrame(s);
+    }
+  }
+  function toggleAway() {
+    const jump = $('away').checked;
+    if (!hub) return;
+    if (jump) {
+      hub.away = true;
+      showAway();
+      updateStats();
+      return;
+    }
+    const held = hub.held.D.splice(0);
+    // catch up later: shuffle, add some doubles, then reload D from its full list
+    for (let i = held.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [held[i], held[j]] = [held[j], held[i]];
+    }
+    for (const e of held) {
+      hub.lists.D.push(e);
+      hub.stats.held = Math.max(0, hub.stats.held - 1);
+      hub.stats.delivered++;
+      if (Math.random() < 0.2) {
+        hub.lists.D.push(JSON.parse(JSON.stringify(e)));
+        hub.stats.dup++;
+      }
+    }
+    hub.away = false;
+    showAway();
+    if (isGroup()) { loadFrame('D'); }
+    updateStats();
+  }
+
+  const fmt = (id, out, suffix) => {
+    const el = $(id), span = $(out);
+    const update = () => { span.textContent = el.value + suffix; };
+    el.addEventListener('input', update); update();
+  };
+  fmt('delay', 'dv', ' ms');
+  fmt('loss', 'lv', '%');
+  fmt('order', 'ov', '%');
+  fmt('dbl', 'bv', '%');
+
+  $('page').addEventListener('change', load);
+  $('reset').addEventListener('click', load);
+  $('an').addEventListener('change', load);
+  $('bn').addEventListener('change', load);
+  $('cn').addEventListener('change', load);
+  $('dn').addEventListener('change', load);
+  $('away').addEventListener('change', toggleAway);
+
+  setInterval(() => {
+    if (!hub) return;
+    for (const s of ['A', 'B', 'C', 'D']) {
+      if (!isGroup() && (s === 'C' || s === 'D')) continue;
+      sendState(s);
+    }
+  }, 500);
+
+  if (!window.SIM_PAGES) {
+    msg.textContent = 'sim-pages.js is missing: run python3 pages-dev/build.py first.';
+  } else {
+    load();
+  }
+})();
+</script>
+</body>
+</html>

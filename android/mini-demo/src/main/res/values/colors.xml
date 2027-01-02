@@ -1,0 +1,30 @@
+<resources>
+    <!-- Pathweft's colours (copied from android/app/src/main/res/values/colors.xml); night ones in values-night. -->
+    <color name="pw_ground">#F8FAFA</color>
+    <color name="pw_bar">#EBF1F1</color>
+    <color name="pw_ink">#0B3038</color>
+    <color name="pw_soft">#48626A</color>
+    <color name="pw_line">#D6E0E1</color>
+    <color name="pw_none">#7A9197</color>
+    <color name="pw_live">#0B6863</color>
+    <color name="pw_on_live">#FFFFFF</color>
+    <color name="pw_tint">#DCEAE7</color>
+    <color name="pw_wait">#96430E</color>
+    <color name="pw_on_wait">#FFFFFF</color>
+    <color name="pw_wait_tint">#F9E7D8</color>
+    <color name="pw_mark">#88471C</color>
+    <color name="pw_sky">#2F5CA8</color>
+    <color name="pw_sky_tint">#DFE8F7</color>
+
+    <!-- Old mini names kept as aliases for the first look pass; new screens use MiniLook and pw_*. -->
+    <color name="mini_bg">#F8FAFA</color>
+    <color name="mini_card">#EBF1F1</color>
+    <color name="mini_ink">#0B3038</color>
+    <color name="mini_muted">#48626A</color>
+    <color name="mini_line">#D6E0E1</color>
+    <color name="mini_accent">#0B6863</color>
+    <color name="mini_accent_ink">#FFFFFF</color>
+    <color name="mini_soft">#DCEAE7</color>
+    <color name="mini_warn">#96430E</color>
+    <color name="mini_error">#96430E</color>
+</resources>

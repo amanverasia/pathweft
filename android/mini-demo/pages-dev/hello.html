@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
+<title>Hello over Pathweft</title>
+<meta name="description" content="A small page that came over Bluetooth from one phone to another.">
+<style>
+:root{color-scheme:light dark;--bg:#f6f1e7;--fg:#1b1b1b;--acc:#1f5f4a;--mut:#555}
+@media (prefers-color-scheme:dark){:root{--bg:#15181c;--fg:#f2f2f2;--acc:#7bd88f;--mut:#c0c8d0}}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;min-height:100vh}
+body{
+  background:var(--bg);color:var(--fg);display:flex;align-items:center;
+  justify-content:center;padding:24px 18px;text-align:center;
+  font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+}
+main{max-width:430px;display:flex;flex-direction:column;gap:22px;align-items:center}
+h1{margin:0;font-size:clamp(32px,10vw,48px);line-height:1.12;font-weight:800;letter-spacing:-.01em}
+.from{margin:0;font-size:clamp(22px,6vw,30px);line-height:1.25;color:var(--mut);overflow-wrap:anywhere}
+.from strong{color:var(--acc);font-weight:800}
+.dot{width:64px;height:8px;border-radius:4px;background:var(--acc)}
+.foot{margin:0;font-size:15px;color:var(--mut);letter-spacing:.04em;text-transform:uppercase}
+</style>
+</head>
+<body>
+<main>
+  <div class="dot" aria-hidden="true"></div>
+  <h1>This page came over Bluetooth</h1>
+  <p class="from">from <strong id="name">&hellip;</strong></p>
+  <p class="foot">Pathweft &middot; no internet needed</p>
+</main>
+<script>
+(async function(){
+  const el=document.getElementById('name');
+  const P=window.pathweft;
+  if(!P){el.textContent='a nearby phone';return;}
+  try{
+    const c=await P.context()||{};
+    const pick=c.starter?c.me:c.peer;
+    const n=pick&&typeof pick.alias==='string'?pick.alias.trim().slice(0,40):'';
+    el.textContent=n||'a nearby phone';
+  }catch(e){el.textContent='a nearby phone';}
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
+<title>Poll</title>
+<meta name="description" content="Ask two phones.">
+<style>
+:root{color-scheme:light dark;--l:light-dark(#ccc,#444);--r:light-dark(#9d8,#365)}
+body{font:17px/1.3 system-ui,sans-serif;display:flex;justify-content:center}
+main,main>div{display:flex;flex-direction:column;gap:10px;width:100%;max-width:430px}
+p,h2{margin:0}
+p{color:GrayText;text-align:center}
+h2{font-size:25px;overflow-wrap:anywhere}
+textarea,button{min-height:50px;padding:10px;border-radius:10px;font:inherit}
+button{border:0;background:#254;color:#fff;font-weight:700}
+#r>div{padding:12px;border-radius:10px;font-weight:700;overflow-wrap:anywhere}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+  <p id="s"></p>
+  <div id="f" hidden>
+    <textarea id="q" rows="6" placeholder="Question&#10;Answer 1&#10;Answer 2"></textarea>
+    <button id="k">Ask</button>
+  </div>
+  <div id="v" hidden>
+    <h2 id="h"></h2>
+    <div id="r"></div>
+    <button id="g" hidden>Ask again</button>
+  </div>
+</main>
+<script id="engine">
+/* Rebuild the poll from posted entries; reject untrusted shapes. */
+function pd(x){
+  if(typeof x==='string')try{if(x.length>500)throw 0;x=JSON.parse(x)}catch(e){return 0}
+  return x&&typeof x==='object'&&!Array.isArray(x)?x:0;
+}
+function pollRebuild(es){
+  const I=Number.isInteger,l=[];
+  if(Array.isArray(es))for(const e of es){
+    if(!e||typeof e!=='object')continue;
+    const d=pd(e.data);if(!d)continue;
+    l.push([d,!!e.mine]);
+  }
+  let r=0,q=null,a=null,k='';
+  for(const [d] of l){
+    if(d.t!=='q'||!I(d.r)||d.r<1||d.r>9999||typeof d.s!=='string'||d.s.length>380)continue;
+    const L=d.s.split('\n').map(x=>x.trim()).filter(Boolean);
+    if(L.length<3||L.length>5||L[0].length>120||L.slice(1).some(x=>x.length>40))continue;
+    if(!q||d.r>r||(d.r===r&&d.s<k)){r=d.r;q=L[0];a=L.slice(1);k=d.s}
+  }
+  const v=[99,99];
+  if(a)for(const [d,m] of l)if(d.t==='v'&&d.r===r&&I(d.i)&&d.i>=0&&d.i<a.length&&d.i<v[m?1:0])v[m?1:0]=d.i;
+  return {r,q,a,mine:v[1]===99?-1:v[1],peer:v[0]===99?-1:v[0]};
+}
+</script>
+<script>
+(async()=>{
+  const $=i=>document.getElementById(i),P=window.pathweft;
+  if(!P){$('s').textContent='Use Pathweft';return}
+  let c={};try{c=await P.context()||{}}catch(e){}
+  const peer=String(c.peer&&c.peer.alias||'Other').slice(0,40),starter=!!c.starter;
+  const E=(t,x)=>{const e=document.createElement(t);if(x!=null)e.textContent=x;return e};
+  let st=pollRebuild([]),form=0,ds=null,fresh=true;
+
+  function render(){
+    if(starter&&(form||!st.q)){$('f').hidden=0;$('v').hidden=1;$('s').textContent='Question + 2–4 answers.';return}
+    if(!st.a){$('f').hidden=1;$('v').hidden=1;$('s').textContent='Waiting for '+peer+'…';return}
+    $('f').hidden=1;$('v').hidden=0;$('s').textContent=st.mine<0?'':st.peer>=0?'Both answered.':(fresh&&ds&&ds.waiting===0?'Vote delivered. Waiting for the other phone…':'Waiting for the other phone…');
+    $('h').textContent=st.q;
+    const r=$('r');r.textContent='';
+    const tot=(st.mine>=0)+(st.peer>=0);
+    for(let i=0;i<st.a.length;i++){
+      if(st.mine<0){
+        const b=E('button',st.a[i]);b.onclick=()=>vote(i);r.appendChild(b);
+      }else{
+        const k=(st.mine===i)+(st.peer===i),pc=Math.round(k*100/tot);
+        const row=E('div',st.a[i]+(st.mine===i?' ✓':'')+' '+k+'/'+tot+' '+pc+'%');
+        row.style.background='linear-gradient(90deg,var(--r) '+pc+'%,var(--l) 0)';
+        r.appendChild(row);
+      }
+    }
+    $('g').hidden=!starter;
+  }
+  async function ref(){
+    try{st=pollRebuild(await P.list())}catch(e){}
+    render();
+  }
+  async function send(o){
+    fresh=false;
+    try{await P.post(o)}catch(e){}
+    await ref();
+  }
+  function vote(i){
+    if(st.mine>=0||!st.a||!st.a[i])return;
+    send({t:'v',r:st.r,i});
+  }
+  $('k').onclick=()=>{
+    const L=$('q').value.split('\n').map(x=>x.trim()).filter(Boolean);
+    if(L.length<3||L.length>5){$('s').textContent='Question + 2–4 answers.';return}
+    const o={t:'q',r:(st.r||0)+1,s:L.join('\n')};
+    if(new TextEncoder().encode(JSON.stringify(o)).length>380){$('s').textContent='Too long.';return}
+    form=0;$('q').value='';send(o);
+  };
+  $('g').onclick=()=>{if(starter){form=1;$('q').value='';render()}};
+  P.onPost(ref);
+  P.onState(s=>{if(s&&typeof s==='object'){ds=s;fresh=true;if(st)render();}});
+  ref();
+})();
+</script>
+</body>
+</html>

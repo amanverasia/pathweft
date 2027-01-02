@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
+<title>Trek kit</title>
+<meta name="description" content="Shared packing list for a trek.">
+<style>
+:root{color-scheme:light dark;--acc:#254f43;--card:light-dark(#fff,#242a2f);--line:light-dark(#d4dadf,#3a444c)}
+*{box-sizing:border-box}
+body{margin:0;font:16px/1.25 system-ui,sans-serif;display:flex;justify-content:center;background:Canvas;color:CanvasText}
+main{width:min(96vw,430px);padding:8px 0 18px;display:flex;flex-direction:column;gap:9px}
+h1{margin:0;font-size:24px;font-weight:800;text-align:center}
+#s{margin:0;font-size:15px;color:GrayText;text-align:center;overflow-wrap:anywhere}
+.form{display:flex;gap:6px}
+#n{font:inherit;min-height:48px;padding:8px 10px;border-radius:10px;border:1px solid GrayText;background:Canvas;color:CanvasText;flex:1 1 0;min-width:0}
+button{appearance:none;border:0;border-radius:10px;font:700 16px system-ui;min-height:48px;padding:8px 12px;background:var(--acc);color:#fff;cursor:pointer}
+#add{flex:0 1 auto;white-space:nowrap}
+#err{margin:0;min-height:18px;font-size:14px;color:#c62828;text-align:center}
+#list{display:flex;flex-direction:column;gap:8px}
+.item{padding:10px;border-radius:12px;background:var(--card);border:1px solid var(--line);display:flex;flex-direction:column;gap:7px}
+.item.packed{border-color:var(--acc)}
+.top{display:flex;align-items:center;gap:8px}
+.nm{margin:0;font-size:19px;font-weight:700;flex:1 1 0;min-width:0;overflow-wrap:anywhere}
+.item.packed .nm{text-decoration:line-through}
+.pk{flex:0 0 auto;min-width:96px;min-height:48px;background:light-dark(#eef1f3,#2c343a);color:CanvasText;border:1px solid var(--line)}
+.pk.on{background:#2e7d32;color:#fff;border-color:#2e7d32}
+.br{margin:0;font-size:15px;color:GrayText;overflow-wrap:anywhere}
+.br.mine{color:CanvasText;font-weight:700}
+.cl{width:100%;min-height:50px;background:light-dark(#e3f0ea,#1f3a32);color:light-dark(#123,#dff5e9);border:1px solid var(--acc)}
+.cl.on{background:var(--acc);color:#fff}
+.empty{margin:6px 0;text-align:center;color:GrayText}
+</style>
+</head>
+<body>
+<main>
+  <h1>Trek kit</h1>
+  <p id="s"></p>
+  <div class="form">
+    <input id="n" type="text" maxlength="40" placeholder="Add an item" autocomplete="off" aria-label="New item">
+    <button id="add">Add</button>
+  </div>
+  <p id="err" role="status"></p>
+  <div id="list"></div>
+</main>
+<script id="engine">
+/* Shared trek packing list from the set of entries.
+   Add item: {t:'i', k, n} (entry id is the item id).
+   Bring it / give back: {t:'c', k, r: itemId, v: 1|0}; actions sorted by
+   (k, from.id, id), a claim takes the item and the holder's release clears it,
+   so two claims at the same moment end with the same holder on every phone.
+   Packed: {t:'p', k, r: itemId, v: 1|0}; latest action per item wins. */
+const TREK_BASE=[['b:tent','Tent'],['b:stove','Stove'],['b:water','Water filter'],['b:firstaid','First-aid kit'],['b:torch','Torch'],['b:rope','Rope']];
+function trekRebuild(es){
+  const I=Number.isInteger,L=[];
+  if(Array.isArray(es))for(const e of es){
+    const d=e&&e.data;
+    if(!d||typeof d!=='object'||Array.isArray(d))continue;
+    const f=e.from||{},fi=typeof f.id==='string'?f.id.slice(0,80):'',al=typeof f.alias==='string'?f.alias.trim().slice(0,40):'';
+    if(!fi||!I(d.k)||d.k<1||d.k>1e9)continue;
+    const id=typeof e.id==='string'?e.id.slice(0,120):'';
+    if(d.t==='i'){
+      if(!id||typeof d.n!=='string')continue;
+      const n=d.n.trim().slice(0,40);
+      if(!n)continue;
+      L.push({t:'i',k:d.k,fi,al,id,n});
+    }else if(d.t==='c'||d.t==='p'){
+      if(!id||typeof d.r!=='string'||!d.r||d.r.length>120||(d.v!==0&&d.v!==1))continue;
+      L.push({t:d.t,k:d.k,fi,al,id,r:d.r,v:d.v});
+    }
+  }
+  L.sort((x,y)=>x.k-y.k||(x.fi>y.fi)-(x.fi<y.fi)||(x.id>y.id)-(x.id<y.id));
+  let mk=0;
+  const nm={},items=[],map=new Map();
+  for(const [id,name] of TREK_BASE){const it={id,name,builtin:1,packed:0,by:'',_k:0};items.push(it);map.set(id,it)}
+  for(const x of L){
+    if(x.k>mk)mk=x.k;
+    if(x.al&&!nm[x.fi])nm[x.fi]=x.al;
+  }
+  for(const x of L){
+    if(x.t==='i'&&!map.has(x.id)){const it={id:x.id,name:x.n,builtin:0,packed:0,by:'',_k:x.k};items.push(it);map.set(x.id,it)}
+  }
+  const owner={},packed={};
+  for(const x of L){
+    if(!map.has(x.r))continue;
+    if(x.t==='c'){
+      if(x.v===1)owner[x.r]=x.fi;
+      else if(owner[x.r]===x.fi)delete owner[x.r];
+    }else packed[x.r]=x.v;
+  }
+  for(const it of items){
+    it.by=owner[it.id]||'';
+    it.packed=packed[it.id]?1:0;
+    delete it._k;
+  }
+  return {mk,items,nm};
+}
+</script>
+<script>
+(async function(){
+  const $=i=>document.getElementById(i),P=window.pathweft;
+  if(!P){$('s').textContent='Use Pathweft';return}
+  let c={};try{c=await P.context()||{}}catch(e){}
+  const meId=c.me&&c.me.id||'',meAl=c.me&&c.me.alias?String(c.me.alias).trim().slice(0,40):'';
+  const names={};
+  if(Array.isArray(c.peers))for(const p of c.peers)if(p&&p.id&&p.alias)names[p.id]=String(p.alias).trim().slice(0,40);
+  if(meId&&meAl)names[meId]=meAl;
+  let st=trekRebuild([]);
+  const nm=id=>names[id]||st.nm[id]||'Someone';
+  function el(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e}
+  function render(){
+    const packed=st.items.filter(i=>i.packed).length,taken=st.items.filter(i=>i.by).length;
+    $('s').textContent=packed+' of '+st.items.length+' packed · '+taken+' claimed';
+    const list=$('list');list.textContent='';
+    for(const it of st.items){
+      const card=el('div','item'+(it.packed?' packed':''));
+      const top=el('div','top');
+      top.appendChild(el('p','nm',it.name));
+      const pk=el('button','pk'+(it.packed?' on':''),it.packed?'✓ Packed':'Packed');
+      pk.setAttribute('aria-pressed',it.packed?'true':'false');
+      pk.onclick=()=>pack(it);
+      top.appendChild(pk);
+      card.appendChild(top);
+      const mine=!!it.by&&it.by===meId;
+      if(it.by){
+        const br=el('p','br'+(mine?' mine':''),mine?(meAl||'You')+' bring'+(meAl?'s':'')+' it':nm(it.by)+' brings it');
+        card.appendChild(br);
+      }else{
+        card.appendChild(el('p','br','No one yet'));
+      }
+      if(!it.by||mine){
+        const cl=el('button','cl'+(mine?' on':''),mine?'Give it back':'I bring it');
+        cl.onclick=()=>claim(it,mine?0:1);
+        card.appendChild(cl);
+      }
+      list.appendChild(card);
+    }
+  }
+  async function ref(){try{st=trekRebuild(await P.list())}catch(e){}render()}
+  async function send(o){
+    try{await P.post(o)}catch(e){$('err').textContent='Could not post.';return}
+    await ref();
+  }
+  function claim(it,v){send({t:'c',k:st.mk+1,r:it.id,v})}
+  function pack(it){send({t:'p',k:st.mk+1,r:it.id,v:it.packed?0:1})}
+  function add(){
+    const s=$('n').value.trim();
+    if(!s){$('err').textContent='Type an item first.';return}
+    if(s.length>40){$('err').textContent='Up to 40 characters.';return}
+    const o={t:'i',k:st.mk+1,n:s};
+    if(new TextEncoder().encode(JSON.stringify(o)).length>380){$('err').textContent='Name is too long.';return}
+    $('err').textContent='';$('n').value='';send(o);
+  }
+  $('add').onclick=add;
+  $('n').addEventListener('keydown',e=>{if(e.key==='Enter')add()});
+  P.onPost(()=>ref());
+  await ref();
+})();
+</script>
+</body>
+</html>

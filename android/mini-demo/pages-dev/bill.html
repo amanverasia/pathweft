@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
+<title>Split the bill</title>
+<meta name="description" content="Split a bill equally with the phones around you.">
+<style>
+:root{color-scheme:light dark}
+body{margin:0;font:16px/1.25 system-ui,sans-serif;display:flex;justify-content:center}
+main{width:min(96vw,430px);padding:8px 0 16px;display:flex;flex-direction:column;gap:8px}
+h1{margin:0;font-size:24px;text-align:center}
+p{margin:0}
+#who,#tot,#mine{font-size:15px;color:GrayText;text-align:center;overflow-wrap:anywhere}
+input,select{font:inherit;min-height:48px;padding:6px 10px;border-radius:10px;border:1px solid GrayText;background:Canvas;color:CanvasText;min-width:0}
+.row{display:flex;gap:8px}
+.row input{flex:1 1 0}
+button{appearance:none;border:0;border-radius:10px;font:800 19px system-ui;min-height:50px;padding:8px 14px;background:#254;color:#fff}
+#ap{white-space:nowrap}
+#add{width:100%;min-height:58px;font-size:22px}
+#err{margin:0;font-size:15px;color:#c62828;text-align:center;min-height:18px}
+#tot{font-size:18px;color:CanvasText;font-weight:700}
+#res{display:flex;flex-direction:column;gap:6px}
+.pay{padding:10px 12px;border-radius:10px;background:light-dark(#e0f0e6,#1e3a2c);font-size:21px;font-weight:800;overflow-wrap:anywhere}
+.pay.you{background:light-dark(#ffd54f,#8a6d00);color:light-dark(#111,#fff)}
+.bill{display:flex;align-items:center;gap:8px;border-bottom:1px solid light-dark(#ccc,#444);padding:4px 0}
+.bill span{flex:1 1 0;font-size:16px;overflow-wrap:anywhere}
+.del{background:#b3261e;font-size:16px;min-height:46px;padding:6px 12px}
+</style>
+</head>
+<body>
+<main>
+  <h1>Split the bill</h1>
+  <p id="who"></p>
+  <select id="pay" aria-label="Who paid"></select>
+  <div class="row">
+    <input id="am" type="text" inputmode="decimal" maxlength="10" placeholder="₹ amount" autocomplete="off">
+    <input id="wh" type="text" maxlength="40" placeholder="for what" autocomplete="off">
+  </div>
+  <button id="add">Add bill</button>
+  <p id="err"></p>
+  <div class="row">
+    <input id="nn" type="text" maxlength="30" placeholder="Person without phone" autocomplete="off">
+    <button id="ap">Add person</button>
+  </div>
+  <p id="tot"></p>
+  <div id="res"></div>
+  <p id="mine"></p>
+  <div id="bills"></div>
+</main>
+<script id="engine">
+/* Equal split bill from the set of entries (whole paise internally).
+   Join: {t:'j', k}. Add phone-less person: {t:'a', k, n}.
+   Expense: {t:'e', k, p:payerId, a:paise, n:desc}. Delete own: {t:'x', k, r:entryId}.
+   Sorted by counter, from.id, id; settlement by greedy largest debtor/creditor. */
+function billRebuild(es,meId){
+  const I=Number.isInteger,L=[];
+  if(Array.isArray(es))for(const e of es){
+    const d=e&&e.data;
+    if(!d||typeof d!=='object'||Array.isArray(d))continue;
+    const f=e.from||{},fi=typeof f.id==='string'?f.id.slice(0,80):'',al=typeof f.alias==='string'?f.alias.trim().slice(0,40):'';
+    if(!fi||!I(d.k)||d.k<1)continue;
+    const id=typeof e.id==='string'?e.id.slice(0,120):'';
+    if(d.t==='j')L.push({t:'j',k:d.k,fi,al,id});
+    else if(d.t==='a'){
+      if(typeof d.n!=='string')continue;
+      const n=d.n.trim().slice(0,30);
+      if(n)L.push({t:'a',k:d.k,fi,al,id,n});
+    }else if(d.t==='e'){
+      if(!id||typeof d.p!=='string'||!d.p||d.p.length>120||!I(d.a)||d.a<1||d.a>1e9)continue;
+      L.push({t:'e',k:d.k,fi,al,id,p:d.p.slice(0,120),a:d.a,n:typeof d.n==='string'?d.n.trim().slice(0,40):''});
+    }else if(d.t==='x'){
+      if(!id||typeof d.r!=='string'||!d.r||d.r.length>120)continue;
+      L.push({t:'x',k:d.k,fi,al,id,r:d.r});
+    }
+  }
+  L.sort((x,y)=>x.k-y.k||(x.fi>y.fi)-(x.fi<y.fi)||(x.id>y.id)-(x.id<y.id));
+  let mk=0;const nm={},off={},mem={},ex=new Map();
+  for(const x of L){
+    if(x.k>mk)mk=x.k;
+    if(x.al)nm[x.fi]=x.al;
+    mem[x.fi]=1;
+    if(x.t==='a')off['o:'+x.n.toLowerCase()]=x.n;
+  }
+  for(const x of L){
+    if(x.t==='e'){if(!ex.has(x.id))ex.set(x.id,{id:x.id,from:x.fi,payer:x.p,a:x.a,desc:x.n})}
+    else if(x.t==='x'){const z=ex.get(x.r);if(z&&z.from===x.fi)ex.delete(x.r)}
+  }
+  const people=[];
+  for(const id of Object.keys(mem).sort())people.push({id,name:nm[id]||id.slice(0,8),off:0});
+  for(const id of Object.keys(off).sort())people.push({id,name:off[id],off:1});
+  const ids=new Set(people.map(p=>p.id));
+  const expenses=[...ex.values()].filter(z=>ids.has(z.payer)).sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);
+  const paid={},share={},bal={};
+  for(const p of people){paid[p.id]=0;bal[p.id]=0}
+  let total=0;
+  for(const z of expenses){paid[z.payer]+=z.a;total+=z.a}
+  const N=people.length,base=N?Math.floor(total/N):0,rem=N?total%N:0;
+  people.forEach((p,i)=>{share[p.id]=base+(i<rem?1:0);bal[p.id]=paid[p.id]-share[p.id]});
+  const srt=a=>a.sort((x,y)=>y.a-x.a||(x.id<y.id?-1:x.id>y.id?1:0));
+  const debt=people.filter(p=>bal[p.id]<0).map(p=>({id:p.id,a:-bal[p.id]})),cred=people.filter(p=>bal[p.id]>0).map(p=>({id:p.id,a:bal[p.id]}));
+  srt(debt);srt(cred);
+  const pays=[];
+  while(debt.length&&cred.length){
+    const d=debt[0],c=cred[0],m=Math.min(d.a,c.a);
+    pays.push({from:d.id,to:c.id,a:m});
+    d.a-=m;c.a-=m;
+    if(!d.a)debt.shift();
+    if(!c.a)cred.shift();
+    srt(debt);srt(cred);
+  }
+  pays.sort((x,y)=>(x.from<y.from?-1:x.from>y.from?1:0)||(x.to<y.to?-1:x.to>y.to?1:0));
+  return {mk,people,expenses,paid,share,bal,pays,total,nm,off};
+}
+</script>
+<script>
+(async function(){
+  const $=i=>document.getElementById(i),P=window.pathweft;
+  let c={};try{c=await P.context()||{}}catch(e){}
+  const meId=c.me&&c.me.id||'',meAlias=c.me&&c.me.alias?String(c.me.alias).slice(0,40):'';
+  let st=billRebuild([],meId),joinTries=0;
+  const R=p=>'₹'+(p/100).toFixed(2).replace(/\.00$/,'');
+  const nm=id=>st.nm[id]||st.off[id]||(id===meId&&meAlias)||id.slice(0,8);
+  function tick(cls,text){const d=document.createElement('div');d.className=cls;d.textContent=text;return d}
+  function fillPay(){
+    const sel=$('pay'),cur=sel.value||meId,opts=st.people.slice();
+    if(meId&&!opts.some(p=>p.id===meId))opts.unshift({id:meId,name:meAlias||'You',off:0});
+    sel.textContent='';
+    for(const p of opts){
+      const o=document.createElement('option');
+      o.value=p.id;o.textContent=p.name+(p.id===meId?' (you)':'');
+      sel.appendChild(o);
+    }
+    sel.value=opts.some(p=>p.id===cur)?cur:(meId||(opts[0]&&opts[0].id)||'');
+  }
+  function render(){
+    fillPay();
+    $('who').textContent=st.people.length?st.people.map(p=>p.name).join(', ')+' · '+st.people.length+' share equally':'…';
+    const tot=$('tot'),res=$('res'),mine=$('mine'),bills=$('bills');
+    res.textContent='';bills.textContent='';
+    if(!st.expenses.length){tot.textContent='';mine.textContent='';res.appendChild(tick('pay','No bills yet.'));}
+    else{
+      tot.textContent='Total '+R(st.total)+' · your share '+R(st.share[meId]||0);
+      mine.textContent='You paid '+R(st.paid[meId]||0);
+      if(!st.pays.length)res.appendChild(tick('pay','All settled up.'));
+      for(const p of st.pays){
+        const you=p.from===meId||p.to===meId;
+        res.appendChild(tick('pay'+(you?' you':''),nm(p.from)+' pays '+nm(p.to)+' '+R(p.a)));
+      }
+    }
+    for(const z of st.expenses){
+      const row=tick('bill','');
+      const s=document.createElement('span');
+      s.textContent=R(z.a)+' · '+(z.desc||'Bill')+' · '+nm(z.payer)+' paid';
+      row.appendChild(s);
+      if(z.from===meId){
+        const b=document.createElement('button');
+        b.className='del';b.textContent='Delete';b.dataset.id=z.id;
+        row.appendChild(b);
+      }
+      bills.appendChild(row);
+    }
+  }
+  async function ref(){try{st=billRebuild(await P.list(),meId)}catch(e){}render()}
+  async function send(o){try{await P.post(o)}catch(e){}await ref()}
+  function paise(s){
+    const m=/^\s*(\d{1,7})(?:\.(\d{1,2}))?\s*$/.exec(s);
+    if(!m)return 0;
+    const p=parseInt(m[1],10)*100+parseInt(((m[2]||'')+'00').slice(0,2),10);
+    return p>0&&p<=1e9?p:0;
+  }
+  $('add').onclick=()=>{
+    const a=paise($('am').value);
+    if(!a){$('err').textContent='Enter rupees, like 250 or 199.50';return}
+    const p=$('pay').value||meId;
+    if(!p){$('err').textContent='Add a person first';return}
+    $('err').textContent='';
+    const d=$('wh').value.trim().slice(0,40)||'Bill';
+    $('am').value='';$('wh').value='';
+    send({t:'e',k:st.mk+1,p,a,n:d});
+  };
+  $('ap').onclick=()=>{
+    const n=$('nn').value.trim().slice(0,30);
+    if(!n)return;
+    $('nn').value='';
+    send({t:'a',k:st.mk+1,n});
+  };
+  $('bills').onclick=e=>{
+    const b=e.target&&e.target.closest?e.target.closest('button[data-id]'):null;
+    if(b)send({t:'x',k:st.mk+1,r:b.dataset.id});
+  };
+  P.onPost(()=>ref());
+  await ref();
+  if(meId&&!st.people.some(p=>p.id===meId)){await send({t:'j',k:st.mk+1});joinTries=2}
+  setInterval(()=>{
+    if(!joinTries)return;
+    joinTries--;send({t:'j',k:st.mk+1});
+  },2500);
+})();
+</script>
+</body>
+</html>

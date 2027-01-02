@@ -1,0 +1,34 @@
+<resources>
+    <item name="mini_tab_setup" type="id" />
+    <item name="mini_tab_pages" type="id" />
+    <item name="mini_tab_incoming" type="id" />
+    <item name="mini_setup_status" type="id" />
+    <item name="mini_request_access" type="id" />
+    <item name="mini_open_pathweft" type="id" />
+    <item name="mini_refresh" type="id" />
+    <item name="mini_contacts_list" type="id" />
+    <item name="mini_pages_list" type="id" />
+    <item name="mini_editor_button" type="id" />
+    <item name="mini_editor_title" type="id" />
+    <item name="mini_editor_text" type="id" />
+    <item name="mini_editor_save" type="id" />
+    <item name="mini_transfer_list" type="id" />
+    <item name="mini_page_webview" type="id" />
+    <item name="mini_page_whose" type="id" />
+    <item name="mini_page_back" type="id" />
+    <item name="mini_notice" type="id" />
+    <item name="mini_page_notice" type="id" />
+    <item name="mini_my_name_input" type="id" />
+    <item name="mini_my_name_save" type="id" />
+    <item name="mini_editor_colour" type="id" />
+    <item name="mini_editor_html" type="id" />
+    <item name="mini_editor_pick" type="id" />
+    <item name="mini_editor_size" type="id" />
+    <item name="mini_editor_error" type="id" />
+    <item name="mini_editor_cancel" type="id" />
+    <item name="mini_contact_alias_input" type="id" />
+    <item name="mini_contact_alias_save" type="id" />
+    <item name="mini_find_people" type="id" />
+    <item name="mini_unnamed_contacts" type="id" />
+    <item name="table_unnamed_contacts" type="id" />
+</resources>

@@ -16,3 +16,8 @@ if (providers.gradleProperty("pathweftPocChat").isPresent) {
 if (providers.gradleProperty("pathweftAppLibrary").isPresent) {
     include(":app-library")
 }
+if (providers.gradleProperty("pathweftMiniDemo").isPresent) {
+    include(":mini-demo")
+    // mini-demo is built on the library, so the library comes with it.
+    include(":app-library")
+}
