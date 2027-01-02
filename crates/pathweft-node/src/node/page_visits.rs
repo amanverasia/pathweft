@@ -21,6 +21,45 @@ const AUTHOR_AHEAD_PAGES_PER_HOUR: usize = 8;
 const AUTHOR_WINDOW: Duration = Duration::from_secs(3600);
 const VISITOR_UNANSWERED_ASKS_PER_DAY: usize = 4;
 const VISITOR_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+/// Growing waits when the internet session is not ready for loading ahead, then every 60 s.
+const AHEAD_RETRY_WAITS_MS: [u64; 4] = [5_000, 15_000, 30_000, 60_000];
+
+/// One pending loading-ahead retry for the whole node (never one per contact, never two at once).
+#[derive(Default)]
+pub(super) struct PageAheadAgain {
+    running: bool,
+    pending: bool,
+    due_ms: u64,
+    backoff_step: u32,
+    task_gen: u64,
+    last_served: Option<NodeId>,
+}
+
+/// What one loading-ahead contact check, or one pass over all contacts, still waits for.
+#[derive(Default, Clone, Copy)]
+struct AheadWait {
+    /// At least one contact has a candidate but the internet session is not ready.
+    not_ready: bool,
+    /// At least one contact has a candidate but the 30 s internet gap is not over.
+    gap: bool,
+}
+
+impl AheadWait {
+    fn merge(&mut self, other: Self) {
+        self.not_ready |= other.not_ready;
+        self.gap |= other.gap;
+    }
+}
+
+#[cfg(test)]
+struct AheadTimerLiveGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+#[cfg(test)]
+impl Drop for AheadTimerLiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// What the author may answer with for one page ask (docs/names-and-visits V).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -234,6 +273,34 @@ impl State {
     fn page_ahead_pending_done(&self) {
         if self.page_ahead_pending.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.page_ahead_idle.notify_waiters();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn page_ahead_timer_state_for_test(&self) -> (bool, bool, u64) {
+        let timer = self.page_ahead_again.lock().unwrap();
+        (timer.running, timer.pending, timer.due_ms)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn page_ahead_timer_live_for_test(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+        Arc::clone(&self.page_ahead_timer_live)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn page_ahead_timer_max_live_for_test(&self) -> usize {
+        self.page_ahead_timer_max_live.load(Ordering::SeqCst)
+    }
+
+    /// Tests only: the page clock moved, so wake the retry timer if it is now due.
+    #[cfg(test)]
+    pub(super) fn page_ahead_clock_advanced(&self) {
+        let notify = {
+            let timer = self.page_ahead_again.lock().unwrap();
+            timer.running && timer.pending && timer.due_ms <= self.page_now_ms()
+        };
+        if notify {
+            self.page_ahead_again_wake.notify_one();
         }
     }
 
@@ -629,8 +696,220 @@ impl State {
         })
     }
 
-    /// Start one loading-ahead pass for `contact` in the background.
-    pub(super) fn page_ahead_spawn_contact(&self, contact: NodeId) {
+    fn page_ahead_note_sent(&self, contact: NodeId) {
+        self.page_ahead_again.lock().unwrap().last_served = Some(contact);
+    }
+
+    /// Contacts ordered from just after the last one served, so several waiting contacts go round.
+    fn page_ahead_contacts_in_turn(&self) -> Vec<NodeId> {
+        let mut contacts = self.contact_ids();
+        contacts.sort_unstable();
+        let last = self.page_ahead_again.lock().unwrap().last_served;
+        let len = contacts.len();
+        if let Some(last) = last
+            && let Some(pos) = contacts.iter().position(|contact| *contact == last)
+            && len > 0
+        {
+            contacts.rotate_left((pos + 1) % len);
+        }
+        contacts
+    }
+
+    /// Cancel any pending loading-ahead retry (phone left unmetered Wi-Fi, or nothing left).
+    fn page_ahead_cancel_again(&self) {
+        let notify = {
+            let mut timer = self.page_ahead_again.lock().unwrap();
+            let had = timer.pending;
+            timer.pending = false;
+            timer.due_ms = 0;
+            timer.backoff_step = 0;
+            had
+        };
+        if notify {
+            self.page_ahead_again_wake.notify_one();
+        }
+    }
+
+    /// An internet session was just installed: start one normal pass over all contacts when
+    /// this phone is on unmetered Wi-Fi, whether or not a retry was pending.
+    pub(super) fn page_ahead_session_ready(&self) {
+        if self.links.is_shutting_down() || !self.page_on_unmetered_wifi() {
+            return;
+        }
+        self.page_ahead_spawn_all();
+    }
+
+    /// Remember what a finished pass still waits for, or stop the timer when nothing does.
+    fn page_ahead_after_pass(self: &Arc<Self>, wait: AheadWait, now: u64, internet_due: u64) {
+        if !self.page_on_unmetered_wifi() || (!wait.gap && !wait.not_ready) {
+            self.page_ahead_cancel_again();
+            return;
+        }
+        let mut notify = false;
+        let mut spawn = false;
+        {
+            let mut timer = self.page_ahead_again.lock().unwrap();
+            let due_not_ready = if wait.not_ready {
+                let index = (timer.backoff_step as usize).min(AHEAD_RETRY_WAITS_MS.len() - 1);
+                timer.backoff_step = timer.backoff_step.saturating_add(1);
+                Some(now.saturating_add(AHEAD_RETRY_WAITS_MS[index]))
+            } else {
+                timer.backoff_step = 0;
+                None
+            };
+            let due_gap = if wait.gap {
+                let due = if internet_due == 0 { now } else { internet_due };
+                Some(due.max(now))
+            } else {
+                None
+            };
+            let due = match (due_gap, due_not_ready) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            match due {
+                Some(due) => {
+                    let changed = !timer.pending || timer.due_ms != due;
+                    timer.pending = true;
+                    timer.due_ms = due;
+                    notify |= changed;
+                    spawn = !timer.running;
+                }
+                None => {
+                    timer.pending = false;
+                    timer.due_ms = 0;
+                    timer.backoff_step = 0;
+                    notify = true;
+                }
+            }
+        }
+        if spawn {
+            self.page_ahead_ensure_task();
+        }
+        if notify {
+            self.page_ahead_again_wake.notify_one();
+        }
+    }
+
+    /// Start the one pending retry timer task if it is not running.
+    fn page_ahead_ensure_task(self: &Arc<Self>) {
+        if self.links.is_shutting_down() {
+            return;
+        }
+        let task_gen = {
+            let mut timer = self.page_ahead_again.lock().unwrap();
+            if timer.running || !timer.pending {
+                return;
+            }
+            timer.running = true;
+            timer.task_gen = timer.task_gen.wrapping_add(1);
+            timer.task_gen
+        };
+        let Some(state) = self.pages_self.get().and_then(std::sync::Weak::upgrade) else {
+            self.page_ahead_again.lock().unwrap().running = false;
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            state.page_ahead_again.lock().unwrap().running = false;
+            return;
+        };
+        let weak = Arc::downgrade(&state);
+        let wake = Arc::clone(&state.page_ahead_again_wake);
+        let mut shutdown = state.links.shutdown_receiver();
+        #[cfg(test)]
+        let live_guard = {
+            let live = state.page_ahead_timer_live.fetch_add(1, Ordering::SeqCst) + 1;
+            state
+                .page_ahead_timer_max_live
+                .fetch_max(live, Ordering::SeqCst);
+            AheadTimerLiveGuard(Arc::clone(&state.page_ahead_timer_live))
+        };
+        let task = handle.spawn(async move {
+            #[cfg(test)]
+            let mut live_guard = Some(live_guard);
+            loop {
+                if *shutdown.borrow() {
+                    break;
+                }
+                let Some(state) = weak.upgrade() else {
+                    break;
+                };
+                let (run_now, due) = {
+                    let timer = state.page_ahead_again.lock().unwrap();
+                    if timer.task_gen != task_gen
+                        || !timer.running
+                        || !timer.pending
+                        || !state.page_on_unmetered_wifi()
+                        || state.links.is_shutting_down()
+                    {
+                        break;
+                    }
+                    let now = state.page_now_ms();
+                    (timer.due_ms <= now, timer.due_ms)
+                };
+                if run_now {
+                    let state_pass = Arc::clone(&state);
+                    drop(state);
+                    let _guard = state_pass.page_ahead_lock.lock().await;
+                    if *shutdown.borrow() || state_pass.links.is_shutting_down() {
+                        continue;
+                    }
+                    let should_run = {
+                        let timer = state_pass.page_ahead_again.lock().unwrap();
+                        timer.running
+                            && timer.pending
+                            && timer.task_gen == task_gen
+                            && timer.due_ms <= state_pass.page_now_ms()
+                            && state_pass.page_on_unmetered_wifi()
+                    };
+                    if !should_run {
+                        continue;
+                    }
+                    let wait = state_pass.page_ahead_run_all_pass().await;
+                    let now = state_pass.page_now_ms();
+                    let due = if wait.gap {
+                        state_pass.page_ahead_internet_due().await
+                    } else {
+                        0
+                    };
+                    state_pass.page_ahead_after_pass(wait, now, due);
+                    continue;
+                }
+                let now = state.page_now_ms();
+                let wait = Duration::from_millis(due.saturating_sub(now));
+                drop(state);
+                tokio::select! {
+                    biased;
+                    _ = shutdown.changed() => break,
+                    _ = wake.notified() => {}
+                    _ = tokio::time::sleep(wait) => {}
+                }
+            }
+            if let Some(state) = weak.upgrade() {
+                let mut timer = state.page_ahead_again.lock().unwrap();
+                // Drop the live count before releasing `running`, so a new timer can
+                // never overlap this one.
+                #[cfg(test)]
+                drop(live_guard.take());
+                if timer.task_gen == task_gen {
+                    timer.running = false;
+                    timer.pending = false;
+                    timer.due_ms = 0;
+                    timer.backoff_step = 0;
+                }
+            }
+        });
+        state.links.track_task(task);
+    }
+
+    async fn page_ahead_internet_due(&self) -> u64 {
+        self.pages_call(|store| Ok(store.ahead_internet_due_ms()))
+            .await
+            .unwrap_or(0)
+    }
+
+    /// Start one loading-ahead pass in the background (after a list, message or finished page).
+    pub(super) fn page_ahead_spawn_contact(&self, _contact: NodeId) {
         #[cfg(test)]
         if !self.page_ahead_enabled.load(Ordering::Relaxed) {
             return;
@@ -645,7 +924,14 @@ impl State {
         state.page_ahead_pending_add();
         handle.spawn(async move {
             let _guard = state.page_ahead_lock.lock().await;
-            state.page_ahead_run_contact(contact).await;
+            let wait = state.page_ahead_run_all_pass().await;
+            let now = state.page_now_ms();
+            let due = if wait.gap {
+                state.page_ahead_internet_due().await
+            } else {
+                0
+            };
+            state.page_ahead_after_pass(wait, now, due);
             #[cfg(test)]
             state.page_ahead_pending_done();
         });
@@ -669,14 +955,29 @@ impl State {
         state.page_ahead_pending_add();
         handle.spawn(async move {
             let _guard = state.page_ahead_lock.lock().await;
-            for contact in state.contact_ids() {
-                if !state.is_blocked(&contact) {
-                    state.page_ahead_run_contact(contact).await;
-                }
-            }
+            let wait = state.page_ahead_run_all_pass().await;
+            let now = state.page_now_ms();
+            let due = if wait.gap {
+                state.page_ahead_internet_due().await
+            } else {
+                0
+            };
+            state.page_ahead_after_pass(wait, now, due);
             #[cfg(test)]
             state.page_ahead_pending_done();
         });
+    }
+
+    async fn page_ahead_run_all_pass(self: &Arc<Self>) -> AheadWait {
+        let mut wait = AheadWait::default();
+        for contact in self.page_ahead_contacts_in_turn() {
+            if self.is_blocked(&contact) {
+                continue;
+            }
+            let one = self.page_ahead_run_contact(contact).await;
+            wait.merge(one);
+        }
+        wait
     }
 
     pub(super) fn page_ahead_on_network_change(&self, was_unmetered: bool) {
@@ -688,6 +989,8 @@ impl State {
         }
         if !was_unmetered && now {
             self.page_ahead_spawn_all();
+        } else if was_unmetered && !now {
+            self.page_ahead_cancel_again();
         }
     }
 
@@ -753,44 +1056,70 @@ impl State {
         "waiting"
     }
 
-    async fn page_ahead_run_contact(&self, contact: NodeId) {
+    /// Why an internet ahead ask cannot go out now, or `None` when it can. `Absent` and
+    /// `NoRoute` wait for no timer: an installed session starts a pass, and a contact with no
+    /// route is simply not reachable over the internet.
+    async fn page_ahead_internet_wait(&self, contact: NodeId) -> Option<AheadWait> {
+        let mut wait = AheadWait::default();
+        if !self.page_on_unmetered_wifi() {
+            return Some(wait);
+        }
+        match self.internet_direct_answer(contact) {
+            super::internet::InternetDirectAnswer::Absent
+            | super::internet::InternetDirectAnswer::NoRoute => return Some(wait),
+            super::internet::InternetDirectAnswer::NotCurrent => {
+                wait.not_ready = true;
+                return Some(wait);
+            }
+            super::internet::InternetDirectAnswer::Allowed => {}
+        }
+        if !self.internet_send_room(contact) {
+            wait.not_ready = true;
+            return Some(wait);
+        }
+        let now = self.page_now_ms();
+        let ready = self
+            .pages_call(move |store| Ok(store.ahead_internet_ready(now)))
+            .await
+            .unwrap_or(false);
+        if !ready {
+            wait.gap = true;
+        }
+        wait.gap.then_some(wait)
+    }
+
+    async fn page_ahead_run_contact(&self, contact: NodeId) -> AheadWait {
+        let wait = AheadWait::default();
         if self.is_blocked(&contact) {
-            return;
+            return wait;
         }
         let Some(pin) = self.contact(&contact) else {
-            return;
+            return wait;
         };
         let nearby = self.item_nearby(contact, None);
         if !nearby && !self.page_on_unmetered_wifi() {
-            return;
+            return wait;
         }
         if self.visit_owes_answer(contact) {
-            return;
+            return wait;
         }
         if self.page_visit_in_flight_any(contact).await {
-            return;
+            return wait;
         }
         let now = self.page_now_ms();
         let Ok(candidate) = self
             .pages_call(move |store| Ok(store.ahead_candidate(contact, now)))
             .await
         else {
-            return;
+            return wait;
         };
         let Some(candidate) = candidate else {
-            return;
+            return wait;
         };
-        let internet_possible = self.page_on_unmetered_wifi() && self.internet_direct_room(contact);
-        let now = self.page_now_ms();
-        if !nearby {
-            let ready = self
-                .pages_call(move |store| Ok(store.ahead_internet_ready(now)))
-                .await
-                .unwrap_or(false);
-            if !internet_possible || !ready {
-                return;
-            }
+        if !nearby && let Some(wait) = self.page_ahead_internet_wait(contact).await {
+            return wait;
         }
+        let internet_possible = self.page_on_unmetered_wifi() && self.internet_direct_room(contact);
         let now = self.page_now_ms();
         let candidate_for_call = candidate.clone();
         let Ok(Some(AskStartOutcome::Send {
@@ -802,7 +1131,7 @@ impl State {
             .pages_call(move |store| store.begin_ahead_ask(contact, &candidate_for_call, now))
             .await
         else {
-            return;
+            return wait;
         };
         let sent = self
             .send_ahead_ask_to(contact, pin, &label, have, nearby, internet_possible)
@@ -811,6 +1140,14 @@ impl State {
         let _ = self
             .pages_call(move |store| store.record_ahead_ask_sent(contact, asked_ms, sent, now))
             .await;
+        if sent == "waiting" {
+            return self
+                .page_ahead_internet_wait(contact)
+                .await
+                .unwrap_or_default();
+        }
+        self.page_ahead_note_sent(contact);
+        wait
     }
 
     /// After a sealed message from `contact`, repeat the open ask when it is still unanswered,

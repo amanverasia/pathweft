@@ -12,13 +12,15 @@ Pathweft is an open-source network that brings every path between devices togeth
 
 Devices pass sealed messages on for each other and cannot read them. This is always on in the Android app and on by default on computers and relay devices.
 
-## Status (0.3.38)
+## Status (0.3.39)
 
 Pathweft is an active early-stage release for testing. Verified current capabilities are listed separately from future direction below.
 
+- **Android `0.3.39` (test version: by invitation on Google Play, or as an [app file on GitHub](https://github.com/amanverasia/pathweft/releases); needs no Google Play Services; [getting started](docs/getting-started.md)):**
+  - Contacts' pages now load ahead more reliably over Wi-Fi: a phone tries again by itself when Wi-Fi comes back, and with several contacts or pages all of them load one after the other instead of waiting for the contact's next message. Loading ahead still never uses mobile data. No new permissions; the privacy page (2 January 2027) and terms are unchanged (Terms version 6), so nobody is asked to agree again. Checked on virtual phones: update in place from 0.3.38, loading ahead nearby with the author's phone off, and the Wi-Fi return over the internet with the author on mobile data; both phones on Wi-Fi over the internet and real phones were not checked for this version.
+- **Pathweft Mini `0.1.0` (demo app, [app file on GitHub](https://github.com/amanverasia/pathweft/releases/tag/mini-0.1.0)):** a small separate app that shows other apps running on the network: chess, drawing together, a quiz and small pages between phones near each other. It has no internet permission and needs Pathweft 0.3.38 or later. [How to use and build it](docs/mini-demo.md).
 - **Android `0.3.38` (test version: by invitation on Google Play, or as an [app file on GitHub](https://github.com/amanverasia/pathweft/releases); needs no Google Play Services; [getting started](docs/getting-started.md)):**
   - Publishing for contacts and visiting: publish a page for all your contacts from Settings → Pages → Make a page, then Publish, or with Also publish for all my contacts in the editor, or from the three dots on your own page. Every contact can open it from your name on the person's screen under Pages. Stop publishing, New version and Take down work as before, and Your pages in Settings → Pages shows what is published (at most 8). Contacts' phones load pages ahead when they are near each other or both on Wi-Fi, never over mobile data, so a page opens even while the author's phone is off. Both people need 0.3.38. Visiting, and loading ahead near each other, were checked on virtual phones only; loading ahead over the internet is covered by code tests only so far. The privacy page now describes contacts' pages and loading ahead and is dated 2 January 2027; the terms and Terms version 6 are unchanged, so nobody is asked to agree again.
-- **Pathweft Mini `0.1.0` (demo app, [app file on GitHub](https://github.com/amanverasia/pathweft/releases/tag/mini-0.1.0)):** a small separate app that shows other apps running on the network: chess, drawing together, a quiz and small pages between phones near each other. It has no internet permission and needs Pathweft 0.3.38 or later. [How to use and build it](docs/mini-demo.md).
 - **Android `0.3.37` (test version: by invitation on Google Play, or as an [app file on GitHub](https://github.com/amanverasia/pathweft/releases); needs no Google Play Services; [getting started](docs/getting-started.md)):**
   - Pages: you can make a small website without scripts, or choose an HTML file, and send it to a person or a group, nearby and between contacts over the internet (measured on virtual phones only). Both people need 0.3.37. A page opens in Pathweft without internet in a locked viewer: scripts do not run, nothing leaves the phone, and a web link is asked about first. You can pass a page on, send a new version, take it down, report a page and block its author; under your own page you see whether it was delivered. The largest page is 64 KB, and **Settings → Pages** shows the space used, **Delete all pages** and blocked page authors. In a chat the **+** button beside the message field now offers **Photo** and **Page**.
   - The privacy page and terms now describe pages and are dated 4 January 2027; everyone is asked once more to agree (Terms version 6). Chats and contacts stay after the update. The invite-import help no longer names an old invitation rule that was removed.
@@ -55,7 +57,7 @@ Pathweft is an active early-stage release for testing. Verified current capabili
 
 ## Where Pathweft is heading
 
-*Planned direction — not yet built in `0.3.38`.*
+*Planned direction — not yet built in `0.3.39`.*
 
 - **Discover:** finding things and people nearby, building on Nearby.
 - **More apps on one network:** Pathweft stays the shared network service on the device, so that independent community apps (starting with Estudely) can build on it with their own look, larger messages and community rooms.

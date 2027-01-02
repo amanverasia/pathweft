@@ -1348,6 +1348,15 @@ pub(crate) struct State {
     pub(super) pages_rt: Arc<Mutex<pages::PagesRuntime>>,
     /// One loading-ahead pass at a time (node/page_visits.rs).
     page_ahead_lock: tokio::sync::Mutex<()>,
+    /// One pending loading-ahead retry for the whole node (node/page_visits.rs).
+    page_ahead_again: std::sync::Mutex<page_visits::PageAheadAgain>,
+    /// Wakes the loading-ahead retry timer early (session ready, clock advance, stop).
+    page_ahead_again_wake: Arc<tokio::sync::Notify>,
+    /// Tests only: live loading-ahead retry timer tasks and their high-water mark.
+    #[cfg(test)]
+    page_ahead_timer_live: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    page_ahead_timer_max_live: Arc<std::sync::atomic::AtomicUsize>,
     /// Owner command `page_network`: this phone is on Wi-Fi that is not metered (used when the
     /// direct-check facts are absent, as below Android 12). Memory only; false until told.
     page_unmetered_wifi: AtomicBool,
@@ -1831,6 +1840,12 @@ impl State {
             items_wake,
             pages_rt: Arc::new(Mutex::new(pages::PagesRuntime::new(has_page_key))),
             page_ahead_lock: tokio::sync::Mutex::new(()),
+            page_ahead_again: std::sync::Mutex::new(Default::default()),
+            page_ahead_again_wake: Arc::new(tokio::sync::Notify::new()),
+            #[cfg(test)]
+            page_ahead_timer_live: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            page_ahead_timer_max_live: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             page_unmetered_wifi: AtomicBool::new(false),
             pages_self: std::sync::OnceLock::new(),
             pages,
@@ -4917,6 +4932,7 @@ impl State {
     #[allow(dead_code)]
     pub(crate) fn advance_page_clock_for_test(&self, ms: u64) {
         self.page_skew_ms.fetch_add(ms, Ordering::Relaxed);
+        self.page_ahead_clock_advanced();
     }
 
     fn restart_allowed(&self, contact: NodeId) -> bool {

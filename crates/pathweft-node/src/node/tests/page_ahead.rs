@@ -1,14 +1,28 @@
 //! E-148 V5 tests: loading contacts' published pages ahead (D-152,
 //! docs/names-and-visits-design.md Part V, "Loading ahead").
-use super::items_store_common::{Lab, lab as start_lab, start_internet_quiet, wait_until};
+use super::items_store_common::{
+    FakeStore, Lab, lab as start_lab, start_internet_quiet, wait_until,
+};
 use super::page_visits::{
     deliver, files_under, incoming_visit_rows, item_list, ok_req, outgoing_visit_rows, page_label,
     page_visit, peer_silent_flag, publish_req, publish_shared, sealed_message, shelf,
     wait_read_absent, wait_shelf, wait_until_async,
 };
 use super::*;
+use crate::internet::{
+    core_adapter::PeerRoute,
+    journal::Store,
+    publisher::Target,
+    service::{
+        InternetService, RouteSource, StaticRoutes,
+        chat_relay::{Mock, settings},
+    },
+};
 use crate::node::direct_check::{DirectNetKind, DirectNetworkFacts};
+use crate::node::internet::InternetDirectAnswer;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use pathweft_core::internet::keys::{Purpose, TransportMasterSecret};
+use std::collections::HashMap;
 
 fn wifi_facts(metered: bool) -> DirectNetworkFacts {
     DirectNetworkFacts {
@@ -108,6 +122,216 @@ async fn restart_lab_both(lab: &mut Lab) {
     let (sa, sb) = start_internet_quiet(&lab.a, &lab.b, &lab.relays, 2).await;
     lab.sa = sa;
     lab.sb = sb;
+}
+
+struct AheadGroup {
+    peers: Vec<Peer>,
+    store: FakeStore,
+    relays: Vec<Mock>,
+    services: Vec<InternetService>,
+}
+
+struct AheadPairSecret {
+    secret: zeroize::Zeroizing<[u8; 32]>,
+    transport: [u8; 32],
+}
+
+impl AheadGroup {
+    async fn stop(mut self) {
+        for service in &mut self.services {
+            service.stop().await;
+        }
+        for peer in &mut self.peers {
+            peer.stop().await;
+        }
+        drop(self.store);
+        drop(self.relays);
+    }
+}
+
+/// Visitor at index 0 and one author for each further name, over one fake store and one relay.
+/// `routed_authors` says which authors have an internet route on the visitor's endpoint.
+async fn start_ahead_group(
+    names: &[&str],
+    unmetered_authors: bool,
+    routed_authors: &[bool],
+) -> AheadGroup {
+    let store = FakeStore::start().await;
+    let mut peers: Vec<Peer> = names.iter().map(|name| Peer::new(name)).collect();
+    let count = peers.len();
+    assert_eq!(routed_authors.len(), count - 1);
+    let mut routed = vec![true; count];
+    for (offset, &on) in routed_authors.iter().enumerate() {
+        routed[offset + 1] = on;
+    }
+    let keys: Vec<PublicKey> = peers.iter().map(|peer| peer.key).collect();
+    for (i, peer) in peers.iter_mut().enumerate() {
+        let contacts = if i == 0 {
+            keys[1..].to_vec()
+        } else {
+            vec![keys[0]]
+        };
+        peer.start_custom(contacts, vec![], true).await;
+        peer.node().state.item_store_use_lab(store.port);
+        if unmetered_authors && i > 0 {
+            set_unmetered(peer);
+        }
+    }
+    let relays = vec![Mock::new().await];
+    let derive = |a: &Peer, b: &Peer| {
+        let (secret, transport) = TransportMasterSecret::generate()
+            .derive(a.id, Purpose::Pairwise(b.id), 1)
+            .unwrap();
+        AheadPairSecret { secret, transport }
+    };
+    let mut secrets: HashMap<(usize, usize), AheadPairSecret> = HashMap::new();
+    for i in 0..count {
+        for j in 0..count {
+            if i != j && (i == 0 || j == 0) {
+                secrets.insert((i, j), derive(&peers[i], &peers[j]));
+            }
+        }
+    }
+    let mut services = Vec::new();
+    for (i, peer) in peers.iter().enumerate() {
+        let contacts: Vec<usize> = if i == 0 {
+            (1..count).filter(|&j| routed[j]).collect()
+        } else if routed[i] {
+            vec![0]
+        } else {
+            Vec::new()
+        };
+        let pairs = contacts
+            .iter()
+            .map(|&j| {
+                let own = &secrets[&(i, j)];
+                let remote = &secrets[&(j, i)];
+                (
+                    PeerRoute {
+                        receiving_secret: own.secret.clone(),
+                        sender_transport_key: remote.transport,
+                        sender_public_key: peers[j].key,
+                    },
+                    Target {
+                        relays: relays.iter().map(Mock::url).collect(),
+                        recipient: remote.transport,
+                        signer: own.secret.clone(),
+                    },
+                )
+            })
+            .collect();
+        let routes: Arc<dyn RouteSource> = Arc::new(StaticRoutes {
+            version: 2,
+            group_copies: false,
+            delay: 0,
+            pairs,
+        });
+        services.push(InternetService::new(
+            peer.node(),
+            Store::new(&peer.dir.0, *peer.id.as_bytes()),
+            routes,
+            crate::node::tests::internet_chat::now,
+        ));
+    }
+    let mut config = settings(&relays, Default::default());
+    config.generation = 2;
+    for service in &mut services {
+        service.enable(config.clone()).await.unwrap();
+    }
+    let routed_count = (1..count).filter(|&i| routed[i]).count() as u64;
+    wait_until(
+        || {
+            peers[0].node().status()["hello_received"]
+                .as_u64()
+                .unwrap_or(0)
+                >= routed_count
+        },
+        "visitor hellos over the internet",
+    )
+    .await;
+    for (i, peer) in peers.iter().enumerate().skip(1) {
+        if !routed[i] {
+            continue;
+        }
+        wait_until(
+            || peer.node().status()["hello_received"].as_u64().unwrap_or(0) >= 1,
+            "author hello over the internet",
+        )
+        .await;
+    }
+    for (i, peer) in peers.iter().enumerate().skip(1) {
+        if !routed[i] {
+            continue;
+        }
+        let id = queue_text(peers[0].node(), peer.id).await;
+        wait_until(
+            || owner_state(peers[0].node(), id) == "delivered",
+            "text to an author delivered",
+        )
+        .await;
+        let id = queue_text(peer.node(), peers[0].id).await;
+        wait_until(
+            || owner_state(peer.node(), id) == "delivered",
+            "text from an author delivered",
+        )
+        .await;
+    }
+    AheadGroup {
+        peers,
+        store,
+        relays,
+        services,
+    }
+}
+
+async fn have_count(visitor: &Peer, pages: &[(NodeId, String, u64)]) -> usize {
+    let mut loaded = 0;
+    for (author, label, version) in pages {
+        let listed = shelf(visitor, *author).await;
+        if listed["pages"].as_array().is_some_and(|list| {
+            list.iter().any(|page| {
+                page["label"] == label.as_str()
+                    && page["have"].as_u64().is_some_and(|have| have >= *version)
+            })
+        }) {
+            loaded += 1;
+        }
+    }
+    loaded
+}
+
+async fn wait_loaded(visitor: &Peer, pages: &[(NodeId, String, u64)], want: usize, what: &str) {
+    wait_until_async(|| async { have_count(visitor, pages).await == want }, what).await;
+}
+
+async fn advance_gap_and_wait(
+    visitor: &Peer,
+    pages: &[(NodeId, String, u64)],
+    want: usize,
+    what: &str,
+) {
+    wait_until(
+        || {
+            let (running, pending, _) = visitor.node().state.page_ahead_timer_state_for_test();
+            running && pending
+        },
+        "gap retry timer pending",
+    )
+    .await;
+    let (_, _, due) = visitor.node().state.page_ahead_timer_state_for_test();
+    let now = visitor.node().state.page_now_ms();
+    let almost = due.saturating_sub(now).saturating_sub(2_000);
+    if almost > 0 {
+        visitor.node().state.advance_page_clock_for_test(almost);
+        tokio::task::yield_now().await;
+        assert_eq!(
+            have_count(visitor, pages).await,
+            want - 1,
+            "the next page loaded before the 30 s gap ended"
+        );
+    }
+    visitor.node().state.advance_page_clock_for_test(5_000);
+    wait_loaded(visitor, pages, want, what).await;
 }
 
 async fn wait_all_pages_have(visitor: &Peer, author: NodeId, key: &str, pages: &[(String, u64)]) {
@@ -2189,4 +2413,528 @@ async fn startup_finishes_visit_and_page_cleanup_without_touching_fine_copies() 
     assert_eq!(own_menu["present"], true);
     assert_eq!(own_menu["version"], menu_version);
     node.stop().await;
+}
+
+// ----- retry timer: Wi-Fi before the internet session, 30 s gap, round robin, stop -----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn internet_off_with_unloaded_listed_page_keeps_no_timer() {
+    let mut lab = start_lab(("AHR0", "AHR1")).await;
+    set_unmetered(&lab.a);
+    let published = publish_shared(&lab.a, "menu", b"<p>internet off page</p>").await;
+    let key = published["page_key"].as_str().unwrap().to_owned();
+    let id = queue_text(lab.b.node(), lab.a.id).await;
+    wait_until(
+        || owner_state(lab.b.node(), id) == "delivered",
+        "message delivered",
+    )
+    .await;
+    wait_shelf(&lab.b, lab.a.id, "list", |s| {
+        s["pages"].as_array().is_some_and(|pages| pages.len() == 1)
+    })
+    .await;
+    lab.sa.stop().await;
+    lab.sb.stop().await;
+    assert_eq!(
+        lab.b.node().state.internet_direct_answer(lab.a.id),
+        InternetDirectAnswer::Absent
+    );
+    set_unmetered(&lab.b);
+    lab.b.node().state.page_ahead_idle_for_test().await;
+    assert_no_page(&lab.b, &key, "menu").await;
+    let (running, pending, _) = lab.b.node().state.page_ahead_timer_state_for_test();
+    assert!(!running && !pending, "no timer while internet is off");
+    let live = lab.b.node().state.page_ahead_timer_live_for_test();
+    assert_eq!(live.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(lab.b.node().state.page_ahead_timer_max_live_for_test(), 0);
+    lab.b.stop().await;
+    lab.a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn contact_without_internet_route_keeps_no_timer() {
+    let group = start_ahead_group(&["AHRB0", "AHRB1"], false, &[false]).await;
+    let visitor = &group.peers[0];
+    let author = &group.peers[1];
+    let signer = pathweft_core::SigningKey::from_seed([0x91; 32]).unwrap();
+    let now = outbox::now_ms().unwrap();
+    let (claim, listed) = hostile_list(&signer, author.id, 1, 1001, now);
+    deliver_claim_list(author, visitor, &claim, listed).await;
+    wait_shelf(visitor, author.id, "listed without a route", |s| {
+        s["pages"].as_array().is_some_and(|pages| pages.len() == 1)
+    })
+    .await;
+    assert_eq!(
+        visitor.node().state.internet_direct_answer(author.id),
+        InternetDirectAnswer::NoRoute
+    );
+    visitor.node().state.page_ahead_idle_for_test().await;
+    set_unmetered(visitor);
+    visitor.node().state.page_ahead_idle_for_test().await;
+    let (running, pending, _) = visitor.node().state.page_ahead_timer_state_for_test();
+    assert!(!running && !pending, "no timer without a route");
+    let live = visitor.node().state.page_ahead_timer_live_for_test();
+    assert_eq!(live.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(visitor.node().state.page_ahead_timer_max_live_for_test(), 0);
+    let listed = shelf(visitor, author.id).await;
+    assert_eq!(listed["pages"][0]["have"], 0);
+    group.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_route_contact_does_not_keep_the_timer_when_another_waits_for_the_gap() {
+    let group = start_ahead_group(&["AHRC0", "AHRC1", "AHRC2"], true, &[true, false]).await;
+    let visitor = &group.peers[0];
+    let routed = &group.peers[1];
+    let no_route = &group.peers[2];
+    let mut pages = Vec::new();
+    for i in 0..2u64 {
+        let label = format!("p{i}");
+        let published =
+            publish_shared(routed, &label, format!("<p>routed page {i}</p>").as_bytes()).await;
+        pages.push((routed.id, label, published["version"].as_u64().unwrap()));
+    }
+    let id = queue_text(visitor.node(), routed.id).await;
+    wait_until(
+        || owner_state(visitor.node(), id) == "delivered",
+        "message delivered",
+    )
+    .await;
+    wait_shelf(visitor, routed.id, "routed pages listed", |s| {
+        s["pages"].as_array().is_some_and(|list| list.len() == 2)
+    })
+    .await;
+    let signer = pathweft_core::SigningKey::from_seed([0x92; 32]).unwrap();
+    let now = outbox::now_ms().unwrap();
+    let (claim, listed) = hostile_list(&signer, no_route.id, 1, 1002, now);
+    deliver_claim_list(no_route, visitor, &claim, listed).await;
+    wait_shelf(visitor, no_route.id, "no-route page listed", |s| {
+        s["pages"].as_array().is_some_and(|list| list.len() == 1)
+    })
+    .await;
+    assert_eq!(
+        visitor.node().state.internet_direct_answer(no_route.id),
+        InternetDirectAnswer::NoRoute
+    );
+    assert_eq!(
+        visitor.node().state.internet_direct_answer(routed.id),
+        InternetDirectAnswer::Allowed
+    );
+    visitor.node().state.page_ahead_idle_for_test().await;
+    let started = visitor.node().state.page_now_ms();
+    set_unmetered(visitor);
+    wait_loaded(visitor, &pages, 1, "first routed page loaded").await;
+    wait_until(
+        || {
+            let (running, pending, _) = visitor.node().state.page_ahead_timer_state_for_test();
+            running && pending
+        },
+        "gap retry timer pending after the first routed page",
+    )
+    .await;
+    let (_, _, due) = visitor.node().state.page_ahead_timer_state_for_test();
+    assert!(
+        due >= started + 30_000,
+        "only the 30 s gap keeps the timer, not the no-route contact: due {due}, started {started}"
+    );
+    let no_route_listed = shelf(visitor, no_route.id).await;
+    assert_eq!(no_route_listed["pages"][0]["have"], 0);
+    group.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wifi_before_internet_session_ready_tries_again_and_page_arrives() {
+    let mut lab = start_lab(("AHRA1", "AHRA2")).await;
+    set_unmetered(&lab.a);
+    let published = publish_shared(&lab.a, "menu", b"<p>wifi before session</p>").await;
+    let key = published["page_key"].as_str().unwrap().to_owned();
+    let version = published["version"].as_u64().unwrap();
+    let id = queue_text(lab.b.node(), lab.a.id).await;
+    wait_until(
+        || owner_state(lab.b.node(), id) == "delivered",
+        "message delivered",
+    )
+    .await;
+    wait_shelf(&lab.b, lab.a.id, "list", |s| {
+        s["pages"].as_array().is_some_and(|pages| pages.len() == 1)
+    })
+    .await;
+    // The internet session is gone when the phone comes onto unmetered Wi-Fi.
+    lab.sa.stop().await;
+    lab.sb.stop().await;
+    assert_eq!(
+        lab.b.node().state.internet_direct_answer(lab.a.id),
+        InternetDirectAnswer::Absent
+    );
+    set_unmetered(&lab.b);
+    lab.b.node().state.page_ahead_idle_for_test().await;
+    assert_no_page(&lab.b, &key, "menu").await;
+    let (running, pending, _) = lab.b.node().state.page_ahead_timer_state_for_test();
+    assert!(
+        !running && !pending,
+        "no timer while the internet session is absent"
+    );
+    // The internet session becomes ready again: its signal starts the pass, no timer or tap.
+    let (sa, sb) = start_internet_quiet(&lab.a, &lab.b, &lab.relays, 2).await;
+    lab.sa = sa;
+    lab.sb = sb;
+    let listed = wait_have(&lab.b, lab.a.id, "menu", version).await;
+    assert_eq!(listed["pages"][0]["have"], version);
+    let read = wait_page_version(&lab.b, &key, "menu", version).await;
+    assert_eq!(read["html"], B64.encode(b"<p>wifi before session</p>"));
+    wait_until(
+        || {
+            let (running, pending, _) = lab.b.node().state.page_ahead_timer_state_for_test();
+            !running && !pending
+        },
+        "retry timer stops after the last page",
+    )
+    .await;
+    lab.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn three_contacts_with_one_page_each_all_load_at_least_30s_apart() {
+    let group =
+        start_ahead_group(&["AHB0", "AHB1", "AHB2", "AHB3"], true, &[true, true, true]).await;
+    let visitor = &group.peers[0];
+    let mut pages = Vec::new();
+    let mut details = Vec::new();
+    for (i, author) in group.peers.iter().enumerate().skip(1) {
+        let label = format!("page{i}");
+        let html = format!("<p>author {i} page</p>");
+        let published = publish_shared(author, &label, html.as_bytes()).await;
+        let key = published["page_key"].as_str().unwrap().to_owned();
+        let version = published["version"].as_u64().unwrap();
+        pages.push((author.id, label.clone(), version));
+        details.push((author.id, label, key, version, html));
+    }
+    for (author, (_, label, version)) in group.peers.iter().skip(1).zip(pages.iter()) {
+        let id = queue_text(visitor.node(), author.id).await;
+        wait_until(
+            || owner_state(visitor.node(), id) == "delivered",
+            "message delivered",
+        )
+        .await;
+        wait_shelf(visitor, author.id, "list", |s| {
+            s["pages"].as_array().is_some_and(|list| {
+                list.iter().any(|page| {
+                    page["label"] == label.as_str()
+                        && page["version"] == *version
+                        && page["have"] == 0
+                })
+            })
+        })
+        .await;
+    }
+    visitor.node().state.page_ahead_idle_for_test().await;
+    let (running, pending, _) = visitor.node().state.page_ahead_timer_state_for_test();
+    assert!(!running && !pending, "no timer with nothing to load");
+    let started = visitor.node().state.page_now_ms();
+    set_unmetered(visitor);
+    wait_loaded(visitor, &pages, 1, "first contact's page loaded").await;
+    wait_until(
+        || {
+            let (running, pending, _) = visitor.node().state.page_ahead_timer_state_for_test();
+            running && pending
+        },
+        "gap retry timer pending after the first ask",
+    )
+    .await;
+    let (_, _, due) = visitor.node().state.page_ahead_timer_state_for_test();
+    assert!(
+        due >= started + 30_000,
+        "next internet ask is at least 30 s after the first: due {due}, started {started}"
+    );
+    assert_eq!(
+        visitor.node().state.page_ahead_timer_max_live_for_test(),
+        1,
+        "never two retry timers at once"
+    );
+    advance_gap_and_wait(visitor, &pages, 2, "second contact's page loaded").await;
+    advance_gap_and_wait(visitor, &pages, 3, "third contact's page loaded").await;
+    wait_until(
+        || {
+            let (running, pending, _) = visitor.node().state.page_ahead_timer_state_for_test();
+            !running && !pending
+        },
+        "retry timer stops when all three pages are here",
+    )
+    .await;
+    for (author, label, key, version, html) in &details {
+        let read = ok_req(
+            visitor,
+            Request::PageRead {
+                page_key: key.clone(),
+                label: label.clone(),
+            },
+        )
+        .await;
+        assert_eq!(read["present"], true, "author {author} page {label}");
+        assert_eq!(read["version"], *version);
+        assert_eq!(read["html"], B64.encode(html.as_bytes()));
+    }
+    let live = visitor.node().state.page_ahead_timer_live_for_test();
+    wait_until(
+        || live.load(std::sync::atomic::Ordering::SeqCst) == 0,
+        "retry timer task ended",
+    )
+    .await;
+    group.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_contact_with_three_pages_all_load_at_least_30s_apart() {
+    let lab = start_lab(("AHC1", "AHC2")).await;
+    set_unmetered(&lab.a);
+    let mut pages = Vec::new();
+    let mut details = Vec::new();
+    for i in 0..3u64 {
+        let label = format!("p{i}");
+        let html = format!("<p>one contact page {i}</p>");
+        let published = publish_shared(&lab.a, &label, html.as_bytes()).await;
+        let key = published["page_key"].as_str().unwrap().to_owned();
+        let version = published["version"].as_u64().unwrap();
+        pages.push((lab.a.id, label.clone(), version));
+        details.push((label, key, version, html));
+    }
+    let id = queue_text(lab.b.node(), lab.a.id).await;
+    wait_until(
+        || owner_state(lab.b.node(), id) == "delivered",
+        "message delivered",
+    )
+    .await;
+    wait_shelf(&lab.b, lab.a.id, "three pages listed", |s| {
+        s["pages"].as_array().is_some_and(|list| list.len() == 3)
+    })
+    .await;
+    lab.b.node().state.page_ahead_idle_for_test().await;
+    let started = lab.b.node().state.page_now_ms();
+    set_unmetered(&lab.b);
+    wait_loaded(&lab.b, &pages, 1, "first page loaded").await;
+    wait_until(
+        || {
+            let (running, pending, _) = lab.b.node().state.page_ahead_timer_state_for_test();
+            running && pending
+        },
+        "gap retry timer pending after the first page",
+    )
+    .await;
+    let (_, _, due) = lab.b.node().state.page_ahead_timer_state_for_test();
+    assert!(
+        due >= started + 30_000,
+        "next internet ask is at least 30 s after the first: due {due}, started {started}"
+    );
+    assert_eq!(
+        lab.b.node().state.page_ahead_timer_max_live_for_test(),
+        1,
+        "never two retry timers at once"
+    );
+    advance_gap_and_wait(&lab.b, &pages, 2, "second page loaded").await;
+    advance_gap_and_wait(&lab.b, &pages, 3, "third page loaded").await;
+    wait_until(
+        || {
+            let (running, pending, _) = lab.b.node().state.page_ahead_timer_state_for_test();
+            !running && !pending
+        },
+        "retry timer stops when all three pages are here",
+    )
+    .await;
+    for (label, key, version, html) in &details {
+        let read = ok_req(
+            &lab.b,
+            Request::PageRead {
+                page_key: key.clone(),
+                label: label.clone(),
+            },
+        )
+        .await;
+        assert_eq!(read["present"], true, "page {label}");
+        assert_eq!(read["version"], *version);
+        assert_eq!(read["html"], B64.encode(html.as_bytes()));
+    }
+    let live = lab.b.node().state.page_ahead_timer_live_for_test();
+    wait_until(
+        || live.load(std::sync::atomic::Ordering::SeqCst) == 0,
+        "retry timer task ended",
+    )
+    .await;
+    lab.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leaving_wifi_stops_the_retry_timer_and_coming_back_continues() {
+    let lab = start_lab(("AHD1", "AHD2")).await;
+    set_unmetered(&lab.a);
+    let mut pages = Vec::new();
+    for i in 0..2u64 {
+        let label = format!("p{i}");
+        let published =
+            publish_shared(&lab.a, &label, format!("<p>wifi off {i}</p>").as_bytes()).await;
+        pages.push((lab.a.id, label, published["version"].as_u64().unwrap()));
+    }
+    let id = queue_text(lab.b.node(), lab.a.id).await;
+    wait_until(
+        || owner_state(lab.b.node(), id) == "delivered",
+        "message delivered",
+    )
+    .await;
+    wait_shelf(&lab.b, lab.a.id, "two pages listed", |s| {
+        s["pages"].as_array().is_some_and(|list| list.len() == 2)
+    })
+    .await;
+    lab.b.node().state.page_ahead_idle_for_test().await;
+    set_unmetered(&lab.b);
+    wait_loaded(&lab.b, &pages, 1, "first page loaded").await;
+    wait_until(
+        || {
+            let (running, pending, _) = lab.b.node().state.page_ahead_timer_state_for_test();
+            running && pending
+        },
+        "gap retry timer pending before leaving Wi-Fi",
+    )
+    .await;
+    let live = lab.b.node().state.page_ahead_timer_live_for_test();
+    wait_until(
+        || live.load(std::sync::atomic::Ordering::SeqCst) == 1,
+        "retry timer task running",
+    )
+    .await;
+    // Leaving unmetered Wi-Fi stops the timer and the task at once.
+    set_metered(&lab.b);
+    wait_until(
+        || {
+            let (running, pending, _) = lab.b.node().state.page_ahead_timer_state_for_test();
+            !running && !pending
+        },
+        "retry timer stopped on metered Wi-Fi",
+    )
+    .await;
+    wait_until(
+        || live.load(std::sync::atomic::Ordering::SeqCst) == 0,
+        "retry timer task ended on metered Wi-Fi",
+    )
+    .await;
+    lab.b.node().state.advance_page_clock_for_test(60_000);
+    tokio::task::yield_now().await;
+    assert_eq!(
+        have_count(&lab.b, &pages).await,
+        1,
+        "no page loaded while on metered Wi-Fi"
+    );
+    let (running, pending, _) = lab.b.node().state.page_ahead_timer_state_for_test();
+    assert!(!running && !pending, "no timer left while metered");
+    // Coming back onto unmetered Wi-Fi continues where it stopped.
+    set_unmetered(&lab.b);
+    wait_loaded(&lab.b, &pages, 2, "second page loaded after Wi-Fi returns").await;
+    wait_until(
+        || {
+            let (running, pending, _) = lab.b.node().state.page_ahead_timer_state_for_test();
+            !running && !pending
+        },
+        "retry timer stops after the last page",
+    )
+    .await;
+    lab.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_to_load_leaves_no_retry_timer_pending() {
+    let lab = start_lab(("AHE1", "AHE2")).await;
+    set_unmetered(&lab.a);
+    set_unmetered(&lab.b);
+    // A contact with an empty list has nothing to load.
+    lab.b.node().state.page_ahead_idle_for_test().await;
+    let (running, pending, _) = lab.b.node().state.page_ahead_timer_state_for_test();
+    assert!(!running && !pending, "no timer without a candidate page");
+    assert_eq!(
+        lab.b
+            .node()
+            .state
+            .page_ahead_timer_live_for_test()
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    let published = publish_shared(&lab.a, "menu", b"<p>nothing left after this</p>").await;
+    let version = published["version"].as_u64().unwrap();
+    let id = queue_text(lab.b.node(), lab.a.id).await;
+    wait_until(
+        || owner_state(lab.b.node(), id) == "delivered",
+        "message delivered",
+    )
+    .await;
+    wait_have(&lab.b, lab.a.id, "menu", version).await;
+    wait_until(
+        || {
+            let (running, pending, _) = lab.b.node().state.page_ahead_timer_state_for_test();
+            !running && !pending
+        },
+        "retry timer stops when the only page is here",
+    )
+    .await;
+    let live = lab.b.node().state.page_ahead_timer_live_for_test();
+    wait_until(
+        || live.load(std::sync::atomic::Ordering::SeqCst) == 0,
+        "no timer task for a resting phone",
+    )
+    .await;
+    assert!(
+        lab.b.node().state.page_ahead_timer_max_live_for_test() <= 1,
+        "never two retry timers at once"
+    );
+    lab.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn node_stop_leaves_no_retry_timer_task() {
+    let mut lab = start_lab(("AHF1", "AHF2")).await;
+    set_unmetered(&lab.a);
+    let mut pages = Vec::new();
+    for i in 0..2u64 {
+        let label = format!("p{i}");
+        let published =
+            publish_shared(&lab.a, &label, format!("<p>stop timer {i}</p>").as_bytes()).await;
+        pages.push((lab.a.id, label, published["version"].as_u64().unwrap()));
+    }
+    let id = queue_text(lab.b.node(), lab.a.id).await;
+    wait_until(
+        || owner_state(lab.b.node(), id) == "delivered",
+        "message delivered",
+    )
+    .await;
+    wait_shelf(&lab.b, lab.a.id, "two pages listed", |s| {
+        s["pages"].as_array().is_some_and(|list| list.len() == 2)
+    })
+    .await;
+    lab.b.node().state.page_ahead_idle_for_test().await;
+    set_unmetered(&lab.b);
+    wait_loaded(&lab.b, &pages, 1, "first page loaded").await;
+    wait_until(
+        || {
+            let (running, pending, _) = lab.b.node().state.page_ahead_timer_state_for_test();
+            running && pending
+        },
+        "gap retry timer pending before stop",
+    )
+    .await;
+    let live = lab.b.node().state.page_ahead_timer_live_for_test();
+    wait_until(
+        || live.load(std::sync::atomic::Ordering::SeqCst) == 1,
+        "one retry timer task running",
+    )
+    .await;
+    assert_eq!(
+        lab.b.node().state.page_ahead_timer_max_live_for_test(),
+        1,
+        "never two retry timers at once"
+    );
+    lab.b.stop().await;
+    wait_until(
+        || live.load(std::sync::atomic::Ordering::SeqCst) == 0,
+        "retry timer task gone after node stop",
+    )
+    .await;
+    lab.sa.stop().await;
+    lab.sb.stop().await;
+    lab.a.stop().await;
 }

@@ -114,6 +114,19 @@ impl Node {
     }
 }
 
+/// What the installed internet worker can say about one direct send to `peer` right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InternetDirectAnswer {
+    /// No internet worker endpoint is installed (internet chat off or not started).
+    Absent,
+    /// The endpoint has no verified route to this contact.
+    NoRoute,
+    /// The route exists, but the endpoint is not current right now.
+    NotCurrent,
+    /// The endpoint is current and has a route to this contact.
+    Allowed,
+}
+
 impl State {
     pub(crate) fn note_internet_move_out(
         &self,
@@ -148,6 +161,8 @@ impl State {
         self.item_store_in_note_policy_changed();
         self.item_wake();
         self.internet_reachable_changed();
+        // A freshly installed internet session is ready for loading ahead over the internet.
+        self.page_ahead_session_ready();
     }
     pub(crate) fn internet_group(&self, group: NodeId, peer: NodeId) -> bool {
         self.internet_group_answer(group, peer) == RouteAnswer::Allowed
@@ -354,19 +369,35 @@ impl State {
         self.queue_internet(packet, Some(group), None)
     }
 
+    /// E-117: the direct internet answer for `peer` without looking at the queue room.
+    pub(super) fn internet_direct_answer(&self, peer: NodeId) -> InternetDirectAnswer {
+        let endpoint = self.group_endpoint.lock().unwrap().upgrade();
+        let Some(endpoint) = endpoint else {
+            return InternetDirectAnswer::Absent;
+        };
+        let Some(key) = self.internet_peer(peer) else {
+            return InternetDirectAnswer::NoRoute;
+        };
+        if !endpoint
+            .routes
+            .routes()
+            .iter()
+            .any(|route| route.sender_public_key == key)
+            || endpoint.routes.relays_for(peer).is_none()
+        {
+            return InternetDirectAnswer::NoRoute;
+        }
+        if !endpoint.current() {
+            return InternetDirectAnswer::NotCurrent;
+        }
+        InternetDirectAnswer::Allowed
+    }
+
     /// E-117: guard for a one-to-one one-shot internet send (reactions, `Features`): the contact
     /// is still known, not blocked, and internet chat has an active route to it. Checked before
     /// sealing and again before every relay write.
     pub(super) fn internet_direct_allowed(&self, peer: NodeId) -> bool {
-        let endpoint = self.group_endpoint.lock().unwrap().upgrade();
-        let Some(key) = self.internet_peer(peer) else {
-            return false;
-        };
-        endpoint.is_some_and(|e| {
-            e.current()
-                && e.routes.routes().iter().any(|r| r.sender_public_key == key)
-                && e.routes.relays_for(peer).is_some()
-        })
+        self.internet_direct_answer(peer) == InternetDirectAnswer::Allowed
     }
 
     /// E-117: whether a one-to-one one-shot send may be sealed and queued for `peer` now.

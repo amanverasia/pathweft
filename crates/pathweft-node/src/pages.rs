@@ -3423,6 +3423,18 @@ impl PageStore {
                     .saturating_add(AHEAD_INTERNET_GAP_MS)
     }
 
+    /// When the 30 s gap after the last internet ahead ask ends (0 = no gap).
+    pub(crate) fn ahead_internet_due_ms(&self) -> u64 {
+        let inner = self.inner.lock().unwrap();
+        if inner.ahead_last_internet_ms == 0 {
+            0
+        } else {
+            inner
+                .ahead_last_internet_ms
+                .saturating_add(AHEAD_INTERNET_GAP_MS)
+        }
+    }
+
     /// Open (or replace an answered one with) one ahead ask for `candidate`. One ahead ask
     /// open per contact, four in all; taps win: an ordinary open ask is never replaced.
     pub(crate) fn begin_ahead_ask(
